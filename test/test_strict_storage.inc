@@ -17,7 +17,10 @@
   X(test_strict_storage_malformed_bearer)       \
   X(test_strict_storage_id_token_bearer)        \
   X(test_strict_storage_put_replaces)           \
-  X(test_strict_storage_generations)
+  X(test_strict_storage_generations)            \
+  X(test_strict_storage_undeclared_notes)       \
+  X(test_strict_storage_refuse_missing_buckets) \
+  X(test_strict_storage_invalid_bucket_names)
 
 #include "femu_storage_production.h"
 
@@ -36,9 +39,16 @@ typedef struct {
   sp_world_t w;
 } ss_env_t;
 
-/* A storage port under the strict profile (`productionExact` as given), with `rules` loaded unless NULL. */
+static void ss_discard_note(void *ctx, femu_slice_t line) {
+  (void)ctx;
+  (void)line;
+}
+
+/* A storage port under the strict profile (`productionExact` as given), with `rules` loaded unless NULL. Notes are
+ * dropped unless a test collects them. */
 static void ss_open(ss_env_t *e, bool production_exact, const char *rules) {
   sp_world_init(&e->w, &e->svc, &e->arena, &e->fs_store);
+  e->svc.on_storage_note = ss_discard_note;
   femu_profile_set(&e->svc.profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&e->svc.profile, production_exact);
   e->w.project = "demo-app";
@@ -657,6 +667,345 @@ static FEMU_TEST_NOINLINE void test_strict_storage_generations(void) {
     } else {
       CHECK(strncmp(tokens, first_token, (size_t)(comma - tokens)) == 0 && strlen(first_token) == (size_t)(comma - tokens));
     }
+    ss_close(&e);
+  }
+}
+
+/* --- Undeclared and invalid buckets (storage_permissive_gaps.rs) --- */
+
+typedef struct {
+  size_t count;
+  char buckets[48][64]; /* The bucket each note names, or `<suppressed>` */
+} ss_notes_t;
+
+static void ss_note_sink(void *ctx, femu_slice_t line) {
+  ss_notes_t *n = (ss_notes_t *)ctx;
+  static const char k_first[] = "note: storage: an object was written to bucket \"";
+  static const char k_tail[] =
+      "\", which is not a default bucket of the project, a firebase.json storage target, imported data or listed in "
+      "storage.buckets. Production would answer 404 unless that bucket exists, so check the name; list it in "
+      "storage.buckets to silence this note, or set storage.undeclaredBuckets to \"refuse\" to answer 404 for such a "
+      "bucket as production does. Reported once per bucket.";
+  CHECK(n->count < 48U);
+  if (femu_slice_eq(line, femu_slice_from_cstr("note: storage: further undeclared-bucket notes are suppressed (32 "
+                                                "buckets were reported)"))) {
+    snprintf(n->buckets[n->count++], 64U, "<suppressed>");
+    return;
+  }
+  size_t head = sizeof(k_first) - 1U, tail = sizeof(k_tail) - 1U;
+  CHECK(line.len > head + tail && memcmp(line.ptr, k_first, head) == 0 &&
+        memcmp(line.ptr + line.len - tail, k_tail, tail) == 0);
+  snprintf(n->buckets[n->count++], 64U, "%.*s", (int)(line.len - head - tail), (const char *)line.ptr + head);
+}
+
+static void ss_noting(ss_env_t *e, ss_notes_t *n) {
+  memset(n, 0, sizeof(*n));
+  e->svc.on_storage_note = ss_note_sink;
+  e->svc.storage_note_ctx = n;
+}
+
+/* The object requests of storage_permissive_gaps.rs `object_requests` the C port serves (not the ACL route). */
+typedef struct {
+  const char *label, *method, *path, *query, *ct, *body;
+} ss_req_t;
+
+static size_t ss_object_requests(const char *bucket, ss_req_t out[14], char paths[14][192]) {
+  static const ss_req_t k_templates[] = {
+      {"firebase upload", "POST", "/v0/b/%s/o", "name=a.txt&uploadType=media", "text/plain", "hello"},
+      {"firebase get", "GET", "/v0/b/%s/o/a.txt", "", NULL, NULL},
+      {"firebase media get", "GET", "/v0/b/%s/o/a.txt", "alt=media", NULL, NULL},
+      {"firebase list", "GET", "/v0/b/%s/o", "", NULL, NULL},
+      {"firebase delete", "DELETE", "/v0/b/%s/o/a.txt", "", NULL, NULL},
+      {"json upload", "POST", "/upload/storage/v1/b/%s/o", "uploadType=media&name=a.txt", "text/plain", "hello"},
+      {"json get", "GET", "/storage/v1/b/%s/o/a.txt", "", NULL, NULL},
+      {"json media get", "GET", "/storage/v1/b/%s/o/a.txt", "alt=media", NULL, NULL},
+      {"json list", "GET", "/storage/v1/b/%s/o", "", NULL, NULL},
+      {"json delete", "DELETE", "/storage/v1/b/%s/o/a.txt", "", NULL, NULL},
+      {"json copy source", "POST", "/storage/v1/b/%s/o/a.txt/copyTo/b/" SS_BUCKET "/o/b.txt", "", NULL, ""},
+      {"json copy destination", "POST", "/storage/v1/b/" SS_BUCKET "/o/a.txt/copyTo/b/%s/o/b.txt", "", NULL, ""},
+      {"json rewrite destination", "POST", "/storage/v1/b/" SS_BUCKET "/o/a.txt/rewriteTo/b/%s/o/b.txt", "", NULL, ""},
+      {"xml-style get", "GET", "/%s/a.txt", "", NULL, NULL},
+  };
+  for (size_t i = 0U; i < 14U; i++) {
+    out[i] = k_templates[i];
+    snprintf(paths[i], 192U, k_templates[i].path, bucket);
+    out[i].path = paths[i];
+  }
+  return 14U;
+}
+
+static bool ss_is_write(const char *label) {
+  return strcmp(label, "firebase upload") == 0 || strcmp(label, "json upload") == 0 ||
+         strcmp(label, "json copy destination") == 0 || strcmp(label, "json rewrite destination") == 0;
+}
+
+static uint16_t ss_send(sp_world_t *w, const ss_req_t *r) {
+  return ss_owner(w, r->method, r->path, r->query, r->ct, r->body);
+}
+
+/* Whether the store holds an object in `bucket` (`has_bucket`). */
+static bool ss_has_bucket(ss_env_t *e, const char *bucket) {
+  femu_profile_t saved = e->svc.profile;
+  femu_profile_set(&e->svc.profile, FEMU_PROFILE_EMULATOR);
+  char path[160];
+  snprintf(path, sizeof(path), "/storage/v1/b/%s/o", bucket);
+  bool any = ss_owner(&e->w, "GET", path, "", NULL, NULL) == 200U && sp_body_has(&e->w, "\"items\"");
+  e->svc.profile = saved;
+  return any;
+}
+
+/* Seeds `bucket/name` through the emulator profile, which creates any bucket. */
+static void ss_seed(ss_env_t *e, const char *bucket, const char *name) {
+  femu_profile_t saved = e->svc.profile;
+  femu_profile_set(&e->svc.profile, FEMU_PROFILE_EMULATOR);
+  char path[160], query[96];
+  snprintf(path, sizeof(path), "/upload/storage/v1/b/%s/o", bucket);
+  snprintf(query, sizeof(query), "uploadType=media&name=%s", name);
+  CHECK(ss_owner(&e->w, "POST", path, query, "text/plain", "hello") == 200U);
+  e->svc.profile = saved;
+}
+
+/* Ports `an_undeclared_bucket_is_created_by_a_write_and_noted_once_under_strict` (gaps:279),
+ * `reads_and_other_routes_on_an_undeclared_bucket_are_not_noted` (gaps:329), the default and imported half of
+ * `a_declared_default_trigger_imported_or_public_bucket_is_not_noted` (gaps:363),
+ * `the_emulator_profile_creates_a_bucket_on_first_use_without_a_note` (gaps:398),
+ * `a_resumable_continuation_is_not_noted_and_the_start_is` (gaps:415),
+ * `the_notes_are_bounded_then_suppressed_once` (gaps:444) and the non-form half of
+ * `a_refused_write_to_an_undeclared_bucket_is_not_noted` (gaps:1882). */
+static FEMU_TEST_NOINLINE void test_strict_storage_undeclared_notes(void) {
+  static const char *const k_writes[] = {"firebase upload", "json upload", "json copy destination",
+                                         "json rewrite destination"};
+  ss_req_t reqs[14];
+  char paths[14][192];
+  for (size_t w = 0U; w < 4U; w++) {
+    ss_env_t e;
+    ss_notes_t notes;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    CHECK(e.svc.profile.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_WARN);
+    ss_seed(&e, SS_BUCKET, "a.txt");
+    ss_noting(&e, &notes);
+    static const char *const k_order[] = {"typo-bucket", "typo-bucket", "other-typo"};
+    for (size_t k = 0U; k < 3U; k++) {
+      size_t n = ss_object_requests(k_order[k], reqs, paths);
+      for (size_t i = 0U; i < n; i++) {
+        if (strcmp(reqs[i].label, k_writes[w]) == 0) CHECK(ss_send(&e.w, &reqs[i]) == 200U);
+      }
+      if (k == 0U) CHECK(ss_has_bucket(&e, "typo-bucket"));
+    }
+    CHECK(notes.count == 2U && strcmp(notes.buckets[0], "typo-bucket") == 0 &&
+          strcmp(notes.buckets[1], "other-typo") == 0);
+    ss_close(&e);
+  }
+
+  /* Reads and other routes are not noted. */
+  ss_env_t e;
+  ss_notes_t notes;
+  ss_open(&e, false, SS_ALLOW_ALL);
+  ss_noting(&e, &notes);
+  size_t n = ss_object_requests("typo-bucket", reqs, paths);
+  for (size_t i = 0U; i < n; i++) {
+    if (!ss_is_write(reqs[i].label)) (void)ss_send(&e.w, &reqs[i]);
+  }
+  CHECK(ss_owner(&e.w, "DELETE", "/upload/storage/v1/b/typo-bucket/o", "", NULL, NULL) == 400U);
+  static const char *const k_methods[] = {"GET", "PATCH", "DELETE"};
+  for (size_t i = 0U; i < 3U; i++) {
+    (void)ss_owner(&e.w, k_methods[i], "/v0/b/typo-bucket/o/a.txt", "", "application/json", "{}");
+  }
+  CHECK(notes.count == 0U);
+
+  /* Default and imported buckets are not noted. */
+  ss_seed(&e, "imported-bucket", "seed.txt");
+  static const char *const k_known[] = {SS_BUCKET, "demo-app.firebasestorage.app", "imported-bucket"};
+  for (size_t b = 0U; b < 3U; b++) {
+    n = ss_object_requests(k_known[b], reqs, paths);
+    for (size_t i = 0U; i < n; i++) {
+      if (strcmp(reqs[i].label, "json upload") == 0 || strcmp(reqs[i].label, "firebase upload") == 0) {
+        CHECK(ss_send(&e.w, &reqs[i]) == 200U);
+      }
+    }
+  }
+  CHECK(notes.count == 0U);
+
+  /* A refused write is not noted: rules that deny it, a copy whose source is missing; then a write succeeds. */
+  CHECK(femu_services_set_storage_rules(&e.svc,
+                                        femu_slice_from_cstr("rules_version = '2'; service firebase.storage { match "
+                                                             "/b/{bucket}/o { match /{path=**} { allow read: if true; "
+                                                             "allow write: if false; } } }"),
+                                        NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sp_text(&e.w, "POST", "/v0/b/typo-bucket/o", "name=a.txt&uploadType=media", NULL, "text/plain", "x") == 403U);
+  CHECK(ss_owner(&e.w, "POST", "/storage/v1/b/" SS_BUCKET "/o/none.txt/copyTo/b/typo-bucket/o/b.txt", "", NULL, "") ==
+        404U);
+  CHECK(notes.count == 0U);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/typo-bucket/o", "uploadType=media&name=a.txt", "text/plain", "x") ==
+        200U);
+  CHECK(notes.count == 1U && strcmp(notes.buckets[0], "typo-bucket") == 0);
+  ss_close(&e);
+
+  /* A resumable start is noted, its continuation is not checked again. */
+  ss_open(&e, false, SS_ALLOW_ALL);
+  ss_noting(&e, &notes);
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/typo-bucket/o", "uploadType=resumable&name=r.txt",
+                 "application/json", "{}") == 200U);
+  CHECK(notes.count == 1U);
+  char loc[512];
+  CHECK(sp_header(&e.w, "location", loc, sizeof(loc)) != NULL);
+  const char *q = strchr(loc, '?');
+  CHECK(q != NULL);
+  CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/typo-bucket/o", q + 1, NULL, "hello") == 200U);
+  CHECK(notes.count == 1U);
+  ss_close(&e);
+
+  /* Bounded, then one suppression line. */
+  ss_open(&e, false, SS_ALLOW_ALL);
+  ss_noting(&e, &notes);
+  for (unsigned i = 0U; i < 40U; i++) {
+    char path[96];
+    snprintf(path, sizeof(path), "/upload/storage/v1/b/typo-%u-bucket/o", i);
+    CHECK(ss_owner(&e.w, "POST", path, "uploadType=media&name=a.txt", "text/plain", "x") == 200U);
+  }
+  CHECK(notes.count == 33U && strcmp(notes.buckets[32], "<suppressed>") == 0);
+  CHECK(strcmp(notes.buckets[0], "typo-0-bucket") == 0 && strcmp(notes.buckets[31], "typo-31-bucket") == 0);
+  ss_close(&e);
+
+  /* The emulator profile creates buckets on first use without a note; so does `undeclaredBuckets: "create"`. */
+  for (int create = 0; create < 2; create++) {
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (create == 0) {
+      femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    } else {
+      e.svc.profile.undeclared_buckets = FEMU_UNDECLARED_BUCKETS_CREATE;
+    }
+    ss_seed(&e, SS_BUCKET, "a.txt");
+    ss_noting(&e, &notes);
+    static const char *const k_implicit[] = {"implicit-bucket", "another-implicit"};
+    for (size_t b = 0U; b < 2U; b++) {
+      n = ss_object_requests(k_implicit[b], reqs, paths);
+      for (size_t i = 0U; i < n; i++) {
+        if (ss_is_write(reqs[i].label)) CHECK(ss_send(&e.w, &reqs[i]) == 200U);
+      }
+      CHECK(ss_has_bucket(&e, k_implicit[b]));
+    }
+    CHECK(notes.count == 0U);
+    ss_close(&e);
+  }
+}
+
+/* Ports `refuse_answers_a_missing_bucket_on_every_object_route_without_creating_it` (gaps:2058) and
+ * `upload_id_does_not_bypass_bucket_checks_on_normal_requests` (gaps:2098). */
+static FEMU_TEST_NOINLINE void test_strict_storage_refuse_missing_buckets(void) {
+  ss_req_t reqs[14];
+  char paths[14][192];
+  size_t n = ss_object_requests("typo-bucket", reqs, paths);
+  for (size_t i = 0U; i < n; i++) {
+    ss_env_t e;
+    ss_open(&e, true, SS_ALLOW_ALL);
+    /* `productionExact` refuses undeclared buckets by default (reference `config.rs` 5072-5090). */
+    CHECK(e.svc.profile.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_REFUSE);
+    ss_seed(&e, SS_BUCKET, "a.txt");
+    CHECK(ss_send(&e.w, &reqs[i]) == 404U);
+    if (strncmp(reqs[i].label, "firebase", 8U) == 0) {
+      CHECK(ss_body_is(&e.w, "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Not Found.\"\n  }\n}"));
+    } else if (strcmp(reqs[i].label, "json media get") == 0) {
+      CHECK(ss_body_is(&e.w, "The specified bucket does not exist.") && sp_ct_is(&e.w, "text/html; charset=UTF-8"));
+    } else if (strcmp(reqs[i].label, "xml-style get") == 0) {
+      CHECK(sp_body_has(&e.w, "<Code>NoSuchBucket</Code>"));
+    } else {
+      CHECK(sp_body_has(&e.w, "\"message\": \"The specified bucket does not exist.\""));
+      CHECK(sp_body_has(&e.w, "\"reason\": \"notFound\""));
+    }
+    CHECK(!ss_has_bucket(&e, "typo-bucket"));
+    ss_close(&e);
+  }
+  ss_env_t e;
+  ss_open(&e, true, SS_ALLOW_ALL);
+  e.svc.profile.undeclared_buckets = FEMU_UNDECLARED_BUCKETS_REFUSE;
+  ss_seed(&e, SS_BUCKET, "a.txt");
+  static const char *const k_paths[] = {"/upload/storage/v1/b/typo-bucket/o",
+                                        "/storage/v1/b/" SS_BUCKET "/o/a.txt/copyTo/b/typo-bucket/o/b.txt",
+                                        "/storage/v1/b/typo-bucket/o/a.txt/rewriteTo/b/" SS_BUCKET "/o/b.txt"};
+  static const char *const k_queries[] = {"uploadType=media&name=a.txt&upload_id=anything", "upload_id=anything",
+                                          "upload_id=anything"};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(ss_owner(&e.w, "POST", k_paths[i], k_queries[i], "text/plain", "hello") == 404U);
+    CHECK(sp_body_has(&e.w, "The specified bucket does not exist."));
+  }
+  /* A PUT naming a session of another bucket is checked as well. */
+  CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=resumable&name=r.txt",
+                 "application/json", "{}") == 200U);
+  char loc[512];
+  CHECK(sp_header(&e.w, "location", loc, sizeof(loc)) != NULL);
+  CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/typo-bucket/o", strchr(loc, '?') + 1, NULL, "hello") == 404U);
+  CHECK(ss_owner(&e.w, "PUT", "/upload/storage/v1/b/" SS_BUCKET "/o", strchr(loc, '?') + 1, NULL, "hello") == 200U);
+  CHECK(!ss_has_bucket(&e, "typo-bucket"));
+  /* Existing and default buckets are served; the emulator profile ignores the mode. */
+  CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/demo-app.firebasestorage.app/o", "", NULL, NULL) == 200U);
+  CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", NULL, NULL) == 200U);
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/typo-bucket/o", "", NULL, NULL) == 200U);
+  ss_close(&e);
+}
+
+/* Ports `strict_refuses_a_bucket_name_cloud_storage_never_accepts_unless_such_a_bucket_exists` (gaps:1951). */
+static FEMU_TEST_NOINLINE void test_strict_storage_invalid_bucket_names(void) {
+#define SS_A16 "aaaaaaaaaaaaaaaa"
+  static const char *const k_names[] = {"ab",   "goog-x", "1.2.3.4", "a..b", "-abc", "abc-", "my-google-bucket",
+                                        "abc.", ".abc",   "x." SS_A16 SS_A16 SS_A16 SS_A16, "255.0.0.001", "+1.2.3.4x"};
+#undef SS_A16
+  for (size_t k = 0U; k < sizeof(k_names) / sizeof(k_names[0]); k++) {
+    const char *name = k_names[k];
+    char path[256], want[128];
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    snprintf(path, sizeof(path), "/upload/storage/v1/b/%s/o", name);
+    uint16_t status = ss_owner(&e.w, "POST", path, "uploadType=media&name=a.txt", "text/plain", "x");
+    if (strcmp(name, "+1.2.3.4x") == 0) {
+      /* `+` is outside the store's own alphabet: the handlers' 400 as before. */
+      CHECK(status == 400U && !sp_body_has(&e.w, "Invalid bucket name"));
+      ss_close(&e);
+      continue;
+    }
+    CHECK(status == 400U);
+    snprintf(want, sizeof(want), "\"message\": \"Invalid bucket name: '%s'\"", name);
+    CHECK(sp_body_has(&e.w, want) && sp_body_has(&e.w, "\"reason\": \"invalid\""));
+    snprintf(path, sizeof(path), "/storage/v1/b/%s/o/a.txt", name);
+    CHECK(ss_owner(&e.w, "GET", path, "", NULL, NULL) == 400U);
+    snprintf(path, sizeof(path), "/v0/b/%s/o/a.txt", name);
+    CHECK(ss_owner(&e.w, "GET", path, "", NULL, NULL) == 404U);
+    snprintf(want, sizeof(want), "Not Found. Could not access bucket %s", name);
+    CHECK(sp_body_has(&e.w, want));
+    snprintf(path, sizeof(path), "/v0/b/%s/o", name);
+    CHECK(sp_text(&e.w, "GET", path, "", NULL, NULL, NULL) == 404U && sp_body_has(&e.w, want));
+    ss_seed(&e, SS_BUCKET, "src.txt");
+    snprintf(path, sizeof(path), "/storage/v1/b/" SS_BUCKET "/o/src.txt/copyTo/b/%s/o/b.txt", name);
+    CHECK(ss_owner(&e.w, "POST", path, "", NULL, "") == 400U);
+    snprintf(path, sizeof(path), "/storage/v1/b/%s/o/src.txt/copyTo/b/" SS_BUCKET "/o/b.txt", name);
+    CHECK(ss_owner(&e.w, "POST", path, "", NULL, "") == 400U);
+    snprintf(path, sizeof(path), "/%s/a.txt", name);
+    CHECK(ss_owner(&e.w, "GET", path, "", NULL, NULL) == 400U && sp_body_has(&e.w, "<Code>InvalidBucketName</Code>"));
+    CHECK(!ss_has_bucket(&e, name));
+    ss_close(&e);
+
+    /* The emulator profile creates it; under strict a bucket that exists is never refused for its name. */
+    ss_open(&e, false, SS_ALLOW_ALL);
+    femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    snprintf(path, sizeof(path), "/upload/storage/v1/b/%s/o", name);
+    CHECK(ss_owner(&e.w, "POST", path, "uploadType=media&name=a.txt", "text/plain", "x") == 200U);
+    femu_profile_set(&e.svc.profile, FEMU_PROFILE_STRICT);
+    femu_profile_set_production_exact(&e.svc.profile, false);
+    snprintf(path, sizeof(path), "/storage/v1/b/%s/o/a.txt", name);
+    CHECK(ss_owner(&e.w, "GET", path, "", NULL, NULL) == 200U);
+    ss_close(&e);
+  }
+  /* Names Cloud Storage accepts are served. */
+  /* Components need not start with a letter or a digit, only the whole name does (`a.-b`). */
+  static const char *const k_valid[] = {"valid-name", "a_b", "abc", "1.2.3", "1.2.3.256", "x.y.z.w", "0ab9", "a.-b",
+                                        "1.2.3.4.5", "1.2.3.-4"};
+  for (size_t k = 0U; k < sizeof(k_valid) / sizeof(k_valid[0]); k++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    char path[128];
+    snprintf(path, sizeof(path), "/upload/storage/v1/b/%s/o", k_valid[k]);
+    CHECK(ss_owner(&e.w, "POST", path, "uploadType=media&name=a.txt", "text/plain", "x") == 200U);
     ss_close(&e);
   }
 }

@@ -3124,6 +3124,14 @@ typedef struct {
   bool fb_dialect;
   /* What the strict framing needs from the request (`production_shape`); `wire` stays NONE for an uncovered shape. */
   femu_st_shape_t shape;
+  /* The buckets the route names, for the strict bucket checks after App Check (`invalid_bucket_refusal`,
+   * `missing_bucket_refusal`, `unknown_bucket_written`): the answer shape, the bucket (and a copy's destination),
+   * whether the request writes an object there, and whether it continues a session that checked its bucket. */
+  int gate_surface;
+  femu_slice_t gate_bucket, gate_dst;
+  bool gate_writes, gate_continuation;
+  /* A bucket nothing declared that this request writes to, noted once the write succeeded. */
+  femu_slice_t note_bucket;
   bool owner;
   femu_cel_auth_t auth;
   femu_slice_t raw_auth;
@@ -4273,6 +4281,189 @@ static bool se_strict_bearer_refused(se_ctx_t *c, bool owner_credential, bool ha
       c, femu_slice_from_bytes(presented.ptr + sizeof(k_bearer) - 1U, presented.len - (sizeof(k_bearer) - 1U)));
 }
 
+/* --- Strict Bucket Checks --- */
+
+/* Rust's `usize::from_str` on a 64-bit target: an optional `+`, then at least one decimal digit, within range. */
+static bool se_parse_usize(femu_slice_t s, uint64_t *out) {
+  if (s.len > 1U && s.ptr[0] == '+') s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
+  return femu_svc_parse_u64_strict(s, out);
+}
+
+enum { SE_SURFACE_NONE = 0, SE_SURFACE_FIREBASE, SE_SURFACE_JSON, SE_SURFACE_XML };
+
+/* Records the buckets a route names for `se_bucket_gate`. */
+static void se_gate(se_ctx_t *c, int surface, femu_slice_t bucket, femu_slice_t dst, bool writes) {
+  c->gate_surface = surface;
+  c->gate_bucket = bucket;
+  c->gate_dst = dst;
+  c->gate_writes = writes;
+}
+
+/* Cloud Storage's naming rules (reference `name::bucket_name_violation`): `true` when the name breaks one. */
+static bool se_gcs_bucket_name_invalid(femu_slice_t name) {
+  if (name.len < 3U || name.len > SE_MAX_BUCKET_NAME_LEN) return true;
+  for (size_t i = 0U; i < name.len; i++) {
+    uint8_t ch = name.ptr[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) return true;
+  }
+  uint8_t first = name.ptr[0], last = name.ptr[name.len - 1U];
+  if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) ||
+      !((last >= 'a' && last <= 'z') || (last >= '0' && last <= '9'))) {
+    return true;
+  }
+  /* Dot-separated components of 1 to 63 bytes; four components that each read as a `u8` look like an IP address. */
+  size_t start = 0U, parts = 0U;
+  bool all_u8 = true;
+  for (size_t i = 0U; i <= name.len; i++) {
+    if (i < name.len && name.ptr[i] != '.') continue;
+    size_t len = i - start;
+    if (len == 0U || len > 63U) return true;
+    uint64_t v = 0ULL;
+    if (!se_parse_usize(femu_slice_from_bytes(name.ptr + start, len), &v) || v > 255ULL) all_u8 = false;
+    parts++;
+    start = i + 1U;
+  }
+  if (name.len >= 4U && memcmp(name.ptr, "goog", 4U) == 0) return true;
+  for (size_t i = 0U; i + 6U <= name.len; i++) {
+    if (memcmp(name.ptr + i, "google", 6U) == 0) return true;
+  }
+  return parts == 4U && all_u8;
+}
+
+static bool se_first_key_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  (void)key;
+  (void)val;
+  *(bool *)ctx = true;
+  return false;
+}
+
+/* Reference `bucket_exists` as far as the C port's configuration reaches: a default bucket of the project, or a
+ * bucket the store holds an object in. (Declared targets, `storage.buckets`, public and trigger buckets are not read
+ * by the C configuration.) */
+static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
+  static const char k_appspot[] = ".appspot.com", k_app[] = ".firebasestorage.app";
+  const femu_slice_t p = c->project;
+  if (bucket.len == p.len + sizeof(k_appspot) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
+      memcmp(bucket.ptr + p.len, k_appspot, sizeof(k_appspot) - 1U) == 0) {
+    return true;
+  }
+  if (bucket.len == p.len + sizeof(k_app) - 1U && memcmp(bucket.ptr, p.ptr, p.len) == 0 &&
+      memcmp(bucket.ptr + p.len, k_app, sizeof(k_app) - 1U) == 0) {
+    return true;
+  }
+  femu_slice_t lo = se_fmt(c, "obj/%.*s/", (int)bucket.len, (const char *)bucket.ptr);
+  femu_slice_t hi = se_fmt(c, "obj/%.*s0", (int)bucket.len, (const char *)bucket.ptr);
+  bool any = false;
+  if (lo.len == 0U || hi.len == 0U) return true; /* Out of memory: refuse nothing on that account */
+  (void)femu_btree_range_scan(&c->svc->storage_store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, lo},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, hi}, false, 0U, 1U, se_first_key_cb, &any);
+  return any;
+}
+
+/* `bucket_refusal`: a name Cloud Storage never accepts, on each surface. */
+static bool se_invalid_bucket_answer(se_ctx_t *c, int surface, femu_slice_t bucket) {
+  if (surface == SE_SURFACE_FIREBASE) {
+    return se_prod_err(c, 404U,
+                       (const char *)se_fmt(c, "Not Found. Could not access bucket %.*s", (int)bucket.len,
+                                            (const char *)bucket.ptr).ptr);
+  }
+  if (surface == SE_SURFACE_JSON) {
+    return se_gcs_err(c, 400U, se_fmt(c, "Invalid bucket name: '%.*s'", (int)bucket.len, (const char *)bucket.ptr),
+                      "invalid");
+  }
+  return se_reply(c, 400U, "application/xml; charset=UTF-8",
+                  femu_slice_from_cstr("<?xml version='1.0' encoding='UTF-8'?><Error><Code>InvalidBucketName</Code>"
+                                       "<Message>The specified bucket is not valid.</Message></Error>"));
+}
+
+/* `missing_bucket_response`, with the HTML sentence of a JSON API media read. */
+static bool se_missing_bucket_answer(se_ctx_t *c, int surface) {
+  static const char k_msg[] = "The specified bucket does not exist.";
+  if (surface == SE_SURFACE_FIREBASE) return se_prod_err(c, 404U, "Not Found.");
+  if (surface == SE_SURFACE_JSON) {
+    if (c->shape.media) return se_html_text(c, 404U, femu_slice_from_cstr(k_msg));
+    return se_gcs_err(c, 404U, femu_slice_from_cstr(k_msg), "notFound");
+  }
+  return se_reply(c, 404U, "application/xml; charset=UTF-8",
+                  femu_slice_from_cstr("<?xml version='1.0' encoding='UTF-8'?><Error><Code>NoSuchBucket</Code>"
+                                       "<Message>The specified bucket does not exist.</Message></Error>"));
+}
+
+/* Strict: a bucket name Cloud Storage never accepts is refused unless such a bucket exists; under
+ * `undeclaredBuckets: "refuse"` a bucket that does not exist is production's 404; under "warn" a write to one is
+ * noted once it succeeded (reference `handle_request`). `false` after writing the refusal. */
+static bool se_bucket_gate(se_ctx_t *c) {
+  if (!c->strict || c->gate_surface == SE_SURFACE_NONE || c->gate_continuation) return true;
+  femu_slice_t named[2] = {c->gate_bucket, c->gate_dst};
+  size_t count = c->gate_dst.len > 0U ? 2U : 1U;
+  for (size_t i = 0U; i < count; i++) {
+    /* A name the store itself refuses is answered by the handlers as before. */
+    if (se_bucket_name_violation(named[i]) == NULL && se_gcs_bucket_name_invalid(named[i]) &&
+        !se_bucket_exists(c, named[i])) {
+      (void)se_invalid_bucket_answer(c, c->gate_surface, named[i]);
+      return false;
+    }
+  }
+  femu_undeclared_buckets_t mode = c->svc->profile.undeclared_buckets;
+  for (size_t i = 0U; i < count && mode == FEMU_UNDECLARED_BUCKETS_REFUSE; i++) {
+    if (se_bucket_name_violation(named[i]) == NULL && !se_bucket_exists(c, named[i])) {
+      (void)se_missing_bucket_answer(c, c->gate_surface);
+      return false;
+    }
+  }
+  femu_slice_t written = count == 2U ? c->gate_dst : c->gate_bucket;
+  if (mode == FEMU_UNDECLARED_BUCKETS_WARN && c->gate_writes && se_bucket_name_violation(written) == NULL &&
+      !se_bucket_exists(c, written)) {
+    c->note_bucket = written;
+  }
+  return true;
+}
+
+static void se_emit_note(femu_services_t *svc, femu_slice_t line) {
+  if (svc->on_storage_note != NULL) {
+    svc->on_storage_note(svc->storage_note_ctx, line);
+  } else {
+    (void)fprintf(stderr, "%.*s\n", (int)line.len, (const char *)line.ptr);
+  }
+}
+
+/* Emits the note for a bucket nothing declared, once per bucket, and past `NoticeLimit::LIMIT` buckets one line saying
+ * further notes are suppressed (reference `daemon.rs` storage_unknown_bucket_note, `notice_limit.rs`). */
+static void se_note_undeclared_bucket(se_ctx_t *c, femu_slice_t bucket) {
+  femu_services_t *svc = c->svc;
+  if (bucket.len == 0U || bucket.len >= FEMU_STORAGE_NOTED_BUCKET_CAP) return;
+  size_t kept = svc->storage_noted_count < FEMU_STORAGE_MAX_NOTED_BUCKETS ? svc->storage_noted_count
+                                                                          : FEMU_STORAGE_MAX_NOTED_BUCKETS;
+  for (size_t i = 0U; i < kept; i++) {
+    if (strlen(svc->storage_noted[i]) == bucket.len && memcmp(svc->storage_noted[i], bucket.ptr, bucket.len) == 0) {
+      return;
+    }
+  }
+  if (svc->storage_noted_count > FEMU_STORAGE_MAX_NOTED_BUCKETS) return;
+  if (svc->storage_noted_count == FEMU_STORAGE_MAX_NOTED_BUCKETS) {
+    svc->storage_noted_count++;
+    se_emit_note(svc, se_fmt(c, "note: storage: further undeclared-bucket notes are suppressed (%u buckets were reported)",
+                             (unsigned)FEMU_STORAGE_MAX_NOTED_BUCKETS));
+    return;
+  }
+  memcpy(svc->storage_noted[svc->storage_noted_count], bucket.ptr, bucket.len);
+  svc->storage_noted[svc->storage_noted_count][bucket.len] = '\0';
+  svc->storage_noted_count++;
+  femu_sbuf_t b;
+  femu_slice_t line;
+  femu_sbuf_init(&b, c->arena, 512U + bucket.len);
+  (void)femu_sbuf_puts(&b, "note: storage: an object was written to bucket \"");
+  (void)femu_sbuf_put(&b, bucket.ptr, bucket.len); /* The bucket alphabet needs no escaping in Rust's `{:?}` */
+  (void)femu_sbuf_puts(&b,
+                       "\", which is not a default bucket of the project, a firebase.json storage target, imported "
+                       "data or listed in storage.buckets. Production would answer 404 unless that bucket exists, so "
+                       "check the name; list it in storage.buckets to silence this note, or set "
+                       "storage.undeclaredBuckets to \"refuse\" to answer 404 for such a bucket as production does. "
+                       "Reported once per bucket.");
+  if (!femu_sbuf_finish_arena(&b, &line)) return;
+  se_emit_note(svc, line);
+}
+
 static bool se_principal(se_ctx_t *c, bool gcs) {
   /* App Check first: before the Auth credential, the rules and any mutation. The JSON API bypasses only with the
    * emulator's exact owner credential. */
@@ -4287,6 +4478,7 @@ static bool se_principal(se_ctx_t *c, bool gcs) {
                                         c->status, c->reason, c->ct, c->body)) {
     return false;
   }
+  if (!se_bucket_gate(c)) return false;
   if (gcs) {
     /* The official emulator serves the JSON API to the Admin SDK without credentials. */
     c->owner = true;
@@ -4737,12 +4929,6 @@ static void se_put_json_string_list(femu_sbuf_t *b, const se_listing_t *l, size_
     (void)femu_sbuf_put_json_str(b, l->entries[i]);
     emitted++;
   }
-}
-
-/* Rust's `usize::from_str` on a 64-bit target: an optional `+`, then at least one decimal digit, within range. */
-static bool se_parse_usize(femu_slice_t s, uint64_t *out) {
-  if (s.len > 1U && s.ptr[0] == '+') s = femu_slice_from_bytes(s.ptr + 1U, s.len - 1U);
-  return femu_svc_parse_u64_strict(s, out);
 }
 
 /* Whether a Firebase page token reads as the reference's lenient Base64 (`base64_decode`: both alphabets, stopping at
@@ -5876,6 +6062,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
     return se_plain_status(c, 501U);
   }
   if (se_is(method, "GET") && p->count >= 2U && p->rest_after_first.len > 0U) {
+    se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), false);
     if (!se_principal(c, true)) return true;
     return se_xml_style_get(c, p->seg[0], p->rest_after_first);
   }
@@ -5907,6 +6094,8 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
                     se_seg_is(p, base + 7U, "o") &&
                     (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"));
   if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && se_is(method, "GET"));
+  if (object_route) se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
+  if (copy_route) se_gate(c, SE_SURFACE_JSON, bucket, p->seg[base + 6U], true);
   if (!se_principal(c, true)) return true;
   if (object_route) return se_gcs_object(c, bucket, name, false);
   if (copy_route) {
@@ -5936,6 +6125,13 @@ static bool se_route(se_ctx_t *c) {
       femu_slice_t name = has_name ? p.seg[4] : femu_slice_from_cstr("");
       if (has_name ? (get || post || put || patch || del) : (get || post || put)) {
         se_shape(c, FEMU_ST_WIRE_FIREBASE, !has_name && get, has_name && get);
+        se_gate(c, SE_SURFACE_FIREBASE, bucket, femu_slice_from_cstr(""), post || put);
+        /* A resumable continuation belongs to a session whose start checked its bucket. */
+        femu_slice_t command = femu_slice_from_cstr(""), id = femu_slice_from_cstr(""), unused;
+        c->gate_continuation = (post || put) && se_hdr(c, "x-goog-upload-command", &command) &&
+                               !se_is(command, "start") && !se_q(c, "create_token", &unused) &&
+                               !se_q(c, "delete_token", &unused) && se_q(c, "upload_id", &id) &&
+                               find_upload_slot(c->svc, false, id, bucket) != NULL;
         if (!se_principal(c, false)) return true;
         femu_slice_t query_name = femu_slice_from_cstr("");
         if (has_name && !get && se_has_empty_path_segment(name)) return se_fb_empty_path_segment(c);
@@ -5970,6 +6166,7 @@ static bool se_route(se_ctx_t *c) {
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {
       se_shape(c, FEMU_ST_WIRE_GCS, true, false);
+      se_gate(c, SE_SURFACE_JSON, p.seg[base + 1U], femu_slice_from_cstr(""), false);
       if (!se_principal(c, true)) return true;
       if (!se_names_ok(c, p.seg[base + 1U], NULL)) return true;
       return se_gcs_list(c, p.seg[base + 1U]);
@@ -5980,12 +6177,17 @@ static bool se_route(se_ctx_t *c) {
   if (p.count == 7U && get && se_seg_is(&p, 0U, "download") && se_seg_is(&p, 1U, "storage") &&
       se_seg_is(&p, 2U, "v1") && se_seg_is(&p, 3U, "b") && se_seg_is(&p, 5U, "o")) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, true);
+    se_gate(c, SE_SURFACE_JSON, p.seg[4], femu_slice_from_cstr(""), false);
     if (!se_principal(c, true)) return true;
     return se_gcs_object(c, p.seg[4], p.seg[6], true);
   }
   if (p.count == 6U && (post || put || del) && se_seg_is(&p, 0U, "upload") && se_seg_is(&p, 1U, "storage") &&
       se_seg_is(&p, 2U, "v1") && se_seg_is(&p, 3U, "b") && se_seg_is(&p, 5U, "o")) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, false);
+    se_gate(c, SE_SURFACE_JSON, p.seg[4], femu_slice_from_cstr(""), post || put);
+    femu_slice_t id = femu_slice_from_cstr("");
+    c->gate_continuation =
+        (put || del) && se_q(c, "upload_id", &id) && find_upload_slot(c->svc, true, id, p.seg[4]) != NULL;
     if (!se_principal(c, true)) return true;
     if (!se_names_ok(c, p.seg[4], NULL)) return true;
     return se_gcs_upload(c, p.seg[4]);
@@ -6066,6 +6268,7 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   c.shape.origin = origin;
   c.shape.now_unix_seconds = (int64_t)(femu_i128_to_native(now) / (__int128)1000000000);
   (void)se_route(&c);
+  if (c.note_bucket.len > 0U && *out_status >= 200U && *out_status < 300U) se_note_undeclared_bucket(&c, c.note_bucket);
   if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
     femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
