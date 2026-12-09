@@ -176,6 +176,7 @@ dependencies = [
  "fireemu-core-events",
  "fireemu-core-firestore",
  "fireemu-core-functions",
+ "fireemu-core-pubsub",
  "fireemu-core-rules",
  "fireemu-core-session",
  "fireemu-core-storage",
@@ -303,6 +304,13 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-limits"
+version = "0.79.2"
+dependencies = [
+ "fireemu-core-types",
+]
+
+[[package]]
+name = "fireemu-core-pubsub"
 version = "0.79.2"
 dependencies = [
  "fireemu-core-types",

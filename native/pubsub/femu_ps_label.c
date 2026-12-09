@@ -115,7 +115,7 @@ bool femu_ps_label_validate(femu_slice_t key, femu_slice_t value, femu_ps_error_
       femu_ps_buf_str(&b, "\" at position ");
       femu_ps_buf_u64(&b, (uint64_t)position);
       femu_ps_buf_str(&b, " is not a non-uppercased letter (Unicode character class Ll or Lo), digit, hyphen, or "
-                          "underscore)).");
+                          "underscore).");
       return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &b);
     }
     at += step;

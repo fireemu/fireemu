@@ -992,7 +992,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_labels(void) {
                         "You have passed an invalid argument to the service (argument=Invalid labels: Invalid field "
                         "\"labels.env\"; value \"e\xcc\x81\" does not conform to regular expression "
                         "\"[\\p{Ll}\\p{Lo}\\p{N}_-]{0,63}\"; character \"\xcc\x81\" at position 1 is not a "
-                        "non-uppercased letter (Unicode character class Ll or Lo), digit, hyphen, or underscore))."));
+                        "non-uppercased letter (Unicode character class Ll or Lo), digit, hyphen, or underscore)."));
   CHECK(ps1_label_fails("env", "\xc3\xa9\xe4\xb8\xad" "A", NULL));
   femu_ps_error_t err;
   femu_ps_error_init(&err);
