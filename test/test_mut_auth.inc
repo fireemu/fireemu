@@ -32,7 +32,8 @@
   X(test_mut_auth_password_reset_email) \
   X(test_mut_auth_dispatch_answers) \
   X(test_mut_auth_update_delete_attribute) \
-  X(test_mut_auth_admin_sign_up_empty_password)
+  X(test_mut_auth_admin_sign_up_empty_password) \
+  X(test_mut_auth_valid_since_zero)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -2334,5 +2335,31 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_sign_up_empty_password(void) 
   CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"ep2\",\"email\":\"ep2@example.com\",\"password\":\"p\"}") ==
         200U);
   CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"ep3\"}") == 200U);
+  mauth_close(m);
+}
+
+/* The administrator's `validSince` as the number 0 leaves the account without the emulator's own `validSince`
+   (reference `update`: `clear_emulator_valid_since`, the number 0 being false to JavaScript), so an ID token
+   without `iat` is taken; as the string "0" it is copied over, and that token, issued at no time, is expired. */
+static FEMU_TEST_NOINLINE void test_mut_auth_valid_since_zero(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
+                  "{\"localId\":\"vs0\",\"email\":\"vs0@example.com\",\"password\":\"password123\"}") == 200U);
+  femu_slice_t p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"vs0\"}"),
+                              &m->arena, &p64) == FEMU_CRYPTO_OK);
+  static char body[1024];
+  snprintf(body, sizeof(body), "{\"idToken\":\"eyJhbGciOiJub25lIn0.%.*s.\"}", (int)p64.len, (const char *)p64.ptr);
+
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"vs0\",\"validSince\":\"0\"}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 400U);
+  CHECK(mauth_has(m, "TOKEN_EXPIRED"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"vs0\",\"validSince\":0}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 200U);
+  CHECK(mauth_has(m, "\"localId\":\"vs0\""));
+  /* Any other number copies it over again. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"vs0\",\"validSince\":1}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:lookup", body) == 400U);
+  CHECK(mauth_has(m, "TOKEN_EXPIRED"));
   mauth_close(m);
 }
