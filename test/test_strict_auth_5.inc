@@ -17,7 +17,9 @@
   X(test_strict_auth_5_temporary_proof) \
   X(test_strict_auth_5_legacy_token_issue) \
   X(test_strict_auth_5_legacy_token_edges) \
-  X(test_strict_auth_5_legacy_token_pict)
+  X(test_strict_auth_5_legacy_token_pict) \
+  X(test_strict_auth_5_legacy_token_routes) \
+  X(test_strict_auth_5_session_cookie_duration)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1150,4 +1152,121 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
     {LR_UPDATE, LT_UNSIGNED_COPY, true},
   };
   for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_legacy_row(&kRows[i]));
+}
+
+/* The other routes production was observed to honour the legacy token on (`LegacyTokens`, identity_toolkit.rs
+   1462-1471: a verification mail, a sign-up upgrade, phone linking; recording
+   auth-credential/id-token/without-return-secure-token): each answers a secure session, and none takes a legacy token
+   that names another audience. Linking an identity provider refuses it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_routes(void) {
+  static const char kTestNumbers[] = "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550105\":\"123456\"}}}}";
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kTestNumbers) == 200U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lr1\",\"email\":\"lr1@example.com\",\"password\":\"password123\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lr2\"}")));
+  const char *tok = sa5_legacy_sign_in(&e, "lr1@example.com");
+  const char *foreign = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+  /* An account without a credential, named by a legacy token of the same epoch (unsigned, as a custom sign-in's). */
+  const char *bare = sa4_retoken(&e, tok, "\"user_id\":\"lr1\"", "\"user_id\":\"lr2\"");
+
+  /* A verification mail. */
+  CHECK(sa2_refused_with(&e, sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", foreign)), "INVALID_ID_TOKEN"));
+  uint16_t st = sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", tok));
+  CHECK(st == 200U && sac_has(&e, "\"email\":\"lr1@example.com\""));
+
+  /* Phone linking: the number is the account's and the answer a secure session. */
+  const char *session = sa5_phone_session(&e, "+16505550105");
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, foreign)),
+                         "INVALID_ID_TOKEN"));
+  CHECK(sa5_lookup_lacks(&e, "lr1", "phoneNumber"));
+  st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, tok));
+  CHECK(st == 200U && sac_has(&e, "\"localId\":\"lr1\"") && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"isNewUser\":false"));
+  CHECK(sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+  CHECK(sa5_lookup_has(&e, "lr1", "\"phoneNumber\":\"+16505550105\""));
+
+  /* A sign-up upgrade: the account takes the address and password, and from the next second the legacy token is
+     before its `validSince`. */
+  sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"lr2@example.com\",\"password\":\"password123\"}", foreign)),
+                         "INVALID_ID_TOKEN"));
+  CHECK(sa5_lookup_lacks(&e, "lr2", "lr2@example.com"));
+  st = sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"lr2@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}", bare));
+  CHECK(st == 200U && sac_has(&e, "\"localId\":\"lr2\"") && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"email\":\"lr2@example.com\""));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "delete", sa5_fmt(&e, "{\"idToken\":\"%s\"}", bare)), "TOKEN_EXPIRED"));
+  CHECK(sa5_lookup_has(&e, "lr2", "\"email\":\"lr2@example.com\""));
+
+  /* Linking an identity provider takes an ID token only. */
+  st = sac_client(&e, "signInWithIdp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g1%%22%%7D\",\"requestUri\":\"http://localhost\"}", tok));
+  CHECK(st != 200U);
+  CHECK(sa5_lookup_lacks(&e, "lr1", "google.com"));
+  sac_close(&e);
+}
+
+/* `validDuration` of a session cookie under strict (`create_session_cookie` 12559-12586; recording
+   auth-credential/session-cookie/durations): an int64 decoded with the request, whose refusal is the proto decoder's
+   and comes before the token is read; omitted it is two weeks, and any decoded value, zero included, must lie in
+   300..=1209600. The emulator profile keeps `Number(v) || two weeks`. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_cookie_duration(void) {
+  static const char kCookie[] = "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie";
+  static const struct {
+    const char *value;   /* the JSON of `validDuration` */
+    const char *shown;   /* how the decoder's refusal shows it (JSON-escaped); NULL: decoded */
+    bool in_bounds;
+  } kCases[] = {
+      {"\"300\"", NULL, true},      {"300", NULL, true},          {"\"1209600\"", NULL, true},  {"1209600", NULL, true},
+      {"\"+300\"", NULL, true},     {"299", NULL, false},         {"\"299\"", NULL, false},     {"1209601", NULL, false},
+      {"0", NULL, false},           {"\"0\"", NULL, false},       {"-300", NULL, false},        {"\"-300\"", NULL, false},
+      {"9223372036854775807", NULL, false},
+      {"3600.5", "3600.5", false},  {"\"3600.5\"", "\\\"3600.5\\\"", false},
+      {"\"an hour\"", "\\\"an hour\\\"", false},                  {"\"\"", "\\\"\\\"", false},
+      {"\" 300\"", "\\\" 300\\\"", false},                        {"true", "true", false},
+      {"[300]", "[300]", false},    {"{}", "{}", false},          {"\"9223372036854775808\"", "\\\"9223372036854775808\\\"", false},
+      {"\"0x12c\"", "\\\"0x12c\\\"", false}};
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    const char *tok = sa5_account(&e, "sc1", "sc1@example.com");
+    for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+      uint16_t st = sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":%s}", tok, kCases[i].value));
+      if (kCases[i].shown != NULL) {
+        const char *message = sa5_fmt(&e, "Invalid value at 'valid_duration' (TYPE_INT64), %s", kCases[i].shown);
+        CHECK(st == 400U && sac_body_is(&e, sa5_fmt(&e,
+            "{\"error\":{\"code\":400,\"message\":\"%s\",\"errors\":[{\"message\":\"%s\",\"reason\":\"invalid\"}],\"status\":\"INVALID_ARGUMENT\","
+            "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"valid_duration\","
+            "\"description\":\"%s\"}]}]}}", message, message, message)));
+        /* Before the token: the same answer without one. */
+        st = sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"validDuration\":%s}", kCases[i].value));
+        CHECK(st == 400U && sac_has(&e, "valid_duration"));
+      } else if (kCases[i].in_bounds) {
+        CHECK(st == 200U && sac_has(&e, "\"sessionCookie\":\""));
+      } else {
+        CHECK(sa2_refused_with(&e, st, "INVALID_DURATION"));
+        /* After the token's presence: without one the token is what is missing. */
+        CHECK(sa2_refused_with(&e, sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"validDuration\":%s}", kCases[i].value)), "MISSING_ID_TOKEN"));
+      }
+    }
+    /* Omitted or null: two weeks. */
+    sa2_at(&e, 1700007000LL, 0U);
+    tok = sa5_account(&e, "sc2", "sc2@example.com");
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":null}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"301\"}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1700007301"));
+    sac_close(&e);
+  }
+  /* The emulator profile: zero and text that is no number are two weeks, a fraction is cut. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa2_at(&e, 1700007000LL, 0U);
+  const char *tok = sa5_account(&e, "sc1", "sc1@example.com");
+  static const char *const kLenient[][2] = {{"0", "\"exp\":1701216600"}, {"\"an hour\"", "\"exp\":1701216600"}, {"3600.5", "\"exp\":1700010600"}};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":%s}", tok, kLenient[i][0])) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), kLenient[i][1]));
+  }
+  sac_close(&e);
 }

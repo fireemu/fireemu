@@ -2254,8 +2254,10 @@ static bool auth_claim_i64(const femu_json_val_t *claims, const char *name, int6
  * What production answers a password or custom-token sign-in that does not ask for a secure token, under strict: two
  * weeks, Identity Toolkit's own issuer, no `sub`, `auth_time` or `firebase` block, and no refresh session. It is a
  * second kind of credential, so:
- *  - only `auth_verify_account_token` reads it (account lookup, update, delete and the second-factor enrollment
- *    session); every other verifier accepts the Secure Token issuer alone and so refuses it;
+ *  - only `auth_verify_account_token` reads it, on the routes production was observed to honour it on (account
+ *    lookup, update and delete, a verification mail, a sign-up upgrade, phone linking and the second-factor
+ *    enrollment session; `LegacyTokens`, identity_toolkit.rs 1462-1471); every other verifier accepts the Secure
+ *    Token issuer alone and so refuses it;
  *  - a store honours it only once it has issued one (`legacy/issued`, `legacy_tokens_issued`), which a reset and a
  *    restore undo with the store; the emulator profile never issues one;
  *  - a tenant honours none, and the project none that names a tenant (the reference checks the store's tenant only;
@@ -4781,7 +4783,25 @@ static bool auth_create_session_cookie(const femu_services_t *svc,
                                        const char **out_reason,
                                        const char **out_content_type,
                                        femu_slice_t *out_body) {
-  int64_t lifetime = auth_session_cookie_duration(femu_json_object_get(jb, femu_slice_from_cstr("validDuration")));
+  const femu_json_val_t *jduration = femu_json_object_get(jb, femu_slice_from_cstr("validDuration"));
+  int64_t lifetime = 0;
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && jduration != NULL && jduration->kind != FEMU_JSON_NULL) {
+    /* Strict: an int64 decoded with the request (text or a whole number), refused as the proto decoder refuses
+     * it before the token is read; zero is a value like any other (`create_session_cookie` 12559-12578). */
+    if ((jduration->kind != FEMU_JSON_STRING && jduration->kind != FEMU_JSON_INT64) || !auth_query_i64(jduration, 0, &lifetime)) {
+      femu_slice_t shown;
+      femu_sbuf_t msg;
+      if (femu_json_write(jduration, arena, &shown) != FEMU_JSON_OK) return auth_reply_oom(arena, AUTH_OUT);
+      femu_sbuf_init(&msg, arena, 64U + shown.len);
+      (void)femu_sbuf_puts(&msg, "Invalid value at 'valid_duration' (TYPE_INT64), ");
+      (void)femu_sbuf_put(&msg, shown.ptr, shown.len);
+      femu_slice_t message;
+      if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_reply_proto_field_error(arena, femu_slice_from_cstr("valid_duration"), message, AUTH_OUT);
+    }
+  } else {
+    lifetime = auth_session_cookie_duration(jduration);
+  }
   const femu_json_val_t *jtok = femu_json_object_get(jb, femu_slice_from_cstr("idToken"));
   const char *refusal = NULL;
   femu_slice_t uid;
@@ -7703,7 +7723,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_slice_t up_uid;
       const char *terr = "INVALID_ID_TOKEN";
       if (jtok->kind != FEMU_JSON_STRING ||
-          !verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &up_uid, &terr)) {
+          !auth_verify_account_token(svc, eff_proj, jtok->u.str_val, now, arena, &up_uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       bool found = false;
@@ -9007,7 +9027,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
        * `send_oob_code`: `str_field(body, "idToken").is_some()`). */
       if (jtok != NULL && jtok->kind == FEMU_JSON_STRING) {
         const char *terr = "INVALID_ID_TOKEN";
-        if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &target_uid, &terr)) {
+        if (!auth_verify_account_token(svc, eff_proj, jtok->u.str_val, now, arena, &target_uid, &terr)) {
           return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
         }
       } else if (admin_bypass) {
@@ -9651,7 +9671,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (has_tok) {
       femu_slice_t sess_uid;
       const char *terr = "INVALID_ID_TOKEN";
-      if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
+      if (!auth_verify_account_token(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t ex_puid;
@@ -9750,7 +9770,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (has_tok) {
           femu_slice_t sess_uid2;
           const char *terr2 = "INVALID_ID_TOKEN";
-          if (!verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid2, &terr2) ||
+          if (!auth_verify_account_token(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid2, &terr2) ||
               !femu_slice_eq(sess_uid2, urec.uid)) {
             return auth_reply_invalid(arena, terr2, out_status, out_reason, out_content_type, out_body);
           }
