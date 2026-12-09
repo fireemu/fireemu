@@ -15,3 +15,4 @@ test_strict_auth_2_config_edges
 test_strict_auth_2_profile_claims
 test_strict_auth_2_blocking_499
 test_strict_auth_2_caller_routes
+test_strict_auth_2_session_key_wiped

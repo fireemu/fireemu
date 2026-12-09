@@ -20,7 +20,8 @@
   X(test_strict_auth_2_config_edges)      \
   X(test_strict_auth_2_profile_claims)    \
   X(test_strict_auth_2_blocking_499)      \
-  X(test_strict_auth_2_caller_routes)
+  X(test_strict_auth_2_caller_routes)     \
+  X(test_strict_auth_2_session_key_wiped)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -1572,4 +1573,21 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_caller_routes(void) {
   snprintf(body, sizeof(body), "{\"idToken\":\"%s\",\"email\":\"up@example.com\",\"password\":\"Strong1!x\"}", anon);
   CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL, body) == 200U);
   sac_close(&e);
+}
+
+/* The session signing key (`auth.idTokenSigning: session-rsa`) does not outlive the services: destroying them clears
+ * every byte of the private key and marks it absent, so a later dump of the freed state holds no key material. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_session_key_wiped(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  e.svc.profile.id_token_signing_session_rsa = true;
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"returnSecureToken\":true}") == 200U);
+  CHECK(e.svc.auth_session_key_ready);
+  static const femu_rsa2048_key_t kZero;
+  CHECK(memcmp(&e.svc.auth_session_key, &kZero, sizeof(kZero)) != 0);
+  sac_close(&e);
+  CHECK(!e.svc.auth_session_key_ready);
+  CHECK(memcmp(&e.svc.auth_session_key, &kZero, sizeof(kZero)) == 0);
+  CHECK(e.svc.auth_session_kid[0] == '\0');
 }

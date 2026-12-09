@@ -459,6 +459,10 @@ void femu_services_destroy(femu_services_t *svc) {
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
   femu_fs_admin_destroy(svc->fs_admin);
   svc->fs_admin = NULL;
+  /* The session signing key is a secret: clear it with the non-elidable wipe rather than leaving it in freed state. */
+  femu_rsa2048_wipe(&svc->auth_session_key);
+  svc->auth_session_key_ready = false;
+  memset(svc->auth_session_kid, 0, sizeof(svc->auth_session_kid));
 }
 
 static int find_svc_snap_slot(const femu_services_t *svc, femu_slice_t name) {
