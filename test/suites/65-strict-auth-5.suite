@@ -4,3 +4,4 @@ test_strict_auth_5_link_provider
 test_strict_auth_5_profile_values
 test_strict_auth_5_query_sorted
 test_strict_auth_5_batch_get
+test_strict_auth_5_admin_without_credential

@@ -6538,6 +6538,15 @@ static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
   return false;
 }
 
+/* Whether the path is under a project of Identity Toolkit (`routes.rs`: every `Pattern::Project`, `Tenant`,
+ * `ProjectResource` and `TenantResource` route there is of the Admin class). */
+static bool auth_is_project_route(const femu_rest_path_t *rp) {
+  const femu_slice_t *s = rp->segments;
+  return rp->segment_count >= 4U && femu_slice_eq(s[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+         (femu_slice_eq(s[1], femu_slice_from_cstr("v1")) || femu_slice_eq(s[1], femu_slice_from_cstr("v2"))) &&
+         femu_slice_eq(s[2], femu_slice_from_cstr("projects"));
+}
+
 /* The API key a request names (`query_selectors_reading`: `key` or `apiKey`, once, with a value); none when it names
  * none, or names one in a way production refuses. */
 static bool auth_request_api_key(const femu_qparams_t *qp, femu_slice_t *out_key) {
@@ -6647,6 +6656,28 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   if (svc->profile.kind == FEMU_PROFILE_STRICT && !has_key && !auth_header_present(req, "authorization") &&
       auth_is_end_user_route(rp)) {
     return auth_reply_unregistered(arena, strcmp(service, "securetoken.googleapis.com") != 0, AUTH_OUT);
+  }
+  /* An administrative route without an `Authorization` header answers by what the request still carries
+   * (`caller_identity_check` 5418-5465, `admin_request_guard` 1735-1752): session management refuses a key in
+   * place of a credential in its own words, elsewhere a key names a caller that cannot address a project, and
+   * nothing at all is an unregistered caller. */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && !auth_header_present(req, "authorization") && auth_is_project_route(rp)) {
+    if (!has_key) return auth_reply_unregistered(arena, true, AUTH_OUT);
+    if (rp->segment_count == 4U && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("createSessionCookie"))) {
+      *out_status = 401U;
+      *out_reason = "Unauthorized";
+      *out_content_type = "application/json";
+      *out_body = femu_slice_from_cstr(
+          "{\"error\":{\"code\":401,\"message\":\"API keys are not supported by this API. Expected OAuth2 access token or "
+          "other authentication credentials that assert a principal. See https://cloud.google.com/docs/authentication\","
+          "\"errors\":[{\"message\":\"Login Required.\",\"domain\":\"global\",\"reason\":\"required\",\"location\":"
+          "\"Authorization\",\"locationType\":\"header\"}],\"status\":\"UNAUTHENTICATED\",\"details\":[{\"@type\":"
+          "\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"CREDENTIALS_MISSING\",\"domain\":\"googleapis.com\","
+          "\"metadata\":{\"method\":\"google.cloud.identitytoolkit.v1.SessionManagementService.CreateSessionCookie\","
+          "\"service\":\"identitytoolkit.googleapis.com\"}}]}}");
+      return true;
+    }
+    return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.", AUTH_OUT);
   }
   if (!has_key || svc->profile.auth_api_key_count == 0U) return false;
   for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {

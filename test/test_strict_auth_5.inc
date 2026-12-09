@@ -11,7 +11,8 @@
   X(test_strict_auth_5_link_provider) \
   X(test_strict_auth_5_profile_values) \
   X(test_strict_auth_5_query_sorted) \
-  X(test_strict_auth_5_batch_get)
+  X(test_strict_auth_5_batch_get) \
+  X(test_strict_auth_5_admin_without_credential)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -551,4 +552,70 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(!sac_has(&e, "g1@example.com"));
     sac_close(&e);
   }
+}
+
+/* An administrative route without an `Authorization` header under strict (`caller_identity_check` 5418-5465,
+   `admin_request_guard` 1735-1752, `session_management_credentials_missing` 1666-1691; recording
+   auth-account/privilege/credentials, auth-credential/session-cookie/sessions#client-api-key): an API key names a
+   caller but cannot address a project, no key at all is an unregistered caller, and session management has its own
+   refusal of a key. Nothing is read or written either way. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_admin_without_credential(void) {
+  static const char kNoProject[] =
+      "{\"error\":{\"code\":400,\"message\":\"INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.\","
+      "\"errors\":[{\"message\":\"INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.\","
+      "\"domain\":\"global\",\"reason\":\"invalid\"}]}}";
+  static const char kUnregistered[] =
+      "{\"error\":{\"code\":403,\"message\":\"Method doesn't allow unregistered callers (callers without established identity). "
+      "Please use API Key or other form of API consumer identity to call this API.\",\"errors\":[{\"message\":\"Method doesn't allow "
+      "unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to "
+      "call this API.\",\"domain\":\"global\",\"reason\":\"forbidden\"}],\"status\":\"PERMISSION_DENIED\"}}";
+  static const char *const kPosts[] = {
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete",
+      "/identitytoolkit.googleapis.com/v1/projects/other/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/tenants/t1/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v2/projects/p1/tenants"};
+  static const char kBody[] = "{\"localId\":\"w1\",\"email\":\"taken@example.com\",\"force\":true,\"localIds\":[\"w1\"],\"users\":[{\"localId\":\"w2\"}]}";
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"w1\",\"email\":\"w1@example.com\"}")));
+    for (size_t i = 0U; i < sizeof(kPosts) / sizeof(kPosts[0]); i++) {
+      CHECK(sac_req(&e, "POST", kPosts[i], "key=fake-api-key", NULL, kBody) == 400U && sac_body_is(&e, kNoProject));
+      CHECK(sac_req(&e, "POST", kPosts[i], "", NULL, kBody) == 403U && sac_body_is(&e, kUnregistered));
+    }
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "key=fake-api-key", NULL, "") == 400U &&
+          sac_body_is(&e, kNoProject));
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", NULL, "") == 403U &&
+          sac_body_is(&e, kUnregistered));
+    /* Session management names the credential it wanted. */
+    uint16_t st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", "key=fake-api-key", NULL,
+                          "{\"idToken\":\"x\",\"validDuration\":\"300\"}");
+    CHECK(st == 401U && sac_body_is(&e,
+        "{\"error\":{\"code\":401,\"message\":\"API keys are not supported by this API. Expected OAuth2 access token or other "
+        "authentication credentials that assert a principal. See https://cloud.google.com/docs/authentication\","
+        "\"errors\":[{\"message\":\"Login Required.\",\"domain\":\"global\",\"reason\":\"required\",\"location\":\"Authorization\","
+        "\"locationType\":\"header\"}],\"status\":\"UNAUTHENTICATED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+        "\"reason\":\"CREDENTIALS_MISSING\",\"domain\":\"googleapis.com\",\"metadata\":{\"method\":"
+        "\"google.cloud.identitytoolkit.v1.SessionManagementService.CreateSessionCookie\",\"service\":\"identitytoolkit.googleapis.com\"}}]}}"));
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", "", NULL, "{}") == 403U &&
+          sac_body_is(&e, kUnregistered));
+    /* The account is as it was, and no other was made. */
+    CHECK(sa5_lookup_has(&e, "w1", "\"email\":\"w1@example.com\""));
+    CHECK(sa5_lookup_lacks(&e, "w2", "\"localId\""));
+    /* A client route keeps its own judgement, and the owner's credential still works. */
+    CHECK(sac_client(&e, "signUp", "{\"email\":\"w3@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+    sac_close(&e);
+  }
+  /* The emulator profile keeps its refusal. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  uint16_t st = sac_req(&e, "POST", kPosts[1], "key=fake-api-key", NULL, kBody);
+  CHECK(st != 200U && !sac_has(&e, "target_project_id") && !sac_has(&e, "unregistered callers"));
+  sac_close(&e);
 }
