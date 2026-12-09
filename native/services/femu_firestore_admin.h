@@ -102,6 +102,21 @@ bool femu_fs_admin_http1(femu_services_t *svc,
                          femu_slice_t *out_body,
                          bool *out_mutated);
 
+/* Serves the gRPC `google.firestore.admin.v1.FirestoreAdmin` and `google.longrunning.Operations` method `path`
+ * (`/<service>/<method>`) through `femu_fs_admin_http1`; `false` for another service. The outputs are those of
+ * `femu_services_dispatch_grpc_framed` (`out_framed` is `malloc`ed; `out_message` lives in `arena`). */
+bool femu_fs_admin_grpc(femu_services_t *svc,
+                        femu_slice_t path,
+                        femu_slice_t authorization,
+                        femu_slice_t pb,
+                        femu_i128_t now,
+                        femu_arena_t *arena,
+                        uint32_t *out_status,
+                        const char **out_message,
+                        uint8_t **out_framed,
+                        size_t *out_framed_len,
+                        bool *out_mutated);
+
 /* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured
  * indexes of `database` in every project (reference `control.rs` `parse_indexes_with_notes`, emulator checks: the
  * shape the reference refuses under either profile). `false` with `err` set. A later load for the same database

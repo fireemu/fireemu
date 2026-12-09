@@ -14,6 +14,7 @@
   X(test_strict_firestore_3_explain_query) \
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
+  X(test_strict_firestore_3_grpc_admin) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
   X(test_strict_firestore_3_pict_index_gate)
@@ -827,6 +828,251 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
   sn = sf3_pb_query(sq, "g", 1U, "n");
   CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, &out) == 0U);
   CHECK(sf3_frames(out) == 3U);
+  sf_close(&c);
+}
+
+/* A gRPC Admin call (`/<service>/<rpc>`) with `bearer`; `out` receives the message (the frame's payload). */
+static uint32_t sf3_admin_grpc(sf_ctx_t *c, const char *service, const char *rpc, const char *bearer, const uint8_t *pb,
+                               size_t n, const char **msg, femu_slice_t *out) {
+  char path[160], auth[256] = {0};
+  snprintf(path, sizeof(path), "/%s/%s", service, rpc);
+  if (bearer != NULL) snprintf(auth, sizeof(auth), "Bearer %s", bearer);
+  uint32_t st = 99U;
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  bool mutated = false;
+  CHECK(femu_fs_admin_grpc(&c->svc, femu_slice_from_cstr(path), femu_slice_from_cstr(auth), femu_slice_from_bytes(pb, n),
+                           c->now, &c->arena, &st, msg, &framed, &flen, &mutated));
+  if (out != NULL) {
+    *out = femu_slice_from_bytes(NULL, 0U);
+    if (st == 0U) {
+      CHECK(flen >= 5U && framed[0] == 0U);
+      size_t len = ((size_t)framed[1] << 24) | ((size_t)framed[2] << 16) | ((size_t)framed[3] << 8) | framed[4];
+      CHECK(len + 5U == flen);
+      uint8_t *copy = (uint8_t *)femu_arena_alloc(&c->arena, len + 1U);
+      CHECK(copy != NULL);
+      if (len > 0U) memcpy(copy, framed + 5U, len);
+      *out = femu_slice_from_bytes(copy, len);
+    }
+  }
+  free(framed);
+  return st;
+}
+
+/* The bytes of the length-delimited field `no` of `msg` (its first occurrence), or an empty slice with `ptr` NULL. */
+static femu_slice_t sf3_pb_get(femu_slice_t msg, uint32_t no) {
+  uint32_t pos = 0U, lim = (uint32_t)msg.len;
+  uint8_t *buf = (uint8_t *)(uintptr_t)msg.ptr;
+  while (pos < lim) {
+    uint32_t fno = 0U, next = 0U;
+    uint8_t wt = 0U;
+    if (FemuPbWire_pb_read_tag(buf, lim, pos, lim, &fno, &wt, &next) != 0U) break;
+    if (wt == 2U) {
+      uint32_t s = 0U, e = 0U;
+      if (FemuPbWire_pb_read_len_delim(buf, lim, next, lim, &s, &e) != 0U) break;
+      if (fno == no) return femu_slice_from_bytes(msg.ptr + s, (size_t)(e - s));
+      pos = e;
+    } else {
+      uint32_t e = 0U;
+      if (FemuPbWire_pb_skip_payload(buf, lim, wt, next, lim, &e) != 0U) break;
+      pos = e;
+    }
+  }
+  return femu_slice_from_bytes(NULL, 0U);
+}
+
+static bool sf3_slice_is(femu_slice_t s, const char *text) {
+  return s.ptr != NULL && femu_slice_eq(s, femu_slice_from_cstr(text));
+}
+
+/* The REST error message of `body` (`{"error":{"message":...}}`). */
+static bool sf3_rest_message(sf_ctx_t *c, femu_slice_t body, char *out, size_t cap) {
+  return sf2_json_str(body, "error", "message", &c->arena, out, cap);
+}
+
+#define SF3_ADMIN "google.firestore.admin.v1.FirestoreAdmin"
+#define SF3_LRO "google.longrunning.Operations"
+
+/* Reference `admin/grpc.rs`: each Admin method is answered by the REST core, the request rendered as its REST request
+ * and the JSON answer read back into the protobuf message; a name of another kind is refused before routing; the
+ * managed infrastructure is UNIMPLEMENTED; a REST refusal keeps its code and text. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  uint8_t req[1024], db[256];
+  const char *msg = NULL;
+  femu_slice_t out, rb;
+  char text[512];
+  /* CreateDatabase (`1: parent, 2: database { 9: location_id, 10: type }, 3: database_id`). */
+  size_t dn = fsc_pb_str(db, 0U, 9U, "us-central1");
+  dn += m5_pb_varint_field(db + dn, 10U, 1U);
+  size_t n = fsc_pb_str(req, 0U, 1U, "projects/p1");
+  n = fsc_pb_bytes(req, n, 2U, db, dn);
+  n = fsc_pb_str(req, n, 3U, "grpc-a");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "CreateDatabase", "owner", req, n, &msg, &out) == 0U);
+  /* `Operation { 1: name, 2: metadata Any, 3: done, 5: response Any { Database } }` */
+  CHECK(sf3_starts((const char *)sf3_pb_get(out, 1U).ptr, "projects/p1/databases/grpc-a/operations/"));
+  CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(out, 2U), 1U),
+                     "type.googleapis.com/google.firestore.admin.v1.CreateDatabaseMetadata"));
+  femu_slice_t any = sf3_pb_get(out, 5U);
+  CHECK(sf3_slice_is(sf3_pb_get(any, 1U), "type.googleapis.com/google.firestore.admin.v1.Database"));
+  femu_slice_t created = sf3_pb_get(any, 2U);
+  CHECK(sf3_slice_is(sf3_pb_get(created, 1U), "projects/p1/databases/grpc-a"));
+  CHECK(sf3_slice_is(sf3_pb_get(created, 9U), "us-central1"));
+  CHECK(sf3_find(out, "\x18\x01") != SIZE_MAX); /* done */
+  /* The REST core sees the same database. */
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/grpc-a", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"type\":\"FIRESTORE_NATIVE\"") && fsc_has(rb, "\"locationId\":\"us-central1\""));
+  /* GetDatabase: the timestamps, enums and the etag as protobuf. */
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, &out) == 0U);
+  CHECK(sf3_slice_is(sf3_pb_get(out, 1U), "projects/p1/databases/grpc-a"));
+  CHECK(sf3_pb_get(out, 5U).ptr != NULL);                     /* create_time */
+  CHECK(sf2_json_str(rb, NULL, "etag", &c.arena, text, sizeof(text)) && sf3_slice_is(sf3_pb_get(out, 99U), text));
+  CHECK(sf3_find(out, "\x50\x01") != SIZE_MAX);               /* 10: type FIRESTORE_NATIVE */
+  CHECK(sf3_find(out, "\x78\x02") != SIZE_MAX);               /* 15: concurrency_mode PESSIMISTIC */
+  /* The REST refusals, with their codes and texts. */
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-z");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 5U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/grpc-z", NULL, "owner", NULL, &rb) == 404U);
+  CHECK(sf3_rest_message(&c, rb, text, sizeof(text)) && msg != NULL && strcmp(msg, text) == 0);
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1");
+  n = fsc_pb_bytes(req, n, 2U, db, dn);
+  n = fsc_pb_str(req, n, 3U, "Bad_Id");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "CreateDatabase", "owner", req, n, &msg, NULL) == 3U);
+  CHECK(msg != NULL && strcmp(msg, "database_id should be 4-63 characters, and valid characters are /[a-z][0-9]-/") == 0);
+  /* Without the owner's credentials: REST's refusal. */
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", NULL, req, n, &msg, NULL) == 7U);
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", sf_user(&c, "alice"), req, n, &msg, NULL) == 7U);
+  /* A name of another kind never reaches another route. */
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetIndex", "owner", req, n, &msg, NULL) == 3U);
+  CHECK(msg != NULL && strcmp(msg, "\"projects/p1/databases/grpc-a\" is not a valid index name.") == 0);
+  CHECK(sf3_admin_grpc(&c, SF3_LRO, "GetOperation", "owner", req, n, &msg, NULL) == 3U);
+  static const char *const k_bad_names[] = {"", "projects/p1/databases/", "projects//databases/x", "projects/p1/dbs/x",
+                                            "projects/p1/databases/x/y", "projects/p1/databases/a\x01" "b",
+                                            "projects/p1/databases/a\x7f" "b", "projects/p1/databases/a\xc2\x85" "b",
+                                            "projects/p1/databases/\xff"};
+  for (size_t i = 0U; i < sizeof(k_bad_names) / sizeof(k_bad_names[0]); i++) {
+    n = fsc_pb_str(req, 0U, 1U, k_bad_names[i]);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 3U);
+    CHECK(sf3_starts(msg, i < 8U ? "\"" : "The name") && strstr(msg, " is not a valid database name.") != NULL);
+  }
+  /* An id with a route's characters is passed encoded (`routing_safe`): it names no other route. */
+  static const char *const k_routing[] = {"projects/p1/databases/grpc-a:exportDocuments", "projects/p1/databases/a?b=c",
+                                          "projects/p1/databases/a#b", "projects/p1/databases/a%2Fb",
+                                          "projects/p1/databases/a\\b", "projects/p1/databases/a b"};
+  for (size_t i = 0U; i < sizeof(k_routing) / sizeof(k_routing[0]); i++) {
+    n = fsc_pb_str(req, 0U, 1U, k_routing[i]);
+    uint32_t st = sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL);
+    CHECK(st == 3U || st == 5U);
+  }
+  /* A NUL byte in a name is a control character. */
+  {
+    static const char k_nul[] = "projects/p1/databases/a\0b";
+    n = fsc_pb_bytes(req, 0U, 1U, k_nul, sizeof(k_nul) - 1U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 3U);
+  }
+  /* An oversized id: REST's own check answers it. */
+  {
+    char longname[1200];
+    int ln = snprintf(longname, sizeof(longname), "projects/p1/databases/");
+    memset(longname + ln, 'a', 900U);
+    longname[ln + 900] = '\0';
+    static uint8_t big[1300];
+    size_t bn = 0U;
+    big[bn++] = 0x0aU;
+    size_t len = strlen(longname);
+    big[bn++] = (uint8_t)(0x80U | (len & 0x7FU));
+    big[bn++] = (uint8_t)(len >> 7);
+    memcpy(big + bn, longname, len);
+    bn += len;
+    uint32_t st = sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", big, bn, &msg, NULL);
+    CHECK(st == 3U || st == 5U);
+  }
+  /* Malformed protobuf, and a name of the wrong wire type. */
+  {
+    static const uint8_t k_trunc[] = {0x0aU, 0x10U, 'p'};
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_trunc, sizeof(k_trunc), &msg, NULL) == 3U);
+    static const uint8_t k_varint_name[] = {0x08U, 0x01U};
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_varint_name, sizeof(k_varint_name), &msg, NULL) == 3U);
+  }
+  /* The managed infrastructure and WaitOperation are not served; another service is not this route's. */
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetBackup", "owner", req, 0U, &msg, NULL) == 12U);
+  CHECK(sf3_admin_grpc(&c, SF3_LRO, "WaitOperation", "owner", req, 0U, &msg, NULL) == 12U);
+  {
+    uint32_t st = 99U;
+    uint8_t *framed = NULL;
+    size_t flen = 0U;
+    CHECK(!femu_fs_admin_grpc(&c.svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/GetDocument"),
+                              femu_slice_from_cstr(""), femu_slice_from_bytes(req, 0U), c.now, &c.arena, &st, &msg,
+                              &framed, &flen, NULL));
+    CHECK(!femu_fs_admin_grpc(&c.svc, femu_slice_from_cstr("GetDatabase"), femu_slice_from_cstr(""),
+                              femu_slice_from_bytes(req, 0U), c.now, &c.arena, &st, &msg, &framed, &flen, NULL));
+    CHECK(st == 99U && framed == NULL);
+  }
+  /* ListDatabases: (default) and grpc-a. */
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "ListDatabases", "owner", req, n, &msg, &out) == 0U);
+  CHECK(sf3_find(out, "projects/p1/databases/(default)") != SIZE_MAX && sf3_find(out, "projects/p1/databases/grpc-a") != SIZE_MAX);
+  /* UpdateDatabase (`1: database, 2: update_mask { 1: paths }`): the mask's paths camel-cased. */
+  {
+    uint8_t dbu[128], mask[64];
+    size_t un = fsc_pb_str(dbu, 0U, 1U, "projects/p1/databases/grpc-a");
+    un += m5_pb_varint_field(dbu + un, 22U, 2U); /* DELETE_PROTECTION_ENABLED */
+    size_t mn = fsc_pb_str(mask, 0U, 1U, "delete_protection_state");
+    n = fsc_pb_bytes(req, 0U, 1U, dbu, un);
+    n = fsc_pb_bytes(req, n, 2U, mask, mn);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "UpdateDatabase", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/grpc-a", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\""));
+  }
+  /* CreateIndex, then GetIndex, ListIndexes and the operations. */
+  {
+    uint8_t index[256], f1[64], f2[64];
+    size_t a = fsc_pb_str(f1, 0U, 1U, "a");
+    a += m5_pb_varint_field(f1 + a, 2U, 1U);
+    size_t b = fsc_pb_str(f2, 0U, 1U, "b");
+    b += m5_pb_varint_field(f2 + b, 2U, 2U);
+    size_t in = m5_pb_varint_field(index, 2U, 1U); /* COLLECTION */
+    in = fsc_pb_bytes(index, in, 3U, f1, a);
+    in = fsc_pb_bytes(index, in, 3U, f2, b);
+    n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a/collectionGroups/items");
+    n = fsc_pb_bytes(req, n, 2U, index, in);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "CreateIndex", "owner", req, n, &msg, &out) == 0U);
+    femu_slice_t meta = sf3_pb_get(sf3_pb_get(out, 2U), 2U); /* IndexOperationMetadata */
+    femu_slice_t index_name = sf3_pb_get(meta, 3U);
+    CHECK(sf3_starts((const char *)index_name.ptr, "projects/p1/databases/grpc-a/collectionGroups/items/indexes/"));
+    char iname[256];
+    snprintf(iname, sizeof(iname), "%.*s", (int)index_name.len, (const char *)index_name.ptr);
+    n = fsc_pb_str(req, 0U, 1U, iname);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetIndex", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_slice_is(sf3_pb_get(out, 1U), iname));
+    femu_slice_t first = sf3_pb_get(out, 3U);
+    CHECK(sf3_slice_is(sf3_pb_get(first, 1U), "a") && sf3_find(first, "\x10\x01") != SIZE_MAX);
+    n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a/collectionGroups/items");
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "ListIndexes", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(out, 1U), 1U), iname));
+    n = fsc_pb_str(req, 0U, 4U, "projects/p1/databases/grpc-a");
+    CHECK(sf3_admin_grpc(&c, SF3_LRO, "ListOperations", "owner", req, n, &msg, &out) == 0U);
+    /* The index's operation, with its metadata packed (`state` 4: INITIALIZING). */
+    femu_slice_t op = sf3_pb_get(out, 1U);
+    CHECK(sf3_starts((const char *)op.ptr, "\x0a"));
+    CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(op, 2U), 1U),
+                       "type.googleapis.com/google.firestore.admin.v1.IndexOperationMetadata"));
+    CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(sf3_pb_get(op, 2U), 2U), 3U), iname));
+    CHECK(sf3_find(sf3_pb_get(sf3_pb_get(op, 2U), 2U), "\x20\x01") != SIZE_MAX);
+    n = fsc_pb_str(req, 0U, 1U, iname);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "DeleteIndex", "owner", req, n, &msg, &out) == 0U && out.len == 0U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetIndex", "owner", req, n, &msg, NULL) == 5U);
+  }
+  /* DeleteDatabase, refused while protected, then served. */
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "DeleteDatabase", "owner", req, n, &msg, NULL) == 9U);
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/grpc-a", "updateMask=deleteProtectionState", "owner",
+                  "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"}", &rb) == 200U);
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "DeleteDatabase", "owner", req, n, &msg, &out) == 0U);
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 5U);
   sf_close(&c);
 }
 
