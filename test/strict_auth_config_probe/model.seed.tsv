@@ -1,0 +1,6 @@
+Profile	Mask	Member	Value
+strict	leaf	signIn	valid
+strict	leaf	stored	valid
+emulator	none	signIn	valid
+emulator	leaf	mfa	wrongType
+strict	whole	policy	outOfRange

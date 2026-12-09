@@ -2628,181 +2628,11 @@ static bool auth_index_names(const femu_cow_btree_t *tree, femu_slice_t key, fem
   return key.ptr != NULL && femu_btree_get(tree, key, out_uid);
 }
 
-/* --- Project Configuration of the Emulator (`emulator_route`, "config") --- */
-
-static const char kAuthConfigKey[] = "cfg/project";
-
-typedef struct {
-  bool allow_duplicate_emails;
-  bool improved_email_privacy;
-} auth_project_config_t;
-
-/* The stored configuration; both switches are off until a PATCH sets them. */
-static auth_project_config_t auth_load_project_config(const femu_cow_btree_t *tree) {
-  auth_project_config_t config = {false, false};
-  femu_slice_t stored;
-  if (femu_btree_get(tree, femu_slice_from_cstr(kAuthConfigKey), &stored) && stored.len == 2U) {
-    config.allow_duplicate_emails = stored.ptr[0] == (uint8_t)'1';
-    config.improved_email_privacy = stored.ptr[1] == (uint8_t)'1';
-  }
-  return config;
-}
+/* --- JSON Helpers Shared with the Other Auth Files (`femu_auth_internal.h`) --- */
 
 const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner) {
   const femu_json_val_t *o = obj->kind == FEMU_JSON_OBJECT ? femu_json_object_get(obj, femu_slice_from_cstr(outer)) : NULL;
   return (o != NULL && o->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(o, femu_slice_from_cstr(inner)) : NULL;
-}
-
-/* `GET` and `PATCH /emulator/v1/projects/{p}/config`. A PATCH applies the switches the request names as
- * booleans and answers the whole document; `client.permissions` is ignored, as the official emulator ignores
- * it. `allowDuplicateEmails` is kept and answered; this emulator's accounts keep one owner per address. */
-static bool auth_emulator_config(femu_services_t *svc,
-                                 const femu_http1_req_t *req,
-                                 femu_arena_t *arena,
-                                 uint16_t *out_status,
-                                 const char **out_reason,
-                                 const char **out_content_type,
-                                 femu_slice_t *out_body) {
-  bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
-  if (!is_get && !femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) {
-    (void)auth_reply_invalid(arena, "METHOD_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
-    *out_status = 405U;
-    *out_reason = "Method Not Allowed";
-    return true;
-  }
-  auth_project_config_t config = auth_load_project_config(&svc->auth_store);
-  if (!is_get) {
-    femu_json_val_t body;
-    memset(&body, 0, sizeof(body));
-    if (req->body.len > 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
-      return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
-    }
-    const femu_json_val_t *dup = auth_json_path2(&body, "signIn", "allowDuplicateEmails");
-    const femu_json_val_t *privacy = auth_json_path2(&body, "emailPrivacyConfig", "enableImprovedEmailPrivacy");
-    if (dup != NULL && dup->kind == FEMU_JSON_BOOL) config.allow_duplicate_emails = dup->u.bool_val;
-    if (privacy != NULL && privacy->kind == FEMU_JSON_BOOL) config.improved_email_privacy = privacy->u.bool_val;
-    uint8_t stored[2] = {config.allow_duplicate_emails ? (uint8_t)'1' : (uint8_t)'0',
-                         config.improved_email_privacy ? (uint8_t)'1' : (uint8_t)'0'};
-    femu_cow_btree_t staged;
-    femu_btree_fork_view(&svc->auth_store, &staged);
-    if (femu_btree_upsert(&staged, femu_slice_from_cstr(kAuthConfigKey), femu_slice_from_bytes(stored, 2U), NULL) !=
-        FEMU_STORE_OK) {
-      femu_btree_destroy(&staged);
-      return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
-    }
-    femu_btree_adopt_fork(&svc->auth_store, &staged);
-  }
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 128U);
-  (void)femu_sbuf_puts(&b, config.allow_duplicate_emails ? "{\"signIn\":{\"allowDuplicateEmails\":true}"
-                                                         : "{\"signIn\":{\"allowDuplicateEmails\":false}");
-  (void)femu_sbuf_puts(&b, config.improved_email_privacy
-                               ? ",\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true}}"
-                               : ",\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false}}");
-  return auth_reply_json_ok(&b, arena, out_status, out_reason, out_content_type, out_body);
-}
-
-/* --- The Project's Multi-Factor Configuration (`MfaProjectConfig`, `project_mfa.rs`) --- */
-
-static const char kAuthMfaConfigKey[] = "cfg/mfa";
-
-typedef enum { AUTH_MFA_DISABLED = 0, AUTH_MFA_ENABLED = 1, AUTH_MFA_MANDATORY = 2 } auth_mfa_state_t;
-
-/* `mfa.state`, whether `enabledProviders` holds `PHONE_SMS`, and the TOTP entry of `providerConfigs` (its state and
- * `adjacentIntervals`, 0 through 10) when there is one. The default (all off, no entry) is a new project's. */
-typedef struct {
-  auth_mfa_state_t state;
-  bool phone_sms;
-  bool has_totp;
-  auth_mfa_state_t totp_state;
-  uint8_t adjacent_intervals;
-} auth_mfa_config_t;
-
-#define FEMU_AUTH_TOTP_PERIOD_SECONDS 30
-#define FEMU_AUTH_TOTP_DIGITS 6U
-#define FEMU_AUTH_TOTP_DEFAULT_WINDOW 1U
-#define FEMU_AUTH_MAX_ADJACENT_INTERVALS 10
-
-static auth_mfa_config_t auth_load_mfa_config(const femu_cow_btree_t *tree) {
-  auth_mfa_config_t config;
-  memset(&config, 0, sizeof(config));
-  femu_slice_t stored;
-  if (femu_btree_get(tree, femu_slice_from_cstr(kAuthMfaConfigKey), &stored) && stored.len == 5U &&
-      stored.ptr[0] <= 2U && stored.ptr[3] <= 2U && stored.ptr[4] <= FEMU_AUTH_MAX_ADJACENT_INTERVALS) {
-    config.state = (auth_mfa_state_t)stored.ptr[0];
-    config.phone_sms = stored.ptr[1] != 0U;
-    config.has_totp = stored.ptr[2] != 0U;
-    config.totp_state = (auth_mfa_state_t)stored.ptr[3];
-    config.adjacent_intervals = stored.ptr[4];
-  }
-  return config;
-}
-
-static bool auth_mfa_config_is_default(const auth_mfa_config_t *c) {
-  return c->state == AUTH_MFA_DISABLED && !c->phone_sms && !c->has_totp;
-}
-
-static const char *auth_mfa_state_name(auth_mfa_state_t state) {
-  return state == AUTH_MFA_MANDATORY ? "MANDATORY" : (state == AUTH_MFA_ENABLED ? "ENABLED" : "DISABLED");
-}
-
-/* `mfa_config_json`: the read-back form, members in name order, an interval of 0 left out. */
-static void auth_put_mfa_config(femu_sbuf_t *b, const auth_mfa_config_t *c) {
-  (void)femu_sbuf_put_byte(b, '{');
-  if (c->phone_sms) (void)femu_sbuf_puts(b, "\"enabledProviders\":[\"PHONE_SMS\"],");
-  if (c->has_totp) {
-    (void)femu_sbuf_puts(b, "\"providerConfigs\":[{\"state\":\"");
-    (void)femu_sbuf_puts(b, auth_mfa_state_name(c->totp_state));
-    (void)femu_sbuf_puts(b, "\",\"totpProviderConfig\":{");
-    if (c->adjacent_intervals > 0U) {
-      char n[24];
-      int len = snprintf(n, sizeof(n), "\"adjacentIntervals\":%u", (unsigned)c->adjacent_intervals);
-      (void)femu_sbuf_put(b, n, (size_t)len);
-    }
-    (void)femu_sbuf_puts(b, "}}],");
-  }
-  (void)femu_sbuf_puts(b, "\"state\":\"");
-  (void)femu_sbuf_puts(b, auth_mfa_state_name(c->state));
-  (void)femu_sbuf_puts(b, "\"}");
-}
-
-/* `MfaConfigRefusal`: a value that is no enum name (the field, its proto type and the value), an interval out
- * of range, or a value of the wrong shape. */
-typedef struct {
-  enum { AUTH_MFA_REFUSAL_NONE, AUTH_MFA_REFUSAL_ENUM, AUTH_MFA_REFUSAL_RANGE, AUTH_MFA_REFUSAL_SHAPE } kind;
-  char field[64];
-  const char *type_name;
-  femu_slice_t value;
-} auth_mfa_refusal_t;
-
-/* `state_member` (the emulator profile reads no enum number). */
-static bool auth_mfa_state_member(const femu_json_val_t *v,
-                                  const char *field,
-                                  auth_mfa_state_t *out,
-                                  auth_mfa_refusal_t *refusal) {
-  if (v == NULL || v->kind == FEMU_JSON_NULL) {
-    *out = AUTH_MFA_DISABLED;
-    return true;
-  }
-  if (v->kind != FEMU_JSON_STRING) {
-    refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-    return false;
-  }
-  if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("DISABLED")) ||
-      femu_slice_eq(v->u.str_val, femu_slice_from_cstr("STATE_UNSPECIFIED"))) {
-    *out = AUTH_MFA_DISABLED;
-  } else if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("ENABLED"))) {
-    *out = AUTH_MFA_ENABLED;
-  } else if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("MANDATORY"))) {
-    *out = AUTH_MFA_MANDATORY;
-  } else {
-    refusal->kind = AUTH_MFA_REFUSAL_ENUM;
-    (void)snprintf(refusal->field, sizeof(refusal->field), "%s", field);
-    refusal->type_name = "MultiFactorAuthConfig.State";
-    refusal->value = v->u.str_val;
-    return false;
-  }
-  return true;
 }
 
 bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names, size_t count) {
@@ -2816,134 +2646,8 @@ bool auth_json_only_members(const femu_json_val_t *obj, const char *const *names
   return true;
 }
 
-/* `mfa_config_from_json_in` (emulator profile): null is the default; an object may name only `state`,
- * `enabledProviders` and `providerConfigs`; a provider entry without `totpProviderConfig` is dropped and the last
- * TOTP entry wins. */
-static bool auth_mfa_config_from_json(const femu_json_val_t *v, auth_mfa_config_t *out, auth_mfa_refusal_t *refusal) {
-  memset(out, 0, sizeof(*out));
-  refusal->kind = AUTH_MFA_REFUSAL_NONE;
-  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
-  static const char *const kMembers[] = {"state", "enabledProviders", "providerConfigs"};
-  if (v->kind != FEMU_JSON_OBJECT || !auth_json_only_members(v, kMembers, 3U)) {
-    refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-    return false;
-  }
-  if (!auth_mfa_state_member(femu_json_object_get(v, femu_slice_from_cstr("state")), "config.mfa.state", &out->state,
-                             refusal)) {
-    return false;
-  }
-  const femu_json_val_t *providers = femu_json_object_get(v, femu_slice_from_cstr("enabledProviders"));
-  if (providers != NULL && providers->kind != FEMU_JSON_NULL) {
-    if (providers->kind != FEMU_JSON_ARRAY) {
-      refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-      return false;
-    }
-    for (size_t i = 0U; i < providers->u.array_val.count; i++) {
-      const femu_json_val_t *p = &providers->u.array_val.items[i];
-      if (p->kind != FEMU_JSON_STRING) {
-        refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-        return false;
-      }
-      if (femu_slice_eq(p->u.str_val, femu_slice_from_cstr("PHONE_SMS"))) {
-        out->phone_sms = true;
-      } else if (!femu_slice_eq(p->u.str_val, femu_slice_from_cstr("PROVIDER_UNSPECIFIED"))) {
-        refusal->kind = AUTH_MFA_REFUSAL_ENUM;
-        (void)snprintf(refusal->field, sizeof(refusal->field), "config.mfa.enabled_providers[%zu]", i);
-        refusal->type_name = "MultiFactorAuthConfig.Provider";
-        refusal->value = p->u.str_val;
-        return false;
-      }
-    }
-  }
-  const femu_json_val_t *configs = femu_json_object_get(v, femu_slice_from_cstr("providerConfigs"));
-  if (configs != NULL && configs->kind != FEMU_JSON_NULL) {
-    if (configs->kind != FEMU_JSON_ARRAY) {
-      refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-      return false;
-    }
-    static const char *const kEntryMembers[] = {"state", "totpProviderConfig"};
-    static const char *const kTotpMembers[] = {"adjacentIntervals"};
-    for (size_t i = 0U; i < configs->u.array_val.count; i++) {
-      const femu_json_val_t *entry = &configs->u.array_val.items[i];
-      if (entry->kind != FEMU_JSON_OBJECT || !auth_json_only_members(entry, kEntryMembers, 2U)) {
-        refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-        return false;
-      }
-      char field[64];
-      (void)snprintf(field, sizeof(field), "config.mfa.provider_configs[%zu].state", i);
-      auth_mfa_state_t entry_state;
-      if (!auth_mfa_state_member(femu_json_object_get(entry, femu_slice_from_cstr("state")), field, &entry_state, refusal)) {
-        return false;
-      }
-      const femu_json_val_t *totp = femu_json_object_get(entry, femu_slice_from_cstr("totpProviderConfig"));
-      if (totp == NULL || totp->kind == FEMU_JSON_NULL) continue;
-      if (totp->kind != FEMU_JSON_OBJECT || !auth_json_only_members(totp, kTotpMembers, 1U)) {
-        refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-        return false;
-      }
-      const femu_json_val_t *n = femu_json_object_get(totp, femu_slice_from_cstr("adjacentIntervals"));
-      uint8_t intervals = 0U;
-      if (n != NULL && n->kind != FEMU_JSON_NULL) {
-        if (n->kind != FEMU_JSON_INT64) {
-          refusal->kind = AUTH_MFA_REFUSAL_SHAPE;
-          return false;
-        }
-        if (n->u.int64_val < 0 || n->u.int64_val > FEMU_AUTH_MAX_ADJACENT_INTERVALS) {
-          refusal->kind = AUTH_MFA_REFUSAL_RANGE;
-          return false;
-        }
-        intervals = (uint8_t)n->u.int64_val;
-      }
-      out->has_totp = true;
-      out->totp_state = entry_state;
-      out->adjacent_intervals = intervals;
-    }
-  }
-  return true;
-}
-
-/* `mfa_config_refusal`: an enum refusal carries the field violation, a range refusal its words, a shape refusal
- * the plain INVALID_ARGUMENT. */
-static bool auth_reply_mfa_config_refusal(const auth_mfa_refusal_t *r,
-                                          femu_arena_t *arena,
-                                          uint16_t *out_status,
-                                          const char **out_reason,
-                                          const char **out_content_type,
-                                          femu_slice_t *out_body) {
-  if (r->kind == AUTH_MFA_REFUSAL_SHAPE) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-  femu_sbuf_t msg;
-  femu_sbuf_init(&msg, arena, 256U);
-  if (r->kind == AUTH_MFA_REFUSAL_RANGE) {
-    (void)femu_sbuf_puts(&msg, "INVALID_ADJACENT_INTERVAL_RANGE : Allowed number of adjacent intervals must be between 0 and 10, inclusive");
-  } else {
-    (void)femu_sbuf_puts(&msg, "Invalid value at '");
-    (void)femu_sbuf_puts(&msg, r->field);
-    (void)femu_sbuf_puts(&msg, "' (type.googleapis.com/google.cloud.identitytoolkit.admin.v2.");
-    (void)femu_sbuf_puts(&msg, r->type_name);
-    (void)femu_sbuf_puts(&msg, "), \"");
-    (void)femu_sbuf_put(&msg, r->value.ptr, r->value.len);
-    (void)femu_sbuf_put_byte(&msg, '"');
-  }
-  femu_slice_t message;
-  if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 2U * message.len + 256U);
-  (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
-  (void)femu_sbuf_put_json_str(&b, message);
-  (void)femu_sbuf_puts(&b, ",\"status\":\"INVALID_ARGUMENT\"");
-  if (r->kind == AUTH_MFA_REFUSAL_ENUM) {
-    (void)femu_sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":");
-    (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(r->field));
-    (void)femu_sbuf_puts(&b, ",\"description\":");
-    (void)femu_sbuf_put_json_str(&b, message);
-    (void)femu_sbuf_puts(&b, "}]}]");
-  }
-  (void)femu_sbuf_puts(&b, "}}");
-  if (!femu_sbuf_finish_arena(&b, out_body)) return auth_reply_oom(arena, AUTH_OUT);
-  *out_status = 400U;
-  *out_reason = "Bad Request";
-  *out_content_type = "application/json";
-  return true;
+bool auth_json_has_non_null(const femu_json_val_t *v) {
+  return v != NULL && v->kind != FEMU_JSON_NULL;
 }
 
 /* `accounts:update`'s `deleteAttribute` (reference `parse_update`), as bits. */
@@ -3057,246 +2761,14 @@ static bool auth_reply_delete_attribute_value(femu_arena_t *arena,
   return true;
 }
 
-/* `update_mask_with`: the `updateMask` query parameter's fields (named once; each a dotted path of identifiers;
- * a repeated field counted once). `*out_masked` false when the request has none. */
-static bool auth_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, size_t cap, size_t *out_count, bool *out_masked) {
-  *out_count = 0U;
-  *out_masked = false;
-  femu_slice_t value = femu_slice_from_cstr("");
-  for (size_t i = 0U; qp != NULL && i < qp->count; i++) {
-    if (!femu_slice_eq(qp->keys[i], femu_slice_from_cstr("updateMask"))) continue;
-    if (*out_masked) return false;
-    *out_masked = true;
-    value = qp->vals[i];
-  }
-  size_t start = 0U;
-  while (value.len > 0U && start <= value.len) {
-    size_t end = start;
-    while (end < value.len && value.ptr[end] != (uint8_t)',') end++;
-    femu_slice_t field = femu_slice_from_bytes(value.ptr + start, end - start);
-    bool at_part_start = true;
-    if (field.len == 0U) return false;
-    for (size_t k = 0U; k < field.len; k++) {
-      uint8_t ch = field.ptr[k];
-      if (ch == (uint8_t)'.') {
-        if (at_part_start) return false;
-        at_part_start = true;
-        continue;
-      }
-      // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the only caller refuses any field outside its known names with the same INVALID_ARGUMENT
-      bool alpha = (ch >= (uint8_t)'a' && ch <= (uint8_t)'z') || (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') || ch == (uint8_t)'_';
-      // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the only caller refuses any field outside its known names with the same INVALID_ARGUMENT
-      bool digit = ch >= (uint8_t)'0' && ch <= (uint8_t)'9';
-      if (!(alpha || (!at_part_start && digit))) return false;
-      at_part_start = false;
-    }
-    if (at_part_start) return false;
-    bool seen = false;
-    for (size_t k = 0U; k < *out_count; k++) {
-      if (femu_slice_eq(fields[k], field)) seen = true;
-    }
-    if (!seen) {
-      if (*out_count >= cap) return false;
-      fields[(*out_count)++] = field;
-    }
-    start = end + 1U;
-  }
-  return true;
-}
-
-bool auth_json_has_non_null(const femu_json_val_t *v) {
-  return v != NULL && v->kind != FEMU_JSON_NULL;
-}
-
-/* A boolean below `outer` (`nested_bool_default_false_path`): absent or null is false; another kind is refused. */
-static bool auth_nested_bool(const femu_json_val_t *body, const char *outer, const char *inner, bool *out) {
-  const femu_json_val_t *o = femu_json_object_get(body, femu_slice_from_cstr(outer));
-  *out = false;
-  if (o == NULL || o->kind == FEMU_JSON_NULL) return true;
-  if (o->kind != FEMU_JSON_OBJECT) return false;
-  const femu_json_val_t *v = femu_json_object_get(o, femu_slice_from_cstr(inner));
-  if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
-  if (v->kind != FEMU_JSON_BOOL) return false;
-  *out = v->u.bool_val;
-  return true;
-}
-
-/* Whether every `Origin` the request carries is a loopback page (`origin_is_local`); none is local too. A page on
- * another site, `null`, or an empty value is not. */
-static bool auth_origin_is_local(const femu_http1_req_t *req) {
-  // tmt:ignore[comparison-boundary,comparison-margin] reads the next entry of the fixed header array, which the parser leaves empty
-  for (size_t i = 0U; i < req->header_count; i++) {
-    femu_slice_t name = req->headers[i].name;
-    bool is_origin = name.len == 6U;
-    for (size_t k = 0U; is_origin && k < 6U; k++) {
-      uint8_t ch = name.ptr[k];
-      // tmt:ignore[comparison-boundary,integer-threshold] folding the bytes next to 'A' or 'Z' cannot turn a name into "origin"
-      if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
-      is_origin = ch == (uint8_t)"origin"[k];
-    }
-    if (is_origin && !femu_origin_is_loopback(req->headers[i].value)) return false;
-  }
-  return true;
-}
-
-/* `GET` and `PATCH [identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config` (`project_config_management`,
- * emulator profile), the administrator's. The document (`emulator_document`) carries the address switches the
- * emulator's own config shares and the project's `mfa` once it differs from the default; this emulator runs no
- * blocking function configured here, so `blockingFunctions` is empty. A PATCH writes the fields its `updateMask`
- * names, or without one each modelled member the body gives a value: `mfa` (the whole value), `mfa.state`,
- * `signIn[.allowDuplicateEmails]` and `emailPrivacyConfig[.enableImprovedEmailPrivacy]`. Any other field, member
- * or sign-in setting is refused as INVALID_ARGUMENT rather than ignored. Every field is judged before any is
- * written. */
-static bool auth_admin_project_config(femu_services_t *svc,
-                                      const femu_http1_req_t *req,
-                                      const femu_qparams_t *qp,
-                                      femu_slice_t project,
-                                      femu_slice_t default_project_id,
-                                      bool admin_bypass,
-                                      femu_arena_t *arena,
-                                      uint16_t *out_status,
-                                      const char **out_reason,
-                                      const char **out_content_type,
-                                      femu_slice_t *out_body) {
-  bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
-  if (!is_get && !femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) return auth_reply_not_found(AUTH_OUT);
-  if (!admin_bypass) {
-    return femu_services_reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, AUTH_OUT);
-  }
-  /* `admin_request_guard` then `admin_guard`: a page on another origin, then another project, before anything is
-   * read or written. */
-  if (!auth_origin_is_local(req)) {
-    return auth_reply_identity_error(arena, 403U, "Forbidden", "FORBIDDEN_ORIGIN", AUTH_OUT);
-  }
-  if (default_project_id.len == 0U || !femu_slice_eq(project, default_project_id)) {
-    femu_sbuf_t mb;
-    femu_sbuf_init(&mb, arena, 64U + default_project_id.len);
-    (void)femu_sbuf_puts(&mb, "INVALID_PROJECT_ID : this runtime serves project ");
-    (void)femu_sbuf_put(&mb, default_project_id.ptr, default_project_id.len);
-    (void)femu_sbuf_put_byte(&mb, '\0');
-    femu_slice_t message;
-    if (!femu_sbuf_finish_arena(&mb, &message)) return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, AUTH_OUT);
-    return auth_reply_invalid(arena, (const char *)message.ptr, AUTH_OUT);
-  }
-  auth_project_config_t config = auth_load_project_config(&svc->auth_store);
-  auth_mfa_config_t mfa = auth_load_mfa_config(&svc->auth_store);
-  if (!is_get) {
-    femu_json_val_t body;
-    memset(&body, 0, sizeof(body));
-    body.kind = FEMU_JSON_OBJECT;
-    if (req->body.len > 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
-      return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-    }
-    if (body.kind != FEMU_JSON_OBJECT) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-    for (size_t i = 0U; i < body.u.object_val.count; i++) {
-      femu_slice_t key = body.u.object_val.members[i].key;
-      if (!femu_slice_eq(key, femu_slice_from_cstr("mfa")) && !femu_slice_eq(key, femu_slice_from_cstr("signIn")) &&
-          !femu_slice_eq(key, femu_slice_from_cstr("emailPrivacyConfig")) &&
-          body.u.object_val.members[i].value->kind != FEMU_JSON_NULL) {
-        return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-      }
-    }
-    const femu_json_val_t *jsign = femu_json_object_get(&body, femu_slice_from_cstr("signIn"));
-    static const char *const kSignInMembers[] = {"allowDuplicateEmails"};
-    if (jsign != NULL && jsign->kind == FEMU_JSON_OBJECT && !auth_json_only_members(jsign, kSignInMembers, 1U)) {
-      return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-    }
-    femu_slice_t fields[16];
-    size_t field_count = 0U;
-    bool masked = false;
-    if (!auth_update_mask(qp, fields, 16U, &field_count, &masked)) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-    if (!masked) {
-      static const char *const kMembers[] = {"signIn", "emailPrivacyConfig", "mfa"};
-      for (size_t i = 0U; i < 3U; i++) {
-        if (auth_json_has_non_null(femu_json_object_get(&body, femu_slice_from_cstr(kMembers[i])))) {
-          fields[field_count++] = femu_slice_from_cstr(kMembers[i]);
-        }
-      }
-    }
-    for (size_t i = 0U; i < field_count; i++) {
-      femu_slice_t f = fields[i];
-      if (femu_slice_eq(f, femu_slice_from_cstr("mfa"))) {
-        auth_mfa_refusal_t refusal;
-        if (!auth_mfa_config_from_json(femu_json_object_get(&body, femu_slice_from_cstr("mfa")), &mfa, &refusal)) {
-          return auth_reply_mfa_config_refusal(&refusal, arena, AUTH_OUT);
-        }
-      } else if (femu_slice_eq(f, femu_slice_from_cstr("mfa.state"))) {
-        const femu_json_val_t *jm = femu_json_object_get(&body, femu_slice_from_cstr("mfa"));
-        const femu_json_val_t *js =
-            jm != NULL && jm->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jm, femu_slice_from_cstr("state")) : NULL;
-        if (auth_json_has_non_null(js)) {
-          auth_mfa_refusal_t refusal;
-          refusal.kind = AUTH_MFA_REFUSAL_NONE;
-          if (!auth_mfa_state_member(js, "config.mfa.state", &mfa.state, &refusal)) {
-            return auth_reply_mfa_config_refusal(&refusal, arena, AUTH_OUT);
-          }
-        }
-      } else if (femu_slice_eq(f, femu_slice_from_cstr("signIn")) ||
-                 femu_slice_eq(f, femu_slice_from_cstr("signIn.allowDuplicateEmails"))) {
-        if (!auth_nested_bool(&body, "signIn", "allowDuplicateEmails", &config.allow_duplicate_emails)) {
-          return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-        }
-      } else if (femu_slice_eq(f, femu_slice_from_cstr("emailPrivacyConfig")) ||
-                 femu_slice_eq(f, femu_slice_from_cstr("emailPrivacyConfig.enableImprovedEmailPrivacy"))) {
-        if (!auth_nested_bool(&body, "emailPrivacyConfig", "enableImprovedEmailPrivacy", &config.improved_email_privacy)) {
-          return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-        }
-      } else {
-        return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
-      }
-    }
-    uint8_t stored[2] = {config.allow_duplicate_emails ? (uint8_t)'1' : (uint8_t)'0',
-                         config.improved_email_privacy ? (uint8_t)'1' : (uint8_t)'0'};
-    uint8_t stored_mfa[5] = {(uint8_t)mfa.state, mfa.phone_sms ? 1U : 0U, mfa.has_totp ? 1U : 0U, (uint8_t)mfa.totp_state,
-                             mfa.adjacent_intervals};
-    femu_cow_btree_t staged;
-    femu_btree_fork_view(&svc->auth_store, &staged);
-    if (femu_btree_upsert(&staged, femu_slice_from_cstr(kAuthConfigKey), femu_slice_from_bytes(stored, 2U), NULL) !=
-            FEMU_STORE_OK ||
-        femu_btree_upsert(&staged, femu_slice_from_cstr(kAuthMfaConfigKey), femu_slice_from_bytes(stored_mfa, 5U), NULL) !=
-            FEMU_STORE_OK) {
-      femu_btree_destroy(&staged);
-      return auth_reply_oom(arena, AUTH_OUT);
-    }
-    femu_btree_adopt_fork(&svc->auth_store, &staged);
-  }
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 256U);
-  (void)femu_sbuf_puts(&b, "{\"blockingFunctions\":{},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":");
-  (void)femu_sbuf_puts(&b, config.improved_email_privacy ? "true}" : "false}");
-  if (!auth_mfa_config_is_default(&mfa)) {
-    (void)femu_sbuf_puts(&b, ",\"mfa\":");
-    auth_put_mfa_config(&b, &mfa);
-  }
-  (void)femu_sbuf_puts(&b, ",\"signIn\":{\"allowDuplicateEmails\":");
-  (void)femu_sbuf_puts(&b, config.allow_duplicate_emails ? "true}}" : "false}}");
-  return auth_reply_json_ok(&b, arena, AUTH_OUT);
-}
-
-/* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
-static bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
-  if (rp->custom_method.len != 0U || rp->segment_count < 4U) return false;
-  size_t at = 0U;
-  if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) at = 1U;
-  if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
-  if (rp->segment_count == at + 4U && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
-      femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U &&
-      femu_slice_eq(rp->segments[at + 3U], femu_slice_from_cstr("config"))) {
-    if (out_project != NULL) *out_project = rp->segments[at + 2U];
-    return true;
-  }
-  return false;
-}
-
 /* `DELETE /emulator/v1/projects/{p}/accounts`: every account, code and session goes; the project's
  * configuration stays (`AuthStore::clear` leaves `config` alone). An empty fork is adopted so that named
  * snapshots of the store stay intact. */
 static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
-  static const char *const kKeptKeys[] = {kAuthConfigKey, kAuthMfaConfigKey};
   femu_cow_btree_t empty_auth;
   femu_btree_init(&empty_auth);
-  for (size_t i = 0U; i < sizeof(kKeptKeys) / sizeof(kKeptKeys[0]); i++) {
-    femu_slice_t key = femu_slice_from_cstr(kKeptKeys[i]);
+  for (size_t i = 0U; i < auth_config_store_key_count(); i++) {
+    femu_slice_t key = femu_slice_from_cstr(auth_config_store_key_at(i));
     femu_slice_t stored;
     if (!femu_btree_get(&svc->auth_store, key, &stored)) continue;
     femu_slice_t kept = femu_svc_arena_dup(arena, stored);
@@ -4096,7 +3568,12 @@ static bool auth_draw_phone_code(const femu_services_t *svc,
   (void)femu_sbuf_puts(&vb, "{\"state\":1,\"phoneNumber\":");
   (void)femu_sbuf_put_json_str(&vb, phone);
   (void)femu_sbuf_puts(&vb, ",\"code\":");
-  (void)femu_sbuf_put_json_str(&vb, femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn));
+  /* A number the project lists under `signIn.phoneNumber.testPhoneNumbers` always gets its configured code
+   * (store.rs 4260). */
+  femu_slice_t code = femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn);
+  femu_slice_t test_code;
+  if (auth_test_phone_code(svc, phone, arena, &test_code)) code = test_code;
+  (void)femu_sbuf_put_json_str(&vb, code);
   (void)femu_sbuf_put(&vb, at_buf, (size_t)an);
   if (purpose != NULL && purpose->purpose != NULL) {
     (void)femu_sbuf_puts(&vb, ",\"purpose\":");
@@ -4157,6 +3634,170 @@ static const char *auth_check_phone_code(const femu_services_t *svc,
   out->pending = auth_json_str_member(&jv, "pending");
   out->enrollment_id = auth_json_str_member(&jv, "enrollmentId");
   return NULL;
+}
+
+/* --- What the Project's Sign-In Configuration Refuses (identity_toolkit.rs 4966-4980) --- */
+
+static bool auth_body_is(const femu_json_val_t *body, const char *name, const char *want) {
+  femu_slice_t v = auth_json_str_member(body, name);
+  return v.ptr != NULL && femu_slice_eq(v, femu_slice_from_cstr(want));
+}
+
+static bool auth_body_has_id_token(const femu_json_val_t *body) {
+  return auth_json_has_non_null(femu_json_object_get(body, femu_slice_from_cstr("idToken")));
+}
+
+static bool auth_store_names(const femu_services_t *svc, femu_slice_t key) {
+  femu_slice_t found;
+  return key.ptr != NULL && femu_btree_get(&svc->auth_store, key, &found);
+}
+
+/* `project_provider_denial` (6435) with the project's providers read as `tenant_policy_denial_with_metadata`
+ * (9459, not strict) reads a tenant's: a phone code or phone sign-in while phone is off, a password sign-in or
+ * reset while email is off, an anonymous sign-up while anonymous is off; then an email link while links are off
+ * (email off, or a password required) and a password sign-up while email is off. A password reset mail is still
+ * sent while email is off. */
+static const char *auth_provider_denial(const auth_sign_in_switches_t *sw, femu_slice_t method, const femu_json_val_t *body) {
+  bool sign_up = femu_slice_eq(method, femu_slice_from_cstr("signUp"));
+  if (!sw->phone_enabled && (femu_slice_eq(method, femu_slice_from_cstr("sendVerificationCode")) ||
+                             femu_slice_eq(method, femu_slice_from_cstr("signInWithPhoneNumber")))) {
+    return "OPERATION_NOT_ALLOWED";
+  }
+  if (!sw->email_enabled && (femu_slice_eq(method, femu_slice_from_cstr("signInWithPassword")) ||
+                             femu_slice_eq(method, femu_slice_from_cstr("resetPassword")))) {
+    return "PASSWORD_LOGIN_DISABLED";
+  }
+  bool has_email = auth_json_str_member(body, "email").ptr != NULL;
+  bool has_password = auth_json_str_member(body, "password").ptr != NULL;
+  bool links_user = auth_body_has_id_token(body);
+  if (sign_up && !has_email && !has_password && !links_user && !sw->anonymous_enabled) return "ADMIN_ONLY_OPERATION";
+  bool send_oob = femu_slice_eq(method, femu_slice_from_cstr("sendOobCode"));
+  if (send_oob && auth_body_is(body, "requestType", "PASSWORD_RESET")) return NULL;
+  bool email_link = sw->email_enabled && !sw->password_required;
+  if (femu_slice_eq(method, femu_slice_from_cstr("signInWithEmailLink")) && !email_link) return "OPERATION_NOT_ALLOWED";
+  if (send_oob && auth_body_is(body, "requestType", "EMAIL_SIGNIN") && !email_link) return "OPERATION_NOT_ALLOWED";
+  if (sign_up && has_password && !links_user && !sw->email_enabled) return "OPERATION_NOT_ALLOWED";
+  return NULL;
+}
+
+/* `request_may_create_end_user` (9599): whether the request would make a new account. A new IdP user is not
+ * checked here. */
+static bool auth_may_create_end_user(const femu_services_t *svc,
+                                     femu_slice_t method,
+                                     const femu_json_val_t *body,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena) {
+  if (femu_slice_eq(method, femu_slice_from_cstr("signUp"))) return !auth_body_has_id_token(body);
+  if (femu_slice_eq(method, femu_slice_from_cstr("signInWithCustomToken"))) {
+    femu_slice_t token = auth_json_str_member(body, "token");
+    femu_json_val_t payload;
+    femu_slice_t uid;
+    if (token.ptr == NULL || auth_custom_token_claims(token, arena, &payload) != NULL ||
+        !auth_custom_token_uid(&payload, arena, &uid) || uid.len == 0U) {
+      return false;
+    }
+    return !auth_store_names(svc, auth_uid_key(arena, uid));
+  }
+  if (auth_body_has_id_token(body)) return false;
+  if (femu_slice_eq(method, femu_slice_from_cstr("signInWithEmailLink"))) {
+    femu_slice_t email = auth_json_str_member(body, "email");
+    return email.ptr != NULL && !auth_store_names(svc, auth_email_key(arena, email));
+  }
+  if (femu_slice_eq(method, femu_slice_from_cstr("signInWithPhoneNumber"))) {
+    femu_slice_t session = auth_json_str_member(body, "sessionInfo");
+    femu_slice_t code = auth_json_str_member(body, "code");
+    auth_phone_code_t verified;
+    if (session.ptr == NULL || code.ptr == NULL || auth_check_phone_code(svc, session, code, now, arena, &verified) != NULL) {
+      return false;
+    }
+    return !auth_store_names(svc, auth_phone_key(arena, verified.phone));
+  }
+  return false;
+}
+
+/* The refusals before an `accounts:` route runs: the project's providers for an end user's request outside a
+ * tenant, the client permission `disabledUserSignup` for one that would make an account (`ADMIN_ONLY_OPERATION`,
+ * `end_user_client_permission_denial` 9548), and in the strict profile a phone code or an administrator's
+ * email-link mail for an address no account holds while sign-up is off (`new_account_code_denial` 9566). */
+static const char *auth_config_denial(const femu_services_t *svc,
+                                      femu_slice_t method,
+                                      bool end_user,
+                                      const femu_json_val_t *body,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena) {
+  auth_sign_in_switches_t sw = auth_load_sign_in_switches(svc, arena);
+  if (end_user) {
+    femu_slice_t tenant = auth_json_str_member(body, "tenantId");
+    if (tenant.ptr == NULL || tenant.len == 0U) {
+      const char *denial = auth_provider_denial(&sw, method, body);
+      if (denial != NULL) return denial;
+    }
+    if (sw.disabled_user_signup && auth_may_create_end_user(svc, method, body, now, arena)) return "ADMIN_ONLY_OPERATION";
+  }
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || !sw.disabled_user_signup || auth_body_has_id_token(body)) return NULL;
+  if (end_user && femu_slice_eq(method, femu_slice_from_cstr("sendVerificationCode"))) {
+    femu_slice_t phone = auth_json_str_member(body, "phoneNumber");
+    if (phone.ptr != NULL && !auth_store_names(svc, auth_phone_key(arena, phone))) return "ADMIN_ONLY_OPERATION";
+  }
+  if (!end_user && femu_slice_eq(method, femu_slice_from_cstr("sendOobCode")) &&
+      auth_body_is(body, "requestType", "EMAIL_SIGNIN")) {
+    femu_slice_t email = auth_json_str_member(body, "email");
+    if (email.ptr != NULL && !auth_store_names(svc, auth_email_key(arena, email))) return "ADMIN_ONLY_OPERATION";
+  }
+  return NULL;
+}
+
+/* `absolute_uri_host` (identity_toolkit.rs 16098): the host of an absolute URI (a scheme of a letter then letters,
+ * digits, `+`, `-` or `.`), without user info, port or brackets; `false` for none or an empty one. */
+static bool auth_uri_is_absolute(femu_slice_t uri) {
+  size_t colon = 0U;
+  while (colon < uri.len && uri.ptr[colon] != (uint8_t)':') colon++;
+  if (colon == 0U || colon == uri.len) return false;
+  for (size_t i = 0U; i < colon; i++) {
+    uint8_t c = uri.ptr[i];
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool digit = c >= '0' && c <= '9';
+    if (i == 0U ? !alpha : !(alpha || digit || c == '+' || c == '-' || c == '.')) return false;
+  }
+  return true;
+}
+
+static bool auth_absolute_uri_host(femu_slice_t uri, femu_slice_t *out_host) {
+  if (!auth_uri_is_absolute(uri)) return false;
+  size_t start = 0U;
+  bool found = false;
+  for (size_t i = 0U; i + 2U < uri.len; i++) {
+    if (uri.ptr[i] == ':' && uri.ptr[i + 1U] == '/' && uri.ptr[i + 2U] == '/') {
+      start = i + 3U;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return false;
+  size_t end = start;
+  while (end < uri.len && uri.ptr[end] != '/' && uri.ptr[end] != '\\' && uri.ptr[end] != '?' && uri.ptr[end] != '#') end++;
+  size_t host_start = start;
+  for (size_t i = start; i < end; i++) {
+    if (uri.ptr[i] == '@') host_start = i + 1U;
+  }
+  size_t host_end = end;
+  if (host_start < end && uri.ptr[host_start] == '[') {
+    size_t close = host_start + 1U;
+    while (close < end && uri.ptr[close] != ']') close++;
+    if (close == end) return false;
+    host_start++;
+    host_end = close;
+  } else {
+    for (size_t i = host_start; i < end; i++) {
+      if (uri.ptr[i] == ':') {
+        host_end = i;
+        break;
+      }
+    }
+  }
+  if (host_end == host_start) return false;
+  *out_host = femu_slice_from_bytes(uri.ptr + host_start, host_end - host_start);
+  return true;
 }
 
 /* A listed code's place: the sequence number its session names (`vsess-<seq>-...`), then its key. */
@@ -4427,7 +4068,8 @@ static bool auth_totp_enabled(const auth_mfa_config_t *c) {
 /* `totp_window`: the steps accepted on either side of the current one, the project's when TOTP is on there,
  * else the store's default. */
 static unsigned auth_totp_window(const auth_mfa_config_t *c) {
-  return auth_totp_enabled(c) ? (unsigned)c->adjacent_intervals : FEMU_AUTH_TOTP_DEFAULT_WINDOW;
+  return auth_totp_enabled(c) && c->adjacent_intervals != FEMU_AUTH_ADJACENT_UNSET ? (unsigned)c->adjacent_intervals
+                                                                              : FEMU_AUTH_TOTP_DEFAULT_WINDOW;
 }
 
 /* Whole Unix seconds of `now`, at least 0 (`time_step` clamps instants before the epoch to step 0). */
@@ -4723,7 +4365,7 @@ static bool auth_emulator_totp_codes(const femu_services_t *svc,
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")}, false, 0U, 0U,
                               auth_scan_cb, &sc);
   if (sc.oom) return auth_reply_oom(arena, AUTH_OUT);
-  auth_mfa_config_t config = auth_load_mfa_config(&svc->auth_store);
+  auth_mfa_config_t config = auth_load_mfa_config(svc);
   unsigned window = auth_totp_window(&config);
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 256U);
@@ -5012,7 +4654,7 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
     return auth_reply_invalid(arena, "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required", AUTH_OUT);
   }
   /* TOTP is off unless the project's configuration enables it. */
-  auth_mfa_config_t config = auth_load_mfa_config(&svc->auth_store);
+  auth_mfa_config_t config = auth_load_mfa_config(svc);
   if (!auth_totp_enabled(&config)) return auth_reply_invalid(arena, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))", AUTH_OUT);
   refusal = auth_phone_enrollment_refusal(provider, &u, NULL, true);
   if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
@@ -5094,7 +4736,7 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
   }
   if (u->disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
   femu_slice_t secret = auth_json_str_member(open, "secret");
-  auth_mfa_config_t config = auth_load_mfa_config(&svc->auth_store);
+  auth_mfa_config_t config = auth_load_mfa_config(svc);
   uint64_t step = 0U;
   if (auth_totp_match(secret, auth_totp_window(&config), false, 0U, code, now, &step) != AUTH_TOTP_ACCEPTED) {
     return auth_reply_invalid(arena, "INVALID_CODE", AUTH_OUT);
@@ -5382,7 +5024,7 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
     if (factor == NULL) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
     uint64_t last = 0U, step = 0U;
     bool has_last = auth_totp_last_step(factor, &last);
-    auth_mfa_config_t config = auth_load_mfa_config(&svc->auth_store);
+    auth_mfa_config_t config = auth_load_mfa_config(svc);
     auth_totp_match_t verdict = auth_totp_match(auth_json_str_member(factor, "totpSecret"), auth_totp_window(&config),
                                                 has_last, last, code, now, &step);
     if (verdict == AUTH_TOTP_REPLAYED) return auth_reply_invalid(arena, "INVALID_CODE : verification code already used", AUTH_OUT);
@@ -5515,10 +5157,6 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp->segments[4], femu_slice_from_cstr("tenants")) &&
         rp->segments[5].len > 0U))) {
     femu_slice_t leaf = rp->segments[rp->segment_count - 1U];
-
-    if (rp->segment_count == 5U && femu_slice_eq(leaf, femu_slice_from_cstr("config"))) {
-      return auth_emulator_config(svc, req, arena, out_status, out_reason, out_content_type, out_body);
-    }
 
     /* The current code of every TOTP factor and enrollment session (`emulator_totp_codes`, revealed by
      * default). */
@@ -5768,10 +5406,6 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
   {
     femu_slice_t mfa_resource;
-    femu_slice_t config_project;
-    if (auth_is_admin_project_config(rp, &config_project)) {
-      return auth_admin_project_config(svc, req, qp, config_project, default_project_id, admin_bypass, arena, AUTH_OUT);
-    }
     if (auth_is_v2_mfa_route(req, rp, &mfa_resource)) {
       return auth_dispatch_mfa(svc, mfa_resource, rp->custom_method, req->body, default_project_id, now, arena, AUTH_OUT);
     }
@@ -6091,6 +5725,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
 
   femu_slice_t cm = rp->custom_method;
 
+  if (is_enduser_accounts || is_project_accounts) {
+    const char *denial = auth_config_denial(svc, cm, is_enduser_accounts, &jb, now, arena);
+    if (denial != NULL) return auth_reply_invalid(arena, denial, out_status, out_reason, out_content_type, out_body);
+  }
+
   /* 3c. `accounts:signUp` (Email/Password, Anonymous `{}`, & `idToken` Anonymous Upgrade!) */
   if (femu_slice_eq(cm, femu_slice_from_cstr("signUp"))) {
     const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
@@ -6397,7 +6036,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     /* With improved email privacy an unknown address and a wrong password are one answer
      * (`verify_password_with_imports`); the password is hashed either way. */
-    bool private_answers = auth_load_project_config(&svc->auth_store).improved_email_privacy;
+    bool private_answers = auth_load_project_config(svc).improved_email_privacy;
     const char *unknown_email = private_answers ? "INVALID_LOGIN_CREDENTIALS" : "EMAIL_NOT_FOUND";
     char got_hex[65];
     auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
@@ -6666,7 +6305,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return auth_reply_invalid(arena, "INVALID_IDENTIFIER", out_status, out_reason, out_content_type, out_body);
     }
     /* Under improved email privacy the answer reveals nothing about the address (`create_auth_uri`). */
-    if (auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+    if (auth_load_project_config(svc).improved_email_privacy) {
       femu_sbuf_t hidden;
       femu_sbuf_init(&hidden, arena, 128U);
       (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#CreateAuthUriResponse\",\"sessionId\":");
@@ -7273,6 +6912,17 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       return auth_reply_invalid(arena, "MISSING_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t rtype = jrt->u.str_val;
+    /* The official emulator refuses a continue URL that is not absolute once the request type is read (`send_oob_code`
+     * 13957); the strict profile checks it in production's words once the address is known (below). */
+    femu_slice_t early_url = auth_json_str_member(&jb, "continueUrl");
+    bool known_type = femu_slice_eq(rtype, femu_slice_from_cstr("PASSWORD_RESET")) ||
+                      femu_slice_eq(rtype, femu_slice_from_cstr("EMAIL_SIGNIN")) ||
+                      femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_EMAIL")) ||
+                      femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_AND_CHANGE_EMAIL"));
+    if (svc->profile.kind != FEMU_PROFILE_STRICT && known_type && early_url.len > 0U && !auth_uri_is_absolute(early_url)) {
+      return auth_reply_invalid(arena, "INVALID_CONTINUE_URI : ((expected an absolute URI with valid scheme and host))",
+                                out_status, out_reason, out_content_type, out_body);
+    }
     uint8_t kind_id = 0U;
     const char *mode_str = "resetPassword";
     femu_slice_t email = femu_slice_from_cstr("");
@@ -7304,7 +6954,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       if (!femu_btree_get(&svc->auth_store, reset_key, &uid_r)) {
         /* Improved email privacy: an unknown address is answered as if a mail had been sent, and no code
          * is created, for the Admin link generator too (`send_oob_code`, `hidden`). */
-        if (auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+        if (auth_load_project_config(svc).improved_email_privacy) {
           femu_sbuf_t hidden;
           femu_sbuf_init(&hidden, arena, 128U + email.len);
           (void)femu_sbuf_puts(&hidden, "{\"kind\":\"identitytoolkit#GetOobConfirmationCodeResponse\",\"email\":");
@@ -7332,6 +6982,14 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     } else if (femu_slice_eq(rtype, femu_slice_from_cstr("EMAIL_SIGNIN"))) {
       kind_id = 2U;
       mode_str = "signIn";
+      /* Strict: the Admin generator too is refused while email links are off (`send_oob_code` 13992); the
+       * official emulator always has them on. */
+      if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+        auth_sign_in_switches_t sw = auth_load_sign_in_switches(svc, arena);
+        if (!sw.email_enabled || sw.password_required) {
+          return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
+        }
+      }
       if (email.len == 0U) {
         return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
@@ -7431,6 +7089,21 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       uid_tver = ur.token_version;
     } else {
       return auth_reply_invalid(arena, "INVALID_REQ_TYPE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    /* Strict: production's continue-URL checks once the address is known (`send_oob_code` 14076,
+     * `unauthorized_continue_url` 14196): a URL without a host, then a host outside `authorizedDomains`. */
+    femu_slice_t continue_url = auth_json_str_member(&jb, "continueUrl");
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && continue_url.ptr != NULL) {
+      femu_slice_t host;
+      if (!auth_absolute_uri_host(continue_url, &host)) {
+        return auth_reply_invalid(arena, "INVALID_CONTINUE_URI : Missing domain in continue url", out_status, out_reason,
+                                  out_content_type, out_body);
+      }
+      if (!auth_config_authorizes_domain(svc, eff_proj, host, arena)) {
+        return auth_reply_invalid(arena, "UNAUTHORIZED_DOMAIN : Domain not allowlisted by project", out_status, out_reason,
+                                  out_content_type, out_body);
+      }
     }
 
     if (!auth_run_blocking_hook(svc,
@@ -8371,7 +8044,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
      * address has to be proved through an out-of-band code. The administrator's update stays (`update`,
      * `self_service`). */
     if ((jnew_em != NULL || (delete_mask & AUTH_DELETE_EMAIL) != 0U) && !admin_bypass &&
-        auth_load_project_config(&svc->auth_store).improved_email_privacy) {
+        auth_load_project_config(svc).improved_email_privacy) {
       if (jnew_em == NULL) {
         return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : Please verify the new email before changing email.",
                                   AUTH_OUT);
@@ -8673,6 +8346,11 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     }
     if (!found) {
       return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
+    }
+    /* An end user may not delete their account while `client.permissions.disabledUserDeletion` is on
+     * (`delete_user_by_id_as`, store.rs 2619); the administrator may. */
+    if (!admin_bypass && auth_load_sign_in_switches(svc, arena).disabled_user_deletion) {
+      return auth_reply_invalid(arena, "ADMIN_ONLY_OPERATION", out_status, out_reason, out_content_type, out_body);
     }
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);

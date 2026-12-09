@@ -203,6 +203,71 @@ bool auth_reply_backend_error(uint16_t *out_status,
                               const char **out_content_type,
                               femu_slice_t *out_body);
 
+/* --- The Project's Configuration (`femu_auth_config.c`) --- */
+
+/* The two switches the emulator's own config (`/emulator/v1/projects/{p}/config`) shares with the Admin config.
+ * `improved_email_privacy` is the profile's default (`auth.improvedEmailPrivacy`: on under strict) until a PATCH
+ * writes it. */
+typedef struct {
+  bool allow_duplicate_emails;
+  bool improved_email_privacy;
+} auth_project_config_t;
+
+auth_project_config_t auth_load_project_config(const femu_services_t *svc);
+
+/* The project's multi-factor configuration (`MfaProjectConfig`, `project_mfa.rs`). */
+typedef enum { AUTH_MFA_DISABLED = 0, AUTH_MFA_ENABLED = 1, AUTH_MFA_MANDATORY = 2 } auth_mfa_state_t;
+
+/* `mfa.state`, whether `enabledProviders` holds `PHONE_SMS`, and the TOTP entry of `providerConfigs` (its state and
+ * `adjacentIntervals`, 0 through 10) when there is one. The default (all off, no entry) is a new project's. */
+typedef struct {
+  auth_mfa_state_t state;
+  bool phone_sms;
+  bool has_totp;
+  auth_mfa_state_t totp_state;
+  uint8_t adjacent_intervals;
+} auth_mfa_config_t;
+
+#define FEMU_AUTH_TOTP_PERIOD_SECONDS 30
+#define FEMU_AUTH_TOTP_DIGITS 6U
+#define FEMU_AUTH_TOTP_DEFAULT_WINDOW 1U
+#define FEMU_AUTH_MAX_ADJACENT_INTERVALS 10
+/* `adjacent_intervals` of a seeded TOTP entry that names no window (`None`): the store's default applies. */
+#define FEMU_AUTH_ADJACENT_UNSET 0xFFU
+
+auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc);
+
+/* The sign-in providers and client permissions (`SignInConfig`, `ProjectAuthConfig`) as the sign-in routes read
+ * them; a new project has every provider on and both permissions off. */
+typedef struct {
+  bool email_enabled;
+  bool password_required;
+  bool anonymous_enabled;
+  bool phone_enabled;
+  bool disabled_user_signup;
+  bool disabled_user_deletion;
+} auth_sign_in_switches_t;
+
+auth_sign_in_switches_t auth_load_sign_in_switches(const femu_services_t *svc, femu_arena_t *arena);
+
+/* The fixed code of a configured test phone number (`signIn.phoneNumber.testPhoneNumbers`); `false` when `phone` is
+ * none (or the arena is exhausted). */
+bool auth_test_phone_code(const femu_services_t *svc, femu_slice_t phone, femu_arena_t *arena, femu_slice_t *out_code);
+
+/* Whether `host` is one of the project's `authorizedDomains` (the written list, else `localhost` and the project's
+ * two hosting domains), ignoring ASCII case (`unauthorized_continue_url`). */
+bool auth_config_authorizes_domain(const femu_services_t *svc, femu_slice_t project, femu_slice_t host, femu_arena_t *arena);
+
+/* Whether `multiTenant.allowTenants` is on (written, or seeded by the profile). */
+bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena);
+
+/* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
+bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project);
+
+/* The store keys of the configuration, which an account wipe keeps (`AuthStore::clear` leaves the config). */
+size_t auth_config_store_key_count(void);
+const char *auth_config_store_key_at(size_t index);
+
 /* --- Request Bodies --- */
 
 /* A member as a string (`{NULL, 0}` when absent or not a string). */
