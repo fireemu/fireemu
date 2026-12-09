@@ -1150,6 +1150,144 @@ function readHttpBody(req, maxBytes) {
   });
 }
 
+/** Whether the daemon runs the strict profile (production's behaviour where the official emulator differs). */
+function strictProfile() {
+  return process.env.FIREEMU_HTTP_PROFILE === "strict";
+}
+
+// The answer to a body the parser refuses. The strict profile answers the fixed page of the reference runner's error
+// middleware (production recorded `Bad Request` there); the emulator profile answers what Express's `finalhandler`
+// sends outside production: the error's stack in its development page, with its two security fields.
+function sendBodyParseFailure(req, res, err) {
+  const page = (message) => {
+    const body = escapeHtml(message).replaceAll("\n", "<br>").replaceAll("  ", " &nbsp;");
+    return '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n</head>\n<body>\n' +
+      `<pre>${body}</pre>\n</body>\n</html>\n`;
+  };
+  res.statusCode = 400;
+  let body;
+  if (strictProfile()) {
+    body = page("Bad Request");
+  } else {
+    body = page((err && (err.stack || String(err))) || "Bad Request");
+    res.setHeader("Content-Security-Policy", "default-src 'none'");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+  }
+  res.setHeader("content-type", "text/html; charset=utf-8");
+  res.setHeader("content-length", String(Buffer.byteLength(body, "utf8")));
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
+// `escape-html`.
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+// --- Content types as Express 5 writes them (`content-type` 1.0.5 and `mime-types` 3.0.2) ---
+
+const MEDIA_TYPE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const MEDIA_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const MEDIA_TEXT = /^[\u000b -~\u0080-ÿ]+$/;
+const MEDIA_PARAM_SOURCE =
+  "; *([!#$%&'*+.^_`|~0-9A-Za-z-]+) *= *(\"(?:[\\u000b\\u0020\\u0021\\u0023-\\u005b\\u005d-\\u007e\\u0080-\\u00ff]|\\\\[\\u000b\\u0020-\\u00ff])*\"|[!#$%&'*+.^_`|~0-9A-Za-z-]+) *";
+
+// `content-type` `parse`: a TypeError for anything that is not a media type with well-formed parameters.
+function parseMediaType(header) {
+  if (typeof header !== "string" || header.length === 0) throw new TypeError("argument string is required");
+  let index = header.indexOf(";");
+  const type = index !== -1 ? header.slice(0, index).trim() : header.trim();
+  if (!MEDIA_TYPE.test(type)) throw new TypeError("invalid media type");
+  const parameters = Object.create(null);
+  if (index !== -1) {
+    const params = new RegExp(MEDIA_PARAM_SOURCE, "g");
+    params.lastIndex = index;
+    let match;
+    while ((match = params.exec(header))) {
+      if (match.index !== index) throw new TypeError("invalid parameter format");
+      index += match[0].length;
+      let value = match[2];
+      if (value.charCodeAt(0) === 0x22) {
+        value = value.slice(1, -1);
+        if (value.indexOf("\\") !== -1) value = value.replace(/\\([\u000b -ÿ])/g, "$1");
+      }
+      parameters[match[1].toLowerCase()] = value;
+    }
+    if (index !== header.length) throw new TypeError("invalid parameter format");
+  }
+  return { type: type.toLowerCase(), parameters };
+}
+
+// `content-type` `format`: parameters in name order, quoted unless they are tokens.
+function formatMediaType({ type, parameters }) {
+  let text = type;
+  for (const name of Object.keys(parameters).sort()) {
+    if (!MEDIA_TOKEN.test(name)) throw new TypeError("invalid parameter name");
+    const value = String(parameters[name]);
+    if (MEDIA_TOKEN.test(value)) {
+      text += `; ${name}=${value}`;
+    } else {
+      if (value.length > 0 && !MEDIA_TEXT.test(value)) throw new TypeError("invalid parameter value");
+      text += `; ${name}="${value.replace(/([\\"])/g, "\\$1")}"`;
+    }
+  }
+  return text;
+}
+
+// Express's `setCharset`.
+function withCharset(type, charset) {
+  const parsed = parseMediaType(type);
+  parsed.parameters.charset = charset;
+  return formatMediaType(parsed);
+}
+
+// The extensions `res.type` resolves most often (`mime-db`, the type `mime-types` picks for each). Any other
+// extension is unknown here, which Express answers with `application/octet-stream`.
+const MIME_BY_EXTENSION = {
+  bin: "application/octet-stream", css: "text/css", csv: "text/csv", gif: "image/gif", htm: "text/html",
+  html: "text/html", ico: "image/x-icon", jpeg: "image/jpeg", jpg: "image/jpeg", js: "text/javascript",
+  json: "application/json", map: "application/json", md: "text/markdown", mjs: "text/javascript",
+  pdf: "application/pdf", png: "image/png", svg: "image/svg+xml", text: "text/plain", txt: "text/plain",
+  wasm: "application/wasm", webp: "image/webp", xml: "application/xml", yaml: "text/yaml", yml: "text/yaml",
+  zip: "application/zip",
+};
+// The types other than `text/*` that `mime-db` gives a charset.
+const MIME_CHARSETS = {
+  "application/3gpdash-qoe-report+xml": "UTF-8", "application/beep+xml": "UTF-8", "application/cda+xml": "UTF-8",
+  "application/elm+json": "UTF-8", "application/emergencycalldata.cap+xml": "UTF-8", "application/fhir+json": "UTF-8",
+  "application/fhir+xml": "UTF-8", "application/hl7v2+xml": "UTF-8", "application/im-iscomposing+xml": "UTF-8",
+  "application/javascript": "UTF-8", "application/json": "UTF-8", "application/manifest+json": "UTF-8",
+  "application/msc-ivr+xml": "UTF-8", "application/msc-mixer+xml": "UTF-8", "application/news-checkgroups": "US-ASCII",
+  "application/news-groupinfo": "US-ASCII", "application/pidf+xml": "UTF-8", "application/pidf-diff+xml": "UTF-8",
+  "application/poc-settings+xml": "UTF-8", "application/prs.cyn": "7-BIT",
+  "application/vnd.fdsn.stationxml+xml": "XML-BASED", "application/vnd.omads-email+xml": "UTF-8",
+  "application/vnd.omads-file+xml": "UTF-8", "application/vnd.omads-folder+xml": "UTF-8",
+  "application/vnd.syncml+xml": "UTF-8", "application/vnd.syncml.dm+wbxml": "UTF-8",
+  "application/vnd.syncml.dm+xml": "UTF-8", "application/vnd.syncml.dmddf+xml": "UTF-8",
+  "application/vnd.syncml.dmtnds+xml": "UTF-8", "application/vnd.wap.wbxml": "UTF-8",
+};
+
+// `mime-types` `lookup`: the type of an extension or file name, or false.
+function mimeLookup(path) {
+  if (!path || typeof path !== "string") return false;
+  const name = `x.${path}`;
+  const extension = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  return (extension && Object.hasOwn(MIME_BY_EXTENSION, extension) && MIME_BY_EXTENSION[extension]) || false;
+}
+
+// `mime-types` `contentType`: a type (or extension) with its default charset, or false.
+function mimeContentType(text) {
+  if (!text || typeof text !== "string") return false;
+  let mime = text.indexOf("/") === -1 ? mimeLookup(text) : text;
+  if (!mime) return false;
+  if (mime.indexOf("charset") === -1) {
+    const match = /^\s*([^;\s]*)(?:;|\s|$)/.exec(mime);
+    const essence = match ? match[1].toLowerCase() : "";
+    const charset = Object.hasOwn(MIME_CHARSETS, essence) ? MIME_CHARSETS[essence] : (/^text\//.test(essence) ? "UTF-8" : false);
+    if (charset) mime += `; charset=${charset.toLowerCase()}`;
+  }
+  return mime;
+}
+
 function decorateExpressLike(req, res, rawBody) {
   req.rawBody = rawBody;
   const qIdx = req.url.indexOf("?");
@@ -1193,51 +1331,71 @@ function decorateExpressLike(req, res, rawBody) {
     res.statusCode = code;
     return res;
   };
-  res.set = res.header = (field, val) => {
-    if (field && typeof field === "object") {
-      for (const [k, v] of Object.entries(field)) res.setHeader(k, v);
-    } else if (typeof field === "string" && val !== undefined) {
-      res.setHeader(field, val);
+  // Express 5 `res.set`: a `Content-Type` goes through `mime.contentType` (an array is refused there).
+  res.set = res.header = function header(field, val) {
+    if (arguments.length === 2) {
+      let value = Array.isArray(val) ? val.map(String) : String(val);
+      if (String(field).toLowerCase() === "content-type") {
+        if (Array.isArray(value)) throw new TypeError("Content-Type cannot be set to an Array");
+        value = mimeContentType(value);
+      }
+      res.setHeader(field, value);
+    } else {
+      for (const key in field) res.set(key, field[key]);
     }
     return res;
   };
   res.get = (field) => res.getHeader(field);
-  res.type = (typeVal) => {
-    res.setHeader("content-type", typeVal.includes("/") ? typeVal : `text/${typeVal}`);
-    return res;
-  };
+  res.type = res.contentType = (type) =>
+    res.set("Content-Type", type.indexOf("/") === -1 ? (mimeContentType(type) || "application/octet-stream") : type);
   res.json = (payload) => {
-    if (!res.getHeader("content-type")) {
-      res.setHeader("content-type", "application/json; charset=utf-8");
-    }
-    const body = Buffer.from(JSON.stringify(payload), "utf8");
-    res.setHeader("content-length", String(body.length));
-    res.end(body);
-    return res;
+    const body = JSON.stringify(payload);
+    if (!res.get("Content-Type")) res.set("Content-Type", "application/json");
+    return res.send(body);
   };
+  // Express 5 `res.send` without ETags and freshness: a string defaults to HTML and is written as UTF-8 (which the
+  // `Content-Type` then says), an object other than a byte view is JSON, and a 204 or 304 drops the content fields.
   res.send = (payload) => {
-    if (payload === undefined || payload === null) {
-      res.end();
-      return res;
+    let chunk = payload;
+    switch (typeof chunk) {
+      case "string":
+        if (!res.get("Content-Type")) res.type("html");
+        break;
+      case "boolean":
+      case "number":
+      case "object":
+        if (chunk === null) {
+          chunk = "";
+        } else if (ArrayBuffer.isView(chunk)) {
+          if (!res.get("Content-Type")) res.type("bin");
+        } else {
+          return res.json(chunk);
+        }
+        break;
+      default:
+        break;
     }
-    if (Buffer.isBuffer(payload)) {
-      if (!res.getHeader("content-type")) {
-        res.setHeader("content-type", "application/octet-stream");
-      }
-      res.setHeader("content-length", String(payload.length));
-      res.end(payload);
-      return res;
+    if (typeof chunk === "string") {
+      const type = res.get("Content-Type");
+      if (typeof type === "string") res.set("Content-Type", withCharset(type, "utf-8"));
+      chunk = Buffer.from(chunk, "utf8");
+    } else if (chunk !== undefined && !Buffer.isBuffer(chunk)) {
+      chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     }
-    if (typeof payload === "object") {
-      return res.json(payload);
+    if (chunk !== undefined) res.setHeader("Content-Length", String(chunk.length));
+    if (res.statusCode === 204 || res.statusCode === 304) {
+      res.removeHeader("Content-Type");
+      res.removeHeader("Content-Length");
+      res.removeHeader("Transfer-Encoding");
+      chunk = undefined;
     }
-    const text = String(payload);
-    if (!res.getHeader("content-type")) {
-      res.setHeader("content-type", "text/plain; charset=utf-8");
+    if (res.statusCode === 205) {
+      res.setHeader("Content-Length", "0");
+      res.removeHeader("Transfer-Encoding");
+      chunk = undefined;
     }
-    const buf = Buffer.from(text, "utf8");
-    res.setHeader("content-length", String(buf.length));
-    res.end(buf);
+    if (req.method === "HEAD" || chunk === undefined) res.end();
+    else res.end(chunk);
     return res;
   };
   res.redirect = (a, b) => {
@@ -1561,10 +1719,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     req.url = `/${restPath}${queryPart}`;
     try {
       decorateExpressLike(req, res, rawBody);
-    } catch {
-      res.statusCode = 400;
-      res.setHeader("content-type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: { status: "INVALID_ARGUMENT", message: "Malformed JSON body" } }));
+    } catch (err) {
+      sendBodyParseFailure(req, res, err);
       return;
     }
 
@@ -1827,9 +1983,12 @@ async function main() {
   // so both are set before the user's code loads; a value from the user's dotenv files does not
   // survive. `skipTokenVerification` is deliberately NOT set: callables are invoked through
   // `handleCallableDirect` with the credentials the daemon verified, never through the SDK's
-  // token decoding.
-  process.env.FIREBASE_DEBUG_MODE = "true";
-  process.env.FIREBASE_DEBUG_FEATURES = JSON.stringify({ enableCors: true });
+  // token decoding. The strict profile sets neither: production runs no debug features (reference
+  // `functions.rs` `runner_debug_features`), so a default `onRequest` handler gets no CORS there.
+  if (!strictProfile()) {
+    process.env.FIREBASE_DEBUG_MODE = "true";
+    process.env.FIREBASE_DEBUG_FEATURES = JSON.stringify({ enableCors: true });
+  }
 
   // The Admin SDK App Check instrumentation (installed before any user code loads) asks the daemon
   // through this channel; the daemon's answers arrive on the stdin reader, which therefore reads from
