@@ -8,7 +8,9 @@ number, type or label is never typed by hand. Every message declared in pubsub.p
 
 Each field also carries the names the reference's prost-generated code uses in a decode error (`Topic.name: ...`): the
 Rust struct name (heck's UpperCamelCase of the proto name) and the Rust field name (the oneof name for a oneof member).
-`encode_order` is prost's field order: ascending by tag, a oneof sitting at its smallest member tag.
+`encode_order` is prost's field order: ascending by tag, a oneof sitting at its smallest member tag. Whether a
+repeated number is written packed is read from the reference's generated Rust (`packed = "false"`), because that is
+what decides the reference's bytes.
 
 Outputs:
   native/pubsub/generated/femu_ps_pb_schema.h   message and field indexes
@@ -21,6 +23,7 @@ Usage: python3 scripts/gen-ps-pb-schema.py [--check] [--reference ~/work/firebas
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -169,7 +172,10 @@ def load(reference):
         )
         with open(desc, "rb") as fh:
             data = fh.read()
-    registry = {}
+    generated = os.path.join(reference, "crates", "fireemu-proto-pubsub", "src", "generated", "google.pubsub.v1.rs")
+    with open(generated, "r", encoding="utf-8") as fh:
+        unpacked = set(re.findall(r'repeated, packed = "false", tag = "\d+"\)\]\s*pub ([a-z0-9_#]+):', fh.read()))
+    registry = {"unpacked": unpacked}
     roots = []
     for raw_file in every(read_fields(data), 1):
         file_fields = read_fields(raw_file)
@@ -184,6 +190,7 @@ def load(reference):
 
 def resolve(registry, roots):
     """Fills in the fields of every reachable message; returns the messages in a stable order."""
+    unpacked = registry.pop("unpacked")
     ordered = []
     seen = set()
     pending = []
@@ -221,6 +228,7 @@ def resolve(registry, roots):
                 "oneof": 0,
                 "sub": None,
                 "rust": ("r#" + name) if name in RUST_KEYWORDS else name,
+                "packed": 0,
             }
             if ftype not in KINDS:
                 raise ValueError("%s.%s: unsupported field type %d" % (message.full_name, name, ftype))
@@ -239,6 +247,8 @@ def resolve(registry, roots):
             elif label == 3:
                 field["card"] = "REPEATED"
                 field["sub"] = target
+                if ftype not in (9, 11, 12) and name not in unpacked:
+                    field["packed"] = 1
             elif 9 in f and not proto3_optional:
                 field["card"] = "ONEOF"
                 field["oneof"] = f[9] + 1
@@ -302,9 +312,9 @@ def render_source(messages):
         out.append("static const femu_ps_pb_field_t fields_%s[] = {\n" % message.ident)
         for field in message.fields:
             sub = "&femu_ps_pb_descs[FEMU_PS_PB_T_%s]" % field["sub"].macro if field["sub"] is not None else "0"
-            out.append("  {%dU, FEMU_PS_PB_KIND_%s, FEMU_PS_PB_CARD_%s, %dU, \"%s\", \"%s\", \"%s\", %s},\n" % (
-                field["number"], field["kind"], field["card"], field["oneof"], field["rust"], field["name"],
-                field["json"], sub))
+            out.append("  {%dU, FEMU_PS_PB_KIND_%s, FEMU_PS_PB_CARD_%s, %dU, %dU, \"%s\", \"%s\", \"%s\", %s},\n" % (
+                field["number"], field["kind"], field["card"], field["oneof"], field["packed"], field["rust"],
+                field["name"], field["json"], sub))
         out.append("};\n")
         out.append("static const uint16_t order_%s[] = {%s};\n\n" % (
             message.ident, ", ".join("%dU" % i for i in message.encode_order)))

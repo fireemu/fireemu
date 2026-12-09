@@ -62,6 +62,7 @@ typedef struct {
   uint8_t kind;  /* femu_ps_pb_kind_t; for a map, the kind of the value */
   uint8_t card;  /* femu_ps_pb_card_t */
   uint8_t oneof; /* 1-based oneof group within the message, 0 when the field is not in a oneof */
+  uint8_t packed; /* repeated numbers: 1 when prost writes the field packed (it reads both forms either way) */
   const char *rust_name; /* the name prost reports in a decode error (the oneof name for a oneof member) */
   const char *name;      /* proto field name (the form field masks use) */
   const char *json_name; /* lowerCamelCase JSON name */
@@ -120,7 +121,7 @@ typedef enum {
 typedef struct {
   femu_ps_pb_status_t status;
   char description[64]; /* prost's `DecodeError` description */
-  /* (message, field) pairs, innermost first (prost prints them outermost first). */
+  /* (message, field) pairs, innermost first, which is also the order prost prints them in. */
   struct {
     const char *message;
     const char *field;
@@ -149,7 +150,7 @@ int64_t femu_ps_pb_int32_from_varint(uint64_t value);
 femu_ps_pb_msg_t *femu_ps_pb_decode(femu_arena_t *arena, const femu_ps_pb_desc_t *desc, const uint8_t *data,
                                     size_t len, femu_ps_pb_error_t *err);
 /* Appends prost's `DecodeError` display, e.g. "failed to decode Protobuf message: Topic.name: invalid string value:
- * data is not UTF-8 encoded". For FEMU_PS_PB_ERR_RESOURCE it appends a fixed text of this implementation. */
+ * data is not UTF-8 encoded" (for a nested field the innermost pair comes first). For FEMU_PS_PB_ERR_RESOURCE it appends a fixed text of this implementation. */
 void femu_ps_pb_error_format(const femu_ps_pb_error_t *err, femu_ps_buf_t *out);
 
 /* --- Encoding --- */

@@ -451,10 +451,10 @@ void femu_ps_pb_error_format(const femu_ps_pb_error_t *err, femu_ps_buf_t *out) 
     return;
   }
   femu_ps_buf_str(out, "failed to decode Protobuf message: ");
-  for (uint32_t i = err->stack_len; i > 0U; i--) {
-    femu_ps_buf_str(out, err->stack[i - 1U].message);
+  for (uint32_t i = 0U; i < err->stack_len; i++) {
+    femu_ps_buf_str(out, err->stack[i].message);
     femu_ps_buf_str(out, ".");
-    femu_ps_buf_str(out, err->stack[i - 1U].field);
+    femu_ps_buf_str(out, err->stack[i].field);
     femu_ps_buf_str(out, ": ");
   }
   femu_ps_buf_str(out, err->description);
@@ -587,7 +587,7 @@ static uint64_t field_len(const femu_ps_pb_field_t *field, const femu_ps_pb_slot
     case FEMU_PS_PB_CARD_ONEOF:
       return slot->set ? key + value_len(field->kind, &slot->u.one) : 0U;
     case FEMU_PS_PB_CARD_REPEATED:
-      if (kind_is_varint(field->kind)) {
+      if (field->packed != 0U) {
         if (slot->count == 0U) return 0U;
         n = packed_len(slot);
         return key + femu_ps_pb_varint_len(n) + n;
@@ -664,7 +664,7 @@ static void put_field(femu_ps_buf_t *out, const femu_ps_pb_field_t *field, const
       if (slot->set) put_keyed(out, field->number, field->kind, &slot->u.one);
       break;
     case FEMU_PS_PB_CARD_REPEATED:
-      if (kind_is_varint(field->kind)) {
+      if (field->packed != 0U) {
         if (slot->count == 0U) break;
         put_key(out, field->number, WT_LEN);
         put_varint(out, packed_len(slot));
