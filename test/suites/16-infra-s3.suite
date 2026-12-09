@@ -1,0 +1,19 @@
+# S3: 設定・CLI・製品ポートの仮登録と、制御APIのルール削除・セッション（test/test_infra_s3.inc）。
+test_infra_s3_config_ports
+test_infra_s3_config_database
+test_infra_s3_config_pubsub
+test_infra_s3_config_refusals
+test_infra_s3_firebase_json_emulators
+test_infra_s3_selection
+test_infra_s3_placeholder_ports
+test_infra_s3_ready_file
+test_infra_s3_rules_delete
+test_infra_s3_session_clock
+test_infra_s3_sessions_create
+test_infra_s3_sessions_conflicts
+test_infra_s3_sessions_delete
+test_infra_s3_sessions_capacity
+test_infra_s3_sessions_pict
+test_infra_s3_control_admission
+test_infra_s3_control_hostile
+test_infra_s3_cli
