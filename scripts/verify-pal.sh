@@ -159,5 +159,22 @@ verify_kernel "femu_functions" "native/functions/femu_functions.c" \
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \
   femu_ws_unmask femu_ws_encode_header
 
+# 15. femu_ps_name.{h,c} + femu_ps_filter.{h,c} + femu_ps_label.{h,c}: Pub/Sub ID shape, filter lexer classes, range lookup (7 kernels)
+verify_kernel "femu_ps_name" "native/pubsub/femu_ps_name.c" \
+  femu_ps_is_id_byte femu_ps_id_shape
+verify_kernel "femu_ps_filter" "native/pubsub/femu_ps_filter.c" \
+  femu_ps_filter_is_ident_start femu_ps_filter_is_ident_byte femu_ps_filter_is_space femu_ps_filter_ident_end
+verify_kernel "femu_ps_label" "native/pubsub/femu_ps_label.c" \
+  femu_ps_ranges_contain
+
+# 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
+INC="$INC -Inative/rtdb"
+verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
+  femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank
+verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
+  femu_rtdb_path_joined_bytes femu_rtdb_within_limit
+verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
+  femu_rtdb_push_id_increment_random femu_rtdb_push_id_stamp_digits
+
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

@@ -52,6 +52,26 @@ SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
+# Pub/Sub (native/pubsub): one file per line.
+CPPFLAGS += -Inative/pubsub
+PUBSUB_SRCS += native/pubsub/femu_ps_error.c
+PUBSUB_SRCS += native/pubsub/femu_ps_name.c
+PUBSUB_SRCS += native/pubsub/femu_ps_message.c
+PUBSUB_SRCS += native/pubsub/femu_ps_filter.c
+PUBSUB_SRCS += native/pubsub/femu_ps_label.c
+PUBSUB_SRCS += native/pubsub/femu_ps_diff.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_label_table.c
+PUBSUB_SRCS += native/pubsub/generated/femu_ps_debug_table.c
+LIB_SRCS += $(PUBSUB_SRCS)
+
+# Realtime Database (native/rtdb), one file per line.
+CPPFLAGS += -Inative/rtdb
+RTDB_SRCS += native/rtdb/femu_rtdb_key.c
+RTDB_SRCS += native/rtdb/femu_rtdb_path.c
+RTDB_SRCS += native/rtdb/femu_rtdb_number.c
+RTDB_SRCS += native/rtdb/femu_rtdb_push_id.c
+RTDB_SRCS += native/rtdb/femu_rtdb_server_value.c
+LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
@@ -126,7 +146,9 @@ test-leaks:
 	sh scripts/run-leaks.sh
 
 # Fuzz replay binaries: the library is compiled once under ASan+UBSan and each target links its own harness.
-FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws pwhash
+FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
+FUZZ_TARGETS += pubsub
+FUZZ_TARGETS += pwhash
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

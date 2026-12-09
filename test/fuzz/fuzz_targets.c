@@ -448,6 +448,111 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_PUBSUB)
+#include "femu_ps_filter.h"
+#include "femu_ps_label.h"
+#include "femu_ps_message.h"
+#include "femu_ps_name.h"
+/* Pub/Sub（native/pubsub）: 先頭1バイトで対象を選び、残りを外部入力として渡す。
+ * 0: 購読フィルタの構文解析と評価（256バイト超・入れ子・壊れたUTF-8を含む）。受理したら木の不変条件を確かめる。
+ * 1: トピック名・購読名の解析。受理したら書き戻しが入力と一致する。
+ * 2: メッセージの検査（0xFFで区切った鍵と値の組。0xFFはUTF-8に現れない）。受理したら鍵・値にNULが無い。
+ * 3: ラベルの検査（0xFFで鍵と値に分ける）。 */
+static size_t ps_split(const uint8_t *data, size_t size, femu_slice_t *parts, size_t max) {
+  size_t n = 0U;
+  size_t start = 0U;
+  for (size_t i = 0U; i <= size && n < max; i++) {
+    if (i == size || data[i] == 0xFFU) {
+      parts[n++] = femu_slice_from_bytes(data + start, i - start);
+      start = i + 1U;
+    }
+  }
+  return n;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 1U) return 0;
+  uint8_t mode = data[0] % 4U;
+  const uint8_t *in = data + 1;
+  size_t len = size - 1U;
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  if (mode == 0U) {
+    femu_ps_filter_t *f = malloc(sizeof(*f));
+    FUZZ_REQUIRE(f != NULL);
+    if (femu_ps_filter_parse(f, in, len, &err)) {
+      FUZZ_REQUIRE(len <= FEMU_PS_FILTER_MAX_BYTES && f->node_count <= len && f->strings_len <= len);
+      FUZZ_REQUIRE(f->source_len == 0U || (f->source_len == len && memcmp(f->source, in, len) == 0));
+      FUZZ_REQUIRE(f->node_count == 0U || f->root < f->node_count);
+      for (uint16_t i = 0U; i < f->node_count; i++) {
+        const femu_ps_filter_node_t *node = &f->nodes[i];
+        if (node->kind >= FEMU_PS_FILTER_NOT) {
+          FUZZ_REQUIRE(node->a < i && (node->kind == FEMU_PS_FILTER_NOT || node->b < i));
+        } else {
+          FUZZ_REQUIRE((size_t)node->a + node->b <= f->strings_len && (size_t)node->c + node->d <= f->strings_len);
+        }
+      }
+      static const char *const keys[] = {"a", "b.with.dot", "", "AND"};
+      static const char *const values[] = {"blue", "", "blue-1", "a\"b\\c"};
+      femu_ps_attr_t attrs[4];
+      for (size_t i = 0U; i < 4U; i++) {
+        attrs[i].key = femu_slice_from_bytes((const uint8_t *)keys[i], strlen(keys[i]));
+        attrs[i].value = femu_slice_from_bytes((const uint8_t *)values[i], strlen(values[i]));
+      }
+      bool all = femu_ps_filter_matches(f, attrs, 4U);
+      bool none = femu_ps_filter_matches(f, NULL, 0U);
+      FUZZ_REQUIRE(f->node_count != 0U || (all && none));
+    } else {
+      FUZZ_REQUIRE(err.code == FEMU_PS_INVALID_ARGUMENT && f->node_count == 0U);
+    }
+    free(f);
+  } else if (mode == 1U) {
+    femu_ps_name_t name;
+    for (int kind = 0; kind < 2; kind++) {
+      bool ok = kind == 0 ? femu_ps_topic_name_parse(femu_slice_from_bytes(in, len), &name, &err)
+                          : femu_ps_subscription_name_parse(femu_slice_from_bytes(in, len), &name, &err);
+      if (ok) {
+        char back[600];
+        size_t n = femu_ps_name_format(&name, kind == 0 ? "topics" : "subscriptions", back, sizeof(back));
+        FUZZ_REQUIRE(n == len && memcmp(back, in, len) == 0);
+        FUZZ_REQUIRE(memchr(name.id.ptr, 0, name.id.len) == NULL);
+      } else {
+        FUZZ_REQUIRE(err.code == FEMU_PS_INVALID_ARGUMENT);
+      }
+      femu_ps_error_reset(&err);
+    }
+  } else if (mode == 2U) {
+    femu_slice_t parts[64];
+    size_t n = ps_split(in, len, parts, 64U);
+    femu_ps_attr_t attrs[31];
+    size_t count = 0U;
+    for (size_t i = 1U; i + 1U < n && count < 31U; i += 2U) {
+      bool dup = femu_ps_attr_find(attrs, count, parts[i]) != NULL;
+      if (!dup) attrs[count++] = (femu_ps_attr_t){parts[i], parts[i + 1U]};
+    }
+    femu_ps_message_t msg = {parts[0], attrs, count, n % 2U == 0U && n > 0U ? parts[n - 1U] : parts[0]};
+    if (femu_ps_message_validate(&msg, &err)) {
+      for (size_t i = 0U; i < count; i++) {
+        FUZZ_REQUIRE(attrs[i].key.len > 0U && memchr(attrs[i].key.ptr, 0, attrs[i].key.len) == NULL);
+        FUZZ_REQUIRE(attrs[i].value.len == 0U || memchr(attrs[i].value.ptr, 0, attrs[i].value.len) == NULL);
+      }
+    } else {
+      FUZZ_REQUIRE(err.code == FEMU_PS_INVALID_ARGUMENT && (err.message != NULL || err.out_of_memory));
+    }
+  } else {
+    femu_slice_t parts[2];
+    size_t n = ps_split(in, len, parts, 2U);
+    femu_slice_t value = n == 2U ? parts[1] : femu_slice_from_bytes(in, 0U);
+    if (femu_ps_label_validate(parts[0], value, &err)) {
+      FUZZ_REQUIRE(parts[0].len > 0U && parts[0].len <= 63U * 4U && value.len <= 63U * 4U);
+    } else {
+      FUZZ_REQUIRE(err.code == FEMU_PS_INVALID_ARGUMENT);
+    }
+  }
+  femu_ps_error_reset(&err);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

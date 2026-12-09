@@ -133,6 +133,12 @@ harness verification/cbmc/verify_storage_auth.c proof_storage_auth_and_pal_kerne
 harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_ws.c proof_ws_unmask_and_encode 0 "" "--object-bits 12 --unwind 17"
 harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 12 --unwind 17"
+# Realtime Database keys: the UTF-16 order, integer keys against the reference's algorithm, and the key order.
+harness verification/cbmc/verify_rtdb_key.c proof_rtdb_utf16_rank_order 0 "" "--unwind 3"
+harness verification/cbmc/verify_rtdb_key.c proof_rtdb_utf16_cmp 0 "" "--unwind 7"
+harness verification/cbmc/verify_rtdb_key.c proof_rtdb_name_compare_antisymmetric 0 "" "--unwind 6"
+# 13-byte keys over six symbols: over 15 minutes with the built-in MiniSat, so it goes to the external solver.
+harness verification/cbmc/verify_rtdb_key.c proof_rtdb_key_as_int 1 "" "--unwind 15"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_work_bounds 0 "" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_bcrypt_parse 0 "" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_base64 0 "" "--object-bits 12 --unwind 12"
