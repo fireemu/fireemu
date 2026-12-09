@@ -22,7 +22,8 @@
   X(test_mut_auth_admin_phone_factors) \
   X(test_mut_auth_custom_token_uid) \
   X(test_mut_auth_update_indexes) \
-  X(test_mut_auth_idp_short_email)
+  X(test_mut_auth_idp_short_email) \
+  X(test_mut_auth_callable_token)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1534,6 +1535,16 @@ static FEMU_TEST_NOINLINE void test_mut_auth_idp_short_email(void) {
       CHECK(mauth_has(m, "\"emailVerified\":true"));
       mauth_finish_phone_mfa(m);
     }
+    {
+      /* The session's token names the address, the provider and the second factor. */
+      static char tok[4096];
+      CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+      const char *claims = al_token_claims(&m->arena, tok);
+      CHECK(strstr(claims, "\"email\":\"q\",\"email_verified\":true") != NULL);
+      CHECK(strstr(claims, "\"sign_in_provider\":\"google.com\"") != NULL);
+      CHECK((strstr(claims, "\"sign_in_second_factor\":\"phone\"") != NULL) == (with_mfa != 0));
+      CHECK(strstr(claims, "\"phone_number\"") == NULL);
+    }
     mauth_lookup(m, "s1");
     CHECK(mauth_user_str_is(m, -1, "email", "q") && mauth_user_verified(m));
     CHECK(mauth_user_str_is(m, 0, "email", "q"));
@@ -1547,4 +1558,97 @@ static FEMU_TEST_NOINLINE void test_mut_auth_idp_short_email(void) {
     CHECK(mauth_user_str_is(m, -1, "email", "r") && mauth_user_verified(m));
     mauth_close(m);
   }
+  /* A phone session's token names the number and no address. */
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:sendVerificationCode", "{\"phoneNumber\":\"+15555550177\"}") == 200U);
+  char session[128], code[32], req[512];
+  CHECK(mauth_field(m, "sessionInfo", session, sizeof(session)));
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/verificationCodes", "") == 200U);
+  CHECK(mauth_field(m, "code", code, sizeof(code)));
+  snprintf(req, sizeof(req), "{\"sessionInfo\":\"%s\",\"code\":\"%s\"}", session, code);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithPhoneNumber", req) == 200U);
+  static char tok[4096];
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  const char *claims = al_token_claims(&m->arena, tok);
+  CHECK(strstr(claims, "\"phone_number\":\"+15555550177\"") != NULL);
+  CHECK(strstr(claims, "\"sign_in_provider\":\"phone\"") != NULL);
+  CHECK(strstr(claims, "\"email\"") == NULL);
+  mauth_close(m);
+}
+
+/* Whether a callable takes the unsigned token with `payload` for project p1 (`femu_auth_verify_callable_token`). */
+static bool mauth_callable(mauth_t *m, const char *payload) {
+  femu_slice_t p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload), &m->arena, &p64) == FEMU_CRYPTO_OK);
+  static char tok[4096];
+  int n = snprintf(tok, sizeof(tok), "eyJhbGciOiJub25lIn0.%.*s.", (int)p64.len, (const char *)p64.ptr);
+  CHECK(n > 0 && (size_t)n < sizeof(tok));
+  femu_slice_t uid;
+  femu_json_val_t claims;
+  bool ok = femu_auth_verify_callable_token(&m->svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr(tok), m->now, &m->arena,
+                                            &uid, &claims);
+  if (ok) CHECK(femu_slice_eq(uid, femu_slice_from_cstr("c1")));
+  return ok;
+}
+
+/* A callable's ID token: this project's issuer and audience, no tenant, unexpired, issued and authenticated no
+   later than now and no earlier than the account's `validSince`, for an enabled account. Each bound is checked
+   on both sides (now is 1700003000; validSince 1700002000). */
+static FEMU_TEST_NOINLINE void test_mut_auth_callable_token(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                  "{\"users\":[{\"localId\":\"c1\"},{\"localId\":\"c2\",\"disabled\":true}]}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"c1\",\"validSince\":\"1700002000\"}") ==
+        200U);
+#define MAUTH_CT(iss, aud, extra, exp, iat, at)                                                                       \
+  "{\"iss\":\"https://securetoken.google.com/" iss "\",\"aud\":\"" aud "\",\"sub\":\"c1\",\"exp\":" exp ",\"iat\":" iat \
+  ",\"auth_time\":" at extra "}"
+  static const struct {
+    const char *payload;
+    bool ok;
+  } kTokens[] = {
+      {MAUTH_CT("p1", "p1", "", "1700003001", "1700003000", "1700003000"), true},
+      {MAUTH_CT("p1", "p1", "", "1700003000", "1700002500", "1700002500"), false},
+      {MAUTH_CT("p1", "p1", "", "1700002999", "1700002500", "1700002500"), false},
+      {MAUTH_CT("p1", "p1", "", "1700003001", "1700003001", "1700002500"), false},
+      {MAUTH_CT("p1", "p1", "", "1700003001", "1700002500", "1700003001"), false},
+      {MAUTH_CT("p1", "p1", "", "1700003001", "1700002500", "1700002000"), true},
+      {MAUTH_CT("p1", "p1", "", "1700003001", "1700002500", "1700001999"), false},
+      /* Another project's issuer of the same length, or an audience that is not this project. */
+      {MAUTH_CT("p2", "p1", "", "1700003001", "1700002500", "1700002500"), false},
+      {MAUTH_CT("p1", "p2", "", "1700003001", "1700002500", "1700002500"), false},
+      {MAUTH_CT("p1x", "p1", "", "1700003001", "1700002500", "1700002500"), false},
+      /* A tenant's token is not a project's; a `firebase` member without a tenant is fine. */
+      {MAUTH_CT("p1", "p1", ",\"firebase\":{\"tenant\":\"t1\"}", "1700003001", "1700002500", "1700002500"), false},
+      {MAUTH_CT("p1", "p1", ",\"firebase\":{\"sign_in_provider\":\"password\"}", "1700003001", "1700002500", "1700002500"),
+       true},
+      {MAUTH_CT("p1", "p1", ",\"firebase\":\"t1\"", "1700003001", "1700002500", "1700002500"), true},
+  };
+#undef MAUTH_CT
+  for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+    if (mauth_callable(m, kTokens[i].payload) != kTokens[i].ok) {
+      fprintf(stderr, "callable token #%zu: %s\n", i, kTokens[i].payload);
+      CHECK(false);
+    }
+  }
+  /* A disabled or unknown account's token is refused. */
+  {
+    femu_slice_t uid;
+    femu_json_val_t claims;
+    static const char *const kOthers[] = {
+        "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"c2\",\"exp\":1700003001,\"iat\":1700002500,"
+        "\"auth_time\":1700002500}",
+        "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"c9\",\"exp\":1700003001,\"iat\":1700002500,"
+        "\"auth_time\":1700002500}",
+    };
+    for (size_t i = 0U; i < 2U; i++) {
+      femu_slice_t p64;
+      CHECK(femu_base64url_encode(femu_slice_from_cstr(kOthers[i]), &m->arena, &p64) == FEMU_CRYPTO_OK);
+      char tok[1024];
+      snprintf(tok, sizeof(tok), "eyJhbGciOiJub25lIn0.%.*s.", (int)p64.len, (const char *)p64.ptr);
+      CHECK(!femu_auth_verify_callable_token(&m->svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr(tok), m->now, &m->arena,
+                                             &uid, &claims));
+    }
+  }
+  mauth_close(m);
 }

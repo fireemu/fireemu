@@ -20,3 +20,4 @@ test_mut_auth_admin_phone_factors
 test_mut_auth_custom_token_uid
 test_mut_auth_update_indexes
 test_mut_auth_idp_short_email
+test_mut_auth_callable_token
