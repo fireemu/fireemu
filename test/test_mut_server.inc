@@ -21,7 +21,8 @@
   X(test_mut_server_fn_origin_join) \
   X(test_mut_server_fn_timeout_log) \
   X(test_mut_server_last_header_fields) \
-  X(test_mut_server_fn_startup_admission)
+  X(test_mut_server_fn_startup_admission) \
+  X(test_mut_server_fn_callable_verified_headers)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1093,5 +1094,70 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_startup_admission(void) {
   char p[384];
   snprintf(p, sizeof(p), "%s/ports.json", f.dir);
   (void)unlink(p);
+  ms_fake_fn_cleanup(&f);
+}
+
+/* --- `femu_fn_runtime_handle_functions_port_http1`: what a callable's worker is told --- */
+
+/* A runner whose HTTP server answers every call with the request headers it received. */
+static const char kMsEchoRunner[] =
+    "import http from 'node:http';\n"
+    "const server = http.createServer((req, res) => {\n"
+    "  req.resume();\n"
+    "  req.on('end', () => {\n"
+    "    res.setHeader('Content-Type', 'application/json');\n"
+    "    res.end(JSON.stringify({ result: req.headers }));\n"
+    "  });\n"
+    "});\n"
+    "server.listen(0, '127.0.0.1', () => {\n"
+    "  const fn = { name: 'c', region: 'us-central1', generation: 2, trigger: { type: 'http', callable: true } };\n"
+    "  const j = JSON.stringify({ type: 'hello', runner: 'node', httpPort: server.address().port,\n"
+    "    manifest: { functions: [fn] }, appCheck: { instrumentation: 'ok' } });\n"
+    "  process.stdout.write(Buffer.byteLength(j) + '\\n' + j);\n"
+    "});\n"
+    "process.stdin.on('end', () => process.exit(0));\n"
+    "process.stdin.resume();\n";
+
+/* A callable called with an ID token of an account of the project and an App Check token (the last field of the
+ * request) reaches the worker with both verified: the `Authorization` value and the verified identity, the App Check
+ * value and the verified app. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_callable_verified_headers(void) {
+  static const char kConfig[] =
+      "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,"
+      "\"apps\":[{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\","
+      "\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
+      "\"services\":{\"auth\":\"unenforced\",\"firestore\":\"unenforced\",\"storage\":\"unenforced\"}}}";
+  ms_fake_fn_t f;
+  ms_fake_fn_setup_with(&f, kMsEchoRunner, "{}", false);
+  femu_server_t srv;
+  CHECK(ms_fake_fn_init(&srv, &f, ACE_PROJECT, kConfig));
+  static char app_token[4096], id_token[4096], req[12288];
+  static uint8_t resp[32768];
+  ace_exchange(&srv, app_token, sizeof(app_token));
+  const char *r = ao_send(&srv, srv.bound_firestore_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp",
+                          "Content-Type: application/json\r\n",
+                          "{\"email\":\"callable@example.com\",\"password\":\"secret11\",\"returnSecureToken\":true}",
+                          resp, sizeof(resp));
+  CHECK(strstr(r, "200 OK") != NULL);
+  const char *body = strstr(r, "\r\n\r\n");
+  CHECK(body != NULL && m6_json_extract_string_field(body + 4, "idToken", id_token, sizeof(id_token)));
+
+  int n = snprintf(req, sizeof(req),
+                   "POST /" ACE_PROJECT "/us-central1/c HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                   "Content-Length: 11\r\nConnection: close\r\nAuthorization: Bearer %s\r\nX-Firebase-AppCheck: %s\r\n\r\n"
+                   "{\"data\":{}}",
+                   id_token, app_token);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t got = loopback_exchange_eof(&srv, srv.bound_functions_port, (const uint8_t *)req, (size_t)n, resp,
+                                     sizeof(resp));
+  CHECK(got > 0U && strncmp((const char *)resp, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+  static char want[4200];
+  snprintf(want, sizeof(want), "\"authorization\":\"Bearer %s\"", id_token);
+  CHECK(strstr((const char *)resp, want) != NULL);
+  CHECK(strstr((const char *)resp, "\"x-fireemu-verified-auth\":\"") != NULL);
+  snprintf(want, sizeof(want), "\"x-firebase-appcheck\":\"%s\"", app_token);
+  CHECK(strstr((const char *)resp, want) != NULL);
+  CHECK(strstr((const char *)resp, "\"x-fireemu-verified-appcheck\":\"") != NULL);
+  femu_server_destroy(&srv);
   ms_fake_fn_cleanup(&f);
 }

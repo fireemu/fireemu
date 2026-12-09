@@ -18,3 +18,4 @@ test_mut_server_fn_origin_join
 test_mut_server_fn_timeout_log
 test_mut_server_last_header_fields
 test_mut_server_fn_startup_admission
+test_mut_server_fn_callable_verified_headers
