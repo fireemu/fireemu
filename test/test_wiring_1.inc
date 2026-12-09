@@ -389,6 +389,15 @@ static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", odd), "") == 401U);
   CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
 
+  /* `disableAuth` closes the tenant's sign-in, not the tokens it already issued: the reference reads the setting only
+     on the Auth routes (`store.rs` `disable_auth`; neither `rules.rs` nor `storage.rs` looks at it), so an unexpired
+     token keeps naming its account while no new one can be had. */
+  CHECK(sac_owner(&x.e, "PATCH", sat_path(&x.e, "/identitytoolkit.googleapis.com/v2/projects/p1", a, ""), "updateMask=disableAuth",
+                  "{\"disableAuth\":true}") == 200U);
+  CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "t@example.com", a)) != 200U);
+  CHECK(w1_firestore(&x, W1_DOC, authz) == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
+
   /* The tenant is deleted: Firestore still takes its unexpired token. */
   w1_delete_tenant(&x, a);
   CHECK(w1_firestore(&x, W1_DOC, authz) == 200U);
