@@ -15,6 +15,7 @@ import timers from "node:timers";
 import { pathToFileURL } from "node:url";
 import { TextDecoder, format as utilFormat } from "node:util";
 
+import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_check.mjs";
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
 
 const {
@@ -1829,61 +1830,18 @@ async function main() {
   process.env.FIREBASE_DEBUG_MODE = "true";
   process.env.FIREBASE_DEBUG_FEATURES = JSON.stringify({ enableCors: true });
 
-  // Before the user's code loads: callable App Check options live only in the SDK wrapper's closure.
-  const callableInstrumentation = instrumentCallables(args.source);
-  callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
-  callableSdkInstalled = callableInstrumentation.sdkInstalled;
-  const modNs = await loadUserModule(args.source);
-  const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
-  const { functions: functionsMap, broken } = collectFunctions(modNs);
-  if (broken.size > 0) {
-    const [[badName, reason]] = broken.entries();
-    throw new Error(`broken export ${badName}: ${reason}`);
-  }
-
-  const specs = [];
-  const ignored = [];
-  for (const [name, item] of functionsMap.entries()) {
-    const desc = describeFunction(name, item.entryPoint, item.fn);
-    if (desc.omitted) continue;
-    if (desc.ignored) {
-      ignored.push({ name: desc.name, ...desc.ignored });
-      continue;
-    }
-    specs.push(desc);
-  }
-
-  // A callable whose App Check options could not be read is served fail-closed; say which and why.
-  const undetermined = specs.filter((s) => s.trigger?.callable === true && s.trigger.consumeAppCheckToken === "undetermined");
-  if (undetermined.length > 0) {
-    emitLog(
-      "WARNING",
-      `enforceAppCheck / consumeAppCheckToken of callable(s) ${undetermined.map((s) => s.name).join(", ")} could not ` +
-        `be read (${callableInstrumentation.reason ?? "the callable was not declared through onCallHandler"}); ` +
-        "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED " +
-        "without a verified App Check token, 501 UNIMPLEMENTED with one)",
-      false,
-    );
-  }
-
-  const manifest = {
-    specVersion: 1,
-    codebase: args.codebase,
-    functions: specs,
-    ...(ignored.length > 0 ? { ignored } : {}),
-  };
-
+  // The Admin SDK App Check instrumentation (installed before any user code loads) asks the daemon
+  // through this channel; the daemon's answers arrive on the stdin reader, which therefore reads from
+  // before the startup self-test (reference `index.mjs`).
+  const adminChannel = createAdminChannel(sendFrame);
+  let functionsMap = null;
+  let manifest = null;
   let httpServer = null;
-  let httpPort = 0;
-  if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth")) {
-    httpServer = await startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors);
-    const addr = httpServer.address();
-    httpPort = typeof addr === "object" && addr ? addr.port : 0;
-  }
 
   const cleanShutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    adminChannel.dispose();
     if (httpServer) {
       try {
         httpServer.close();
@@ -1896,6 +1854,10 @@ async function main() {
 
   const reader = new StdinFrameReader((msg) => {
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "appCheck:verdict") {
+      adminChannel.deliver(msg);
+      return;
+    }
     if (msg.type === "shutdown") {
       cleanShutdown();
       return;
@@ -1912,6 +1874,10 @@ async function main() {
       return;
     }
     if (msg.type === "invoke") {
+      if (manifest === null) {
+        writeSync(2, "[femu_runner] invocation received before runner hello\n");
+        process.exit(2);
+      }
       void invokeBackground(functionsMap, manifest, msg)
         .then(() => {
           sendFrame({ type: "result", invocationId: msg.invocationId, ok: true });
@@ -1941,6 +1907,62 @@ async function main() {
   process.stdin.on("close", cleanShutdown);
   process.stdin.resume();
 
+  // Before the user's code loads: callable App Check options live only in the SDK wrapper's closure.
+  const callableInstrumentation = instrumentCallables(args.source);
+  callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
+  callableSdkInstalled = callableInstrumentation.sdkInstalled;
+  const adminAppCheck = await instrumentAdminAppCheck(args.source, adminChannel);
+  const modNs = await loadUserModule(args.source);
+  const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
+  const collected = collectFunctions(modNs);
+  const { broken } = collected;
+  if (broken.size > 0) {
+    const [[badName, reason]] = broken.entries();
+    throw new Error(`broken export ${badName}: ${reason}`);
+  }
+
+  const specs = [];
+  const ignored = [];
+  for (const [name, item] of collected.functions.entries()) {
+    const desc = describeFunction(name, item.entryPoint, item.fn);
+    if (desc.omitted) continue;
+    if (desc.ignored) {
+      ignored.push({ name: desc.name, ...desc.ignored });
+      continue;
+    }
+    specs.push(desc);
+  }
+
+  // A callable whose App Check options could not be read is served fail-closed; say which and why.
+  const undetermined = specs.filter((s) => s.trigger?.callable === true && s.trigger.consumeAppCheckToken === "undetermined");
+  if (undetermined.length > 0) {
+    emitLog(
+      "WARNING",
+      `enforceAppCheck / consumeAppCheckToken of callable(s) ${undetermined.map((s) => s.name).join(", ")} could not ` +
+        `be read (${callableInstrumentation.reason ?? "the callable was not declared through onCallHandler"}); ` +
+        "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED " +
+        "without a verified App Check token, 501 UNIMPLEMENTED with one)",
+      false,
+    );
+  }
+
+  const builtManifest = {
+    specVersion: 1,
+    codebase: args.codebase,
+    functions: specs,
+    ...(ignored.length > 0 ? { ignored } : {}),
+  };
+
+  let httpPort = 0;
+  if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth")) {
+    httpServer = await startLoopbackHttpServer(collected.functions, builtManifest, httpsErrorCtors);
+    const addr = httpServer.address();
+    httpPort = typeof addr === "object" && addr ? addr.port : 0;
+  }
+
+  functionsMap = collected.functions;
+  manifest = builtManifest;
+
   sendFrame({
     type: "hello",
     runner: "node",
@@ -1948,6 +1970,8 @@ async function main() {
     manifest,
     // As the reference runner reports it: "ok", or why the callable App Check options cannot be read.
     appCheck: { instrumentation: callableInstrumentation.supported ? "ok" : callableInstrumentation.reason },
+    // The Admin SDK App Check instrumentation: "ok", "disabled", or why it is not installed.
+    adminAppCheck: adminAppCheck.report,
   });
 }
 

@@ -20,6 +20,7 @@
 
 #include "femu_arena.h"
 #include "femu_clock.h"
+#include "femu_json.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
 
@@ -129,6 +130,44 @@ void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
 /* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or
  * `NULL` when the key cannot be generated. Generates the key on first use. */
 const char *femu_appcheck_key_id(femu_appcheck_t *ac);
+
+/* --- Admin SDK verification (an HTTP function's `getAppCheck().verifyToken()`) ---
+ *
+ * The Functions runner replaces only the SDK's signature step with a question to the daemon over its own stdio pipe
+ * (`tools/runner-node/femu_admin_app_check.mjs`); the daemon answers from the verifier the callable boundary uses,
+ * against the runner's project, its current epoch and its app registry, under the Admin policy (a future `iat` is
+ * accepted). Nothing is cached on either side. */
+
+/* The reference adapter's bounds on a request (`MAX_REQUEST_ID_BYTES`, `MAX_PROJECT_ID_BYTES`). */
+#define FEMU_APPCHECK_ADMIN_MAX_REQUEST_ID_BYTES 128U
+#define FEMU_APPCHECK_ADMIN_MAX_PROJECT_ID_BYTES 256U
+/* The wire reason of a request the daemon cannot answer (App Check is not served). Never an acceptance. */
+#define FEMU_APPCHECK_ADMIN_UNAVAILABLE "unavailable"
+
+/* The wire reason a failure is reported with (`no-matching-kid`, `invalid-signature`, `token-expired`, `malformed`,
+ * `claims`, `not-yet-valid`, `unknown-app`), or `NULL` for `FEMU_APPCHECK_FAIL_NONE`. */
+const char *femu_appcheck_admin_rejection(femu_appcheck_failure_t failure);
+
+/* Decides one Admin SDK verification by the runner of `runner_project`: `NULL` when the token verifies, else the wire
+ * reason. A token for another project is `no-matching-kid` without reading that project; without App Check served the
+ * answer is `unavailable`. A decision is recorded as a `functions` observation (`http`, `verifyToken`, unenforced). */
+const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
+                                           femu_slice_t runner_project,
+                                           femu_slice_t project_id,
+                                           femu_slice_t token,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena);
+
+/* Answers one `appCheck:verify` frame: `{"type":"appCheck:verdict","requestId":...,"ok":true}` or with `"ok":false`
+ * and a `reason`. A frame with a usable `requestId` (a non-empty string of at most 128 bytes) but an unusable
+ * `projectId` (not a non-empty string of at most 256 bytes) or `token` (not a string of at most 16 KiB) is answered
+ * `malformed`; one without a usable `requestId` is not answered (`false`). The reply lives in `arena`. */
+bool femu_appcheck_answer_admin_frame(femu_appcheck_t *ac,
+                                      femu_slice_t runner_project,
+                                      const femu_json_val_t *frame,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_reply);
 
 /* --- Header classification, verification and admission --- */
 

@@ -1019,13 +1019,16 @@ static bool ac_array_has_string(const femu_json_val_t *array, const char *prefix
   return false;
 }
 
-femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
-                                                   femu_slice_t token,
-                                                   femu_slice_t project_id,
-                                                   femu_i128_t now,
-                                                   femu_arena_t *arena,
-                                                   femu_slice_t *out_app_id,
-                                                   femu_slice_t *out_claims_json) {
+/* The one verifier. `allow_future_iat` is the Admin SDK policy (reference `AdminPolicy::OWNER_RULINGS`, `D3`): a
+ * token issued after the clock verifies, as production does not compare `iat` with the clock. */
+static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
+                                                    femu_slice_t token,
+                                                    femu_slice_t project_id,
+                                                    femu_i128_t now,
+                                                    bool allow_future_iat,
+                                                    femu_arena_t *arena,
+                                                    femu_slice_t *out_app_id,
+                                                    femu_slice_t *out_claims_json) {
   if (ac == NULL || token.len == 0U || token.len > FEMU_APPCHECK_MAX_TOKEN_BYTES) return FEMU_APPCHECK_FAIL_MALFORMED;
   /* Framing: exactly three non-empty segments. */
   size_t dots[2];
@@ -1077,7 +1080,7 @@ femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
   int64_t now_seconds;
   uint32_t now_nanos;
   ac_split_instant(now, &now_seconds, &now_nanos);
-  if (now_seconds < iat->u.int64_val) return FEMU_APPCHECK_FAIL_NOT_YET_VALID;
+  if (!allow_future_iat && now_seconds < iat->u.int64_val) return FEMU_APPCHECK_FAIL_NOT_YET_VALID;
   if (now_seconds >= exp->u.int64_val) return FEMU_APPCHECK_FAIL_EXPIRED;
 
   const ac_project_t *project = ac_project_by_id(&ac->reg, project_id);
@@ -1113,6 +1116,122 @@ femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
   if (out_app_id != NULL) *out_app_id = femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len);
   if (out_claims_json != NULL) *out_claims_json = payload_raw;
   return FEMU_APPCHECK_FAIL_NONE;
+}
+
+femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
+                                                   femu_slice_t token,
+                                                   femu_slice_t project_id,
+                                                   femu_i128_t now,
+                                                   femu_arena_t *arena,
+                                                   femu_slice_t *out_app_id,
+                                                   femu_slice_t *out_claims_json) {
+  return ac_verify_token_with(ac, token, project_id, now, false, arena, out_app_id, out_claims_json);
+}
+
+/* --- Admin SDK verification (reference `fireemu-core-app-check/src/admin.rs` and
+ * `fireemu-adapter-functions/src/admin_app_check.rs`) --- */
+
+const char *femu_appcheck_admin_rejection(femu_appcheck_failure_t failure) {
+  switch (failure) {
+    case FEMU_APPCHECK_FAIL_NONE:
+      return NULL;
+    case FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID:
+    case FEMU_APPCHECK_FAIL_WRONG_EPOCH:
+      return "no-matching-kid";
+    case FEMU_APPCHECK_FAIL_BAD_SIGNATURE:
+      return "invalid-signature";
+    case FEMU_APPCHECK_FAIL_EXPIRED:
+      return "token-expired";
+    case FEMU_APPCHECK_FAIL_NOT_YET_VALID:
+      return "not-yet-valid";
+    case FEMU_APPCHECK_FAIL_WRONG_ISSUER:
+    case FEMU_APPCHECK_FAIL_WRONG_AUDIENCE:
+    case FEMU_APPCHECK_FAIL_WRONG_PROJECT:
+      return "claims";
+    case FEMU_APPCHECK_FAIL_UNKNOWN_APP:
+    case FEMU_APPCHECK_FAIL_APP_DISABLED:
+      return "unknown-app";
+    case FEMU_APPCHECK_FAIL_MALFORMED:
+    case FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM:
+    default:
+      return "malformed";
+  }
+}
+
+const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
+                                           femu_slice_t runner_project,
+                                           femu_slice_t project_id,
+                                           femu_slice_t token,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena) {
+  if (ac == NULL || !femu_appcheck_is_served(ac)) return FEMU_APPCHECK_ADMIN_UNAVAILABLE;
+  /* The runner belongs to one project: another one is a key this daemon does not hold, and its state is not read. */
+  if (!femu_slice_eq(project_id, runner_project)) return "no-matching-kid";
+  femu_slice_t app_id = femu_slice_from_cstr("");
+  femu_appcheck_failure_t failure = ac_verify_token_with(ac, token, project_id, now, true, arena, &app_id, NULL);
+  bool accepted = failure == FEMU_APPCHECK_FAIL_NONE;
+  ac_record(ac, project_id, FEMU_APPCHECK_SVC_FUNCTIONS, "http", femu_slice_from_cstr("verifyToken"),
+            FEMU_APPCHECK_MODE_UNENFORCED, accepted ? FEMU_APPCHECK_CRED_VALID : FEMU_APPCHECK_CRED_INVALID, failure,
+            app_id, accepted, now);
+  return femu_appcheck_admin_rejection(failure);
+}
+
+static const femu_json_val_t *ac_frame_string(const femu_json_val_t *frame, const char *name) {
+  const femu_json_val_t *v = femu_json_object_get(frame, femu_slice_from_cstr(name));
+  return v != NULL && v->kind == FEMU_JSON_STRING ? v : NULL;
+}
+
+bool femu_appcheck_answer_admin_frame(femu_appcheck_t *ac,
+                                      femu_slice_t runner_project,
+                                      const femu_json_val_t *frame,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      femu_slice_t *out_reply) {
+  if (frame == NULL || frame->kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *id = ac_frame_string(frame, "requestId");
+  if (id == NULL || id->u.str_val.len == 0U || id->u.str_val.len > FEMU_APPCHECK_ADMIN_MAX_REQUEST_ID_BYTES) {
+    return false; /* Nothing to answer: the runner's own deadline fails the call */
+  }
+  const femu_json_val_t *project = ac_frame_string(frame, "projectId");
+  const femu_json_val_t *token = ac_frame_string(frame, "token");
+  const char *reason;
+  if (project == NULL || project->u.str_val.len == 0U ||
+      project->u.str_val.len > FEMU_APPCHECK_ADMIN_MAX_PROJECT_ID_BYTES || token == NULL ||
+      token->u.str_val.len > FEMU_APPCHECK_MAX_TOKEN_BYTES) {
+    reason = "malformed";
+  } else {
+    reason = femu_appcheck_verify_for_admin(ac, runner_project, project->u.str_val, token->u.str_val, now, arena);
+  }
+  /* The members in key order, as the JSON writer keeps an object: `ok`, `reason`, `requestId`, `type`. */
+  femu_json_val_t values[4];
+  femu_json_member_t members[4];
+  size_t n = 0U;
+  values[0].kind = FEMU_JSON_BOOL;
+  values[0].u.bool_val = reason == NULL;
+  members[n].key = femu_slice_from_cstr("ok");
+  members[n].value = &values[0];
+  n++;
+  if (reason != NULL) {
+    values[1].kind = FEMU_JSON_STRING;
+    values[1].u.str_val = femu_slice_from_cstr(reason);
+    members[n].key = femu_slice_from_cstr("reason");
+    members[n].value = &values[1];
+    n++;
+  }
+  members[n].key = femu_slice_from_cstr("requestId");
+  members[n].value = id;
+  n++;
+  values[3].kind = FEMU_JSON_STRING;
+  values[3].u.str_val = femu_slice_from_cstr("appCheck:verdict");
+  members[n].key = femu_slice_from_cstr("type");
+  members[n].value = &values[3];
+  n++;
+  femu_json_val_t reply;
+  memset(&reply, 0, sizeof(reply));
+  reply.kind = FEMU_JSON_OBJECT;
+  reply.u.object_val.members = members;
+  reply.u.object_val.count = n;
+  return femu_json_write(&reply, arena, out_reply) == FEMU_JSON_OK;
 }
 
 /* --- Admission --- */

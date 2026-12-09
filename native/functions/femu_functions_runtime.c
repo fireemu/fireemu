@@ -654,8 +654,19 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   fn_db_init(&sec_json, 128U);
   fn_db_puts(&sec_json, "{");
   bool first_sec = true;
+  /* These routes belong to this daemon, whether or not App Check is served: a value from the user's dotenv files
+   * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
+  static const char *const k_daemon_routes[] = {
+      "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
+      "FIREEMU_AUTH_BLOCKING_JWKS",
+  };
   for (size_t i = 0U; i < rt->user_env.count; i++) {
     const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
+    bool daemon_route = false;
+    for (size_t r = 0U; r < sizeof(k_daemon_routes) / sizeof(k_daemon_routes[0]); r++) {
+      if (strcmp(e->key, k_daemon_routes[r]) == 0) daemon_route = true;
+    }
+    if (daemon_route) continue;
     if (e->is_secret) {
       if (!first_sec) fn_db_puts(&sec_json, ",");
       first_sec = false;
@@ -681,7 +692,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  char fixed_vars[18][512];
+  char fixed_vars[19][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
@@ -705,6 +716,11 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_INSTANT_NANOS=%s", inst_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_ELAPSED_NANOS=%s", el_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_FOLLOWING=%d", rt->srv->clock.following ? 1 : 0);
+  if (femu_appcheck_is_served(rt->srv->services.appcheck)) {
+    /* The daemon owns the question and the answer; the runner only asks (reference `functions.rs`, and
+     * `tools/runner-node/femu_admin_app_check.mjs`). Without App Check there are no tokens of this daemon to verify. */
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_ADMIN=1");
+  }
 
   for (size_t i = 0U; i < n_fixed; i++) {
     envp[ecnt++] = strdup(fixed_vars[i]);
@@ -899,6 +915,15 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%s", merr[0] ? merr : "invalid manifest");
         }
       }
+    }
+  } else if (femu_slice_eq(mtype, femu_slice_from_cstr("appCheck:verify"))) {
+    /* An HTTP function's `getAppCheck().verifyToken()` (reference `runner.rs` `dispatch_admin_verify`). The pipe is
+     * the runner's identity, so the project it may ask about is this runtime's, never one the frame names. The
+     * answer is synchronous: a reset cannot run between the decision and its reply in this single-threaded loop. */
+    femu_slice_t reply;
+    if (femu_appcheck_answer_admin_frame(rt->srv->services.appcheck, femu_slice_from_cstr(rt->srv->project_id), &root,
+                                         femu_vclock_sample(&rt->srv->clock, rt_mono_ns()), &arena, &reply)) {
+      (void)rt_send_ipc_json(rt, (const char *)reply.ptr, reply.len);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("log"))) {
     const femu_json_val_t *jlev = femu_json_object_get(&root, femu_slice_from_cstr("level"));

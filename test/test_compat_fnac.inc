@@ -7,7 +7,10 @@
   X(test_compat_fnac_callable_stream_failures)   \
   X(test_compat_fnac_stream_progress_and_abort)  \
   X(test_compat_fnac_stream_refusals_and_limits) \
-  X(test_compat_fnac_accept_event_stream_rule)
+  X(test_compat_fnac_accept_event_stream_rule)   \
+  X(test_compat_fnac_admin_verify_verdicts)      \
+  X(test_compat_fnac_admin_verify_frames)        \
+  X(test_compat_fnac_admin_verify_through_runner)
 
 /* --- Shared helpers --- */
 
@@ -154,6 +157,7 @@ static const char kFnacIndexMjs[] =
     "});\n"
     "hang.__femuTrigger.timeoutSeconds = 1;\n"
     "export const guarded = callable(async () => ({ ok: true }), { enforceAppCheck: true });\n"
+    "export const consumer = callable(async () => ({ ok: true }), { consumeAppCheckToken: true });\n"
     "export const v1call = async (data, context) => ({ data, keys: Object.keys(context) });\n"
     "v1call.__femuTrigger = { generation: 1, trigger: { type: 'http', callable: true } };\n"
     "export const release = http((req, res) => {\n"
@@ -433,8 +437,35 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_refusals_and_limits(void)
   fnac_post(req, sizeof(req), "guarded", NULL, "{\"data\":{}}");
   (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
   CHECK(fnac_status(resp) == 401U);
+  CHECK(fnac_has_header(resp, "Content-Type: application/json; charset=utf-8\r\n"));
   CHECK(strcmp(m7_http_body((const uint8_t *)resp), "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}") ==
         0);
+
+  /* `consumeAppCheckToken` with a verified token: the runtime's `501`, its keys in the order `serde_json` writes them
+   * (reference `callable.rs` `replay_unsupported_response`), as one SSE record on a streaming call. */
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/appCheck:mintToken", NULL, NULL,
+                 "{\"appId\":\"1:1:web:fnac\"}", resp, sizeof(resp)) == 200U);
+  static char app_token[4096];
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", app_token, sizeof(app_token)));
+  static char with_token[4200];
+  snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", app_token);
+  static const char kReplay[] =
+      "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
+      "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
+      "\"UNIMPLEMENTED\"}}";
+  fnac_post(req, sizeof(req), "consumer", with_token, "{\"data\":{}}");
+  (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+  CHECK(fnac_status(resp) == 501U);
+  CHECK(fnac_has_header(resp, "Content-Type: application/json; charset=utf-8\r\n"));
+  CHECK(strcmp(m7_http_body((const uint8_t *)resp), kReplay) == 0);
+  snprintf(body, sizeof(body), "%sAccept: text/event-stream\r\n", with_token);
+  fnac_post(req, sizeof(req), "consumer", body, "{\"data\":{}}");
+  (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+  CHECK(fnac_status(resp) == 200U);
+  CHECK(!fnac_has_header(resp, "Content-Type:"));
+  CHECK(strncmp(m7_http_body((const uint8_t *)resp), "data: ", 6U) == 0);
+  CHECK(strncmp(m7_http_body((const uint8_t *)resp) + 6, kReplay, sizeof(kReplay) - 1U) == 0);
+  CHECK(strcmp(m7_http_body((const uint8_t *)resp) + 6 + sizeof(kReplay) - 1U, "\n\n") == 0);
 
   /* A non-identity encoding on a streamed event stream is refused before anything is forwarded. */
   static const char kGzip[] = "GET /demo-fnac/us-central1/events?encoding=gzip HTTP/1.1\r\nHost: localhost\r\n"
@@ -540,4 +571,431 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_accept_event_stream_rule(void) {
     close(fd);
   }
   fnac_stop(&srv, fn_dir);
+}
+
+/* --- App Check: the daemon's answer to an Admin SDK verification (reference `admin_app_check.rs` and `admin.rs`) --- */
+
+/* Answers one frame as the runner of `demo-ac` at `now_s`; the reply (NUL-terminated, in the arena) or NULL when the
+ * frame is not answered. */
+static const char *fnac_admin_reply(femu_appcheck_t *ac, femu_arena_t *arena, const char *frame_json, int64_t now_s) {
+  femu_json_val_t frame;
+  CHECK(femu_json_parse(femu_slice_from_cstr(frame_json), arena, &frame) == FEMU_JSON_OK);
+  femu_slice_t reply;
+  if (!femu_appcheck_answer_admin_frame(ac, femu_slice_from_cstr("demo-ac"), &frame,
+                                        femu_i128_from_sec_nanos(now_s, 0U), arena, &reply)) {
+    return NULL;
+  }
+  char *text = (char *)femu_arena_alloc(arena, reply.len + 1U);
+  CHECK(text != NULL);
+  memcpy(text, reply.ptr, reply.len);
+  text[reply.len] = '\0';
+  return text;
+}
+
+/* The verdict on `token` asked about `project`: "ok" or the wire reason. */
+static const char *fnac_admin_verdict(femu_appcheck_t *ac, femu_arena_t *arena, const char *project, femu_slice_t token,
+                                      int64_t now_s) {
+  size_t cap = token.len + strlen(project) + 128U;
+  char *frame = (char *)femu_arena_alloc(arena, cap);
+  CHECK(frame != NULL);
+  int n = snprintf(frame, cap, "{\"type\":\"appCheck:verify\",\"requestId\":\"admin-1\",\"projectId\":\"%s\",\"token\":\"%.*s\"}",
+                   project, (int)token.len, (const char *)token.ptr);
+  CHECK(n > 0 && (size_t)n < cap);
+  const char *reply = fnac_admin_reply(ac, arena, frame, now_s);
+  CHECK(reply != NULL);
+  if (strcmp(reply, "{\"ok\":true,\"requestId\":\"admin-1\",\"type\":\"appCheck:verdict\"}") == 0) return "ok";
+  static const char k_prefix[] = "{\"ok\":false,\"reason\":\"";
+  static const char k_suffix[] = "\",\"requestId\":\"admin-1\",\"type\":\"appCheck:verdict\"}";
+  size_t len = strlen(reply);
+  CHECK(len > sizeof(k_prefix) - 1U + sizeof(k_suffix) - 1U);
+  CHECK(memcmp(reply, k_prefix, sizeof(k_prefix) - 1U) == 0);
+  CHECK(strcmp(reply + len - (sizeof(k_suffix) - 1U), k_suffix) == 0);
+  char *reason = (char *)femu_arena_alloc(arena, len);
+  CHECK(reason != NULL);
+  size_t rlen = len - (sizeof(k_prefix) - 1U) - (sizeof(k_suffix) - 1U);
+  memcpy(reason, reply + sizeof(k_prefix) - 1U, rlen);
+  reason[rlen] = '\0';
+  return reason;
+}
+
+static size_t fnac_count(femu_slice_t text, const char *needle) {
+  size_t n = strlen(needle), count = 0U;
+  for (size_t i = 0U; i + n <= text.len; i++) {
+    if (memcmp(text.ptr + i, needle, n) == 0) count++;
+  }
+  return count;
+}
+
+static size_t fnac_verify_observations(femu_appcheck_t *ac, femu_arena_t *arena, const char *project) {
+  femu_slice_t obs;
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr(project), arena, &obs));
+  return fnac_count(obs, "\"operation\":\"verifyToken\"");
+}
+
+static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_verdicts(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  char err[256];
+  femu_appcheck_t *ac = femu_appcheck_create();
+  CHECK(ac != NULL);
+
+  /* Without App Check served there is no verifier: unavailable, never an acceptance. */
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", femu_slice_from_cstr("a.b.c"), AC_NOW_S), "unavailable") == 0);
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+
+  femu_slice_t token = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", token, AC_NOW_S), "ok") == 0);
+  CHECK(fnac_verify_observations(ac, &arena, "demo-ac") == 1U);
+  femu_slice_t obs;
+  CHECK(femu_appcheck_observations_json(ac, femu_slice_from_cstr("default"), femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  CHECK(ac_body_has(obs, "{\"service\":\"functions\",\"transport\":\"http\",\"operation\":\"verifyToken\",\"mode\":\"unenforced\","
+                         "\"category\":\"valid\",\"reason\":null,\"appId\":\"" AC_APP "\""));
+  CHECK(ac_body_has(obs, "{\"service\":\"functions\",\"appId\":\"" AC_APP "\",\"function\":\"verifyToken\",\"category\":\"valid\","
+                         "\"outcome\":\"admitted\",\"count\":1}"));
+  /* The observation carries no token. */
+  CHECK(!ac_body_has(obs, "eyJ"));
+
+  /* A token asked about another project: a key this daemon does not hold, and nothing of that project is read or
+   * recorded. */
+  femu_slice_t other = ac_exchange(ac, &arena, "demo-other", "1:222:web:other");
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-other", other, AC_NOW_S), "no-matching-kid") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-other", token, AC_NOW_S), "no-matching-kid") == 0);
+  CHECK(fnac_verify_observations(ac, &arena, "demo-other") == 0U);
+  /* Another project's token asked about this one fails its claims. */
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", other, AC_NOW_S), "claims") == 0);
+
+  /* Each failure maps to the reason the runner turns into the SDK's error. */
+  femu_slice_t seg[3];
+  ac_split(token, seg);
+  femu_slice_t tampered = ac_join(&arena, seg[0], seg[1], ac_b64(&arena, "not a signature"));
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", tampered, AC_NOW_S), "invalid-signature") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", token, AC_NOW_S + 3600), "token-expired") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", token, AC_NOW_S + 3599), "ok") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", femu_slice_from_cstr("a.b"), AC_NOW_S), "malformed") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", femu_slice_from_cstr(""), AC_NOW_S), "malformed") == 0);
+  femu_slice_t hs = ac_join(&arena, ac_b64(&arena, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"), seg[1], seg[2]);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", hs, AC_NOW_S), "malformed") == 0);
+  femu_slice_t kid = ac_join(&arena, ac_b64(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"elsewhere\"}"), seg[1], seg[2]);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", kid, AC_NOW_S), "no-matching-kid") == 0);
+
+  char epoch[33];
+  CHECK(femu_appcheck_project_epoch_text(ac, femu_slice_from_cstr("demo-ac"), epoch));
+  static const char k_aud[] = "[\"projects/1234567890\",\"projects/demo-ac\"]";
+  static const char k_iss[] = "https://firebaseappcheck.googleapis.com/1234567890";
+  /* `D3`: a token issued after the clock verifies for the Admin SDK, while the callable boundary refuses it. */
+  femu_slice_t future = ac_forge(ac, &arena, k_iss, k_aud, AC_APP, epoch, AC_NOW_S + 60, AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", future, AC_NOW_S), "ok") == 0);
+  CHECK(ac_verify(ac, &arena, future, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NOT_YET_VALID);
+  /* `D2`: an unregistered or disabled app is refused. */
+  femu_slice_t unknown = ac_forge(ac, &arena, k_iss, k_aud, "1:1234567890:web:nobody", epoch, AC_NOW_S, AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", unknown, AC_NOW_S), "unknown-app") == 0);
+  femu_slice_t disabled = ac_forge(ac, &arena, k_iss, k_aud, "1:1234567890:web:off", epoch, AC_NOW_S, AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", disabled, AC_NOW_S), "unknown-app") == 0);
+  femu_slice_t issuer = ac_forge(ac, &arena, "https://elsewhere.example/1234567890", k_aud, AC_APP, epoch, AC_NOW_S,
+                                 AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", issuer, AC_NOW_S), "claims") == 0);
+  femu_slice_t audience = ac_forge(ac, &arena, k_iss, "[\"projects/1234567890\"]", AC_APP, epoch, AC_NOW_S, AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", audience, AC_NOW_S), "claims") == 0);
+  femu_slice_t stale = ac_forge(ac, &arena, k_iss, k_aud, AC_APP, "00000000000000000000000000000000", AC_NOW_S, AC_NOW_S + 3600);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", stale, AC_NOW_S), "no-matching-kid") == 0);
+
+  /* A reset replaces the epoch: the token verified before it no longer does. */
+  femu_appcheck_rotate_epochs(ac);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", token, AC_NOW_S), "no-matching-kid") == 0);
+  CHECK(strcmp(fnac_admin_verdict(ac, &arena, "demo-ac", ac_exchange(ac, &arena, "demo-ac", AC_APP), AC_NOW_S), "ok") == 0);
+
+  /* Every reason a failure can have. */
+  CHECK(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_NONE) == NULL);
+  CHECK(strcmp(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM), "malformed") == 0);
+  CHECK(strcmp(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID), "no-matching-kid") == 0);
+  CHECK(strcmp(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_WRONG_PROJECT), "claims") == 0);
+  CHECK(strcmp(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_APP_DISABLED), "unknown-app") == 0);
+  CHECK(strcmp(femu_appcheck_admin_rejection(FEMU_APPCHECK_FAIL_NOT_YET_VALID), "not-yet-valid") == 0);
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_frames(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  char err[256];
+  femu_appcheck_t *ac = femu_appcheck_create();
+  CHECK(ac != NULL);
+  CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), err, sizeof(err)));
+  const char *reply;
+
+  /* A frame without a usable request ID is not answered: the runner's own deadline fails that call. */
+  static const char *const k_unanswered[] = {
+      "{}",
+      "[]",
+      "\"appCheck:verify\"",
+      "{\"requestId\":\"\",\"projectId\":\"demo-ac\",\"token\":\"t\"}",
+      "{\"requestId\":5,\"projectId\":\"demo-ac\",\"token\":\"t\"}",
+      "{\"requestId\":null,\"projectId\":\"demo-ac\",\"token\":\"t\"}",
+  };
+  for (size_t i = 0U; i < sizeof(k_unanswered) / sizeof(k_unanswered[0]); i++) {
+    CHECK(fnac_admin_reply(ac, &arena, k_unanswered[i], AC_NOW_S) == NULL);
+  }
+  /* The request ID is at most 128 bytes. */
+  static char frame[20000];
+  char id[160];
+  memset(id, 'i', sizeof(id));
+  id[129] = '\0';
+  snprintf(frame, sizeof(frame), "{\"requestId\":\"%s\",\"projectId\":\"demo-ac\",\"token\":\"t\"}", id);
+  CHECK(fnac_admin_reply(ac, &arena, frame, AC_NOW_S) == NULL);
+  id[128] = '\0';
+  snprintf(frame, sizeof(frame), "{\"requestId\":\"%s\",\"projectId\":\"demo-ac\",\"token\":\"t\"}", id);
+  reply = fnac_admin_reply(ac, &arena, frame, AC_NOW_S);
+  CHECK(reply != NULL && strstr(reply, id) != NULL && strstr(reply, "\"reason\":\"malformed\"") != NULL);
+
+  /* A usable request ID with an unusable rest is answered malformed, without asking the verifier (nothing observed). */
+  static const char *const k_malformed[] = {
+      "{\"requestId\":\"r2\",\"projectId\":\"demo-ac\"}",
+      "{\"requestId\":\"r3\",\"projectId\":7,\"token\":\"t\"}",
+      "{\"requestId\":\"r5\",\"projectId\":\"\",\"token\":\"t\"}",
+      "{\"requestId\":\"r7\",\"token\":\"t\"}",
+      "{\"requestId\":\"r8\",\"projectId\":\"demo-ac\",\"token\":null}",
+  };
+  size_t before = fnac_verify_observations(ac, &arena, "demo-ac");
+  for (size_t i = 0U; i < sizeof(k_malformed) / sizeof(k_malformed[0]); i++) {
+    reply = fnac_admin_reply(ac, &arena, k_malformed[i], AC_NOW_S);
+    CHECK(reply != NULL && strstr(reply, "{\"ok\":false,\"reason\":\"malformed\",\"requestId\":\"r") == reply);
+  }
+  /* The project ID is at most 256 bytes (and the runner's project is the only one ever read). */
+  char project[300];
+  memset(project, 'p', sizeof(project));
+  project[257] = '\0';
+  snprintf(frame, sizeof(frame), "{\"requestId\":\"r6\",\"projectId\":\"%s\",\"token\":\"t\"}", project);
+  CHECK(strcmp(fnac_admin_reply(ac, &arena, frame, AC_NOW_S),
+               "{\"ok\":false,\"reason\":\"malformed\",\"requestId\":\"r6\",\"type\":\"appCheck:verdict\"}") == 0);
+  project[256] = '\0';
+  snprintf(frame, sizeof(frame), "{\"requestId\":\"r6\",\"projectId\":\"%s\",\"token\":\"t\"}", project);
+  CHECK(strcmp(fnac_admin_reply(ac, &arena, frame, AC_NOW_S),
+               "{\"ok\":false,\"reason\":\"no-matching-kid\",\"requestId\":\"r6\",\"type\":\"appCheck:verdict\"}") == 0);
+  CHECK(fnac_verify_observations(ac, &arena, "demo-ac") == before);
+  /* The token is at most 16 KiB: one byte more is refused before the verifier, exactly 16 KiB reaches it. */
+  int head = snprintf(frame, sizeof(frame), "{\"requestId\":\"r4\",\"projectId\":\"demo-ac\",\"token\":\"");
+  CHECK(head > 0);
+  memset(frame + head, 'x', FEMU_APPCHECK_MAX_TOKEN_BYTES + 1U);
+  snprintf(frame + head + FEMU_APPCHECK_MAX_TOKEN_BYTES + 1U, 8U, "\"}");
+  CHECK(strstr(fnac_admin_reply(ac, &arena, frame, AC_NOW_S), "\"reason\":\"malformed\"") != NULL);
+  CHECK(fnac_verify_observations(ac, &arena, "demo-ac") == before);
+  snprintf(frame + head + FEMU_APPCHECK_MAX_TOKEN_BYTES, 8U, "\"}");
+  CHECK(strstr(fnac_admin_reply(ac, &arena, frame, AC_NOW_S), "\"reason\":\"malformed\"") != NULL);
+  CHECK(fnac_verify_observations(ac, &arena, "demo-ac") == before + 1U);
+
+  /* A NUL or a control character in the token is a malformed token; in the request ID it is echoed as JSON escapes,
+   * never raw. */
+  reply = fnac_admin_reply(ac, &arena,
+                           "{\"requestId\":\"r\\u0000\\n\\\"x\",\"projectId\":\"demo-ac\",\"token\":\"a\\u0000.b.c\"}", AC_NOW_S);
+  CHECK(strcmp(reply, "{\"ok\":false,\"reason\":\"malformed\",\"requestId\":\"r\\u0000\\n\\\"x\",\"type\":\"appCheck:verdict\"}") == 0);
+
+  /* A verdict carries no token. */
+  femu_slice_t token = ac_exchange(ac, &arena, "demo-ac", AC_APP);
+  snprintf(frame, sizeof(frame), "{\"type\":\"appCheck:verify\",\"requestId\":\"r9\",\"projectId\":\"demo-ac\",\"token\":\"%.*s\"}",
+           (int)token.len, (const char *)token.ptr);
+  CHECK(strcmp(fnac_admin_reply(ac, &arena, frame, AC_NOW_S),
+               "{\"ok\":true,\"requestId\":\"r9\",\"type\":\"appCheck:verdict\"}") == 0);
+
+  femu_appcheck_destroy(ac);
+  femu_arena_destroy(&arena);
+}
+
+/* --- App Check: an HTTP function's `getAppCheck().verifyToken()` through the runner --- */
+
+#define FNAC_APP "1:4242:web:fnac"
+
+static const char kFnacAdminConfig[] =
+    "{\"schemaVersion\":1,\"profile\":\"emulator\",\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\","
+    "\"tokenTtlSeconds\":3600,\"apps\":[{\"projectId\":\"demo-fnac\",\"projectNumber\":\"4242\",\"appId\":\"" FNAC_APP "\","
+    "\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}]}}";
+
+/* A stand-in `firebase-admin` 14 with the SDK's App Check module layout and `verifyToken` chain (`safeDecode`,
+ * `verifyContent`, then `verifySignature`, whose stock version would fetch Google's keys), its error mapper, and the
+ * consuming client. */
+static const char *const kFnacAdminDirs[] = {
+    "node_modules", "node_modules/firebase-admin", "node_modules/firebase-admin/lib",
+    "node_modules/firebase-admin/lib/utils", "node_modules/firebase-admin/lib/app-check",
+    "node_modules/firebase-functions", "node_modules/firebase-functions/lib", "node_modules/firebase-functions/lib/common",
+    "node_modules/firebase-functions/lib/common/providers", "node_modules/firebase-functions/lib/v2",
+};
+static const char *const kFnacAdminFiles[][2] = {
+    {"package.json", "{\"name\":\"fnac-admin\",\"type\":\"module\",\"main\":\"index.mjs\"}\n"},
+    /* With App Check served the callable App Check options must be readable, so the SDK's module layout is present. */
+    {"node_modules/firebase-functions/package.json",
+     "{\"name\":\"firebase-functions\",\"version\":\"7.3.2\",\"main\":\"lib/index.js\"}\n"},
+    {"node_modules/firebase-functions/lib/index.js", "module.exports = {};\n"},
+    {"node_modules/firebase-functions/lib/common/providers/https.js",
+     "exports.onCallHandler = function (opts, handler, version) {\n"
+     "  return async function callableWrapper(req, res) { res.status(500).end(); };\n"
+     "};\n"},
+    {"node_modules/firebase-functions/lib/v2/trace.js",
+     "exports.wrapTraceContext = function (handler) { return function traced(...a) { return handler(...a); }; };\n"},
+    {"node_modules/firebase-functions/lib/common/onInit.js",
+     "exports.withInit = function (func) { return function initialized(...a) { return func(...a); }; };\n"},
+    {".env", "FIREEMU_APP_CHECK_ADMIN=0\nFIREEMU_AUTH_BLOCKING_JWKS=from-dotenv\nFNAC_KEPT=kept\n"},
+    {"node_modules/firebase-admin/package.json",
+     "{\"name\":\"firebase-admin\",\"version\":\"14.5.0\",\"main\":\"lib/index.js\"}\n"},
+    {"node_modules/firebase-admin/lib/index.js", "module.exports = {};\n"},
+    {"node_modules/firebase-admin/lib/utils/index.js",
+     "exports.findProjectId = (app) => Promise.resolve(app.options.projectId);\n"},
+    {"node_modules/firebase-admin/lib/utils/jwt.js",
+     "exports.JwtErrorCode = { NO_MATCHING_KID: 'no-matching-kid-error', INVALID_SIGNATURE: 'invalid-token',\n"
+     "  TOKEN_EXPIRED: 'token-expired', INVALID_ARGUMENT: 'invalid-argument', KEY_FETCH_ERROR: 'no-matching-kid-error' };\n"
+     "class JwtError extends Error { constructor(code, message) { super(message); this.code = code; } }\n"
+     "exports.JwtError = JwtError;\n"},
+    {"node_modules/firebase-admin/lib/app-check/app-check-api-client-internal.js",
+     "class FirebaseAppCheckError extends Error {\n"
+     "  constructor(info) { super(info.message); this.code = `app-check/${info.code}`; }\n"
+     "}\n"
+     "class AppCheckApiClient { verifyReplayProtection() { return Promise.reject(new Error('stock: would call Google')); } }\n"
+     "exports.FirebaseAppCheckError = FirebaseAppCheckError;\n"
+     "exports.AppCheckApiClient = AppCheckApiClient;\n"},
+    {"node_modules/firebase-admin/lib/app-check/token-verifier.js",
+     "const jwt = require('../utils/jwt.js');\n"
+     "const { FirebaseAppCheckError } = require('./app-check-api-client-internal.js');\n"
+     "class AppCheckTokenVerifier {\n"
+     "  constructor(app) { this.app = app; }\n"
+     "  verifyToken(token) {\n"
+     "    return Promise.resolve().then(() => { const decoded = this.safeDecode(token); this.verifyContent(decoded);\n"
+     "      return this.verifySignature(token).then(() => decoded.payload); });\n"
+     "  }\n"
+     "  safeDecode(token) {\n"
+     "    try { const [h, p] = token.split('.'); return { header: JSON.parse(Buffer.from(h, 'base64url')),\n"
+     "      payload: JSON.parse(Buffer.from(p, 'base64url')) }; }\n"
+     "    catch { throw new FirebaseAppCheckError({ code: 'invalid-argument', message: 'Decoding App Check token failed.' }); }\n"
+     "  }\n"
+     "  verifyContent(decoded) {\n"
+     "    if (decoded.header.alg !== 'RS256') throw new FirebaseAppCheckError({ code: 'invalid-argument', message: 'alg' });\n"
+     "  }\n"
+     "  verifySignature() { return Promise.reject(new Error('stock: would fetch Google keys')); }\n"
+     "  mapJwtErrorToAppCheckError(error) {\n"
+     "    if (error.code === jwt.JwtErrorCode.TOKEN_EXPIRED) return new FirebaseAppCheckError({ code: 'app-check-token-expired', message: 'expired' });\n"
+     "    if (error.code === jwt.JwtErrorCode.INVALID_SIGNATURE) return new FirebaseAppCheckError({ code: 'invalid-argument', message: 'invalid signature' });\n"
+     "    if (error.code === jwt.JwtErrorCode.NO_MATCHING_KID) return new FirebaseAppCheckError({ code: 'invalid-argument', message: 'kid' });\n"
+     "    return new FirebaseAppCheckError({ code: 'invalid-argument', message: error.message });\n"
+     "  }\n"
+     "}\n"
+     "exports.AppCheckTokenVerifier = AppCheckTokenVerifier;\n"},
+    {"index.mjs",
+     "import { createRequire } from 'node:module';\n"
+     "const require = createRequire(import.meta.url);\n"
+     "const { AppCheckTokenVerifier } = require('firebase-admin/lib/app-check/token-verifier.js');\n"
+     "const { AppCheckApiClient } = require('firebase-admin/lib/app-check/app-check-api-client-internal.js');\n"
+     "const http = (fn) => { fn.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } }; return fn; };\n"
+     "const outcome = (promise, res) => promise.then((v) => res.status(200).json({ ok: true, sub: v ? v.sub : null }),\n"
+     "  (e) => res.status(200).json({ ok: false, code: e.code ?? null, message: String(e.message) }));\n"
+     "export const verify = http((req, res) => outcome(new AppCheckTokenVerifier({ options: { projectId: req.query.project ||\n"
+     "  'demo-fnac' } }).verifyToken(req.get('x-firebase-appcheck') || ''), res));\n"
+     "export const replay = http((req, res) => outcome(new AppCheckApiClient().verifyReplayProtection('t'), res));\n"
+     "export const env = http((req, res) => res.status(200).json({ admin: process.env.FIREEMU_APP_CHECK_ADMIN ?? null,\n"
+     "  jwks: process.env.FIREEMU_AUTH_BLOCKING_JWKS ?? null, kept: process.env.FNAC_KEPT ?? null }));\n"},
+};
+
+static bool fnac_admin_start(femu_server_t *srv, char *fn_dir, size_t cap, bool app_check) {
+  snprintf(fn_dir, cap, "/tmp/femu-fnac-admin-XXXXXX");
+  CHECK(mkdtemp(fn_dir) != NULL);
+  char path[512];
+  for (size_t i = 0U; i < sizeof(kFnacAdminDirs) / sizeof(kFnacAdminDirs[0]); i++) {
+    snprintf(path, sizeof(path), "%s/%s", fn_dir, kFnacAdminDirs[i]);
+    CHECK(mkdir(path, 0700) == 0);
+  }
+  for (size_t i = 0U; i < sizeof(kFnacAdminFiles) / sizeof(kFnacAdminFiles[0]); i++) {
+    m7_write_text_file(fn_dir, kFnacAdminFiles[i][0], kFnacAdminFiles[i][1]);
+  }
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fnac";
+  cfg.functions_dir = fn_dir;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.appcheck_config_json = app_check ? kFnacAdminConfig : NULL;
+  bool ok = femu_server_init(srv, &cfg);
+  CHECK(ok);
+  return ok;
+}
+
+static void fnac_admin_stop(femu_server_t *srv, const char *fn_dir) {
+  femu_server_destroy(srv);
+  const char *files[sizeof(kFnacAdminFiles) / sizeof(kFnacAdminFiles[0])];
+  for (size_t i = 0U; i < sizeof(kFnacAdminFiles) / sizeof(kFnacAdminFiles[0]); i++) files[i] = kFnacAdminFiles[i][0];
+  fnac_cleanup_dir(fn_dir, files, sizeof(files) / sizeof(files[0]), kFnacAdminDirs,
+                   sizeof(kFnacAdminDirs) / sizeof(kFnacAdminDirs[0]));
+}
+
+/* `GET /demo-fnac/us-central1/<target>` with `X-Firebase-AppCheck: <token>` (none when NULL); the response body. */
+static const char *fnac_admin_get(femu_server_t *srv, const char *target, const char *token, char *resp, size_t cap) {
+  static char headers[8192];
+  if (token != NULL) {
+    snprintf(headers, sizeof(headers), "X-Firebase-AppCheck: %s\r\n", token);
+  } else {
+    headers[0] = '\0';
+  }
+  char path[256];
+  snprintf(path, sizeof(path), "/demo-fnac/us-central1/%s", target);
+  CHECK(ace_call(srv, srv->bound_functions_port, "GET", path, headers, NULL, NULL, resp, cap) == 200U);
+  return m7_http_body((const uint8_t *)resp);
+}
+
+/* With App Check served, the runner's instrumentation passes its startup self-test against the daemon and every
+ * `verifyToken` signature step is the daemon's verdict, against the project's current epoch; the consuming check is
+ * refused without reaching Google. Without App Check nothing is patched (the stock SDK, which rejects every token of
+ * this daemon). The daemon's own environment routes never come from the user's dotenv files. */
+static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void) {
+  char fn_dir[256];
+  femu_server_t srv;
+  if (!fnac_admin_start(&srv, fn_dir, sizeof(fn_dir), true)) return;
+  static char resp[65536];
+  static char token[4096];
+  char control[160];
+  snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
+
+  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), "{\"admin\":\"1\",\"jwks\":null,\"kept\":\"kept\"}") == 0);
+
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken", NULL,
+                 NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", resp, sizeof(resp)) == 200U);
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", token, resp, sizeof(resp)), "{\"ok\":true,\"sub\":\"" FNAC_APP "\"}") == 0);
+  /* Another project, a forged signature: the daemon's reasons through the SDK's own mapper. */
+  CHECK(strcmp(fnac_admin_get(&srv, "verify?project=demo-other", token, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"kid\"}") == 0);
+  static char forged[4200];
+  snprintf(forged, sizeof(forged), "%s", token);
+  char *sig = strrchr(forged, '.');
+  CHECK(sig != NULL && sig[1] != '\0');
+  sig[1] = sig[1] == 'A' ? 'B' : 'A';
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", forged, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"invalid signature\"}") == 0);
+  /* What the SDK decodes itself never reaches the daemon. */
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", "not-a-token", resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"Decoding App Check token failed.\"}") == 0);
+  CHECK(strstr(fnac_admin_get(&srv, "replay", NULL, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/unimplemented\",\"message\":\"verifyToken({ consume: true }) is not "
+               "supported by fireemu") != NULL);
+
+  /* Each verification is observed, without the token. */
+  CHECK(ace_call(&srv, srv.bound_http_port, "GET", "/v1/sessions/default/appCheck/observations", control, NULL, NULL, resp,
+                 sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"operation\":\"verifyToken\"") != NULL && strstr(resp, token) == NULL);
+
+  /* A reset replaces the epoch: the same token no longer verifies, a fresh one does. */
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) ==
+        200U);
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", token, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"kid\"}") == 0);
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken", NULL,
+                 NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", resp, sizeof(resp)) == 200U);
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", token, resp, sizeof(resp)), "{\"ok\":true,\"sub\":\"" FNAC_APP "\"}") == 0);
+  fnac_admin_stop(&srv, fn_dir);
+
+  /* Without App Check: not asked for, nothing patched. */
+  if (!fnac_admin_start(&srv, fn_dir, sizeof(fn_dir), false)) return;
+  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), "{\"admin\":null,\"jwks\":null,\"kept\":\"kept\"}") == 0);
+  CHECK(strcmp(fnac_admin_get(&srv, "verify", token, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":null,\"message\":\"stock: would fetch Google keys\"}") == 0);
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", NULL, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":null,\"message\":\"stock: would call Google\"}") == 0);
+  fnac_admin_stop(&srv, fn_dir);
 }
