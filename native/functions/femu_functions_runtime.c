@@ -2054,20 +2054,15 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
   fn_db_free(&body);
 }
 
-/* The caller's address as text (`std::net::IpAddr` `Display`: dotted IPv4, compressed IPv6). False when the socket
- * cannot name an IP peer: nothing is then claimed about where the request came from. */
+/* The caller's address as dotted text (`std::net::IpAddr` `Display`). The listeners are IPv4 only
+ * (`femu_event_loop.c`), so an IPv4 peer is the only kind; false when the socket cannot name one, and nothing is then
+ * claimed about where the request came from. */
 static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
-  struct sockaddr_storage peer;
+  struct sockaddr_in peer;
   socklen_t len = (socklen_t)sizeof(peer);
   memset(&peer, 0, sizeof(peer));
-  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return false;
-  if (peer.ss_family == AF_INET) {
-    return inet_ntop(AF_INET, &((const struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap) != NULL;
-  }
-  if (peer.ss_family == AF_INET6) {
-    return inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap) != NULL;
-  }
-  return false;
+  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0 || peer.sin_family != AF_INET) return false;
+  return inet_ntop(AF_INET, &peer.sin_addr, out, (socklen_t)cap) != NULL;
 }
 
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
@@ -2373,7 +2368,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   if (strict) {
     /* Where the request came from, as production's front end sets it (reference `http.rs`
      * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
-    char peer[INET6_ADDRSTRLEN];
+    char peer[INET_ADDRSTRLEN];
     if (rt_peer_address(client_conn, peer, sizeof(peer))) fn_db_printf(&ureq, "X-Forwarded-For: %s\r\n", peer);
     fn_db_puts(&ureq, "X-Forwarded-Proto: https\r\n");
   }
