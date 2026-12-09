@@ -8059,12 +8059,15 @@ static femu_svc_err_t fs_collection_ids_page(const femu_services_t *svc,
   fs_child_scan_t ids;
   femu_slice_t scan_prefix;
   if (!fs_scan_children(rtree, proj, db, parent_rel, false, arena, &ids, &scan_prefix)) return FEMU_SVC_ERR_OOM;
+  // tmt:ignore[comparison-boundary] sorting one id changes nothing
   if (ids.count > 1U) qsort(ids.ids, ids.count, sizeof(femu_slice_t), fs_slice_qsort_cmp);
   size_t first = 0U;
   while (has_after && first < ids.count && femu_slice_cmp(ids.ids[first], after) <= 0) first++;
   size_t remaining = ids.count - first;
+  // tmt:ignore[comparison-boundary,comparison-margin] equal counts give the same page
   size_t emit = remaining > page_size ? page_size : remaining;
   bool ok = true;
+  // tmt:ignore[comparison-boundary] an empty page copies nothing and gets no token either way
   if (emit > 0U) {
     femu_slice_t *page = (femu_slice_t *)femu_arena_alloc(arena, emit * sizeof(femu_slice_t));
     ok = page != NULL;
@@ -12618,6 +12621,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
   size_t count = 0U;
   femu_slice_t next_token;
   femu_svc_err_t perr = fs_collection_ids_page(
+      // tmt:ignore[comparison-boundary,integer-threshold] an empty after sorts before every id, and a one-byte token never decodes (refused above)
       svc, rtree, proj, db, parent_rel, page_size, token.len > 0U, after, arena, &ids, &count, &next_token);
   if (perr != FEMU_SVC_OK) {
     grpc_fail(perr, out_grpc_status, out_grpc_msg);
@@ -12631,6 +12635,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
     (void)sbuf_put_tag_len(&msg, 1U, ids[i].len);
     (void)sbuf_put(&msg, ids[i].ptr, ids[i].len);
   }
+  // tmt:ignore[integer-threshold] a page token is base64 of a hash and a name, never one character
   if (next_token.len > 0U) {
     (void)sbuf_put_tag_len(&msg, 2U, next_token.len);
     (void)sbuf_put(&msg, next_token.ptr, next_token.len);
@@ -12786,6 +12791,7 @@ static void grpc_batch_write(femu_services_t *svc,
     return;
   }
   fs_write_op_t *ops = NULL;
+  // tmt:ignore[comparison-boundary] the arena gives a usable pointer for a zero-size request, and nothing is written to it
   if (wcnt > 0U) {
     ops = (fs_write_op_t *)femu_arena_alloc(arena, wcnt * sizeof(fs_write_op_t));
     if (ops == NULL) {
@@ -12795,6 +12801,7 @@ static void grpc_batch_write(femu_services_t *svc,
   }
   size_t wi = 0U;
   pos = 0U;
+  // tmt:ignore[comparison-boundary,comparison-margin] every write was counted in the first pass, so neither bound decides where the second one stops
   while (pos < pb_req.len && wi < wcnt) {
     grpc_pb_field_t f;
     (void)grpc_pb_next_field(pb_req, &pos, &f); /* decoded above */
@@ -12818,6 +12825,7 @@ static void grpc_batch_write(femu_services_t *svc,
   sbuf_init(&results, arena, 128U);
   sbuf_init(&statuses, arena, 64U);
   fs_batch_write_apply(svc, proj, db, ops, wcnt, auth, admin_bypass, now, arena, true, &results, &statuses);
+  // tmt:ignore[comparison-boundary,integer-threshold] appending nothing changes nothing, and a status is at least two bytes
   if (!statuses.oom && statuses.len > 0U) (void)sbuf_put(&results, statuses.buf, statuses.len);
   if (statuses.oom) results.oom = true;
   sbuf_free(&statuses);

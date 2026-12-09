@@ -2,28 +2,31 @@
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_MUT_FIRESTORE and in
    test/suites/43-mut-firestore.suite, so the main table and the shared files need no edit to add one. */
 
-#define FEMU_TEST_SUITES_MUT_FIRESTORE(X)   \
-  X(test_mut_firestore_boundaries)          \
-  X(test_mut_firestore_transcoder)          \
-  X(test_mut_firestore_rust_debug_str)      \
-  X(test_mut_firestore_field_paths)         \
-  X(test_mut_firestore_list_order_by)       \
-  X(test_mut_firestore_page_tokens)         \
-  X(test_mut_firestore_request_query)       \
-  X(test_mut_firestore_auto_id_and_doubles) \
-  X(test_mut_firestore_query_limits)        \
-  X(test_mut_firestore_value_limits)        \
-  X(test_mut_firestore_query_shape)         \
-  X(test_mut_firestore_token_audience)      \
-  X(test_mut_firestore_database_ids)        \
-  X(test_mut_firestore_double_output)       \
-  X(test_mut_firestore_json_write_doubles)  \
-  X(test_mut_firestore_many_orders)         \
-  X(test_mut_firestore_list_in_transaction) \
-  X(test_mut_firestore_partition_pages)     \
-  X(test_mut_firestore_list_pages)          \
-  X(test_mut_firestore_rest_routes)         \
-  X(test_mut_firestore_tx_find_nearest)
+#define FEMU_TEST_SUITES_MUT_FIRESTORE(X)        \
+  X(test_mut_firestore_boundaries)               \
+  X(test_mut_firestore_transcoder)               \
+  X(test_mut_firestore_rust_debug_str)           \
+  X(test_mut_firestore_field_paths)              \
+  X(test_mut_firestore_list_order_by)            \
+  X(test_mut_firestore_page_tokens)              \
+  X(test_mut_firestore_request_query)            \
+  X(test_mut_firestore_auto_id_and_doubles)      \
+  X(test_mut_firestore_query_limits)             \
+  X(test_mut_firestore_value_limits)             \
+  X(test_mut_firestore_query_shape)              \
+  X(test_mut_firestore_token_audience)           \
+  X(test_mut_firestore_database_ids)             \
+  X(test_mut_firestore_double_output)            \
+  X(test_mut_firestore_json_write_doubles)       \
+  X(test_mut_firestore_many_orders)              \
+  X(test_mut_firestore_list_in_transaction)      \
+  X(test_mut_firestore_partition_pages)          \
+  X(test_mut_firestore_list_pages)               \
+  X(test_mut_firestore_rest_routes)              \
+  X(test_mut_firestore_tx_find_nearest)          \
+  X(test_mut_firestore_collection_ids)           \
+  X(test_mut_firestore_grpc_collection_ids)      \
+  X(test_mut_firestore_grpc_batch_write_framing)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1904,5 +1907,154 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_tx_find_nearest(void) {
   if (st != 200U) fprintf(stderr, "  commit: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
   CHECK(st == 200U);
 #undef MF_VEC1
+  mf_env_destroy(&e);
+}
+
+/* --- ListCollectionIds: name order, a token past every id of another parent --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_collection_ids(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* `a-b/x` sorts before `a/x` as a key ('-' < '/'), but the ids are listed by name: a, a-b. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/a-b/x", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/a/x", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", "{}") == 200U);
+  CHECK(mf_is(&e, "{\"collectionIds\":[\"a\",\"a-b\"]}"));
+  /* A token after `a-b` used below `a/x`, whose only collection is `a`: nothing is left. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/a/x/a/y", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/b/x", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", "{\"pageSize\":2}") == 200U);
+  CHECK(mf_has(&e, "{\"collectionIds\":[\"a\",\"a-b\"],\"nextPageToken\":"));
+  char tok[512];
+  CHECK(fsc_json_str(e.rb, "nextPageToken", tok, sizeof(tok)));
+  char body[700];
+  (void)snprintf(body, sizeof(body), "{\"pageToken\":\"%s\"}", tok);
+  CHECK(mf_req(&e, "POST", FSC_DOCS "/a/x:listCollectionIds", "", body) == 200U);
+  CHECK(mf_is(&e, "{}"));
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", body) == 200U);
+  CHECK(mf_is(&e, "{\"collectionIds\":[\"b\"]}"));
+  mf_env_destroy(&e);
+}
+
+/* --- gRPC ListCollectionIds: its four fields, unknown fields, short tokens, a trailing byte --- */
+
+/* ListCollectionIds over gRPC with `extra` appended after `parent` (field 1). */
+static uint32_t mf_grpc_lcids(mf_env_t *e, const uint8_t *extra, size_t extra_len, uint8_t **framed, size_t *flen,
+                              const char **msg) {
+  uint8_t req[512];
+  size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+  CHECK(n + extra_len <= sizeof(req));
+  if (extra_len > 0U) memcpy(req + n, extra, extra_len);
+  return fsc_grpc(&e->svc, &e->arena, e->now, "ListCollectionIds", "Bearer owner", req, n + extra_len, msg, framed, flen,
+                  NULL);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_collection_ids(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/gc/x", "", "{\"fields\":{}}") == 200U);
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  const char *msg = NULL;
+
+  /* No extra field: the one collection. */
+  CHECK(mf_grpc_lcids(&e, NULL, 0U, &framed, &flen, &msg) == 0U);
+  CHECK(mf_find_bytes(framed, flen, "gc") != SIZE_MAX);
+  free(framed);
+
+  /* An unknown field 5 (a varint) is skipped. */
+  {
+    uint8_t x[8];
+    size_t xn = fsc_pb_varint(x, 0U, 5U, 1U);
+    uint32_t st = mf_grpc_lcids(&e, x, xn, &framed, &flen, &msg);
+    if (st != 0U) fprintf(stderr, "  field 5: %u %s\n", (unsigned)st, msg != NULL ? msg : "");
+    CHECK(st == 0U && mf_find_bytes(framed, flen, "gc") != SIZE_MAX);
+    free(framed);
+  }
+
+  /* `read_time` (field 4) between the first collection and a second one ten seconds later. */
+  e.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 10, 0U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/gd/x", "", "{\"fields\":{}}") == 200U);
+  {
+    uint8_t ts[16], x[24];
+    size_t tn = fsc_pb_varint(ts, 0U, 1U, (uint64_t)(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 5));
+    size_t xn = fsc_pb_bytes(x, 0U, 4U, ts, tn);
+    uint32_t st = mf_grpc_lcids(&e, x, xn, &framed, &flen, &msg);
+    if (st != 0U) fprintf(stderr, "  read_time: %u %s\n", (unsigned)st, msg != NULL ? msg : "");
+    CHECK(st == 0U && mf_find_bytes(framed, flen, "gc") != SIZE_MAX && mf_find_bytes(framed, flen, "gd") == SIZE_MAX);
+    free(framed);
+    CHECK(mf_grpc_lcids(&e, NULL, 0U, &framed, &flen, &msg) == 0U);
+    CHECK(mf_find_bytes(framed, flen, "gd") != SIZE_MAX);
+    free(framed);
+  }
+
+  /* A one-byte page token (field 3) is decoded and refused. */
+  {
+    uint8_t x[8];
+    size_t xn = fsc_pb_bytes(x, 0U, 3U, "x", 1U);
+    CHECK(mf_grpc_lcids(&e, x, xn, &framed, &flen, &msg) == FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(msg != NULL && strcmp(msg, "Invalid page token") == 0);
+    free(framed);
+  }
+
+  /* Field number 0 is no field (prost: "invalid tag value: 0"). */
+  {
+    uint8_t x[2] = {0x00U, 0x01U};
+    CHECK(mf_grpc_lcids(&e, x, 2U, &framed, &flen, &msg) == FEMU_GRPC_INVALID_ARGUMENT);
+    free(framed);
+  }
+  /* A lone trailing byte (the tag of a varint field 2 without its value) is malformed. */
+  {
+    uint8_t x[1] = {0x10U};
+    CHECK(mf_grpc_lcids(&e, x, 1U, &framed, &flen, &msg) == FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(msg != NULL && strcmp(msg, "Malformed ListCollectionIdsRequest") == 0);
+    free(framed);
+  }
+  mf_env_destroy(&e);
+}
+
+/* --- gRPC BatchWrite request framing: wire types of fields 1-3, unknown fields, a trailing byte --- */
+static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_batch_write_framing(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  const char *msg = NULL;
+  /* `Write { 1: update Document { 1: name } }` */
+  uint8_t doc[160], wr[192];
+  size_t dn = fsc_pb_str(doc, 0U, 1U, FSC_NAME "/bw/a");
+  size_t wn = fsc_pb_bytes(wr, 0U, 1U, doc, dn);
+  static const struct {
+    uint8_t field;
+    bool varint;
+    bool ok;
+  } kExtra[] = {
+      {0U, false, true},  /* none */
+      {9U, true, true},   /* an unknown varint field is skipped */
+      {1U, true, false},  /* `database` as a varint */
+      {2U, true, false},  /* a write as a varint */
+      {3U, true, false},  /* `labels` as a varint */
+  };
+  for (size_t i = 0U; i < sizeof(kExtra) / sizeof(kExtra[0]); i++) {
+    uint8_t req[512];
+    size_t n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/(default)");
+    n = fsc_pb_bytes(req, n, 2U, wr, wn);
+    if (kExtra[i].field != 0U) n = fsc_pb_varint(req, n, kExtra[i].field, 1U);
+    uint32_t st = fsc_grpc(&e.svc, &e.arena, e.now, "BatchWrite", "Bearer owner", req, n, &msg, &framed, &flen, NULL);
+    if ((st == 0U) != kExtra[i].ok) fprintf(stderr, "  batchWrite extra %zu: %u %s\n", i, (unsigned)st, msg != NULL ? msg : "");
+    CHECK((st == 0U) == kExtra[i].ok);
+    if (!kExtra[i].ok) CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
+    free(framed);
+  }
+  /* A lone trailing byte is malformed. */
+  {
+    uint8_t req[512];
+    size_t n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/(default)");
+    n = fsc_pb_bytes(req, n, 2U, wr, wn);
+    req[n++] = 0x48U; /* the tag of varint field 9, without its value */
+    CHECK(fsc_grpc(&e.svc, &e.arena, e.now, "BatchWrite", "Bearer owner", req, n, &msg, &framed, &flen, NULL) ==
+          FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
+    free(framed);
+  }
   mf_env_destroy(&e);
 }
