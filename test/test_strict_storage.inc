@@ -1656,6 +1656,25 @@ static FEMU_TEST_NOINLINE void test_strict_storage_production_helpers(void) {
   ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"kind\":\"k\"}");
   CHECK(ss_frame(&s, &r, 16U, &arena));
   CHECK(ss_answer_count(&r, "vary") == 2U && ss_answer_is(&r, "access-control-allow-origin", "https://app.example"));
+  /* A 14-byte name is not an `access-control-` header, whatever byte follows it in memory. */
+  femu_slice_t short_name = femu_slice_from_bytes((const uint8_t *)"access-control-x", 14U);
+  for (size_t with_origin = 0U; with_origin < 2U; with_origin++) {
+    s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, with_origin == 1U ? "https://app.example" : NULL);
+    ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"kind\":\"k\"}");
+    r.hdrs[0].name = short_name;
+    r.hdrs[0].value = femu_slice_from_cstr("v");
+    r.count = 1U;
+    CHECK(ss_frame(&s, &r, 16U, &arena));
+    CHECK(femu_slice_eq(r.hdrs[0].name, short_name));
+  }
+  /* The `Vary` search reads only live headers: a removed `vary` left past the count does not stop `Vary: Origin`. */
+  s = ss_shape(FEMU_ST_WIRE_FIREBASE, "GET", false, true, false, "https://app.example");
+  ss_answer(&r, 200U, "application/json; charset=UTF-8", "{\"name\":\"n\"}");
+  static const char *const k_replaced[] = {"a1", "vary", "pragma", "expires", "cache-control", "x-content-type-options",
+                                           "vary"};
+  for (size_t i = 0U; i < sizeof(k_replaced) / sizeof(k_replaced[0]); i++) ss_answer_add(&r, k_replaced[i], "old");
+  CHECK(ss_frame(&s, &r, 16U, &arena));
+  CHECK(ss_answer_count(&r, "vary") == 1U && ss_answer_is(&r, "vary", "Origin"));
 
   /* The content type is read without regard to case, whole, and may be exactly `application/json`. */
   s = ss_shape(FEMU_ST_WIRE_GCS, "GET", false, true, false, NULL);
