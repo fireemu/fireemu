@@ -86,6 +86,7 @@ See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.
 make build           # Build test suite and CLI daemon (`femu_cli`)
 make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases (each test/suites group in its own process, at once)
 make test-serial     # The same suites in one process, in order
+                     # (builds are incremental and parallel: JOBS=<n>, CC=/usr/bin/clang by default where present)
 make verify-all      # All layers in parallel, cached: PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC,
                      # unit/E2E tests, ASan+UBSan run, leak check, fuzz-corpus replay, Rust diff-test (VERIFY_ARGS=--no-cache to redo all)
 make test-asan       # Test suite under ASan+UBSan

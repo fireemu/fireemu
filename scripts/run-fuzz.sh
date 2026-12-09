@@ -23,14 +23,14 @@ upper() { echo "$1" | tr 'a-z' 'A-Z'; }
 
 case "$mode" in
   replay)
-    cc=${CC:-cc}
-    if [ -x /usr/bin/clang ]; then cc=/usr/bin/clang; fi
+    # バイナリは`make fuzz-replay-bins`が作る（ライブラリを1回だけASan付きでコンパイルし、各対象はハーネスだけ）。
+    make --no-print-directory -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" fuzz-replay-bins >"$out/replay-build.log" 2>&1 || {
+      cat "$out/replay-build.log" >&2
+      exit 1
+    }
     pids=""
     for t in $TARGETS; do
       (
-        # shellcheck disable=SC2086
-        "$cc" $SAN_FLAGS -DFEMU_FUZZ_STANDALONE "-DFEMU_FUZZ_TARGET_$(upper "$t")" $CPPFLAGS $LIB_SRCS \
-          test/fuzz/fuzz_targets.c -lm -o "$out/replay_$t"
         find "test/fuzz/corpus/$t" -type f -print0 | LC_ALL=C sort -z | \
           ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
           xargs -0 "$out/replay_$t"
