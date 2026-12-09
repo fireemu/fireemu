@@ -96,5 +96,8 @@ schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
+# 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
+schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

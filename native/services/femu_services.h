@@ -323,6 +323,10 @@ typedef struct {
   size_t run_md5_len;
   uint32_t run_crc32c;
   size_t run_crc_len;
+  /* Strict, JSON API: the `Origin` of the request that started the session (empty: none); the 499 of a cancelled
+   * session is answered for it. */
+  char origin[256];
+  size_t origin_len;
 } femu_storage_upload_t;
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U

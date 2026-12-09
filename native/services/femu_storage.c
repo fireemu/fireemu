@@ -3170,6 +3170,8 @@ typedef struct {
   const char *ac_operation;
   femu_slice_t ac_bucket, ac_name;
   femu_appcheck_storage_admission_t ac;
+  /* The origin that started the cancelled session a 499 answers for (strict; empty: none). */
+  femu_slice_t session_origin;
   bool owner;
   femu_cel_auth_t auth;
   femu_slice_t raw_auth;
@@ -5932,6 +5934,15 @@ static const char *se_fb_session_status(const femu_storage_upload_t *u) {
   return u->state == FEMU_ST_UPLOAD_CANCELLED ? "cancelled" : "final";
 }
 
+/* The 499 of a cancelled JSON API session, answered for the origin that started it (reference `gcs_upload`,
+ * `gcs_resumable_put`: `upload_origin`; `storage_server::serve` keeps it though the request names none). */
+static bool se_session_cancelled(se_ctx_t *c, const femu_storage_upload_t *u) {
+  if (c->strict && u->origin_len > 0U) {
+    c->session_origin = femu_slice_from_bytes((const uint8_t *)u->origin, u->origin_len);
+  }
+  return se_client_closed_request(c);
+}
+
 static bool se_has_command(femu_slice_t commands, const char *want) {
   size_t p = 0U;
   while (p <= commands.len) {
@@ -7215,7 +7226,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   /* A cancelled session answers 499 to a status query and to a chunk alike (recorded); only a finalized session has
    * an object to report, and a chunk sent into any other ended session is the bare 400. */
-  if (u->state == FEMU_ST_UPLOAD_CANCELLED) return se_client_closed_request(c);
+  if (u->state == FEMU_ST_UPLOAD_CANCELLED) return se_session_cancelled(c, u);
   bool status_check = has_range && (probe || star_zero);
   if (u->state == FEMU_ST_UPLOAD_DENIED || (u->state == FEMU_ST_UPLOAD_FINAL && !status_check)) {
     return se_plain_status(c, 400U);
@@ -7284,7 +7295,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
       return se_gcs_err(c, 400U, femu_slice_from_cstr("upload already finalized"), "invalid");
     }
     if (u->state == FEMU_ST_UPLOAD_ACTIVE) se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
-    return se_client_closed_request(c);
+    return se_session_cancelled(c, u);
   }
   if (se_is(method, "PUT") || has_id) {
     if (!has_id) return se_plain_status(c, 400U);
@@ -7360,6 +7371,12 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, trim_ascii_ws(c->req->body));
     if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
     se_session_expect(u, &declared);
+    /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
+     * is not kept. */
+    femu_slice_t starter_origin = femu_slice_from_cstr("");
+    if (c->strict && se_hdr(c, "origin", &starter_origin) && se_header_safe(starter_origin)) {
+      (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
+    }
     se_hdr_out(c, "location",
                se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
                       (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,
@@ -8543,7 +8560,12 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     se_hdr_out(&c, "access-control-expose-headers", femu_slice_from_cstr(SE_EXPOSED_HEADERS));
     se_hdr_out(&c, "vary", femu_slice_from_cstr("Origin"));
   }
-  if (json_api_cors && has_origin) se_json_api_cors(&c, origin);
+  /* A cancelled session's 499 is answered for the origin that started it, whatever this request names. */
+  if (json_api_cors && *c.status == 499U && c.session_origin.len > 0U) {
+    se_json_api_cors(&c, c.session_origin);
+  } else if (json_api_cors && has_origin) {
+    se_json_api_cors(&c, origin);
+  }
   if (bucket_cors != NULL) se_apply_bucket_cors(&c, bucket_cors, has_origin, origin, cors_route.firebase);
   return true;
 }

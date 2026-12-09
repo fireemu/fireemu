@@ -29,7 +29,8 @@
   X(test_strict_storage5_fb_multipart_recording) \
   X(test_strict_storage5_json_multipart_refusals) \
   X(test_strict_storage5_put_clears_cache_control) \
-  X(test_strict_storage5_absent_and_malformed)
+  X(test_strict_storage5_absent_and_malformed) \
+  X(test_strict_storage5_session_origin)
 
 #define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
 #define S5_NONE NULL, 0U
@@ -1170,6 +1171,59 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_absent_and_malformed(void) {
       }
       CHECK(s5_ct_is("application/json; charset=UTF-8"));
     }
+    s2_close(&s);
+  }
+}
+
+/* Reference `strict_v3_cancel_and_session_read_retain_the_initiating_origin` (storage_cors.rs; recorded,
+ * STORAGE-STRICTNESS-OBS run-2, `V3-*-cancel` and `V3-*-session-read`): the 499 of a cancel and of a later status
+ * check carries the CORS headers of the origin that started the session, though neither request names one. A
+ * session started without an origin, and the emulator profile, carry none. */
+/* `s2_header` answers from one buffer, so each header is compared before the next is read. */
+static bool s5_header_is(const char *name, const char *want) {
+  const char *got = s2_header(name);
+  return got != NULL && strcmp(got, want) == 0;
+}
+
+static bool s5_cors_is(const char *origin) {
+  if (origin == NULL) {
+    return s2_header("access-control-allow-origin") == NULL && s2_header("access-control-allow-credentials") == NULL;
+  }
+  return s5_header_is("access-control-allow-origin", origin) &&
+         s5_header_is("access-control-expose-headers", "Cache-Control, Content-Type, Date, Expires, Pragma, Vary") &&
+         s5_header_is("access-control-allow-credentials", "true") && s5_header_is("vary", "Origin, X-Origin");
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_session_origin(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    const char *kept = strict != 0 ? "http://localhost:3000" : NULL;
+    const char *start = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=cancel.txt";
+    CHECK(s5_req(&s, "POST", start, S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);
+    const char *session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "DELETE", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(kept));
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(kept));
+    /* A request that names its own origin is answered for that one in strict... */
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}, {"origin", "http://127.0.0.1:5000"}),
+                 "") == 499U);
+    if (strict != 0) CHECK(s5_cors_is("http://localhost:3000"));
+    /* ...and a session started with no origin carries none. */
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=quiet.txt", S5_NONE,
+                 "") == 200U);
+    session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "DELETE", session, S5_NONE, "") == 499U);
+    CHECK(s5_cors_is(NULL));
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
+    CHECK(s5_cors_is(NULL));
+    /* The active session's answers are untouched by the stored origin. */
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=live.txt",
+                 S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);
+    session = s5_session(&s, "location");
+    CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 308U);
+    CHECK(s2_header("access-control-allow-origin") == NULL);
     s2_close(&s);
   }
 }
