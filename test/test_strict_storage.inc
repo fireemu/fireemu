@@ -15,7 +15,8 @@
   X(test_strict_storage_ranges)                 \
   X(test_strict_storage_list_page_size)         \
   X(test_strict_storage_malformed_bearer)       \
-  X(test_strict_storage_id_token_bearer)
+  X(test_strict_storage_id_token_bearer)        \
+  X(test_strict_storage_put_replaces)
 
 #define SS_BUCKET "demo-app.appspot.com"
 #define SS_ALLOW_ALL \
@@ -570,6 +571,49 @@ static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
                  "hello") == 200U);
   CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", id_token, NULL, NULL) == 200U);
   ss_close(&e);
+}
+
+/* Ports `a_put_replaces_the_custom_metadata_and_the_download_tokens` (storage.rs:4159) and
+ * `a_read_of_a_name_with_a_line_feed_is_not_found` (storage.rs:4271), both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage_put_replaces(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    ss_env_t e;
+    ss_open(&e, false, SS_ALLOW_ALL);
+    if (strict == 0) femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+    const char *object = "/storage/v1/b/" SS_BUCKET "/o/r.bin";
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=r.bin",
+                   "application/octet-stream", "hello") == 200U);
+    CHECK(ss_owner(&e.w, "POST", "/v0/b/" SS_BUCKET "/o/r.bin", "create_token=true", "application/json", "") == 200U);
+    char token[96], tmp[96];
+    CHECK(ss_field(&e.w, "downloadTokens", token, sizeof(token))[0] != '\0');
+    CHECK(ss_owner(&e.w, "PATCH", object, "", "application/json", "{\"metadata\":{\"marker\":\"advanced\",\"keep\":\"1\"}}") ==
+          200U);
+    CHECK(sp_body_has(&e.w, token) && sp_body_has(&e.w, "\"keep\""));
+    uint64_t before = strtoull(ss_field(&e.w, "metageneration", tmp, sizeof(tmp)), NULL, 10);
+    CHECK(ss_owner(&e.w, "PUT", object, "", "application/json", "{\"metadata\":{\"marker\":\"subject-update\"}}") == 200U);
+    CHECK(!sp_body_has(&e.w, token) && !sp_body_has(&e.w, "\"keep\"") && sp_body_has(&e.w, "subject-update"));
+    CHECK(strtoull(ss_field(&e.w, "metageneration", tmp, sizeof(tmp)), NULL, 10) == before + 1U);
+    CHECK(ss_owner(&e.w, "GET", object, "", NULL, NULL) == 200U);
+    CHECK(!sp_body_has(&e.w, token) && !sp_body_has(&e.w, "\"keep\"") && sp_body_has(&e.w, "subject-update"));
+    CHECK(ss_owner(&e.w, "GET", "/v0/b/" SS_BUCKET "/o/r.bin", "", NULL, NULL) == 200U);
+    CHECK(strcmp(ss_field(&e.w, "downloadTokens", tmp, sizeof(tmp)), token) != 0 && tmp[0] != '\0');
+    CHECK(ss_owner(&e.w, "PUT", object, "", "application/json", "{\"metadata\":{}}") == 200U);
+    CHECK(!sp_body_has(&e.w, "\"metadata\""));
+
+    static const struct {
+      const char *path, *query;
+      bool json;
+    } k_reads[] = {{"/v0/b/" SS_BUCKET "/o/a%0Ab.txt", "", true},
+                   {"/v0/b/" SS_BUCKET "/o/a%0Ab.txt", "alt=media", true},
+                   {"/storage/v1/b/" SS_BUCKET "/o/a%0Ab.txt", "", true},
+                   {"/storage/v1/b/" SS_BUCKET "/o/a%0Ab.txt", "alt=media", false}};
+    for (size_t i = 0U; i < 4U; i++) {
+      CHECK(ss_owner(&e.w, "GET", k_reads[i].path, k_reads[i].query, NULL, NULL) == 404U);
+      CHECK((e.w.ct != NULL && strncmp(e.w.ct, "application/json", 16U) == 0) == k_reads[i].json);
+      if (i == 2U) CHECK(sp_body_has(&e.w, "No such object"));
+    }
+    ss_close(&e);
+  }
 }
 
 /* A storage answer with room for production's media header set, which passes the 16 headers `sp_world_t` keeps. */
