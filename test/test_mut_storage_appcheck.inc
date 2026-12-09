@@ -2396,6 +2396,17 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(sp_body_has(&w, "\"reason\": \"invalid\"\n      }\n    ]\n  }\n}\n"));
   CHECK(!sp_body_has(&w, "location"));
 
+  /* JSON API page tokens of one byte, and one past every entry. */
+  static const char *const k_short[] = {"a", "b", "c"};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b2/o", mf_fmt("uploadType=media&name=%s", k_short[i]), NULL,
+                  "text/plain", "x") == 200U);
+  }
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=b", NULL, NULL, NULL) == 200U);
+  CHECK(!sp_body_has(&w, "\"name\":\"a\"") && sp_body_has(&w, "\"name\":\"b\"") && sp_body_has(&w, "\"name\":\"c\""));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=z", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}")));
+
   /* `.well-known/acme-challenge/` is 27 bytes: refused alone and as a prefix; one byte short is a plain name. */
   static const struct {
     const char *name;
