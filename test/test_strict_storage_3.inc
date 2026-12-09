@@ -44,7 +44,8 @@
   X(test_strict_storage3_bucket_spellings)      \
   X(test_strict_storage3_public_credentials)    \
   X(test_strict_storage3_xml_delete)            \
-  X(test_strict_storage3_emulator_trailing)
+  X(test_strict_storage3_emulator_trailing)     \
+  X(test_strict_storage3_range_generation)
 
 #include "femu_storage_glob.h"
 
@@ -3021,5 +3022,28 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_emulator_trailing(void) {
   for (size_t i = 0U; i < 4U; i++) (void)s3_upload(&s, k_names[i], "x");
   CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  s2_close(&s);
+}
+
+/* Ports `a_gcs_range_reads_the_selected_noncurrent_spilled_generation` (storage.rs; the spill to disk has no C
+ * counterpart): a range read of a noncurrent generation reads that generation's bytes and names it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_range_generation(void) {
+  s2_env_t s;
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t old = s3_upload(&s, "versions.bin", "old-body");
+  uint64_t current = s3_upload(&s, "versions.bin", "latest-version");
+  char target[160], gen[32];
+  static const s2_hdr_t k_range[] = {{"range", "bytes=1-3"}};
+  snprintf(target, sizeof(target), S3_B "/o/versions.bin?alt=media&generation=%" PRIu64, old);
+  snprintf(gen, sizeof(gen), "%" PRIu64, old);
+  CHECK(s2_send(&s, "GET", target, k_range, 1U) == 206U && s2_body_is("ld-"));
+  CHECK(s2_header_is("x-goog-generation", gen) && s2_header_is("content-range", "bytes 1-3/8"));
+  snprintf(gen, sizeof(gen), "%" PRIu64, current);
+  CHECK(s2_send(&s, "GET", S3_B "/o/versions.bin?alt=media", k_range, 1U) == 206U && s2_body_is("ate"));
+  CHECK(s2_header_is("x-goog-generation", gen) && s2_header_is("content-range", "bytes 1-3/14"));
+  /* A generation the object never had is a 404, ranged or not. */
+  snprintf(target, sizeof(target), S3_B "/o/versions.bin?alt=media&generation=%" PRIu64, current + 1U);
+  CHECK(s2_send(&s, "GET", target, k_range, 1U) == 404U && !s2_body_has("ate"));
   s2_close(&s);
 }
