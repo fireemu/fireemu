@@ -18,8 +18,10 @@
  * change. When memory runs out the call fails with FEMU_PS_RESOURCE_EXHAUSTED and `out_of_memory` set (the reference
  * aborts instead).
  *
- * Not here: message logs, leases and redelivery (PS-4), dead-letter forwarding (PS-5), the messages a snapshot
- * captures and its byte budget (PS-6). */
+ * Each subscription carries its delivery state (the message log and leases, femu_ps_delivery.h), created and freed
+ * with the entry, and the registry holds the broker-wide message counter and ack id stream.
+ *
+ * Not here: dead-letter forwarding (PS-5), the messages a snapshot captures and its byte budget (PS-6). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -377,6 +379,31 @@ bool femu_ps_registry_set_policy(femu_ps_registry_t *reg, femu_slice_t resource,
 /* `PolicyState::grants`: whether `member` holds `role` on `resource` (false when the resource is absent). */
 bool femu_ps_registry_policy_grants(const femu_ps_registry_t *reg, femu_slice_t resource, femu_slice_t role,
                                     femu_slice_t member);
+
+/* --- The hooks of the delivery state (femu_ps_delivery.h) --- */
+
+struct femu_ps_sub_state;
+struct femu_ps_broker;
+
+/* One subscription as the delivery code sees it. The pointers stay valid until the next call that creates, updates or
+ * deletes a subscription. */
+typedef struct {
+  const femu_ps_subscription_config_t *config;
+  const femu_ps_filter_t *filter; /* NULL: matches everything */
+  struct femu_ps_sub_state *state;
+  bool attached; /* still a member of its topic's set (false once that topic was deleted) */
+  bool function_owned;
+} femu_ps_sub_ref_t;
+
+/* The subscription `name` (not parsed here); false when absent. */
+bool femu_ps_registry_sub_ref(const femu_ps_registry_t *reg, femu_slice_t name, femu_ps_sub_ref_t *out);
+/* The `index`th subscription in name order (`index` below `femu_ps_registry_subscription_count`). */
+void femu_ps_registry_sub_ref_at(const femu_ps_registry_t *reg, size_t index, femu_ps_sub_ref_t *out);
+/* The broker-wide counters; `femu_ps_registry_clear` restarts them. */
+struct femu_ps_broker *femu_ps_registry_broker(const femu_ps_registry_t *reg);
+/* The allocator every Pub/Sub state allocation goes through, so one test hook can fail any of them. */
+void *femu_ps_alloc(size_t size);
+void *femu_ps_realloc(void *ptr, size_t size);
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
 /* Test hooks. The `n`th allocation of the registry from now on fails (1 is the next one); 0 disarms the hook.

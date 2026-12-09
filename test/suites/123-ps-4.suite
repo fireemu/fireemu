@@ -1,0 +1,25 @@
+# PS-4: Pub/Sub publication, pull, acknowledgement, ack deadlines, redelivery and the delivery clock (test/test_ps_4.inc).
+test_ps_4_ack_lease_lean_corpus
+test_ps_4_publish_lean_corpus
+test_ps_4_clock_kernels
+test_ps_4_stamps
+test_ps_4_delivery_clock
+test_ps_4_identifiers
+test_ps_4_lease_lifecycle
+test_ps_4_backoff
+test_ps_4_dead_letter_pending
+test_ps_4_ordering_keys
+test_ps_4_retention_bounds
+test_ps_4_retention_expiry
+test_ps_4_lease_clock_conversion
+test_ps_4_publish_fanout
+test_ps_4_prepared_publication
+test_ps_4_publish_limits
+test_ps_4_registry_delivery
+test_ps_4_ack_id_isolation
+test_ps_4_hostile_input
+test_ps_4_deletion_races
+test_ps_4_next_deadline
+test_ps_4_alloc_failure
+test_ps_4_delivery_pict
+test_ps_4_ps3_leftovers
