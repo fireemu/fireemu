@@ -13,7 +13,9 @@
   X(test_strict_auth_2_account_fields)    \
   X(test_strict_auth_2_password_policy)   \
   X(test_strict_auth_2_api_key_pict)      \
-  X(test_strict_auth_2_blocking_failure)
+  X(test_strict_auth_2_blocking_failure)  \
+  X(test_strict_auth_2_policy_edges)      \
+  X(test_strict_auth_2_token_shapes)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -1239,5 +1241,104 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_blocking_failure(void) {
       CHECK(!sac_has(&e, "b@example.com"));
       sac_close(&e);
     }
+  }
+}
+
+/* --- Boundaries the mutation run asked for --- */
+
+/* The policy's character classes at their edges (`violations`: ASCII `a`-`z`, `A`-`Z`, `0`-`9`), its lengths at
+ * the configured minimum and maximum, the hard minimum of 6, and UTF-16 units (a 4-byte sequence is 2 units, a
+ * 3-byte one 1). */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_policy_edges(void) {
+  static const struct {
+    const char *password;
+    const char *refusal; /* NULL: accepted */
+  } kCases[] = {
+      {"Aa1!Aa1!", NULL},
+      {"Aa1!Aa1!Aa1!", NULL},
+      {"AAA1!AAa", NULL},
+      {"AAA1!AAz", NULL},
+      {"AAA1!AA`", "Password must contain a lower case character"},
+      {"AAA1!AA{", "Password must contain a lower case character"},
+      {"aaa1!aaA", NULL},
+      {"aaa1!aaZ", NULL},
+      {"aaa1!aa@", "Password must contain an upper case character"},
+      {"aaa1!aa[", "Password must contain an upper case character"},
+      {"aaA0!aaa", NULL},
+      {"aaA9!aaa", NULL},
+      {"aaA/!aaa", "Password must contain a numeric character"},
+      {"aaA:!aaa", "Password must contain a numeric character"},
+      {"Aa1!x", "WEAK_PASSWORD"},
+      {"Aa1!xy", "Password must contain at least 8 characters"},
+      {"Aa1!Aa1!Aa1!x", "Password may contain at most 12 characters"},
+      {"Aa1!\xF0\x9F\x98\x80\xF0\x9F\x98\x80\xF0\x9F\x98\x80\xF0\x9F\x98\x80", NULL},
+      {"Aa1!\xF0\x9F\x98\x80\xF0\x9F\x98\x80\xF0\x9F\x98\x80\xF0\x9F\x98\x80\xF0\x9F\x98\x80",
+       "Password may contain at most 12 characters"},
+      {"Aa1!\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81\xEF\xBC\x81", NULL},
+  };
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  sa2_set_policy(&e, false);
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    char body[256];
+    snprintf(body, sizeof(body), "{\"email\":\"edge%zu@example.com\",\"password\":\"%s\"}", i, kCases[i].password);
+    uint16_t st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL, body);
+    if (kCases[i].refusal == NULL) {
+      CHECK(st == 200U);
+    } else {
+      CHECK(st == 400U && sac_has(&e, kCases[i].refusal));
+    }
+  }
+  sac_close(&e);
+}
+
+/* Malformed session tokens under session-rsa (`decode_token`: exactly three segments), the key's 16-digit kid, and
+ * signed custom tokens: a key without `kid` is tried for any token, a trusted signer anywhere in the list, the App
+ * Engine default service account, and segment counts. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_token_shapes(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  e.svc.profile.id_token_signing_session_rsa = true;
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                "{\"returnSecureToken\":true}") == 200U);
+  CHECK(strlen(e.svc.auth_session_kid) == 16U);
+  const char *good = sa2_member(&e, "idToken");
+  CHECK(good != NULL);
+  static const char *const kBad[] = {"abc", "abc.def", "a.b.c.d", ".", ".."};
+  for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=k", NULL,
+                  sa2_body1(&e.arena, "idToken", kBad[i])) == 400U);
+    CHECK(sac_has(&e, "INVALID_ID_TOKEN"));
+  }
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=k", NULL,
+                sa2_body1(&e.arena, "idToken", good)) == 200U);
+  sac_close(&e);
+
+  static const char kAppspot[] = "p1@appspot.gserviceaccount.com";
+  for (int variant = 0; variant < 3; variant++) {
+    sac_open(&e, SAC_STRICT);
+    const int64_t t0 = 1700004000LL;
+    sa2_at(&e, t0, 0U);
+    memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
+    /* An untrusted-for-this-token signer first, the token's own second, without a kid. */
+    g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OtherSigner);
+    femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+    g_sa2_signers[1].service_account = femu_slice_from_cstr(variant == 1 ? kAppspot : kSa2OwnSigner);
+    femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[1].n_be);
+    e.svc.profile.auth_custom_token_signers = g_sa2_signers;
+    e.svc.profile.auth_custom_token_signer_count = 2U;
+    const char *issuer = variant == 1 ? kAppspot : kSa2OwnSigner;
+    const char *token = sa2_make_jwt(&e.arena, variant == 2 ? "{\"alg\":\"RS256\",\"typ\":\"JWT\"}" : kSa2Rs256,
+                                     sa2_ct_claims(&e, issuer, "\"shape-1\"", t0 - 10, 3600, ""), &kSa2TestSigner);
+    CHECK(sa2_custom_sign_in(&e, token) == 200U);
+    /* Missing signature, and too few or too many segments. */
+    const char *unsigned_token = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, issuer, "\"shape-2\"", t0 - 10, 3600, ""), NULL);
+    CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, unsigned_token), "INVALID_CUSTOM_TOKEN : Missing signature."));
+    static const char *const kShapes[] = {"abc", "abc.def", "a.b.c.d"};
+    for (size_t i = 0U; i < sizeof(kShapes) / sizeof(kShapes[0]); i++) {
+      CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, kShapes[i]),
+                             "INVALID_CUSTOM_TOKEN : Invalid assertion format. 3 dot separated segments required."));
+    }
+    sac_close(&e);
   }
 }

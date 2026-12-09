@@ -8,3 +8,5 @@ test_strict_auth_2_account_fields
 test_strict_auth_2_password_policy
 test_strict_auth_2_api_key_pict
 test_strict_auth_2_blocking_failure
+test_strict_auth_2_policy_edges
+test_strict_auth_2_token_shapes
