@@ -4282,13 +4282,8 @@ static bool se_stringify_json_scalar(se_ctx_t *c, const femu_json_val_t *v, femu
     case FEMU_JSON_BOOL:
       *out = femu_slice_from_cstr(v->u.bool_val ? "true" : "false");
       return true;
-    case FEMU_JSON_INT64:
-      *out = se_fmt(c, "%" PRId64, v->u.int64_val);
-      return true;
-    case FEMU_JSON_DOUBLE:
-      *out = se_fmt(c, "%.17g", v->u.double_val);
-      return true;
     default:
+      /* `serde_json::Value::to_string`: numbers (shortest round-trip floats), booleans, objects and arrays. */
       return femu_json_write(v, c->arena, out) == FEMU_JSON_OK;
   }
 }

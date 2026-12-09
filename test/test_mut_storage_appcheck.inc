@@ -925,6 +925,46 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
   CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE,
                 "{\"debugToken\":\"" AC_SECRET "\",\"debug_token\":\"" AC_SECRET "\",\"limitedUse\":false,\"limited_use\":false}",
                 &body) == 200U);
+  /* The two spellings agree when their values are equal as serde_json values (`Value: PartialEq`), not when they
+   * serialize alike: an equal pair falls through to the type check, an unequal one is refused as conflicting.
+   * serde_json keeps integers and floats apart (`1` is not `1.0`), compares floats by value (`0.0` is `-0.0`),
+   * compares strings after unescaping and objects by key regardless of order (the last duplicate wins), and
+   * compares arrays in order. */
+  static const struct {
+    const char *json_value;
+    const char *proto_value;
+    bool equal;
+  } k_spellings[] = {
+      {"0.0", "-0.0", true},
+      {"1.5", "1.50", true},
+      {"1e2", "100.0", true},
+      {"1", "1.0", false},
+      {"1", "2", false},
+      {"\"a\"", "\"\\u0061\"", true},
+      {"\"a\"", "\"b\"", false},
+      {"{\"a\":1,\"b\":[true,null]}", "{\"b\":[true,null],\"a\":1}", true},
+      {"{\"a\":1,\"a\":2}", "{\"a\":2}", true},
+      {"{\"a\":1}", "{\"a\":1,\"b\":1}", false},
+      {"[1,2]", "[2,1]", false},
+      {"[1,2]", "[1,2,3]", false},
+      {"null", "null", true},
+      {"null", "false", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_spellings) / sizeof(k_spellings[0]); i++) {
+    char exchange[512];
+    (void)snprintf(exchange, sizeof(exchange), "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":%s,\"limited_use\":%s}",
+                   k_spellings[i].json_value, k_spellings[i].proto_value);
+    femu_arena_reset_state(&arena);
+    CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE, exchange, &body) == 400U);
+    CHECK(ac_body_has(body, k_spellings[i].equal ? "limitedUse must be a boolean"
+                                                 : "conflicting limitedUse and limited_use"));
+  }
+  femu_arena_reset_state(&arena);
+  /* The token spellings agree after unescaping too: the exchange goes through. */
+  femu_arena_reset_state(&arena);
+  CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE,
+                "{\"debugToken\":\"" AC_SECRET "\",\"debug_token\":\"\\u0064eadbeef-0000-4000-8000-000000000001\"}",
+                &body) == 200U);
 
   /* A failed exchange is observed under the project it named. */
   femu_arena_reset_state(&arena);
@@ -1605,6 +1645,30 @@ static FEMU_TEST_NOINLINE void test_mut_storage_metadata(void) {
   CHECK(!sp_body_has(&w, "\"metadata\""));
   CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\"metadata\":{\"n\":1}}") == 200U);
   CHECK(sp_body_has(&w, "\"metadata\":{\"n\":\"1\"}"));
+  /* A non-string value is coerced with `serde_json::Value::to_string` (the official emulator's `JSON.stringify`):
+   * floats in their shortest round-trip form, a whole float keeping its `.0`, objects and arrays compact. */
+  {
+    static const struct {
+      const char *value;
+      const char *stored;
+    } k_coerced[] = {
+        {"1.9", "1.9"},
+        {"1.0", "1.0"},
+        {"-0.0", "-0.0"},
+        {"1e16", "1e+16"},
+        {"0.00001", "0.00001"},
+        {"1e-7", "1e-7"},
+        {"true", "true"},
+        {"[1, 2.5]", "[1,2.5]"},
+    };
+    for (size_t i = 0U; i < sizeof(k_coerced) / sizeof(k_coerced[0]); i++) {
+      char doc[128], want[128];
+      (void)snprintf(doc, sizeof(doc), "{\"metadata\":{\"n\":%s}}", k_coerced[i].value);
+      CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", doc) == 200U);
+      (void)snprintf(want, sizeof(want), "\"metadata\":{\"n\":\"%s\"}", k_coerced[i].stored);
+      CHECK(sp_body_has(&w, want));
+    }
+  }
 
   /* Custom metadata is limited to 8 KiB of keys, values and tokens. */
   {

@@ -121,6 +121,13 @@ static inline femu_json_err_t femu_json_parse(femu_slice_t input,
 /* O(log K) binary-search lookup on a parsed `FEMU_JSON_OBJECT` */
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key);
 
+/* Value equality as `serde_json::Value: PartialEq` decides it: integers and floats never equal each other, floats
+ * compare by value (`0.0 == -0.0`, NaN is unequal to itself), strings compare after unescaping, objects compare as
+ * maps (members are kept sorted, the last duplicate winning), arrays compare in order.
+ * Two spellings this parser keeps differently from serde_json are not told apart: `-0` (an integer 0 here, a float
+ * `-0.0` there) and integers in [2^63, 2^64) (floats here, `u64` there). Recursion is bounded by the parse depth. */
+bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b);
+
 /* Serialize a `femu_json_val_t` into compact canonical RFC 8259 UTF-8 JSON inside `arena` */
 femu_json_err_t femu_json_write(const femu_json_val_t *val,
                                 femu_arena_t *arena,

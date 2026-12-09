@@ -1630,12 +1630,6 @@ static ac_app_t *ac_open_exchange_app(femu_appcheck_t *ac,
   return app;
 }
 
-static bool ac_json_equal(const femu_json_val_t *a, const femu_json_val_t *b, femu_arena_t *arena) {
-  femu_slice_t x, y;
-  return femu_json_write(a, arena, &x) == FEMU_JSON_OK && femu_json_write(b, arena, &y) == FEMU_JSON_OK &&
-         femu_slice_eq(x, y);
-}
-
 static bool ac_handle_exchange(femu_appcheck_t *ac,
                                const femu_http1_req_t *req,
                                const ac_route_t *route,
@@ -1663,14 +1657,14 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   }
   const femu_json_val_t *token = femu_json_object_get(&body, femu_slice_from_cstr("debugToken"));
   const femu_json_val_t *token_proto = femu_json_object_get(&body, femu_slice_from_cstr("debug_token"));
-  if (token != NULL && token_proto != NULL && !ac_json_equal(token, token_proto, arena)) {
+  if (token != NULL && token_proto != NULL && !femu_json_value_eq(token, token_proto)) {
     return AC_INVALID("conflicting debugToken and debug_token");
   }
   if (token == NULL) token = token_proto;
   if (token == NULL || token->kind != FEMU_JSON_STRING) return AC_INVALID("debugToken is required and must be a string");
   const femu_json_val_t *limited = femu_json_object_get(&body, femu_slice_from_cstr("limitedUse"));
   const femu_json_val_t *limited_proto = femu_json_object_get(&body, femu_slice_from_cstr("limited_use"));
-  if (limited != NULL && limited_proto != NULL && !ac_json_equal(limited, limited_proto, arena)) {
+  if (limited != NULL && limited_proto != NULL && !femu_json_value_eq(limited, limited_proto)) {
     return AC_INVALID("conflicting limitedUse and limited_use");
   }
   if (limited == NULL) limited = limited_proto;

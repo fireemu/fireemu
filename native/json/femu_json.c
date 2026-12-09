@@ -823,6 +823,39 @@ const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_sli
   return NULL;
 }
 
+bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
+  if (a == NULL || b == NULL || a->kind != b->kind) {
+    return false;
+  }
+  switch (a->kind) {
+    case FEMU_JSON_NULL:
+      return true;
+    case FEMU_JSON_BOOL:
+      return a->u.bool_val == b->u.bool_val;
+    case FEMU_JSON_INT64:
+      return a->u.int64_val == b->u.int64_val;
+    case FEMU_JSON_DOUBLE:
+      return a->u.double_val == b->u.double_val;
+    case FEMU_JSON_STRING:
+      return femu_slice_eq(a->u.str_val, b->u.str_val);
+    case FEMU_JSON_ARRAY:
+      if (a->u.array_val.count != b->u.array_val.count) return false;
+      for (size_t i = 0U; i < a->u.array_val.count; i++) {
+        if (!femu_json_value_eq(&a->u.array_val.items[i], &b->u.array_val.items[i])) return false;
+      }
+      return true;
+    case FEMU_JSON_OBJECT:
+      if (a->u.object_val.count != b->u.object_val.count) return false;
+      for (size_t i = 0U; i < a->u.object_val.count; i++) {
+        const femu_json_member_t *x = &a->u.object_val.members[i];
+        const femu_json_member_t *y = &b->u.object_val.members[i];
+        if (!femu_slice_eq(x->key, y->key) || !femu_json_value_eq(x->value, y->value)) return false;
+      }
+      return true;
+  }
+  return false;
+}
+
 /* --- Compact Canonical RFC 8259 JSON Writer --- */
 
 typedef struct {
