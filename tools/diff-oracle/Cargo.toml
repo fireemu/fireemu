@@ -18,6 +18,7 @@ fireemu-core-events = { path = "../../../firebase-emulator/crates/fireemu-core-e
 fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
 prost = "0.13"
 prost-types = "0.13"
+serde_json = "=1.0.157"
 
 [profile.release]
 lto = "thin"

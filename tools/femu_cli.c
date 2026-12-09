@@ -341,6 +341,24 @@ static int cmd_diff_json(void) {
   return 0;
 }
 
+/* One f64 bit pattern (16 hex digits) per line: `femu_json_format_f64`'s text, or `NONFINITE`. */
+static int cmd_diff_f64(void) {
+  char line[64];
+  while (fgets(line, sizeof(line), stdin) != NULL) {
+    uint64_t bits = strtoull(line, NULL, 16);
+    double dv;
+    memcpy(&dv, &bits, sizeof(dv));
+    char out[FEMU_JSON_F64_MAX_BYTES];
+    size_t n = femu_json_format_f64(dv, out);
+    if (n == 0U) {
+      printf("NONFINITE\n");
+    } else {
+      printf("%s\n", out);
+    }
+  }
+  return 0;
+}
+
 static int cmd_diff_crypto(void) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) return 1;
@@ -1103,6 +1121,9 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && strcmp(argv[1], "diff-json") == 0) {
     return cmd_diff_json();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-f64") == 0) {
+    return cmd_diff_f64();
   }
   if (argc >= 2 && strcmp(argv[1], "diff-crypto") == 0) {
     return cmd_diff_crypto();

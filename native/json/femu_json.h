@@ -126,4 +126,15 @@ femu_json_err_t femu_json_write(const femu_json_val_t *val,
                                 femu_arena_t *arena,
                                 femu_slice_t *out_json);
 
+/* Longest text `femu_json_format_f64` writes, NUL included (`-0.000012345678901234568` is 24 bytes). */
+#define FEMU_JSON_F64_MAX_BYTES 40U
+
+/* A finite double as serde_json 1.0.157 writes it (`zmij::Buffer::format_finite`): the shortest
+ * digits that read back as the same double, the one nearest it when several do; plain notation
+ * for 1e-5 <= |v| < 1e16 with at least one fraction digit (`1.0`, `0.00001`,
+ * `1000000000000000.0`), otherwise scientific with a signed exponent (`1e+16`, `1.5e-7`).
+ * `-0.0` keeps its sign. Returns the length written to `out` (NUL-terminated), or 0 for NaN, an
+ * infinity, or a failed C-locale conversion. */
+size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]);
+
 #endif
