@@ -11,7 +11,8 @@
   X(test_strict_auth_2_custom_token)      \
   X(test_strict_auth_2_api_keys)          \
   X(test_strict_auth_2_account_fields)    \
-  X(test_strict_auth_2_password_policy)
+  X(test_strict_auth_2_password_policy)   \
+  X(test_strict_auth_2_api_key_pict)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -1066,6 +1067,97 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_password_policy(void) {
     CHECK(sac_req(&e, "POST", kSignIn, "key=k", NULL,
                   strict ? "{\"email\":\"strong@example.com\",\"password\":\"Strong1!x\"}"
                          : "{\"email\":\"strong@example.com\",\"password\":\"weakweak\"}") == 200U);
+    sac_close(&e);
+  }
+}
+
+/* --- The caller's identity over the PICT table (apikey.pict: profile x declared keys x key x credential x route) --- */
+
+typedef enum { SA2_KEY_ABSENT, SA2_KEY_DECLARED, SA2_KEY_UNDECLARED, SA2_KEY_EMPTY, SA2_KEY_DUPLICATED } sa2_key_t;
+typedef enum { SA2_ROUTE_ITK_END_USER, SA2_ROUTE_SECURETOKEN, SA2_ROUTE_ITK_ADMIN, SA2_ROUTE_ITK_V2_END_USER } sa2_route_t;
+
+typedef struct {
+  sac_profile_t profile;
+  bool declared;
+  sa2_key_t key;
+  bool bearer;
+  sa2_route_t route;
+} sa2_key_row_t;
+
+/* Generated from apikey.pict (pict /e:apikey.seed.tsv; pict-check: every required case present). */
+static const sa2_key_row_t kSa2KeyRows[] = {
+    {SAC_EMULATOR, false, SA2_KEY_ABSENT, false, SA2_ROUTE_ITK_END_USER},
+    {SAC_STRICT, false, SA2_KEY_ABSENT, false, SA2_ROUTE_ITK_END_USER},
+    {SAC_STRICT, false, SA2_KEY_ABSENT, false, SA2_ROUTE_SECURETOKEN},
+    {SAC_STRICT, false, SA2_KEY_ABSENT, true, SA2_ROUTE_ITK_END_USER},
+    {SAC_STRICT, true, SA2_KEY_UNDECLARED, false, SA2_ROUTE_ITK_END_USER},
+    {SAC_STRICT, true, SA2_KEY_UNDECLARED, false, SA2_ROUTE_SECURETOKEN},
+    {SAC_EXACT, true, SA2_KEY_UNDECLARED, true, SA2_ROUTE_ITK_ADMIN},
+    {SAC_EXACT, true, SA2_KEY_DECLARED, false, SA2_ROUTE_ITK_END_USER},
+    {SAC_EXACT, false, SA2_KEY_EMPTY, true, SA2_ROUTE_ITK_END_USER},
+    {SAC_EMULATOR, true, SA2_KEY_EMPTY, false, SA2_ROUTE_ITK_V2_END_USER},
+    {SAC_EMULATOR, false, SA2_KEY_ABSENT, false, SA2_ROUTE_ITK_ADMIN},
+    {SAC_EMULATOR, true, SA2_KEY_DUPLICATED, true, SA2_ROUTE_ITK_END_USER},
+    {SAC_EXACT, true, SA2_KEY_EMPTY, true, SA2_ROUTE_SECURETOKEN},
+    {SAC_STRICT, false, SA2_KEY_UNDECLARED, true, SA2_ROUTE_ITK_V2_END_USER},
+    {SAC_EMULATOR, false, SA2_KEY_DECLARED, true, SA2_ROUTE_SECURETOKEN},
+    {SAC_STRICT, false, SA2_KEY_EMPTY, false, SA2_ROUTE_ITK_ADMIN},
+    {SAC_STRICT, false, SA2_KEY_DECLARED, false, SA2_ROUTE_ITK_ADMIN},
+    {SAC_EXACT, false, SA2_KEY_DUPLICATED, false, SA2_ROUTE_ITK_ADMIN},
+    {SAC_EXACT, true, SA2_KEY_DECLARED, true, SA2_ROUTE_ITK_V2_END_USER},
+    {SAC_EMULATOR, true, SA2_KEY_UNDECLARED, true, SA2_ROUTE_ITK_ADMIN},
+    {SAC_STRICT, true, SA2_KEY_DUPLICATED, true, SA2_ROUTE_SECURETOKEN},
+    {SAC_EXACT, true, SA2_KEY_ABSENT, false, SA2_ROUTE_ITK_V2_END_USER},
+    {SAC_EMULATOR, true, SA2_KEY_DUPLICATED, false, SA2_ROUTE_ITK_V2_END_USER},
+};
+
+/* Every row against the reference's order (`handle` 4370-4388): a strict end-user route with neither key nor
+ * credential is unregistered (403), then a key the configuration did not declare is invalid (400). An empty or
+ * repeated `key` names no key (`query_selectors_reading`). Anything else passes the check (whatever the route then
+ * answers). */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_api_key_pict(void) {
+  static const char *const kQuery[] = {"", "key=fake-api-key", "key=wrong-key", "key=", "key=fake-api-key&key=wrong-key"};
+  for (size_t i = 0U; i < sizeof(kSa2KeyRows) / sizeof(kSa2KeyRows[0]); i++) {
+    const sa2_key_row_t *r = &kSa2KeyRows[i];
+    sac_env_t e;
+    sac_open(&e, r->profile);
+    if (r->declared) {
+      e.svc.profile.auth_api_keys = kSa2ApiKeys;
+      e.svc.profile.auth_api_key_count = 2U;
+    }
+    const char *auth = r->bearer ? "Bearer owner" : NULL;
+    uint16_t st = 0U;
+    switch (r->route) {
+      case SA2_ROUTE_ITK_END_USER:
+        st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", kQuery[r->key], auth, "{}");
+        break;
+      case SA2_ROUTE_SECURETOKEN:
+        st = sac_req(&e, "POST", "/securetoken.googleapis.com/v1/token", kQuery[r->key], auth,
+                     "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"x\"}");
+        break;
+      case SA2_ROUTE_ITK_ADMIN:
+        st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", kQuery[r->key], auth,
+                     "{\"localId\":[\"x\"]}");
+        break;
+      case SA2_ROUTE_ITK_V2_END_USER:
+        st = sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v2/passwordPolicy", kQuery[r->key], auth, "");
+        break;
+    }
+    bool strict = r->profile != SAC_EMULATOR;
+    bool has_key = r->key == SA2_KEY_DECLARED || r->key == SA2_KEY_UNDECLARED;
+    bool end_user = r->route != SA2_ROUTE_ITK_ADMIN;
+    bool unregistered = strict && !has_key && !r->bearer && end_user;
+    bool invalid = !unregistered && r->declared && r->key == SA2_KEY_UNDECLARED;
+    if (unregistered) {
+      CHECK(st == 403U && sac_has(&e, "unregistered callers"));
+      CHECK(sac_has(&e, "\"errors\"") == (r->route != SA2_ROUTE_SECURETOKEN));
+    } else if (invalid) {
+      CHECK(st == 400U && sac_has(&e, "API_KEY_INVALID"));
+      CHECK(sac_has(&e, "\"reason\":\"badRequest\"") == (r->route != SA2_ROUTE_SECURETOKEN));
+    } else {
+      CHECK(!sac_has(&e, "API_KEY_INVALID"));
+      if (end_user) CHECK(!sac_has(&e, "unregistered callers"));
+    }
     sac_close(&e);
   }
 }
