@@ -14,7 +14,8 @@
   X(test_mut_firestore_query_limits)        \
   X(test_mut_firestore_value_limits)        \
   X(test_mut_firestore_query_shape)         \
-  X(test_mut_firestore_token_audience)
+  X(test_mut_firestore_token_audience)      \
+  X(test_mut_firestore_database_ids)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -1303,5 +1304,39 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_token_audience(void) {
   uint32_t gp = aud_grpc(&e.svc, &e.arena, "/google.firestore.v1.Firestore/GetDocument", tok_p1, pb, n);
   if (go == 16U || gp != 16U) fprintf(stderr, "  grpc projects/other-proj: %u %u\n", (unsigned)go, (unsigned)gp);
   CHECK(go != 16U && gp == 16U);
+  mf_env_destroy(&e);
+}
+
+/* --- Database ids (`ids.rs` validate_lowercase_hyphenated, 63 bytes; `(default)`) --- */
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_database_ids(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  char d63[64], d64[65];
+  memset(d63, 'd', 63U);
+  d63[63] = '\0';
+  memset(d64, 'd', 64U);
+  d64[64] = '\0';
+  static const char *const kValid[] = {"(default)", "a", "z", "0", "9", "a-b", "a0-9z", "0-a"};
+  /* The neighbours of each range (`` ` `` `{` `:`), upper case, a control character, non-ASCII and
+   * the hyphen rule. A `/` or NUL in the segment never reaches the check: the path is refused first. */
+  static const char *const kInvalid[] = {"-a", "a-",  "-",   "A",          "Z",    "%60",    "%7B",
+                                         "%3A", "_", "a.b", "(default)x", "a%1F", "a%C3%A9"};
+  for (size_t i = 0U; i < sizeof(kValid) / sizeof(kValid[0]) + 1U; i++) {
+    const char *db = i < sizeof(kValid) / sizeof(kValid[0]) ? kValid[i] : d63;
+    char path[256];
+    (void)snprintf(path, sizeof(path), "/v1/projects/p1/databases/%s/documents:runQuery", db);
+    uint16_t st = mf_req(&e, "POST", path, "", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}");
+    if (st != 200U) fprintf(stderr, "  database %s: %u %.*s\n", db, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 200U);
+  }
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]) + 1U; i++) {
+    const char *db = i < sizeof(kInvalid) / sizeof(kInvalid[0]) ? kInvalid[i] : d64;
+    char path[256];
+    (void)snprintf(path, sizeof(path), "/v1/projects/p1/databases/%s/documents:runQuery", db);
+    uint16_t st = mf_req(&e, "POST", path, "", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}");
+    if (st != 404U) fprintf(stderr, "  database %s: %u %.*s\n", db, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 404U);
+  }
   mf_env_destroy(&e);
 }

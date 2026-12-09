@@ -12,3 +12,4 @@ test_mut_firestore_query_limits
 test_mut_firestore_value_limits
 test_mut_firestore_query_shape
 test_mut_firestore_token_audience
+test_mut_firestore_database_ids
