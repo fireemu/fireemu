@@ -96,5 +96,8 @@ schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
+# Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
+schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
