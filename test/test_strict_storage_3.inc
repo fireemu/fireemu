@@ -21,7 +21,12 @@
   X(test_strict_storage3_list_filters)          \
   X(test_strict_storage3_trailing_delimiter)    \
   X(test_strict_storage3_list_resume)           \
-  X(test_strict_storage3_list_glob)
+  X(test_strict_storage3_list_glob)             \
+  X(test_strict_storage3_public_url)            \
+  X(test_strict_storage3_acl_refusals)          \
+  X(test_strict_storage3_acl_requests)          \
+  X(test_strict_storage3_checksums)             \
+  X(test_strict_storage3_token_cap)
 
 #include "femu_storage_glob.h"
 
@@ -1224,4 +1229,398 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_glob(void) {
   CHECK(s3_list(&s, query, "") == 200U);
   CHECK(s3_names_are(&s, "items", "gl/a.txt,gl/ab.txt,gl/sub/c.txt,md/plain.txt"));
   s2_close(&s);
+}
+
+/* --- Object ACLs, the public URL, declared checksums and the download-token cap --- */
+
+/* `GET /{bucket}/{name}` (the public URL) with no credential at all. */
+static uint16_t s3_anonymous_get(s2_env_t *s, const char *bucket, const char *name) {
+  static const s2_hdr_t k_none[] = {{"Authorization", NULL}};
+  char target[256];
+  snprintf(target, sizeof(target), "/%s/%s", bucket, name);
+  return s2_send(s, "GET", target, k_none, 1U);
+}
+
+static uint16_t s3_make_public(s2_env_t *s, const char *bucket, const char *name, bool long_spelling) {
+  char target[256];
+  snprintf(target, sizeof(target), "%s/b/%s/o/%s/acl", long_spelling ? "/storage/v1" : "", bucket, name);
+  return s3_call(s, "POST", target, "{\"entity\":\"allUsers\",\"role\":\"READER\"}");
+}
+
+static bool s3_is_public(s2_env_t *s, const char *name) { return s3_anonymous_get(s, S3_BUCKET, name) == 200U; }
+
+/* Ports `strict_refuses_an_anonymous_read_of_a_private_object_by_its_public_url` (storage_permissive_gaps.rs:547),
+ * `the_emulator_profile_serves_the_public_url_to_anyone` (572),
+ * `make_public_opens_the_public_url_until_the_object_is_overwritten` (581),
+ * `only_all_users_reader_makes_an_object_public` (603) and `the_refusal_names_both_ways_to_make_an_object_public`
+ * (853). Allow and deny, another object, another bucket, and a new generation. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_public_url(void) {
+  for (int long_spelling = 0; long_spelling <= 1; long_spelling++) {
+    s2_env_t s;
+    char want[64];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    (void)s3_upload_to(&s, "other-bucket", "a.txt", "other");
+    /* Private: an anonymous read is refused, whether or not the object exists, and leaks no byte. */
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 403U);
+    CHECK(s2_body_has("<Code>AccessDenied</Code>") && s2_body_has("storage.objects.get") && !s2_body_has("hello"));
+    CHECK(s2_body_has("makePublic") && s2_body_has("storage.publicBuckets") && s2_body_has(S3_BUCKET));
+    CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "application/xml", 15U) == 0);
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "missing.txt") == 403U);
+    /* A caller who proves who it is reads it. */
+    CHECK(s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", NULL, 0U) == 200U && s2_body_is("hello"));
+    /* makePublic: the ACL entry answers, counts as a metadata update, and opens the public URL. */
+    (void)s3_drain();
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", long_spelling != 0) == 200U);
+    CHECK(s3_str_is(&s, "kind", "storage#objectAccessControl") && s3_str_is(&s, "entity", "allUsers") &&
+          s3_str_is(&s, "role", "READER") && s3_str_is(&s, "object", "a.txt") && s3_str_is(&s, "bucket", S3_BUCKET));
+    CHECK(s3_str_is(&s, "selfLink", "http://127.0.0.1:9199/storage/v1/b/" S3_BUCKET "/o/a.txt/acl/allUsers"));
+    uint64_t gen = s3_gen_of(s3_body(&s));
+    snprintf(want, sizeof(want), "metadata:%" PRIu64, gen);
+    CHECK(s3_events_are(want));
+    CHECK(s3_object(&s, "GET", "a.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "2"));
+    CHECK(!s3_has(&s, "publicRead"));
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+    /* Another object, and the same name in another bucket, stay private. */
+    (void)s3_upload(&s, "b.txt", "bee");
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "b.txt") == 403U);
+    CHECK(s3_anonymous_get(&s, "other-bucket", "a.txt") == 403U && s2_body_has("AccessDenied"));
+    /* A new generation of the object starts private again. */
+    (void)s3_upload(&s, "a.txt", "hello2");
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 403U && !s2_body_has("hello"));
+    s2_close(&s);
+  }
+  /* Only `allUsers` `READER` makes an object public. */
+  static const char *const k_not_public[] = {"{\"entity\":\"allAuthenticatedUsers\",\"role\":\"READER\"}",
+                                             "{\"entity\":\"user-alice@example.com\",\"role\":\"READER\"}",
+                                             "{\"entity\":\"allUsers\",\"role\":\"OWNER\"}"};
+  for (size_t i = 0U; i < 3U; i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_not_public[i]) == 200U);
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+  /* The emulator profile serves the public URL to anyone and keeps no ACL (its 501). */
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 501U);
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
+  s2_close(&s);
+}
+
+/* Ports `an_acl_entry_cloud_storage_does_not_know_is_a_400_under_strict` (storage_permissive_gaps.rs:632) and the
+ * uniform-access read of `strict_v3_ubla_acl_follows_bucket_creation_patch_reset_and_restore` (storage_cors.rs:1600),
+ * with control characters and NUL in the entity. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_refusals(void) {
+  static const char *const k_invalid[] = {
+      "{\"entity\":\"bogus\",\"role\":\"READER\"}",          "{\"entity\":\"allUsers\",\"role\":\"WRITER\"}",
+      "{\"entity\":\"allUsers\",\"role\":\"reader\"}",       "{\"entity\":\"user-\",\"role\":\"READER\"}",
+      "{\"entity\":\"project-owners-\",\"role\":\"READER\"}", "{\"entity\":\"project-admins-demo\",\"role\":\"READER\"}",
+      "{\"entity\":\"allusers\",\"role\":\"READER\"}",       "{\"entity\":\"allUsers\\u0000\",\"role\":\"READER\"}",
+      "{\"entity\":\"allUsers \",\"role\":\"READER\"}",      "{\"entity\":\"allUsers\",\"role\":\"READER\\n\"}",
+      "{\"entity\":\"\",\"role\":\"READER\"}"};
+  for (size_t i = 0U; i < sizeof(k_invalid) / sizeof(k_invalid[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_invalid[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid") && s3_str_is(&s, "error.message", "Invalid argument"));
+    CHECK(!s3_is_public(&s, "a.txt"));
+    CHECK(s3_object(&s, "GET", "a.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "1"));
+    s2_close(&s);
+  }
+  static const char *const k_missing[] = {"", "{}", "{\"entity\":\"allUsers\"}", "{\"role\":\"READER\"}", "not json",
+                                          "[]", "{\"entity\":1,\"role\":\"READER\"}"};
+  for (size_t i = 0U; i < sizeof(k_missing) / sizeof(k_missing[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_missing[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "required") && s3_str_is(&s, "error.message", "Required"));
+    s2_close(&s);
+  }
+  static const char *const k_entities[] = {"allUsers",
+                                           "allAuthenticatedUsers",
+                                           "user-alice@example.com",
+                                           "group-team@example.com",
+                                           "domain-example.com",
+                                           "project-owners-demo-app",
+                                           "project-editors-demo-app",
+                                           "project-viewers-demo-app"};
+  for (size_t i = 0U; i < sizeof(k_entities) / sizeof(k_entities[0]); i++) {
+    s2_env_t s;
+    char body[160];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    snprintf(body, sizeof(body), "{\"entity\":\"%s\",\"role\":\"OWNER\"}", k_entities[i]);
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", body) == 200U);
+    CHECK(s3_str_is(&s, "entity", k_entities[i]) && s3_str_is(&s, "role", "OWNER"));
+    s2_close(&s);
+  }
+  s2_env_t s;
+  s3_open(&s);
+  /* A missing object is a 404 before the entry is read; a name Cloud Storage cannot hold is refused. */
+  CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/missing.txt/acl", "{\"entity\":\"bogus\"}") == 404U);
+  CHECK(s3_call(&s, "POST", "/b/Bad_Bucket/o/a.txt/acl", "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 400U);
+  /* The legacy ACL read: refused under uniform bucket-level access, which a bucket PATCH turns on and off. */
+  (void)s3_upload(&s, "a.txt", "hello");
+  uint16_t plain = s3_call(&s, "GET", S3_B "/o/a.txt/acl", "");
+  CHECK(plain != 400U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 200U);
+  const femu_json_val_t *ubla = s3_at(s3_body(&s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  CHECK(ubla != NULL && ubla->kind == FEMU_JSON_BOOL && ubla->u.bool_val);
+  CHECK(s3_call(&s, "GET", S3_B "/o/a.txt/acl", "") == 400U);
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  CHECK(s3_str_is(&s, "error.message",
+                  "Cannot get legacy ACL for an object when uniform bucket-level access is enabled. Read more at "
+                  "https://cloud.google.com/storage/docs/uniform-bucket-level-access"));
+  /* Another bucket is not under uniform access. */
+  (void)s3_upload_to(&s, "other-bucket", "a.txt", "x");
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/other-bucket/o/a.txt/acl", "") == plain);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "/o/a.txt/acl", "") == plain);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":true}}") == 400U);
+  s2_close(&s);
+}
+
+static uint16_t s3_multipart(s2_env_t *s, const char *query, const char *resource, const char *data) {
+  static const s2_hdr_t k_multi[] = {{"Content-Type", "multipart/related; boundary=BB"}};
+  char target[256], body[1024];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=multipart%s", query);
+  int n = snprintf(body, sizeof(body),
+                   "--BB\r\nContent-Type: application/json\r\n\r\n%s\r\n--BB\r\nContent-Type: text/plain\r\n\r\n%s\r\n"
+                   "--BB--\r\n",
+                   resource, data);
+  return s2_send_body(s, S2_START, "POST", target, k_multi, 1U, body, (size_t)n);
+}
+
+/* Ports `predefined_acl_public_read_on_an_upload_makes_the_object_public` (storage_permissive_gaps.rs:728),
+ * `a_copy_or_rewrite_is_private_unless_it_asks_for_a_public_destination` (1639),
+ * `a_multipart_upload_whose_resource_carries_an_all_users_reader_acl_is_public` (1676) and
+ * `make_private_and_a_deleted_all_users_entry_end_the_public_bit` (1740). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_requests(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=media.txt&predefinedAcl=publicRead",
+                "hello") == 200U);
+  CHECK(s3_is_public(&s, "media.txt"));
+  CHECK(s3_multipart(&s, "&name=multi.txt&predefinedAcl=publicRead", "{}", "hello") == 200U);
+  CHECK(s3_is_public(&s, "multi.txt"));
+  /* The resumable session URL repeats the start query, `predefinedAcl` included. */
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=resumable&name=resumable.txt&predefinedAcl=publicRead",
+                "{}") == 200U);
+  const char *location = s2_header("location");
+  CHECK(location != NULL && strncmp(location, "http://127.0.0.1:9199", 21U) == 0);
+  char session[512];
+  snprintf(session, sizeof(session), "%s", location + 21);
+  CHECK(s3_call(&s, "PUT", session, "hello") == 200U);
+  CHECK(s3_is_public(&s, "resumable.txt"));
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=private.txt&predefinedAcl=private",
+                "hello") == 200U);
+  CHECK(!s3_is_public(&s, "private.txt"));
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=plain.txt", "hello") == 200U);
+  CHECK(!s3_is_public(&s, "plain.txt"));
+  /* A multipart resource's `acl`: public iff it holds `allUsers` `READER`; it wins over the query. */
+  static const struct {
+    const char *name, *resource;
+    bool pub;
+  } k_resources[] = {
+      {"r-public.txt", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}", true},
+      {"r-owner.txt", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"}]}", false},
+      {"r-all-owner.txt", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"OWNER\"}]}", false},
+      {"r-user-reader.txt", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"READER\"}]}", false},
+      {"r-mixed.txt", "{\"acl\":[7,{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"},{\"entity\":\"allUsers\",\"role\":\"READER\"}]}",
+       true},
+      {"r-plain.txt", "{}", false},
+      {"r-not-array.txt", "{\"acl\":{\"entity\":\"allUsers\",\"role\":\"READER\"}}", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_resources) / sizeof(k_resources[0]); i++) {
+    char q[64];
+    snprintf(q, sizeof(q), "&name=%s", k_resources[i].name);
+    CHECK(s3_multipart(&s, q, k_resources[i].resource, "hello") == 200U);
+    CHECK(s3_is_public(&s, k_resources[i].name) == k_resources[i].pub);
+  }
+  CHECK(s3_multipart(&s, "&name=r-wins.txt&predefinedAcl=publicRead", "{\"acl\":[]}", "hello") == 200U);
+  CHECK(!s3_is_public(&s, "r-wins.txt"));
+  CHECK(s3_multipart(&s, "&name=r-not-array-q.txt&predefinedAcl=publicRead", "{\"acl\":\"x\"}", "hello") == 200U);
+  CHECK(s3_is_public(&s, "r-not-array-q.txt"));
+  s2_close(&s);
+
+  /* A copy or rewrite is private unless it asks for a public destination. */
+  static const char *const k_verbs[] = {"copyTo", "rewriteTo"};
+  for (size_t v = 0U; v < 2U; v++) {
+    char target[256];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/private.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && !s3_is_public(&s, "private.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/public.txt?destinationPredefinedAcl=publicRead",
+             k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && s3_is_public(&s, "public.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/other.txt?destinationPredefinedAcl=private",
+             k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && !s3_is_public(&s, "other.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/acl.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}") == 200U);
+    CHECK(s3_is_public(&s, "acl.txt"));
+    /* A copy into another bucket is private there too. */
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/other-bucket/o/a.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && s3_anonymous_get(&s, "other-bucket", "a.txt") == 403U);
+    CHECK(s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+
+  /* makePrivate, a patched ACL without the entry, and a deleted `allUsers` entry end the public bit. */
+  static const struct {
+    const char *query, *body;
+  } k_undo[] = {{"predefinedAcl=private", "{}"},
+                {"predefinedAcl=projectPrivate", "{}"},
+                {"", "{\"acl\":[]}"},
+                {"", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"}]}"}};
+  for (size_t i = 0U; i < 4U; i++) {
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U && s3_is_public(&s, "a.txt"));
+    CHECK(s3_object(&s, "PATCH", "a.txt", k_undo[i].query, k_undo[i].body) == 200U);
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+  /* A patch that says nothing about the ACL leaves it; one that grants it makes the object public. */
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  (void)s3_upload(&s, "b.txt", "hello");
+  (void)s3_upload(&s, "c.txt", "hello");
+  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+  CHECK(s3_object(&s, "PATCH", "a.txt", "", "{\"contentType\":\"text/x\"}") == 200U && s3_is_public(&s, "a.txt"));
+  CHECK(s3_object(&s, "PATCH", "b.txt", "", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}") == 200U);
+  CHECK(s3_is_public(&s, "b.txt"));
+  CHECK(s3_object(&s, "PATCH", "c.txt", "predefinedAcl=publicRead", "{}") == 200U && s3_is_public(&s, "c.txt"));
+  s2_close(&s);
+  /* `DELETE .../acl/{entity}`: another entity's entry is not the public one; `allUsers` ends it; a missing object is a
+   * 404. */
+  for (int long_spelling = 0; long_spelling <= 1; long_spelling++) {
+    const char *head = long_spelling != 0 ? "/storage/v1/b/" S3_BUCKET "/o/" : "/b/" S3_BUCKET "/o/";
+    char target[256];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+    (void)s3_drain();
+    snprintf(target, sizeof(target), "%sa.txt/acl/user-a%%40b.c", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && s3_is_public(&s, "a.txt"));
+    snprintf(target, sizeof(target), "%sa.txt/acl/allUsers", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && !s3_is_public(&s, "a.txt"));
+    CHECK(s3_events_are(""));
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && !s3_is_public(&s, "a.txt"));
+    snprintf(target, sizeof(target), "%smissing.txt/acl/allUsers", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 404U);
+    s2_close(&s);
+  }
+}
+
+/* The declared checksums of an upload (reference `verify_hashes`, `declared_hashes`, lean-v4 recordings): strict
+ * refuses a mismatch before anything is stored; the emulator profile verifies nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_checksums(void) {
+  static const char *const k_media = "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=h.txt";
+  static const struct {
+    const char *header, *value;
+    uint16_t status;
+    const char *message;
+  } k_rows[] = {
+      {"X-Goog-Hash", "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg==", 200U, NULL},
+      {"X-Goog-Hash", " MD5 = XUFAKrxLKna5cZ2REBfFkg== , CRC32C = mnG7TA== ", 200U, NULL},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg", 200U, NULL},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg==,other=1,noequals", 200U, NULL},
+      {"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==", 400U,
+       "Provided MD5 hash \"1B2M2Y8AsgTpgAmY7PhCfg==\" doesn't match calculated MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\"."},
+      {"X-Goog-Hash", "crc32c=AAAAAA==", 400U,
+       "Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"mnG7TA==\"."},
+      {"X-Goog-Hash", "md5=abc", 400U, "Provided value (abc) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2R*BfFkg==", 400U,
+       "Provided value (XUFAKrxLKna5cZ2R*BfFkg==) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "crc32c=AAAA", 400U, "Invalid argument."},
+      {"X-Goog-Hash", "crc32c=AAAAAAAA", 400U, "Invalid argument."},
+      {"X-Goog-Hash", "md5=abc,crc32c=AAAA", 400U, "Provided value (abc) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==,crc32c=AAAA", 400U, "Invalid argument."},
+      {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg==", 200U, NULL},
+      {"Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg==", 400U,
+       "Provided MD5 hash \"1B2M2Y8AsgTpgAmY7PhCfg==\" doesn't match calculated MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\"."},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg-=", 400U,
+       "Provided value (XUFAKrxLKna5cZ2REBfFkg-=) is not a base64-encoded 128-bit MD5 hash."},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    s2_hdr_t h[] = {{k_rows[i].header, k_rows[i].value}};
+    CHECK(s2_send_body(&s, S2_START, "POST", k_media, h, 1U, "hello", 5U) == k_rows[i].status);
+    if (k_rows[i].message != NULL) {
+      CHECK(s3_str_is(&s, "error.message", k_rows[i].message) && s3_str_is(&s, "error.errors.0.reason", "invalid"));
+      /* Nothing is stored. */
+      CHECK(s3_object(&s, "GET", "h.txt", "", "") == 404U);
+      CHECK(s3_events_are(""));
+    } else {
+      CHECK(s3_str_is(&s, "md5Hash", "XUFAKrxLKna5cZ2REBfFkg=="));
+    }
+    s2_close(&s);
+  }
+  /* `Content-MD5` overrides the md5 of `X-Goog-Hash`; the metadata of a multipart upload overrides both. */
+  s2_env_t s;
+  s3_open(&s);
+  s2_hdr_t both[] = {{"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="}, {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, both, 2U, "hello", 5U) == 200U);
+  CHECK(s3_multipart(&s, "&name=m.txt", "{\"md5Hash\":\"XUFAKrxLKna5cZ2REBfFkg==\",\"crc32c\":\"mnG7TA==\"}", "hello") ==
+        200U);
+  CHECK(s3_multipart(&s, "&name=m2.txt", "{\"md5Hash\":\"1B2M2Y8AsgTpgAmY7PhCfg==\"}", "hello") == 400U);
+  CHECK(s3_object(&s, "GET", "m2.txt", "", "") == 404U);
+  CHECK(s3_multipart(&s, "&name=m3.txt", "{\"crc32c\":\"AAAAAA==\"}", "hello") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"mnG7TA==\"."));
+  CHECK(s3_multipart(&s, "&name=m4.txt", "{\"md5Hash\":7}", "hello") == 200U);
+  /* An empty object's checksums. */
+  s2_hdr_t empty[] = {{"X-Goog-Hash", "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=e.txt", empty,
+                     1U, "", 0U) == 200U);
+  /* A repeated header reads as empty, which declares nothing it can decode: md5 `""` is no 16 bytes. */
+  s2_hdr_t twice[] = {{"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}, {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, twice, 2U, "hello", 5U) == 400U);
+  CHECK(s3_str_is(&s, "error.message", "Provided value () is not a base64-encoded 128-bit MD5 hash."));
+  s2_close(&s);
+  /* The emulator profile verifies nothing. */
+  s3_open_profile(&s, false);
+  s2_hdr_t wrong[] = {{"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==,crc32c=AAAA"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, wrong, 1U, "hello", 5U) == 200U);
+  CHECK(s3_multipart(&s, "&name=m2.txt", "{\"md5Hash\":\"x\"}", "hello") == 200U);
+  s2_close(&s);
+}
+
+/* The download-token cap (`MAX_DOWNLOAD_TOKENS`, `add_download_token`): strict answers the 33rd token with the store's
+ * `MetadataTooLarge` 400 and changes nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_token_cap(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s3_open_profile(&s, strict != 0);
+    CHECK(s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o?name=t.txt&uploadType=media", "hello") == 200U);
+    for (int i = 1; i < 32; i++) {
+      CHECK(s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o/t.txt?create_token=true", "") == 200U);
+    }
+    const femu_json_val_t *tokens = s3_at(s3_body(&s), "downloadTokens");
+    CHECK(tokens != NULL && tokens->kind == FEMU_JSON_STRING);
+    size_t commas = 0U;
+    for (size_t i = 0U; i < tokens->u.str_val.len; i++) commas += tokens->u.str_val.ptr[i] == ',' ? 1U : 0U;
+    CHECK(commas == 31U);
+    CHECK(s3_str_is(&s, "metageneration", "32"));
+    uint16_t status = s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o/t.txt?create_token=true", "");
+    if (strict != 0) {
+      CHECK(status == 400U);
+      CHECK(s3_str_is(&s, "error.message", "custom metadata too large") && s3_has(&s, "error.code"));
+      CHECK(s3_call(&s, "GET", "/v0/b/" S3_BUCKET "/o/t.txt", "") == 200U && s3_str_is(&s, "metageneration", "32"));
+    } else {
+      CHECK(status == 200U);
+    }
+    s2_close(&s);
+  }
 }
