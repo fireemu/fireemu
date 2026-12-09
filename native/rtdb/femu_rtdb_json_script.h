@@ -11,8 +11,9 @@
  *                        modes: p parse, x prefix, k with keys, c claims, f frame, F frame with keys, r lone
  *                        surrogates in values as `?`, a in keys too, u member union, o official members, O official
  *                        members from depth 1, n noting irregular bodies with keys. The flags are four digits:
- *                        replaced, irregular, mixed, iat is a number. A key is <hex>:<line>:<column>:<depth>, the
- *                        keys joined by commas (`-` for none).
+ *                        replaced, irregular, mixed, iat is a number, each `-` in a mode whose reading in the
+ *                        reference does not report it (replaced: f F r a n; irregular and mixed: n; iat: c). A key
+ *                        is <hex>:<line>:<column>:<depth>, the keys joined by commas (`-` for none).
  *   P <text>             parse and render pretty -> ERR | <hex of the text>
  *   D <bits>             java_double of the double with these bits (16 hex digits) -> <text>
  *   Y <bytes>            decode_as_official -> <1 when UTF-8, else 0> TAB <hex of the text>
@@ -170,6 +171,11 @@ static void femu_rtdb_json_script_read(femu_arena_t *arena, char mode, const uin
   femu_rtdb_json_script_put_json(out, read.json, FEMU_RTDB_JSON_COMPACT, false);
   (void)snprintf(flags, sizeof(flags), "\t%d%d%d%d\t", read.replaced ? 1 : 0, read.irregular ? 1 : 0,
                  read.mixed ? 1 : 0, read.iat_is_number ? 1 : 0);
+  /* Only what the reference reports for the reading is shown, so that the answers compare as text. */
+  const char *shown = mode == 'c' ? "---I" : (mode == 'n' ? "RIM-" : (strchr("fFra", mode) != NULL ? "R---" : "----"));
+  for (size_t i = 0U; i < 4U; i++) {
+    if (shown[i] == '-') flags[1U + i] = '-';
+  }
   femu_rtdb_json_script_puts(out, flags);
   femu_rtdb_json_script_put_size(out, read.consumed);
   femu_rtdb_json_script_puts(out, "\t");

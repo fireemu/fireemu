@@ -557,6 +557,115 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_JSON)
+#include "femu_rtdb_json.h"
+#include "femu_utf8.h"
+
+/* A Realtime Database request body: the byte decoding the emulator profile shares with the official emulator, then
+   every reading of the JSON text, the rendering of what was read, the REST reading of the bytes, and the value
+   written to a tree and answered in every form. What is read and rendered must read again to the same text. */
+static void rtdb_json_render_checked(const femu_rtdb_json_t *json, femu_arena_t *arena) {
+  femu_rtdb_text_t compact = {NULL, 0U, 0U};
+  femu_rtdb_text_t pretty = {NULL, 0U, 0U};
+  femu_rtdb_text_t again = {NULL, 0U, 0U};
+  femu_rtdb_json_read_t read;
+  if (!femu_rtdb_json_render(json, FEMU_RTDB_JSON_COMPACT, &compact) ||
+      !femu_rtdb_json_render(json, FEMU_RTDB_JSON_PRETTY, &pretty)) {
+    abort();
+  }
+  if (!femu_utf8_validate(compact.bytes, compact.len) || !femu_utf8_validate(pretty.bytes, pretty.len)) abort();
+  /* The compact text and the pretty text are the same value. */
+  if (femu_rtdb_json_read(compact.bytes, compact.len, NULL, arena, &read) == FEMU_RTDB_JSON_READ_OK) {
+    if (!femu_rtdb_json_render(read.json, FEMU_RTDB_JSON_COMPACT, &again)) abort();
+    if (again.len != compact.len || memcmp(again.bytes, compact.bytes, compact.len) != 0) abort();
+    again.len = 0U;
+    if (femu_rtdb_json_read(pretty.bytes, pretty.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) abort();
+    if (!femu_rtdb_json_render(read.json, FEMU_RTDB_JSON_COMPACT, &again)) abort();
+    if (again.len != compact.len || memcmp(again.bytes, compact.bytes, compact.len) != 0) abort();
+  }
+  femu_rtdb_text_free(&again);
+  femu_rtdb_text_free(&pretty);
+  femu_rtdb_text_free(&compact);
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  static const femu_rtdb_json_read_opts_t readings[] = {
+    {FEMU_RTDB_JSON_LONE_REFUSE, 0U, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, false, false},
+    {FEMU_RTDB_JSON_LONE_REFUSE, 0U, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, false, true},
+    {FEMU_RTDB_JSON_LONE_REFUSE, 0U, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, true, false},
+    {FEMU_RTDB_JSON_LONE_FRAME, 0U, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, false, false},
+    {FEMU_RTDB_JSON_LONE_FRAME, 0U, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, true, false},
+    {FEMU_RTDB_JSON_LONE_REPLACE, 0xFFFDU, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, true, false},
+    {FEMU_RTDB_JSON_LONE_REPLACE_ALL, 0xFFFDU, FEMU_RTDB_JSON_MEMBERS_LAST, 0U, false, false},
+    {FEMU_RTDB_JSON_LONE_REPLACE, 0x10FFFFU, FEMU_RTDB_JSON_MEMBERS_UNION, 0U, false, false},
+    {FEMU_RTDB_JSON_LONE_REPLACE, (uint32_t)'?', FEMU_RTDB_JSON_MEMBERS_OFFICIAL, 0U, false, false},
+    {FEMU_RTDB_JSON_LONE_REPLACE, (uint32_t)'?', FEMU_RTDB_JSON_MEMBERS_OFFICIAL, 1U, false, false},
+  };
+  static const femu_rtdb_body_method_t methods[] = {FEMU_RTDB_BODY_PUT, FEMU_RTDB_BODY_POST, FEMU_RTDB_BODY_PATCH};
+  femu_arena_t arena;
+  const uint8_t *text = NULL;
+  size_t text_len = 0U;
+  bool utf8 = false;
+  if (femu_rtdb_body_malformed_len(data, size) > 3U) abort();
+  if (!femu_arena_init_bounded(&arena, 4096U, 32U << 20)) return 0;
+  if (femu_rtdb_body_decode(data, size, &arena, &text, &text_len, &utf8)) {
+    if (!femu_utf8_validate(text, text_len) || utf8 != femu_utf8_validate(data, size)) abort();
+    for (size_t i = 0U; i < sizeof(readings) / sizeof(readings[0]); i++) {
+      femu_rtdb_json_read_t read;
+      femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text, text_len, &readings[i], &arena, &read);
+      if (err != FEMU_RTDB_JSON_READ_OK) {
+        if (read.json != NULL || read.keys != NULL) abort();
+        continue;
+      }
+      if (read.consumed > text_len || (!readings[i].prefix && read.consumed != text_len)) abort();
+      if (!readings[i].record_keys && read.key_count != 0U) abort();
+      rtdb_json_render_checked(read.json, &arena);
+      (void)femu_rtdb_json_writes_nothing(read.json);
+      size_t extra = 0U;
+      (void)femu_rtdb_body_extra_key_bytes(read.json, &extra);
+      if (i == 0U) {
+        /* The value at the root of a tree, answered in every form. */
+        femu_rtdb_tree_t tree;
+        femu_rtdb_path_t root;
+        femu_rtdb_sv_context_t context = {1};
+        femu_rtdb_path_root(&root);
+        if (femu_rtdb_tree_init(&tree, NULL)) {
+          if (femu_rtdb_tree_set(&tree, &root, read.json, context, NULL) == FEMU_RTDB_OK) {
+            const femu_rtdb_json_t *answer = NULL;
+            if (femu_rtdb_json_output(&tree, &root, FEMU_RTDB_FORMAT_PLAIN, &arena, &answer) == FEMU_RTDB_OK) {
+              rtdb_json_render_checked(answer, &arena);
+            }
+            if (femu_rtdb_json_output(&tree, &root, FEMU_RTDB_FORMAT_EXPORT, &arena, &answer) == FEMU_RTDB_OK) {
+              rtdb_json_render_checked(answer, &arena);
+            }
+            if (femu_rtdb_json_wire(&tree, &root, &arena, &answer) == FEMU_RTDB_OK) {
+              rtdb_json_render_checked(answer, &arena);
+            }
+          }
+          femu_rtdb_tree_destroy(&tree);
+        }
+      }
+    }
+  }
+  for (size_t m = 0U; m < sizeof(methods) / sizeof(methods[0]); m++) {
+    for (int strict = 0; strict <= 1; strict++) {
+      femu_rtdb_body_t body;
+      femu_rtdb_body_err_t err = femu_rtdb_body_read(data, size, methods[m], strict != 0, &arena, &body);
+      if (err == FEMU_RTDB_BODY_OK && body.json != NULL) {
+        femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+        femu_rtdb_path_t root;
+        femu_rtdb_path_root(&root);
+        rtdb_json_render_checked(body.json, &arena);
+        (void)femu_rtdb_body_push_fits(body.json, &root, 20U, &limits);
+        if (strict != 0 && (!body.utf8 || body.replaced_lone_surrogate)) abort();
+      }
+      if (err == FEMU_RTDB_BODY_EMPTY && size != 0U) abort();
+    }
+  }
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

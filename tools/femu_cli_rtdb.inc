@@ -11,6 +11,7 @@
      D <path> <path>...        -> the status of an update of every path to a number at the root
      @<script line>            -> the answer of the tree script (native/rtdb/femu_rtdb_script.h), one tree for
                                   the whole run
+     %<script line>            -> the answer of the JSON script (native/rtdb/femu_rtdb_json_script.h)
 
    A number is `i:<decimal>` or `d:<IEEE-754 bits, hex>`. The `.sv` value <sv> is `n` (null), `b` (bool), `a`
    (array), `t:<hex>` (a string), `v:<num>` (a number) or `o:<members>:<increment kind>[:<num>]` (an object; the
@@ -23,6 +24,18 @@
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
+#include "femu_rtdb_json_script.h"
+
+/* One line of the JSON script (the reader, the renderer, the body decoding). */
+static bool rtdb_json_script_answer(char *line) {
+  femu_rtdb_json_script_out_t out = {NULL, 0U, 0U, false};
+  femu_rtdb_json_script_puts(&out, "");
+  femu_rtdb_json_script_line(line, &out);
+  bool ok = !out.failed && out.text != NULL;
+  if (ok) printf("%s\n", out.text);
+  free(out.text);
+  return ok;
+}
 
 static bool rtdb_hex_arg(const char *hex, uint8_t *out, size_t cap, size_t *len) {
   return decode_hex(hex, strlen(hex), out, cap, len);
@@ -91,6 +104,10 @@ static int cmd_diff_rtdb(void) {
   while (getline(&line, &cap, stdin) > 0) {
     size_t len = strlen(line);
     while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+    if (line[0] == '%') {
+      if (!rtdb_json_script_answer(line + 1)) return 2;
+      continue;
+    }
     if (line[0] == '@') {
       script_out.len = 0U;
       femu_rtdb_script_puts(&script_out, "");

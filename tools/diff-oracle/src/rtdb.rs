@@ -441,6 +441,7 @@ pub fn run_diff_rtdb(c_cli: &str) {
         num_pairs.len()
     );
     run_diff_rtdb_tree(c_cli);
+    run_diff_rtdb_json(c_cli);
 }
 
 // --- Unit 2: the tree, through the script of native/rtdb/femu_rtdb_script.h ---
@@ -1102,5 +1103,638 @@ pub fn run_diff_rtdb_tree(c_cli: &str) {
         "[diff-oracle] RTDB tree: {} script lines ({pict_ops} from the PICT table, {sessions} random sessions, {} with small limits; {writes} writes) matched `fireemu_core_database::Tree` 100% (0 divergences).",
         lines.len(),
         limited + 24
+    );
+}
+
+// --- Unit 4: JSON in and out, through the script of native/rtdb/femu_rtdb_json_script.h ---
+
+use fireemu_adapter_database::{body_text, json_parse, json_text};
+
+fn json_compact(json: &Json) -> String {
+    json_text::render(json, json_text::Style::Compact)
+}
+
+fn json_keys_text(keys: &[json_parse::KeyAt]) -> String {
+    if keys.is_empty() {
+        return "-".to_owned();
+    }
+    keys.iter()
+        .map(|k| format!("{}:{}:{}:{}", hex(k.key.as_bytes()), k.line, k.column, k.depth))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The reference's answer to `R <mode> <text>`: the compact text, the flags the reading reports, the bytes read and
+/// the keys.
+fn json_read_answer(mode: char, text: &str) -> String {
+    let done = |json: &Json, flags: String, consumed: usize, keys: String| {
+        format!("{}\t{flags}\t{consumed}\t{keys}", json_compact(json))
+    };
+    let flag = |b: bool| if b { '1' } else { '0' };
+    let none = || "-".to_owned();
+    let plain = || "----".to_owned();
+    let n = text.len();
+    let answer: Result<String, json_parse::ParseError> = match mode {
+        'p' => json_parse::parse(text).map(|j| done(&j, plain(), n, none())),
+        'x' => json_parse::parse_prefix(text).map(|(j, at)| done(&j, plain(), at, none())),
+        'k' => json_parse::parse_with_keys(text).map(|(j, keys)| done(&j, plain(), n, json_keys_text(&keys))),
+        'c' => json_parse::parse_claims(text).map(|(j, iat)| {
+            let keys = json_parse::parse_with_keys(text).map(|(_, keys)| keys).unwrap_or_default();
+            done(&j, format!("---{}", flag(iat)), n, json_keys_text(&keys))
+        }),
+        'f' => json_parse::parse_frame(text).map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'F' => json_parse::parse_frame_with_keys(text)
+            .map(|(j, keys, r)| done(&j, format!("{}---", flag(r)), n, json_keys_text(&keys))),
+        'r' => json_parse::parse_replacing(text, '?').map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'a' => json_parse::parse_replacing_all(text, '?').map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'u' => json_parse::parse_member_union(text, '?').map(|j| done(&j, plain(), n, none())),
+        'o' => json_parse::parse_official_members(text, '?', 0).map(|j| done(&j, plain(), n, none())),
+        'O' => json_parse::parse_official_members(text, '?', 1).map(|j| done(&j, plain(), n, none())),
+        'n' => json_parse::parse_noting_irregular(text, Some('?'), true).map(|b| {
+            done(
+                &b.json,
+                format!("{}{}{}-", flag(b.replaced), flag(b.irregular), flag(b.mixed)),
+                n,
+                json_keys_text(&b.keys),
+            )
+        }),
+        other => panic!("unknown JSON reading {other}"),
+    };
+    answer.unwrap_or_else(|_| "ERR".to_owned())
+}
+
+/// The reference's answer to `T <text>`: the value written at the root of a new tree, then read back plain, as an
+/// export, in the wire form, and as a pretty export.
+fn json_tree_answer(text: &str) -> String {
+    let Ok(json) = json_parse::parse(text) else {
+        return "ERR".to_owned();
+    };
+    let mut tree = Tree::default();
+    match tree.set(&Path::root(), &json, ServerValueContext { now_millis: 1 }) {
+        Err(e) => format!("{:?}", e.kind),
+        Ok(_) => {
+            let plain = json_text::output_json(tree.root(), Format::Plain);
+            let export = json_text::output_json(tree.root(), Format::Export);
+            let wire = json_text::wire_json(tree.root());
+            format!(
+                "Ok\t{}\t{}\t{}\t{}",
+                json_compact(&plain),
+                json_compact(&export),
+                json_compact(&wire),
+                hex(json_text::render(&export, json_text::Style::Pretty).as_bytes())
+            )
+        }
+    }
+}
+
+/// The significant digits of a number text (`1.25E-7`, `0.00125`, `1250.0`), without leading and trailing zeros.
+fn significant_digits(text: &str) -> String {
+    let mantissa = text.trim_start_matches('-').split(['E', 'e']).next().unwrap_or("");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_start_matches('0').trim_end_matches('0');
+    if digits.is_empty() { "0".to_owned() } else { digits.to_owned() }
+}
+
+/// The text Java's `Double.toString` writes for `value`, and whether the reference writes another. Java (JDK 19 and
+/// later, by its specification) takes the decimal nearest the double among the shortest that read back to it, the one
+/// with an even last digit when two are as near, and writes at least two digits, taking the nearest two-digit decimal
+/// when one digit would do. The reference writes the digits of Rust's `{:e}`: the upper of two decimals as near
+/// (`1.0000000000000003E15` for 1000000000000000.25, where Java writes `...02E15`), and a single digit with a zero
+/// (`5.0E-324`, where Java writes `4.9E-324`). The C side follows Java; the digits here come from serde_json (Ryu),
+/// which breaks a tie to the even digit as Java does.
+fn java_double_expected(value: f64) -> (String, bool) {
+    let reference = json_text::java_double(value);
+    if !value.is_finite() || value == 0.0 {
+        return (reference, false);
+    }
+    let magnitude = value.abs();
+    let shortest = format!("{magnitude:e}");
+    let one_digit = !shortest.split('e').next().unwrap_or("").contains('.');
+    let two = format!("{magnitude:.1e}");
+    if one_digit && two.as_bytes()[2] != b'0' && two.parse::<f64>() == Ok(magnitude) {
+        assert!(magnitude < 1e-3, "a one-digit double with a nearer two-digit decimal is tiny: {two}");
+        let (mantissa, exponent) = two.split_once('e').expect("an exponent");
+        let sign = if value < 0.0 { "-" } else { "" };
+        return (format!("{sign}{mantissa}E{exponent}"), true);
+    }
+    let ours = significant_digits(&reference);
+    let even = significant_digits(&serde_json::to_string(&magnitude).expect("a finite double"));
+    if ours == even {
+        return (reference, false);
+    }
+    // A tie: the same digits but the last, which is one less and even.
+    let (last_ours, last_even) = (ours.as_bytes()[ours.len() - 1], even.as_bytes()[even.len() - 1]);
+    assert!(
+        ours.len() == 17 && even.len() == 17 && ours[..16] == even[..16] && last_ours == last_even + 1 && last_even % 2 == 0,
+        "the digits of {reference} and of serde_json ({even}) differ otherwise than by a tie"
+    );
+    let at = reference.find('E').unwrap_or(reference.len()) - 1;
+    assert_eq!(reference.as_bytes()[at], last_ours, "the last digit of {reference}");
+    let mut text = reference.clone();
+    text.replace_range(at..=at, &char::from(last_even).to_string());
+    assert_eq!(text.parse::<f64>(), Ok(value), "{text} reads back");
+    (text, true)
+}
+
+/// Whether two answers are the same but for doubles written with other digits of the same value (see
+/// `java_double_expected`): everything outside the number texts is equal and each pair of number texts reads as the
+/// same double.
+fn same_but_double_digits(want: &str, got: &str) -> bool {
+    fn pieces(text: &str) -> Vec<(bool, &str)> {
+        let bytes = text.as_bytes();
+        let numeric = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'E' | b'-');
+        let mut out = Vec::new();
+        let mut from = 0;
+        for i in 1..=bytes.len() {
+            if i == bytes.len() || numeric(bytes[i]) != numeric(bytes[from]) {
+                out.push((numeric(bytes[from]), &text[from..i]));
+                from = i;
+            }
+        }
+        out
+    }
+    let (a, b) = (pieces(want), pieces(got));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|((na, ta), (nb, tb))| {
+            ta == tb || (*na && *nb && matches!((ta.parse::<f64>(), tb.parse::<f64>()), (Ok(x), Ok(y)) if x.to_bits() == y.to_bits()))
+        })
+}
+
+/// `same_but_double_digits` over the columns of an answer, a column in hex (the pretty text) compared as its text.
+fn same_answer_but_double_digits(want: &str, got: &str) -> bool {
+    let unhex = |column: &str| -> Option<String> {
+        if column.is_empty() || column.len() % 2 != 0 || !column.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> =
+            (0..column.len() / 2).map(|i| u8::from_str_radix(&column[2 * i..2 * i + 2], 16).ok()).collect();
+        String::from_utf8(bytes?).ok()
+    };
+    let (a, b): (Vec<&str>, Vec<&str>) = (want.split('\t').collect(), got.split('\t').collect());
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| {
+            x == y
+                || same_but_double_digits(x, y)
+                || matches!((unhex(x), unhex(y)), (Some(tx), Some(ty)) if same_but_double_digits(&tx, &ty))
+        })
+}
+
+fn json_mode_letter(mode: &str) -> char {
+    match mode {
+        "parse" => 'p',
+        "prefix" => 'x',
+        "keys" => 'k',
+        "claims" => 'c',
+        "frame" => 'f',
+        "replace" => 'r',
+        "replaceAll" => 'a',
+        "union" => 'u',
+        "official" => 'o',
+        "officialDeep" => 'O',
+        "noting" => 'n',
+        other => panic!("unknown mode {other}"),
+    }
+}
+
+/// The body a row of verification/pict/rtdb-json-read.tsv stands for.
+fn pict_json_text(shape: &str, text: &str, number: &str, layout: &str) -> String {
+    let string = match text {
+        "none" => None,
+        "plain" | "loneInKey" => Some("abc"),
+        "escapes" => Some(r#"a\n\t\"\\\/A\b\f\r"#),
+        "multibyte" => Some("é€😀"),
+        "pair" => Some(r"😀"),
+        "loneHigh" => Some(r"x\ud83d"),
+        "loneLow" => Some(r"\udc00y"),
+        "nulEscape" => Some(r"a\u0000b"),
+        "rawControl" => Some("a\u{1}b"),
+        other => panic!("unknown text {other}"),
+    };
+    let num = match number {
+        "none" => None,
+        "int" => Some("42"),
+        "i64Max" => Some("9223372036854775807"),
+        "beyondI64" => Some("9223372036854775808"),
+        "double" => Some("1.5"),
+        "exponent" => Some("2.5E-3"),
+        "huge" => Some("1e400"),
+        "underflow" => Some("-1e-400"),
+        "leadingZero" => Some("01"),
+        other => panic!("unknown number {other}"),
+    };
+    let literal = string.map(|s| format!("\"{s}\""));
+    let v1 = literal.clone().or_else(|| num.map(str::to_owned)).expect("a value");
+    let v2 = num.map(str::to_owned).or(literal).expect("a value");
+    let k = if text == "loneInKey" { r#""k\ud83d""# } else { r#""k""# };
+    let body = match shape {
+        "scalar" => v2,
+        "array" => format!("[{v1},{v2}]"),
+        "object" => format!(r#"{{{k}:{v1},"n":{v2}}}"#),
+        "nested" => format!(r#"{{"a":{{{k}:[{v1},{{"b":{v2}}}]}},"c":null}}"#),
+        "dupKey" => format!("{{{k}:{v1},{k}:{v2}}}"),
+        "dupNull" => format!(r#"{{"a":{v1},"a":null,"b":{v2}}}"#),
+        "valueWrapper" => format!(r#"{{".value":{v1},".priority":{v2}}}"#),
+        "valueMixed" => format!(r#"{{".value":{v1},{k}:{v2}}}"#),
+        "svMixed" => format!(r#"{{{k}:{v1},".sv":"timestamp"}}"#),
+        "priority" => format!(r#"{{".priority":{v2},{k}:{v1}}}"#),
+        "frame" => format!(r#"{{"t":"d","d":{{"r":1,"a":"p","b":{{"p":{v1},"d":{{{k}:{v2}}}}}}}}}"#),
+        "authvar" => format!(r#"{{"d":{{"b":{{"authvar":{{{k}:{v1}}},"p":{v2}}}}}}}"#),
+        "claims" => format!(r#"{{"iat":{v2},{k}:{v1}}}"#),
+        other => panic!("unknown shape {other}"),
+    };
+    match layout {
+        "tight" => body,
+        "spaced" => format!(" {}\n", body.replace(',', " ,\n  ").replace(':', " :\t")),
+        "trailingValue" => format!("{body} 1"),
+        "trailingGarbage" => format!("{body}x"),
+        other => panic!("unknown layout {other}"),
+    }
+}
+
+/// The double a row of verification/pict/rtdb-java-double.tsv stands for.
+fn pict_double(sign: &str, range: &str, digits: &str, neighbor: &str) -> f64 {
+    let pattern = match digits {
+        "one" => "1",
+        "two" => "12",
+        "nine" => "123456789",
+        "sixteen" => "1234567890123456",
+        "seventeen" => "12345678901234567",
+        other => panic!("unknown digits {other}"),
+    };
+    let exponent = match range {
+        "negExp3" => -100,
+        "negExp2" => -10,
+        "belowMilli" => -4,
+        "atMilli" => -3,
+        "fraction" => -1,
+        "unit" => 0,
+        "thousands" => 3,
+        "belowTenMillion" => 6,
+        "atTenMillion" => 7,
+        "exp2" => 10,
+        "exp3" => 100,
+        "huge" => 307,
+        _ => 0,
+    };
+    let magnitude: f64 = match range {
+        "minSubnormal" => f64::from_bits(1),
+        "subnormal" => f64::from_bits(if digits == "one" { 2 } else { 3 }),
+        _ => format!("{}.{}0e{exponent}", &pattern[..1], &pattern[1..]).parse().expect("a double"),
+    };
+    let bits = match neighbor {
+        "exact" => magnitude.to_bits(),
+        "next" => magnitude.to_bits() + 1,
+        "previous" => magnitude.to_bits() - 1,
+        other => panic!("unknown neighbor {other}"),
+    };
+    let value = f64::from_bits(bits);
+    if sign == "negative" {
+        -value
+    } else {
+        value
+    }
+}
+
+fn json_random_number(rng: &mut Rng) -> String {
+    const POOL: &[&str] = &[
+        "0", "-0", "1", "-1", "1.0", "1.5", "-2.5", "1e2", "1E-2", "1e400", "-1e400", "1e-400", "-0.0", "0e0",
+        "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+        "12345678901234567890", "0.1", "0.30000000000000004", "1e7", "1e-5", "0.001", "9999999.999999998",
+        "2.2250738585072014e-308", "1.7976931348623157e308", "1.7976931348623159e308", "9007199254740993",
+        "9007199254740993.0", "9007199254740993.0000000000000000000000001", "123456789.123456789e-5", "1e23",
+        "8.41e21", "2e-3", "01", "1.", ".5", "+1", "1e", "0x10", "-",
+    ];
+    if rng.below(3) != 0 {
+        return (*rng.pick(POOL)).to_owned();
+    }
+    let mut text = String::new();
+    if rng.below(4) == 0 {
+        text.push('-');
+    }
+    let whole_max = if rng.below(8) == 0 { 40 } else { 19 };
+    let whole = 1 + rng.below(whole_max);
+    for i in 0..whole {
+        let digit = if i == 0 { 1 + rng.below(9) } else { rng.below(10) };
+        text.push(char::from(b'0' + digit as u8));
+    }
+    if rng.below(2) == 0 {
+        text.push('.');
+        let fraction_max = if rng.below(8) == 0 { 60 } else { 18 };
+        for _ in 0..=rng.below(fraction_max) {
+            text.push(char::from(b'0' + rng.below(10) as u8));
+        }
+    }
+    if rng.below(2) == 0 {
+        text.push(if rng.below(2) == 0 { 'e' } else { 'E' });
+        let exponent = rng.below(560) as i64 - 280;
+        if exponent >= 0 && rng.below(2) == 0 {
+            text.push('+');
+        }
+        text.push_str(&exponent.to_string());
+    }
+    text
+}
+
+fn json_random_string(rng: &mut Rng, key: bool) -> String {
+    const KEYS: &[&str] = &[
+        "a", "b", "c", "0", "1", "2", "10", "01", "-1", ".value", ".sv", ".priority", "iat", "d", "b", "p",
+        "authvar", "", "é", "😀", "\u{e000}", r"k\ud83d", r"a", "a.b", "increment",
+    ];
+    const PIECES: &[&str] = &[
+        "a", "b", " ", r"\n", r"A", r"é", "é", "€", "😀", r"😀", r"\ud83d", r"\udc00", r#"\""#,
+        r"\\", r"\/", r"\u0000", "/", ".", "$", "#", "[", "]", "\u{7f}", r"\b", r"\f", r"\r", r"\t", "timestamp",
+        r"𐀀", r"\x", "\u{1f}",
+    ];
+    if key && rng.below(6) != 0 {
+        return format!("\"{}\"", rng.pick(KEYS));
+    }
+    let mut text = String::from("\"");
+    for _ in 0..rng.below(5) {
+        text.push_str(rng.pick(PIECES));
+    }
+    text.push('"');
+    text
+}
+
+fn json_random_space(rng: &mut Rng, out: &mut String) {
+    const SPACES: &[&str] = &["", "", "", "", " ", "\n", "\r\n", "\t", "  "];
+    out.push_str(rng.pick(SPACES));
+}
+
+fn json_random_value(rng: &mut Rng, depth: u32, out: &mut String) {
+    let choice = if depth >= 5 { rng.below(6) } else { rng.below(11) };
+    match choice {
+        0 => out.push_str("null"),
+        1 => out.push_str(if rng.below(2) == 0 { "true" } else { "false" }),
+        2 | 3 => out.push_str(&json_random_number(rng)),
+        4 | 5 => out.push_str(&json_random_string(rng, false)),
+        6 | 7 => {
+            out.push('[');
+            let count = rng.below(4);
+            for i in 0..count {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_random_space(rng, out);
+                json_random_value(rng, depth + 1, out);
+                json_random_space(rng, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            let count = rng.below(5);
+            for i in 0..count {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_random_space(rng, out);
+                let key = json_random_string(rng, true);
+                out.push_str(&key);
+                json_random_space(rng, out);
+                out.push(':');
+                json_random_space(rng, out);
+                if key == "\".sv\"" && rng.below(3) != 0 {
+                    out.push_str(if rng.below(2) == 0 { "\"timestamp\"" } else { "{\"increment\":2}" });
+                } else {
+                    json_random_value(rng, depth + 1, out);
+                }
+                json_random_space(rng, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// A random body: mostly JSON, sometimes with one character taken away, added or changed.
+fn json_random_text(rng: &mut Rng) -> String {
+    const NOISE: &[char] = &[
+        '{', '}', '[', ']', '"', ',', ':', '\\', '0', '1', '9', 'e', 'E', '+', '-', '.', 't', 'n', ' ', '\u{1}', 'é',
+        'u', 'd',
+    ];
+    let mut text = String::new();
+    json_random_space(rng, &mut text);
+    json_random_value(rng, 0, &mut text);
+    json_random_space(rng, &mut text);
+    if rng.below(5) == 0 && !text.is_empty() {
+        let mut chars: Vec<char> = text.chars().collect();
+        let at = rng.below(chars.len() as u64) as usize;
+        match rng.below(3) {
+            0 => {
+                chars.remove(at);
+            }
+            1 => chars.insert(at, *rng.pick(NOISE)),
+            _ => chars[at] = *rng.pick(NOISE),
+        }
+        text = chars.into_iter().collect();
+    }
+    text
+}
+
+fn run_json_script_lines(c_cli: &str, lines: &[String]) -> Vec<String> {
+    let mut child = Command::new(c_cli)
+        .arg("diff-rtdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-rtdb");
+    let mut stdin = child.stdin.take().unwrap();
+    let owned = lines.to_vec();
+    let writer = std::thread::spawn(move || {
+        for line in &owned {
+            writeln!(stdin, "%{line}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-rtdb");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-rtdb failed on the JSON script: {:?}", out.status);
+    BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect()
+}
+
+fn hex_or_dash(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        "-".to_owned()
+    } else {
+        hex(bytes)
+    }
+}
+
+/// The JSON reader and renderer against `fireemu_adapter_database::{json_parse, json_text, body_text}`: the two
+/// PICT tables, random bodies under every reading, the bodies written to a tree and read back in every form,
+/// doubles in Java's form, and the decoding of bytes that are not UTF-8.
+/// With `FEMU_RTDB_JSON_GOLDEN_OUT` set, the PICT rows and the first random lines are also written with the
+/// expected answers, for the C unit test (test/data/rtdb/json-cases.golden).
+pub fn run_diff_rtdb_json(c_cli: &str) {
+    let mut rng = Rng(0x6a73_6f6e_7274_6434);
+    let mut lines: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+    let mut java_differences = 0usize;
+
+    let push_text = |lines: &mut Vec<String>, expected: &mut Vec<String>, mode: char, text: &str, more: u64| {
+        let column = hex_or_dash(text.as_bytes());
+        lines.push(format!("R\t{mode}\t{column}"));
+        expected.push(json_read_answer(mode, text));
+        if more & 1 != 0 {
+            lines.push(format!("P\t{column}"));
+            expected.push(match json_parse::parse(text) {
+                Ok(json) => hex(json_text::render(&json, json_text::Style::Pretty).as_bytes()),
+                Err(_) => "ERR".to_owned(),
+            });
+        }
+        if more & 2 != 0 {
+            lines.push(format!("T\t{column}"));
+            expected.push(json_tree_answer(text));
+        }
+    };
+    let mut push_double = |lines: &mut Vec<String>, expected: &mut Vec<String>, value: f64| {
+        let (text, differs) = java_double_expected(value);
+        java_differences += usize::from(differs);
+        lines.push(format!("D\t{:016x}", value.to_bits()));
+        expected.push(text);
+    };
+
+    let table = std::fs::read_to_string("verification/pict/rtdb-json-read.tsv").expect("rtdb-json-read.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [mode, shape, text, number, layout] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        let body = pict_json_text(shape, text, number, layout);
+        push_text(&mut lines, &mut expected, json_mode_letter(mode), &body, 3);
+    }
+    let table = std::fs::read_to_string("verification/pict/rtdb-java-double.tsv").expect("rtdb-java-double.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [sign, range, digits, neighbor] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        push_double(&mut lines, &mut expected, pict_double(sign, range, digits, neighbor));
+    }
+    let pict_lines = lines.len();
+
+    // Random bodies under a random reading; some also rendered pretty and written to a tree.
+    const MODES: &[char] = &['p', 'x', 'k', 'c', 'f', 'F', 'r', 'a', 'u', 'o', 'O', 'n'];
+    let bodies = 40_000usize;
+    let mut golden_lines = 0usize;
+    for i in 0..bodies {
+        let text = json_random_text(&mut rng);
+        let mode = *rng.pick(MODES);
+        let more = match rng.below(6) {
+            0 => 1,
+            1 | 2 => 2,
+            _ => 0,
+        };
+        push_text(&mut lines, &mut expected, mode, &text, more);
+        if i == 1_199 {
+            golden_lines = lines.len();
+        }
+    }
+
+    // Doubles: the boundaries of the plain notation, the extremes, powers of ten, random bits, short decimals.
+    let doubles_from = lines.len();
+    for text in [
+        "1e10", "1e-5", "4.9e-324", "1e7", "9999999.999999998", "0.001", "9.999999999999998e-4", "1e-3", "1e-4",
+        "1e6", "1.7976931348623157e308", "2.2250738585072014e-308", "2.225073858507201e-308", "0.1", "0.3", "1e21",
+        "1e22", "1e23", "8.41e21", "5e-324", "1e-323", "1.5e-323", "2e-323", "9007199254740993", "0.5", "123456.7",
+    ] {
+        let value: f64 = text.parse().expect("a double");
+        push_double(&mut lines, &mut expected, value);
+        push_double(&mut lines, &mut expected, -value);
+    }
+    for value in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        push_double(&mut lines, &mut expected, value);
+    }
+    for exponent in -330i32..=310 {
+        for mantissa in ["1", "9", "1.5", "9.999999999999999", "1.0000000000000002"] {
+            let value: f64 = format!("{mantissa}e{exponent}").parse().expect("a double");
+            push_double(&mut lines, &mut expected, value);
+        }
+    }
+    for bits in 1u64..=3000 {
+        push_double(&mut lines, &mut expected, f64::from_bits(bits));
+    }
+    for _ in 0..30_000 {
+        let value = match rng.below(3) {
+            0 => f64::from_bits(rng.next()),
+            1 => format!("{}e{}", rng.below(100_000), rng.below(660) as i64 - 340).parse().expect("a double"),
+            _ => (rng.below(2_000_000_000) as f64 - 1e9) / [1.0, 10.0, 100.0, 1e3, 1e6][rng.below(5) as usize],
+        };
+        push_double(&mut lines, &mut expected, value);
+    }
+    let doubles = lines.len() - doubles_from;
+
+    // Bytes that are not UTF-8: the text they decode to, then that text read.
+    let decoded_from = lines.len();
+    const BYTES: &[u8] = &[
+        b'{', b'}', b'[', b']', b'"', b':', b',', b'a', b'1', b' ', 0x80, 0xbf, 0xc2, 0xc3, 0xa9, 0xe0, 0xa0, 0xe2,
+        0x82, 0xac, 0xed, 0x9f, 0xb0, 0xf0, 0x90, 0x9f, 0x98, 0xf4, 0x8f, 0xff, 0xc0, 0xf5, 0xef, 0xbb,
+    ];
+    let mut decodings = 0usize;
+    let mut decode = |lines: &mut Vec<String>, expected: &mut Vec<String>, bytes: &[u8]| {
+        let text = body_text::decode_as_official(bytes);
+        let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
+        lines.push(format!("Y\t{}", hex_or_dash(bytes)));
+        expected.push(format!("{}\t{}", u8::from(utf8), hex(text.as_bytes())));
+        lines.push(format!("R\tp\t{}", hex_or_dash(text.as_bytes())));
+        expected.push(json_read_answer('p', &text));
+        decodings += 1;
+    };
+    for a in 0u16..=255 {
+        for b in [0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc2, 0xe0, 0xed, 0xf0, 0xf4, 0xff] {
+            decode(&mut lines, &mut expected, &[a as u8, b, 0x80, 0x22]);
+        }
+    }
+    for _ in 0..20_000 {
+        let len = rng.below(14) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| *rng.pick(BYTES)).collect();
+        decode(&mut lines, &mut expected, &bytes);
+    }
+    let _ = decoded_from;
+
+    let answers = run_json_script_lines(c_cli, &lines);
+    assert_eq!(answers.len(), lines.len(), "femu_cli answered {} of {} JSON script lines", answers.len(), lines.len());
+    let mut divergences = 0usize;
+    let mut other_digits = 0usize;
+    let mut accepted: Vec<&String> = Vec::with_capacity(lines.len());
+    for ((line, want), got) in lines.iter().zip(&expected).zip(&answers) {
+        if got != want && !line.starts_with('D') && same_answer_but_double_digits(want, got) {
+            // A body holding a double the reference writes with other digits than Java (the doubles themselves are
+            // compared with Java's text in the `D` lines).
+            other_digits += 1;
+            accepted.push(got);
+            continue;
+        }
+        accepted.push(want);
+        if got != want {
+            divergences += 1;
+            if divergences <= 10 {
+                let mut shown = line.clone();
+                if let Some(column) = line.rsplit('\t').next() {
+                    if !line.starts_with('D') && column != "-" {
+                        let bytes: Vec<u8> = (0..column.len() / 2)
+                            .map(|i| u8::from_str_radix(&column[2 * i..2 * i + 2], 16).unwrap_or(b'?'))
+                            .collect();
+                        shown = format!("{line}  ({})", esc(&bytes));
+                    }
+                }
+                eprintln!("[diff-oracle] rtdb JSON divergence: {shown}\n  reference: {want}\n  C:         {got}");
+            }
+        }
+    }
+    assert_eq!(divergences, 0, "{divergences} RTDB JSON divergences");
+    if let Ok(path) = std::env::var("FEMU_RTDB_JSON_GOLDEN_OUT") {
+        let mut text = String::from(
+            "# Lines of the JSON script (native/rtdb/femu_rtdb_json_script.h) and the expected answers, written by\n# tools/diff-oracle (FEMU_RTDB_JSON_GOLDEN_OUT): the rows of verification/pict/rtdb-json-read.tsv and\n# rtdb-java-double.tsv, then random bodies. The answers are those of fireemu_adapter_database, but for the\n# doubles Java writes otherwise than it does (4.9E-324), where they are Java's (the nearest two-digit decimal for the smallest doubles, the even digit of a tie).\n",
+        );
+        for (line, want) in lines.iter().zip(&accepted).take(golden_lines) {
+            if line.len() + want.len() < 6000 {
+                text.push_str(&format!("{line} => {want}\n"));
+            }
+        }
+        std::fs::write(&path, text).expect("write the golden JSON cases");
+    }
+    println!(
+        "[diff-oracle] RTDB JSON: {} script lines ({pict_lines} from the PICT tables, {bodies} random bodies under 12 readings, {doubles} doubles, {decodings} byte strings decoded and read) matched `fireemu_adapter_database` 100% (0 divergences; {java_differences} doubles compared with the digits Java writes where the reference writes others, and {other_digits} bodies holding such a double compared as values).",
+        lines.len()
     );
 }

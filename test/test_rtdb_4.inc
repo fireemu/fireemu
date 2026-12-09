@@ -429,11 +429,11 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_parse_reference(void) {
   free(negative);
   free(huge);
   /* A prefix read stops after the first value. */
-  rt4_script_expect("R\tx\t20205b315d2c32", "[1]\t0000\t5\t-");
-  rt4_script_expect("R\tx\t7b7d7b7d", "{}\t0000\t2\t-");
-  rt4_script_expect("R\tx\t3132206162", "12\t0000\t2\t-");
+  rt4_script_expect("R\tx\t20205b315d2c32", "[1]\t----\t5\t-");
+  rt4_script_expect("R\tx\t7b7d7b7d", "{}\t----\t2\t-");
+  rt4_script_expect("R\tx\t3132206162", "12\t----\t2\t-");
   rt4_script_expect("R\tx\t2c", "ERR");
-  rt4_script_expect("R\tp\t5b315d20", "[1]\t0000\t4\t-");
+  rt4_script_expect("R\tp\t5b315d20", "[1]\t----\t4\t-");
   rt4_script_expect("R\tz\t31", "?");
   rt4_script_expect("R\tp\t3", "?");
   rt4_script_expect("Q\t31", "?");
@@ -791,7 +791,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_key_positions(void) {
   /* the_parser_follows_the_json_grammar: the depth counts the objects and arrays around the key's object. */
   char *hex = rt4_hex("{\"a\":{\n  \"b\xc3\xa9\" : [ {\"c\":1} ] }}", 31U);
   char *line = rt4_concat("R\tk\t", hex, "");
-  rt4_script_expect(line, "{\"a\":{\"b\xc3\xa9\":[{\"c\":1}]}}\t0000\t31\t61:1:2:0,62c3a9:2:3:1,63:2:13:3");
+  rt4_script_expect(line, "{\"a\":{\"b\xc3\xa9\":[{\"c\":1}]}}\t----\t31\t61:1:2:0,62c3a9:2:3:1,63:2:13:3");
   free(line);
   free(hex);
   static const struct {
