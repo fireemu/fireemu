@@ -43,7 +43,8 @@
   X(test_strict_storage3_delete_framing)        \
   X(test_strict_storage3_bucket_spellings)      \
   X(test_strict_storage3_public_credentials)    \
-  X(test_strict_storage3_xml_delete)
+  X(test_strict_storage3_xml_delete)            \
+  X(test_strict_storage3_emulator_trailing)
 
 #include "femu_storage_glob.h"
 
@@ -3001,5 +3002,24 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
   (void)s3_upload(&s, "gl%2Fa.txt", "hello");
   CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 501U);
   CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+}
+
+/* Ports `the_emulator_profile_still_ignores_include_trailing_delimiter` (storage_obs_v41.rs): the emulator profile
+ * answers the parameter, with or without a delimiter, and lists no placeholder for it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_emulator_trailing(void) {
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  static const char *const k_names[] = {"tl%2Fd1%2F", "tl%2Fd1%2Fa.txt", "tl%2Fd2%2Fa.txt", "tl%2Ff.txt"};
+  for (size_t i = 0U; i < 4U; i++) (void)s3_upload(&s, k_names[i], "x");
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  /* Strict lists the placeholder as an item too. */
+  s2_close(&s);
+  s3_open(&s);
+  for (size_t i = 0U; i < 4U; i++) (void)s3_upload(&s, k_names[i], "x");
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
   s2_close(&s);
 }
