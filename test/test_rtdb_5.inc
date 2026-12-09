@@ -10,6 +10,7 @@
 
 #define FEMU_TEST_SUITES_RTDB_5(X) \
   X(test_rtdb_5_reference_trace)    \
+  X(test_rtdb_5_pict_trace)         \
   X(test_rtdb_5_access_default)     \
   X(test_rtdb_5_access_strict)      \
   X(test_rtdb_5_access_routes)      \
@@ -107,8 +108,8 @@ static bool rt5_same_answer(const femu_rtdb_response_t *resp, char **cols, size_
 /* Replays test/data/rtdb/rest-reference.trace. A sequence is one database of a reference test. It is replayed until
    its first step that this build does not serve (the interim refusal, an untracked change of the reference's state,
    an answer too big to record); every answer before that must be the reference's, byte for byte, headers in order. */
-static void rt5_replay_trace(rt5_trace_stats_t *stats) {
-  FILE *fp = rt1_open_corpus("rest-reference.trace");
+static void rt5_replay_trace(const char *name, rt5_trace_stats_t *stats) {
+  FILE *fp = rt1_open_corpus(name);
   static char line[1 << 18], pending_q[1 << 18];
   static char *cols[160], *qcols[160];
   static femu_rtdb_header_t headers[64];
@@ -248,7 +249,7 @@ static void rt5_replay_trace(rt5_trace_stats_t *stats) {
 
 static FEMU_TEST_NOINLINE void test_rtdb_5_reference_trace(void) {
   rt5_trace_stats_t stats;
-  rt5_replay_trace(&stats);
+  rt5_replay_trace("rest-reference.trace", &stats);
   if (getenv("FEMU_RTDB5_VERBOSE") != NULL || stats.mismatched != 0U) {
     fprintf(stderr,
             "rest-reference.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched; deferred: patch "
@@ -260,6 +261,23 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_reference_trace(void) {
   CHECK(stats.sequences == 783U);
   CHECK(stats.mismatched == 0U);
   CHECK(stats.compared >= 9000U);
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+}
+
+/* The PICT rows of verification/pict/rtdb-rest.tsv (method x print x shallow x orderBy x if-match x credential x
+   profile x default access), one database each: the reference's answers were recorded by running every row through
+   its Database (test/data/rtdb/rest-pict.trace; how: the comment at its head). Every request is compared. */
+static FEMU_TEST_NOINLINE void test_rtdb_5_pict_trace(void) {
+  rt5_trace_stats_t stats;
+  rt5_replay_trace("rest-pict.trace", &stats);
+  if (getenv("FEMU_RTDB5_VERBOSE") != NULL || stats.mismatched != 0U) {
+    fprintf(stderr, "rest-pict.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched\n",
+            stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched);
+  }
+  CHECK(stats.sequences == 52U);
+  CHECK(stats.sequences_cut == 0U);
+  CHECK(stats.mismatched == 0U);
+  CHECK(stats.compared == stats.requests);
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 }
 
