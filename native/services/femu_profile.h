@@ -126,6 +126,11 @@ typedef struct {
   femu_tristate_t auth_allow_tenants_configured; /* `auth.multiTenant.allowTenants` as configured */
   femu_mfa_state_t auth_mfa_configured;          /* `auth.mfa.state` as configured */
 
+  /* `projects.unknownProjects` is `refuse`: under the strict profile only the daemon's own project exists, and a
+   * Firestore request naming another is production's PERMISSION_DENIED (reference `daemon.rs` scope decision C11).
+   * Not derived from the profile; the configuration sets it. */
+  bool refuse_unknown_projects;
+
   /* What the configuration wrote itself (`FEMU_DEVDEF_*` bits), and whether it declared an `appCheck` block. */
   uint32_t explicit_keys;
   bool auth_improved_email_privacy_explicit;

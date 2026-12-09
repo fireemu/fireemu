@@ -303,6 +303,9 @@ typedef struct {
   size_t final_resp_json_len;
 } femu_storage_upload_t;
 
+#define FEMU_FS_MAX_DECLARED_DATABASES 16U
+#define FEMU_FS_DATABASE_ID_MAX 64U
+
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
 typedef struct {
@@ -382,7 +385,24 @@ typedef struct {
   /* The compatibility profile with its derived switches (`femu_profile.h`): the emulator profile unless the
    * server was given another. Every product reads its switches here. */
   femu_profile_t profile;
+
+  /* The named Firestore databases that exist without a request having created them (reference `local.rs`
+   * `declared_databases`): the configuration's, or ones a create path brought into being. `(default)` always
+   * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
+  size_t fs_declared_db_count;
+  uint8_t fs_declared_db_len[FEMU_FS_MAX_DECLARED_DATABASES];
+  char fs_declared_db[FEMU_FS_MAX_DECLARED_DATABASES][FEMU_FS_DATABASE_ID_MAX];
+
+  /* Production's text for the error the request being dispatched is answered with, under the strict profile
+   * (NUL-terminated, static or in the request's arena), with the error it explains; NULL: the profile's generic
+   * text. Set just before an error is returned and read by the reply. */
+  const char *fs_err_detail;
+  femu_svc_err_t fs_err_detail_code;
 } femu_services_t;
+
+/* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either
+ * profile. `false`: an invalid id, or the table is full. */
+bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,
