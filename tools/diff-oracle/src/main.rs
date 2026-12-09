@@ -1,3 +1,5 @@
+mod rtdb;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -3683,7 +3685,9 @@ fn main() {
             run_diff_m5(c_cli);
             run_diff_m6(c_cli);
             run_diff_m7(c_cli);
+            rtdb::run_diff_rtdb(c_cli);
         }
+        "rtdb" => rtdb::run_diff_rtdb(c_cli),
         "bench" => {
             let iters: u64 = args
                 .get(3)

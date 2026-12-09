@@ -103,6 +103,8 @@ static int cmd_diff_pb_order(void) {
   return 0;
 }
 
+#include "femu_cli_rtdb.inc"
+
 static int cmd_diff_path(void) {
   char *line = NULL;
   size_t cap = 0U;
@@ -1257,6 +1259,9 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pb-order") == 0) {
     return cmd_diff_pb_order();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-rtdb") == 0) {
+    return cmd_diff_rtdb();
   }
   if (argc >= 2 && strcmp(argv[1], "diff-path") == 0) {
     return cmd_diff_path();
