@@ -1165,7 +1165,32 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 }
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
+static bool up_load_index_file(femu_server_t *srv, const char *database, const char *path) {
+  char err[512] = {0};
+  char *text = read_appcheck_config(path);
+  if (text == NULL) {
+    fprintf(stderr, "error: %s: cannot read the index file\n", path);
+    return false;
+  }
+  bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(database), femu_slice_from_cstr(text), path,
+                                            err, sizeof(err));
+  free(text);
+  if (!ok) fprintf(stderr, "error: %s\n", err);
+  return ok;
+}
+
 static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
+  /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
+   * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
+  bool default_named = false;
+  for (size_t i = 0U; o->has_firebase_json && i < o->firebase_json.database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+    default_named |= strcmp(db->database, "(default)") == 0 && db->indexes[0] != '\0';
+  }
+  if (o->has_config && o->config.firestore_index_file[0] != '\0' && !default_named &&
+      !up_load_index_file(srv, "(default)", o->config.firestore_index_file)) {
+    return false;
+  }
   if (!o->has_firebase_json) return true;
   char err[512] = {0};
   if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {

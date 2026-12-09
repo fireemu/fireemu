@@ -6,6 +6,7 @@
 #include "femu_services.h"
 #include "femu_services_internal.h"
 #include "femu_firestore_admin.h"
+#include "femu_fs_index.h"
 #include "femu_appcheck.h"
 
 #include <fcntl.h>
@@ -4726,6 +4727,76 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
   }
   *out_req_field_cnt = req_field_cnt;
   return FEMU_SVC_OK;
+}
+
+/* Explain options of a query: none, plan only (`analyze` false), or analyze. */
+typedef enum { FS_EXPLAIN_NONE = 0, FS_EXPLAIN_PLAN = 1, FS_EXPLAIN_ANALYZE = 2 } fs_explain_t;
+
+/* `explainOptions` of a REST query body (`explain_options_from_json`: `analyze` is a boolean, absent means false). */
+static fs_explain_t fs_json_explain(const femu_json_val_t *body) {
+  const femu_json_val_t *o = femu_json_object_get(body, femu_slice_from_cstr("explainOptions"));
+  if (o == NULL || o->kind != FEMU_JSON_OBJECT) return FS_EXPLAIN_NONE;
+  const femu_json_val_t *a = femu_json_object_get(o, femu_slice_from_cstr("analyze"));
+  return a != NULL && a->kind == FEMU_JSON_BOOL && a->u.bool_val ? FS_EXPLAIN_ANALYZE : FS_EXPLAIN_PLAN;
+}
+
+/* The composite-index check of the strict profile (reference `gateway.rs` `validate_canonical_query` and `local.rs`
+ * `index_rejection`): a query no index serves is refused with production's text, which names the index an Admin create
+ * still builds, or one that was deleted. A query the other checks refuse is left to them (they run first in the
+ * reference). `plan` (optional) receives the plan. */
+static femu_svc_err_t fs_index_gate(femu_services_t *svc,
+                                    femu_slice_t proj,
+                                    femu_slice_t db,
+                                    const femu_structured_query_t *query,
+                                    bool aggregation,
+                                    const femu_aggregation_t *aggs,
+                                    size_t agg_count,
+                                    fs_explain_t explain,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena,
+                                    femu_fs_plan_t *plan) {
+  femu_fs_plan_t local;
+  femu_fs_plan_t *p = plan != NULL ? plan : &local;
+  memset(p, 0, sizeof(*p));
+  p->kind = FEMU_FS_PLAN_UNPLANNED;
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (!strict && explain == FS_EXPLAIN_NONE) return FEMU_SVC_OK;
+  /* Only a query the other checks accept is planned; their refusal comes from the runner. */
+  const char *saved_detail = svc->fs_err_detail;
+  femu_svc_err_t saved_code = svc->fs_err_detail_code;
+  femu_svc_err_t shape = validate_structured_query(svc, arena, query, proj, db);
+  if (shape == FEMU_SVC_OK && aggregation) {
+    femu_structured_query_t norm_q;
+    femu_slice_t req_fields[5];
+    size_t req_cnt = 0U;
+    shape = prepare_aggregation_query_plan(query, aggs, agg_count, arena, &norm_q, NULL, req_fields, &req_cnt);
+  }
+  if (shape == FEMU_SVC_OK) {
+    double norm = 0.0;
+    shape = validate_find_nearest_clause(query, &norm);
+  }
+  svc->fs_err_detail = saved_detail;
+  svc->fs_err_detail_code = saved_code;
+  if (shape != FEMU_SVC_OK) return FEMU_SVC_OK;
+  femu_fs_index_set_t set;
+  if (!femu_fs_admin_planning_set(svc, proj, db, now, arena, &set)) return FEMU_SVC_ERR_OOM;
+  femu_fs_index_policy_t policy = !strict ? FEMU_FS_INDEX_POLICY_EMULATOR
+                                  : svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE
+                                      ? FEMU_FS_INDEX_POLICY_PRODUCTION
+                                      : FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT;
+  if (!femu_fs_index_plan(query, aggregation, aggs, agg_count, &set, policy, arena, p)) return FEMU_SVC_ERR_OOM;
+  if (p->kind != FEMU_FS_PLAN_MISSING) return FEMU_SVC_OK;
+  if (explain == FS_EXPLAIN_PLAN) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
+  char id[16];
+  const char *message;
+  if (femu_fs_admin_building_index(svc, proj, db, &p->requirement, now, id)) {
+    message = femu_fs_index_building_message(proj, db, id, &p->requirement, arena);
+  } else if (femu_fs_admin_deleted_index(svc, proj, db, &p->requirement, id)) {
+    message = femu_fs_index_deleted_message(proj, db, id, &p->requirement, arena);
+  } else {
+    message = femu_fs_index_missing_message(proj, db, &p->link, p->multiple_inequalities, arena);
+  }
+  return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, message);
 }
 
 femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
@@ -10884,6 +10955,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
+      fs_explain_t explain = fs_json_explain(&jbody);
+      femu_fs_plan_t plan;
+      femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
+      if (gerr != FEMU_SVC_OK) {
+        if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
+        return reply_svc_err_stream(svc, gerr, arena, out_status, out_reason, out_content_type, out_body);
+      }
+
       femu_fs_doc_t *docs = NULL;
       size_t dcnt = 0U;
       size_t skipped = 0U;
@@ -11008,6 +11087,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (perr != FEMU_SVC_OK) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, perr, arena, out_status, out_reason, out_content_type, out_body);
+      }
+
+      fs_explain_t explain = fs_json_explain(&jbody);
+      femu_fs_plan_t plan;
+      femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
+      if (gerr != FEMU_SVC_OK) {
+        if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
+        return reply_svc_err_stream(svc, gerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
       femu_map_entry_t *agg_ents = NULL;

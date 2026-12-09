@@ -288,9 +288,25 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     c->cfg->has_deleted_database_id_cooldown = true;
     c->cfg->deleted_database_id_cooldown_seconds = cooldown->u.int64_val;
   }
+  /* `firestore.indexFile`: the default database's `firestore.indexes.json` (reference `config.rs` 6591). */
+  const femu_json_val_t *index_file = member(fs, "indexFile");
+  if (index_file != NULL && !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) return false;
+  /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
+  const femu_json_val_t *missing = member(fs, "missingIndexes");
+  if (missing != NULL) {
+    bool report = missing->kind == FEMU_JSON_STRING && femu_slice_eq(missing->u.str_val, femu_slice_from_cstr("report"));
+    bool refuse = missing->kind == FEMU_JSON_STRING && femu_slice_eq(missing->u.str_val, femu_slice_from_cstr("refuse"));
+    if (!report && !refuse) return cfg_fail(c, "firestore.missingIndexes must be \"report\" or \"refuse\"");
+    if (refuse && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "firestore.missingIndexes \"refuse\" requires the strict profile");
+    }
+    c->cfg->profile.missing_indexes = refuse ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
+  }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
                   "firestore.rules in firebase.json)");
