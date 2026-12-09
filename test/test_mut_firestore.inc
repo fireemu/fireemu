@@ -7,7 +7,12 @@
   X(test_mut_firestore_transcoder)          \
   X(test_mut_firestore_rust_debug_str)      \
   X(test_mut_firestore_field_paths)         \
-  X(test_mut_firestore_list_order_by)
+  X(test_mut_firestore_list_order_by)       \
+  X(test_mut_firestore_page_tokens)         \
+  X(test_mut_firestore_request_query)       \
+  X(test_mut_firestore_auto_id_and_doubles) \
+  X(test_mut_firestore_query_limits)        \
+  X(test_mut_firestore_value_limits)
 
 typedef struct {
   femu_cow_btree_t tree;
@@ -629,5 +634,553 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_order_by(void) {
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lo", "orderBy=n%20as@", "") == 400U);
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lo", "orderBy=n%20as%5B", "") == 400U);
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lo", "orderBy=n%20@sc", "") == 400U);
+  mf_env_destroy(&e);
+}
+
+/* --- ListDocuments page tokens and page sizes --- */
+
+/* The base64url-decoded `nextPageToken` of the last response, into `raw`. */
+static bool mf_next_token_raw(mf_env_t *e, femu_slice_t *raw) {
+  char tok[32768];
+  if (!fsc_json_str(e->rb, "nextPageToken", tok, sizeof(tok))) return false;
+  return femu_base64url_decode(femu_slice_from_cstr(tok), &e->arena, raw) == FEMU_CRYPTO_OK;
+}
+
+/* GET of collection `pt` with `extra` query members and `pageToken` = base64url(raw). */
+static uint16_t mf_list_with_raw_token(mf_env_t *e, const char *extra, const uint8_t *raw, size_t raw_len) {
+  femu_slice_t b64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(raw, raw_len), &e->arena, &b64) == FEMU_CRYPTO_OK);
+  size_t cap = b64.len + strlen(extra) + 32U;
+  char *q = (char *)malloc(cap);
+  CHECK(q != NULL);
+  if (q == NULL) return 0U;
+  (void)snprintf(q, cap, "%s%spageToken=%.*s", extra, extra[0] != '\0' ? "&" : "", (int)b64.len,
+                 (const char *)b64.ptr);
+  uint16_t st = mf_req(e, "GET", FSC_DOCS "/pt", q, "");
+  free(q);
+  return st;
+}
+
+/* Appends a protobuf varint. */
+static size_t mf_varint(uint8_t *out, size_t v) {
+  size_t n = 0U;
+  while (v >= 0x80U) {
+    out[n++] = (uint8_t)(v | 0x80U);
+    v >>= 7;
+  }
+  out[n++] = (uint8_t)v;
+  return n;
+}
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_page_tokens(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/pt/a", "", "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/pt/b", "", "{\"fields\":{\"n\":{\"integerValue\":\"2\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/pt/c", "", "{\"fields\":{\"n\":{\"integerValue\":\"3\"}}}") == 200U);
+
+  /* An unordered listing's token: `<identity hex>\n<name>`. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=1", "") == 200U);
+  femu_slice_t raw;
+  CHECK(mf_next_token_raw(&e, &raw));
+  CHECK(raw.len == 17U + strlen(FSC_NAME "/pt/a") && raw.ptr[16] == '\n');
+  CHECK(memcmp(raw.ptr + 17U, FSC_NAME "/pt/a", raw.len - 17U) == 0);
+  uint8_t *buf = (uint8_t *)malloc(20000U);
+  CHECK(buf != NULL);
+  if (buf == NULL) {
+    mf_env_destroy(&e);
+    return;
+  }
+  memcpy(buf, raw.ptr, 17U);
+  /* The token as issued resumes after `a`. */
+  memcpy(buf + 17U, FSC_NAME "/pt/a", strlen(FSC_NAME "/pt/a"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a")) == 200U);
+  CHECK(mf_has(&e, "/pt/b\"") && !fsc_has(e.rb, "/pt/a\""));
+  /* A name with a space resumes after it; a control character in it is refused. */
+  memcpy(buf + 17U, FSC_NAME "/pt/a b", strlen(FSC_NAME "/pt/a b"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a b")) == 200U);
+  CHECK(mf_has(&e, "/pt/b\""));
+  buf[17U + strlen(FSC_NAME "/pt/a")] = 0x1FU;
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a b")) == 400U);
+  buf[17U + strlen(FSC_NAME "/pt/a")] = 0x7FU;
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a b")) == 400U);
+  /* No name, or a name not directly in the collection. */
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U) == 400U);
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 16U) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pt/", strlen(FSC_NAME "/pt/"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/")) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pt", strlen(FSC_NAME "/pt"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt")) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pt/a/b", strlen(FSC_NAME "/pt/a/b"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a/b")) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pt/a/", strlen(FSC_NAME "/pt/a/"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt/a/")) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pt//", strlen(FSC_NAME "/pt//"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pt//")) == 400U);
+  memcpy(buf + 17U, FSC_NAME "/pu/a", strlen(FSC_NAME "/pu/a"));
+  CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + strlen(FSC_NAME "/pu/a")) == 400U);
+  /* An unordered listing takes no order values. */
+  {
+    size_t n = 17U;
+    memcpy(buf + n, FSC_NAME "/pt/a\nAA", strlen(FSC_NAME "/pt/a\nAA"));
+    n += strlen(FSC_NAME "/pt/a\nAA");
+    CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, n) == 400U);
+  }
+  /* The longest token is 16384 characters (12288 bytes before base64url). */
+  {
+    size_t name_len = 12288U - 17U;
+    size_t pfx = strlen(FSC_NAME "/pt/");
+    memcpy(buf + 17U, FSC_NAME "/pt/", pfx);
+    memset(buf + 17U + pfx, 'z', name_len - pfx);
+    CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 17U + name_len) == 200U);
+    CHECK(fsc_count(e.rb, "\"name\":") == 0U);
+    buf[17U + name_len] = 'z';
+    CHECK(mf_list_with_raw_token(&e, "pageSize=1", buf, 18U + name_len) == 400U);
+  }
+
+  /* An ordered listing's token carries the order values: `n`, then the name. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=1&orderBy=n", "") == 200U);
+  CHECK(mf_next_token_raw(&e, &raw));
+  {
+    size_t nl = 0U;
+    for (size_t i = 17U; i < raw.len; i++) nl += raw.ptr[i] == '\n' ? 1U : 0U;
+    CHECK(nl == 1U);
+  }
+  /* Ordered by `__name__` only: one value, the name. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=1&orderBy=__name__", "") == 200U);
+  CHECK(mf_next_token_raw(&e, &raw));
+  {
+    size_t nl = 0U;
+    for (size_t i = 17U; i < raw.len; i++) nl += raw.ptr[i] == '\n' ? 1U : 0U;
+    CHECK(nl == 1U);
+    memcpy(buf, raw.ptr, raw.len);
+    CHECK(mf_list_with_raw_token(&e, "pageSize=1&orderBy=__name__", buf, raw.len) == 200U);
+    CHECK(mf_has(&e, "/pt/b\"") && !fsc_has(e.rb, "/pt/a\""));
+  }
+
+  /* Order values of exactly 1536 bytes are carried and read back; 1537 are not issued and refused. */
+  {
+    static const char kName[] = FSC_NAME "/pt/a";
+    size_t name_len = strlen(kName);
+    for (int over = 0; over <= 1; over++) {
+      /* cursor = values{string_value S} values{reference_value name} */
+      uint8_t cur[2048];
+      uint8_t v2[256];
+      size_t v2n = 0U;
+      v2[v2n++] = 0x2AU;
+      v2n += mf_varint(v2 + v2n, name_len);
+      memcpy(v2 + v2n, kName, name_len);
+      v2n += name_len;
+      size_t want = 1536U + (size_t)over;
+      /* fixed part: 0x0A len(v1) v1 0x0A len(v2) v2, v1 = 0x8A 0x01 len(S) S */
+      size_t s_len = want - (1U + 2U + 2U + 2U) - (1U + 1U + v2n);
+      size_t c = 0U;
+      cur[c++] = 0x0AU;
+      c += mf_varint(cur + c, 2U + 2U + s_len);
+      cur[c++] = 0x8AU;
+      cur[c++] = 0x01U;
+      c += mf_varint(cur + c, s_len);
+      memset(cur + c, 's', s_len);
+      c += s_len;
+      cur[c++] = 0x0AU;
+      c += mf_varint(cur + c, v2n);
+      memcpy(cur + c, v2, v2n);
+      c += v2n;
+      CHECK(c == want);
+      femu_slice_t cb64;
+      CHECK(femu_base64url_encode(femu_slice_from_bytes(cur, c), &e.arena, &cb64) == FEMU_CRYPTO_OK);
+      memcpy(buf, raw.ptr, 17U);
+      size_t n = 17U;
+      memcpy(buf + n, kName, name_len);
+      n += name_len;
+      buf[n++] = '\n';
+      memcpy(buf + n, cb64.ptr, cb64.len);
+      n += cb64.len;
+      /* The identity of `orderBy=n` is another: take it from that listing's token. */
+      CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=1&orderBy=n", "") == 200U);
+      femu_slice_t ordered;
+      CHECK(mf_next_token_raw(&e, &ordered));
+      memcpy(buf, ordered.ptr, 17U);
+      uint16_t st = mf_list_with_raw_token(&e, "pageSize=1&orderBy=n", buf, n);
+      if (st != (over ? 400U : 200U)) fprintf(stderr, "  cursor %zu: %u %.*s\n", want, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+      CHECK(st == (over ? 400U : 200U));
+    }
+    /* A cursor with no value (only an unknown member) is refused. */
+    uint8_t empty[2] = {0x10U, 0x00U};
+    femu_slice_t cb64;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(empty, 2U), &e.arena, &cb64) == FEMU_CRYPTO_OK);
+    CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=1&orderBy=n", "") == 200U);
+    femu_slice_t ordered;
+    CHECK(mf_next_token_raw(&e, &ordered));
+    size_t n = 17U;
+    memcpy(buf, ordered.ptr, 17U);
+    memcpy(buf + n, kName, name_len);
+    n += name_len;
+    buf[n++] = '\n';
+    memcpy(buf + n, cb64.ptr, cb64.len);
+    n += cb64.len;
+    CHECK(mf_list_with_raw_token(&e, "pageSize=1&orderBy=n", buf, n) == 400U);
+  }
+
+  /* A value that makes the order values longer than 1536 bytes: the token carries the name only. */
+  {
+    char *body = (char *)malloc(4096U);
+    CHECK(body != NULL);
+    /* `t` sorts after the long string, so `s` ends the first page of four. */
+    CHECK(mf_req(&e, "PATCH", FSC_DOCS "/pt/t", "", "{\"fields\":{\"n\":{\"stringValue\":\"t\"}}}") == 200U);
+    if (body != NULL) {
+      for (int over = 0; over <= 1; over++) {
+        /* values{string_value S} values{reference_value .../pt/s} */
+        size_t name_len = strlen(FSC_NAME "/pt/s");
+        size_t v2n = 1U + 1U + name_len;
+        size_t s_len = 1536U + (size_t)over - (1U + 2U + 2U + 2U) - (1U + 1U + v2n);
+        size_t n = (size_t)snprintf(body, 4096U, "{\"fields\":{\"n\":{\"stringValue\":\"");
+        memset(body + n, 's', s_len);
+        n += s_len;
+        (void)snprintf(body + n, 4096U - n, "\"}}}");
+        CHECK(mf_req(&e, "PATCH", FSC_DOCS "/pt/s", "", body) == 200U);
+        CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=4&orderBy=n", "") == 200U);
+        CHECK(mf_next_token_raw(&e, &raw));
+        size_t nl = 0U;
+        for (size_t i = 17U; i < raw.len; i++) nl += raw.ptr[i] == '\n' ? 1U : 0U;
+        CHECK(nl == (over ? 0U : 1U));
+        CHECK(mf_req(&e, "DELETE", FSC_DOCS "/pt/s", "", "") == 200U);
+      }
+      free(body);
+    }
+  }
+  free(buf);
+
+  /* pageSize: up to INT32_MAX, capped at 300; more is refused; 0 is the default of 100. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=2147483647", "") == 200U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=2147483648", "") == 400U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/pt", "pageSize=-1", "") == 400U);
+  for (int i = 0; i < 301; i++) {
+    char path[128];
+    (void)snprintf(path, sizeof(path), FSC_DOCS "/ps/d%03d", i);
+    CHECK(mf_req(&e, "PATCH", path, "", "{\"fields\":{}}") == 200U);
+  }
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/ps", "pageSize=301", "") == 200U);
+  CHECK(fsc_count(e.rb, "\"name\":") == 300U && fsc_has(e.rb, "\"nextPageToken\":"));
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/ps", "pageSize=300", "") == 200U);
+  CHECK(fsc_count(e.rb, "\"name\":") == 300U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/ps", "pageSize=299", "") == 200U);
+  CHECK(fsc_count(e.rb, "\"name\":") == 299U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/ps", "", "") == 200U);
+  CHECK(fsc_count(e.rb, "\"name\":") == 100U);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/ps", "pageSize=0", "") == 200U);
+  CHECK(fsc_count(e.rb, "\"name\":") == 100U);
+  mf_env_destroy(&e);
+}
+
+/* --- `request.query` of a list (`rules.rs` query_value): the orderBy map and the parent path --- */
+
+#define MF_RULES_RQ                                                                                              \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { "                          \
+  "match /o3/{id} { allow list: if request.query.orderBy.keys() == ['a', 'b', 'c'] && "                        \
+  "request.query.orderBy['a'] == 'ASC' && request.query.orderBy['b'] == 'DESC' && "                            \
+  "request.query.orderBy['c'] == 'ASC'; } "                                                                    \
+  "match /o1/{id} { allow list: if request.query.orderBy.keys() == ['n'] && request.query.orderBy['n'] == 'DESC'; } " \
+  "match /t/{t}/m/{m}/s/{id} { allow list: if request.query.parent == /databases/$(db)/documents/t/$(t)/m/$(m); } " \
+  "match /x/{x}/s/{id} { allow list: if request.query.parent == /databases/$(db)/documents/x/$(x); } "          \
+  "} }"
+
+static uint16_t mf_rq_run(mf_env_t *e, const char *parent, const char *sq) {
+  char path[256];
+  char body[1024];
+  (void)snprintf(path, sizeof(path), FSC_DOCS "%s:runQuery", parent);
+  (void)snprintf(body, sizeof(body), "{\"structuredQuery\":%s}", sq);
+  return fsc_req(&e->svc, &e->arena, e->now, "POST", path, "", NULL, body, &e->rb);
+}
+
+#define MF_ORD(f, d) "{\"field\":{\"fieldPath\":\"" f "\"},\"direction\":\"" d "\"}"
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_request_query(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  CHECK(femu_services_set_rules(&e.svc, femu_slice_from_cstr(MF_RULES_RQ), NULL, NULL) == FEMU_CEL_OK);
+  /* Keys sorted whatever order the clauses come in; a repeated field keeps its last direction. */
+  static const char *const kAllowed[] = {
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("a", "ASCENDING") "," MF_ORD("b", "DESCENDING") ","
+      MF_ORD("c", "ASCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("c", "ASCENDING") "," MF_ORD("b", "DESCENDING") ","
+      MF_ORD("a", "ASCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("b", "DESCENDING") "," MF_ORD("c", "ASCENDING") ","
+      MF_ORD("a", "ASCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("c", "ASCENDING") "," MF_ORD("a", "ASCENDING") ","
+      MF_ORD("b", "DESCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("b", "ASCENDING") "," MF_ORD("a", "ASCENDING") ","
+      MF_ORD("c", "ASCENDING") "," MF_ORD("b", "DESCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o1\"}],\"orderBy\":[" MF_ORD("n", "ASCENDING") "," MF_ORD("n", "DESCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o1\"}],\"orderBy\":[" MF_ORD("n", "DESCENDING") "]}",
+  };
+  for (size_t i = 0U; i < sizeof(kAllowed) / sizeof(kAllowed[0]); i++) {
+    uint16_t st = mf_rq_run(&e, "", kAllowed[i]);
+    if (st != 200U) fprintf(stderr, "  request.query row %zu: %u %.*s\n", i, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    CHECK(st == 200U);
+  }
+  static const char *const kRefused[] = {
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("a", "ASCENDING") "," MF_ORD("b", "DESCENDING") ","
+      MF_ORD("c", "ASCENDING") "," MF_ORD("b", "ASCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o3\"}],\"orderBy\":[" MF_ORD("a", "ASCENDING") "," MF_ORD("b", "DESCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o1\"}],\"orderBy\":[" MF_ORD("n", "DESCENDING") "," MF_ORD("n", "ASCENDING") "]}",
+      "{\"from\":[{\"collectionId\":\"o1\"}],\"orderBy\":[" MF_ORD("n", "DESCENDING") "," MF_ORD("m", "DESCENDING") "]}",
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    uint16_t st = mf_rq_run(&e, "", kRefused[i]);
+    if (st != 403U) fprintf(stderr, "  request.query refused row %zu: %u\n", i, (unsigned)st);
+    CHECK(st == 403U);
+  }
+  /* The parent path, segment by segment, one-character ids included. */
+  CHECK(mf_rq_run(&e, "/t/a/m/b", "{\"from\":[{\"collectionId\":\"s\"}]}") == 200U);
+  CHECK(mf_rq_run(&e, "/t/ab/m/cd", "{\"from\":[{\"collectionId\":\"s\"}]}") == 200U);
+  CHECK(mf_rq_run(&e, "/x/q", "{\"from\":[{\"collectionId\":\"s\"}]}") == 200U);
+  CHECK(mf_rq_run(&e, "/x/qr", "{\"from\":[{\"collectionId\":\"s\"}]}") == 200U);
+  mf_env_destroy(&e);
+}
+
+/* --- Auto ids and the shortest double text --- */
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_auto_id_and_doubles(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* Five auto ids: 20 characters of [A-Za-z0-9] each, and between them more than the eight
+   * letters a byte of 248 or more would give (8/62 per character: never all 100 by chance). */
+  bool beyond_h = false;
+  for (int k = 0; k < 5; k++) {
+    CHECK(mf_req(&e, "POST", FSC_DOCS "/gen", "", "{\"fields\":{}}") == 200U);
+    static const char kPfx[] = "\"name\":\"" FSC_NAME "/gen/";
+    size_t at = 0U;
+    bool found = false;
+    for (; at + sizeof(kPfx) - 1U <= e.rb.len; at++) {
+      if (memcmp(e.rb.ptr + at, kPfx, sizeof(kPfx) - 1U) == 0) {
+        found = true;
+        break;
+      }
+    }
+    CHECK(found);
+    at += sizeof(kPfx) - 1U;
+    size_t idl = 0U;
+    while (at + idl < e.rb.len && e.rb.ptr[at + idl] != '"') {
+      uint8_t c = e.rb.ptr[at + idl];
+      CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+      if (!(c >= 'A' && c <= 'H')) beyond_h = true;
+      idl++;
+    }
+    CHECK(idl == 20U);
+  }
+  CHECK(beyond_h);
+
+  /* A double the transcoder echoes: plain up to 16 integer digits, with a fraction too. */
+  static const struct {
+    const char *num;
+    const char *echo;
+  } kEcho[] = {
+      {"1234567890123456.8", "1234567890123456.8"},
+      {"123456789012345.6", "123456789012345.6"},
+      {"12345678901234567.0", "1.2345678901234568e+16"},
+      {"0.5", "0.5"},
+      {"-0.0001", "-0.0001"},
+      {"100.0", "100.0"},
+      {"1.0", "1.0"},
+  };
+  for (size_t i = 0U; i < sizeof(kEcho) / sizeof(kEcho[0]); i++) {
+    char body[512];
+    char want[512];
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":%s}}}}",
+                   kEcho[i].num);
+    (void)snprintf(want, sizeof(want),
+                   "Invalid value at 'structured_query.where.field_filter.op' "
+                   "(type.googleapis.com/google.firestore.v1.StructuredQuery.FieldFilter.Operator), %s",
+                   kEcho[i].echo);
+    CHECK(mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body) == 400U);
+    CHECK(mf_message_is(&e, want));
+  }
+  mf_env_destroy(&e);
+}
+
+/* --- Query shape limits: disjunctions, array-contains per disjunction, findNearest projection --- */
+
+/* `{"fieldFilter":{field, op, {"arrayValue":{"values":[1..n]}}}}` into `out`. */
+static size_t mf_in_filter(char *out, size_t cap, const char *field, const char *op, int n) {
+  size_t o = (size_t)snprintf(out, cap,
+                              "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"%s\"},\"op\":\"%s\","
+                              "\"value\":{\"arrayValue\":{\"values\":[",
+                              field, op);
+  for (int i = 0; i < n && o < cap; i++) {
+    o += (size_t)snprintf(out + o, cap - o, "%s{\"integerValue\":\"%d\"}", i > 0 ? "," : "", i);
+  }
+  o += (size_t)snprintf(out + o, cap - o, "]}}}}");
+  return o;
+}
+
+static uint16_t mf_where(mf_env_t *e, const char *where) {
+  size_t cap = strlen(where) + 256U;
+  char *body = (char *)malloc(cap);
+  CHECK(body != NULL);
+  if (body == NULL) return 0U;
+  (void)snprintf(body, cap, "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}],\"where\":%s}}", where);
+  uint16_t st = mf_req(e, "POST", FSC_DOCS ":runQuery", "", body);
+  free(body);
+  return st;
+}
+
+#define MF_EQ(f) "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" f "\"},\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"1\"}}}"
+#define MF_AC(f) \
+  "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" f "\"},\"op\":\"ARRAY_CONTAINS\",\"value\":{\"integerValue\":\"1\"}}}"
+#define MF_AND(x) "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[" x "]}}"
+#define MF_OR(x) "{\"compositeFilter\":{\"op\":\"OR\",\"filters\":[" x "]}}"
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_query_limits(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  char a[2048], b[2048], c[2048], w[8192];
+
+  /* IN and ARRAY_CONTAINS_ANY count one disjunction per value; at most 30. */
+  mf_in_filter(a, sizeof(a), "x", "IN", 30);
+  CHECK(mf_where(&e, a) == 200U);
+  mf_in_filter(a, sizeof(a), "x", "IN", 31);
+  CHECK(mf_where(&e, a) == 400U);
+  mf_in_filter(a, sizeof(a), "x", "ARRAY_CONTAINS_ANY", 30);
+  CHECK(mf_where(&e, a) == 200U);
+  mf_in_filter(a, sizeof(a), "x", "ARRAY_CONTAINS_ANY", 31);
+  CHECK(mf_where(&e, a) == 400U);
+  /* EQUAL to an array of 31 values is one disjunction. */
+  mf_in_filter(a, sizeof(a), "x", "EQUAL", 31);
+  CHECK(mf_where(&e, a) == 200U);
+  /* AND multiplies, the last child included; a repeated child counts once. */
+  mf_in_filter(a, sizeof(a), "x", "IN", 5);
+  mf_in_filter(b, sizeof(b), "y", "IN", 6);
+  (void)snprintf(w, sizeof(w), MF_AND("%s,%s"), a, b);
+  CHECK(mf_where(&e, w) == 200U);
+  mf_in_filter(b, sizeof(b), "y", "IN", 7);
+  (void)snprintf(w, sizeof(w), MF_AND("%s,%s"), a, b);
+  CHECK(mf_where(&e, w) == 400U);
+  (void)snprintf(w, sizeof(w), MF_AND(MF_EQ("z") ",%s"), b);
+  mf_in_filter(b, sizeof(b), "y", "IN", 31);
+  (void)snprintf(w, sizeof(w), MF_AND(MF_EQ("z") ",%s"), b);
+  CHECK(mf_where(&e, w) == 400U);
+  (void)snprintf(w, sizeof(w), MF_AND("%s," MF_EQ("z")), b);
+  CHECK(mf_where(&e, w) == 400U);
+  mf_in_filter(b, sizeof(b), "y", "IN", 6);
+  (void)snprintf(w, sizeof(w), MF_AND("%s,%s,%s"), a, b, b);
+  CHECK(mf_where(&e, w) == 200U);
+  /* OR adds, the last child included; an empty OR counts as one. */
+  mf_in_filter(a, sizeof(a), "x", "IN", 15);
+  mf_in_filter(b, sizeof(b), "y", "IN", 15);
+  (void)snprintf(w, sizeof(w), MF_OR("%s,%s"), a, b);
+  CHECK(mf_where(&e, w) == 200U);
+  mf_in_filter(b, sizeof(b), "y", "IN", 16);
+  (void)snprintf(w, sizeof(w), MF_OR("%s,%s"), a, b);
+  CHECK(mf_where(&e, w) == 400U);
+  mf_in_filter(b, sizeof(b), "y", "IN", 31);
+  (void)snprintf(w, sizeof(w), MF_OR(MF_EQ("z") ",%s"), b);
+  CHECK(mf_where(&e, w) == 400U);
+  mf_in_filter(a, sizeof(a), "x", "IN", 30);
+  (void)snprintf(w, sizeof(w), MF_AND("%s," MF_OR("")), a);
+  CHECK(mf_where(&e, w) == 200U);
+  mf_in_filter(a, sizeof(a), "x", "IN", 16);
+  mf_in_filter(b, sizeof(b), "y", "IN", 2);
+  mf_in_filter(c, sizeof(c), "z", "IN", 2);
+  (void)snprintf(w, sizeof(w), MF_AND("%s," MF_OR("%s,%s")), a, b, c);
+  CHECK(mf_where(&e, w) == 400U);
+
+  /* At most one ARRAY_CONTAINS (and one ARRAY_CONTAINS_ANY) per disjunction. */
+  CHECK(mf_where(&e, MF_AND(MF_EQ("a") "," MF_EQ("b") "," MF_EQ("c"))) == 200U);
+  CHECK(mf_where(&e, MF_AND(MF_AC("a") "," MF_EQ("b"))) == 200U);
+  CHECK(mf_where(&e, MF_AND(MF_EQ("b") "," MF_AC("a") "," MF_AC("c"))) == 400U);
+  CHECK(mf_where(&e, MF_OR(MF_AC("a") "," MF_AC("b"))) == 200U);
+  CHECK(mf_where(&e, MF_OR(MF_EQ("c") "," MF_AND(MF_AC("a") "," MF_AC("b")))) == 400U);
+  CHECK(mf_where(&e, MF_OR(MF_AND(MF_AC("a") "," MF_AC("b")) "," MF_EQ("c"))) == 400U);
+  CHECK(mf_where(&e, MF_AND(MF_AC("a") "," MF_OR(MF_EQ("c") "," MF_AC("b")))) == 400U);
+  CHECK(mf_where(&e, MF_AND(MF_AC("a") "," MF_OR(MF_EQ("c") "," MF_EQ("b")))) == 200U);
+  mf_in_filter(a, sizeof(a), "x", "ARRAY_CONTAINS_ANY", 2);
+  mf_in_filter(b, sizeof(b), "y", "ARRAY_CONTAINS_ANY", 2);
+  (void)snprintf(w, sizeof(w), MF_AND("%s,%s"), a, b);
+  CHECK(mf_where(&e, w) == 400U);
+  (void)snprintf(w, sizeof(w), MF_AND("%s," MF_AC("z")), a);
+  CHECK(mf_where(&e, w) == 200U);
+
+  /* findNearest: the distance goes into the result unless a projection leaves its path out. */
+#define MF_VEC(x, y)                                                                         \
+  "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{" \
+  "\"values\":[{\"doubleValue\":" x "},{\"doubleValue\":" y "}]}}}}}"
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/nn/a", "", "{\"fields\":{\"v\":" MF_VEC("3", "4") ",\"k\":{\"integerValue\":\"7\"}}}") == 200U);
+  static const struct {
+    const char *select; /* NULL: no projection */
+    const char *dist;   /* distanceResultField */
+    bool injected;
+    bool has_k;
+  } kNn[] = {
+      {NULL, "d", true, true},
+      {"[{\"fieldPath\":\"k\"}]", "d", false, true},
+      {"[{\"fieldPath\":\"d\"}]", "d", true, false},
+      {"[{\"fieldPath\":\"k\"},{\"fieldPath\":\"d\"}]", "d", true, true},
+      {"[{\"fieldPath\":\"x\"}]", "x.y.z", true, false},
+      {"[{\"fieldPath\":\"x.y\"}]", "x.y", true, false},
+      {"[{\"fieldPath\":\"x.y.z\"}]", "x.y", false, false},
+      {"[{\"fieldPath\":\"x.q\"}]", "x.y", false, false},
+      {"[{\"fieldPath\":\"q.y\"}]", "x.y", false, false},
+      {"[]", "d", false, false},
+  };
+  for (size_t i = 0U; i < sizeof(kNn) / sizeof(kNn[0]); i++) {
+    char body[1024];
+    char sel[256] = "";
+    if (kNn[i].select != NULL) (void)snprintf(sel, sizeof(sel), "\"select\":{\"fields\":%s},", kNn[i].select);
+    (void)snprintf(body, sizeof(body),
+                   "{\"structuredQuery\":{%s\"from\":[{\"collectionId\":\"nn\"}],\"findNearest\":{"
+                   "\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":" MF_VEC("0", "0") ","
+                   "\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":5,\"distanceResultField\":\"%s\"}}}",
+                   sel, kNn[i].dist);
+    uint16_t st = mf_req(&e, "POST", FSC_DOCS ":runQuery", "", body);
+    bool injected = fsc_has(e.rb, "{\"doubleValue\":5");
+    bool has_k = fsc_has(e.rb, "\"k\":{\"integerValue\":\"7\"}");
+    if (st != 200U || injected != kNn[i].injected || has_k != kNn[i].has_k) {
+      fprintf(stderr, "  findNearest row %zu: %u %.*s\n", i, (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
+    }
+    CHECK(st == 200U && injected == kNn[i].injected && has_k == kNn[i].has_k);
+  }
+#undef MF_VEC
+  mf_env_destroy(&e);
+}
+
+/* --- Stored values: nesting depth, string size and timestamp range (`store.rs` validate_value) --- */
+
+static FEMU_TEST_NOINLINE void test_mut_firestore_value_limits(void) {
+  mf_env_t e;
+  mf_env_init(&e);
+  /* A value of 20 nested maps is stored, 21 are not; an array counts as a level too
+   * (`rest/json.rs` nested_depth, FS-LIMIT-NESTED-MAP-ARRAY-DEPTH). */
+  for (int depth = 19; depth <= 21; depth++) {
+    char body[4096];
+    size_t n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{\"m\":");
+    for (int i = 0; i < depth; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"mapValue\":{\"fields\":{\"m\":");
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"integerValue\":\"1\"}");
+    for (int i = 0; i < depth; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, "}}}");
+    (void)snprintf(body + n, sizeof(body) - n, "}}");
+    uint16_t st = mf_req(&e, "PATCH", FSC_DOCS "/vl/d", "", body);
+    if (st != (depth <= 20 ? 200U : 400U)) fprintf(stderr, "  map depth %d: %u\n", depth, (unsigned)st);
+    CHECK(st == (depth <= 20 ? 200U : 400U));
+    n = (size_t)snprintf(body, sizeof(body), "{\"fields\":{\"m\":");
+    for (int i = 0; i < depth - 1; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"mapValue\":{\"fields\":{\"m\":");
+    n += (size_t)snprintf(body + n, sizeof(body) - n, "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}");
+    for (int i = 0; i < depth - 1; i++) n += (size_t)snprintf(body + n, sizeof(body) - n, "}}}");
+    (void)snprintf(body + n, sizeof(body) - n, "}}");
+    st = mf_req(&e, "PATCH", FSC_DOCS "/vl/d", "", body);
+    if (st != (depth <= 20 ? 200U : 400U)) fprintf(stderr, "  array depth %d: %u\n", depth, (unsigned)st);
+    CHECK(st == (depth <= 20 ? 200U : 400U));
+  }
+  /* A map's every entry is checked, the last one included. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/vl/d", "",
+               "{\"fields\":{\"m\":{\"mapValue\":{\"fields\":{\"a\":{\"integerValue\":\"1\"},"
+               "\"b\":{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}}}}}}") == 400U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/vl/d", "",
+               "{\"fields\":{\"m\":{\"mapValue\":{\"fields\":{\"a\":{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}},"
+               "\"b\":{\"integerValue\":\"1\"}}}}}}") == 400U);
+  /* The first and the last second a timestamp may hold. */
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/vl/t", "",
+               "{\"fields\":{\"a\":{\"timestampValue\":\"0001-01-01T00:00:00Z\"},"
+               "\"b\":{\"timestampValue\":\"9999-12-31T23:59:59.999999999Z\"}}}") == 200U);
   mf_env_destroy(&e);
 }
