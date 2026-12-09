@@ -1,1 +1,3 @@
 test_strict_auth_4_history_write_failure
+test_strict_auth_4_session_epoch
+test_strict_auth_4_restore_revives_tenant
