@@ -61,6 +61,15 @@ PUBSUB_SRCS += native/pubsub/generated/femu_ps_label_table.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_debug_table.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
+# Realtime Database (native/rtdb), one file per line.
+CPPFLAGS += -Inative/rtdb
+RTDB_SRCS += native/rtdb/femu_rtdb_key.c
+RTDB_SRCS += native/rtdb/femu_rtdb_path.c
+RTDB_SRCS += native/rtdb/femu_rtdb_number.c
+RTDB_SRCS += native/rtdb/femu_rtdb_push_id.c
+RTDB_SRCS += native/rtdb/femu_rtdb_server_value.c
+LIB_SRCS += $(RTDB_SRCS)
+
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).

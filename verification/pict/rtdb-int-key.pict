@@ -1,0 +1,4 @@
+Sign: none, minus, plus, double_minus
+Body: digits, digit_letter, letter_digit, empty, inner_space, fullwidth
+Boundary: zero, one, nine_digits, max, max_plus1, min_abs, min_abs_plus1, ten_nines, eleven_digits
+Leading: none, one_zero, many_zeros
