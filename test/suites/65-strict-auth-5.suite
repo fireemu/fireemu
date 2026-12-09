@@ -1,0 +1,4 @@
+test_strict_auth_5_admin_update_keeps_verified
+test_strict_auth_5_client_update_privileges
+test_strict_auth_5_link_provider
+test_strict_auth_5_profile_values

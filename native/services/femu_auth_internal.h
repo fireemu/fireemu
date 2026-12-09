@@ -89,6 +89,9 @@ typedef struct {
   femu_slice_t phone_number;
   femu_slice_t display_name;
   femu_slice_t photo_url;
+  /* Strict: the member was set to the empty string, which production reports as one (`user_json`: `Some("")`). */
+  bool display_name_empty;
+  bool photo_url_empty;
   femu_slice_t password_hash;
   bool disabled;
   uint64_t token_version;
