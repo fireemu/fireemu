@@ -8,6 +8,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
 #include "femu_appcheck.h"
+#include "femu_bearer.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -5662,6 +5663,70 @@ static bool auth_extract_bearer_for(femu_slice_t auth_header,
   return true;
 }
 
+/* The caller a verified session token names: `request.auth` from its claims. `false`: out of memory. */
+static bool auth_from_session_claims(const femu_json_val_t *claims, femu_arena_t *arena, femu_cel_auth_t *out_auth) {
+  const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
+  femu_value_t fv_tok;
+  femu_cel_val_t *cel_tok = (femu_cel_val_t *)femu_arena_alloc(arena, sizeof(femu_cel_val_t));
+  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || cel_tok == NULL ||
+      !plain_json_to_fs_value(claims, arena, &fv_tok) || !femu_cel_val_from_firestore(&fv_tok, arena, cel_tok)) {
+    return false;
+  }
+  out_auth->present = true;
+  out_auth->uid = svc_arena_dup(arena, jsub->u.str_val);
+  out_auth->token_map = cel_tok;
+  return true;
+}
+
+/* A token of a session that signs its tokens (`auth.idTokenSigning: session-rsa`), verified against the session key
+ * and judged for `audience` at `now` (`femu_bearer.h`; reference `jwt.rs` `decode_token` with the store's signer,
+ * `validate_token_claims`): the strict profile reads the times as production does, the emulator profile only `exp`.
+ * `*out_verdict` says why a token was refused. */
+static bool auth_session_token_caller(const femu_services_t *svc,
+                                      femu_slice_t tok,
+                                      femu_slice_t audience,
+                                      femu_i128_t now,
+                                      int64_t expiry_leeway_secs,
+                                      femu_arena_t *arena,
+                                      femu_cel_auth_t *out_auth,
+                                      femu_bearer_verdict_t *out_verdict) {
+  femu_bearer_policy_t policy = {audience, femu_services_i128_to_ts(now).seconds, expiry_leeway_secs,
+                                 svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED};
+  femu_bearer_result_t verified;
+  *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, &verified);
+  if (*out_verdict != FEMU_BEARER_OK) return false;
+  if (auth_from_session_claims(&verified.claims, arena, out_auth)) return true;
+  *out_verdict = FEMU_BEARER_MALFORMED;
+  return false;
+}
+
+/* `auth_extract_bearer_for` on a session that may sign its tokens: a signing session takes only a token it signed
+ * (`mock_fallback`: a store with a signer admits no unsigned token), and any other session reads the value as
+ * before. */
+static bool auth_extract_bearer_checked(const femu_services_t *svc,
+                                        femu_slice_t auth_header,
+                                        femu_slice_t audience,
+                                        femu_i128_t now,
+                                        int64_t expiry_leeway_secs,
+                                        femu_arena_t *arena,
+                                        femu_cel_auth_t *out_auth,
+                                        bool *out_is_admin_bypass) {
+  if (!femu_bearer_session_signs(svc)) {
+    return auth_extract_bearer_for(auth_header, audience, arena, out_auth, out_is_admin_bypass);
+  }
+  memset(out_auth, 0, sizeof(*out_auth));
+  if (out_is_admin_bypass != NULL) *out_is_admin_bypass = false;
+  if (auth_header.len == 0U) return true;
+  if (auth_header.len < 8U || memcmp(auth_header.ptr, "Bearer ", 7U) != 0) return false;
+  femu_slice_t tok = femu_slice_from_bytes(auth_header.ptr + 7U, auth_header.len - 7U);
+  if (femu_slice_eq(tok, femu_slice_from_cstr("owner"))) {
+    if (out_is_admin_bypass != NULL) *out_is_admin_bypass = true;
+    return true;
+  }
+  femu_bearer_verdict_t verdict;
+  return auth_session_token_caller(svc, tok, audience, now, expiry_leeway_secs, arena, out_auth, &verdict);
+}
+
 /* `auth_extract_bearer_for` for the emulator's own project. */
 bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_slice_t auth_header,
@@ -5669,8 +5734,7 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_arena_t *arena,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass) {
-  (void)now;
-  return auth_extract_bearer_for(auth_header, svc->project_id, arena, out_auth, out_is_admin_bypass);
+  return auth_extract_bearer_checked(svc, auth_header, svc->project_id, now, 0, arena, out_auth, out_is_admin_bypass);
 }
 
 /* `auth_extract_bearer_for` for the project a request names; an empty `project` is the emulator's own. */
@@ -5681,13 +5745,14 @@ bool femu_auth_extract_bearer_for_project(const femu_services_t *svc,
                                           femu_arena_t *arena,
                                           femu_cel_auth_t *out_auth,
                                           bool *out_is_admin_bypass) {
-  (void)now;
-  return auth_extract_bearer_for(auth_header, project.len > 0U ? project : svc->project_id, arena, out_auth,
-                                 out_is_admin_bypass);
+  return auth_extract_bearer_checked(svc, auth_header, project.len > 0U ? project : svc->project_id, now, 0, arena,
+                                     out_auth, out_is_admin_bypass);
 }
 
 /* Production's refusal texts for a credential (reference adapter-grpc `rules.rs`). */
 static const char kFsExpiredCredentials[] = "Missing or invalid authentication.";
+/* How long past `exp` Firestore still honours an ID token (reference `FIRESTORE_EXPIRY_LEEWAY_SECONDS`). */
+#define FS_TOKEN_EXPIRY_LEEWAY_SECS 30
 static const char kFsInvalidCredentials[] =
     "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid "
     "authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.";
@@ -5753,6 +5818,18 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     /* A bearer value that is not a JWT is taken for an OAuth access token by the front end. */
     *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsInvalidCredentials);
     return false;
+  }
+  if (femu_bearer_session_signs(svc)) {
+    /* A signing session: only its own RS256 token, and no mock token (`mock_fallback`). Firestore honours a token
+     * 30 s past `exp` (`FIRESTORE_EXPIRY_LEEWAY_SECONDS`); only an expired token is UNAUTHENTICATED. */
+    femu_bearer_verdict_t verdict;
+    if (!auth_session_token_caller(svc, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict)) {
+      if (verdict == FEMU_BEARER_EXPIRED) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      return false;
+    }
+    svc->fs_err_detail = NULL;
+    *out_err = FEMU_SVC_OK;
+    return true;
   }
   femu_jwt_verified_t jv;
   if (femu_jwt_decode_and_verify(tok, femu_slice_from_bytes(NULL, 0U), true, arena, &jv) != FEMU_CRYPTO_OK ||
@@ -5824,7 +5901,8 @@ static bool fs_extract_bearer(femu_services_t *svc,
     return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err);
   }
   *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
-  return auth_extract_bearer_for(auth_header, audience, arena, out_auth, out_is_admin_bypass);
+  return auth_extract_bearer_checked(svc, auth_header, audience, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth,
+                                     out_is_admin_bypass);
 }
 
 /* The audience an HTTP request's token must name: the project of a `v1/projects/{p}/...` path, else the emulator's
@@ -11441,8 +11519,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   bool auth_ok = http_request_is_firestore(req)
                      ? fs_extract_bearer(svc, auth_hdr, http_request_audience(svc, req, arena), now, arena, &auth,
                                          &admin_bypass, &auth_err)
-                     : auth_extract_bearer_for(auth_hdr, http_request_audience(svc, req, arena), arena, &auth,
-                                               &admin_bypass);
+                     : auth_extract_bearer_checked(svc, auth_hdr, http_request_audience(svc, req, arena), now, 0, arena,
+                                                   &auth, &admin_bypass);
   if (!auth_ok) {
     return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
   }

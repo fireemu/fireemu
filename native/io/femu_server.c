@@ -18,6 +18,7 @@
 
 #include "FemuPbWire.h"
 #include "femu_appcheck.h"
+#include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
@@ -795,9 +796,23 @@ static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
     NULL,
 };
 
+/* The session's JWKS, on the port Auth answers on (reference `identity_toolkit.rs` `JWKS_PATHS`): public-key
+ * discovery, served to anyone, before App Check and without reading a credential (`RouteClass::Jwks`). */
+static bool jwks_data_route(femu_server_t *srv,
+                            const femu_http1_req_t *req,
+                            bool control_token_ok,
+                            femu_i128_t now,
+                            femu_server_route_reply_t *reply) {
+  (void)control_token_ok;
+  (void)now;
+  return femu_bearer_serve_jwks(&srv->services, req, &srv->scratch_arena, &reply->status, &reply->reason,
+                                &reply->content_type, &reply->body);
+}
+
 static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
     femu_rules_report_data_route, /* femu_rules_report.c */
     femu_fs_admin_data_route,     /* femu_firestore_admin.c */
+    jwks_data_route,              /* femu_bearer.c */
 
     NULL,
 };

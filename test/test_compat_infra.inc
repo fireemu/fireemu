@@ -941,9 +941,9 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   /* Server tables. */
   static const femu_server_table_t k_tables[] = {FEMU_SERVER_TABLE_CONTROL_HTTP1, FEMU_SERVER_TABLE_DATA_HTTP1};
   for (size_t t = 0U; t < 2U; t++) {
-    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c), the control table the session
-     * registry (femu_control_sessions.c). */
-    CHECK(femu_server_http1_route_count(k_tables[t]) == 2U);
+    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c) and the session's JWKS
+     * (femu_bearer.c), the control table the session registry (femu_control_sessions.c). */
+    CHECK(femu_server_http1_route_count(k_tables[t]) == (t == 0U ? 2U : 3U));
     for (size_t i = 0U; i < femu_server_http1_route_count(k_tables[t]); i++) {
       femu_server_route_reply_t reply;
       memset(&reply, 0, sizeof(reply));

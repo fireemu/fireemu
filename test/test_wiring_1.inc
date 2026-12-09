@@ -1,0 +1,794 @@
+/* The joins between products that no product owned: the ID tokens of a session that signs them
+   (`auth.idTokenSigning: session-rsa`) as Firestore and Cloud Storage read them, the session's JWKS, the per-run
+   Storage capability the server draws at startup, and the control API's rules routes. test/test_main.c includes this
+   file after test_infra_s3.inc, whose `s3_*` helpers it shares with the `sac_*`, `sa2_*` and `sat_*` helpers of the
+   Auth files; each suite is listed in FEMU_TEST_SUITES_WIRING_1 and in test/suites/70-wiring-1.suite.
+
+   Reference: core-auth `jwt.rs` (`decode_token` 726-778, `validate_token_claims` 1380-1470, `mock_fallback`
+   1117-1149), adapter-grpc `rules.rs` `principal_from_authorization_with_project` 932-1039, adapter-http `storage.rs`
+   `principal_or_message` 2684-2801, `identity_toolkit.rs` `JWKS_PATHS` 1884-1887 and `Handler::Jwks` 5603-5619,
+   `fireemu/src/main.rs` `child_environment` 3330-3372 and `daemon.rs` 2832. */
+
+#include "femu_bearer.h"
+
+#define FEMU_TEST_SUITES_WIRING_1(X)       \
+  X(test_wiring_1_issued_tokens)           \
+  X(test_wiring_1_token_matrix)            \
+  X(test_wiring_1_tenants_and_projects)    \
+  X(test_wiring_1_decode_agrees_with_auth) \
+  X(test_wiring_1_claims)                  \
+  X(test_wiring_1_storage_refusals)        \
+  X(test_wiring_1_unsigned_sessions_keep)  \
+  X(test_wiring_1_jwks)
+
+/* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
+bool auth_decode_session_jwt(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out_claims);
+
+#define W1_DOC "/v1/projects/p1/databases/(default)/documents/c/a"
+#define W1_OBJECT "/v0/b/p1.appspot.com/o/f.txt"
+#define W1_OTHER_KID "00112233aabbccdd"
+
+/* An Auth, Firestore and Storage environment of project p1 whose session signs its tokens. Firestore and Storage
+   Rules let only uid `u1` read; one document and one object exist. */
+typedef struct {
+  sac_env_t e;
+  char kid[17];
+  int64_t now_s;
+  uint16_t st_status;
+  femu_slice_t st_body;
+} w1_env_t;
+
+/* Another RSA key, drawn once: what a token forged outside the session is signed with. */
+static const femu_rsa2048_key_t *w1_other_key(void) {
+  static femu_rsa2048_key_t key;
+  static bool drawn = false;
+  if (!drawn) {
+    CHECK(femu_rsa2048_generate(&key));
+    drawn = true;
+  }
+  return &key;
+}
+
+/* One request on the Storage port with the whole `Authorization` value `authz` (none when NULL). */
+static uint16_t w1_storage(w1_env_t *x, const char *method, const char *path, const char *query, const char *authz,
+                           const char *body) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query);
+  req.body = femu_slice_from_cstr(body);
+  if (authz != NULL) {
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(authz)};
+    req.header_count = 1U;
+  }
+  const char *reason = NULL, *ct = NULL;
+  femu_http_header_t xh[40];
+  size_t xhc = 0U;
+  x->st_status = 0U;
+  CHECK(femu_storage_serve_http1(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status,
+                                 &reason, &ct, xh, 40U, &xhc, &x->st_body));
+  return x->st_status;
+}
+
+static bool w1_storage_has(const w1_env_t *x, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= x->st_body.len; i++) {
+    if (memcmp(x->st_body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+/* A Firestore REST GET of `path` with the whole `Authorization` value. */
+static uint16_t w1_firestore(w1_env_t *x, const char *path, const char *authz) {
+  return sac_req(&x->e, "GET", path, "", authz, "");
+}
+
+static void w1_open_with(w1_env_t *x, bool strict, bool signing) {
+  memset(x, 0, sizeof(*x));
+  sac_open(&x->e, strict ? SAC_STRICT : SAC_EMULATOR);
+  x->e.svc.project_id = femu_slice_from_cstr("p1");
+  x->e.svc.profile.auth_project_numbers = kSa2ProjectNumbers;
+  x->e.svc.profile.auth_project_number_count = 1U;
+  x->e.svc.profile.id_token_signing_session_rsa = signing;
+  x->now_s = femu_services_i128_to_ts(x->e.c.now).seconds;
+  CHECK(femu_services_set_rules(&x->e.svc,
+                                femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                     "/databases/{db}/documents/{p=**} { allow read: if request.auth != "
+                                                     "null && request.auth.uid == 'u1'; } }"),
+                                NULL, NULL) == FEMU_CEL_OK);
+  CHECK(femu_services_set_storage_rules(&x->e.svc,
+                                        femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage {\n  match "
+                                                             "/b/{bucket}/o {\n    match /{all=**} { allow read: if "
+                                                             "request.auth != null && request.auth.uid == 'u1'; }\n  }\n}\n"),
+                                        NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sac_req(&x->e, "PATCH", W1_DOC, "", "Bearer owner", "{\"fields\":{}}") == 200U);
+  uint16_t st = w1_storage(x, "POST", "/v0/b/p1.appspot.com/o", "name=f.txt", "Bearer owner", "x");
+  if (st != 200U) fprintf(stderr, "w1 seed object: %u %.*s\n", st, (int)x->st_body.len, (const char *)x->st_body.ptr);
+  CHECK(st == 200U);
+  /* The first Auth request draws the session key. */
+  CHECK(sac_owner(&x->e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config", "", "") == 200U);
+  if (signing) {
+    uint8_t n_be[FEMU_RSA2048_BYTES];
+    CHECK(x->e.svc.auth_session_key_ready);
+    sa2_session_kid(&x->e, x->kid, n_be);
+    CHECK(strcmp(x->kid, x->e.svc.auth_session_kid) == 0);
+  }
+}
+
+static void w1_open(w1_env_t *x, bool strict) { w1_open_with(x, strict, true); }
+
+static void w1_close(w1_env_t *x) { sac_close(&x->e); }
+
+typedef enum { W1_ALG_RS256, W1_ALG_NONE, W1_ALG_HS256 } w1_alg_t;
+typedef enum { W1_SIG_SESSION, W1_SIG_OTHER, W1_SIG_BROKEN, W1_SIG_EMPTY } w1_sig_t;
+typedef enum { W1_KID_SESSION, W1_KID_OTHER, W1_KID_ABSENT } w1_kid_t;
+typedef enum { W1_EXP_FRESH, W1_EXP_LEEWAY, W1_EXP_EXPIRED } w1_exp_t;
+
+typedef struct {
+  w1_alg_t alg;
+  w1_sig_t signature;
+  w1_kid_t kid;
+  w1_exp_t expiry;
+  const char *audience; /* the `aud` claim */
+  const char *issuer;   /* the project of the `iss` claim */
+  const char *tenant;   /* `firebase.tenant` (NULL: none) */
+  const char *uid;
+} w1_spec_t;
+
+/* The token an account of the session would carry, unless a field says otherwise. */
+static w1_spec_t w1_good(void) {
+  w1_spec_t s = {W1_ALG_RS256, W1_SIG_SESSION, W1_KID_SESSION, W1_EXP_FRESH, "p1", "p1", NULL, "u1"};
+  return s;
+}
+
+/* The claims text of `s` at the environment's clock: signed in and issued 10 s ago for an hour (fresh), expired 10 s
+   ago (inside Firestore's 30 s allowance), or expired exactly 30 s ago. */
+static const char *w1_claims(w1_env_t *x, const w1_spec_t *s) {
+  int64_t exp = s->expiry == W1_EXP_FRESH ? x->now_s + 3590 : s->expiry == W1_EXP_LEEWAY ? x->now_s - 10 : x->now_s - 30;
+  char tenant[128] = "";
+  if (s->tenant != NULL) snprintf(tenant, sizeof(tenant), ",\"tenant\":\"%s\"", s->tenant);
+  char *out = (char *)femu_arena_alloc(&x->e.arena, 768U);
+  CHECK(out != NULL);
+  int n = snprintf(out, 768U,
+                   "{\"iss\":\"https://securetoken.google.com/%s\",\"aud\":\"%s\",\"auth_time\":%lld,\"user_id\":\"%s\","
+                   "\"sub\":\"%s\",\"iat\":%lld,\"exp\":%lld,\"firebase\":{\"identities\":{},\"sign_in_provider\":"
+                   "\"password\"%s}}",
+                   s->issuer, s->audience, (long long)(exp - 3600), s->uid, s->uid, (long long)(exp - 3600), (long long)exp,
+                   tenant);
+  CHECK(n > 0 && n < 768);
+  return out;
+}
+
+/* A token of `header` and `claims` signed as `signature` says. */
+static const char *w1_sign(w1_env_t *x, const char *header, const char *claims, w1_sig_t signature) {
+  const femu_rsa2048_key_t *key =
+      signature == W1_SIG_EMPTY ? NULL : signature == W1_SIG_OTHER ? w1_other_key() : &x->e.svc.auth_session_key;
+  const char *made = sa2_make_jwt(&x->e.arena, header, claims, key);
+  if (signature != W1_SIG_BROKEN) return made;
+  /* One character of the session's own signature changed. */
+  size_t len = strlen(made);
+  char *broken = (char *)femu_arena_alloc(&x->e.arena, len + 1U);
+  CHECK(broken != NULL);
+  memcpy(broken, made, len + 1U);
+  broken[len - 100U] = broken[len - 100U] == 'A' ? 'B' : 'A';
+  return broken;
+}
+
+static const char *w1_header(w1_env_t *x, w1_alg_t alg, w1_kid_t kid) {
+  static const char *const k_alg[] = {"RS256", "none", "HS256"};
+  char *out = (char *)femu_arena_alloc(&x->e.arena, 128U);
+  CHECK(out != NULL);
+  if (kid == W1_KID_ABSENT) {
+    snprintf(out, 128U, "{\"alg\":\"%s\",\"typ\":\"JWT\"}", k_alg[alg]);
+  } else {
+    snprintf(out, 128U, "{\"alg\":\"%s\",\"kid\":\"%s\",\"typ\":\"JWT\"}", k_alg[alg], kid == W1_KID_SESSION ? x->kid : W1_OTHER_KID);
+  }
+  return out;
+}
+
+static const char *w1_token(w1_env_t *x, const w1_spec_t *s) {
+  return w1_sign(x, w1_header(x, s->alg, s->kid), w1_claims(x, s), s->signature);
+}
+
+/* `<scheme> <token>` in the arena. */
+static const char *w1_authz(w1_env_t *x, const char *scheme, const char *token) {
+  size_t cap = strlen(scheme) + strlen(token) + 2U;
+  char *out = (char *)femu_arena_alloc(&x->e.arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "%s %s", scheme, token);
+  return out;
+}
+
+static const char *w1_bearer(w1_env_t *x, const w1_spec_t *s) { return w1_authz(x, "Bearer", w1_token(x, s)); }
+
+/* Creates a tenant and returns its ID. */
+static const char *w1_tenant(w1_env_t *x, const char *display_name) {
+  char body[128];
+  snprintf(body, sizeof(body), "{\"displayName\":\"%s\",\"allowPasswordSignup\":true}", display_name);
+  return sat_create(&x->e, body);
+}
+
+static void w1_delete_tenant(w1_env_t *x, const char *tenant) {
+  CHECK(sac_owner(&x->e, "DELETE", sat_path(&x->e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant, ""), "", "") == 200U);
+}
+
+/* The token Auth issues is the token Firestore and Storage take: a sign-up's RS256 ID token reads the document and
+   the object its uid may read, in both profiles, and the next account's token does not. Before this wiring Firestore
+   took only `alg: none` and refused every token a signing session issued. */
+static FEMU_TEST_NOINLINE void test_wiring_1_issued_tokens(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    w1_env_t x;
+    w1_open(&x, strict != 0);
+    /* Only the administrator's sign-up chooses the uid the rules name. */
+    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                         "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *mine = sa2_member(&x.e, "idToken");
+    const char *other = sat_sign_up(&x.e, "other@example.com", NULL, NULL);
+    sa2_jwt_t jwt = sa2_jwt(&x.e.arena, mine);
+    CHECK(strstr(jwt.header, "\"alg\":\"RS256\"") != NULL && strstr(jwt.header, x.kid) != NULL);
+
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", mine)) == 200U);
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", other)) == 403U);
+    CHECK(w1_firestore(&x, W1_DOC, NULL) == 403U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", mine), "") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", mine), "") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", other), "") == 403U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", NULL, "") == 403U);
+    /* The owner credential is untouched. */
+    CHECK(w1_firestore(&x, W1_DOC, "Bearer owner") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+
+    /* A signing session takes no unsigned token: neither the shape it would issue without signing nor the SDK's mock
+       token (`mock_fallback`: a store with a signer has no mock path). */
+    w1_spec_t unsigned_spec = w1_good();
+    unsigned_spec.alg = W1_ALG_NONE;
+    unsigned_spec.signature = W1_SIG_EMPTY;
+    unsigned_spec.kid = W1_KID_ABSENT;
+    CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &unsigned_spec)) == (strict ? 403U : 401U));
+    const char *mock = sa2_make_jwt(&x.e.arena, "{\"alg\":\"none\",\"type\":\"JWT\"}", "{\"aud\":\"p1\",\"sub\":\"u1\",\"user_id\":\"u1\"}", NULL);
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", mock)) == (strict ? 403U : 401U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", mock), "") == (strict ? 401U : 403U));
+    w1_close(&x);
+  }
+}
+
+static int w1_pick(const char *value, const char *const *names, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(value, names[i]) == 0) return (int)i;
+  }
+  fprintf(stderr, "w1: unknown table value %s\n", value);
+  CHECK(false);
+  return -1;
+}
+
+/* The pairwise table `verification/pict/bearer-session-token.tsv` (profile x surface x alg x signature x kid x expiry
+   x audience x issuer x tenant). A row is admitted only when the session key signed an RS256 token naming the session
+   `kid`, for this project's issuer and audience, not expired (Firestore honours 30 s past `exp`), of no tenant or of
+   one this project made. The refusal is each surface's: Firestore answers PERMISSION_DENIED under strict (an expired
+   token that is otherwise good UNAUTHENTICATED) and UNAUTHENTICATED in the emulator profile; Storage answers 401, a
+   plain 403 for another project's audience under strict, and in the emulator profile treats a token whose signature
+   does not stand as no caller at all (the rules then deny). */
+static FEMU_TEST_NOINLINE void test_wiring_1_token_matrix(void) {
+  static const char *const k_profile[] = {"strict", "emulator"};
+  static const char *const k_surface[] = {"firestore", "storage"};
+  static const char *const k_alg[] = {"RS256", "none", "HS256"};
+  static const char *const k_sig[] = {"session_key", "other_key", "broken", "empty"};
+  static const char *const k_kid[] = {"session", "other", "absent"};
+  static const char *const k_exp[] = {"fresh", "within_firestore_leeway", "expired"};
+  static const char *const k_project[] = {"own_project", "other_project"};
+  static const char *const k_tenant[] = {"none", "live", "deleted", "never_made"};
+  w1_env_t env[2];
+  const char *live[2], *gone[2];
+  for (int p = 0; p < 2; p++) {
+    w1_open(&env[p], p == 0);
+    live[p] = w1_tenant(&env[p], "w1-live");
+    gone[p] = w1_tenant(&env[p], "w1-gone");
+    w1_delete_tenant(&env[p], gone[p]);
+  }
+  FILE *fp = fopen("verification/pict/bearer-session-token.tsv", "r");
+  CHECK(fp != NULL);
+  char line[512];
+  char *cols[10];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U, admitted = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    CHECK(split_tsv_cols(line, cols, 10U) == 9U);
+    int profile = w1_pick(cols[0], k_profile, 2U), surface = w1_pick(cols[1], k_surface, 2U);
+    int audience = w1_pick(cols[6], k_project, 2U), issuer = w1_pick(cols[7], k_project, 2U);
+    int tenant = w1_pick(cols[8], k_tenant, 4U);
+    w1_env_t *x = &env[profile];
+    bool strict = profile == 0, firestore = surface == 0;
+    w1_spec_t s = w1_good();
+    s.alg = (w1_alg_t)w1_pick(cols[2], k_alg, 3U);
+    s.signature = (w1_sig_t)w1_pick(cols[3], k_sig, 4U);
+    s.kid = (w1_kid_t)w1_pick(cols[4], k_kid, 3U);
+    s.expiry = (w1_exp_t)w1_pick(cols[5], k_exp, 3U);
+    s.audience = audience == 0 ? "p1" : "p2";
+    s.issuer = issuer == 0 ? "p1" : "p2";
+    s.tenant = tenant == 0 ? NULL : tenant == 1 ? live[profile] : tenant == 2 ? gone[profile] : "never-made-1";
+    rows++;
+
+    bool signed_ok = s.alg == W1_ALG_RS256 && s.signature == W1_SIG_SESSION && s.kid == W1_KID_SESSION;
+    bool named_ok = audience == 0 && issuer == 0 && tenant != 3;
+    bool unexpired = s.expiry == W1_EXP_FRESH || (s.expiry == W1_EXP_LEEWAY && firestore);
+    uint16_t want = 200U;
+    if (firestore) {
+      if (!signed_ok || !named_ok) want = strict ? 403U : 401U;
+      else if (!unexpired) want = 401U;
+    } else if (!signed_ok) {
+      want = strict ? 401U : 403U;
+    } else if (strict && audience != 0) {
+      want = 403U;
+    } else if (!named_ok || !unexpired) {
+      want = 401U;
+    }
+    if (want == 200U) admitted++;
+    uint16_t got = firestore ? w1_firestore(x, W1_DOC, w1_bearer(x, &s))
+                             : w1_storage(x, "GET", W1_OBJECT, "", w1_authz(x, "Firebase", w1_token(x, &s)), "");
+    if (got != want) {
+      fprintf(stderr, "w1 matrix row %zu (%s %s %s %s %s %s %s %s %s): want %u, got %u\n", rows, cols[0], cols[1], cols[2],
+              cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], want, got);
+    }
+    CHECK(got == want);
+    if (firestore && strict && want == 401U) CHECK(sac_has(&x->e, "Missing or invalid authentication."));
+    if (firestore && strict && want == 403U) CHECK(sac_has(&x->e, "Missing or insufficient permissions."));
+  }
+  fclose(fp);
+  CHECK(rows == 40U && admitted >= 6U && admitted < rows);
+  for (int p = 0; p < 2; p++) w1_close(&env[p]);
+}
+
+/* The tenant and project boundaries with tokens Auth issued. A tenant's account reads as its uid while its tenant
+   exists, and on Firestore after the tenant is deleted (the reference honours it there until it expires,
+   `verify_firestore_rules_token_of_removed_tenant`); a token naming a tenant this project never made is refused even
+   with the session's signature; a token of this project names nobody in a request for another project. */
+static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  const char *a = w1_tenant(&x, "w1-tenant-a");
+  CHECK(sac_owner_post(&x.e, sat_path(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1", a, "accounts"),
+                       "{\"localId\":\"u1\",\"email\":\"t@example.com\",\"password\":\"password123\"}") == 200U);
+  uint16_t signed_in = sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "t@example.com", a));
+  if (signed_in != 200U) fprintf(stderr, "w1 tenant sign-in: %u %.*s\n", signed_in, (int)x.e.c.body.len, (const char *)x.e.c.body.ptr);
+  CHECK(signed_in == 200U);
+  const char *tok = sa2_member(&x.e, "idToken");
+  CHECK(strcmp(sat_token_tenant(&x.e, tok), a) == 0);
+  const char *authz = w1_authz(&x, "Bearer", tok);
+  CHECK(w1_firestore(&x, W1_DOC, authz) == 200U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
+
+  /* Another project: the same token, a request that names p2. */
+  CHECK(w1_firestore(&x, "/v1/projects/p2/databases/(default)/documents/c/a", authz) == 403U);
+  /* A token whose audience is another project, signed by this session. */
+  w1_spec_t s = w1_good();
+  s.audience = "p2";
+  s.issuer = "p2";
+  CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &s)) == 403U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 403U);
+
+  /* Another tenant: one this project never made (a tenant of another project, or an invented one). */
+  s = w1_good();
+  s.tenant = "other-proj-tenant-1";
+  CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &s)) == 403U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+  CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"other-proj-tenant-1\\\""));
+  /* A tenant claim that is not a string names no tenant of the project. */
+  const char *odd = w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION),
+                            sa2_cstr(&x.e.arena, femu_slice_from_cstr("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\","
+                                                                      "\"auth_time\":1700003990,\"sub\":\"u1\",\"iat\":1700003990,"
+                                                                      "\"exp\":1700007590,\"firebase\":{\"tenant\":7}}")),
+                            W1_SIG_SESSION);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", odd)) == 403U);
+  CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", odd), "") == 401U);
+  CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
+
+  /* The tenant is deleted: Firestore still takes its unexpired token. */
+  w1_delete_tenant(&x, a);
+  CHECK(w1_firestore(&x, W1_DOC, authz) == 200U);
+  w1_close(&x);
+}
+
+/* `femu_bearer_decode` and Auth's own reader (`auth_decode_session_jwt`) agree on every token: what one takes the
+   other takes. The refusal names what the reference names (`JwtError`), in its order: the algorithm, the key, the
+   signature. Hostile shapes are refused without reading past them. */
+static FEMU_TEST_NOINLINE void test_wiring_1_decode_agrees_with_auth(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  w1_spec_t good = w1_good();
+  const char *claims = w1_claims(&x, &good);
+  const char *good_token = w1_token(&x, &good);
+  char *with_nul = (char *)sa2_cstr(&x.e.arena, femu_slice_from_cstr(good_token));
+  size_t good_len = strlen(good_token);
+  char *long_token = (char *)femu_arena_alloc(&x.e.arena, 9000U);
+  CHECK(long_token != NULL);
+  memset(long_token, 'A', 8999U);
+  long_token[8999] = '\0';
+  long_token[10] = '.';
+  long_token[20] = '.';
+  const struct {
+    femu_slice_t token;
+    femu_bearer_verdict_t want;
+    const char *text;
+  } rows[] = {
+      {femu_slice_from_cstr(good_token), FEMU_BEARER_OK, "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_NONE, W1_KID_ABSENT), claims, W1_SIG_EMPTY)), FEMU_BEARER_ALGORITHM,
+       "unsupported token algorithm none"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_NONE, W1_KID_SESSION), claims, W1_SIG_SESSION)), FEMU_BEARER_ALGORITHM,
+       "unsupported token algorithm none"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_HS256, W1_KID_SESSION), claims, W1_SIG_SESSION)), FEMU_BEARER_ALGORITHM,
+       "unsupported token algorithm HS256"},
+      {femu_slice_from_cstr(w1_sign(&x, "{\"alg\":\"rs256\",\"kid\":\"x\"}", claims, W1_SIG_SESSION)), FEMU_BEARER_ALGORITHM,
+       "unsupported token algorithm rs256"},
+      {femu_slice_from_cstr(w1_sign(&x, "{\"alg\":\"RS256\\n\",\"kid\":\"x\"}", claims, W1_SIG_SESSION)), FEMU_BEARER_ALGORITHM,
+       "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, "{\"alg\":7}", claims, W1_SIG_SESSION)), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, "{\"kid\":\"x\"}", claims, W1_SIG_SESSION)), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, "[\"RS256\"]", claims, W1_SIG_SESSION)), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_OTHER), claims, W1_SIG_SESSION)), FEMU_BEARER_KEY_ID,
+       "token kid does not name the session key"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_ABSENT), claims, W1_SIG_SESSION)), FEMU_BEARER_KEY_ID,
+       "token kid does not name the session key"},
+      {femu_slice_from_cstr(w1_sign(&x, "{\"alg\":\"RS256\",\"kid\":5}", claims, W1_SIG_SESSION)), FEMU_BEARER_KEY_ID,
+       "token kid does not name the session key"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_OTHER), claims, W1_SIG_OTHER)), FEMU_BEARER_KEY_ID,
+       "token kid does not name the session key"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION), claims, W1_SIG_OTHER)), FEMU_BEARER_SIGNATURE,
+       "token signature does not verify"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION), claims, W1_SIG_BROKEN)), FEMU_BEARER_SIGNATURE,
+       "token signature does not verify"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION), claims, W1_SIG_EMPTY)), FEMU_BEARER_SIGNATURE,
+       "token signature does not verify"},
+      /* The signature is over the header and the claims as sent: another claims segment under the same signature. */
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION), "[1]", W1_SIG_SESSION)), FEMU_BEARER_MALFORMED,
+       "malformed token"},
+      {femu_slice_from_cstr(w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION), "{\"a\":", W1_SIG_SESSION)), FEMU_BEARER_MALFORMED,
+       "malformed token"},
+      {femu_slice_from_cstr(""), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr("abc"), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr("a.b"), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr(".."), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr("a.b.c.d"), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr("!!!.e30.AAAA"), FEMU_BEARER_MALFORMED, "malformed token"},
+      /* A NUL inside the token ends nothing early: the bytes after it are still part of a token that is refused. */
+      {femu_slice_from_bytes((const uint8_t *)with_nul, good_len), FEMU_BEARER_MALFORMED, "malformed token"},
+      {femu_slice_from_cstr(long_token), FEMU_BEARER_MALFORMED, "malformed token"},
+  };
+  with_nul[5] = '\0';
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    femu_bearer_result_t r;
+    femu_json_val_t auth_claims;
+    femu_bearer_verdict_t got = femu_bearer_decode(&x.e.svc, rows[i].token, &x.e.arena, &r);
+    bool auth_takes = auth_decode_session_jwt(&x.e.svc, rows[i].token, &x.e.arena, &auth_claims);
+    femu_slice_t text = femu_bearer_refusal_text(&r, &x.e.arena);
+    if (got != rows[i].want || auth_takes != (got == FEMU_BEARER_OK)) {
+      fprintf(stderr, "w1 decode row %zu: verdict %d (want %d), Auth takes %d\n", i, (int)got, (int)rows[i].want, (int)auth_takes);
+    }
+    CHECK(got == rows[i].want && r.verdict == got && r.decoded == (got == FEMU_BEARER_OK));
+    CHECK(auth_takes == (got == FEMU_BEARER_OK));
+    CHECK(femu_slice_eq(text, femu_slice_from_cstr(rows[i].text)));
+  }
+  /* A token of exactly the longest length is read (and refused for what it is, not for its length). */
+  long_token[8192] = '\0';
+  femu_bearer_result_t r;
+  CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_cstr(long_token), &x.e.arena, &r) == FEMU_BEARER_MALFORMED);
+  CHECK(strlen(long_token) == 8192U);
+  /* The claims of a token that was not decoded are never judged. */
+  femu_bearer_policy_t policy = {femu_slice_from_cstr("p1"), x.now_s, 0, true};
+  CHECK(femu_bearer_check_claims(&x.e.svc, &policy, &x.e.arena, &r) == FEMU_BEARER_MALFORMED);
+  /* A session whose key is not drawn has issued nothing and takes nothing, whatever the header says. */
+  CHECK(femu_bearer_verify(&x.e.svc, femu_slice_from_cstr(good_token), &policy, &x.e.arena, &r) == FEMU_BEARER_OK);
+  bool ready = x.e.svc.auth_session_key_ready;
+  x.e.svc.auth_session_key_ready = false;
+  CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_cstr(good_token), &x.e.arena, &r) == FEMU_BEARER_KEY_ID);
+  x.e.svc.auth_session_key_ready = ready;
+  w1_close(&x);
+}
+
+/* A token of `claims_json` signed by the session. */
+static femu_slice_t w1_signed_claims(w1_env_t *x, const char *claims_json) {
+  return femu_slice_from_cstr(w1_sign(x, w1_header(x, W1_ALG_RS256, W1_KID_SESSION),
+                                      sa2_cstr(&x->e.arena, femu_slice_from_cstr(claims_json)), W1_SIG_SESSION));
+}
+
+/* The claims of a signed token (`validate_token_claims`, `check_auth_time`): the issuer, then the audience, then the
+   tenant, then the expiry with the surface's allowance, the issue time, the subject and the sign-in time. The strict
+   profile needs the three times as whole numbers not in the future; otherwise only `exp` is read. */
+static FEMU_TEST_NOINLINE void test_wiring_1_claims(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  long long now = (long long)x.now_s;
+  char text[512];
+#define W1_CLAIMS(...) (snprintf(text, sizeof(text), __VA_ARGS__), w1_signed_claims(&x, text))
+#define W1_HEAD "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":\"u1\""
+  const struct {
+    femu_slice_t token;
+    int64_t leeway;
+    femu_bearer_verdict_t strict, lenient;
+    const char *strict_text;
+  } rows[] = {
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 1), 0, FEMU_BEARER_OK, FEMU_BEARER_OK, "malformed token"},
+      /* `exp` is refused from `exp + leeway`. */
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now), 0, FEMU_BEARER_EXPIRED, FEMU_BEARER_EXPIRED, "token expired"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now - 29), 30, FEMU_BEARER_OK, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now - 30), 30, FEMU_BEARER_EXPIRED, FEMU_BEARER_EXPIRED, "token expired"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":9223372036854775807}", now, now), 30, FEMU_BEARER_OK, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld}", now, now), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":\"%lld\"}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld.5}", now, now, now), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld.5}", now, now, now - 1), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_EXPIRED, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld.5}", now, now, now - 30), 30, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      /* The issue and sign-in times: this second is not the future, the next one is. */
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now + 1, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now + 1, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"auth_time\":%lld,\"exp\":%lld}", now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"exp\":%lld}", now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":\"%lld\",\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_OK, "malformed token"},
+      /* The names. */
+      {W1_CLAIMS("{\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS("{\"iss\":7,\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p2\",\"aud\":\"p2\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p\",\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p != https://securetoken.google.com/p1"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p12\",\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p12 != https://securetoken.google.com/p1"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.org/p1\",\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.org/p1 != https://securetoken.google.com/p1"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p\\\"1\",\"aud\":\"p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":[\"p1\"],\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p2\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_AUDIENCE, FEMU_BEARER_AUDIENCE, "audience p2 != p1"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p\\u00011\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0,
+       FEMU_BEARER_AUDIENCE, FEMU_BEARER_AUDIENCE, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\",\"sub\":1,\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now + 9), 0, FEMU_BEARER_MALFORMED, FEMU_BEARER_MALFORMED, "malformed token"},
+      /* The order: the issuer before the audience, the tenant before the expiry, the expiry before the times. */
+      {W1_CLAIMS("{\"iss\":\"https://securetoken.google.com/p2\",\"aud\":\"p3\",\"sub\":\"u1\",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now, now, now - 99), 0,
+       FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":\"never-1\"}}", now, now, now - 99), 0,
+       FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "unknown tenant \"never-1\""},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":[1]}}", now, now, now + 9), 0,
+       FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "malformed token"},
+      {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now + 5, now + 5, now - 99), 0, FEMU_BEARER_EXPIRED, FEMU_BEARER_EXPIRED, "token expired"},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    for (int strict = 0; strict <= 1; strict++) {
+      femu_bearer_policy_t policy = {femu_slice_from_cstr("p1"), x.now_s, rows[i].leeway, strict != 0};
+      femu_bearer_result_t r;
+      femu_bearer_verdict_t want = strict ? rows[i].strict : rows[i].lenient;
+      femu_bearer_verdict_t got = femu_bearer_verify(&x.e.svc, rows[i].token, &policy, &x.e.arena, &r);
+      if (got != want) fprintf(stderr, "w1 claims row %zu strict %d: verdict %d, want %d\n", i, strict, (int)got, (int)want);
+      CHECK(got == want && r.verdict == got && r.decoded);
+      femu_slice_t said = femu_bearer_refusal_text(&r, &x.e.arena);
+      if (strict && !femu_slice_eq(said, femu_slice_from_cstr(rows[i].strict_text))) {
+        fprintf(stderr, "w1 claims row %zu: said %.*s\n", i, (int)said.len, (const char *)said.ptr);
+        CHECK(false);
+      }
+    }
+  }
+  /* A request that names no project matches no token. */
+  femu_bearer_policy_t none = {femu_slice_from_cstr(""), x.now_s, 0, true};
+  femu_bearer_result_t r;
+  CHECK(femu_bearer_verify(&x.e.svc, rows[0].token, &none, &x.e.arena, &r) == FEMU_BEARER_ISSUER);
+  CHECK(femu_slice_eq(femu_bearer_refusal_text(&r, &x.e.arena), femu_slice_from_cstr("malformed token")));
+#undef W1_CLAIMS
+#undef W1_HEAD
+  w1_close(&x);
+}
+
+/* Cloud Storage's answers to a token it refuses (`principal_or_message`): 401 with the reference's reason in the
+   strict profile, a plain 403 for another project's audience, and the recorded anonymous shape (`Firebase` and a value
+   without a dot). The emulator profile treats a token whose signature does not stand as no caller. The token is never
+   echoed, and a refused token writes nothing. */
+static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    w1_env_t x;
+    w1_open(&x, strict != 0);
+    w1_spec_t s = w1_good();
+    const char *good = w1_token(&x, &s);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", good), "") == 200U);
+
+    s = w1_good();
+    s.signature = W1_SIG_BROKEN;
+    const char *broken = w1_token(&x, &s);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == (strict ? 401U : 403U));
+    /* The strict profile writes the envelope indented, as production does. */
+    if (strict) CHECK(w1_storage_has(&x, "\"message\": \"invalid ID token: token signature does not verify\"") && w1_storage_has(&x, "UNAUTHENTICATED"));
+    CHECK(!w1_storage_has(&x, "eyJ"));
+    /* It does not delete either. */
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == (strict ? 401U : 403U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+
+    s = w1_good();
+    s.alg = W1_ALG_HS256;
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == (strict ? 401U : 403U));
+    if (strict) CHECK(w1_storage_has(&x, "invalid ID token: unsupported token algorithm HS256"));
+    s = w1_good();
+    s.kid = W1_KID_OTHER;
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == (strict ? 401U : 403U));
+    if (strict) CHECK(w1_storage_has(&x, "invalid ID token: token kid does not name the session key"));
+
+    s = w1_good();
+    s.expiry = W1_EXP_LEEWAY;
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: token expired\"") && w1_storage_has(&x, "UNAUTHENTICATED"));
+    if (!strict) {
+      CHECK(femu_slice_eq(x.st_body, femu_slice_from_cstr("{\"error\":{\"code\":401,\"message\":\"invalid ID token: token expired\","
+                                                          "\"status\":\"UNAUTHENTICATED\"}}")));
+    }
+    s = w1_good();
+    s.issuer = "p2";
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"));
+    s = w1_good();
+    s.audience = "p2";
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == (strict ? 403U : 401U));
+    if (strict) CHECK(w1_storage_has(&x, "Permission denied.") && !w1_storage_has(&x, "invalid ID token"));
+    else CHECK(w1_storage_has(&x, "invalid ID token: audience p2 != p1"));
+
+    /* No JWT at all: `Firebase` and a value without a dot is the recorded anonymous caller in both profiles; every
+       other shape is 401 under strict and anonymous in the emulator profile. */
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase abcdefghijklmnopqrstuvwxyz012345", "") == 403U);
+    CHECK(w1_storage_has(&x, "Permission denied"));
+    static const char *const k_shapes[] = {"Firebase ", "Firebase a.b", "Firebase a.b.c.d", "Bearer abcdef", "Bearer a.b.c"};
+    for (size_t i = 0U; i < sizeof(k_shapes) / sizeof(k_shapes[0]); i++) {
+      uint16_t got = w1_storage(&x, "GET", W1_OBJECT, "", k_shapes[i], "");
+      if (got != (strict ? 401U : 403U)) fprintf(stderr, "w1 storage shape %zu strict %d: %u\n", i, strict, got);
+      CHECK(got == (strict ? 401U : 403U));
+      if (strict) CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
+    }
+    /* A token over the longest length names nobody. */
+    char *huge = (char *)femu_arena_alloc(&x.e.arena, 9100U);
+    CHECK(huge != NULL);
+    memset(huge, 'A', 9099U);
+    huge[9099] = '\0';
+    memcpy(huge, "Firebase ", 9U);
+    huge[20] = '.';
+    huge[30] = '.';
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", huge, "") == (strict ? 401U : 403U));
+    w1_close(&x);
+  }
+}
+
+/* A session that does not sign keeps every earlier answer: an unsigned token is taken as before, and an RS256 token
+   names nobody (there is no key it could verify against). */
+static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_sessions_keep(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    w1_env_t x;
+    w1_open_with(&x, strict != 0, false);
+    CHECK(!x.e.svc.auth_session_key_ready && !femu_bearer_session_signs(&x.e.svc));
+    w1_spec_t s = w1_good();
+    s.alg = W1_ALG_NONE;
+    s.signature = W1_SIG_EMPTY;
+    s.kid = W1_KID_ABSENT;
+    const char *unsigned_token = w1_token(&x, &s);
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", unsigned_token)) == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", unsigned_token), "") == 200U);
+    /* An RS256 token signed by some key: refused on Firestore, no caller on Storage. */
+    const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}", w1_claims(&x, &s), w1_other_key());
+    CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", rs)) == (strict ? 403U : 401U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", rs), "") == 403U);
+    femu_bearer_result_t r;
+    CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_cstr(rs), &x.e.arena, &r) == FEMU_BEARER_KEY_ID);
+    w1_close(&x);
+  }
+}
+
+/* The text of the string member `name` of the JSON object `obj` ("" when absent). */
+static const char *w1_json_str(femu_arena_t *arena, const femu_json_val_t *obj, const char *name) {
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(name));
+  return v != NULL && v->kind == FEMU_JSON_STRING ? sa2_cstr(arena, v->u.str_val) : "";
+}
+
+/* The session's JWKS (reference `JWKS_PATHS`, `Handler::Jwks`, signing.rs `jwk_value`): `GET` on either path answers
+   `{"keys":[{alg,e,kid,kty,n,use}]}` with the public half of the key that signs the session's tokens, to anyone and
+   before any token exists; a session that does not sign has no key; another method is 405. Nothing of the private
+   half is in the answer. */
+static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
+  static const char *const k_paths[] = {"/.well-known/jwks.json",
+                                        "/www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"};
+  static char resp[16384], first[16384];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U * 1024U));
+  for (int signing = 0; signing <= 1; signing++) {
+    femu_profile_t p;
+    femu_profile_init(&p);
+    femu_profile_set(&p, FEMU_PROFILE_STRICT);
+    femu_profile_set_production_exact(&p, false);
+    p.id_token_signing_session_rsa = signing != 0;
+    femu_server_t srv;
+    femu_server_config_t cfg;
+    s3_config(&cfg, false, false);
+    cfg.profile = &p;
+    CHECK(femu_server_init(&srv, &cfg));
+    uint16_t port = srv.bound_firestore_port;
+    /* Asked before any Auth request: the key is drawn for the answer. */
+    s3_send(&srv, port, "GET", k_paths[0], NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && strstr(resp, "Content-Type: application/json\r\n") != NULL);
+    const char *body = strstr(resp, "\r\n\r\n");
+    CHECK(body != NULL);
+    body += 4;
+    if (!signing) {
+      CHECK(strcmp(body, "{\"keys\":[]}") == 0 && !srv.services.auth_session_key_ready);
+    } else {
+      CHECK(srv.services.auth_session_key_ready);
+      snprintf(first, sizeof(first), "%s", body);
+      femu_json_val_t root;
+      CHECK(femu_json_parse(femu_svc_arena_dup(&arena, femu_slice_from_cstr(body)), &arena, &root) == FEMU_JSON_OK);
+      const femu_json_val_t *keys = femu_json_object_get(&root, femu_slice_from_cstr("keys"));
+      CHECK(root.u.object_val.count == 1U && keys != NULL && keys->kind == FEMU_JSON_ARRAY && keys->u.array_val.count == 1U);
+      const femu_json_val_t *jwk = &keys->u.array_val.items[0];
+      CHECK(jwk->kind == FEMU_JSON_OBJECT && jwk->u.object_val.count == 6U);
+      CHECK(strcmp(w1_json_str(&arena, jwk, "kty"), "RSA") == 0 && strcmp(w1_json_str(&arena, jwk, "alg"), "RS256") == 0 &&
+            strcmp(w1_json_str(&arena, jwk, "use"), "sig") == 0 && strcmp(w1_json_str(&arena, jwk, "e"), "AQAB") == 0 &&
+            strcmp(w1_json_str(&arena, jwk, "kid"), srv.services.auth_session_kid) == 0 && strlen(srv.services.auth_session_kid) == 16U);
+      /* The members in `serde_json`'s order, byte for byte. */
+      char want[1024];
+      const char *n_text = w1_json_str(&arena, jwk, "n");
+      snprintf(want, sizeof(want), "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"%s\",\"kty\":\"RSA\",\"n\":\"%s\",\"use\":\"sig\"}]}",
+               srv.services.auth_session_kid, n_text);
+      CHECK(strcmp(body, want) == 0);
+      /* `n` is the modulus, and none of the private exponent's encodings is anywhere in the answer. */
+      uint8_t n_be[FEMU_RSA2048_BYTES], d_be[FEMU_RSA2048_BYTES];
+      femu_rsa2048_public_modulus(&srv.services.auth_session_key, n_be);
+      femu_slice_t n_raw, d_b64, d_std;
+      CHECK(femu_base64url_decode(femu_slice_from_cstr(n_text), &arena, &n_raw) == FEMU_CRYPTO_OK);
+      CHECK(n_raw.len == FEMU_RSA2048_BYTES && memcmp(n_raw.ptr, n_be, FEMU_RSA2048_BYTES) == 0);
+      for (size_t i = 0U; i < FEMU_RSA2048_LIMBS; i++) {
+        for (size_t b = 0U; b < 8U; b++) {
+          d_be[FEMU_RSA2048_BYTES - 1U - (8U * i + b)] = (uint8_t)(srv.services.auth_session_key.d[i] >> (8U * b));
+        }
+      }
+      CHECK(femu_base64url_encode(femu_slice_from_bytes(d_be, sizeof(d_be)), &arena, &d_b64) == FEMU_CRYPTO_OK);
+      CHECK(femu_base64_std_encode(femu_slice_from_bytes(d_be, sizeof(d_be)), &arena, &d_std) == FEMU_CRYPTO_OK);
+      CHECK(strstr(body, sa2_cstr(&arena, d_b64)) == NULL);
+      CHECK(strstr(body, sa2_cstr(&arena, femu_slice_from_bytes(d_b64.ptr, 40U))) == NULL);
+      CHECK(strstr(body, sa2_cstr(&arena, femu_slice_from_bytes(d_std.ptr, 40U))) == NULL);
+      static const char *const k_private[] = {"\"d\"", "\"p\"", "\"q\"", "\"dp\"", "\"dq\"", "\"qi\"", "\"oth\"", "\"k\""};
+      for (size_t i = 0U; i < sizeof(k_private) / sizeof(k_private[0]); i++) CHECK(strstr(body, k_private[i]) == NULL);
+
+      /* A token the session then issues names that key and verifies against the published modulus. */
+      static const char k_sign_up[] = "{\"email\":\"j@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}";
+      s3_send(&srv, port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k", "Content-Type: application/json\r\n",
+              k_sign_up, strlen(k_sign_up), resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp);
+      const char *sign_up_body = strstr(resp, "\r\n\r\n");
+      CHECK(sign_up_body != NULL);
+      femu_json_val_t answer;
+      CHECK(femu_json_parse(femu_svc_arena_dup(&arena, femu_slice_from_cstr(sign_up_body + 4)), &arena, &answer) == FEMU_JSON_OK);
+      const char *id_token = w1_json_str(&arena, &answer, "idToken");
+      sa2_jwt_t jwt = sa2_jwt(&arena, id_token);
+      CHECK(strstr(jwt.header, srv.services.auth_session_kid) != NULL);
+      CHECK(femu_rsa2048_verify_pkcs1_sha256((const uint8_t *)n_raw.ptr, jwt.signing_input, jwt.signature));
+    }
+    /* The other path answers the same document; the query is not part of the path. */
+    s3_send(&srv, port, "GET", k_paths[1], NULL, NULL, 0U, resp, sizeof(resp));
+    body = strstr(resp, "\r\n\r\n");
+    CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && body != NULL && strcmp(body + 4, signing ? first : "{\"keys\":[]}") == 0);
+    s3_send(&srv, port, "GET", "/.well-known/jwks.json?alt=json", NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp);
+    /* A credential changes nothing: the route reads none. */
+    s3_send(&srv, port, "GET", k_paths[0], "Authorization: Bearer not-a-token\r\n", NULL, 0U, resp, sizeof(resp));
+    body = strstr(resp, "\r\n\r\n");
+    CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && body != NULL && strcmp(body + 4, signing ? first : "{\"keys\":[]}") == 0);
+    /* Read-only. */
+    static const char *const k_methods[] = {"POST", "PUT", "DELETE", "PATCH"};
+    for (size_t i = 0U; i < sizeof(k_methods) / sizeof(k_methods[0]); i++) {
+      CHECK(s3_is(s3_send(&srv, port, k_methods[i], k_paths[i % 2U], NULL, "{}", 2U, resp, sizeof(resp)), 405U,
+                  "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\",\"errors\":[{\"message\":\"METHOD_NOT_ALLOWED\","
+                  "\"domain\":\"global\",\"reason\":\"invalid\"}]}}"));
+    }
+    /* A path one byte off is not the JWKS. */
+    s3_send(&srv, port, "GET", "/.well-known/jwks.jso", NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "\"keys\"") == NULL && strstr(resp, "HTTP/1.1 200 ") != resp);
+    s3_send(&srv, port, "GET", "/.well-known/jwks.json/", NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "\"keys\"") == NULL && strstr(resp, "HTTP/1.1 200 ") != resp);
+    femu_server_destroy(&srv);
+  }
+  femu_arena_destroy(&arena);
+}

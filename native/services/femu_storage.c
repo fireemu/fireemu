@@ -1,5 +1,6 @@
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
+#include "femu_bearer.h"
 #include "femu_storage_production.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
@@ -4399,6 +4400,43 @@ static bool se_json_to_cel(const femu_json_val_t *j, femu_arena_t *arena, femu_c
   }
 }
 
+/* The caller a token names while the session signs its tokens (`auth.idTokenSigning: session-rsa`; reference
+ * `storage.rs` `principal_or_message` 2684-2801 with a signer installed). Only a token the session key signed names a
+ * caller; no unsigned token does (`mock_fallback`). A token whose header or signature does not stand is 401 under
+ * strict, except the recorded anonymous shape (the `Firebase` scheme and a non-empty value without a dot), and no
+ * caller in the emulator profile. A token the session signed is then judged: another project's audience is a plain
+ * 403 under strict, and a wrong issuer or audience, a tenant the project never made or an expired token (Storage
+ * honours nothing past `exp`) is 401 with the reference's reason. The token is never written to the answer.
+ * Returns `false` after writing the refusal. */
+static bool se_resolve_signed_principal(se_ctx_t *c, femu_slice_t tok, bool firebase_scheme) {
+  femu_bearer_result_t verified;
+  if (femu_bearer_decode(c->svc, tok, c->arena, &verified) != FEMU_BEARER_OK) {
+    bool recorded_anonymous = firebase_scheme && tok.len > 0U && memchr(tok.ptr, '.', tok.len) == NULL;
+    if (!c->strict || recorded_anonymous) return true; /* Anonymous */
+  } else {
+    femu_bearer_policy_t policy = {c->svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
+    femu_bearer_verdict_t verdict = femu_bearer_check_claims(c->svc, &policy, c->arena, &verified);
+    const femu_json_val_t *aud = femu_json_object_get(&verified.claims, femu_slice_from_cstr("aud"));
+    bool foreign = aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, c->svc->project_id);
+    if (c->strict && foreign) {
+      (void)se_prod_err(c, 403U, "Permission denied.");
+      return false;
+    }
+    const femu_json_val_t *sub = femu_json_object_get(&verified.claims, femu_slice_from_cstr("sub"));
+    femu_cel_val_t *claims = (femu_cel_val_t *)femu_arena_alloc(c->arena, sizeof(femu_cel_val_t));
+    if (verdict == FEMU_BEARER_OK && claims != NULL && se_json_to_cel(&verified.claims, c->arena, claims, 0U)) {
+      c->auth.present = true;
+      c->auth.uid = sub->u.str_val;
+      c->auth.token_map = claims;
+      return true;
+    }
+    if (verdict == FEMU_BEARER_OK) verified.verdict = FEMU_BEARER_MALFORMED;
+  }
+  femu_slice_t why = femu_bearer_refusal_text(&verified, c->arena);
+  (void)se_rpc_err(c, 401U, se_fmt(c, "invalid ID token: %.*s", (int)why.len, (const char *)why.ptr), "UNAUTHENTICATED");
+  return false;
+}
+
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth
  * emulator issued is its user; an unsigned (`alg: none`) token is the mock user its `sub` names, expiry
  * not checked, as the official emulator admits them, and is refused when it lacks `aud` or `sub`;
@@ -4423,6 +4461,7 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
     c->owner = true;
     return true;
   }
+  if (femu_bearer_session_signs(c->svc)) return se_resolve_signed_principal(c, tok, header.ptr[0] == 'F');
   femu_slice_t bearer = se_fmt(c, "Bearer %.*s", (int)(tok.len > 8192U ? 0U : tok.len), (const char *)tok.ptr);
   bool admin = false;
   if (tok.len <= 8192U && femu_auth_extract_bearer(c->svc, bearer, c->now, c->arena, &c->auth, &admin) && !admin &&
