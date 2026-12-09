@@ -4,10 +4,14 @@
    test/suites/25-mut-server.suite, so the main table and the shared files need no edit to add one. */
 
 #define FEMU_TEST_SUITES_MUT_SERVER(X) \
-  X(test_mut_server_boundaries)        \
-  X(test_mut_server_conn_table)        \
-  X(test_mut_server_h2_header_limits)  \
-  X(test_mut_server_h2_origin_windows)
+  X(test_mut_server_boundaries) \
+  X(test_mut_server_conn_table) \
+  X(test_mut_server_h2_header_limits) \
+  X(test_mut_server_h2_origin_windows) \
+  X(test_mut_server_control_cors_origin_len) \
+  X(test_mut_server_fn_hello_port) \
+  X(test_mut_server_fn_trigger_keys) \
+  X(test_mut_server_fn_callable_app_check_refusal)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -413,4 +417,181 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_origin_windows(void) {
     }
   }
   femu_server_destroy(&srv);
+}
+
+/* --- `drain_http1_buffer`: the control port's CORS origin buffer --- */
+
+/* A loopback `Origin` that exactly fills the connection's 256-byte CORS buffer is echoed by a control-port route; one
+ * byte longer (still loopback, so the gate lets it through) gets no CORS headers at all. The origins are
+ * `http://localhost:` with a port of leading zeros, which the reference's `u16::from_str` reads as 3000. */
+static void ms_long_origin(char *out, size_t len) {
+  memcpy(out, "http://localhost:", 17U);
+  size_t o = 17U;
+  while (o < len - 4U) out[o++] = '0';
+  memcpy(out + o, "3000", 4U);
+  out[len] = '\0';
+}
+
+static FEMU_TEST_NOINLINE void test_mut_server_control_cors_origin_len(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  for (size_t len = 255U; len <= 257U; len++) {
+    char origin[300];
+    ms_long_origin(origin, len);
+    CHECK(strlen(origin) == len && femu_origin_is_loopback(femu_slice_from_cstr(origin)));
+    char hdr[400];
+    snprintf(hdr, sizeof(hdr), "Origin: %s\r\n", origin);
+    const char *r = ao_send(&srv, srv.bound_http_port, "GET", "/v1/capabilities", hdr, "", resp, sizeof(resp));
+    CHECK(strncmp(r, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+    char v[512];
+    if (len <= 256U) {
+      cc_check_cors(r, origin);
+    } else {
+      CHECK(!og_header(r, "access-control-allow-origin", v, sizeof(v)));
+      CHECK(!og_header(r, "vary", v, sizeof(v)));
+    }
+  }
+  /* Without an Origin the control route answers `*` and no `Vary`. */
+  cc_check_cors(ao_send(&srv, srv.bound_http_port, "GET", "/v1/capabilities", "", "", resp, sizeof(resp)), NULL);
+  femu_server_destroy(&srv);
+}
+
+/* --- Functions runtime with a stand-in runner (`rt_handle_worker_frame`, `rt_refuse_callable_app_check`) --- */
+
+/* A runner that sends the hello in `fake.json` (in its working directory, the functions directory) and then either
+ * exits at once (`"exit":true`) or waits for its stdin to close. */
+static const char kMsFakeRunner[] =
+    "import { readFileSync } from 'node:fs';\n"
+    "const cfg = JSON.parse(readFileSync('fake.json', 'utf8'));\n"
+    "const j = JSON.stringify(cfg.hello);\n"
+    "process.stdout.write(Buffer.byteLength(j) + '\\n' + j, () => { if (cfg.exit) process.exit(0); });\n"
+    "process.stdin.on('end', () => process.exit(0));\n"
+    "process.stdin.resume();\n";
+
+typedef struct {
+  char dir[256];
+  char runner[320];
+} ms_fake_fn_t;
+
+static void ms_fake_fn_setup_with(ms_fake_fn_t *f, const char *runner_src, const char *hello_json, bool exit_after) {
+  snprintf(f->dir, sizeof(f->dir), "/tmp/femu-ms-fake-XXXXXX");
+  CHECK(mkdtemp(f->dir) != NULL);
+  m7_write_text_file(f->dir, "fake_runner.mjs", runner_src);
+  static char cfg_json[8192];
+  snprintf(cfg_json, sizeof(cfg_json), "{\"exit\":%s,\"hello\":%s}", exit_after ? "true" : "false", hello_json);
+  m7_write_text_file(f->dir, "fake.json", cfg_json);
+  snprintf(f->runner, sizeof(f->runner), "%s/fake_runner.mjs", f->dir);
+}
+
+static void ms_fake_fn_setup(ms_fake_fn_t *f, const char *hello_json, bool exit_after) {
+  ms_fake_fn_setup_with(f, kMsFakeRunner, hello_json, exit_after);
+}
+
+static void ms_fake_fn_cleanup(ms_fake_fn_t *f) {
+  char p[384];
+  snprintf(p, sizeof(p), "%s/fake_runner.mjs", f->dir);
+  (void)unlink(p);
+  snprintf(p, sizeof(p), "%s/fake.json", f->dir);
+  (void)unlink(p);
+  (void)rmdir(f->dir);
+}
+
+/* Starts a server whose Functions runtime runs the stand-in runner; returns whether `femu_server_init` succeeded (on
+ * success the caller destroys `srv`). */
+static bool ms_fake_fn_init(femu_server_t *srv, ms_fake_fn_t *f, const char *project, const char *appcheck_config) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = project;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.functions_dir = f->dir;
+  cfg.functions_runner_script = f->runner;
+  cfg.appcheck_config_json = appcheck_config;
+  return femu_server_init(srv, &cfg);
+}
+
+#define MS_FN_HTTP(name, region) \
+  "{\"name\":\"" name "\",\"region\":\"" region "\",\"generation\":2,\"trigger\":{\"type\":\"http\",\"callable\":false}}"
+
+/* The worker's `httpPort` is a port: 0 through 65535 are taken (0: no HTTP functions), -1 and 65536 are not, and a
+ * hello that is not taken leaves the runtime without a worker, so startup fails once the runner exits. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_hello_port(void) {
+  static const struct {
+    const char *port;
+    bool taken;
+  } kCases[] = {{"-1", false}, {"0", true}, {"65535", true}, {"65536", false}};
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    char hello[1024];
+    snprintf(hello, sizeof(hello),
+             "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":%s,\"manifest\":{\"functions\":["
+             MS_FN_HTTP("a", "us-central1") "]},\"appCheck\":{\"instrumentation\":\"ok\"}}",
+             kCases[i].port);
+    ms_fake_fn_t f;
+    ms_fake_fn_setup(&f, hello, !kCases[i].taken);
+    femu_server_t srv;
+    bool ok = ms_fake_fn_init(&srv, &f, "demo-fk", NULL);
+    CHECK(ok == kCases[i].taken);
+    if (ok) {
+      CHECK(srv.fn_rt != NULL && srv.functions_listen_fd >= 0);
+      int fn_listener = srv.functions_listen_fd;
+      femu_server_destroy(&srv);
+      CHECK(ms_fd_closed(fn_listener));
+    }
+    ms_fake_fn_cleanup(&f);
+  }
+}
+
+/* The 404 of a function route that names no function lists every trigger key, grouped by region in order of first
+ * appearance (reference `runtime.rs` `trigger_keys`): a region that first appears with the last function is listed
+ * too. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_trigger_keys(void) {
+  static const char kHello[] =
+      "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":9,\"manifest\":{\"functions\":["
+      MS_FN_HTTP("a", "us-central1") ","
+      "{\"name\":\"b\",\"region\":\"europe-west1\",\"generation\":2,\"trigger\":{\"type\":\"pubsub\",\"topic\":\"t\"}},"
+      MS_FN_HTTP("c", "us-central1") ","
+      MS_FN_HTTP("d", "asia-east1")
+      "]},\"appCheck\":{\"instrumentation\":\"ok\"}}";
+  ms_fake_fn_t f;
+  ms_fake_fn_setup(&f, kHello, false);
+  femu_server_t srv;
+  CHECK(ms_fake_fn_init(&srv, &f, "demo-fk", NULL));
+  static uint8_t resp[8192];
+  const char *r = ao_send(&srv, srv.bound_functions_port, "GET", "/demo-fk/us-central1/missing", "", "", resp,
+                          sizeof(resp));
+  CHECK(strncmp(r, "HTTP/1.1 404 Not Found\r\n", 24U) == 0);
+  CHECK(strcmp(m7_http_body(resp),
+               "Function us-central1-missing does not exist, valid functions are: us-central1-a, us-central1-c, "
+               "europe-west1-b-0, asia-east1-d") == 0);
+  femu_server_destroy(&srv);
+  ms_fake_fn_cleanup(&f);
+}
+
+/* With App Check served, a codebase whose callable's App Check options could not be read is refused at startup
+ * (reference `check_callable_app_check`), whatever its place in the manifest (here the last); the same codebase with
+ * the options read starts. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_callable_app_check_refusal(void) {
+  for (int determined = 0; determined <= 1; determined++) {
+    char hello[2048];
+    snprintf(hello, sizeof(hello),
+             "{\"type\":\"hello\",\"runner\":\"node\",\"httpPort\":9,\"manifest\":{\"functions\":["
+             MS_FN_HTTP("a", "us-central1") ","
+             "{\"name\":\"u\",\"region\":\"us-central1\",\"generation\":2,\"trigger\":{\"type\":\"http\","
+             "\"callable\":true,\"enforceAppCheck\":%s}}"
+             "]},\"appCheck\":{\"instrumentation\":\"ok\"}}",
+             determined ? "true" : "\"undetermined\"");
+    ms_fake_fn_t f;
+    ms_fake_fn_setup(&f, hello, false);
+    femu_server_t srv;
+    bool ok = ms_fake_fn_init(&srv, &f, "demo-ac", k_ac_config);
+    CHECK(ok == (determined == 1));
+    if (ok) femu_server_destroy(&srv);
+    ms_fake_fn_cleanup(&f);
+  }
 }
