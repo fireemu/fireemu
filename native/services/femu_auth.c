@@ -6032,6 +6032,12 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jdn = femu_json_object_get(&jb, femu_slice_from_cstr("displayName"));
     const femu_json_val_t *jtok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
 
+    /* `localId` is the administrator's parameter: on the end-user route any non-null one is refused before
+     * anything else is looked at (reference `sign_up`, `UNEXPECTED_PARAMETER : User ID`), so a caller cannot
+     * choose the uid of the account it creates. */
+    if (!admin_bypass && jlid != NULL && jlid->kind != FEMU_JSON_NULL) {
+      return auth_reply_invalid(arena, "UNEXPECTED_PARAMETER : User ID", out_status, out_reason, out_content_type, out_body);
+    }
     femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
     /* Any non-null `idToken` names a session to upgrade (reference `sign_up`: `has_session`); an empty or
      * non-string one is then refused as an invalid token, never read as absent. */

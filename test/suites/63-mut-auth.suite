@@ -24,3 +24,4 @@ test_mut_auth_callable_token
 test_mut_auth_totp_sessions
 test_mut_auth_project_config
 test_mut_auth_project_account_routes
+test_mut_auth_sign_up_local_id

@@ -26,7 +26,8 @@
   X(test_mut_auth_callable_token) \
   X(test_mut_auth_totp_sessions) \
   X(test_mut_auth_project_config) \
-  X(test_mut_auth_project_account_routes)
+  X(test_mut_auth_project_account_routes) \
+  X(test_mut_auth_sign_up_local_id)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1816,5 +1817,50 @@ static FEMU_TEST_NOINLINE void test_mut_auth_project_account_routes(void) {
       CHECK(false);
     }
   }
+  mauth_close(m);
+}
+
+/* `accounts:signUp` takes `localId` from the administrator only (reference `sign_up`: any non-null `localId` is
+   `UNEXPECTED_PARAMETER : User ID` on the end-user route, checked before anything else); a refused request
+   creates no account. A null `localId` is no parameter. */
+static FEMU_TEST_NOINLINE void test_mut_auth_sign_up_local_id(void) {
+  mauth_t *m = mauth_open();
+  static const char *const kRefused[] = {
+      "{\"localId\":\"chosen\"}",
+      "{\"localId\":\"chosen\",\"email\":\"chosen@example.com\",\"password\":\"password123\"}",
+      "{\"localId\":\"\"}",
+      "{\"localId\":7}",
+      "{\"localId\":\"chosen\",\"email\":\"\"}",
+      "{\"localId\":\"chosen\",\"idToken\":\"x\"}",
+      "{\"localId\":\"a\\u0000b\"}",
+  };
+  for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+    uint16_t st = mauth_req(m, false, "POST", "/v1/accounts:signUp", kRefused[i]);
+    if (st != 400U || !mauth_has(m, "UNEXPECTED_PARAMETER : User ID")) {
+      fprintf(stderr, "signUp %s: %u %s\n", kRefused[i], (unsigned)st, m->body);
+      CHECK(false);
+    }
+  }
+  /* Nothing was created: not the chosen uid, not its address, and no account at all. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"chosen\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 0U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"chosen@example.com\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 0U);
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=10", &admin_h, 1U, "") == 200U);
+  CHECK(!mauth_has(m, "\"localId\""));
+
+  /* A null `localId` is none: an anonymous account with a generated uid. */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{\"localId\":null}") == 200U);
+  CHECK(!mauth_has(m, "\"localId\":\"chosen\""));
+
+  /* The administrator chooses the uid. */
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp",
+                  "{\"localId\":\"chosen\",\"email\":\"chosen@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(mauth_has(m, "\"localId\":\"chosen\""));
+  mauth_lookup(m, "chosen");
+  CHECK(mauth_user_str_is(m, -1, "email", "chosen@example.com"));
+  CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"chosen2\"}") == 200U);
+  mauth_lookup(m, "chosen2");
   mauth_close(m);
 }
