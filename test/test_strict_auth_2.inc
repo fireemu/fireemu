@@ -1450,6 +1450,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_config_edges(void) {
   CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "AQAB"), &cfg, err, sizeof(err), NULL) &&
         strstr(err, "at least 2048 bits") != NULL);
   n[0] = 0xFFU;
+  n[1] = 0xFFU;
   CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n + 1, 255U, "AQAB"), &cfg, err, sizeof(err), NULL) &&
         strstr(err, "at least 2048 bits") != NULL);
   CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "Aw"), &cfg, err, sizeof(err), NULL) &&
@@ -1549,6 +1550,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_caller_routes(void) {
   static const femu_http_header_t kShort[] = {{{(const uint8_t *)"Authorizatio", 12U}, {(const uint8_t *)"Bearer owner", 12U}}};
   CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "", kShort, 1U, "{}") == 403U);
   static const femu_http_header_t kUpper[] = {{{(const uint8_t *)"AUTHORIZATION", 13U}, {(const uint8_t *)"Bearer owner", 12U}}};
+  /* On an end-user route the header's name in capitals is still a credential (no unregistered refusal). */
+  (void)sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "", kUpper, 1U, "{}");
+  CHECK(!sac_has(&e, "unregistered callers"));
   CHECK(sa2_req_headers(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "", kUpper, 1U,
                         "{\"localId\":[\"x\"]}") == 200U);
   static const femu_http_header_t kLower[] = {{{(const uint8_t *)"authorization", 13U}, {(const uint8_t *)"Bearer owner", 12U}}};
