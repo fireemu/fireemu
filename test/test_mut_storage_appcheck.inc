@@ -842,7 +842,7 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
       "/emulator/v1/projects/12345678%3`0/apps/" AC_APP "/debugTokens",
       "/emulator/v1/projects/12345678%3@0/apps/" AC_APP "/debugTokens",
       "/emulator/v1/projects/123456789%2G/apps/" AC_APP "/debugTokens",
-      "/emulator/v1/projects/12345678%3g/apps/" AC_APP "/debugTokens",
+      "/emulator/v1/projects/123456789%3g/apps/" AC_APP "/debugTokens",
   };
   for (size_t i = 0U; i < sizeof(k_bad_escapes) / sizeof(k_bad_escapes[0]); i++) {
     CHECK(mac_route(ac, &arena, true, "GET", femu_slice_from_cstr(k_bad_escapes[i]), NULL, &body) == 404U);

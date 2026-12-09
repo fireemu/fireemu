@@ -114,7 +114,6 @@ static bool ac_slice_is(femu_slice_t s, const char *text) {
 
 static bool ac_starts_with(femu_slice_t s, const char *prefix) {
   size_t n = strlen(prefix);
-  // tmt:ignore[comparison-boundary,comparison-margin] every caller refuses a value equal to the prefix at its next step, and n-1 only reads past a slice no caller then uses
   return s.len >= n && memcmp(s.ptr, prefix, n) == 0;
 }
 
@@ -206,7 +205,6 @@ static void ac_format_instant(femu_i128_t instant, char out[40]) {
   }
   /* Days to civil date (proleptic Gregorian). */
   int64_t z = days + 719468;
-  // tmt:ignore[comparison-boundary] z == 0 gives era 0 on both branches (division truncates toward zero)
   int64_t era = (z >= 0 ? z : z - 146096) / 146097;
   int64_t doe = z - era * 146097;
   int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -216,9 +214,7 @@ static void ac_format_instant(femu_i128_t instant, char out[40]) {
   int64_t d = doy - (153 * mp + 2) / 5 + 1;
   int64_t m = mp < 10 ? mp + 3 : mp - 9;
   if (m <= 2) y += 1;
-  // tmt:ignore[comparison-boundary] a year of 0 is clamped to 0
   if (y < 0) y = 0;
-  // tmt:ignore[comparison-boundary] a year of 9999 is clamped to 9999
   if (y > 9999) y = 9999;
   snprintf(out, 40U, "%04d-%02d-%02dT%02d:%02d:%02d.%09uZ", (int)y, (int)m, (int)d, (int)(rem / 3600),
            (int)((rem % 3600) / 60), (int)(rem % 60), (unsigned)nanos);
@@ -372,10 +368,8 @@ static const char *ac_register_app(ac_registry_t *reg,
     reg->project_cap = cap;
   }
   char *id_copy = (char *)malloc(app_id.len + 1U);
-  // tmt:ignore[comparison-boundary] malloc(0) instead of NULL for no digests; nothing is copied into it
   uint8_t *digest_copy = digest_count > 0U ? (uint8_t *)malloc(digest_count * AC_DIGEST_BYTES) : NULL;
   uint8_t epoch[AC_EPOCH_BYTES];
-  // tmt:ignore[integer-threshold] differs only when the allocation for one digest fails
   if (id_copy == NULL || (digest_count > 0U && digest_copy == NULL) ||
       (project == NULL && !femu_crypto_random_bytes(epoch, sizeof(epoch)))) {
     free(id_copy);
@@ -393,7 +387,6 @@ static const char *ac_register_app(ac_registry_t *reg,
   }
   memcpy(id_copy, app_id.ptr, app_id.len);
   id_copy[app_id.len] = '\0';
-  // tmt:ignore[comparison-boundary] a copy of zero bytes
   if (digest_count > 0U) memcpy(digest_copy, digests, digest_count * AC_DIGEST_BYTES);
   ac_app_t *app = &reg->apps[reg->app_count++];
   memset(app, 0, sizeof(*app));
@@ -480,7 +473,6 @@ bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t pr
 /* --- Configuration --- */
 
 static bool ac_fail(char *err, size_t err_cap, const char *message) {
-  // tmt:ignore[comparison-boundary] snprintf with a zero capacity writes nothing
   if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "appCheck: %s", message);
   return false;
 }
@@ -538,9 +530,7 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
   if (!has_project || !has_number || !has_app) return "an apps entry needs projectId, projectNumber and appId";
   size_t count = digests != NULL ? digests->u.array_val.count : 0U;
   if (count > FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) return "too many debugTokenSha256 entries";
-  // tmt:ignore[comparison-boundary] malloc(0) instead of NULL for no digests; nothing is copied into it
   uint8_t *raw = count > 0U ? (uint8_t *)malloc(count * AC_DIGEST_BYTES) : NULL;
-  // tmt:ignore[integer-threshold] differs only when the allocation for one digest fails
   if (count > 0U && raw == NULL) return "out of memory";
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *d = &digests->u.array_val.items[i];
@@ -625,7 +615,6 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
     refusal = "the configuration must be one JSON object";
   } else {
     const femu_json_val_t *section = femu_json_object_get(&doc, femu_slice_from_cstr("appCheck"));
-    // tmt:ignore[comparison-boundary] an empty bare section configures the same defaults as no section
     if (section == NULL && doc.u.object_val.count > 0U &&
         femu_json_object_get(&doc, femu_slice_from_cstr("schemaVersion")) == NULL) {
       section = &doc; /* The bare section */
@@ -646,9 +635,7 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
 /* --- Observations --- */
 
 static void ac_copy_label(char *dst, size_t cap, femu_slice_t src) {
-  // tmt:ignore[comparison-boundary] a label exactly cap-1 bytes long is copied whole either way
   size_t n = src.len < cap - 1U ? src.len : cap - 1U;
-  // tmt:ignore[comparison-boundary] the byte written at n is overwritten by the terminator
   for (size_t i = 0U; i < n; i++) {
     uint8_t c = src.ptr[i];
     bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
@@ -686,7 +673,6 @@ static ac_observed_project_t *ac_observed_open(femu_appcheck_t *ac, femu_slice_t
     for (size_t i = 0U; i < ac->observed_count; i++) {
       ac_observed_project_t *candidate = &ac->observed[i];
       if (ac_project_by_id(&ac->reg, femu_slice_from_cstr(candidate->project)) != NULL) continue;
-      // tmt:ignore[comparison-boundary] touch stamps are unique, so two entries never tie
       if (entry == NULL || candidate->touched < entry->touched) entry = candidate;
     }
     if (entry == NULL) {
@@ -751,7 +737,6 @@ static void ac_count(ac_observed_project_t *entry, const ac_observation_t *obs) 
     // tmt:ignore[comparison-negation] the fold key is tried only once the table is full, so its insertion fails either way
     if (found == NULL) (void)ac_counter_insert(entry, &key);
   }
-  // tmt:ignore[comparison-boundary,integer-threshold] a counter does not reach 2^64-1
   if (found != NULL && found->count < UINT64_MAX) found->count++;
 }
 
@@ -807,7 +792,6 @@ static int ac_counter_cmp(const void *a, const void *b) {
   if (x->has_function != y->has_function) return x->has_function ? 1 : -1;
   c = strcmp(x->function, y->function);
   if (c != 0) return c;
-  // tmt:ignore[comparison-boundary] the categories differ on this line
   if (x->category != y->category) return x->category < y->category ? -1 : 1;
   // tmt:ignore[comparison-negation] the outcome follows from the mode and the category, and reconfiguring clears the counters, so it never differs alone
   if (x->admitted != y->admitted) return x->admitted ? 1 : -1;
@@ -837,7 +821,6 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
   (void)femu_sbuf_puts(&b, ",\"policyGeneration\":");
   ac_put_u64(&b, known != NULL ? known->generation : 0U);
   (void)femu_sbuf_puts(&b, ",\"counters\":[");
-  // tmt:ignore[comparison-boundary] sorting and listing zero counters does nothing
   if (entry != NULL && entry->counter_count > 0U) {
     qsort(entry->counters, entry->counter_count, sizeof(ac_counter_t), ac_counter_cmp);
     for (size_t i = 0U; i < entry->counter_count; i++) {
@@ -918,7 +901,6 @@ bool femu_appcheck_sign_payload(femu_appcheck_t *ac,
   if (ac == NULL || !ac_ensure_key(ac)) return false;
   char header[96];
   int hn = snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"kid\":\"%s\",\"typ\":\"JWT\"}", ac->kid);
-  // tmt:ignore[comparison-boundary,integer-threshold] the header is a fixed-shape string well inside its buffer
   if (hn <= 0 || (size_t)hn >= sizeof(header)) return false;
   femu_slice_t h64, p64, s64;
   if (femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)header, (size_t)hn), arena, &h64) != FEMU_CRYPTO_OK ||
@@ -935,7 +917,6 @@ bool femu_appcheck_sign_payload(femu_appcheck_t *ac,
   uint8_t sig[FEMU_RSA2048_BYTES];
   if (!femu_rsa2048_sign_pkcs1_sha256(&ac->key, femu_slice_from_bytes(buf, signed_len), sig) ||
       femu_base64url_encode(femu_slice_from_bytes(sig, sizeof(sig)), arena, &s64) != FEMU_CRYPTO_OK ||
-      // tmt:ignore[comparison-boundary,integer-threshold] an RSA-2048 signature always encodes to 342 characters
       s64.len > 344U) {
     return false;
   }
@@ -1030,7 +1011,6 @@ static const femu_json_val_t *ac_member(const femu_json_val_t *obj, const char *
 static bool ac_array_has_string(const femu_json_val_t *array, const char *prefix, const char *suffix) {
   size_t pn = strlen(prefix);
   size_t sn = strlen(suffix);
-  // tmt:ignore[comparison-boundary] only adds a read past the last audience entry
   for (size_t i = 0U; i < array->u.array_val.count; i++) {
     const femu_json_val_t *item = &array->u.array_val.items[i];
     if (item->kind != FEMU_JSON_STRING || item->u.str_val.len != pn + sn) continue;
@@ -1219,9 +1199,7 @@ void femu_appcheck_admit_http1(femu_appcheck_t *ac,
   if (ac != NULL && femu_appcheck_service_mode(ac, service) != FEMU_APPCHECK_MODE_OFF) {
     for (size_t i = 0U; i < req->header_count; i++) {
       if (!ac_ieq(req->headers[i].name, AC_HEADER_NAME)) continue;
-      // tmt:ignore[comparison-boundary,integer-threshold] only zero, one or more than one value matters downstream
       if (count < AC_MAX_HEADER_VALUES) values[count] = req->headers[i].value;
-      // tmt:ignore[comparison-boundary,integer-threshold] only zero, one or more than one value matters downstream
       if (count < AC_MAX_HEADER_VALUES) count++;
     }
   }
@@ -1333,7 +1311,6 @@ bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,
     project = seg[3];
     if (admin_bypass) bypass = FEMU_APPCHECK_BYPASS_CONTROL_API;
   } else {
-    // tmt:ignore[integer-threshold] stripping a lone host segment leaves nothing that is an Auth route either way
     if (n > 0U && (ac_slice_is(seg[0], "identitytoolkit.googleapis.com") || ac_slice_is(seg[0], "securetoken.googleapis.com"))) {
       seg++;
       n--;
@@ -1400,14 +1377,12 @@ static bool ac_storage_server_side_shape(const femu_http1_req_t *req) {
   femu_slice_t value = {NULL, 0U};
   size_t count = 0U;
   if (!ac_header(req, "host", &value, &count) || count != 1U || !ac_authority_is_loopback(value)) return false;
-  // tmt:ignore[comparison-boundary] only adds a read past the static list of browser headers
   for (size_t i = 0U; i < sizeof(k_browser) / sizeof(k_browser[0]); i++) {
     if (ac_header(req, k_browser[i], &value, &count) && (count > 1U || value.len > 0U)) return false;
   }
   if (ac_header(req, "authorization", &value, &count)) {
     if (count > 1U) return false;
     size_t start = 0U;
-    // tmt:ignore[comparison-boundary,comparison-margin] the scheme is empty whether or not the last blank is skipped
     while (start < value.len && (value.ptr[start] == ' ' || value.ptr[start] == '\t')) start++;
     size_t end = start;
     while (end < value.len && value.ptr[end] != ' ' && value.ptr[end] != '\t') end++;
@@ -1457,7 +1432,6 @@ typedef struct {
 
 static bool ac_take_segment(femu_slice_t *rest, femu_slice_t *out_segment) {
   size_t i = 0U;
-  // tmt:ignore[comparison-boundary,comparison-margin] a segment without a following slash is refused at the caller's next step
   while (i < rest->len && rest->ptr[i] != '/') i++;
   if (i == 0U || i == rest->len) return false;
   *out_segment = femu_slice_from_bytes(rest->ptr, i);
@@ -1480,7 +1454,6 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
     if (!ac_take_segment(&rest, &out->project) || !ac_starts_with(rest, "apps/")) return false;
     rest = ac_tail(rest, 5U);
     size_t i = 0U;
-    // tmt:ignore[comparison-boundary,comparison-margin] a segment without a following slash is refused at the next step
     while (i < rest.len && rest.ptr[i] != '/') i++;
     if (i == 0U || i == rest.len) return false;
     out->app = femu_slice_from_bytes(rest.ptr, i);
@@ -1510,7 +1483,6 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   if (ac_has_slash(rest)) return false;
   /* App IDs contain colons, so the verb is whatever follows the last one. */
   size_t colon = rest.len;
-  // tmt:ignore[comparison-boundary,integer-threshold] a colon at offset 0 or 1 is refused just below
   while (colon > 0U && rest.ptr[colon - 1U] != ':') colon--;
   if (colon <= 1U || !ac_slice_is(ac_tail(rest, colon), "exchangeDebugToken")) return false;
   out->app = femu_slice_from_bytes(rest.ptr, colon - 1U);
@@ -1620,7 +1592,6 @@ static bool ac_digest_registered(const ac_app_t *app, const uint8_t digest[AC_DI
   static const uint8_t k_never[AC_DIGEST_BYTES] = {0};
   femu_slice_t presented = femu_slice_from_bytes(digest, AC_DIGEST_BYTES);
   size_t matched = 0U;
-  // tmt:ignore[comparison-boundary] an app holds at most 128 digests in all, so slot 128 is always empty
   for (size_t slot = 0U; slot < FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP; slot++) {
     const uint8_t *candidate = NULL;
     if (app != NULL && slot < app->static_count) candidate = app->static_digests + slot * AC_DIGEST_BYTES;
