@@ -1,6 +1,7 @@
 #include "femu_auth_internal.h"
 
 #include <math.h>
+#include <time.h>
 
 /* --- Auth Store Key Builders (Collision-Free Namespace Prefixes) --- */
 
@@ -2391,6 +2392,166 @@ static bool auth_custom_token_developer_claims(const femu_json_val_t *payload,
   return true;
 }
 
+/* --- Production's Rules for Custom Tokens --- */
+
+static const char kAuthAssertionFormat[] =
+    "INVALID_CUSTOM_TOKEN : Invalid assertion format. 3 dot separated segments required.";
+
+/* The claims of a custom token, or the refusal's message (`sign_in_with_custom_token`, identity_toolkit.rs
+ * 10302-10345): an unsigned JWT when unsigned tokens are allowed (for the custom-token audience unless production's
+ * rules apply), else a token a trusted signer signed when signers are configured, else, under the emulator's rules
+ * only, strict JSON. `*out_jwt` says whether the claims came from a JWT. */
+static const char *auth_custom_token_payload(const femu_services_t *svc,
+                                             femu_slice_t token,
+                                             femu_slice_t project,
+                                             bool production,
+                                             femu_arena_t *arena,
+                                             femu_json_val_t *out_payload,
+                                             bool *out_jwt) {
+  bool allow_unsigned = svc->profile.auth_allow_unsigned_custom_tokens;
+  *out_jwt = false;
+  if (auth_decode_unsigned_jwt(token, arena, out_payload)) {
+    if (!allow_unsigned) return "INVALID_CUSTOM_TOKEN";
+    if (!production) {
+      const femu_json_val_t *aud = femu_json_object_get(out_payload, femu_slice_from_cstr("aud"));
+      if (aud == NULL || aud->kind != FEMU_JSON_STRING ||
+          !femu_slice_eq(aud->u.str_val, femu_slice_from_cstr(FEMU_AUTH_CUSTOM_TOKEN_AUDIENCE))) {
+        return "INVALID_CUSTOM_TOKEN : wrong audience";
+      }
+    }
+    *out_jwt = true;
+    return NULL;
+  }
+  if (svc->profile.auth_custom_token_signer_count > 0U) {
+    const char *refusal = auth_verify_signed_custom_token(svc, token, project, arena, out_payload);
+    *out_jwt = refusal == NULL;
+    return refusal;
+  }
+  size_t start = 0U;
+  while (start < token.len && auth_is_ascii_space(token.ptr[start])) start++;
+  if (!production && allow_unsigned && start < token.len && token.ptr[start] == (uint8_t)'{') {
+    femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes(token.ptr + start, token.len - start));
+    if (text.ptr == NULL || femu_json_parse(text, arena, out_payload) != FEMU_JSON_OK ||
+        out_payload->kind != FEMU_JSON_OBJECT) {
+      return "INVALID_CUSTOM_TOKEN : ((Auth Emulator only accepts strict JSON or JWTs as fake custom tokens.))";
+    }
+    return NULL;
+  }
+  return (production || !allow_unsigned) ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format";
+}
+
+/* `i64::saturating_add` and `saturating_sub`. */
+static int64_t auth_sat_add_i64(int64_t a, int64_t b) {
+  if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+  if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+  return a + b;
+}
+
+static int64_t auth_sat_sub_i64(int64_t a, int64_t b) {
+  if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+  if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+  return a - b;
+}
+
+/* The claims production requires of a custom token at `now_secs` (`custom_token_claims_hold`, identity_toolkit.rs
+ * 10529-10546): the Identity Toolkit audience, a string `iss` equal to `sub`, whole-number `iat` and `exp` at most an
+ * hour apart, `iat` no more than 300 seconds ahead and `exp` no more than 300 seconds behind. */
+static bool auth_custom_token_claims_hold(const femu_json_val_t *payload, int64_t now_secs) {
+  int64_t iat, exp;
+  if (!auth_json_int_member(payload, "iat", &iat) || !auth_json_int_member(payload, "exp", &exp)) return false;
+  femu_slice_t iss = auth_json_str_member(payload, "iss");
+  femu_slice_t sub = auth_json_str_member(payload, "sub");
+  const int64_t leeway = AUTH_ID_TOKEN_EXPIRY_LEEWAY_SECONDS;
+  return femu_slice_eq(auth_json_str_member(payload, "aud"), femu_slice_from_cstr(FEMU_AUTH_CUSTOM_TOKEN_AUDIENCE)) &&
+         iss.ptr != NULL && sub.ptr != NULL && femu_slice_eq(iss, sub) && auth_sat_sub_i64(exp, iat) <= 3600 &&
+         iat <= auth_sat_add_i64(now_secs, leeway) && now_secs < auth_sat_add_i64(exp, leeway);
+}
+
+/* The wall-clock instant (`host_wall_now`), for `daemon.callerTimes: clockOrWall`. */
+static femu_i128_t auth_wall_now(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return femu_i128_from_sec_nanos(0, 0U);
+  return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+}
+
+/* Why a custom token's times do not hold, or NULL (`custom_token_time_refusal`, identity_toolkit.rs 10495-10522):
+ * under `clock` they are judged against the emulator clock, under `clockOrWall` against the clock or wall time, and
+ * there a refusal whose times matter names both instants. */
+static const char *auth_custom_token_time_refusal(const femu_services_t *svc,
+                                                  const femu_json_val_t *payload,
+                                                  femu_i128_t now,
+                                                  char *buf,
+                                                  size_t cap) {
+  int64_t clock_secs = femu_services_i128_to_ts(now).seconds;
+  if (auth_custom_token_claims_hold(payload, clock_secs)) return NULL;
+  if (svc->profile.caller_times_clock) return "INVALID_CUSTOM_TOKEN";
+  femu_i128_t wall = auth_wall_now();
+  if (auth_custom_token_claims_hold(payload, femu_services_i128_to_ts(wall).seconds)) return NULL;
+  int64_t iat = 0;
+  (void)auth_json_int_member(payload, "iat", &iat);
+  if (!auth_custom_token_claims_hold(payload, iat)) return "INVALID_CUSTOM_TOKEN";
+  char clock_text[FEMU_RFC3339_MAX_BYTES + 1U], wall_text[FEMU_RFC3339_MAX_BYTES + 1U];
+  size_t clock_len = 0U, wall_len = 0U;
+  if (femu_format_rfc3339(now, false, clock_text, &clock_len) != FEMU_CLOCK_OK) clock_len = 0U;
+  if (femu_format_rfc3339(wall, false, wall_text, &wall_len) != FEMU_CLOCK_OK) wall_len = 0U;
+  snprintf(buf, cap,
+           "INVALID_CUSTOM_TOKEN : the token's iat and exp hold neither against the emulator clock (%.*s) nor against "
+           "wall time (%.*s)",
+           (int)clock_len, clock_text, (int)wall_len, wall_text);
+  return buf;
+}
+
+/* Whether a custom token names a user (`custom_token_payload_uid`: a string or integer `uid`, else `user_id`). */
+static bool auth_custom_token_names_uid(const femu_json_val_t *payload) {
+  const femu_json_val_t *v = femu_json_object_get(payload, femu_slice_from_cstr("uid"));
+  if (v == NULL) v = femu_json_object_get(payload, femu_slice_from_cstr("user_id"));
+  return v != NULL && (v->kind == FEMU_JSON_STRING || v->kind == FEMU_JSON_INT64);
+}
+
+/* The number of characters (Unicode scalar values) of UTF-8 text. */
+static size_t auth_utf8_chars(femu_slice_t s) {
+  size_t chars = 0U;
+  for (size_t i = 0U; i < s.len; i++) {
+    if ((s.ptr[i] & 0xC0U) != 0x80U) chars++;
+  }
+  return chars;
+}
+
+/* The refusal of a custom token's claims under production's rules, or NULL (`sign_in_with_custom_token`,
+ * 10350-10414): a `tenant_id` this project is not, then the user (1 to 128 characters), then `claims` (an object
+ * without an empty or reserved name; no size bound). `buf` holds a composed message. */
+static const char *auth_production_custom_token_refusal(const femu_json_val_t *payload,
+                                                        femu_slice_t uid,
+                                                        const femu_json_val_t **out_claims,
+                                                        char *buf,
+                                                        size_t cap) {
+  *out_claims = NULL;
+  const femu_json_val_t *tenant = femu_json_object_get(payload, femu_slice_from_cstr("tenant_id"));
+  if (tenant != NULL) {
+    /* The parent project is no tenant, so any tenant is another. */
+    return tenant->kind != FEMU_JSON_STRING ? "INVALID_CUSTOM_TOKEN : tenant_id must be a string"
+                                            : "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token.";
+  }
+  if (!auth_custom_token_names_uid(payload)) return "MISSING_IDENTIFIER";
+  if (uid.len == 0U || auth_utf8_chars(uid) > FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS) {
+    return "INVALID_IDENTIFIER : Invalid user ID length. Expect to have length between 1 and 128.";
+  }
+  const char *uid_refusal = auth_custom_token_uid_refusal(uid);
+  if (uid_refusal != NULL) return uid_refusal;
+  const femu_json_val_t *claims = femu_json_object_get(payload, femu_slice_from_cstr("claims"));
+  if (claims == NULL) return NULL;
+  if (claims->kind != FEMU_JSON_OBJECT) return "INVALID_CLAIMS";
+  for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+    femu_slice_t name = claims->u.object_val.members[i].key;
+    if (name.len == 0U || auth_custom_claim_name_reserved(name)) {
+      snprintf(buf, cap, "FORBIDDEN_CLAIM : %.*s", (int)name.len, (const char *)name.ptr);
+      return buf;
+    }
+  }
+  *out_claims = claims;
+  return NULL;
+}
+
 /* `POST accounts:signInWithCustomToken`. The account is found or created (no blocking function runs for a
  * custom-token sign-in: `runs_hooks` excludes "custom"), refused when disabled, marked `customAuth` and
  * signed in. The developer claims go into this session's ID token and are not stored with the account. The
@@ -2405,6 +2566,9 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
                                            const char **out_content_type,
                                            femu_slice_t *out_body) {
   const femu_json_val_t *jtoken = femu_json_object_get(jb, femu_slice_from_cstr("token"));
+  /* Production's rules apply with trusted signers and under strict; the emulator profile keeps the official
+   * emulator's leniency (`sign_in_with_custom_token`, identity_toolkit.rs 10293-10295). */
+  bool production = svc->profile.kind == FEMU_PROFILE_STRICT || svc->profile.auth_custom_token_signer_count > 0U;
   const char *refusal = NULL;
   char claims_refusal[192];
   claims_refusal[0] = '\0';
@@ -2412,26 +2576,39 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
   memset(&payload, 0, sizeof(payload));
   femu_slice_t uid = femu_slice_from_cstr("");
   const femu_json_val_t *developer_claims = NULL;
-  if (jtoken == NULL || jtoken->kind != FEMU_JSON_STRING || jtoken->u.str_val.len == 0U) {
+  bool jwt = false;
+  if (jtoken == NULL || jtoken->kind != FEMU_JSON_STRING) {
     refusal = "MISSING_CUSTOM_TOKEN";
+  } else if (jtoken->u.str_val.len == 0U) {
+    /* An empty token is a malformed one to production and a missing one to the emulator. */
+    refusal = production ? kAuthAssertionFormat : "MISSING_CUSTOM_TOKEN";
   } else {
-    refusal = auth_custom_token_claims(jtoken->u.str_val, arena, &payload);
+    refusal = auth_custom_token_payload(svc, jtoken->u.str_val, project_id, production, arena, &payload, &jwt);
+  }
+  if (refusal == NULL && production && jwt) {
+    refusal = auth_custom_token_time_refusal(svc, &payload, now, claims_refusal, sizeof(claims_refusal));
   }
   if (refusal == NULL) {
     if (!auth_custom_token_uid(&payload, arena, &uid)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    refusal = auth_custom_token_uid_refusal(uid);
-  }
-  if (refusal == NULL) {
-    if (!auth_custom_token_developer_claims(&payload, arena, &developer_claims, claims_refusal, sizeof(claims_refusal))) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    if (production) {
+      refusal = auth_production_custom_token_refusal(&payload, uid, &developer_claims, claims_refusal,
+                                                     sizeof(claims_refusal));
+    } else {
+      refusal = auth_custom_token_uid_refusal(uid);
+      if (refusal == NULL) {
+        if (!auth_custom_token_developer_claims(&payload, arena, &developer_claims, claims_refusal,
+                                                sizeof(claims_refusal))) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type,
+                                             out_body);
+        }
+        if (claims_refusal[0] != '\0') refusal = claims_refusal;
+      }
     }
-    if (claims_refusal[0] != '\0') refusal = claims_refusal;
   }
   if (refusal != NULL) {
-    return auth_reply_invalid(arena, refusal, out_status,
-                                        out_reason, out_content_type, out_body);
+    return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
   }
 
   bool found = false;

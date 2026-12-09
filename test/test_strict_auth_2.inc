@@ -7,7 +7,8 @@
 #define FEMU_TEST_SUITES_STRICT_AUTH_2(X) \
   X(test_strict_auth_2_config)            \
   X(test_strict_auth_2_session_rsa)       \
-  X(test_strict_auth_2_refresh)
+  X(test_strict_auth_2_refresh)           \
+  X(test_strict_auth_2_custom_token)
 
 /* A fixed RSA-2048 key (exponent 65537) standing in for a service account that signs custom tokens. It is test
    material only and signs nothing outside these tests. */
@@ -542,6 +543,263 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_refresh(void) {
         }
       }
       CHECK(sa2_token(&e, sa2_refresh_body(&e, other_rt)) == 200U);
+      sac_close(&e);
+    }
+  }
+}
+
+/* --- Custom tokens --- */
+
+static const char kSa2Aud[] = "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit";
+static const char kSa2OwnSigner[] = "firebase-adminsdk-x@p1.iam.gserviceaccount.com";
+static const char kSa2OtherSigner[] = "robot@other-project.iam.gserviceaccount.com";
+
+/* The trusted signers of these tests: this project's service account (kid `k1`) and another project's (no kid), both
+ * holding kSa2TestSigner's public key. */
+static femu_profile_signer_key_t g_sa2_signers[2];
+
+static void sa2_trust_signers(sac_env_t *e) {
+  memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
+  g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OwnSigner);
+  g_sa2_signers[0].kid = femu_slice_from_cstr("k1");
+  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+  g_sa2_signers[1].service_account = femu_slice_from_cstr(kSa2OtherSigner);
+  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[1].n_be);
+  e->svc.profile.auth_custom_token_signers = g_sa2_signers;
+  e->svc.profile.auth_custom_token_signer_count = 2U;
+}
+
+/* The claims of a custom token from `issuer` for `uid_json` (a JSON value, or NULL for none), issued at `iat` for
+ * `lifetime` seconds, with `extra` members (`""` or `,"k":v...`). */
+static const char *sa2_ct_claims(sac_env_t *e, const char *issuer, const char *uid_json, int64_t iat, int64_t lifetime,
+                                 const char *extra) {
+  size_t cap = strlen(issuer) * 2U + (uid_json != NULL ? strlen(uid_json) : 0U) + strlen(extra) + 512U;
+  char *out = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"aud\":\"%s\",\"iss\":\"%s\",\"sub\":\"%s\",\"iat\":%" PRId64 ",\"exp\":%" PRId64 "%s%s%s}",
+           kSa2Aud, issuer, issuer, iat, iat + lifetime, uid_json != NULL ? ",\"uid\":" : "",
+           uid_json != NULL ? uid_json : "", extra);
+  return out;
+}
+
+static const char kSa2Rs256[] = "{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"JWT\"}";
+
+/* Signs in with `token` (a JSON string's content). */
+static uint16_t sa2_custom_sign_in(sac_env_t *e, const char *token) {
+  size_t cap = strlen(token) + 64U;
+  char *body = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(body != NULL);
+  snprintf(body, cap, "{\"token\":\"%s\",\"returnSecureToken\":true}", token);
+  return sac_client(e, "signInWithCustomToken", body);
+}
+
+static bool sa2_refused_with(sac_env_t *e, uint16_t st, const char *message) {
+  char want[256];
+  snprintf(want, sizeof(want), "\"message\":\"%s\",", message);
+  return sac_is(e, st, 400U, want);
+}
+
+/* Signed custom tokens (custom_token.rs `verify`; identity_toolkit.rs `sign_in_with_custom_token` 10283-10470,
+ * `custom_token_claims_hold` 10529). With `auth.customTokenSigners`, or under strict, production's rules apply: a
+ * token must be an RS256 JWT a trusted key of its `iss` signed (a `kid` picks the key), of this project's service
+ * account (CREDENTIAL_MISMATCH otherwise), for the Identity Toolkit audience, with `iss` equal to `sub`, an `iat` and
+ * `exp` at most an hour apart that hold against the emulator clock; the uid is 1 to 128 characters, `claims` an
+ * object without a reserved name, `tenant_id` absent. Under `productionExact` an unsigned token is refused. The
+ * emulator profile without signers keeps the official emulator's fake tokens. */
+static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    for (int trusted = 0; trusted < 2; trusted++) {
+      sac_env_t e;
+      sac_open(&e, (sac_profile_t)p);
+      if (trusted == 1) sa2_trust_signers(&e);
+      bool strict = p != SAC_EMULATOR;
+      bool exact = p == SAC_EXACT;
+      bool production = strict || trusted == 1;
+      const int64_t t0 = 1700004000LL;
+      sa2_at(&e, t0, 0U);
+      const char *good = sa2_make_jwt(&e.arena, kSa2Rs256,
+                                      sa2_ct_claims(&e, kSa2OwnSigner, "\"u-1\"", t0 - 10, 3600,
+                                                    ",\"claims\":{\"role\":\"admin\"}"),
+                                      &kSa2TestSigner);
+      const char *unsigned_good = sa2_make_jwt(&e.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}",
+                                               sa2_ct_claims(&e, kSa2OwnSigner, "\"u-2\"", t0 - 10, 3600, ""), NULL);
+      /* A signed token of a trusted signer. */
+      uint16_t st = sa2_custom_sign_in(&e, good);
+      if (trusted == 1) {
+        CHECK(sac_is(&e, st, 200U, "\"isNewUser\":true"));
+        sa2_jwt_t t = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+        CHECK(strstr(t.claims, "\"role\":\"admin\"") != NULL && strstr(t.claims, "\"sub\":\"u-1\"") != NULL);
+        CHECK(sac_is(&e, sa2_custom_sign_in(&e, good), 200U, "\"isNewUser\":false"));
+      } else {
+        CHECK(sa2_refused_with(&e, st, production ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format"));
+      }
+      /* An unsigned token: refused under productionExact, taken otherwise. */
+      st = sa2_custom_sign_in(&e, unsigned_good);
+      if (exact) {
+        CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
+      } else {
+        CHECK(sac_is(&e, st, 200U, "\"isNewUser\":true"));
+      }
+      /* Not a JWT at all, or empty. */
+      const char *format = "INVALID_CUSTOM_TOKEN : Invalid assertion format. 3 dot separated segments required.";
+      st = sa2_custom_sign_in(&e, "garbage");
+      CHECK(sa2_refused_with(&e, st,
+                             trusted == 1 ? format
+                                          : (production ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format")));
+      CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, ""), production ? format : "MISSING_CUSTOM_TOKEN"));
+      CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithCustomToken", "{\"token\":7}"), "MISSING_CUSTOM_TOKEN"));
+      st = sa2_custom_sign_in(&e, "{\\\"uid\\\":\\\"json-user\\\"}");
+      if (production) {
+        CHECK(sa2_refused_with(&e, st, trusted == 1 ? format : "INVALID_CUSTOM_TOKEN"));
+      } else {
+        CHECK(st == 200U);
+      }
+      if (!production) {
+        sac_close(&e);
+        continue;
+      }
+
+      if (trusted == 1) {
+        /* Another project's service account, verified. */
+        const char *other = sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}",
+                                         sa2_ct_claims(&e, kSa2OtherSigner, "\"u-3\"", t0, 3600, ""), &kSa2TestSigner);
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, other), "CREDENTIAL_MISMATCH"));
+        /* A damaged signature, a stripped one, another kid, an issuer nobody trusts, another algorithm. */
+        char *tampered = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(good));
+        size_t tl = strlen(tampered);
+        tampered[tl - 3U] = tampered[tl - 3U] == 'A' ? 'B' : 'A';
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, tampered), "INVALID_CUSTOM_TOKEN"));
+        char *stripped = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(good));
+        strrchr(stripped, '.')[1] = '\0';
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, stripped), "INVALID_CUSTOM_TOKEN : Missing signature."));
+        const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, "\"u-4\"", t0, 3600, "");
+        CHECK(sa2_refused_with(&e,
+                               sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"other\"}", claims,
+                                                                   &kSa2TestSigner)),
+                               "INVALID_CUSTOM_TOKEN"));
+        CHECK(sa2_refused_with(&e,
+                               sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS512\"}", claims, &kSa2TestSigner)),
+                               "INVALID_CUSTOM_TOKEN"));
+        CHECK(sa2_refused_with(&e,
+                               sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kSa2Rs256,
+                                                                   sa2_ct_claims(&e, "x@nobody.iam.gserviceaccount.com",
+                                                                                 "\"u-5\"", t0, 3600, ""),
+                                                                   &kSa2TestSigner)),
+                               "INVALID_CUSTOM_TOKEN"));
+        /* No kid: every key of the issuer is tried. */
+        CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\"}", claims, &kSa2TestSigner)) == 200U);
+      }
+
+      /* Claims that do not hold (each signed when signers are trusted, unsigned otherwise). */
+      const femu_rsa2048_key_t *key = trusted == 1 ? &kSa2TestSigner : NULL;
+      const char *header = trusted == 1 ? kSa2Rs256 : "{\"alg\":\"none\",\"typ\":\"JWT\"}";
+      if (!exact) {
+        static const struct {
+          const char *uid;
+          int64_t iat_offset;
+          int64_t lifetime;
+          const char *extra;
+          const char *message;
+        } kRows[] = {
+            {NULL, 0, 3600, "", "MISSING_IDENTIFIER"},
+            {"\"\"", 0, 3600, "", "INVALID_IDENTIFIER : Invalid user ID length. Expect to have length between 1 and 128."},
+            {"\"a\"", 0, 3600, ",\"claims\":\"x\"", "INVALID_CLAIMS"},
+            {"\"a\"", 0, 3600, ",\"claims\":[1]", "INVALID_CLAIMS"},
+            {"\"a\"", 0, 3600, ",\"claims\":{\"acr\":1,\"ok\":2}", "FORBIDDEN_CLAIM : acr"},
+            {"\"a\"", 0, 3600, ",\"claims\":{\"sub\":\"x\"}", "FORBIDDEN_CLAIM : sub"},
+            {"\"a\"", 0, 3600, ",\"claims\":{\"\":1}", "FORBIDDEN_CLAIM : "},
+            {"\"a\"", 0, 3600, ",\"tenant_id\":\"t1\"",
+             "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token."},
+            {"\"a\"", 0, 3600, ",\"tenant_id\":5", "INVALID_CUSTOM_TOKEN : tenant_id must be a string"},
+            {"\"a\\u0000b\"", 0, 3600, "", "INVALID_LOCAL_ID"},
+        };
+        for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) {
+          const char *tok = sa2_make_jwt(
+              &e.arena, header, sa2_ct_claims(&e, kSa2OwnSigner, kRows[i].uid, t0 + kRows[i].iat_offset, kRows[i].lifetime,
+                                              kRows[i].extra),
+              key);
+          CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, tok), kRows[i].message));
+        }
+      }
+      /* uid bounds: 128 characters are taken, 129 are not; a number is a uid. */
+      {
+        char uid128[131], uid129[132];
+        uid128[0] = '"';
+        memset(uid128 + 1, 'u', 128U);
+        uid128[129] = '"';
+        uid128[130] = '\0';
+        uid129[0] = '"';
+        memset(uid129 + 1, 'u', 129U);
+        uid129[130] = '"';
+        uid129[131] = '\0';
+        const char *ok_claims = sa2_ct_claims(&e, kSa2OwnSigner, uid128, t0, 3600, "");
+        const char *long_claims = sa2_ct_claims(&e, kSa2OwnSigner, uid129, t0, 3600, "");
+        const char *num_claims = sa2_ct_claims(&e, kSa2OwnSigner, "42", t0, 3600, "");
+        if (!exact) {
+          CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, ok_claims, key)) == 200U);
+          CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, long_claims, key)),
+                                 "INVALID_IDENTIFIER : Invalid user ID length. Expect to have length between 1 and 128."));
+          CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, num_claims, key)) == 200U);
+          sa2_jwt_t t = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+          CHECK(strstr(t.claims, "\"sub\":\"42\"") != NULL);
+        }
+      }
+      /* Developer claims past 1000 bytes are taken under production's rules. */
+      if (!exact) {
+        char big[1200];
+        memset(big, 'x', sizeof(big));
+        memcpy(big, ",\"claims\":{\"k\":\"", 16U);
+        memcpy(big + sizeof(big) - 4U, "\"}", 3U);
+        CHECK(sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, sa2_ct_claims(&e, kSa2OwnSigner, "\"big\"", t0, 3600, big),
+                                                  key)) == 200U);
+      }
+      /* Times: an hour apart at most, `iat` no more than 300 seconds ahead, `exp` no more than 300 behind. */
+      if (trusted == 1 || !exact) {
+        static const struct {
+          int64_t iat_offset;
+          int64_t lifetime;
+          bool holds;
+          bool bare; /* no clock would take it: the message names none */
+        } kTimes[] = {{300, 3600, true, false},          {301, 3600, false, false}, {-3600 - 299, 3600, true, false},
+                      {-3600 - 300, 3600, false, false}, {0, 3601, false, true},    {0, 3600, true, false}};
+        for (size_t i = 0U; i < sizeof(kTimes) / sizeof(kTimes[0]); i++) {
+          char uid_json[32];
+          snprintf(uid_json, sizeof(uid_json), "\"t-%zu\"", i);
+          const char *tok = sa2_make_jwt(
+              &e.arena, header,
+              sa2_ct_claims(&e, kSa2OwnSigner, uid_json, t0 + kTimes[i].iat_offset, kTimes[i].lifetime, ""), key);
+          st = sa2_custom_sign_in(&e, tok);
+          if (kTimes[i].holds) {
+            CHECK(st == 200U);
+          } else if (exact || kTimes[i].bare) {
+            CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
+          } else {
+            /* `clockOrWall`: the refusal names both clocks (wall time is not checked here). */
+            CHECK(sac_is(&e, st, 400U,
+                         "\"message\":\"INVALID_CUSTOM_TOKEN : the token's iat and exp hold neither against the emulator "
+                         "clock (2023-11-14T23:20:00Z) nor against wall time ("));
+          }
+        }
+        /* Wrong audience, or `iss` other than `sub`: no clock would take it, so the message is bare. */
+        char wrong_aud[512];
+        snprintf(wrong_aud, sizeof(wrong_aud),
+                 "{\"aud\":\"x\",\"iss\":\"%s\",\"sub\":\"%s\",\"uid\":\"w\",\"iat\":%" PRId64 ",\"exp\":%" PRId64 "}",
+                 kSa2OwnSigner, kSa2OwnSigner, t0, t0 + 60);
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, wrong_aud, key)),
+                               "INVALID_CUSTOM_TOKEN"));
+        char iss_not_sub[512];
+        snprintf(iss_not_sub, sizeof(iss_not_sub),
+                 "{\"aud\":\"%s\",\"iss\":\"%s\",\"sub\":\"other\",\"uid\":\"w\",\"iat\":%" PRId64 ",\"exp\":%" PRId64 "}",
+                 kSa2Aud, kSa2OwnSigner, t0, t0 + 60);
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, header, iss_not_sub, key)),
+                               "INVALID_CUSTOM_TOKEN"));
+      }
+      /* A disabled account. */
+      if (trusted == 1) {
+        CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                             "{\"localId\":\"u-1\",\"disableUser\":true}") == 200U);
+        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, good), "USER_DISABLED"));
+      }
       sac_close(&e);
     }
   }

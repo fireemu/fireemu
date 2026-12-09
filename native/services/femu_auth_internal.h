@@ -286,6 +286,13 @@ bool auth_decode_session_jwt(const femu_services_t *svc,
                              femu_slice_t tok,
                              femu_arena_t *arena,
                              femu_json_val_t *out_claims);
+/* A custom token signed by a trusted service account of `project` (`auth.customTokenSigners`; reference
+ * `custom_token.rs`, `CustomTokenTrust::verify`): its claims, and `NULL`; or production's refusal message. */
+const char *auth_verify_signed_custom_token(const femu_services_t *svc,
+                                            femu_slice_t token,
+                                            femu_slice_t project,
+                                            femu_arena_t *arena,
+                                            femu_json_val_t *out_claims);
 
 /* --- Request Bodies --- */
 

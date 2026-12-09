@@ -2,3 +2,4 @@
 test_strict_auth_2_config
 test_strict_auth_2_session_rsa
 test_strict_auth_2_refresh
+test_strict_auth_2_custom_token
