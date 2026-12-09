@@ -1925,7 +1925,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
     for (size_t want = 200U; want <= 201U; want++) {
       size_t n = (size_t)snprintf(doc, sizeof(doc), "{\"%s\":[", list == 0 ? "indexes" : "fieldOverrides");
       for (size_t i = 0U; i < want; i++) {
-        n += (size_t)snprintf(doc + n, sizeof(doc) - n, "%s%s", i > 0U ? "," : "", list == 0 ? k_entry : "{}");
+        /* A valid override (reference `control.rs` 1195): the overrides are read since strict_firestore_3. */
+        n += (size_t)snprintf(doc + n, sizeof(doc) - n, "%s%s", i > 0U ? "," : "",
+                              list == 0 ? k_entry : "{\"collectionGroup\":\"tasks\",\"fieldPath\":\"a\",\"indexes\":[]}");
       }
       snprintf(doc + n, sizeof(doc) - n, "]}");
       bool ok = femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json",

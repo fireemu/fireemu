@@ -25227,6 +25227,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_auth_tenants.inc"
 #include "test_strict_firestore.inc"
 #include "test_strict_firestore_2.inc"
+#include "test_strict_firestore_3.inc"
 #include "test_strict_storage.inc"
 #include "test_strict_storage_2.inc"
 #include "test_strict_storage_3.inc"
@@ -25384,6 +25385,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_AUTH_TENANTS(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_2(X) \
+  FEMU_TEST_SUITES_STRICT_FIRESTORE_3(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \

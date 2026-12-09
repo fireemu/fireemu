@@ -38,6 +38,8 @@ typedef struct {
   char rules_source[FEMU_CONFIG_MAX_PATH];
   char storage_rules[FEMU_CONFIG_MAX_PATH];
   char functions_source[FEMU_CONFIG_MAX_PATH];
+  /* `firestore.indexFile`: the default database's index file (`firebase.json`'s default entry wins). */
+  char firestore_index_file[FEMU_CONFIG_MAX_PATH];
   /* `firebaseJson`, as written (relative to the configuration file's directory, reference `main.rs` 2733); empty
    * when absent. The caller reads it (`femu_firebase_json.h`). */
   char firebase_json[FEMU_CONFIG_MAX_PATH];

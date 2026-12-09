@@ -397,6 +397,17 @@ bool femu_fs_admin_data_route(femu_server_t *srv,
                               bool control_token_ok,
                               femu_i128_t now,
                               femu_server_route_reply_t *reply);
+/* femu_fs_admin_grpc.c: `google.firestore.admin.v1.FirestoreAdmin` and `google.longrunning.Operations` */
+bool femu_fs_admin_grpc_route(femu_server_t *srv,
+                              femu_slice_t path,
+                              femu_slice_t auth_hdr,
+                              femu_slice_t pb_msg,
+                              femu_i128_t now,
+                              uint32_t *out_status,
+                              const char **out_message,
+                              uint8_t **out_framed,
+                              size_t *out_framed_len,
+                              bool *out_mutated);
 /* femu_rules_report.c */
 bool femu_rules_report_control_route(femu_server_t *srv,
                                      const femu_http1_req_t *req,
