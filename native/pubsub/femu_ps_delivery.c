@@ -258,8 +258,14 @@ static bool ack_key(femu_slice_t ack_id, ack_key_t *out) {
   return true;
 }
 
+/* The index is correct for any hash of the id bytes (verification/cbmc/verify_ps_delivery.c proves it with an
+ * arbitrary one); the hash only decides how long the probe runs are. */
+#ifndef FEMU_PS_ACK_HASH
+#define FEMU_PS_ACK_HASH(bytes) fnv1a((bytes), FEMU_PS_ACK_ID_LEN)
+#endif
+
 static uint32_t ack_slot(const femu_ps_sub_state_t *state, const uint8_t *bytes) {
-  return (uint32_t)(fnv1a(bytes, FEMU_PS_ACK_ID_LEN) & (uint64_t)(state->index_cap - 1U));
+  return (uint32_t)(FEMU_PS_ACK_HASH(bytes) & (uint64_t)(state->index_cap - 1U));
 }
 
 /* The slot holding `key`, or `index_cap` when it names no outstanding lease. The final comparison with a stored id
