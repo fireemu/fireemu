@@ -21,7 +21,8 @@
   X(test_ps_1_filter_pict)              \
   X(test_ps_1_labels)                   \
   X(test_ps_1_label_tables)             \
-  X(test_ps_1_debug_escape)
+  X(test_ps_1_debug_escape)             \
+  X(test_ps_1_boundaries)
 
 /* --- Shared helpers --- */
 
@@ -1119,4 +1120,134 @@ static FEMU_TEST_NOINLINE void test_ps_1_debug_escape(void) {
   CHECK(femu_ps_utf8_scalar_at((const uint8_t *)b.ptr, b.len, 0U, &step) == 0x7FU && step == 1U);
   CHECK(femu_ps_utf8_scalar_at((const uint8_t *)"\xff", 1U, 0U, &step) == 0xFFU && step == 0U);
   femu_ps_buf_free(&b);
+}
+
+/* --- Boundaries found by mutation testing --- */
+
+/* A heap copy of exactly `n` bytes (no terminator), so ASan reports a read one past the input. */
+static uint8_t *ps1_exact(const char *s, size_t n) {
+  uint8_t *p = malloc(n > 0U ? n : 1U);
+  if (p != NULL && n > 0U) memcpy(p, s, n);
+  return p;
+}
+
+static bool ps1_ref_alnum(unsigned b) {
+  return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+}
+
+static bool ps1_ref_alpha(unsigned b) {
+  return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+}
+
+static FEMU_TEST_NOINLINE void test_ps_1_boundaries(void) {
+  /* Byte classes against the reference definitions (name.rs `is_id_byte`, filter.rs `is_ident_start` /
+   * `is_ident_byte`), over every byte; the ID shape through its entry point. */
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  for (unsigned b = 0U; b < 256U; b++) {
+    bool id_byte = ps1_ref_alnum(b) || b == '.' || b == '_' || b == '~' || b == '%' || b == '+' || b == '-';
+    CHECK(femu_ps_is_id_byte((uint8_t)b) == id_byte);
+    CHECK(femu_ps_filter_is_ident_start((uint8_t)b) == (ps1_ref_alpha(b) || b == '_'));
+    CHECK(femu_ps_filter_is_ident_byte((uint8_t)b) ==
+          (ps1_ref_alnum(b) || b == '_' || b == '-' || b == '~' || b == '%' || b == '+'));
+    uint8_t id[3] = {'a', 'b', (uint8_t)b};
+    size_t bad_at = 9U;
+    CHECK(femu_ps_id_shape(id, 3U, &bad_at) == (id_byte ? FEMU_PS_ID_OK : FEMU_PS_ID_BAD_BYTE));
+    uint8_t first[3] = {(uint8_t)b, 'b', 'c'};
+    CHECK(femu_ps_id_shape(first, 3U, &bad_at) == (ps1_ref_alpha(b) ? FEMU_PS_ID_OK : FEMU_PS_ID_BAD_FIRST));
+  }
+  CHECK(femu_ps_validate_project(ps1_s("a~b"), &err));
+  CHECK(!femu_ps_validate_project(ps1_s("a\x7f"), &err));
+  femu_ps_error_reset(&err);
+
+  /* "goo" is a valid ID; the `goog` check must not read a fourth byte. */
+  uint8_t *goo = ps1_exact("goo", 3U);
+  CHECK(goo != NULL && femu_ps_validate_resource_id(ps1_b(goo, 3U), "topic", &err));
+  free(goo);
+
+  /* Name splitting at its length boundaries. */
+  femu_slice_t project, id;
+  uint8_t *pre = ps1_exact("projects", 8U);
+  CHECK(pre != NULL && !femu_ps_name_split(ps1_b(pre, 8U), "topics", &project, &id));
+  free(pre);
+  CHECK(!femu_ps_name_split(ps1_s("projects/"), "topics", &project, &id));
+  CHECK(!femu_ps_name_split(ps1_s("projects/a"), "topics", &project, &id));
+  CHECK(!femu_ps_name_split(ps1_s("projects//topics/abc"), "topics", &project, &id));
+  CHECK(!femu_ps_name_split(ps1_s("projects/p/topics/"), "topics", &project, &id));
+  CHECK(!femu_ps_name_split(ps1_s("projects/p/topics"), "topics", &project, &id));
+  CHECK(femu_ps_name_split(ps1_s("projects/p/topics/x"), "topics", &project, &id));
+  CHECK(project.len == 1U && id.len == 1U && id.ptr[0] == 'x');
+
+  /* Formatting into a buffer that is too small writes only the terminator, and nothing when there is no room. */
+  femu_ps_name_t name;
+  CHECK(femu_ps_topic_name_parse(ps1_s("projects/p/topics/abc"), &name, &err));
+  char out[4] = {'#', '#', '#', '#'};
+  CHECK(femu_ps_name_format(&name, "topics", out, 0U) == 0U && out[0] == '#');
+  CHECK(femu_ps_name_format(&name, "topics", out, 1U) == 0U && out[0] == '\0' && out[1] == '#');
+
+  /* Attributes are reported in key byte order, a key that is a prefix of another first. */
+  femu_ps_attr_t two[2] = {{ps1_s("googx"), ps1_s("")}, {ps1_s("goog"), ps1_s("")}};
+  femu_ps_message_t m = {ps1_s("x"), two, 2U, ps1_s("")};
+  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(ps1_msg_is(&err, "The request contains an attribute key that is not valid (key=goog). Attribute keys must "
+                         "be non-empty and must not begin with 'goog' (case-insensitive)."));
+  static char big_value[1026];
+  memset(big_value, 'v', 1025U);
+  femu_ps_attr_t single[2] = {{ps1_s("b"), ps1_s(big_value)}, {ps1_s("a"), ps1_s(big_value)}};
+  m.attrs = single;
+  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(ps1_msg_is(&err, "The attribute \"a\" in the request has a value that is too large. The size is 1025 bytes, "
+                         "but the maximum allowed is 1024. Refer to https://cloud.google.com/pubsub/quotas for more "
+                         "information."));
+  femu_ps_error_reset(&err);
+  uint8_t *goo_key = ps1_exact("goo", 3U);
+  femu_ps_attr_t one = {ps1_b(goo_key, 3U), ps1_s("v")};
+  m.attrs = &one;
+  m.attr_count = 1U;
+  CHECK(goo_key != NULL && femu_ps_message_validate(&m, &err));
+  free(goo_key);
+
+  /* Labels: a one-character key is valid. */
+  CHECK(femu_ps_label_validate(ps1_s("a"), ps1_s(""), &err));
+
+  /* Filters: inputs that end exactly where a lookahead would read past them. */
+  femu_ps_filter_t *f = malloc(sizeof(*f));
+  CHECK(f != NULL);
+  static const char *const tails[] = {"attributes:abc", "attributes.a = \"\\", "attributes.a = \"x", "attributes.a !"};
+  for (size_t i = 0U; f != NULL && i < sizeof(tails) / sizeof(tails[0]); i++) {
+    size_t n = strlen(tails[i]);
+    uint8_t *src = ps1_exact(tails[i], n);
+    CHECK(src != NULL);
+    bool ok = femu_ps_filter_parse(f, src, n, &err);
+    CHECK(ok == (i == 0U));
+    if (i == 1U) CHECK(ps1_msg_is(&err, "dangling escape in filter string"));
+    if (i == 3U) CHECK(ps1_msg_is(&err, "'!' must be part of '!='"));
+    free(src);
+    femu_ps_error_reset(&err);
+  }
+  if (f != NULL) {
+    /* `!=` as the last two bytes is recognised as the operator. */
+    CHECK(!femu_ps_filter_parse(f, (const uint8_t *)"attributes.a !=", 15U, &err));
+    CHECK(err.message != NULL && strstr(err.message, "'!' must be part") == NULL);
+    femu_ps_error_reset(&err);
+    /* A keyword differs from a same-length word in its last letter. */
+    CHECK(!femu_ps_filter_parse(f, (const uint8_t *)"attributes:a ANY attributes:b", 29U, &err));
+    femu_ps_error_reset(&err);
+    CHECK(!femu_ps_filter_parse(f, (const uint8_t *)"attributes:a OX attributes:b", 28U, &err));
+    femu_ps_error_reset(&err);
+    CHECK(!femu_ps_filter_parse(f, (const uint8_t *)"NOX attributes:a", 16U, &err));
+    femu_ps_error_reset(&err);
+    /* Characters next to the Unicode White_Space ranges are not blank, so the filter is not always-true. */
+    static const char *const near_blank[] = {"\x08", "\x0e", "\xe1\xbf\xbf"};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(!femu_ps_filter_parse(f, (const uint8_t *)near_blank[i], strlen(near_blank[i]), &err));
+      femu_ps_error_reset(&err);
+    }
+    static const char *const blank[] = {"\x09", "\x0d", "\xe2\x80\x80", "\xe2\x80\x8a"};
+    for (size_t i = 0U; i < 4U; i++) {
+      CHECK(femu_ps_filter_parse(f, (const uint8_t *)blank[i], strlen(blank[i]), &err) && f->node_count == 0U);
+    }
+    free(f);
+  }
+  femu_ps_error_reset(&err);
 }

@@ -10,3 +10,4 @@ test_ps_1_filter_pict
 test_ps_1_labels
 test_ps_1_label_tables
 test_ps_1_debug_escape
+test_ps_1_boundaries
