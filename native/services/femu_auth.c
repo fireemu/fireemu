@@ -3230,11 +3230,9 @@ static bool auth_admin_project_config(femu_services_t *svc,
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 static bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project) {
-  // tmt:ignore[integer-threshold] the exact count check below needs at least four segments anyway
   if (rp->custom_method.len != 0U || rp->segment_count < 4U) return false;
   size_t at = 0U;
   if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) at = 1U;
-  // tmt:ignore[comparison-boundary,comparison-margin] segment_count is at least four here and at is at most one
   if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
   if (rp->segment_count == at + 4U && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2")) &&
       femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U &&
@@ -3967,15 +3965,12 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
   }
   if (femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com"))) {
     size_t at = 1U;
-    // tmt:ignore[comparison-boundary,comparison-margin] only one or two segments make these differ, and the count check below refuses both
     if (at < rp->segment_count && femu_slice_eq(rp->segments[at], femu_slice_from_cstr("admin"))) at++;
-    // tmt:ignore[comparison-margin] one segment fewer leaves segments[at + 2] as the zeroed slot past the count, refused by .len > 0U
     return rp->segment_count >= at + 3U &&
            (femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v1")) ||
             femu_slice_eq(rp->segments[at], femu_slice_from_cstr("v2"))) &&
            femu_slice_eq(rp->segments[at + 1U], femu_slice_from_cstr("projects")) && rp->segments[at + 2U].len > 0U;
   }
-  // tmt:ignore[integer-threshold] with three segments segments[3] is the zeroed slot past the count, not "accounts"
   return rp->segment_count >= 4U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
          femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) && rp->segments[2].len > 0U &&
          femu_slice_eq(rp->segments[3], femu_slice_from_cstr("accounts"));
