@@ -15,6 +15,8 @@
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
+  X(test_strict_firestore_3_grpc_admin_codec) \
+  X(test_strict_firestore_3_grpc_admin_requests) \
   X(test_strict_firestore_3_decode_texts) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
@@ -897,6 +899,492 @@ static bool sf3_rest_message(sf_ctx_t *c, femu_slice_t body, char *out, size_t c
 /* Reference `admin/grpc.rs`: each Admin method is answered by the REST core, the request rendered as its REST request
  * and the JSON answer read back into the protobuf message; a name of another kind is refused before routing; the
  * managed infrastructure is UNIMPLEMENTED; a REST refusal keeps its code and text. */
+/* A protobuf writer for any field number: varint fields and length-delimited fields. */
+static size_t sf3_varint(uint8_t *b, size_t n, uint64_t v) {
+  do {
+    uint8_t byte = (uint8_t)(v & 0x7FU);
+    v >>= 7U;
+    b[n++] = (uint8_t)(byte | (v != 0U ? 0x80U : 0U));
+  } while (v != 0U);
+  return n;
+}
+
+static size_t sf3_fv(uint8_t *b, size_t n, uint32_t no, uint64_t v) {
+  n = sf3_varint(b, n, ((uint64_t)no << 3U) | 0U);
+  return sf3_varint(b, n, v);
+}
+
+static size_t sf3_fb(uint8_t *b, size_t n, uint32_t no, const void *data, size_t len) {
+  n = sf3_varint(b, n, ((uint64_t)no << 3U) | 2U);
+  n = sf3_varint(b, n, len);
+  if (len > 0U) memcpy(b + n, data, len);
+  return n + len;
+}
+
+static size_t sf3_fs(uint8_t *b, size_t n, uint32_t no, const char *s) { return sf3_fb(b, n, no, s, strlen(s)); }
+
+/* `{1: seconds, 2: nanos}` (a Timestamp or a Duration) as field `no`. */
+static size_t sf3_fsn(uint8_t *b, size_t n, uint32_t no, int64_t seconds, int32_t nanos) {
+  uint8_t m[32];
+  size_t mn = 0U;
+  if (seconds != 0) mn = sf3_fv(m, mn, 1U, (uint64_t)seconds);
+  if (nanos != 0) mn = sf3_fv(m, mn, 2U, (uint64_t)(int64_t)nanos);
+  return sf3_fb(b, n, no, m, mn);
+}
+
+#define SF3_T "type.googleapis.com/google.firestore.admin.v1."
+
+static bool sf3_pb_json_is(const char *type, const uint8_t *pb, size_t n, const char *want) {
+  femu_arena_t a;
+  femu_arena_init(&a, 1U << 16);
+  const char *got = femu_fs_admin_grpc_pb_to_json(type, femu_slice_from_bytes(pb, n), &a);
+  bool ok = want == NULL ? got == NULL : (got != NULL && strcmp(got, want) == 0);
+  if (!ok) fprintf(stderr, "pb_to_json %s: got %s, want %s\n", type, got ? got : "(null)", want ? want : "(null)");
+  femu_arena_destroy(&a);
+  return ok;
+}
+
+static bool sf3_json_pb_is(const char *type, const char *json, const uint8_t *want, size_t want_len) {
+  femu_arena_t a;
+  femu_arena_init(&a, 1U << 16);
+  femu_slice_t got;
+  bool ok = femu_fs_admin_grpc_json_to_pb(type, femu_slice_from_cstr(json), &a, &got) && got.len == want_len &&
+            (want_len == 0U || memcmp(got.ptr, want, want_len) == 0);
+  if (!ok) {
+    fprintf(stderr, "json_to_pb %s: got %zu bytes:", type, got.len);
+    for (size_t i = 0U; i < got.len; i++) fprintf(stderr, " %02x", got.ptr[i]);
+    fprintf(stderr, "\n");
+  }
+  femu_arena_destroy(&a);
+  return ok;
+}
+
+/* Reference `admin/grpc.rs` (`decode_request`, `encode_response`): the Admin messages read from protobuf into the
+ * REST core's proto3 JSON and written back. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin_codec(void) {
+  uint8_t pb[512], m[256], m2[128];
+  size_t n;
+  /* Every kind of field of a Database; the last occurrence of a field wins; an unknown enum number stays a number. */
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/x");
+  n = sf3_fs(pb, n, 1U, "projects/p/databases/d");
+  n = sf3_fv(pb, n, 10U, 1U);
+  n = sf3_fv(pb, n, 15U, 2U);
+  n = sf3_fsn(pb, n, 17U, 3600, 0);
+  n = sf3_fsn(pb, n, 18U, 1700000000, 5);
+  n = sf3_fv(pb, n, 22U, 7U);
+  n = sf3_fv(pb, n, 30U, 0U);
+  n = sf3_fs(pb, n, 99U, "e\"1");
+  n = sf3_fv(pb, n, 1000U, 9U); /* unknown: skipped */
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n,
+                       "{\"name\":\"projects/p/databases/d\",\"type\":\"FIRESTORE_NATIVE\",\"concurrencyMode\":"
+                       "\"PESSIMISTIC\",\"versionRetentionPeriod\":\"3600s\",\"earliestVersionTime\":"
+                       "\"2023-11-14T22:13:20.000000005Z\",\"deleteProtectionState\":7,\"freeTier\":false,"
+                       "\"etag\":\"e\\\"1\"}"));
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, 0U, "{}"));
+  /* Durations: fractions, signs, and the refused mixes. */
+  static const struct {
+    int64_t s;
+    int32_t ns;
+    const char *json; /* NULL: refused */
+  } k_durs[] = {
+      {0, 0, "\"0s\""},
+      {-5, -500000000, "\"-5.500000000s\""},
+      {0, -1, "\"-0.000000001s\""},
+      {1, 1, "\"1.000000001s\""},
+      {0, 999999999, "\"0.999999999s\""},
+      {1, -1, NULL},
+      {-1, 1, NULL},
+      {0, 1000000000, NULL},
+      {0, -1000000000, NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_durs) / sizeof(k_durs[0]); i++) {
+    char want[96];
+    n = sf3_fsn(pb, 0U, 17U, k_durs[i].s, k_durs[i].ns);
+    snprintf(want, sizeof(want), "{\"versionRetentionPeriod\":%s}", k_durs[i].json ? k_durs[i].json : "");
+    CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, k_durs[i].json ? want : NULL));
+  }
+  /* Timestamps: the shortest fraction; nanos outside [0, 1e9) refused. */
+  n = sf3_fsn(pb, 0U, 5U, -1, 500000000);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, "{\"createTime\":\"1969-12-31T23:59:59.500Z\"}"));
+  n = sf3_fsn(pb, 0U, 5U, 0, 0);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, "{\"createTime\":\"1970-01-01T00:00:00Z\"}"));
+  n = sf3_fsn(pb, 0U, 5U, 1, -1);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  n = sf3_fsn(pb, 0U, 5U, 1, 1000000000);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  /* A Timestamp whose seconds or nanos come length-delimited is refused, as is a malformed one. */
+  {
+    size_t mn = sf3_fs(m, 0U, 1U, "x");
+    n = sf3_fb(pb, 0U, 5U, m, mn);
+    CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+    mn = sf3_fs(m, 0U, 2U, "x");
+    n = sf3_fb(pb, 0U, 5U, m, mn);
+    CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+    m[0] = 0x08U;
+    m[1] = 0x80U; /* a truncated varint */
+    n = sf3_fb(pb, 0U, 5U, m, 2U);
+    CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+    n = sf3_fv(pb, 0U, 5U, 1U);
+    CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  }
+  /* Each kind refuses the other wire type. */
+  n = sf3_fv(pb, 0U, 1U, 1U);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  n = sf3_fs(pb, 0U, 10U, "x");
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  n = sf3_fs(pb, 0U, 30U, "x");
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, n, NULL));
+  n = sf3_fs(pb, 0U, 1U, "x"); /* an int32 (Status.code) */
+  CHECK(sf3_pb_json_is("type.googleapis.com/google.rpc.Status", pb, n, NULL));
+  n = sf3_fs(pb, 0U, 1U, "x"); /* an int64 (Progress) */
+  CHECK(sf3_pb_json_is(SF3_T "Progress", pb, n, NULL));
+  n = sf3_fv(pb, 0U, 3U, 1U); /* a message (Index.fields) */
+  CHECK(sf3_pb_json_is(SF3_T "Index", pb, n, NULL));
+  n = sf3_fv(pb, 0U, 2U, 1U); /* an Any (Operation.metadata) */
+  CHECK(sf3_pb_json_is("type.googleapis.com/google.longrunning.Operation", pb, n, NULL));
+  n = sf3_fb(pb, 0U, 2U, "", 0U);
+  CHECK(sf3_pb_json_is("type.googleapis.com/google.longrunning.Operation", pb, n, NULL));
+  /* A fixed-width wire type at a known field, and malformed input. */
+  pb[0] = (uint8_t)((1U << 3U) | 5U);
+  memset(pb + 1, 0, 4U);
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, 5U, NULL));
+  pb[0] = (uint8_t)((2U << 3U) | 5U); /* skipped at an unknown field */
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, 5U, "{}"));
+  pb[0] = 0x0AU;
+  pb[1] = 0x05U; /* a length past the end */
+  CHECK(sf3_pb_json_is(SF3_T "Database", pb, 2U, NULL));
+  CHECK(sf3_pb_json_is(SF3_T "Nothing", pb, 0U, NULL));
+  CHECK(sf3_pb_json_is(NULL, pb, 0U, NULL));
+  /* Int32 and int64 signs (a negative int32 is ten varint bytes); a string field keeps invalid escapes out. */
+  n = sf3_fv(pb, 0U, 1U, (uint64_t)(int64_t)-3);
+  n = sf3_fs(pb, n, 2U, "a\nb");
+  CHECK(sf3_pb_json_is("type.googleapis.com/google.rpc.Status", pb, n, "{\"code\":-3,\"message\":\"a\\u000ab\"}"));
+  n = sf3_fv(pb, 0U, 1U, (uint64_t)(int64_t)-1);
+  n = sf3_fv(pb, n, 2U, 12345678901ULL);
+  CHECK(sf3_pb_json_is(SF3_T "Progress", pb, n, "{\"estimatedWork\":\"-1\",\"completedWork\":\"12345678901\"}"));
+  /* Repeated fields: strings keep an empty element; messages nest. */
+  n = sf3_fs(pb, 0U, 2U, "a");
+  n = sf3_fs(pb, n, 2U, "");
+  n = sf3_fs(pb, n, 3U, "gs://b");
+  n = sf3_fs(pb, n, 2U, "c");
+  n = sf3_fsn(pb, n, 5U, 2, 0);
+  CHECK(sf3_pb_json_is(SF3_T "ExportDocumentsRequest", pb, n,
+                       "{\"collectionIds\":[\"a\",\"\",\"c\"],\"outputUriPrefix\":\"gs://b\",\"snapshotTime\":"
+                       "\"1970-01-01T00:00:02Z\"}"));
+  {
+    size_t vn = sf3_fv(m2, 0U, 1U, 3U);
+    vn = sf3_fb(m2, vn, 2U, "", 0U);
+    size_t fn = sf3_fs(m, 0U, 1U, "v");
+    fn = sf3_fb(m, fn, 4U, m2, vn);
+    n = sf3_fv(pb, 0U, 2U, 1U);
+    n = sf3_fb(pb, n, 3U, m, fn);
+    fn = sf3_fs(m, 0U, 1U, "a");
+    fn = sf3_fv(m, fn, 2U, 2U);
+    n = sf3_fb(pb, n, 3U, m, fn);
+    n = sf3_fv(pb, n, 7U, 1U);
+    CHECK(sf3_pb_json_is(SF3_T "Index", pb, n,
+                         "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"v\",\"vectorConfig\":{"
+                         "\"dimension\":3,\"flat\":{}}},{\"fieldPath\":\"a\",\"order\":\"DESCENDING\"}],"
+                         "\"multikey\":true}"));
+  }
+
+  /* JSON -> protobuf. */
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d");
+  n = sf3_fv(pb, n, 10U, 2U);
+  n = sf3_fv(pb, n, 15U, 2U);
+  n = sf3_fsn(pb, n, 17U, -1, -500000000);
+  n = sf3_fsn(pb, n, 18U, -1, 500000000);
+  n = sf3_fv(pb, n, 30U, 0U);
+  CHECK(sf3_json_pb_is(SF3_T "Database",
+                       "{\"name\":\"projects/p/databases/d\",\"uid\":\"\",\"type\":\"DATASTORE_MODE\","
+                       "\"concurrencyMode\":2,\"versionRetentionPeriod\":\"-1.5s\",\"earliestVersionTime\":"
+                       "\"1969-12-31T23:59:59.5Z\",\"appEngineIntegrationMode\":\"BOGUS\",\"keyPrefix\":7,"
+                       "\"pointInTimeRecoveryEnablement\":-1,\"databaseEdition\":true,\"freeTier\":false,"
+                       "\"realtimeUpdatesMode\":\"REALTIME_UPDATES_MODE_UNSPECIFIED\",\"etag\":null}",
+                       pb, n));
+  static const struct {
+    const char *json;
+    int64_t s;
+    int32_t ns;
+    bool written;
+  } k_durj[] = {
+      {"\"1.000000001s\"", 1, 1, true}, {"\"0.5s\"", 0, 500000000, true}, {"\"12s\"", 12, 0, true},
+      {"\"-0.25s\"", 0, -250000000, true}, {"\"0s\"", 0, 0, true},      {"\"1.s\"", 0, 0, false},
+      {"\"s\"", 0, 0, false},           {"\"1\"", 0, 0, false},         {"\"1.5\"", 0, 0, false},
+      {"\"1.5ss\"", 0, 0, false},       {"\"1.0000000001s\"", 0, 0, false}, {"\"-s\"", 0, 0, false},
+      {"\"1234567890123s\"", 0, 0, false}, {"\"x1s\"", 0, 0, false},   {"15", 0, 0, false},
+  };
+  for (size_t i = 0U; i < sizeof(k_durj) / sizeof(k_durj[0]); i++) {
+    char json[96];
+    snprintf(json, sizeof(json), "{\"versionRetentionPeriod\":%s}", k_durj[i].json);
+    n = k_durj[i].written ? sf3_fsn(pb, 0U, 17U, k_durj[i].s, k_durj[i].ns) : 0U;
+    CHECK(sf3_json_pb_is(SF3_T "Database", json, pb, n));
+  }
+  /* A timestamp that does not parse is left out. */
+  CHECK(sf3_json_pb_is(SF3_T "Database", "{\"createTime\":\"yesterday\",\"updateTime\":5}", pb, 0U));
+  /* Int64 as a string or a number; anything else left out. */
+  n = sf3_fv(pb, 0U, 1U, 123U);
+  n = sf3_fv(pb, n, 2U, 7U);
+  CHECK(sf3_json_pb_is(SF3_T "Progress", "{\"estimatedWork\":\"123\",\"completedWork\":7}", pb, n));
+  n = sf3_fv(pb, 0U, 1U, (uint64_t)(int64_t)-9223372036854775807LL);
+  CHECK(sf3_json_pb_is(SF3_T "Progress", "{\"estimatedWork\":\"-9223372036854775807\"}", pb, n));
+  CHECK(sf3_json_pb_is(SF3_T "Progress", "{\"estimatedWork\":\"12x\",\"completedWork\":\"\"}", pb, 0U));
+  CHECK(sf3_json_pb_is(SF3_T "Progress", "{\"estimatedWork\":\"123456789012345678901\"}", pb, 0U));
+  CHECK(sf3_json_pb_is(SF3_T "Progress", "{\"estimatedWork\":\"0\",\"completedWork\":true}", pb, 0U));
+  /* Int32, bool (written only when true unless optional), enum numbers in range. */
+  n = sf3_fv(pb, 0U, 2U, 3U);
+  n = sf3_fv(pb, n, 7U, 1U);
+  n = sf3_fv(pb, n, 8U, 5U);
+  CHECK(sf3_json_pb_is(SF3_T "Index",
+                       "{\"queryScope\":3,\"multikey\":true,\"shardCount\":5,\"unique\":false,\"density\":0,"
+                       "\"apiScope\":2147483648}",
+                       pb, n));
+  CHECK(sf3_json_pb_is(SF3_T "Index", "{\"shardCount\":0,\"multikey\":\"yes\",\"queryScope\":\"\"}", pb, 0U));
+  /* Repeated: an empty string stays; a non-array is skipped. Nested messages and an Any by its @type. */
+  n = sf3_fs(pb, 0U, 2U, "a");
+  n = sf3_fb(pb, n, 2U, "", 0U);
+  CHECK(sf3_json_pb_is(SF3_T "ExportDocumentsRequest",
+                       "{\"collectionIds\":[\"a\",\"\",7],\"namespaceIds\":\"x\"}", pb, n));
+  {
+    size_t an = sf3_fs(m2, 0U, 3U, "projects/p/databases/d/collectionGroups/g/indexes/i");
+    an = sf3_fv(m2, an, 4U, 2U);
+    size_t mn = sf3_fs(m, 0U, 1U, SF3_T "IndexOperationMetadata");
+    mn = sf3_fb(m, mn, 2U, m2, an);
+    n = sf3_fs(pb, 0U, 1U, "op");
+    n = sf3_fb(pb, n, 2U, m, mn);
+    n = sf3_fv(pb, n, 3U, 1U);
+    size_t en = sf3_fv(m2, 0U, 1U, 5U);
+    en = sf3_fs(m2, en, 2U, "gone");
+    n = sf3_fb(pb, n, 4U, m2, en);
+    CHECK(sf3_json_pb_is("type.googleapis.com/google.longrunning.Operation",
+                         "{\"name\":\"op\",\"metadata\":{\"@type\":\"" SF3_T
+                         "IndexOperationMetadata\",\"index\":\"projects/p/databases/d/collectionGroups/g/indexes/i\","
+                         "\"state\":\"PROCESSING\"},\"done\":true,\"error\":{\"code\":5,\"message\":\"gone\"},"
+                         "\"response\":{\"@type\":\"type.googleapis.com/Unknown\"}}",
+                         pb, n));
+    n = sf3_fs(pb, 0U, 1U, "op");
+    mn = sf3_fs(m, 0U, 1U, SF3_T "CreateDatabaseMetadata");
+    mn = sf3_fb(m, mn, 2U, "", 0U);
+    n = sf3_fb(pb, n, 2U, m, mn);
+    CHECK(sf3_json_pb_is("type.googleapis.com/google.longrunning.Operation",
+                         "{\"name\":\"op\",\"metadata\":{\"@type\":\"" SF3_T
+                         "CreateDatabaseMetadata\"},\"response\":{\"@type\":7},\"error\":[]}",
+                         pb, n));
+  }
+  {
+    femu_arena_t a;
+    femu_arena_init(&a, 1U << 12);
+    femu_slice_t out;
+    CHECK(!femu_fs_admin_grpc_json_to_pb(SF3_T "Database", femu_slice_from_cstr("[]"), &a, &out));
+    CHECK(!femu_fs_admin_grpc_json_to_pb(SF3_T "Database", femu_slice_from_cstr("{"), &a, &out));
+    CHECK(!femu_fs_admin_grpc_json_to_pb(SF3_T "Nothing", femu_slice_from_cstr("{}"), &a, &out));
+    femu_arena_destroy(&a);
+  }
+}
+
+/* The REST request a gRPC Admin request becomes (reference `admin/grpc.rs` `rest_request`). */
+static bool sf3_rest_is(const char *service, const char *rpc, const uint8_t *pb, size_t n, uint32_t want_status,
+                        const char *want_method, const char *want_path, const char *want_query, const char *want_body) {
+  char path[160];
+  snprintf(path, sizeof(path), "/%s/%s", service, rpc);
+  femu_arena_t a;
+  femu_arena_init(&a, 1U << 16);
+  uint32_t st = 99U;
+  const char *msg = NULL, *method = NULL, *p = NULL, *q = NULL, *b = NULL;
+  bool ok = femu_fs_admin_grpc_rest_request(femu_slice_from_cstr(path), femu_slice_from_bytes(pb, n), &a, &st, &msg,
+                                            &method, &p, &q, &b) &&
+            st == want_status;
+  if (ok && want_status == 0U) {
+    ok = strcmp(method, want_method) == 0 && strcmp(p, want_path) == 0 && strcmp(q, want_query) == 0 &&
+         strcmp(b, want_body) == 0;
+  } else if (ok && want_path != NULL) {
+    ok = msg != NULL && strcmp(msg, want_path) == 0; /* the refusal's text */
+  }
+  if (!ok) {
+    fprintf(stderr, "rest %s: %u %s | %s %s ? %s | %s\n", rpc, st, msg ? msg : "", method ? method : "",
+            p ? p : "", q ? q : "", b ? b : "");
+  }
+  femu_arena_destroy(&a);
+  return ok;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin_requests(void) {
+  uint8_t pb[512], m[256];
+  size_t n, mn;
+#define SF3_GROUP "projects/p/databases/d/collectionGroups/g"
+  /* The list query: each character outside the unreserved set percent-encoded, pageSize always for ListIndexes. */
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fs(pb, n, 2U, "a b&c=d/\xC3\xA9~-_.Z9%+");
+  n = sf3_fs(pb, n, 4U, "t");
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListIndexes", pb, n, 0U, "GET", "/v1/" SF3_GROUP "/indexes",
+                    "filter=a%20b%26c%3Dd%2F%C3%A9~-_.Z9%25%2B&pageToken=t&pageSize=0", ""));
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fv(pb, n, 3U, 25U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListIndexes", pb, n, 0U, "GET", "/v1/" SF3_GROUP "/indexes", "pageSize=25", ""));
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fv(pb, n, 3U, (uint64_t)(int64_t)-2);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListIndexes", pb, n, 0U, "GET", "/v1/" SF3_GROUP "/indexes", "pageSize=-2", ""));
+  /* ListFields and ListOperations send no page size (as the reference); ListOperations takes its name from field 4. */
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fs(pb, n, 2U, "indexConfig.usesAncestorConfig:false");
+  n = sf3_fv(pb, n, 3U, 5U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListFields", pb, n, 0U, "GET", "/v1/" SF3_GROUP "/fields",
+                    "filter=indexConfig.usesAncestorConfig%3Afalse", ""));
+  n = sf3_fs(pb, 0U, 4U, "projects/p/databases/d");
+  n = sf3_fs(pb, n, 1U, "f");
+  n = sf3_fv(pb, n, 2U, 3U);
+  n = sf3_fs(pb, n, 3U, "tok");
+  CHECK(sf3_rest_is(SF3_LRO, "ListOperations", pb, n, 0U, "GET", "/v1/projects/p/databases/d/operations",
+                    "filter=f&pageToken=tok", ""));
+  /* ListDatabases: showDeleted only when true. */
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fv(pb, n, 4U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListDatabases", pb, n, 0U, "GET", "/v1/projects/p/databases", "showDeleted=true", ""));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fv(pb, n, 4U, 0U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListDatabases", pb, n, 0U, "GET", "/v1/projects/p/databases", "", ""));
+  /* UpdateDatabase: the name inside the database, the mask camel-cased. */
+  mn = sf3_fs(m, 0U, 1U, "projects/p/databases/d");
+  mn = sf3_fv(m, mn, 22U, 2U);
+  n = sf3_fb(pb, 0U, 1U, m, mn);
+  {
+    uint8_t mask[96];
+    size_t kn = sf3_fs(mask, 0U, 1U, "delete_protection_state");
+    kn = sf3_fs(mask, kn, 1U, "point_in_time_recovery_enablement_");
+    kn = sf3_fs(mask, kn, 1U, "a_1b");
+    n = sf3_fb(pb, n, 2U, mask, kn);
+    CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, n, 0U, "PATCH", "/v1/projects/p/databases/d",
+                      "updateMask=deleteProtectionState%2CpointInTimeRecoveryEnablement%2Ca1b",
+                      "{\"name\":\"projects/p/databases/d\",\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}"));
+    /* A mask path given as a varint, or not UTF-8, is malformed. */
+    n = sf3_fb(pb, 0U, 1U, m, mn);
+    kn = sf3_fv(mask, 0U, 1U, 1U);
+    n = sf3_fb(pb, n, 2U, mask, kn);
+    CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+    n = sf3_fb(pb, 0U, 1U, m, mn);
+    kn = sf3_fs(mask, 0U, 1U, "\xFF");
+    n = sf3_fb(pb, n, 2U, mask, kn);
+    CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+    n = sf3_fb(pb, 0U, 1U, m, mn);
+    n = sf3_fv(pb, n, 2U, 1U);
+    CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  }
+  /* The holder of the name given as a varint, or malformed, is refused; an absent holder is no name. */
+  n = sf3_fv(pb, 0U, 1U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  pb[0] = 0x0AU;
+  pb[1] = 0x02U;
+  pb[2] = 0x0AU;
+  pb[3] = 0x05U;
+  CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, 4U, 3U, NULL, "Malformed request", NULL, NULL));
+  CHECK(sf3_rest_is(SF3_ADMIN, "UpdateDatabase", pb, 0U, 3U, NULL, "\"\" is not a valid database name.", NULL, NULL));
+  /* UpdateField: the name inside the field. */
+  mn = sf3_fs(m, 0U, 1U, SF3_GROUP "/fields/ttl");
+  n = sf3_fb(pb, 0U, 1U, m, mn);
+  CHECK(sf3_rest_is(SF3_ADMIN, "UpdateField", pb, n, 0U, "PATCH", "/v1/" SF3_GROUP "/fields/ttl", "",
+                    "{\"name\":\"" SF3_GROUP "/fields/ttl\"}"));
+  /* CreateDatabase, DeleteDatabase, CancelOperation and the request bodies. */
+  mn = sf3_fv(m, 0U, 10U, 1U);
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fb(pb, n, 2U, m, mn);
+  n = sf3_fs(pb, n, 3U, "new-db");
+  CHECK(sf3_rest_is(SF3_ADMIN, "CreateDatabase", pb, n, 0U, "POST", "/v1/projects/p/databases", "databaseId=new-db",
+                    "{\"type\":\"FIRESTORE_NATIVE\"}"));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  CHECK(sf3_rest_is(SF3_ADMIN, "CreateDatabase", pb, n, 0U, "POST", "/v1/projects/p/databases", "", "{}"));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fv(pb, n, 2U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "CreateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fv(pb, n, 3U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "CreateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fs(pb, n, 3U, "\xC3");
+  CHECK(sf3_rest_is(SF3_ADMIN, "CreateDatabase", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d");
+  n = sf3_fs(pb, n, 3U, "\"e\"");
+  CHECK(sf3_rest_is(SF3_ADMIN, "DeleteDatabase", pb, n, 0U, "DELETE", "/v1/projects/p/databases/d", "etag=%22e%22", ""));
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d/operations/o1");
+  CHECK(sf3_rest_is(SF3_LRO, "CancelOperation", pb, n, 0U, "POST", "/v1/projects/p/databases/d/operations/o1:cancel", "",
+                    "{}"));
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d");
+  n = sf3_fs(pb, n, 2U, "c1");
+  n = sf3_fs(pb, n, 3U, "gs://b/p");
+  CHECK(sf3_rest_is(SF3_ADMIN, "ExportDocuments", pb, n, 0U, "POST", "/v1/projects/p/databases/d:exportDocuments", "",
+                    "{\"collectionIds\":[\"c1\"],\"outputUriPrefix\":\"gs://b/p\"}"));
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d");
+  n = sf3_fs(pb, n, 3U, "gs://b/p");
+  CHECK(sf3_rest_is(SF3_ADMIN, "ImportDocuments", pb, n, 0U, "POST", "/v1/projects/p/databases/d:importDocuments", "",
+                    "{\"inputUriPrefix\":\"gs://b/p\"}"));
+  n = sf3_fs(pb, 0U, 1U, "projects/p/databases/d");
+  n = sf3_fv(pb, n, 2U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "BulkDeleteDocuments", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  /* The query's wire types. */
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fv(pb, n, 2U, 1U);
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListIndexes", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  n = sf3_fs(pb, 0U, 1U, SF3_GROUP);
+  n = sf3_fs(pb, n, 3U, "5");
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListIndexes", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  n = sf3_fs(pb, 0U, 1U, "projects/p");
+  n = sf3_fs(pb, n, 4U, "x");
+  CHECK(sf3_rest_is(SF3_ADMIN, "ListDatabases", pb, n, 3U, NULL, "Malformed request", NULL, NULL));
+  /* Ids: control characters (C0, DEL, C1) refused; other characters kept, routing characters encoded. */
+  static const struct {
+    const char *name;
+    const char *path; /* NULL: refused */
+  } k_ids[] = {
+      {"projects/p/databases/a b", "/v1/projects/p/databases/a%20b"},
+      {"projects/p/databases/a%2Fb", "/v1/projects/p/databases/a%252Fb"},
+      {"projects/p/databases/a?b#c:d\\e", "/v1/projects/p/databases/a%3Fb%23c%3Ad%5Ce"},
+      {"projects/p/databases/\xC2\xA0\x7E\xC3\xA9", "/v1/projects/p/databases/\xC2\xA0~\xC3\xA9"},
+      {"projects/p/databases/a\x1F", NULL},
+      {"projects/p/databases/a\x7F", NULL},
+      {"projects/p/databases/a\xC2\x80", NULL},
+      {"projects/p/databases/a\xC2\x9F", NULL},
+      {"projects/p/databases/\x20", "/v1/projects/p/databases/%20"},
+      {"projects/p/databases/", NULL},
+      {"projects//databases/d", NULL},
+      {"projects/p/databases/d/x", NULL},
+      {"projects/p/database/d", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_ids) / sizeof(k_ids[0]); i++) {
+    char want[160];
+    n = sf3_fs(pb, 0U, 1U, k_ids[i].name);
+    if (k_ids[i].path != NULL) {
+      CHECK(sf3_rest_is(SF3_ADMIN, "GetDatabase", pb, n, 0U, "GET", k_ids[i].path, "", ""));
+    } else {
+      femu_arena_t a;
+      femu_arena_init(&a, 1U << 12);
+      uint32_t st = 0U;
+      const char *msg = NULL, *mt, *pp, *qq, *bb;
+      CHECK(femu_fs_admin_grpc_rest_request(femu_slice_from_cstr("/" SF3_ADMIN "/GetDatabase"),
+                                            femu_slice_from_bytes(pb, n), &a, &st, &msg, &mt, &pp, &qq, &bb));
+      snprintf(want, sizeof(want), " is not a valid database name.");
+      CHECK(st == 3U && msg != NULL && strstr(msg, want) != NULL && mt == NULL);
+      femu_arena_destroy(&a);
+    }
+  }
+  /* Another service, a malformed path, an unknown method. */
+  {
+    femu_arena_t a;
+    femu_arena_init(&a, 1U << 12);
+    uint32_t st = 0U;
+    const char *msg = NULL, *mt, *pp, *qq, *bb;
+    CHECK(!femu_fs_admin_grpc_rest_request(femu_slice_from_cstr("/google.firestore.v1.Firestore/GetDocument"),
+                                           femu_slice_from_bytes(pb, 0U), &a, &st, &msg, &mt, &pp, &qq, &bb));
+    CHECK(!femu_fs_admin_grpc_rest_request(femu_slice_from_cstr("x"), femu_slice_from_bytes(pb, 0U), &a, &st, &msg, &mt,
+                                           &pp, &qq, &bb));
+    CHECK(!femu_fs_admin_grpc_rest_request(femu_slice_from_cstr("/" SF3_ADMIN), femu_slice_from_bytes(pb, 0U), &a, &st,
+                                           &msg, &mt, &pp, &qq, &bb));
+    CHECK(femu_fs_admin_grpc_rest_request(femu_slice_from_cstr("/" SF3_LRO "/WaitOperation"),
+                                          femu_slice_from_bytes(pb, 0U), &a, &st, &msg, &mt, &pp, &qq, &bb));
+    CHECK(st == 12U && strcmp(msg, "Method not implemented") == 0 && mt == NULL);
+    femu_arena_destroy(&a);
+  }
+#undef SF3_GROUP
+}
+
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   sf_ctx_t c;
   sf_open(&c, FEMU_PROFILE_STRICT);
@@ -1176,6 +1664,25 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
     if (st != k_rows[i].emulator) fprintf(stderr, "decode row %zu (emulator): %u\n", i, st);
     CHECK(st == k_rows[i].emulator);
     if (st == 400U) CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, "Invalid argument") == 0);
+    sf_close(&c);
+  }
+  /* A listing's page token holds the document name past the explicit order: the next page continues under both
+   * profiles (production pages a listing ordered by a field). */
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf3_seed_numbers(&c);
+    char tok[512], q[640];
+    for (int desc = 0; desc <= 1; desc++) {
+      const char *order = desc ? "orderBy=n%20desc" : "orderBy=n";
+      snprintf(q, sizeof(q), "%s&pageSize=2", order);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF3_DBS "/(default)/documents/qn", q, "owner", "", &rb) == 200U);
+      CHECK(sf2_json_str(rb, NULL, "nextPageToken", &c.arena, tok, sizeof(tok)));
+      snprintf(q, sizeof(q), "%s&pageSize=2&pageToken=%s", order, tok);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF3_DBS "/(default)/documents/qn", q, "owner", "", &rb) == 200U);
+      CHECK(strstr((const char *)rb.ptr, desc ? "qn/d3\"" : "qn/d2\"") != NULL);
+      CHECK(strstr((const char *)rb.ptr, desc ? "qn/d5\"" : "qn/d0\"") == NULL);
+    }
     sf_close(&c);
   }
   /* The duplicate alias, named or implied (`field_1`). */

@@ -117,6 +117,27 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
                         size_t *out_framed_len,
                         bool *out_mutated);
 
+/* The REST request (`out_method`, `out_path`, `out_query`, `out_body`, NUL-terminated in `arena`) that
+ * `femu_fs_admin_grpc` makes of the gRPC Admin request `pb` to method `path`. `false` for another service;
+ * `*out_status` is `FEMU_GRPC_OK` (0) for a request it would make, else the refusal (`out_message`). */
+bool femu_fs_admin_grpc_rest_request(femu_slice_t path,
+                                     femu_slice_t pb,
+                                     femu_arena_t *arena,
+                                     uint32_t *out_status,
+                                     const char **out_message,
+                                     const char **out_method,
+                                     const char **out_path,
+                                     const char **out_query,
+                                     const char **out_body);
+
+/* The proto3 JSON of the Admin message `type_url` (`type.googleapis.com/...`, an `Any` payload, a request body or a
+ * list answer) encoded as `pb`, NUL-terminated in `arena`; NULL when the type is unknown or `pb` does not decode. */
+const char *femu_fs_admin_grpc_pb_to_json(const char *type_url, femu_slice_t pb, femu_arena_t *arena);
+
+/* The protobuf of the Admin message `type_url` from its JSON `json` (in `arena`); `false` when the type is
+ * unknown or the JSON does not parse as an object. */
+bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu_arena_t *arena, femu_slice_t *out_pb);
+
 /* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured
  * indexes of `database` in every project (reference `control.rs` `parse_indexes_with_notes`, emulator checks: the
  * shape the reference refuses under either profile). `false` with `err` set. A later load for the same database

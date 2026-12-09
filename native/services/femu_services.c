@@ -9054,6 +9054,18 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     page_query.start_at.before = false;
     page_query.start_at.values = after_values.u.array_val.items;
     page_query.start_at.value_count = after_values.u.array_val.count;
+    /* The token's values include the document name: state the implied `__name__` order (in the last order's
+     * direction) explicitly, since the strict profile positions a cursor against the explicit order only. */
+    if (page_query.start_at.value_count > sq.order_count) {
+      femu_query_order_t *ords =
+          (femu_query_order_t *)femu_arena_alloc(arena, (sq.order_count + 1U) * sizeof(femu_query_order_t));
+      if (ords == NULL) return FEMU_SVC_ERR_OOM;
+      for (size_t i = 0U; i < sq.order_count; i++) ords[i] = sq.order_by[i];
+      ords[sq.order_count].field_path = femu_slice_from_cstr("__name__");
+      ords[sq.order_count].descending = sq.order_count > 0U && sq.order_by[sq.order_count - 1U].descending;
+      page_query.order_by = ords;
+      page_query.order_count = sq.order_count + 1U;
+    }
   }
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;

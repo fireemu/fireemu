@@ -986,20 +986,27 @@ static bool ga_refuse(uint32_t code, const char *message, uint32_t *out_status, 
   return true;
 }
 
-bool femu_fs_admin_grpc(femu_services_t *svc,
-                        femu_slice_t path,
-                        femu_slice_t authorization,
-                        femu_slice_t pb,
-                        femu_i128_t now,
-                        femu_arena_t *arena,
-                        uint32_t *out_status,
-                        const char **out_message,
-                        uint8_t **out_framed,
-                        size_t *out_framed_len,
-                        bool *out_mutated) {
-  *out_framed = NULL;
-  *out_framed_len = 0U;
-  if (out_mutated != NULL) *out_mutated = false;
+/* The REST request of one gRPC Admin request. */
+typedef struct {
+  const ga_method_t *m;
+  ga_buf_t path, query, body;
+} ga_request_t;
+
+static void ga_request_free(ga_request_t *r) {
+  ga_free(&r->path);
+  ga_free(&r->query);
+  ga_free(&r->body);
+}
+
+/* `r` from the request `pb` to `path`: `false` for another service; else `*out_status` 0 with `r` filled, or the
+ * refusal. */
+static bool ga_request(femu_slice_t path,
+                       femu_slice_t pb,
+                       femu_arena_t *arena,
+                       ga_request_t *r,
+                       uint32_t *out_status,
+                       const char **out_message) {
+  memset(r, 0, sizeof(*r));
   if (path.len < 2U || path.ptr[0] != '/') return false;
   const uint8_t *slash = memchr(path.ptr + 1U, '/', path.len - 1U);
   if (slash == NULL) return false;
@@ -1034,35 +1041,130 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
   }
   if (present) name = w.bytes;
 
-  ga_buf_t rest_path = {0}, err = {0}, query = {0}, body = {0};
-  bool ok = false;
+  r->m = m;
+  ga_buf_t err = {0};
   uint32_t code = FEMU_GRPC_INVALID_ARGUMENT;
   const char *message = "Malformed request";
-  if (!ga_resource_path(name, m->resource, &rest_path, &err)) {
+  bool ok = false;
+  if (!ga_resource_path(name, m->resource, &r->path, &err)) {
     message = ga_arena_text(arena, err.p, err.len);
-    goto done;
+    goto refused;
   }
-  ga_puts(&rest_path, m->suffix);
-  if (!ga_query(m, pb, &query)) goto done;
+  ga_puts(&r->path, m->suffix);
+  if (!ga_query(m, pb, &r->query)) goto refused;
   if (m->body == GA_BODY_FIELD) {
-    if (!ga_last(pb, m->body_field, &w, &present) || (present && w.wt != 2U)) goto done;
-    if (!ga_decode(m->body_msg, present ? w.bytes : femu_slice_from_bytes(NULL, 0U), &body, 0U)) goto done;
+    if (!ga_last(pb, m->body_field, &w, &present) || (present && w.wt != 2U)) goto refused;
+    if (!ga_decode(m->body_msg, present ? w.bytes : femu_slice_from_bytes(NULL, 0U), &r->body, 0U)) goto refused;
   } else if (m->body == GA_BODY_REST) {
-    if (!ga_decode(m->body_msg, pb, &body, 0U)) goto done;
+    if (!ga_decode(m->body_msg, pb, &r->body, 0U)) goto refused;
   } else if (m->body == GA_BODY_EMPTY) {
-    ga_puts(&body, "{}");
+    ga_puts(&r->body, "{}");
   }
-  if (rest_path.oom || query.oom || body.oom) {
+  if (r->path.oom || r->query.oom || r->body.oom) {
     code = FEMU_GRPC_INTERNAL;
     message = "Out of memory";
-    goto done;
+    goto refused;
   }
+  code = FEMU_GRPC_OK;
+  message = "";
+  ok = true;
+refused:
+  ga_free(&err);
+  if (!ok) ga_request_free(r);
+  return ga_refuse(code, message, out_status, out_message);
+}
 
+bool femu_fs_admin_grpc_rest_request(femu_slice_t path,
+                                     femu_slice_t pb,
+                                     femu_arena_t *arena,
+                                     uint32_t *out_status,
+                                     const char **out_message,
+                                     const char **out_method,
+                                     const char **out_path,
+                                     const char **out_query,
+                                     const char **out_body) {
+  ga_request_t r;
+  *out_method = *out_path = *out_query = *out_body = NULL;
+  if (!ga_request(path, pb, arena, &r, out_status, out_message)) return false;
+  if (*out_status == FEMU_GRPC_OK) {
+    *out_method = r.m->http;
+    *out_path = ga_arena_text(arena, r.path.p, r.path.len);
+    *out_query = ga_arena_text(arena, r.query.p, r.query.len);
+    *out_body = ga_arena_text(arena, r.body.p, r.body.len);
+  }
+  ga_request_free(&r);
+  return true;
+}
+
+/* Every message by its type URL: the `Any` payloads, the request bodies and the answers. */
+static const ga_msg_t *ga_msg_of(const char *type_url) {
+  static const ga_msg_t *const k_more[] = {&k_ga_export_req,     &k_ga_import_req,    &k_ga_bulk_delete_req,
+                                           &k_ga_list_databases, &k_ga_list_indexes,  &k_ga_list_fields,
+                                           &k_ga_list_operations, &k_ga_operation,    &k_ga_status,
+                                           &k_ga_progress,       &k_ga_index_field,   &k_ga_ttl_config};
+  if (type_url == NULL) return NULL;
+  for (size_t i = 0U; i < GA_N(k_ga_any_types); i++) {
+    if (strcmp(type_url, k_ga_any_types[i]->type_url) == 0) return k_ga_any_types[i];
+  }
+  for (size_t i = 0U; i < GA_N(k_more); i++) {
+    if (strcmp(type_url, k_more[i]->type_url) == 0) return k_more[i];
+  }
+  return NULL;
+}
+
+const char *femu_fs_admin_grpc_pb_to_json(const char *type_url, femu_slice_t pb, femu_arena_t *arena) {
+  const ga_msg_t *m = ga_msg_of(type_url);
+  if (m == NULL) return NULL;
+  ga_buf_t out = {0};
+  const char *json = ga_decode(m, pb, &out, 0U) ? ga_arena_text(arena, out.p, out.len) : NULL;
+  ga_free(&out);
+  return json;
+}
+
+bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu_arena_t *arena, femu_slice_t *out_pb) {
+  const ga_msg_t *m = ga_msg_of(type_url);
+  femu_json_val_t root;
+  *out_pb = femu_slice_from_bytes(NULL, 0U);
+  if (m == NULL || femu_json_parse(json, arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) return false;
+  ga_buf_t out = {0};
+  bool ok = ga_encode(m, &root, &out, 0U);
+  if (ok) {
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, out.len + 1U);
+    ok = copy != NULL;
+    if (ok) {
+      if (out.len > 0U) memcpy(copy, out.p, out.len);
+      *out_pb = femu_slice_from_bytes(copy, out.len);
+    }
+  }
+  ga_free(&out);
+  return ok;
+}
+
+bool femu_fs_admin_grpc(femu_services_t *svc,
+                        femu_slice_t path,
+                        femu_slice_t authorization,
+                        femu_slice_t pb,
+                        femu_i128_t now,
+                        femu_arena_t *arena,
+                        uint32_t *out_status,
+                        const char **out_message,
+                        uint8_t **out_framed,
+                        size_t *out_framed_len,
+                        bool *out_mutated) {
+  *out_framed = NULL;
+  *out_framed_len = 0U;
+  if (out_mutated != NULL) *out_mutated = false;
+  ga_request_t r;
+  if (!ga_request(path, pb, arena, &r, out_status, out_message)) return false;
+  if (*out_status != FEMU_GRPC_OK) return true;
+  const ga_method_t *m = r.m;
+  uint32_t code = FEMU_GRPC_INTERNAL;
+  const char *message = "Admin request failed";
   uint16_t status = 500U;
   femu_slice_t answer = femu_slice_from_bytes(NULL, 0U);
   bool mutated = false;
-  if (!femu_fs_admin_http1(svc, femu_slice_from_cstr(m->http), femu_slice_from_bytes(rest_path.p, rest_path.len),
-                           femu_slice_from_bytes(query.p, query.len), femu_slice_from_bytes(body.p, body.len),
+  if (!femu_fs_admin_http1(svc, femu_slice_from_cstr(m->http), femu_slice_from_bytes(r.path.p, r.path.len),
+                           femu_slice_from_bytes(r.query.p, r.query.len), femu_slice_from_bytes(r.body.p, r.body.len),
                            authorization, now, arena, &status, &answer, &mutated)) {
     code = FEMU_GRPC_UNIMPLEMENTED;
     message = "Method not implemented";
@@ -1107,13 +1209,8 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
   *out_framed_len = framed.len;
   code = FEMU_GRPC_OK;
   message = "";
-  ok = true;
 done:
-  (void)ok;
-  ga_free(&rest_path);
-  ga_free(&err);
-  ga_free(&query);
-  ga_free(&body);
+  ga_request_free(&r);
   return ga_refuse(code, message, out_status, out_message);
 }
 
