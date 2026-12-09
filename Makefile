@@ -22,7 +22,7 @@ SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/gener
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 
-.PHONY: all build test test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+.PHONY: all build test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
 SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -59,16 +59,31 @@ build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) -o build/femu_cli
 
+# Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
+# worker); test-serial runs them all in one process, in order.
 test: build/test_main build/femu_cli
+	sh scripts/run-suites.sh ./build/test_main
+
+test-serial: build/test_main build/femu_cli
 	./build/test_main
 
-build/test_main_asan: $(LIB_SRCS) test/test_main.c $(wildcard test/*.inc)
+# The sanitizer build is incremental too, under its own object tree.
+SAN_OBJ_ROOT := build/obj/asan-$(notdir $(firstword $(SAN_CC)))
+SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c)
+
+$(SAN_OBJ_ROOT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(SAN_OBJS:.o=.d)
+
+build/test_main_asan: $(SAN_OBJS)
 	@mkdir -p build
-	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main_asan
+	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) -o build/test_main_asan
 
 # The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
 test-asan: build/test_main_asan build/femu_cli
-	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/test_main_asan
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 
 # Runs the whole suite and fails if anything allocated is never freed (macOS: leaks --atExit; elsewhere LSan).
 test-leaks: build/test_main build/test_main_asan build/femu_cli

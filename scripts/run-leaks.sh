@@ -6,25 +6,9 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-log="${TMPDIR:-/tmp}/femu-leaks.$$.log"
-trap 'rm -f "$log"' EXIT
-
 if command -v leaks >/dev/null 2>&1 && [ "$(uname -s)" = Darwin ]; then
-  # スタックを残すとリーク箇所の関数名が出る。テスト自体の失敗も検出できるよう、出力全体を確かめる。
-  status=0
-  MallocStackLogging=1 leaks --atExit -- ./build/test_main >"$log" 2>&1 || status=$?
-  if ! grep -q "All unit, live loopback E2E" "$log"; then
-    tail -n 40 "$log"
-    echo "run-leaks: テストスイートが完走しなかった（終了コード${status}）" >&2
-    exit 1
-  fi
-  if grep -qE "^Process [0-9]+: 0 leaks for 0 total leaked bytes" "$log"; then
-    echo "run-leaks: リークなし（leaks --atExit）"
-    exit 0
-  fi
-  grep -E "leaks for|ROOT LEAK|STACK OF" "$log" | head -n 60
-  echo "run-leaks: リークがある" >&2
-  exit 1
+  # グループごとに`leaks --atExit`の下で同時に流す（スタックを残すのでリーク箇所の関数名が出る）。
+  exec sh scripts/run-suites.sh ./build/test_main --leaks
 else
-  ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/test_main_asan
+  ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 fi
