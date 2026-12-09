@@ -12,7 +12,10 @@
   X(test_compat_infra_config_json)              \
   X(test_compat_infra_config_toml)              \
   X(test_compat_infra_config_refusals)          \
+  X(test_compat_infra_config_sections)          \
+  X(test_compat_infra_toml_edges)               \
   X(test_compat_infra_server_profile)           \
+  X(test_compat_infra_server_rules_at_init)     \
   X(test_compat_infra_route_tables_decline)     \
   X(test_compat_infra_cli)
 
@@ -530,6 +533,275 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
   CHECK(strcmp(tiny, "schemaV") == 0);
 }
 
+/* Every section the reference knows and this build only notes: an unknown key is refused, a non-object is refused,
+ * a known key is named once. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
+ * with spaces, and the smallest documents. */
+static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
+  static const char *const k_sections[] = {"limits", "network", "projects", "events", "eventarc", "pubsub",
+                                           "database", "hosting", "scheduler", "remoteConfig", "trace"};
+  static const char *const k_known[] = {"catalog", "allowedHosts", "unknownProjects", "delivery", "authentication",
+                                        "projectNumbers", "defaultAccess", "cacheControl", "overlap", "updateUser",
+                                        "enabled"};
+  for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
+    femu_config_t cfg;
+    char doc[256], want[256], err[256] = {0};
+    char notes[4096] = {0};
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"bogus\":1}}", k_sections[i]);
+    CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    snprintf(want, sizeof(want), "unknown config key %s.bogus", k_sections[i]);
+    CHECK(strcmp(err, want) == 0);
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":[]}", k_sections[i]);
+    CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
+    CHECK(strcmp(err, want) == 0);
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":1}}", k_sections[i], k_known[i]);
+    CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
+    snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
+    if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
+    CHECK(strcmp(notes, want) == 0);
+    femu_config_destroy(&cfg);
+  }
+  /* Two sections at once are both read (the walk does not stop after one). */
+  {
+    femu_config_t cfg;
+    char err[256] = {0}, notes[4096] = {0};
+    CHECK(femu_config_parse(
+        femu_slice_from_cstr("{\"schemaVersion\":1,\"network\":{\"allowedHosts\":[]},\"limits\":{\"catalog\":1},"
+                             "\"trace\":{\"enabled\":true},\"remoteConfig\":{\"updateUser\":1},\"bind\":\"x\","
+                             "\"firebaseJson\":\"f\"}"),
+        false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
+    CHECK(strcmp(notes,
+                 "limits.catalog is not implemented by femu_cli and is ignored\n"
+                 "network.allowedHosts is not implemented by femu_cli and is ignored\n"
+                 "remoteConfig.updateUser is not implemented by femu_cli and is ignored\n"
+                 "trace.enabled is not implemented by femu_cli and is ignored\n"
+                 "bind is not implemented by femu_cli and is ignored\n"
+                 "firebaseJson is not implemented by femu_cli and is ignored\n") == 0);
+    femu_config_destroy(&cfg);
+  }
+
+  /* An unknown profile is quoted as Rust's `{:?}` quotes it: a space stays, other control characters are escaped,
+   * and a long value is cut to what the message holds. */
+  static const struct {
+    const char *profile;
+    const char *error;
+  } k_quoted[] = {
+      {"a b", "unknown profile \"a b\""},
+      {"a\\u001fb", "unknown profile \"a\\u{1f}b\""},
+      {"a\\u0001\\u007f!", "unknown profile \"a\\u{1}\\u{7f}!\""},
+      {"tab\\tcr\\r", "unknown profile \"tab\\tcr\\r\""},
+  };
+  for (size_t i = 0U; i < sizeof(k_quoted) / sizeof(k_quoted[0]); i++) {
+    femu_config_t cfg;
+    char doc[256], err[256] = {0};
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"profile\":\"%s\"}", k_quoted[i].profile);
+    CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    if (strcmp(err, k_quoted[i].error) != 0) fprintf(stderr, "quoted %zu: %s\n", i, err);
+    CHECK(strcmp(err, k_quoted[i].error) == 0);
+  }
+  {
+    char doc[400], want[400], err[400] = {0};
+    char name[201];
+    memset(name, 'a', 200U);
+    name[200] = '\0';
+    femu_config_t cfg;
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"profile\":\"%s\"}", name);
+    CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    /* `"` + 157 characters + `"` fill the 160-byte quote with its NUL. */
+    snprintf(want, sizeof(want), "unknown profile \"%.157s\"", name);
+    CHECK(strcmp(err, want) == 0);
+  }
+
+  /* A path may hold a space and any printable character; U+001F is still a control character. */
+  {
+    femu_config_t cfg;
+    char err[256] = {0};
+    CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"rules\":{\"source\":\"my rules/a b!.rules\"}}"),
+                            false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(cfg.rules_source, "my rules/a b!.rules") == 0);
+    femu_config_destroy(&cfg);
+    CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"rules\":{\"source\":\"a\\u001fb\"}}"), false,
+                             "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "rules.source must be a path without control characters") == 0);
+  }
+
+  /* The smallest documents: one NUL byte, one byte that is not UTF-8. */
+  {
+    femu_config_t cfg;
+    char err[256] = {0};
+    static const uint8_t k_nul1[] = {0U};
+    static const uint8_t k_ff1[] = {0xFFU};
+    CHECK(!femu_config_parse(femu_slice_from_bytes(k_nul1, 1U), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "config holds a NUL byte") == 0);
+    CHECK(!femu_config_parse(femu_slice_from_bytes(k_ff1, 1U), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "config is not UTF-8") == 0);
+    CHECK(!femu_config_parse(femu_slice_from_bytes(k_ff1, 0U), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "schemaVersion must be 1") == 0);
+  }
+
+  /* A one-byte message buffer holds the terminator only, for JSON and TOML errors alike. */
+  {
+    femu_config_t cfg;
+    char one[2] = {'Z', 'Z'};
+    CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":2}"), false, "t.json", &cfg, NULL, NULL, one, 1U));
+    CHECK(one[0] == '\0' && one[1] == 'Z');
+    one[0] = 'Z';
+    CHECK(!femu_config_parse(femu_slice_from_cstr("a = \"x"), true, "t.toml", &cfg, NULL, NULL, one, 1U));
+    CHECK(one[0] == '\0' && one[1] == 'Z');
+  }
+
+  /* Only a name ending in `.toml` (any case) is read as TOML. */
+  {
+    char dir[] = "/tmp/femu_ci_ext_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/fireemu.tomx", dir);
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL && fputs("{\"schemaVersion\":1}", fp) >= 0 && fclose(fp) == 0);
+    femu_config_t cfg;
+    char err[256] = {0};
+    CHECK(femu_config_load(path, &cfg, NULL, NULL, err, sizeof(err)));
+    femu_config_destroy(&cfg);
+    CHECK(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/x.ToMl", dir);
+    fp = fopen(path, "wb");
+    CHECK(fp != NULL && fputs("schemaVersion = 1\n", fp) >= 0 && fclose(fp) == 0);
+    CHECK(femu_config_load(path, &cfg, NULL, NULL, err, sizeof(err)));
+    femu_config_destroy(&cfg);
+    CHECK(unlink(path) == 0 && rmdir(dir) == 0);
+  }
+}
+
+/* The TOML reader at its edges: line ends, escapes at every UTF-8 width, the bare-key alphabet, integer bounds,
+ * unterminated arrays and tables, long keys in messages, and input that is not NUL-terminated. */
+static const ci_toml_case_t k_ci_toml_edges[] = {
+    {"a = 1\r\nb = 2\r\n", "{\"a\":1,\"b\":2}", NULL},
+    {"a = 1\rb = 2\n", NULL, "t.toml:1:6: expected the end of the line"},
+    {"a = 1\nb", NULL, "t.toml:2:2: expected ="},
+    {"a = \"\\u0030\\u0039\\u0061\\u0066\\u0041\\u0046\\u00C9\\u00e9\"",
+     "{\"a\":\"09afAF\\u00c9\\u00e9\"}", NULL},
+    {"a = \"\\u007f\\u0080\\u07FF\\u0800\\uFFFF\\U00010000\\U0010FFFF\\uD7FF\\uE000\"",
+     "{\"a\":\"\\u007f\\u0080\\u07ff\\u0800\\uffff\\ud800\\udc00\\udbff\\udfff\\ud7ff\\ue000\"}", NULL},
+    {"a = \"\\u00/0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00:0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00`0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00g0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00@0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00G0\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\U00110000\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\uDFFF\"", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\u00e9", NULL, "t.toml:1:5: unterminated string"},
+    {"a = \"\\u00e", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"x\x1fy\"", NULL, "t.toml:1:5: control character in a string"},
+    {"a = 'x\x7fy'", NULL, "t.toml:1:5: control character in a string"},
+    {"AZaz09_- = 1", "{\"AZaz09_-\":1}", NULL},
+    {"a@ = 1", NULL, "t.toml:1:2: expected ="},
+    {"a[ = 1", NULL, "t.toml:1:2: expected ="},
+    {"a` = 1", NULL, "t.toml:1:2: expected ="},
+    {"a{ = 1", NULL, "t.toml:1:2: expected ="},
+    {"a/ = 1", NULL, "t.toml:1:2: expected ="},
+    {"a: = 1", NULL, "t.toml:1:2: expected ="},
+    {"@ = 1", NULL, "t.toml:1:1: expected a key"},
+    {"a = 9223372036854775807\nb = -9223372036854775808\nc = -0\nd = 0\ne = +1_000",
+     "{\"a\":9223372036854775807,\"b\":-9223372036854775808,\"c\":0,\"d\":0,\"e\":1000}", NULL},
+    {"a = 9223372036854775808", NULL, "t.toml:1:5: integer out of range"},
+    {"a = -9223372036854775809", NULL, "t.toml:1:5: integer out of range"},
+    {"a = 18446744073709551615", NULL, "t.toml:1:5: integer out of range"},
+    {"a = 18446744073709551616", NULL, "t.toml:1:5: integer out of range"},
+    {"a = 1__0", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = _1", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = 1_", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = +", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = -", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = 1:0", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)"},
+    {"a = 1/2", NULL, "t.toml:1:6: expected the end of the line"},
+    {"a = [", NULL, "t.toml:1:6: unterminated array"},
+    {"a = [1", NULL, "t.toml:1:7: unterminated array"},
+    {"a = [1 2]", NULL, "t.toml:1:8: expected , or ]"},
+    {"a = {b = 1,", NULL, "t.toml:1:12: unterminated inline table"},
+    {"a = {b = 1 c}", NULL, "t.toml:1:12: expected , or }"},
+    {"a = {b = 1\r\n", NULL, "t.toml:1:11: unterminated inline table"},
+    {"a = {b = 1, b = 2}", NULL, "t.toml:1:13: duplicate key b"},
+    {"a = {b.c = 1, b.d = 2}", "{\"a\":{\"b\":{\"c\":1,\"d\":2}}}", NULL},
+};
+
+static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  for (size_t i = 0U; i < sizeof(k_ci_toml_edges) / sizeof(k_ci_toml_edges[0]); i++) {
+    const ci_toml_case_t *tc = &k_ci_toml_edges[i];
+    femu_slice_t json;
+    char err[256] = {0};
+    bool ok = femu_config_toml_to_json(femu_slice_from_cstr(tc->toml), "t.toml", &arena, &json, err, sizeof(err));
+    if (ok != (tc->json != NULL) || (!ok && strcmp(err, tc->error) != 0)) {
+      fprintf(stderr, "toml edge %zu: %s\n", i, ok ? "(accepted)" : err);
+    }
+    CHECK(ok == (tc->json != NULL));
+    if (!ok) {
+      CHECK(strcmp(err, tc->error) == 0);
+    } else {
+      femu_json_val_t got, want;
+      CHECK(femu_json_parse(json, &arena, &got) == FEMU_JSON_OK);
+      CHECK(femu_json_parse(femu_slice_from_cstr(tc->json), &arena, &want) == FEMU_JSON_OK);
+      if (!femu_json_value_eq(&got, &want)) fprintf(stderr, "toml edge %zu: got %.*s\n", i, (int)json.len, (const char *)json.ptr);
+      CHECK(femu_json_value_eq(&got, &want));
+    }
+    femu_arena_reset_state(&arena);
+  }
+
+  /* The reader stays inside the slice it is given: every case, and every case of the main table, reads the same
+   * when the byte after the slice is not a NUL but text that would change the answer. */
+  static const char k_poisons[] = {'X', ' ', '\n', '"', ']', '}', '1', '_', '\r', '#'};
+  for (size_t table = 0U; table < 2U; table++) {
+    const ci_toml_case_t *cases = table == 0U ? k_ci_toml : k_ci_toml_edges;
+    size_t count = table == 0U ? sizeof(k_ci_toml) / sizeof(k_ci_toml[0]) : sizeof(k_ci_toml_edges) / sizeof(k_ci_toml_edges[0]);
+    for (size_t i = 0U; i < count; i++) {
+      size_t n = strlen(cases[i].toml);
+      for (size_t pi = 0U; pi < sizeof(k_poisons); pi++) {
+        uint8_t *copy = (uint8_t *)malloc(n + 2U);
+        CHECK(copy != NULL);
+        memcpy(copy, cases[i].toml, n);
+        copy[n] = (uint8_t)k_poisons[pi];
+        copy[n + 1U] = (uint8_t)k_poisons[pi];
+        femu_slice_t json;
+        char err[256] = {0};
+        bool ok = femu_config_toml_to_json(femu_slice_from_bytes(copy, n), "t.toml", &arena, &json, err, sizeof(err));
+        if (ok != (cases[i].json != NULL) || (!ok && strcmp(err, cases[i].error) != 0)) {
+          fprintf(stderr, "poisoned toml %zu/%zu '%c': %s\n", table, i, k_poisons[pi], ok ? "(accepted)" : err);
+        }
+        CHECK(ok == (cases[i].json != NULL));
+        if (!ok) CHECK(strcmp(err, cases[i].error) == 0);
+        free(copy);
+        femu_arena_reset_state(&arena);
+      }
+    }
+  }
+
+  /* A long key is cut in the message, never written past it. */
+  {
+    char doc[700], err[512] = {0};
+    char key[301];
+    memset(key, 'k', 300U);
+    key[300] = '\0';
+    snprintf(doc, sizeof(doc), "%s.b = 1\n%s.b = 2\n", key, key);
+    femu_slice_t json;
+    CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(doc), "t.toml", &arena, &json, err, sizeof(err)));
+    /* The 256-byte message holds `duplicate key ` and 241 of the key's characters. */
+    char want[512];
+    snprintf(want, sizeof(want), "t.toml:2:1: duplicate key %.241s", key);
+    if (strcmp(err, want) != 0) fprintf(stderr, "long key: %s\n", err);
+    CHECK(strcmp(err, want) == 0);
+    femu_arena_reset_state(&arena);
+    snprintf(doc, sizeof(doc), "a.%.250s.c = 1\na.%.250s.c = 2\n", key, key);
+    CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(doc), "t.toml", &arena, &json, err, sizeof(err)));
+    snprintf(want, sizeof(want), "t.toml:2:1: duplicate key a.%.239s", key);
+    if (strcmp(err, want) != 0) fprintf(stderr, "long dotted key: %s\n", err);
+    CHECK(strcmp(err, want) == 0);
+  }
+  femu_arena_destroy(&arena);
+}
+
 /* The server takes the profile it is given (the emulator profile when none) into the services, and the control
  * plane's capability manifest reports it as the reference does (`control.rs` 1040-1052). */
 static FEMU_TEST_NOINLINE void test_compat_infra_server_profile(void) {
@@ -583,6 +855,38 @@ static FEMU_TEST_NOINLINE void test_compat_infra_server_profile(void) {
     const femu_json_val_t *sv = femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion"));
     CHECK(sv != NULL && sv->kind == FEMU_JSON_INT64 && sv->u.int64_val == 1);
     femu_arena_destroy(&arena);
+    femu_server_destroy(&srv);
+  }
+}
+
+/* Rules the configuration names are in force when `femu_server_init` returns; a source that does not compile, even a
+ * one-byte one, stops the start; an empty source loads nothing. */
+static FEMU_TEST_NOINLINE void test_compat_infra_server_rules_at_init(void) {
+  static const char k_fs[] = "rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n";
+  static const char k_st[] = "rules_version = '2';\nservice firebase.storage { match /b/{b}/o/{o=**} { allow read; } }\n";
+  static const struct {
+    const char *firestore;
+    const char *storage;
+    bool ok;
+  } k_cases[] = {
+      {"", "", true}, {k_fs, "", true}, {"", k_st, true}, {k_fs, k_st, true},
+      {"x", "", false}, {"", "x", false}, {k_fs, "x", false}, {"x", k_st, false},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-test";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+    cfg.firestore_rules = femu_slice_from_cstr(k_cases[i].firestore);
+    cfg.storage_rules = femu_slice_from_cstr(k_cases[i].storage);
+    femu_server_t srv;
+    bool ok = femu_server_init(&srv, &cfg);
+    if (ok != k_cases[i].ok) fprintf(stderr, "rules case %zu\n", i);
+    CHECK(ok == k_cases[i].ok);
+    if (!ok) continue;
+    CHECK((srv.services.active_rules != NULL) == (k_cases[i].firestore[0] != '\0'));
+    CHECK((srv.services.storage_rules != NULL) == (k_cases[i].storage[0] != '\0'));
     femu_server_destroy(&srv);
   }
 }
