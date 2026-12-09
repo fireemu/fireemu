@@ -94,7 +94,7 @@ schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 
 # Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
-# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenants.c）。削除したIDを使い直すと古いトークンが通る。
+# テナントの作成・削除とアカウント操作（native/services/femu_auth_tenant.c）。リセットと復元を含む。削除したIDを使い直すと古いトークンが通る。
 schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
@@ -102,10 +102,27 @@ schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 # 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
+# 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。
+schedule_tlc ResetRestoreWhole "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ResetRestoreWhole store_first Whole
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
+# リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
+schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
+# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。期を見ない設計はリセット・復元より前のIDトークンを通す。
+schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
+schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
+# 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
+schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
+# Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
+schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
+schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
+schedule_tlc_violation PubsubRegistry no_detach AttachedToLiveIncarnation
+schedule_tlc_violation PubsubRegistry no_record IssuedCursorResolves
+schedule_tlc_violation PubsubRegistry snapshots_by_name TopicSnapshotsOfThisIncarnation
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

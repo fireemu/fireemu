@@ -30,6 +30,9 @@ exclude = "native/pubsub/generated/*"
 exclude = "native/pubsub/femu_ps_diff.c"
 deterministic = true
 timeout_as_killed = true
+# 基準実行の上限。既定の120秒は、ほかのworktreeの検査やミューテーションと重なると足りず、1件も判定できずに止まる
+# （2026-12-09〜10に4回）。単独では20〜70秒で終わるので、判定の強さは変わらない。
+baseline_timeout = 600
 # テストは待ちが大半でCPUをほとんど使わない（同時32本でも失敗なし、2026-12-09）。ビルドの分を残して16にする。
 jobs = 16
 profile = "targeted"

@@ -441,6 +441,8 @@ pub fn run_diff_rtdb(c_cli: &str) {
         num_pairs.len()
     );
     run_diff_rtdb_tree(c_cli);
+    run_diff_rtdb_query(c_cli);
+    run_diff_rtdb_json(c_cli);
 }
 
 // --- Unit 2: the tree, through the script of native/rtdb/femu_rtdb_script.h ---
@@ -1102,5 +1104,1185 @@ pub fn run_diff_rtdb_tree(c_cli: &str) {
         "[diff-oracle] RTDB tree: {} script lines ({pict_ops} from the PICT table, {sessions} random sessions, {} with small limits; {writes} writes) matched `fireemu_core_database::Tree` 100% (0 divergences).",
         lines.len(),
         limited + 24
+    );
+}
+
+// --- Unit 3: node hashes and queries, through the script of native/rtdb/femu_rtdb_query_script.h ---
+
+use fireemu_core_database::hash::{children_hash_without_priority, etag, node_hash};
+use fireemu_core_database::{Limit, OrderBy, QueryParams};
+
+/// One end of a range as the script writes it: the kind letter, the value and the key name.
+type BoundSpec = Option<(char, Json, Option<String>)>;
+
+struct QuerySpec {
+    order_col: String,
+    order: OrderBy,
+    start: BoundSpec,
+    end: BoundSpec,
+    limit: Option<Limit>,
+    reversed_hash: bool,
+}
+
+impl QuerySpec {
+    fn params(&self) -> QueryParams {
+        let mut query = QueryParams::ordered_by(self.order.clone());
+        if let Some((kind, value, key)) = &self.start {
+            query = match kind {
+                'a' => query.start_at(value.clone(), key.as_deref()),
+                'x' => query.start_after(value.clone(), key.as_deref()),
+                'e' => query.equal_to(value.clone(), key.as_deref()),
+                other => panic!("unknown start kind {other}"),
+            };
+        }
+        if let Some((kind, value, key)) = &self.end {
+            query = match kind {
+                'a' => query.end_at(value.clone(), key.as_deref()),
+                'b' => query.end_before(value.clone(), key.as_deref()),
+                other => panic!("unknown end kind {other}"),
+            };
+        }
+        match self.limit {
+            None => query,
+            Some(Limit::First(n)) => query.limit_to_first(n),
+            Some(Limit::Last(n)) => query.limit_to_last(n),
+        }
+    }
+
+    fn cols(&self) -> String {
+        let bound = |spec: &BoundSpec| match spec {
+            None => "-\t-".to_owned(),
+            Some((kind, value, key)) => format!(
+                "{kind}:{}\t{}",
+                jt(value),
+                key.as_ref().map_or("-".to_owned(), |k| format!("={}", esc(k.as_bytes())))
+            ),
+        };
+        let limit = match self.limit {
+            None => "-".to_owned(),
+            Some(Limit::First(n)) => format!("f{n}"),
+            Some(Limit::Last(n)) => format!("l{n}"),
+        };
+        format!(
+            "{}\t{}\t{}\t{limit}\t{}",
+            self.order_col,
+            bound(&self.start),
+            bound(&self.end),
+            if self.reversed_hash { "r" } else { "q" }
+        )
+    }
+}
+
+fn hash_text(hash: String) -> String {
+    if hash.is_empty() {
+        "-".to_owned()
+    } else {
+        hash
+    }
+}
+
+/// `%H`: the node hash.
+fn hash_line(tree: &Tree, arg: &PathArg) -> (String, String) {
+    let limits = *tree.limits();
+    let answer = match arg.path(&limits) {
+        Ok(path) => hash_text(node_hash(tree.get(&path))),
+        Err(e) => format!("path:{:?}", e.kind),
+    };
+    (format!("%H\t{}", arg.col()), answer)
+}
+
+/// `%E`: the ETag of a read, as adapter-database rest.rs `tag_at` computes it.
+fn etag_line(tree: &Tree, arg: &PathArg) -> (String, String) {
+    let limits = *tree.limits();
+    let answer = match arg.path(&limits) {
+        Ok(path) if path.is_priority() => {
+            let parent = path.parent().unwrap_or_default();
+            let priority = tree.get(&parent).and_then(|node| node.priority.as_ref());
+            etag(priority.map(|p| Node::leaf(p.as_leaf())).as_ref())
+        }
+        Ok(path) => etag(tree.get(&path)),
+        Err(e) => format!("path:{:?}", e.kind),
+    };
+    (format!("%E\t{}", arg.col()), answer)
+}
+
+/// `%Q`: validate, run and hash the selection.
+fn query_line(tree: &Tree, arg: &PathArg, spec: &QuerySpec) -> (String, String) {
+    let limits = *tree.limits();
+    let line = format!("%Q\t{}\t{}", arg.col(), spec.cols());
+    let path = match arg.path(&limits) {
+        Ok(path) => path,
+        Err(e) => return (line, format!("path:{:?}", e.kind)),
+    };
+    let query = spec.params();
+    if let Err(e) = query.validate() {
+        return (line, format!("{:?}", e.kind));
+    }
+    let mut selected = query.run(tree.get(&path));
+    let keys: Vec<String> = selected.iter().map(|(key, _)| format!("\"{}\"", esc(key.as_bytes()))).collect();
+    if spec.reversed_hash {
+        selected.reverse();
+    }
+    let hash = hash_text(children_hash_without_priority(selected));
+    (line, format!("Ok\t[{}]\t{hash}", keys.join(",")))
+}
+
+/// `%X`: compare_children of two children.
+fn compare_line(tree: &Tree, arg: &PathArg, order_col: &str, order: &OrderBy, a: &str, b: &str) -> (String, String) {
+    let limits = *tree.limits();
+    let line = format!("%X\t{}\t{order_col}\t{}\t{}", arg.col(), esc(a.as_bytes()), esc(b.as_bytes()));
+    let answer = match arg.path(&limits) {
+        Err(e) => format!("path:{:?}", e.kind),
+        Ok(path) => {
+            let parent = tree.get(&path);
+            match (parent.and_then(|n| n.child(a)), parent.and_then(|n| n.child(b))) {
+                (Some(x), Some(y)) => {
+                    ord(QueryParams::ordered_by(order.clone()).compare_children(a, x, b, y)).to_string()
+                }
+                _ => "?".to_owned(),
+            }
+        }
+    };
+    (line, answer)
+}
+
+/// The rows of verification/pict/rtdb-query-window.tsv: the tree and the query of the reference's replay of
+/// fixtures/rtdb-query-pict.tsv (tests/properties.rs:346-463), with the edge and the bound key this table adds.
+fn pict_query_lines(out: &mut Vec<(String, String)>) -> usize {
+    let table = std::fs::read_to_string("verification/pict/rtdb-query-window.tsv").expect("rtdb-query-window.tsv");
+    let mut rows = 0usize;
+    for row in table.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [order, bound, limit, keys, values, window_hash, edge, bound_key] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        let key_set: Vec<&str> = match *keys {
+            "numeric-tie" => vec!["2", "02", "10"],
+            "utf16-boundary" => vec!["😀", "\u{e000}"],
+            "ordinary" => vec!["a", "b", "c"],
+            other => panic!("unknown key set {other}"),
+        };
+        let utf16_mixed = *keys == "utf16-boundary" && *values == "mixed";
+        let value_set: Vec<Json> = match *values {
+            "equal" => vec![Json::int(1); key_set.len()],
+            "mixed" if utf16_mixed => vec![Json::string("😀"), Json::string("\u{e000}")],
+            "mixed" => (0..key_set.len())
+                .map(|i| match i % 3 {
+                    0 => Json::Bool(false),
+                    1 => Json::int(1),
+                    _ => Json::string("😀"),
+                })
+                .collect(),
+            "nested" => key_set
+                .iter()
+                .map(|_| obj(vec![("nested", obj(vec![(".value", Json::string("n")), (".priority", Json::int(4))]))]))
+                .collect(),
+            other => panic!("unknown value set {other}"),
+        };
+        let mut members: Vec<(String, Json)> = vec![(".priority".to_owned(), Json::int(77))];
+        for (index, (key, value)) in key_set.iter().zip(value_set).enumerate() {
+            let priority = Json::int((key_set.len() - index) as i64);
+            let child = if *order == "value" {
+                match value {
+                    Json::Object(mut nested) => {
+                        nested.insert(".priority".to_owned(), priority);
+                        Json::Object(nested)
+                    }
+                    leaf => obj(vec![(".value", leaf), (".priority", priority)]),
+                }
+            } else {
+                obj(vec![("v", value), (".priority", priority)])
+            };
+            members.push(((*key).to_owned(), child));
+        }
+        let root_value = Json::object(members);
+        let by_key = *order == "key";
+        let (order_col, order_by) = match *order {
+            "key" => ("k".to_owned(), OrderBy::Key),
+            "priority" => ("p".to_owned(), OrderBy::Priority),
+            "value" => ("v".to_owned(), OrderBy::Value),
+            "child" => ("ck:v".to_owned(), OrderBy::Child(Path::from_keys(["v"]))),
+            other => panic!("unknown order {other}"),
+        };
+        let lower = if by_key {
+            Json::string(if *keys == "utf16-boundary" { "😀" } else { "2" })
+        } else if utf16_mixed {
+            Json::string("😀")
+        } else {
+            Json::int(1)
+        };
+        let upper = if by_key {
+            Json::string(if *keys == "utf16-boundary" { "\u{e000}" } else { "a" })
+        } else if utf16_mixed {
+            Json::string("\u{e000}")
+        } else {
+            Json::int(3)
+        };
+        let name = (*bound_key == "named").then(|| key_set[1].to_owned());
+        let incl = *edge == "incl";
+        let start_kind = if incl { 'a' } else { 'x' };
+        // The reference's table ends a lone range and an inverted one before the value, a full one at it.
+        let (start, end): (BoundSpec, BoundSpec) = match *bound {
+            "none" => (None, None),
+            "start" => (Some((start_kind, lower, name)), None),
+            "end" => (None, Some((if incl { 'b' } else { 'a' }, lower, name))),
+            "both" => (
+                Some((start_kind, lower, name.clone())),
+                Some((if incl { 'a' } else { 'b' }, upper, name)),
+            ),
+            "inverted" => (
+                Some((start_kind, upper, name.clone())),
+                Some((if incl { 'b' } else { 'a' }, lower, name)),
+            ),
+            other => panic!("unknown bound {other}"),
+        };
+        let first_zero = *limit == "first0";
+        let limit = match *limit {
+            "none" => None,
+            "first0" => Some(Limit::First(0)),
+            "firstsmall" => Some(Limit::First(2)),
+            "lastsmall" => Some(Limit::Last(2)),
+            "firstmax" => Some(Limit::First(u32::MAX)),
+            "lastmax" => Some(Limit::Last(u32::MAX)),
+            other => panic!("unknown limit {other}"),
+        };
+        let spec = QuerySpec {
+            order_col,
+            order: order_by,
+            start,
+            end,
+            limit,
+            reversed_hash: matches!(*window_hash, "priority-order" | "nested-priority"),
+        };
+        let mut tree = Tree::default();
+        tree.set(&Path::root(), &root_value, ServerValueContext { now_millis: 0 }).unwrap();
+        let root = PathArg::keys(&[]);
+        out.push(("N".to_owned(), "ok".to_owned()));
+        out.push((
+            format!("W\tk:\t{}", jt(&root_value)),
+            format!("Ok\t{}", jt(&tree.get_json(&Path::root(), Format::Export))),
+        ));
+        let (line, answer) = query_line(&tree, &root, &spec);
+        if *window_hash == "empty" {
+            assert!(answer == "Ok\t[]\t-", "PICT empty-window row {row}: {answer}");
+        }
+        if *order == "value" && *bound == "none" && !first_zero {
+            assert!(answer != "Ok\t[]\t-", "PICT unbounded value row {row}: {answer}");
+        }
+        out.push((line, answer));
+        out.push(hash_line(&tree, &root));
+        out.push(etag_line(&tree, &PathArg::Parsed(format!("/{}/.priority", key_set[0]))));
+        rows += 1;
+    }
+    rows
+}
+
+const QUERY_KEYS: &[&str] = &[
+    "a", "b", "c", "aa", "0", "1", "2", "10", "-1", "01", "-0", "00", "2147483647", "2147483648", "é", "😀", "😁",
+    "\u{e000}", "\u{ffff}", "\u{10000}", "a b", "Z",
+];
+
+fn query_leaf(rng: &mut Rng) -> Json {
+    match rng.below(14) {
+        0 => Json::Bool(false),
+        1 => Json::Bool(true),
+        2..=4 => Json::int(rng.below(4) as i64),
+        5 => dbl(rng.below(4) as f64),
+        6 => dbl(*rng.pick(&[0.0, -0.0, 0.5, 1.5, -1.5, 2.5, 1e300, -1e300, 5e-324])),
+        7 => Json::int(*rng.pick(&[i64::MAX, i64::MIN, -1, 1 << 53, (1 << 53) + 1])),
+        8 => dbl(*rng.pick(&[9.007199254740992e15, 9.223372036854775807e18, -9.223372036854775808e18])),
+        9..=11 => Json::string(*rng.pick(&[
+            "", "a", "b", "aa", "é", "😀", "\u{e000}", "\u{ffff}", "\u{10000}", "a\u{0}b", "a\u{1}",
+        ])),
+        _ => Json::string(*rng.pick(&["1", "2", "10", "true", "null"])),
+    }
+}
+
+fn query_priority(rng: &mut Rng) -> Option<Json> {
+    match rng.below(10) {
+        0..=3 => None,
+        4..=6 => Some(Json::int(rng.below(3) as i64)),
+        7 => Some(dbl(*rng.pick(&[0.5, -0.0, 1.0, 2.0, -3.5]))),
+        _ => Some(Json::string(*rng.pick(&["", "a", "b", "😀", "\u{e000}", "1"]))),
+    }
+}
+
+/// A child of the queried node: a leaf or a node with the members the child orders read (`v`, `w/x`).
+fn query_child(rng: &mut Rng) -> Json {
+    let priority = query_priority(rng);
+    if rng.below(3) == 0 {
+        let leaf = query_leaf(rng);
+        return match priority {
+            None => leaf,
+            Some(p) => obj(vec![(".value", leaf), (".priority", p)]),
+        };
+    }
+    let mut members: Vec<(String, Json)> = Vec::new();
+    if rng.below(5) != 0 {
+        let v = match rng.below(8) {
+            0 => obj(vec![("deep", query_leaf(rng))]),
+            1 => obj(vec![(".value", query_leaf(rng)), (".priority", Json::int(rng.below(3) as i64))]),
+            _ => query_leaf(rng),
+        };
+        members.push(("v".to_owned(), v));
+    }
+    if rng.below(2) == 0 {
+        members.push(("w".to_owned(), obj(vec![("x", query_leaf(rng))])));
+    }
+    if members.is_empty() || rng.below(6) == 0 {
+        members.push(("other".to_owned(), query_leaf(rng)));
+    }
+    if let Some(p) = priority {
+        members.push((".priority".to_owned(), p));
+    }
+    Json::object(members)
+}
+
+fn query_order(rng: &mut Rng) -> (String, OrderBy) {
+    match rng.below(12) {
+        0..=2 => ("p".to_owned(), OrderBy::Priority),
+        3..=4 => ("k".to_owned(), OrderBy::Key),
+        5..=7 => ("v".to_owned(), OrderBy::Value),
+        8..=9 => ("cp:v".to_owned(), OrderBy::Child(Path::from_keys(["v"]))),
+        10 => ("cp:/w/x".to_owned(), OrderBy::Child(Path::from_keys(["w", "x"]))),
+        _ => match rng.below(4) {
+            0 => ("ck:".to_owned(), OrderBy::Child(Path::root())),
+            1 => ("ck:.priority".to_owned(), OrderBy::Child(Path::from_keys([".priority"]))),
+            2 => ("ck:v/deep".to_owned(), OrderBy::Child(Path::from_keys(["v", "deep"]))),
+            _ => ("cp:missing".to_owned(), OrderBy::Child(Path::from_keys(["missing"]))),
+        },
+    }
+}
+
+fn query_bound(rng: &mut Rng, order: &OrderBy, kinds: &[char]) -> BoundSpec {
+    if rng.below(5) < 2 {
+        return None;
+    }
+    let by_key = matches!(order, OrderBy::Key);
+    let value = match rng.below(40) {
+        0 => Json::Array(vec![Json::int(1)]),
+        1 => obj(vec![("a", Json::int(1))]),
+        2 => Json::Bool(rng.below(2) == 0),
+        3 if by_key => Json::int(1),
+        4 if by_key => Json::Null,
+        _ if by_key => Json::string(*rng.pick(QUERY_KEYS)),
+        5..=8 => Json::Null,
+        _ => query_leaf(rng),
+    };
+    let key = match rng.below(if by_key { 30 } else { 3 }) {
+        0 => Some((*rng.pick(QUERY_KEYS)).to_owned()),
+        1 if !by_key && rng.below(6) == 0 => {
+            Some((*rng.pick(&["", "zz", "a\u{0}", "b\u{1f}", "a/b", ".priority"])).to_owned())
+        }
+        _ => None,
+    };
+    Some((*rng.pick(kinds), value, key))
+}
+
+fn random_query(rng: &mut Rng) -> QuerySpec {
+    let (order_col, order) = query_order(rng);
+    let mut start = query_bound(rng, &order, &['a', 'a', 'x', 'e']);
+    let mut end = query_bound(rng, &order, &['a', 'b']);
+    if matches!(start, Some(('e', _, _))) {
+        end = None;
+    }
+    if rng.below(12) == 0 {
+        // The same value on both sides, where the key names alone decide.
+        if let Some((kind, value, key)) = start.clone() {
+            let end_key = if matches!(order, OrderBy::Key) { None } else { Some((*rng.pick(QUERY_KEYS)).to_owned()) };
+            end = Some((*rng.pick(&['a', 'b']), value.clone(), end_key));
+            if kind == 'e' {
+                start = Some(('a', value, key));
+            }
+        }
+    }
+    let n = match rng.below(8) {
+        0 => 0,
+        1 => 1,
+        2 => u32::MAX,
+        3 => 1000,
+        _ => rng.below(6) as u32,
+    };
+    let limit = match rng.below(5) {
+        0 | 1 => None,
+        2 | 3 => Some(Limit::First(n)),
+        _ => Some(Limit::Last(n)),
+    };
+    QuerySpec { order_col, order, start, end, limit, reversed_hash: rng.below(2) == 0 }
+}
+
+/// One session: a tree with a node of many children (and random writes on top), then hashes of every place
+/// touched and queries of every kind.
+fn random_query_session(rng: &mut Rng, out: &mut Vec<(String, String)>, queries: usize) {
+    let mut mirror = Mirror::new();
+    let mut ops = vec![Op::New(None), Op::Time(rng.below(1 << 41) as i64)];
+    let count = match rng.below(6) {
+        0 => rng.below(3),
+        1 => 12 + rng.below(20),
+        _ => 2 + rng.below(9),
+    };
+    let mut members: Vec<(String, Json)> =
+        (0..count).map(|_| ((*rng.pick(QUERY_KEYS)).to_owned(), query_child(rng))).collect();
+    if rng.below(4) == 0 {
+        members.push((".priority".to_owned(), Json::int(rng.below(3) as i64)));
+    }
+    let at: Vec<&str> = if rng.below(3) == 0 { vec!["q"] } else { vec![] };
+    ops.push(Op::Set(PathArg::keys(&at), Json::object(members)));
+    for _ in 0..rng.below(4) {
+        match rng.below(4) {
+            0 => ops.push(Op::Set(tree_priority_path(rng), tree_priority(rng))),
+            1 => ops.push(Op::Set(tree_path(rng), Json::Null)),
+            _ => ops.push(Op::Set(tree_path(rng), tree_value(rng, 0))),
+        }
+    }
+    for op in &ops {
+        out.push(mirror.run(op));
+    }
+    let tree = &mirror.tree;
+    let target = PathArg::keys(&at);
+    let children: Vec<String> =
+        match target.path(tree.limits()).ok().and_then(|p| tree.get(&p)).map(|n| &n.content) {
+            Some(Content::Children(children)) => children.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+    out.push(hash_line(tree, &PathArg::keys(&[])));
+    out.push(etag_line(tree, &target));
+    for key in children.iter().take(6) {
+        let mut keys = at.clone();
+        keys.push(key);
+        out.push(hash_line(tree, &PathArg::keys(&keys)));
+        if rng.below(3) == 0 {
+            keys.push(".priority");
+            out.push(etag_line(tree, &PathArg::Parsed(format!("/{}", keys.join("/")))));
+        }
+    }
+    for _ in 0..3 {
+        let path = tree_path(rng);
+        out.push(if rng.below(2) == 0 { hash_line(tree, &path) } else { etag_line(tree, &path) });
+        out.push(etag_line(tree, &tree_priority_path(rng)));
+    }
+    for _ in 0..queries {
+        let spec = random_query(rng);
+        let path = match rng.below(12) {
+            0 => tree_path(rng),
+            1 => PathArg::Parsed("/missing".to_owned()),
+            _ => target.clone(),
+        };
+        out.push(query_line(tree, &path, &spec));
+        if !children.is_empty() && rng.below(3) == 0 {
+            let a = rng.pick(&children).clone();
+            let b = if rng.below(8) == 0 { "nope".to_owned() } else { rng.pick(&children).clone() };
+            out.push(compare_line(tree, &target, &spec.order_col, &spec.order, &a, &b));
+        }
+    }
+}
+
+/// Node hashes and queries against `fireemu_core_database`: the PICT table and random sessions. With
+/// `FEMU_RTDB_QUERY_GOLDEN_OUT` set, the PICT rows and the first sessions are also written with the reference's
+/// answers, for the C unit test (test/data/rtdb/query-scripts.golden).
+pub fn run_diff_rtdb_query(c_cli: &str) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let pict_rows = pict_query_lines(&mut pairs);
+    let mut rng = Rng(0x7265_6574_6462_7133);
+    let sessions = 1500usize;
+    let mut golden = 0usize;
+    for session in 0..sessions {
+        random_query_session(&mut rng, &mut pairs, 30);
+        if session == 39 {
+            golden = pairs.len();
+        }
+    }
+    if let Ok(path) = std::env::var("FEMU_RTDB_QUERY_GOLDEN_OUT") {
+        let mut text = String::from(
+            "# Script lines (native/rtdb/femu_rtdb_script.h; `%` lines native/rtdb/femu_rtdb_query_script.h) and the answers\n# of fireemu_core_database, written by tools/diff-oracle (FEMU_RTDB_QUERY_GOLDEN_OUT): the rows of\n# verification/pict/rtdb-query-window.tsv, then random sessions.\n",
+        );
+        for (line, want) in pairs.iter().take(golden) {
+            text.push_str(&format!("{line} => {want}\n"));
+        }
+        std::fs::write(&path, text).expect("write the golden query script");
+    }
+    let mut child = Command::new(c_cli)
+        .arg("diff-rtdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-rtdb");
+    let mut stdin = child.stdin.take().unwrap();
+    let lines: Vec<String> = pairs.iter().map(|(line, _)| line.clone()).collect();
+    let writer = std::thread::spawn(move || {
+        for line in &lines {
+            // Tree script lines go in behind `@`; the query script lines carry their own `%`.
+            if line.starts_with('%') {
+                writeln!(stdin, "{line}").unwrap();
+            } else {
+                writeln!(stdin, "@{line}").unwrap();
+            }
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-rtdb");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-rtdb failed on the query script: {:?}", out.status);
+    let answers: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect();
+    assert_eq!(answers.len(), pairs.len(), "femu_cli answered {} of {} query script lines", answers.len(), pairs.len());
+    let mut divergences = 0usize;
+    for (i, ((line, want), got)) in pairs.iter().zip(&answers).enumerate() {
+        if got != want {
+            divergences += 1;
+            if divergences <= 10 {
+                let from = pairs[..i].iter().rposition(|(l, _)| l == "N").unwrap_or(0);
+                eprintln!("[diff-oracle] rtdb query divergence at line {i} (session from {from}):");
+                for (l, w) in &pairs[from..=i] {
+                    if !l.starts_with('%') || l == line {
+                        eprintln!("    {l} => {w}");
+                    }
+                }
+                eprintln!("  reference: {want}\n  C:         {got}");
+            }
+        }
+    }
+    assert_eq!(divergences, 0, "{divergences} RTDB query divergences");
+    let count = |prefix: &str| pairs.iter().filter(|(l, _)| l.starts_with(prefix)).count();
+    let refused = pairs.iter().filter(|(l, w)| l.starts_with("%Q") && w == "InvalidQuery").count();
+    let selecting = pairs.iter().filter(|(l, w)| l.starts_with("%Q") && w.starts_with("Ok\t[\"")).count();
+    println!(
+        "[diff-oracle] RTDB hashes and queries: {} script lines ({pict_rows} PICT rows, {sessions} random sessions; {} queries of which {refused} refused and {selecting} selecting children, {} node hashes, {} ETags, {} comparisons) matched `fireemu_core_database` 100% (0 divergences).",
+        pairs.len(),
+        count("%Q"),
+        count("%H"),
+        count("%E"),
+        count("%X")
+    );
+}
+
+// --- Unit 4: JSON in and out, through the script of native/rtdb/femu_rtdb_json_script.h ---
+
+use fireemu_adapter_database::{body_text, json_parse, json_text};
+
+fn json_compact(json: &Json) -> String {
+    json_text::render(json, json_text::Style::Compact)
+}
+
+fn json_keys_text(keys: &[json_parse::KeyAt]) -> String {
+    if keys.is_empty() {
+        return "-".to_owned();
+    }
+    keys.iter()
+        .map(|k| format!("{}:{}:{}:{}", hex(k.key.as_bytes()), k.line, k.column, k.depth))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The reference's answer to `R <mode> <text>`: the compact text, the flags the reading reports, the bytes read and
+/// the keys.
+fn json_read_answer(mode: char, text: &str) -> String {
+    let done = |json: &Json, flags: String, consumed: usize, keys: String| {
+        format!("{}\t{flags}\t{consumed}\t{keys}", json_compact(json))
+    };
+    let flag = |b: bool| if b { '1' } else { '0' };
+    let none = || "-".to_owned();
+    let plain = || "----".to_owned();
+    let n = text.len();
+    let answer: Result<String, json_parse::ParseError> = match mode {
+        'p' => json_parse::parse(text).map(|j| done(&j, plain(), n, none())),
+        'x' => json_parse::parse_prefix(text).map(|(j, at)| done(&j, plain(), at, none())),
+        'k' => json_parse::parse_with_keys(text).map(|(j, keys)| done(&j, plain(), n, json_keys_text(&keys))),
+        'c' => json_parse::parse_claims(text).map(|(j, iat)| {
+            let keys = json_parse::parse_with_keys(text).map(|(_, keys)| keys).unwrap_or_default();
+            done(&j, format!("---{}", flag(iat)), n, json_keys_text(&keys))
+        }),
+        'f' => json_parse::parse_frame(text).map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'F' => json_parse::parse_frame_with_keys(text)
+            .map(|(j, keys, r)| done(&j, format!("{}---", flag(r)), n, json_keys_text(&keys))),
+        'r' => json_parse::parse_replacing(text, '?').map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'a' => json_parse::parse_replacing_all(text, '?').map(|(j, r)| done(&j, format!("{}---", flag(r)), n, none())),
+        'u' => json_parse::parse_member_union(text, '?').map(|j| done(&j, plain(), n, none())),
+        'o' => json_parse::parse_official_members(text, '?', 0).map(|j| done(&j, plain(), n, none())),
+        'O' => json_parse::parse_official_members(text, '?', 1).map(|j| done(&j, plain(), n, none())),
+        'n' => json_parse::parse_noting_irregular(text, Some('?'), true).map(|b| {
+            done(
+                &b.json,
+                format!("{}{}{}-", flag(b.replaced), flag(b.irregular), flag(b.mixed)),
+                n,
+                json_keys_text(&b.keys),
+            )
+        }),
+        other => panic!("unknown JSON reading {other}"),
+    };
+    answer.unwrap_or_else(|_| "ERR".to_owned())
+}
+
+/// The reference's answer to `T <text>`: the value written at the root of a new tree, then read back plain, as an
+/// export, in the wire form, and as a pretty export.
+fn json_tree_answer(text: &str) -> String {
+    let Ok(json) = json_parse::parse(text) else {
+        return "ERR".to_owned();
+    };
+    let mut tree = Tree::default();
+    match tree.set(&Path::root(), &json, ServerValueContext { now_millis: 1 }) {
+        Err(e) => format!("{:?}", e.kind),
+        Ok(_) => {
+            let plain = json_text::output_json(tree.root(), Format::Plain);
+            let export = json_text::output_json(tree.root(), Format::Export);
+            let wire = json_text::wire_json(tree.root());
+            format!(
+                "Ok\t{}\t{}\t{}\t{}",
+                json_compact(&plain),
+                json_compact(&export),
+                json_compact(&wire),
+                hex(json_text::render(&export, json_text::Style::Pretty).as_bytes())
+            )
+        }
+    }
+}
+
+/// The significant digits of a number text (`1.25E-7`, `0.00125`, `1250.0`), without leading and trailing zeros.
+fn significant_digits(text: &str) -> String {
+    let mantissa = text.trim_start_matches('-').split(['E', 'e']).next().unwrap_or("");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_start_matches('0').trim_end_matches('0');
+    if digits.is_empty() { "0".to_owned() } else { digits.to_owned() }
+}
+
+/// The text Java's `Double.toString` writes for `value`, and whether the reference writes another. Java (JDK 19 and
+/// later, by its specification) takes the decimal nearest the double among the shortest that read back to it, the one
+/// with an even last digit when two are as near, and writes at least two digits, taking the nearest two-digit decimal
+/// when one digit would do. The reference writes the digits of Rust's `{:e}`: the upper of two decimals as near
+/// (`1.0000000000000003E15` for 1000000000000000.25, where Java writes `...02E15`), and a single digit with a zero
+/// (`5.0E-324`, where Java writes `4.9E-324`). The C side follows Java; the digits here come from serde_json (Ryu),
+/// which breaks a tie to the even digit as Java does.
+fn java_double_expected(value: f64) -> (String, bool) {
+    let reference = json_text::java_double(value);
+    if !value.is_finite() || value == 0.0 {
+        return (reference, false);
+    }
+    let magnitude = value.abs();
+    let shortest = format!("{magnitude:e}");
+    let one_digit = !shortest.split('e').next().unwrap_or("").contains('.');
+    let two = format!("{magnitude:.1e}");
+    if one_digit && two.as_bytes()[2] != b'0' && two.parse::<f64>() == Ok(magnitude) {
+        assert!(magnitude < 1e-3, "a one-digit double with a nearer two-digit decimal is tiny: {two}");
+        let (mantissa, exponent) = two.split_once('e').expect("an exponent");
+        let sign = if value < 0.0 { "-" } else { "" };
+        return (format!("{sign}{mantissa}E{exponent}"), true);
+    }
+    let ours = significant_digits(&reference);
+    let even = significant_digits(&serde_json::to_string(&magnitude).expect("a finite double"));
+    if ours == even {
+        return (reference, false);
+    }
+    // A tie: the same digits but the last, which is one less and even.
+    let (last_ours, last_even) = (ours.as_bytes()[ours.len() - 1], even.as_bytes()[even.len() - 1]);
+    assert!(
+        ours.len() == 17 && even.len() == 17 && ours[..16] == even[..16] && last_ours == last_even + 1 && last_even % 2 == 0,
+        "the digits of {reference} and of serde_json ({even}) differ otherwise than by a tie"
+    );
+    let at = reference.find('E').unwrap_or(reference.len()) - 1;
+    assert_eq!(reference.as_bytes()[at], last_ours, "the last digit of {reference}");
+    let mut text = reference.clone();
+    text.replace_range(at..=at, &char::from(last_even).to_string());
+    assert_eq!(text.parse::<f64>(), Ok(value), "{text} reads back");
+    (text, true)
+}
+
+/// Whether two answers are the same but for doubles written with other digits of the same value (see
+/// `java_double_expected`): everything outside the number texts is equal and each pair of number texts reads as the
+/// same double.
+fn same_but_double_digits(want: &str, got: &str) -> bool {
+    fn pieces(text: &str) -> Vec<(bool, &str)> {
+        let bytes = text.as_bytes();
+        let numeric = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'E' | b'-');
+        let mut out = Vec::new();
+        let mut from = 0;
+        for i in 1..=bytes.len() {
+            if i == bytes.len() || numeric(bytes[i]) != numeric(bytes[from]) {
+                out.push((numeric(bytes[from]), &text[from..i]));
+                from = i;
+            }
+        }
+        out
+    }
+    let (a, b) = (pieces(want), pieces(got));
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|((na, ta), (nb, tb))| {
+            ta == tb || (*na && *nb && matches!((ta.parse::<f64>(), tb.parse::<f64>()), (Ok(x), Ok(y)) if x.to_bits() == y.to_bits()))
+        })
+}
+
+/// `same_but_double_digits` over the columns of an answer, a column in hex (the pretty text) compared as its text.
+fn same_answer_but_double_digits(want: &str, got: &str) -> bool {
+    let unhex = |column: &str| -> Option<String> {
+        if column.is_empty() || column.len() % 2 != 0 || !column.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> =
+            (0..column.len() / 2).map(|i| u8::from_str_radix(&column[2 * i..2 * i + 2], 16).ok()).collect();
+        String::from_utf8(bytes?).ok()
+    };
+    let (a, b): (Vec<&str>, Vec<&str>) = (want.split('\t').collect(), got.split('\t').collect());
+    a.len() == b.len()
+        && a.iter().zip(&b).all(|(x, y)| {
+            x == y
+                || same_but_double_digits(x, y)
+                || matches!((unhex(x), unhex(y)), (Some(tx), Some(ty)) if same_but_double_digits(&tx, &ty))
+        })
+}
+
+fn json_mode_letter(mode: &str) -> char {
+    match mode {
+        "parse" => 'p',
+        "prefix" => 'x',
+        "keys" => 'k',
+        "claims" => 'c',
+        "frame" => 'f',
+        "replace" => 'r',
+        "replaceAll" => 'a',
+        "union" => 'u',
+        "official" => 'o',
+        "officialDeep" => 'O',
+        "noting" => 'n',
+        other => panic!("unknown mode {other}"),
+    }
+}
+
+/// The body a row of verification/pict/rtdb-json-read.tsv stands for.
+fn pict_json_text(shape: &str, text: &str, number: &str, layout: &str) -> String {
+    let string = match text {
+        "none" => None,
+        "plain" | "loneInKey" => Some("abc"),
+        "escapes" => Some(r#"a\n\t\"\\\/A\b\f\r"#),
+        "multibyte" => Some("é€😀"),
+        "pair" => Some(r"😀"),
+        "loneHigh" => Some(r"x\ud83d"),
+        "loneLow" => Some(r"\udc00y"),
+        "nulEscape" => Some(r"a\u0000b"),
+        "rawControl" => Some("a\u{1}b"),
+        other => panic!("unknown text {other}"),
+    };
+    let num = match number {
+        "none" => None,
+        "int" => Some("42"),
+        "i64Max" => Some("9223372036854775807"),
+        "beyondI64" => Some("9223372036854775808"),
+        "double" => Some("1.5"),
+        "exponent" => Some("2.5E-3"),
+        "huge" => Some("1e400"),
+        "underflow" => Some("-1e-400"),
+        "leadingZero" => Some("01"),
+        other => panic!("unknown number {other}"),
+    };
+    let literal = string.map(|s| format!("\"{s}\""));
+    let v1 = literal.clone().or_else(|| num.map(str::to_owned)).expect("a value");
+    let v2 = num.map(str::to_owned).or(literal).expect("a value");
+    let k = if text == "loneInKey" { r#""k\ud83d""# } else { r#""k""# };
+    let body = match shape {
+        "scalar" => v2,
+        "array" => format!("[{v1},{v2}]"),
+        "object" => format!(r#"{{{k}:{v1},"n":{v2}}}"#),
+        "nested" => format!(r#"{{"a":{{{k}:[{v1},{{"b":{v2}}}]}},"c":null}}"#),
+        "dupKey" => format!("{{{k}:{v1},{k}:{v2}}}"),
+        "dupNull" => format!(r#"{{"a":{v1},"a":null,"b":{v2}}}"#),
+        "valueWrapper" => format!(r#"{{".value":{v1},".priority":{v2}}}"#),
+        "valueMixed" => format!(r#"{{".value":{v1},{k}:{v2}}}"#),
+        "svMixed" => format!(r#"{{{k}:{v1},".sv":"timestamp"}}"#),
+        "priority" => format!(r#"{{".priority":{v2},{k}:{v1}}}"#),
+        "frame" => format!(r#"{{"t":"d","d":{{"r":1,"a":"p","b":{{"p":{v1},"d":{{{k}:{v2}}}}}}}}}"#),
+        "authvar" => format!(r#"{{"d":{{"b":{{"authvar":{{{k}:{v1}}},"p":{v2}}}}}}}"#),
+        "claims" => format!(r#"{{"iat":{v2},{k}:{v1}}}"#),
+        other => panic!("unknown shape {other}"),
+    };
+    match layout {
+        "tight" => body,
+        "spaced" => format!(" {}\n", body.replace(',', " ,\n  ").replace(':', " :\t")),
+        "trailingValue" => format!("{body} 1"),
+        "trailingGarbage" => format!("{body}x"),
+        other => panic!("unknown layout {other}"),
+    }
+}
+
+/// The double a row of verification/pict/rtdb-java-double.tsv stands for.
+fn pict_double(sign: &str, range: &str, digits: &str, neighbor: &str) -> f64 {
+    let pattern = match digits {
+        "one" => "1",
+        "two" => "12",
+        "nine" => "123456789",
+        "sixteen" => "1234567890123456",
+        "seventeen" => "12345678901234567",
+        other => panic!("unknown digits {other}"),
+    };
+    let exponent = match range {
+        "negExp3" => -100,
+        "negExp2" => -10,
+        "belowMilli" => -4,
+        "atMilli" => -3,
+        "fraction" => -1,
+        "unit" => 0,
+        "thousands" => 3,
+        "belowTenMillion" => 6,
+        "atTenMillion" => 7,
+        "exp2" => 10,
+        "exp3" => 100,
+        "huge" => 307,
+        _ => 0,
+    };
+    let magnitude: f64 = match range {
+        "minSubnormal" => f64::from_bits(1),
+        "subnormal" => f64::from_bits(if digits == "one" { 2 } else { 3 }),
+        _ => format!("{}.{}0e{exponent}", &pattern[..1], &pattern[1..]).parse().expect("a double"),
+    };
+    let bits = match neighbor {
+        "exact" => magnitude.to_bits(),
+        "next" => magnitude.to_bits() + 1,
+        "previous" => magnitude.to_bits() - 1,
+        other => panic!("unknown neighbor {other}"),
+    };
+    let value = f64::from_bits(bits);
+    if sign == "negative" {
+        -value
+    } else {
+        value
+    }
+}
+
+fn json_random_number(rng: &mut Rng) -> String {
+    const POOL: &[&str] = &[
+        "0", "-0", "1", "-1", "1.0", "1.5", "-2.5", "1e2", "1E-2", "1e400", "-1e400", "1e-400", "-0.0", "0e0",
+        "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+        "12345678901234567890", "0.1", "0.30000000000000004", "1e7", "1e-5", "0.001", "9999999.999999998",
+        "2.2250738585072014e-308", "1.7976931348623157e308", "1.7976931348623159e308", "9007199254740993",
+        "9007199254740993.0", "9007199254740993.0000000000000000000000001", "123456789.123456789e-5", "1e23",
+        "8.41e21", "2e-3", "01", "1.", ".5", "+1", "1e", "0x10", "-",
+    ];
+    if rng.below(3) != 0 {
+        return (*rng.pick(POOL)).to_owned();
+    }
+    let mut text = String::new();
+    if rng.below(4) == 0 {
+        text.push('-');
+    }
+    let whole_max = if rng.below(8) == 0 { 40 } else { 19 };
+    let whole = 1 + rng.below(whole_max);
+    for i in 0..whole {
+        let digit = if i == 0 { 1 + rng.below(9) } else { rng.below(10) };
+        text.push(char::from(b'0' + digit as u8));
+    }
+    if rng.below(2) == 0 {
+        text.push('.');
+        let fraction_max = if rng.below(8) == 0 { 60 } else { 18 };
+        for _ in 0..=rng.below(fraction_max) {
+            text.push(char::from(b'0' + rng.below(10) as u8));
+        }
+    }
+    if rng.below(2) == 0 {
+        text.push(if rng.below(2) == 0 { 'e' } else { 'E' });
+        let exponent = rng.below(560) as i64 - 280;
+        if exponent >= 0 && rng.below(2) == 0 {
+            text.push('+');
+        }
+        text.push_str(&exponent.to_string());
+    }
+    text
+}
+
+fn json_random_string(rng: &mut Rng, key: bool) -> String {
+    const KEYS: &[&str] = &[
+        "a", "b", "c", "0", "1", "2", "10", "01", "-1", ".value", ".sv", ".priority", "iat", "d", "b", "p",
+        "authvar", "", "é", "😀", "\u{e000}", r"k\ud83d", r"a", "a.b", "increment",
+    ];
+    const PIECES: &[&str] = &[
+        "a", "b", " ", r"\n", r"A", r"é", "é", "€", "😀", r"😀", r"\ud83d", r"\udc00", r#"\""#,
+        r"\\", r"\/", r"\u0000", "/", ".", "$", "#", "[", "]", "\u{7f}", r"\b", r"\f", r"\r", r"\t", "timestamp",
+        r"𐀀", r"\x", "\u{1f}",
+    ];
+    if key && rng.below(6) != 0 {
+        return format!("\"{}\"", rng.pick(KEYS));
+    }
+    let mut text = String::from("\"");
+    for _ in 0..rng.below(5) {
+        text.push_str(rng.pick(PIECES));
+    }
+    text.push('"');
+    text
+}
+
+fn json_random_space(rng: &mut Rng, out: &mut String) {
+    const SPACES: &[&str] = &["", "", "", "", " ", "\n", "\r\n", "\t", "  "];
+    out.push_str(rng.pick(SPACES));
+}
+
+fn json_random_value(rng: &mut Rng, depth: u32, out: &mut String) {
+    let choice = if depth >= 5 { rng.below(6) } else { rng.below(11) };
+    match choice {
+        0 => out.push_str("null"),
+        1 => out.push_str(if rng.below(2) == 0 { "true" } else { "false" }),
+        2 | 3 => out.push_str(&json_random_number(rng)),
+        4 | 5 => out.push_str(&json_random_string(rng, false)),
+        6 | 7 => {
+            out.push('[');
+            let count = rng.below(4);
+            for i in 0..count {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_random_space(rng, out);
+                json_random_value(rng, depth + 1, out);
+                json_random_space(rng, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push('{');
+            let count = rng.below(5);
+            for i in 0..count {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_random_space(rng, out);
+                let key = json_random_string(rng, true);
+                out.push_str(&key);
+                json_random_space(rng, out);
+                out.push(':');
+                json_random_space(rng, out);
+                if key == "\".sv\"" && rng.below(3) != 0 {
+                    out.push_str(if rng.below(2) == 0 { "\"timestamp\"" } else { "{\"increment\":2}" });
+                } else {
+                    json_random_value(rng, depth + 1, out);
+                }
+                json_random_space(rng, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// A random body: mostly JSON, sometimes with one character taken away, added or changed.
+fn json_random_text(rng: &mut Rng) -> String {
+    const NOISE: &[char] = &[
+        '{', '}', '[', ']', '"', ',', ':', '\\', '0', '1', '9', 'e', 'E', '+', '-', '.', 't', 'n', ' ', '\u{1}', 'é',
+        'u', 'd',
+    ];
+    let mut text = String::new();
+    json_random_space(rng, &mut text);
+    json_random_value(rng, 0, &mut text);
+    json_random_space(rng, &mut text);
+    if rng.below(5) == 0 && !text.is_empty() {
+        let mut chars: Vec<char> = text.chars().collect();
+        let at = rng.below(chars.len() as u64) as usize;
+        match rng.below(3) {
+            0 => {
+                chars.remove(at);
+            }
+            1 => chars.insert(at, *rng.pick(NOISE)),
+            _ => chars[at] = *rng.pick(NOISE),
+        }
+        text = chars.into_iter().collect();
+    }
+    text
+}
+
+fn run_json_script_lines(c_cli: &str, lines: &[String]) -> Vec<String> {
+    let mut child = Command::new(c_cli)
+        .arg("diff-rtdb")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-rtdb");
+    let mut stdin = child.stdin.take().unwrap();
+    let owned = lines.to_vec();
+    let writer = std::thread::spawn(move || {
+        for line in &owned {
+            writeln!(stdin, "&{line}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-rtdb");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-rtdb failed on the JSON script: {:?}", out.status);
+    BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect()
+}
+
+fn hex_or_dash(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        "-".to_owned()
+    } else {
+        hex(bytes)
+    }
+}
+
+/// The JSON reader and renderer against `fireemu_adapter_database::{json_parse, json_text, body_text}`: the two
+/// PICT tables, random bodies under every reading, the bodies written to a tree and read back in every form,
+/// doubles in Java's form, and the decoding of bytes that are not UTF-8.
+/// With `FEMU_RTDB_JSON_GOLDEN_OUT` set, the PICT rows and the first random lines are also written with the
+/// expected answers, for the C unit test (test/data/rtdb/json-cases.golden).
+pub fn run_diff_rtdb_json(c_cli: &str) {
+    let mut rng = Rng(0x6a73_6f6e_7274_6434);
+    let mut lines: Vec<String> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+    let mut java_differences = 0usize;
+
+    let push_text = |lines: &mut Vec<String>, expected: &mut Vec<String>, mode: char, text: &str, more: u64| {
+        let column = hex_or_dash(text.as_bytes());
+        lines.push(format!("R\t{mode}\t{column}"));
+        expected.push(json_read_answer(mode, text));
+        if more & 1 != 0 {
+            lines.push(format!("P\t{column}"));
+            expected.push(match json_parse::parse(text) {
+                Ok(json) => hex(json_text::render(&json, json_text::Style::Pretty).as_bytes()),
+                Err(_) => "ERR".to_owned(),
+            });
+        }
+        if more & 2 != 0 {
+            lines.push(format!("T\t{column}"));
+            expected.push(json_tree_answer(text));
+        }
+    };
+    let mut push_double = |lines: &mut Vec<String>, expected: &mut Vec<String>, value: f64| {
+        let (text, differs) = java_double_expected(value);
+        java_differences += usize::from(differs);
+        lines.push(format!("D\t{:016x}", value.to_bits()));
+        expected.push(text);
+    };
+
+    let table = std::fs::read_to_string("verification/pict/rtdb-json-read.tsv").expect("rtdb-json-read.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [mode, shape, text, number, layout] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        let body = pict_json_text(shape, text, number, layout);
+        push_text(&mut lines, &mut expected, json_mode_letter(mode), &body, 3);
+    }
+    let table = std::fs::read_to_string("verification/pict/rtdb-java-double.tsv").expect("rtdb-java-double.tsv");
+    for row in table.lines().skip(1) {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [sign, range, digits, neighbor] = cols.as_slice() else {
+            panic!("malformed PICT row {row:?}");
+        };
+        push_double(&mut lines, &mut expected, pict_double(sign, range, digits, neighbor));
+    }
+    let pict_lines = lines.len();
+
+    // Random bodies under a random reading; some also rendered pretty and written to a tree.
+    const MODES: &[char] = &['p', 'x', 'k', 'c', 'f', 'F', 'r', 'a', 'u', 'o', 'O', 'n'];
+    let bodies = 40_000usize;
+    let mut golden_lines = 0usize;
+    for i in 0..bodies {
+        let text = json_random_text(&mut rng);
+        let mode = *rng.pick(MODES);
+        let more = match rng.below(6) {
+            0 => 1,
+            1 | 2 => 2,
+            _ => 0,
+        };
+        push_text(&mut lines, &mut expected, mode, &text, more);
+        if i == 1_199 {
+            golden_lines = lines.len();
+        }
+    }
+
+    // Doubles: the boundaries of the plain notation, the extremes, powers of ten, random bits, short decimals.
+    let doubles_from = lines.len();
+    for text in [
+        "1e10", "1e-5", "4.9e-324", "1e7", "9999999.999999998", "0.001", "9.999999999999998e-4", "1e-3", "1e-4",
+        "1e6", "1.7976931348623157e308", "2.2250738585072014e-308", "2.225073858507201e-308", "0.1", "0.3", "1e21",
+        "1e22", "1e23", "8.41e21", "5e-324", "1e-323", "1.5e-323", "2e-323", "9007199254740993", "0.5", "123456.7",
+    ] {
+        let value: f64 = text.parse().expect("a double");
+        push_double(&mut lines, &mut expected, value);
+        push_double(&mut lines, &mut expected, -value);
+    }
+    for value in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        push_double(&mut lines, &mut expected, value);
+    }
+    for exponent in -330i32..=310 {
+        for mantissa in ["1", "9", "1.5", "9.999999999999999", "1.0000000000000002"] {
+            let value: f64 = format!("{mantissa}e{exponent}").parse().expect("a double");
+            push_double(&mut lines, &mut expected, value);
+        }
+    }
+    for bits in 1u64..=3000 {
+        push_double(&mut lines, &mut expected, f64::from_bits(bits));
+    }
+    for _ in 0..30_000 {
+        let value = match rng.below(3) {
+            0 => f64::from_bits(rng.next()),
+            1 => format!("{}e{}", rng.below(100_000), rng.below(660) as i64 - 340).parse().expect("a double"),
+            _ => (rng.below(2_000_000_000) as f64 - 1e9) / [1.0, 10.0, 100.0, 1e3, 1e6][rng.below(5) as usize],
+        };
+        push_double(&mut lines, &mut expected, value);
+    }
+    let doubles = lines.len() - doubles_from;
+
+    // Bytes that are not UTF-8: the text they decode to, then that text read.
+    let decoded_from = lines.len();
+    const BYTES: &[u8] = &[
+        b'{', b'}', b'[', b']', b'"', b':', b',', b'a', b'1', b' ', 0x80, 0xbf, 0xc2, 0xc3, 0xa9, 0xe0, 0xa0, 0xe2,
+        0x82, 0xac, 0xed, 0x9f, 0xb0, 0xf0, 0x90, 0x9f, 0x98, 0xf4, 0x8f, 0xff, 0xc0, 0xf5, 0xef, 0xbb,
+    ];
+    let mut decodings = 0usize;
+    let mut decode = |lines: &mut Vec<String>, expected: &mut Vec<String>, bytes: &[u8]| {
+        let text = body_text::decode_as_official(bytes);
+        let utf8 = matches!(text, std::borrow::Cow::Borrowed(_));
+        lines.push(format!("Y\t{}", hex_or_dash(bytes)));
+        expected.push(format!("{}\t{}", u8::from(utf8), hex(text.as_bytes())));
+        lines.push(format!("R\tp\t{}", hex_or_dash(text.as_bytes())));
+        expected.push(json_read_answer('p', &text));
+        decodings += 1;
+    };
+    for a in 0u16..=255 {
+        for b in [0x00u8, 0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc2, 0xe0, 0xed, 0xf0, 0xf4, 0xff] {
+            decode(&mut lines, &mut expected, &[a as u8, b, 0x80, 0x22]);
+        }
+    }
+    for _ in 0..20_000 {
+        let len = rng.below(14) as usize;
+        let bytes: Vec<u8> = (0..len).map(|_| *rng.pick(BYTES)).collect();
+        decode(&mut lines, &mut expected, &bytes);
+    }
+    let _ = decoded_from;
+
+    let answers = run_json_script_lines(c_cli, &lines);
+    assert_eq!(answers.len(), lines.len(), "femu_cli answered {} of {} JSON script lines", answers.len(), lines.len());
+    let mut divergences = 0usize;
+    let mut other_digits = 0usize;
+    let mut accepted: Vec<&String> = Vec::with_capacity(lines.len());
+    for ((line, want), got) in lines.iter().zip(&expected).zip(&answers) {
+        if got != want && !line.starts_with('D') && same_answer_but_double_digits(want, got) {
+            // A body holding a double the reference writes with other digits than Java (the doubles themselves are
+            // compared with Java's text in the `D` lines).
+            other_digits += 1;
+            accepted.push(got);
+            continue;
+        }
+        accepted.push(want);
+        if got != want {
+            divergences += 1;
+            if divergences <= 10 {
+                let mut shown = line.clone();
+                if let Some(column) = line.rsplit('\t').next() {
+                    if !line.starts_with('D') && column != "-" {
+                        let bytes: Vec<u8> = (0..column.len() / 2)
+                            .map(|i| u8::from_str_radix(&column[2 * i..2 * i + 2], 16).unwrap_or(b'?'))
+                            .collect();
+                        shown = format!("{line}  ({})", esc(&bytes));
+                    }
+                }
+                eprintln!("[diff-oracle] rtdb JSON divergence: {shown}\n  reference: {want}\n  C:         {got}");
+            }
+        }
+    }
+    assert_eq!(divergences, 0, "{divergences} RTDB JSON divergences");
+    if let Ok(path) = std::env::var("FEMU_RTDB_JSON_GOLDEN_OUT") {
+        let mut text = String::from(
+            "# Lines of the JSON script (native/rtdb/femu_rtdb_json_script.h) and the expected answers, written by\n# tools/diff-oracle (FEMU_RTDB_JSON_GOLDEN_OUT): the rows of verification/pict/rtdb-json-read.tsv and\n# rtdb-java-double.tsv, then random bodies. The answers are those of fireemu_adapter_database, but for the\n# doubles Java writes otherwise than it does (4.9E-324), where they are Java's (the nearest two-digit decimal for the smallest doubles, the even digit of a tie).\n",
+        );
+        for (line, want) in lines.iter().zip(&accepted).take(golden_lines) {
+            if line.len() + want.len() < 6000 {
+                text.push_str(&format!("{line} => {want}\n"));
+            }
+        }
+        std::fs::write(&path, text).expect("write the golden JSON cases");
+    }
+    println!(
+        "[diff-oracle] RTDB JSON: {} script lines ({pict_lines} from the PICT tables, {bodies} random bodies under 12 readings, {doubles} doubles, {decodings} byte strings decoded and read) matched `fireemu_adapter_database` 100% (0 divergences; {java_differences} doubles compared with the digits Java writes where the reference writes others, and {other_digits} bodies holding such a double compared as values).",
+        lines.len()
     );
 }

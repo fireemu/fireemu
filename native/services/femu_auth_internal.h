@@ -8,6 +8,7 @@
  * as one `femu_auth_route_fn_t`: it returns `false` without touching the reply when the request is not its own,
  * and otherwise answers it fully (status, reason, content type and body) and returns `true`. */
 
+#include "femu_pwhash.h"
 #include "femu_services_internal.h"
 
 /* --- An Extra Route --- */
@@ -84,6 +85,7 @@ typedef struct {
   femu_slice_t uid;
   femu_slice_t email;
   bool email_verified;
+  bool email_verified_recorded; /* imported by a strict batchCreate: `emailVerified` is reported without an address */
   femu_slice_t phone_number;
   femu_slice_t display_name;
   femu_slice_t photo_url;
@@ -99,6 +101,7 @@ typedef struct {
   bool has_emulator_valid_since;
   int64_t emulator_valid_since_sec;
   const femu_json_val_t *custom_claims;
+  femu_slice_t custom_attributes_text; /* strict: the `customAttributes` text the claims were set from (NULL: none) */
   auth_idp_info_t providers[FEMU_AUTH_MAX_PROVIDERS];
   size_t provider_count;
   /* Millisecond epochs. An account an admin created, or one imported without them, has no sign-in and no
@@ -307,6 +310,30 @@ const char *auth_verify_signed_custom_token(const femu_services_t *svc,
 
 /* A member as a string (`{NULL, 0}` when absent or not a string). */
 femu_slice_t auth_json_str_member(const femu_json_val_t *obj, const char *name);
+
+/* --- Imported password hashes (femu_auth_import.c) --- */
+
+/* Whether an account's stored `passwordHash` is an imported foreign hash rather than this emulator's digest. */
+bool auth_password_hash_is_imported(femu_slice_t stored);
+
+/* The stored text of an imported hash: `spec` (NULL: the unspecified spec, which no password matches) with the
+ * row's hash and salt. `false` when out of memory. */
+bool auth_imported_hash_encode(const femu_pwhash_spec_t *spec,
+                               femu_slice_t hash,
+                               femu_slice_t salt,
+                               femu_arena_t *arena,
+                               femu_slice_t *out_stored);
+
+typedef enum {
+  AUTH_IMPORTED_NO_MATCH = 0,
+  AUTH_IMPORTED_MATCH,
+  AUTH_IMPORTED_FAILURE, /* the spec cannot be evaluated: the sign-in fails internally */
+  AUTH_IMPORTED_OOM
+} auth_imported_verdict_t;
+
+/* Checks `password` against a stored imported hash (`ImportedHashes::verify`). A spec outside the work bounds is
+ * never derived: `strict` fails the sign-in, the emulator profile answers no match. */
+auth_imported_verdict_t auth_imported_hash_check(bool strict, femu_slice_t stored, femu_slice_t password, femu_arena_t *arena);
 femu_slice_t auth_str_field(const femu_json_val_t *obj, const char *name);
 /* A member as an integer; `false` when absent or not an integer. */
 bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out);
@@ -370,6 +397,21 @@ femu_slice_t auth_tenant_current(void);
 uint64_t auth_tenant_current_incarnation(void);
 /* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);
+/* Called by `femu_services_reset_all` and `femu_services_restore` once the project's store is replaced, with a view
+ * of the replaced store (destroyed here): keeps the tenant creation sequence, the deletions of this run and the IDs
+ * of the tenants that disappeared, so that no tenant ID is ever handed out twice. `false` when out of memory. */
+bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
+/* The store that replaces the project's at a reset (`checkpoint` NULL) or a restore, with that history in it, built
+ * before anything is replaced; `false` leaves the service as it was. Published with `femu_btree_adopt_fork`. */
+/* Strict: retires the key the session signs its tokens with (a reset or a restore); the next request draws another. */
+void femu_auth_retire_session_key(femu_services_t *svc);
+bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next);
+/* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
+ * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */
+void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
+/* Whether an ID token's claims name the running scope's epoch (jwt.rs `validate_token_claims`, WrongSessionEpoch).
+ * A token without the claim is refused under strict and taken as a foreign unsigned token by the emulator profile. */
+bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);
 /* The refresh token without its tenant prefix: `true` with `*out` the inner token when the prefix names the running
  * tenant, or when there is neither prefix nor tenant; `false` otherwise. */
 bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out);
