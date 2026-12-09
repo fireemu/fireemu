@@ -233,7 +233,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
       femu_ps_buf_free(&b);
     }
   } else {
-    understood = false;
+    understood = femu_ps_pb_diff_handle(out, f, nf);
   }
   for (size_t i = 0U; i < nstore; i++) free(store[i].ptr);
   femu_ps_error_reset(&err);
