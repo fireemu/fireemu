@@ -3052,6 +3052,25 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
     /* Only the Storage port takes chunked bodies: the Admin SDK streams its uploads that way. */
     femu_wire_err_t we = femu_http1_parse_request_ex(
         femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, c->is_storage_port, &req);
+    /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
+     * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
+     * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
+     * already in is consumed and the connection kept; otherwise it is not read and the connection closes after the
+     * answer, as hyper does with a body it was not asked to read. The Functions port forwards `Origin` to the user's
+     * function like the reference's (`function_origin`), whose CORS is the function's own. */
+    femu_slice_t gate_origin = femu_slice_from_bytes(NULL, 0U);
+    if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin)) {
+      bool whole = we == FEMU_WIRE_OK;
+      send_http1_slice(srv, c, 403U, "Forbidden", NULL, NULL, 0U, femu_slice_from_cstr("forbidden origin"),
+                       whole && req.keep_alive);
+      c->sent_100_continue = false;
+      if (!c->active) return;
+      if (!whole) break; /* Closing: nothing more is read from this connection. */
+      size_t rest = c->rlen - req.consumed_bytes;
+      if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
+      c->rlen = rest;
+      continue;
+    }
     if (we == FEMU_WIRE_OK && req.body_chunked) {
       /* Decode in place: the decoded body is never longer than its framing, and nothing else points into it. */
       uint8_t *body_at = c->rbuf + (size_t)(req.body.ptr - c->rbuf);
@@ -3099,23 +3118,15 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
 
     c->sent_100_continue = false;
     size_t consumed = req.consumed_bytes;
-    femu_slice_t gate_origin;
-    bool origin_refused = !c->is_functions_port && origin_forbidden(&req, &gate_origin);
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
-     * buffer, which no browser sends, gets no CORS headers). */
+     * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
     bool control_route = c->is_control && !control_port_serves_auth(req.path_raw);
-    if (!origin_refused && control_route && gate_origin.len <= sizeof(c->cors_origin)) {
+    if (control_route && gate_origin.len <= sizeof(c->cors_origin)) {
       if (gate_origin.len > 0U) memcpy(c->cors_origin, gate_origin.ptr, gate_origin.len);
       c->cors_origin_len = gate_origin.len;
       c->cors_reply = true;
     }
-    if (origin_refused) {
-      /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
-       * `has_forbidden_origin`, `storage_server.rs`): 403 before any route. The Functions port forwards `Origin` to
-       * the user's function like the reference's (`function_origin`), whose CORS is the function's own. */
-      send_http1_slice(srv, c, 403U, "Forbidden", NULL, NULL, 0U, femu_slice_from_cstr("forbidden origin"),
-                       req.keep_alive);
-    } else if (c->is_functions_port) {
+    if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
     } else if (c->is_storage_port) {
       handle_storage_port_http1(srv, c, &req);
@@ -3149,6 +3160,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
       break;
     }
+    c->cors_reply = false; /* Answered: nothing sent before the next request is read (a 413) carries its CORS. */
   }
 }
 

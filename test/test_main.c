@@ -12278,6 +12278,17 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"uid\":null") != NULL);
+  /* A callable answers every `Origin` it was sent, joined with `, ` as Node hands them to the SDK's CORS middleware
+   * (reference functions `http.rs` `function_origin`). */
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/api-echoCall HTTP/1.1\r\nHost: localhost\r\n"
+               "Origin: http://localhost:3000\r\nOrigin: https://external.example.com\r\n"
+               "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kCallMsg) - 1U, kCallMsg);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "access-control-allow-origin: http://localhost:3000, https://external.example.com\r\n") !=
+            NULL);
 
   n = snprintf(req, sizeof(req),
                "POST /demo-m7/us-central1/api-echoCall HTTP/1.1\r\nHost: localhost\r\n"
@@ -24034,6 +24045,26 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_reads_declared_callable_opti
   /* `enforceAppCheck: true`, declared only in the options: no token and a bad token are refused, a valid one passes. */
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
   CHECK(strstr(resp, "\"status\":\"UNAUTHENTICATED\"") != NULL);
+  /* The runtime's own refusal echoes every `Origin` joined with `, ` (reference functions `http.rs` `function_origin`),
+   * as the worker's CORS middleware does for the replies it makes. */
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded",
+                 "Origin: http://localhost:3000\r\nOrigin: https://external.example.com\r\n", NULL, k_call, resp,
+                 sizeof(resp)) == 401U);
+  CHECK(strstr(resp, "Access-Control-Allow-Origin: http://localhost:3000, https://external.example.com\r\n") != NULL);
+  /* A set past the 256 bytes a proxied reply keeps is echoed as no origin, never as a part of the set. */
+  {
+    static char many[1024];
+    char a[201], b[101];
+    memset(a, 'a', sizeof(a) - 1U);
+    a[sizeof(a) - 1U] = '\0';
+    memset(b, 'b', sizeof(b) - 1U);
+    b[sizeof(b) - 1U] = '\0';
+    snprintf(many, sizeof(many), "Origin: http://%s.example\r\nOrigin: http://%s.example\r\nOrigin: http://c.example\r\n",
+             a, b);
+    CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", many, NULL, k_call, resp, sizeof(resp)) ==
+          401U);
+    CHECK(strstr(resp, "Access-Control-Allow-Origin") == NULL && strstr(resp, "c.example") == NULL);
+  }
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", "X-Firebase-AppCheck: not-a-token\r\n", NULL, k_call,
                  resp, sizeof(resp)) == 401U);
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
@@ -24696,6 +24727,463 @@ static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
   femu_server_destroy(&srv);
 }
 
+/* --- Origin gate: review notes (N3, N8, header spellings, HPACK spellings, state, `/v0` caching) --- */
+
+/* Opens a raw h2c connection to the data port and sends `frames` after the preface and an empty SETTINGS; collects,
+ * per odd stream id 1..15, the first HEADERS block, whether it ended, and any RST_STREAM code. */
+typedef struct {
+  size_t hdr_len;
+  uint8_t hdr[64];
+  bool ended;
+  bool rst;
+  uint32_t rst_code;
+} oh_stream_t;
+
+static void oh_h2_exchange(femu_server_t *srv, const uint8_t *frames, size_t frames_len, oh_stream_t st[8]) {
+  static uint8_t out[8192], in[65536];
+  memset(st, 0, 8U * sizeof(oh_stream_t));
+  size_t op = 0U;
+  memcpy(out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+  op += 24U;
+  femu_h2_write_frame_header(out + op, 0U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  op += 9U;
+  CHECK(op + frames_len <= sizeof(out));
+  memcpy(out + op, frames, frames_len);
+  op += frames_len;
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0 && femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = htons(srv->bound_firestore_port);
+  (void)connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+  size_t sent = 0U, got = 0U;
+  for (int spin = 0; spin < 300; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (sent < op) {
+      ssize_t w = write(fd, out + sent, op - sent);
+      if (w > 0) sent += (size_t)w;
+    }
+    ssize_t r = read(fd, in + got, sizeof(in) - got);
+    if (r > 0) got += (size_t)r;
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  size_t pos = 0U;
+  while (pos + 9U <= got) {
+    femu_h2_frame_hdr_t fh;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(in + pos, got - pos), &fh) == FEMU_WIRE_OK);
+    if (pos + 9U + fh.length > got) break;
+    if (fh.stream_id >= 1U && fh.stream_id <= 15U && (fh.stream_id & 1U) == 1U) {
+      oh_stream_t *s = &st[fh.stream_id / 2U];
+      if (fh.type == FEMU_H2_FRAME_HEADERS && s->hdr_len == 0U) {
+        s->hdr_len = fh.length < sizeof(s->hdr) ? fh.length : sizeof(s->hdr);
+        memcpy(s->hdr, in + pos + 9U, s->hdr_len);
+      }
+      if ((fh.type == FEMU_H2_FRAME_HEADERS || fh.type == FEMU_H2_FRAME_DATA) &&
+          (fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) {
+        s->ended = true;
+      }
+      if (fh.type == FEMU_H2_FRAME_RST_STREAM && fh.length == 4U) {
+        const uint8_t *p = in + pos + 9U;
+        s->rst = true;
+        s->rst_code = ((uint32_t)p[0] << 24U) | ((uint32_t)p[1] << 16U) | ((uint32_t)p[2] << 8U) | (uint32_t)p[3];
+      }
+    }
+    pos += 9U + fh.length;
+  }
+}
+
+/* The fields every probe call carries: POST, http, `:path` Commit, gRPC content type, no credential (so App Check,
+ * enforced for Firestore in `k_ac_config`, observes the call). */
+static size_t oh_common_fields(uint8_t *hb) {
+  static const char kPath[] = "/google.firestore.v1.Firestore/Commit";
+  size_t b = 0U;
+  hb[b++] = 0x83U;
+  hb[b++] = 0x86U;
+  hb[b++] = 0x04U;
+  hb[b++] = (uint8_t)(sizeof(kPath) - 1U);
+  memcpy(hb + b, kPath, sizeof(kPath) - 1U);
+  b += sizeof(kPath) - 1U;
+  hb[b++] = 0x0FU;
+  hb[b++] = 0x10U;
+  hb[b++] = 16U;
+  memcpy(hb + b, "application/grpc", 16U);
+  b += 16U;
+  return b;
+}
+
+/* A literal field without indexing, new name. */
+static size_t oh_literal(uint8_t *hb, const char *name, const uint8_t *val, size_t val_len, bool huffman) {
+  size_t b = 0U;
+  hb[b++] = 0x00U;
+  hb[b++] = (uint8_t)strlen(name);
+  memcpy(hb + b, name, strlen(name));
+  b += strlen(name);
+  hb[b++] = (uint8_t)((huffman ? 0x80U : 0x00U) | val_len);
+  memcpy(hb + b, val, val_len);
+  return b + val_len;
+}
+
+/* The DATA frame of a Commit of nothing to `projects/demo-ac/databases/(default)`. */
+static size_t oh_commit_data(uint8_t *out, uint32_t sid) {
+  static const char kDb[] = "projects/demo-ac/databases/(default)";
+  femu_h2_write_frame_header(out, (uint32_t)(5U + 2U + sizeof(kDb) - 1U), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM,
+                             sid);
+  femu_grpc_write_frame_header(out + 9U, 0U, (uint32_t)(2U + sizeof(kDb) - 1U));
+  out[14] = 0x0AU;
+  out[15] = (uint8_t)(sizeof(kDb) - 1U);
+  memcpy(out + 16U, kDb, sizeof(kDb) - 1U);
+  return 16U + sizeof(kDb) - 1U;
+}
+
+static size_t oh_headers_frame(uint8_t *out, uint32_t sid, const uint8_t *hb, size_t b) {
+  femu_h2_write_frame_header(out, (uint32_t)b, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, sid);
+  memcpy(out + 9U, hb, b);
+  return 9U + b;
+}
+
+static size_t oh_observations(femu_server_t *srv, char *out, size_t cap) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_slice_t obs;
+  CHECK(femu_appcheck_observations_json(srv->services.appcheck, femu_slice_from_cstr("default"),
+                                        femu_slice_from_cstr("demo-ac"), &arena, &obs));
+  size_t n = obs.len < cap - 1U ? obs.len : cap - 1U;
+  memcpy(out, obs.ptr, n);
+  out[n] = '\0';
+  femu_arena_destroy(&arena);
+  return n;
+}
+
+/* Every HPACK spelling of an `origin` field is judged (reference: hyper decodes the block, then `has_forbidden_origin`):
+ * a field carried in the second CONTINUATION, a field inserted in the dynamic table and named by its index on a later
+ * stream, and a Huffman-coded value. A refused call reaches neither App Check (no observation) nor a lock wait. An
+ * upper-case field name is not HTTP/2 (RFC 9113 8.2.1): the stream is reset with PROTOCOL_ERROR. */
+static FEMU_TEST_NOINLINE void test_origin_gate_hpack_spellings(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ac";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.appcheck_config_json = k_ac_config;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static char before[16384], after[16384];
+  static uint8_t frames[4096];
+  uint8_t hb[512];
+  oh_stream_t st[8];
+  static const uint8_t kHuffEvil[] = {0x9DU, 0x29U, 0xADU, 0x17U, 0x18U, 0x60U, 0xBDU, 0xCDU,
+                                      0x42U, 0xE5U, 0xF2U, 0x3AU, 0x6BU, 0xA0U, 0xBFU}; /* https://evil.example */
+  static const uint8_t kHuffLocal[] = {0x9DU, 0x29U, 0xAEU, 0xE3U, 0x0CU, 0x50U, 0x72U, 0x0EU,
+                                       0x89U, 0xCEU, 0x84U, 0xDCU, 0x64U, 0x00U, 0x07U}; /* http://localhost:3000 */
+  static const char kEvil[] = "https://evil.example";
+
+  (void)oh_observations(&srv, before, sizeof(before));
+  CHECK(femu_services_tx_wait_count(&srv.services) == 0U);
+
+  /* 1. `origin` in the second CONTINUATION. */
+  size_t fp = 0U, b = oh_common_fields(hb);
+  femu_h2_write_frame_header(frames + fp, 4U, FEMU_H2_FRAME_HEADERS, 0U, 1U);
+  memcpy(frames + fp + 9U, hb, 4U);
+  fp += 13U;
+  femu_h2_write_frame_header(frames + fp, (uint32_t)(b - 4U), FEMU_H2_FRAME_CONTINUATION, 0U, 1U);
+  memcpy(frames + fp + 9U, hb + 4U, b - 4U);
+  fp += 9U + b - 4U;
+  size_t ol = oh_literal(hb, "origin", (const uint8_t *)kEvil, sizeof(kEvil) - 1U, false);
+  femu_h2_write_frame_header(frames + fp, (uint32_t)ol, FEMU_H2_FRAME_CONTINUATION, FEMU_H2_FLAG_END_HEADERS, 1U);
+  memcpy(frames + fp + 9U, hb, ol);
+  fp += 9U + ol;
+  fp += oh_commit_data(frames + fp, 1U);
+  /* 2. Stream 3 inserts a foreign `origin` in the dynamic table (incremental indexing, new name): refused itself;
+   *    stream 5 names it by index 62 only: refused as well. */
+  b = oh_common_fields(hb);
+  hb[b++] = 0x40U;
+  hb[b++] = 6U;
+  memcpy(hb + b, "origin", 6U);
+  b += 6U;
+  hb[b++] = (uint8_t)(sizeof(kEvil) - 1U);
+  memcpy(hb + b, kEvil, sizeof(kEvil) - 1U);
+  b += sizeof(kEvil) - 1U;
+  fp += oh_headers_frame(frames + fp, 3U, hb, b);
+  fp += oh_commit_data(frames + fp, 3U);
+  b = oh_common_fields(hb);
+  hb[b++] = 0xBEU; /* Indexed field 62 */
+  fp += oh_headers_frame(frames + fp, 5U, hb, b);
+  fp += oh_commit_data(frames + fp, 5U);
+  /* 3. A Huffman-coded foreign value. */
+  b = oh_common_fields(hb);
+  b += oh_literal(hb + b, "origin", kHuffEvil, sizeof(kHuffEvil), true);
+  fp += oh_headers_frame(frames + fp, 7U, hb, b);
+  fp += oh_commit_data(frames + fp, 7U);
+  /* 4. An upper-case `Origin` field name. */
+  b = oh_common_fields(hb);
+  b += oh_literal(hb + b, "Origin", (const uint8_t *)kEvil, sizeof(kEvil) - 1U, false);
+  fp += oh_headers_frame(frames + fp, 9U, hb, b);
+  oh_h2_exchange(&srv, frames, fp, st);
+  for (size_t i = 0U; i < 4U; i++) {
+    CHECK(st[i].ended && st[i].hdr_len >= 5U && memcmp(st[i].hdr, "\x08\x03" "403", 5U) == 0);
+  }
+  CHECK(st[4].rst && st[4].rst_code == FEMU_H2_PROTOCOL_ERROR && st[4].hdr_len == 0U);
+  (void)oh_observations(&srv, after, sizeof(after));
+  CHECK(strcmp(before, after) == 0);
+  CHECK(femu_services_tx_wait_count(&srv.services) == 0U);
+
+  /* The probes see a call that passes: a Huffman-coded loopback `origin` reaches App Check, which observes it and
+   * refuses it for want of a token (PERMISSION_DENIED in a 200). */
+  b = oh_common_fields(hb);
+  b += oh_literal(hb + b, "origin", kHuffLocal, sizeof(kHuffLocal), true);
+  fp = oh_headers_frame(frames, 1U, hb, b);
+  fp += oh_commit_data(frames + fp, 1U);
+  oh_h2_exchange(&srv, frames, fp, st);
+  CHECK(st[0].ended && st[0].hdr_len >= 1U && st[0].hdr[0] == 0x88U);
+  (void)oh_observations(&srv, after, sizeof(after));
+  CHECK(strcmp(before, after) != 0);
+  femu_server_destroy(&srv);
+}
+
+/* Header spellings on HTTP/1, on the control, data and dedicated Storage ports: `origin` and `ORIGIN` are two Origin
+ * fields (403), a value with spaces around it is the value (it passes), one field listing two origins is not an origin
+ * (403), and a folded line is not HTTP/1.1 (400, RFC 9112 5.2). */
+static FEMU_TEST_NOINLINE void test_origin_gate_http1_spellings(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  const uint16_t ports[3] = {srv.bound_http_port, srv.bound_firestore_port, srv.bound_storage_port};
+  static const char *const kPaths[3] = {"/v1/capabilities", "/", "/v0/b/demo-bucket/o"};
+  for (size_t pi = 0U; pi < 3U; pi++) {
+    og_check_refused(ao_send(&srv, ports[pi], "GET", kPaths[pi],
+                             "origin: http://localhost:3000\r\nORIGIN: http://localhost:3000\r\n", "", resp,
+                             sizeof(resp)));
+    og_check_refused(ao_send(&srv, ports[pi], "GET", kPaths[pi],
+                             "origin: http://localhost:3000\r\nORIGIN: https://evil.example\r\n", "", resp,
+                             sizeof(resp)));
+    og_check_refused(ao_send(&srv, ports[pi], "GET", kPaths[pi],
+                             "Origin: http://localhost:3000, http://evil.com\r\n", "", resp, sizeof(resp)));
+    const char *r = ao_send(&srv, ports[pi], "GET", kPaths[pi],
+                            "Origin: \t http://localhost:3000 \t\r\nAuthorization: Bearer owner\r\n", "", resp,
+                            sizeof(resp));
+    CHECK(strstr(r, "200 OK") != NULL);
+    r = ao_send(&srv, ports[pi], "GET", kPaths[pi], "Origin: http://localhost:3000\r\n https://evil.example\r\n", "",
+                resp, sizeof(resp));
+    CHECK(strncmp(r, "HTTP/1.1 400 Bad Request\r\n", 26U) == 0);
+  }
+  femu_server_destroy(&srv);
+}
+
+/* A page on another site changes nothing through the routes that change the most: the data port's
+ * `DELETE /emulator/v1/projects/{p}/databases/(default)/documents`, the Storage port's `PUT /internal/setRules`, the
+ * control port's `/reset` (with the control token, which does not make a foreign page local). */
+static FEMU_TEST_NOINLINE void test_origin_gate_keeps_state(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char hdrs[512];
+  CHECK(strstr(ao_send(&srv, srv.bound_firestore_port, "POST",
+                       "/v1/projects/demo-test/databases/(default)/documents/og?documentId=ks1",
+                       "Authorization: Bearer owner\r\nContent-Type: application/json\r\n", "{\"fields\":{}}", resp,
+                       sizeof(resp)),
+               "200 OK") != NULL);
+  CHECK(strstr(ao_send(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/snapshots", "", "{\"name\":\"ks\"}",
+                       resp, sizeof(resp)),
+               "200 OK") != NULL);
+  size_t snaps = 0U;
+  for (size_t i = 0U; i < sizeof(srv.store.snapshots) / sizeof(srv.store.snapshots[0]); i++) {
+    if (srv.store.snapshots[i].valid) snaps++;
+  }
+  CHECK(snaps == 1U);
+  static const char *const kForeign[] = {"https://evil.example", "null"};
+  for (size_t i = 0U; i < 2U; i++) {
+    snprintf(hdrs, sizeof(hdrs), "Origin: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\n",
+             kForeign[i], srv.control_token);
+    og_check_refused(ao_send(&srv, srv.bound_firestore_port, "DELETE",
+                             "/emulator/v1/projects/demo-test/databases/(default)/documents", hdrs, "", resp,
+                             sizeof(resp)));
+    og_check_refused(ao_send(&srv, srv.bound_storage_port, "PUT", "/internal/setRules", hdrs,
+                             "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
+                             "firebase.storage { match /b/{b}/o { match /{p=**} { allow read, write: if true; } } }\"}]}}",
+                             resp, sizeof(resp)));
+    og_check_refused(ao_send(&srv, srv.bound_http_port, "POST", "/reset", hdrs, "", resp, sizeof(resp)));
+    og_check_refused(ao_send(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/reset", hdrs, "", resp,
+                             sizeof(resp)));
+  }
+  CHECK(og_doc_exists(&srv, "ks1", resp, sizeof(resp)));
+  CHECK(srv.services.storage_rules == NULL);
+  size_t snaps_after = 0U;
+  for (size_t i = 0U; i < sizeof(srv.store.snapshots) / sizeof(srv.store.snapshots[0]); i++) {
+    if (srv.store.snapshots[i].valid) snaps_after++;
+  }
+  CHECK(snaps_after == snaps);
+  femu_server_destroy(&srv);
+}
+
+/* Reads everything a raw request gets until the server closes the connection (or a bound of turns). */
+static size_t oh_raw_until_close(femu_server_t *srv, uint16_t port, const char *req, uint8_t *resp, size_t cap,
+                                 bool *closed) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0 && femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sa.sin_port = htons(port);
+  (void)connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+  size_t len = strlen(req), sent = 0U, got = 0U;
+  *closed = false;
+  for (int spin = 0; spin < 300 && !*closed; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (sent < len) {
+      ssize_t w = write(fd, req + sent, len - sent);
+      if (w > 0) sent += (size_t)w;
+    }
+    ssize_t r = read(fd, resp + got, cap - 1U - got);
+    if (r > 0) got += (size_t)r;
+    if (r == 0 || (r < 0 && errno == ECONNRESET)) *closed = true;
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  resp[got] = '\0';
+  return got;
+}
+
+/* N8: the gate decides once the header block is in, as hyper hands the request to the reference's service before any
+ * body is read: a foreign page's `Expect: 100-continue` gets no `100 Continue`, its body is never read (a declared
+ * length past every limit is still 403, not 413), and the connection is closed (hyper drops a body it did not read).
+ * A loopback page keeps its `100 Continue`. */
+static FEMU_TEST_NOINLINE void test_origin_gate_before_body(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char req[1024];
+  bool closed = false;
+  const uint16_t ports[3] = {srv.bound_http_port, srv.bound_firestore_port, srv.bound_storage_port};
+  static const char *const kPaths[3] = {"/v1/storage/rules", "/v1/projects/demo-test/databases/(default)/documents/bb",
+                                        "/v0/b/demo-bucket/o?name=bb.txt"};
+  static const char *const kLengths[2] = {"200000", "900000000"};
+  for (size_t pi = 0U; pi < 3U; pi++) {
+    for (size_t li = 0U; li < 2U; li++) {
+      snprintf(req, sizeof(req),
+               "POST %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: https://evil.example\r\nExpect: 100-continue\r\n"
+               "Content-Type: application/json\r\nContent-Length: %s\r\n\r\n",
+               kPaths[pi], (unsigned)ports[pi], kLengths[li]);
+      (void)oh_raw_until_close(&srv, ports[pi], req, resp, sizeof(resp), &closed);
+      CHECK(strncmp((const char *)resp, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0);
+      CHECK(strstr((const char *)resp, "100 Continue") == NULL);
+      CHECK(strstr((const char *)resp, "\r\n\r\nforbidden origin") != NULL);
+      CHECK(closed);
+    }
+    /* A loopback page is told to go on. */
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nOrigin: http://localhost:3000\r\nExpect: 100-continue\r\n"
+             "Content-Type: application/json\r\nContent-Length: 200000\r\n\r\n",
+             kPaths[pi], (unsigned)ports[pi]);
+    (void)oh_raw_until_close(&srv, ports[pi], req, resp, sizeof(resp), &closed);
+    CHECK(strncmp((const char *)resp, "HTTP/1.1 100 Continue\r\n\r\n", 25U) == 0);
+  }
+  /* The `Host` guard still comes first (reference: `host_guard::admits_request` before `parse_origin_headers`). */
+  for (size_t pi = 0U; pi < 3U; pi++) {
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+             kPaths[pi]);
+    (void)oh_raw_until_close(&srv, ports[pi], req, resp, sizeof(resp), &closed);
+    CHECK(strncmp((const char *)resp, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0 &&
+          strstr((const char *)resp, "forbidden origin") == NULL);
+  }
+  /* A foreign page whose whole body is already in: 403, and the connection stays (the body was read), so the request
+   * pipelined behind it is answered. */
+  snprintf(req, sizeof(req),
+           "POST /v1/projects/demo-test/databases/(default)/documents/bb HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+           "Origin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}"
+           "GET /v1/projects/demo-test/databases/(default)/documents/bb/none HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+           "Authorization: Bearer owner\r\nConnection: close\r\n\r\n");
+  (void)oh_raw_until_close(&srv, srv.bound_firestore_port, req, resp, sizeof(resp), &closed);
+  CHECK(strncmp((const char *)resp, "HTTP/1.1 403 Forbidden\r\n", 24U) == 0 &&
+        strstr((const char *)resp, "forbidden origin") != NULL);
+  CHECK(strstr((const char *)resp, "HTTP/1.1 404 ") != NULL && closed);
+  /* A foreign page whose whole body is already in: 403, and the connection stays (the body was read). */
+  const char *r = ao_send(&srv, srv.bound_firestore_port, "POST", "/v1/projects/demo-test/databases/(default)/documents/bb",
+                          "Origin: https://evil.example\r\n", "{}", resp, sizeof(resp));
+  og_check_refused(r);
+  femu_server_destroy(&srv);
+}
+
+/* N3: a control API request's CORS headers stay with its own reply: a 413 that ends the next request on the same
+ * connection carries none. */
+static FEMU_TEST_NOINLINE void test_cors_marker_ends_with_reply(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  bool closed = false;
+  char req[1024];
+  snprintf(req, sizeof(req),
+           "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n\r\n"
+           "PUT /v1/storage/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %u\r\n\r\n",
+           (unsigned)(FEMU_CONTROL_MAX_BODY_BYTES + 1U));
+  (void)oh_raw_until_close(&srv, srv.bound_http_port, req, resp, sizeof(resp), &closed);
+  const char *second = strstr((const char *)resp + 1, "HTTP/1.1 ");
+  CHECK(strncmp((const char *)resp, "HTTP/1.1 200 OK\r\n", 17U) == 0 &&
+        strstr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:3000\r\n") < second);
+  CHECK(second != NULL && strncmp(second, "HTTP/1.1 413 ", 13U) == 0);
+  CHECK(strstr(second, "Access-Control-") == NULL);
+  femu_server_destroy(&srv);
+}
+
+/* N4: the data port's Storage `/v0` answers carry no validators or cache directives, so `Vary: Origin` is all a cache
+ * would need. Whoever adds Cache-Control, ETag or Last-Modified here must revisit `Vary` (reference `cors_headers`). */
+static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t resp[16384];
+  char v[256];
+  static const char kOwner[] = "Origin: http://localhost:3000\r\nAuthorization: Bearer owner\r\nContent-Type: text/plain\r\n";
+  const uint16_t port = srv.bound_firestore_port;
+  const char *rs[4];
+  static uint8_t bufs[4][16384];
+  rs[0] = ao_send(&srv, port, "POST", "/v0/b/demo-bucket/o?name=c.txt", kOwner, "abc", bufs[0], sizeof(bufs[0]));
+  rs[1] = ao_send(&srv, port, "GET", "/v0/b/demo-bucket/o/c.txt", kOwner, "", bufs[1], sizeof(bufs[1]));
+  rs[2] = ao_send(&srv, port, "GET", "/v0/b/demo-bucket/o/c.txt?alt=media", kOwner, "", bufs[2], sizeof(bufs[2]));
+  rs[3] = ao_send(&srv, port, "GET", "/v0/b/demo-bucket/o", kOwner, "", bufs[3], sizeof(bufs[3]));
+  for (size_t i = 0U; i < 4U; i++) {
+    CHECK(strstr(rs[i], "200 OK") != NULL);
+    CHECK(og_header(rs[i], "access-control-allow-origin", v, sizeof(v)) && strcmp(v, "http://localhost:3000") == 0);
+    CHECK(og_header(rs[i], "vary", v, sizeof(v)) && strcasecmp(v, "origin") == 0);
+    CHECK(!og_header(rs[i], "cache-control", v, sizeof(v)));
+    CHECK(!og_header(rs[i], "etag", v, sizeof(v)));
+    CHECK(!og_header(rs[i], "last-modified", v, sizeof(v)));
+  }
+  (void)resp;
+  femu_server_destroy(&srv);
+}
+
 /* Mutation-testing regressions, one file per area (each defines its own suite list). */
 #include "test_mut_auth.inc"
 #include "test_mut_firestore.inc"
@@ -24782,6 +25270,12 @@ static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
   X(test_origin_is_loopback_reference_table) \
   X(test_server_origin_gate) \
   X(test_cors_with_cors) \
+  X(test_origin_gate_hpack_spellings) \
+  X(test_origin_gate_http1_spellings) \
+  X(test_origin_gate_keeps_state) \
+  X(test_origin_gate_before_body) \
+  X(test_cors_marker_ends_with_reply) \
+  X(test_v0_answers_carry_no_cache_validators) \
   X(test_m8_mfa_totp) \
   X(test_m8_id_token_emulator_profile) \
   X(test_m8_refresh_token_mac) \
