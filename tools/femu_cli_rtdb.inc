@@ -13,6 +13,7 @@
                                   the whole run
      %<script line>            -> the answer of the hash and query script (native/rtdb/femu_rtdb_query_script.h)
                                   over the same tree
+     &<script line>            -> the answer of the JSON script (native/rtdb/femu_rtdb_json_script.h)
 
    A number is `i:<decimal>` or `d:<IEEE-754 bits, hex>`. The `.sv` value <sv> is `n` (null), `b` (bool), `a`
    (array), `t:<hex>` (a string), `v:<num>` (a number) or `o:<members>:<increment kind>[:<num>]` (an object; the
@@ -24,6 +25,18 @@
 #include "femu_rtdb_path.h"
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_query_script.h"
+#include "femu_rtdb_json_script.h"
+
+/* One line of the JSON script (the reader, the renderer, the body decoding). */
+static bool rtdb_json_script_answer(char *line) {
+  femu_rtdb_json_script_out_t out = {NULL, 0U, 0U, false};
+  femu_rtdb_json_script_puts(&out, "");
+  femu_rtdb_json_script_line(line, &out);
+  bool ok = !out.failed && out.text != NULL;
+  if (ok) printf("%s\n", out.text);
+  free(out.text);
+  return ok;
+}
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
 
@@ -100,6 +113,10 @@ static int cmd_diff_rtdb(void) {
       femu_rtdb_script_line(&script, line + 1, &script_out);
       if (script_out.failed || script_out.text == NULL) return 2;
       printf("%s\n", script_out.text);
+      continue;
+    }
+    if (line[0] == '&') {
+      if (!rtdb_json_script_answer(line + 1)) return 2;
       continue;
     }
     if (line[0] == '%') {
