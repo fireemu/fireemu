@@ -205,7 +205,9 @@ static void mf_check_read_time(mf_env_t *e, const char *ts, const char *problem)
                    "%s\\n" MF_NOPE_MSG,
                    problem);
   }
-  if (!mf_message_is(e, want)) fprintf(stderr, "  readTime %s\n", ts);
+  bool same = mf_message_is(e, want);
+  if (!same) fprintf(stderr, "  readTime %s\n", ts);
+  CHECK(same);
 }
 
 static FEMU_TEST_NOINLINE void test_mut_firestore_transcoder(void) {
