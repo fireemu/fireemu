@@ -62,7 +62,7 @@ build/femu_cli: $(CLI_OBJS)
 test: build/test_main build/femu_cli
 	./build/test_main
 
-build/test_main_asan: $(LIB_SRCS) test/test_main.c
+build/test_main_asan: $(LIB_SRCS) test/test_main.c $(wildcard test/*.inc)
 	@mkdir -p build
 	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS) -o build/test_main_asan
 

@@ -24696,6 +24696,12 @@ static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
   femu_server_destroy(&srv);
 }
 
+/* Mutation-testing regressions, one file per area (each defines its own suite list). */
+#include "test_mut_auth.inc"
+#include "test_mut_firestore.inc"
+#include "test_mut_storage_appcheck.inc"
+#include "test_mut_core.inc"
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
@@ -24820,7 +24826,11 @@ static FEMU_TEST_NOINLINE void test_storage_port_set_rules_body_cap(void) {
   X(test_appcheck_runner_esm_build_fails_closed) \
   X(test_http1_chunked_request_body) \
   X(test_storage_port_chunked_uploads) \
-  X(test_storage_port_set_rules_body_cap)
+  X(test_storage_port_set_rules_body_cap) \
+  FEMU_TEST_SUITES_MUT_CORE(X) \
+  FEMU_TEST_SUITES_MUT_FIRESTORE(X) \
+  FEMU_TEST_SUITES_MUT_STORAGE_APPCHECK(X) \
+  FEMU_TEST_SUITES_MUT_AUTH(X)
 
 typedef struct {
   const char *name;
