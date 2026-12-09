@@ -8252,6 +8252,26 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     // tmt:ignore[comparison-boundary] copying zero identities does nothing
     if (old_prov_cnt > 0U) memcpy(old_provs, urec.providers, old_prov_cnt * sizeof(auth_idp_info_t));
 
+    /* `phoneNumber` (reference `parse_update`): a string, normalized to E.164 before anything is checked against
+     * the store; null keeps the number. Whether another account holds it is judged after `deleteProvider`,
+     * which clears it. */
+    femu_slice_t raw_phone;
+    if (!auth_opt_str(&jb, "phoneNumber", &raw_phone)) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : phoneNumber must be a string", out_status, out_reason,
+                                out_content_type, out_body);
+    }
+    if (raw_phone.ptr != NULL) {
+      bool phone_oom = false;
+      femu_slice_t phone;
+      if (!auth_normalize_phone(raw_phone, arena, &phone, &phone_oom)) {
+        if (phone_oom) {
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        return auth_reply_invalid(arena, "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
+      }
+      urec.phone_number = phone;
+    }
+
     bool email_changed = false;
     const femu_json_val_t *jnew_em = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
     /* Improved email privacy takes the address change away from the session itself: the new address has to
@@ -8408,6 +8428,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         }
       }
     }
+    /* A number another account holds is refused (reference `update`: PHONE_NUMBER_EXISTS), the account's own
+     * is no conflict. */
+    if (urec.phone_number.len > 0U) {
+      femu_slice_t phone_owner;
+      femu_slice_t pk = auth_phone_key(arena, urec.phone_number);
+      if (pk.ptr == NULL) {
+        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (femu_btree_get(&svc->auth_store, pk, &phone_owner) && !femu_slice_eq(phone_owner, uid)) {
+        return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+      }
+    }
 
     /* A new password or address ends the sessions issued before it (`update`: `implicit_revocation`), and
      * the address change moves `validSince` to its second. Only then does the answer carry tokens, and only
@@ -8487,7 +8519,9 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       }
     }
     femu_slice_t uek = urec.email.len > 0U ? auth_email_key(arena, urec.email) : femu_slice_from_cstr("");
+    femu_slice_t upk = urec.phone_number.len > 0U ? auth_phone_key(arena, urec.phone_number) : femu_slice_from_cstr("");
     if ((urec.email.len > 0U && (uek.ptr == NULL || femu_btree_upsert(&staged, uek, uid, NULL) != FEMU_STORE_OK)) ||
+        (urec.phone_number.len > 0U && (upk.ptr == NULL || femu_btree_upsert(&staged, upk, uid, NULL) != FEMU_STORE_OK)) ||
         femu_btree_upsert(&staged, uk, nujson, NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

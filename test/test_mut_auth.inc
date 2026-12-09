@@ -27,7 +27,8 @@
   X(test_mut_auth_totp_sessions) \
   X(test_mut_auth_project_config) \
   X(test_mut_auth_project_account_routes) \
-  X(test_mut_auth_sign_up_local_id)
+  X(test_mut_auth_sign_up_local_id) \
+  X(test_mut_auth_update_phone)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1862,5 +1863,101 @@ static FEMU_TEST_NOINLINE void test_mut_auth_sign_up_local_id(void) {
   CHECK(mauth_user_str_is(m, -1, "email", "chosen@example.com"));
   CHECK(mauth_req(m, true, "POST", "/v1/accounts:signUp", "{\"localId\":\"chosen2\"}") == 200U);
   mauth_lookup(m, "chosen2");
+  mauth_close(m);
+}
+
+/* `accounts:update` sets `phoneNumber` (reference `parse_update`): normalized (separators dropped, letters as
+   keypad digits), refused as INVALID_PHONE_NUMBER when it is no E.164 number, refused as PHONE_NUMBER_EXISTS
+   when another account holds it, and the phone index follows the change. A null one keeps the number; another
+   type is an INVALID_ARGUMENT; `deleteProvider: ["phone"]` wins over a number in the same request. */
+static FEMU_TEST_NOINLINE void test_mut_auth_update_phone(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                  "{\"users\":[{\"localId\":\"p1u\"},{\"localId\":\"p2u\",\"phoneNumber\":\"+15555550199\"}]}") == 200U);
+
+  /* Set by the administrator, normalized; found under the normalized number only. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+1 (555) 555-01.7/0\"}") == 200U);
+  mauth_lookup(m, "p1u");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+15555550170"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550170\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 1U && mauth_has(m, "\"localId\":\"p1u\""));
+  /* Letters are their keypad digits. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+1555FLOWERS\"}") == 200U);
+  mauth_lookup(m, "p1u");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+15553569377"));
+  /* The old number is freed: no account under it, and another account may take it. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550170\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 0U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"p3u\",\"phoneNumber\":\"+15555550170\"}") == 200U);
+  /* The new number is held: a creation with it is refused. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts", "{\"localId\":\"p4u\",\"phoneNumber\":\"+15553569377\"}") == 400U);
+  CHECK(mauth_has(m, "PHONE_NUMBER_EXISTS"));
+  /* Setting the account's own number again is no conflict. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+15553569377\"}") == 200U);
+
+  /* Another account's number is PHONE_NUMBER_EXISTS, and nothing of the request is applied. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+15555550199\",\"displayName\":\"Changed\"}") == 400U);
+  CHECK(mauth_has(m, "PHONE_NUMBER_EXISTS"));
+  mauth_lookup(m, "p1u");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+15553569377"));
+  CHECK(!mauth_has(m, "Changed"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550199\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 1U && mauth_has(m, "\"localId\":\"p2u\""));
+
+  /* Not a number: refused, the stored one kept. Control characters, NUL and an over-long value included. */
+  static const char *const kInvalid[] = {
+      "\"\"",          "\"15555550123\"",       "\"+\"",           "\"+0555550123\"",    "\"+123456\"",
+      "\"+1234567890123456\"", "\"+1555555#0123\"", "\"+1555\\u0000550123\"", "\"+1555\\u001f550123\"",
+      "\"+15555550123\\n\"", "\"+1555555012300000000000000000000000000000000000000000000000000000000000000000\"",
+  };
+  char body[512];
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) {
+    snprintf(body, sizeof(body), "{\"localId\":\"p1u\",\"phoneNumber\":%s}", kInvalid[i]);
+    uint16_t st = mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", body);
+    if (st != 400U || !mauth_has(m, "INVALID_PHONE_NUMBER")) {
+      fprintf(stderr, "update phone %s: %u %s\n", kInvalid[i], (unsigned)st, m->body);
+      CHECK(false);
+    }
+  }
+  /* Seven and fifteen digits are numbers. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"p1u\",\"phoneNumber\":\"+1234567\"}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+123456789012345\"}") == 200U);
+  mauth_lookup(m, "p1u");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+123456789012345"));
+  /* Another type is a type error; null keeps the number. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"p1u\",\"phoneNumber\":15555550123}") == 400U);
+  CHECK(mauth_has(m, "INVALID_ARGUMENT : phoneNumber must be a string"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"p1u\",\"phoneNumber\":null}") == 200U);
+  mauth_lookup(m, "p1u");
+  CHECK(mauth_user_str_is(m, -1, "phoneNumber", "+123456789012345"));
+
+  /* `deleteProvider: ["phone"]` in the same request clears it, even past another account's number. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update",
+                  "{\"localId\":\"p1u\",\"phoneNumber\":\"+15555550199\",\"deleteProvider\":[\"phone\"]}") == 200U);
+  mauth_lookup(m, "p1u");
+  CHECK(!mauth_has(m, "\"phoneNumber\""));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+123456789012345\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 0U);
+
+  /* The account's own session sets its number too (the reference's update takes it on either route). */
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signUp", "{}") == 200U);
+  static char tok[4096], sbody[4600], suid[128];
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  CHECK(mauth_field(m, "localId", suid, sizeof(suid)));
+  snprintf(sbody, sizeof(sbody), "{\"idToken\":\"%s\",\"phoneNumber\":\"+15555550188\"}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", sbody) == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+15555550188\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 1U && mauth_has(m, suid));
+  snprintf(sbody, sizeof(sbody), "{\"idToken\":\"%s\",\"phoneNumber\":\"+15555550199\"}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", sbody) == 400U);
+  CHECK(mauth_has(m, "PHONE_NUMBER_EXISTS"));
+  snprintf(sbody, sizeof(sbody), "{\"idToken\":\"%s\",\"phoneNumber\":\"+0555\"}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:update", sbody) == 400U);
+  CHECK(mauth_has(m, "INVALID_PHONE_NUMBER"));
   mauth_close(m);
 }
