@@ -975,6 +975,77 @@ fn summarize_rust_json(v: &JsonValue) -> String {
     }
 }
 
+/// `femu_json_format_f64` against `serde_json::to_string(&f64)` (serde_json 1.0.157, `zmij`), the
+/// text the reference's REST adapter and services write for a JSON double: powers of two and
+/// their neighbours (where the interval that reads back is lopsided), every decimal exponent's
+/// edges (the plain / scientific switch at 1e-5 and 1e16), signed zeros, and random bit patterns.
+fn run_diff_f64(c_cli: &str) {
+    let mut samples: Vec<u64> = Vec::new();
+    for bits in [0u64, 1u64 << 63, 1, (1u64 << 63) | 1, 0x7fef_ffff_ffff_ffff, 0x0010_0000_0000_0000] {
+        samples.push(bits);
+    }
+    for e2 in -1074i32..1024 {
+        let v = 2f64.powi(e2);
+        let b = v.to_bits();
+        for d in [-1i64, 0, 1] {
+            let nb = (b as i64 + d) as u64 & 0x7fff_ffff_ffff_ffff;
+            samples.push(nb);
+            samples.push(nb | (1u64 << 63));
+        }
+    }
+    for e10 in -324i32..=308 {
+        for mant in ["1", "9", "1.5", "9.999999999999999", "1.0000000000000002"] {
+            let Ok(v) = format!("{mant}e{e10}").parse::<f64>() else { continue };
+            if !v.is_finite() {
+                continue;
+            }
+            let b = v.to_bits();
+            for d in [-1i64, 0, 1] {
+                samples.push((b as i64 + d) as u64 & 0x7fff_ffff_ffff_ffff);
+            }
+        }
+    }
+    let mut rng = XorShift64(0x0f64_d0b1_e5e7_2026);
+    while samples.len() < 250_000 {
+        let b = rng.next();
+        if (b >> 52) & 0x7ff != 0x7ff {
+            samples.push(b);
+        }
+    }
+    samples.push(0x7ff8_0000_0000_0000); // NaN
+    samples.push(0x7ff0_0000_0000_0000); // +inf
+    samples.push(0xfff0_0000_0000_0000); // -inf
+
+    let mut child = Command::new(c_cli)
+        .arg("diff-f64")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn femu_cli diff-f64");
+    let child_stdin = child.stdin.take().unwrap();
+    let samples_clone = samples.clone();
+    let writer = std::thread::spawn(move || {
+        let mut w = std::io::BufWriter::new(child_stdin);
+        for b in &samples_clone {
+            writeln!(w, "{b:016x}").unwrap();
+        }
+    });
+    let out = child.wait_with_output().expect("wait femu_cli diff-f64");
+    writer.join().unwrap();
+    assert!(out.status.success(), "femu_cli diff-f64 failed");
+    let lines: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(|l| l.unwrap()).collect();
+    assert_eq!(lines.len(), samples.len());
+    for (b, line) in samples.iter().zip(lines.iter()) {
+        let v = f64::from_bits(*b);
+        let exp = if v.is_finite() { serde_json::to_string(&v).unwrap() } else { "NONFINITE".to_owned() };
+        assert_eq!(line, &exp, "f64 text mismatch for {b:016x}:\n  C    = {line}\n  Rust = {exp}");
+    }
+    println!(
+        "[diff-oracle] Verified {} f64 JSON texts against serde_json::to_string (0 divergences).",
+        samples.len()
+    );
+}
+
 fn run_diff_json(c_cli: &str) {
     let mut samples: Vec<Vec<u8>> = vec![
         b"".to_vec(),
@@ -3603,6 +3674,7 @@ fn main() {
             run_diff_paths_and_utf8(c_cli);
             run_diff_btree(c_cli);
             run_diff_json(c_cli);
+            run_diff_f64(c_cli);
             run_diff_crypto(c_cli);
             run_diff_clock(c_cli);
             run_diff_wire(c_cli);

@@ -184,6 +184,7 @@ dependencies = [
  "jiff-tzdb",
  "prost",
  "prost-types",
+ "serde_json",
 ]
 
 [[package]]
