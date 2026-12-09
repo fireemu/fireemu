@@ -16,7 +16,8 @@
   X(test_strict_storage6_tenant_reset_restore)  \
   X(test_strict_storage6_unsigned_strict)       \
   X(test_strict_storage6_capability_entropy)     \
-  X(test_strict_storage6_firebase_claim_shapes)
+  X(test_strict_storage6_firebase_claim_shapes)  \
+  X(test_strict_storage6_jwks_memory)
 
 #define S6_IDTK "/identitytoolkit.googleapis.com/v1/projects/p1"
 #define S6_IDTK2 "/identitytoolkit.googleapis.com/v2/projects/p1"
@@ -503,4 +504,42 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_firebase_claim_shapes(void) 
     CHECK(s6_read(&x, "Firebase", tok_a) == 200U && s6_doc(&x, tok_a) == 200U);
     w1_close(&x);
   }
+}
+
+/* The JWKS answer is written whole or not at all: under every arena bound from nothing to enough, the answer is the
+   key set exactly as with room to spare, or an error that carries no part of it. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_jwks_memory(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/.well-known/jwks.json");
+  req.target = req.path_raw;
+  uint16_t status = 0U;
+  const char *reason = NULL, *ct = NULL;
+  femu_slice_t body;
+  CHECK(femu_bearer_serve_jwks(&x.e.svc, &req, &x.e.arena, &status, &reason, &ct, &body) && status == 200U);
+  const char *whole = sa2_cstr(&x.e.arena, body);
+  CHECK(strstr(whole, "\"n\":\"") != NULL && strlen(whole) > 400U);
+  size_t refused = 0U, served = 0U;
+  for (size_t cap = 1U; cap <= 2048U; cap++) {
+    femu_arena_t small;
+    CHECK(femu_arena_init_bounded(&small, cap, cap));
+    status = 0U;
+    body = femu_slice_from_bytes(NULL, 0U);
+    bool answered = femu_bearer_serve_jwks(&x.e.svc, &req, &small, &status, &reason, &ct, &body);
+    if (answered && status == 200U) {
+      CHECK(femu_slice_eq(body, femu_slice_from_cstr(whole)));
+      served++;
+    } else {
+      CHECK(status != 200U);
+      CHECK(body.ptr == NULL || memmem(body.ptr, body.len, "\"kty\"", 6U) == NULL);
+      CHECK(served == 0U); /* more room never takes the answer away */
+      refused++;
+    }
+    femu_arena_destroy(&small);
+  }
+  CHECK(refused > 0U && served > 0U);
+  w1_close(&x);
 }

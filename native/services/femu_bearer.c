@@ -365,10 +365,14 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   /* `serde_json` writes the members in key order; the exponent is always 65537 (`AQAB`). */
-  *out_body = bearer_join(arena, "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"",
-                          femu_slice_from_cstr(svc->auth_session_kid), "\",\"kty\":\"RSA\",\"n\":\"", n_b64,
-                          "\",\"use\":\"sig\"}]}");
-  if (out_body->len < n_b64.len) {
+  femu_sbuf_t sb;
+  femu_sbuf_init(&sb, arena, 128U + n_b64.len);
+  (void)femu_sbuf_puts(&sb, "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"");
+  (void)femu_sbuf_puts(&sb, svc->auth_session_kid);
+  (void)femu_sbuf_puts(&sb, "\",\"kty\":\"RSA\",\"n\":\"");
+  (void)femu_sbuf_put(&sb, n_b64.ptr, n_b64.len);
+  (void)femu_sbuf_puts(&sb, "\",\"use\":\"sig\"}]}");
+  if (!femu_sbuf_finish_arena(&sb, out_body)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   return true;
