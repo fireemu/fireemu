@@ -15,7 +15,9 @@
   X(test_strict_firestore_4_rules_many_siblings) \
   X(test_strict_firestore_4_session_signed_tokens) \
   X(test_strict_firestore_4_rules_before_preconditions) \
-  X(test_strict_firestore_4_document_name_refusals)
+  X(test_strict_firestore_4_document_name_refusals) \
+  X(test_strict_firestore_4_value_limit_refusals) \
+  X(test_strict_firestore_4_update_mask_path_bytes)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -1925,23 +1927,28 @@ static size_t sf4_fill(char *out, size_t cap, size_t n, char fill, size_t count)
 /* The answers to one relative document name: a commit that writes it and a batchGet that reads it, as the owner.
  * Both must answer `status`; with `text` both bodies must hold it, and without it neither holds production wording
  * (`"message":"Invalid argument"` is the generic text). Returns whether all of that held. */
-static bool sf4_name_case(sf_ctx_t *c, const char *relative, uint16_t status, const char *text) {
+static bool sf4_name_rpc(sf_ctx_t *c, bool write, const char *relative, uint16_t status, const char *text) {
   size_t cap = strlen(relative) + 512U;
   char *body = (char *)malloc(cap);
   CHECK(body != NULL);
   femu_slice_t rb;
-  bool ok = true;
-  snprintf(body, cap, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}}]}", relative);
-  uint16_t got = fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb);
-  ok = ok && got == status && (text == NULL || fsc_has(rb, text));
+  if (write) {
+    snprintf(body, cap, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}}]}", relative);
+  } else {
+    snprintf(body, cap, "{\"documents\":[\"" SF4_NAME "%s\"]}", relative);
+  }
+  uint16_t got = fsc_req(&c->svc, &c->arena, c->now, "POST", write ? FSC_DOCS ":commit" : FSC_DOCS ":batchGet", "", "owner", body, &rb);
+  bool ok = got == status && (text == NULL || fsc_has(rb, text));
   if (status == 400U && text == NULL) ok = ok && fsc_has(rb, "\"Invalid argument\"");
-  snprintf(body, cap, "{\"documents\":[\"" SF4_NAME "%s\"]}", relative);
-  got = fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb);
-  ok = ok && got == status && (text == NULL || fsc_has(rb, text));
-  if (!ok) fprintf(stderr, "name case %.60s (%zu bytes): expected %u %s, last answer %u %.*s\n", relative, strlen(relative),
-                   status, text != NULL ? text : "(generic)", got, (int)(rb.len < 300U ? rb.len : 300U), (const char *)rb.ptr);
+  if (!ok) fprintf(stderr, "name case %.60s (%zu bytes, %s): expected %u %s, answered %u %.*s\n", relative, strlen(relative),
+                   write ? "commit" : "batchGet", status, text != NULL ? text : "(generic)", got,
+                   (int)(rb.len < 300U ? rb.len : 300U), (const char *)rb.ptr);
   free(body);
   return ok;
+}
+
+static bool sf4_name_case(sf_ctx_t *c, const char *relative, uint16_t status, const char *text) {
+  return sf4_name_rpc(c, true, relative, status, text) && sf4_name_rpc(c, false, relative, status, text);
 }
 
 /* Reference `fireemu-adapter-grpc/src/decode.rs` `observed_document_path_error` (101-146) over
@@ -1998,9 +2005,28 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
     size_t tail = 6127U - n;
     n = sf4_fill(rel, CAP, n, 'e', tail);
     CHECK(strlen(rel) == 6127U);
-    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    /* The name is valid in both profiles (it is read); writing it is refused under the strict profile, below. */
+    CHECK(sf4_name_rpc(&c, false, rel, 200U, NULL));
+    CHECK(sf4_name_rpc(&c, true, rel, strict ? 400U : 200U, SF4_WORDED("\"Index entry is too large.\"")));
     (void)sf4_fill(rel, CAP, n, 'e', 1U);
     CHECK(sf4_name_case(&c, rel, 400U, SF4_WORDED("The document name is longer than 6144 bytes.")));
+
+    /* Reference `fireemu-core-firestore/src/index_usage.rs` `DOCUMENT_NAME_ENTRY_BYTES` (4,644, enforced where
+     * production's budgets are: the strict profile): production wrote a document whose name is charged 4,644 bytes
+     * (4,627 relative bytes) and refused 4,645 with "Index entry is too large.", even for an empty document. */
+    n = 0U;
+    for (int i = 0; i < 3; i++) {
+      n = sf4_appendf(rel, CAP, n, "%sc/", i == 0 ? "" : "/");
+      n = sf4_fill(rel, CAP, n, 'd', 1500U);
+    }
+    n = sf4_appendf(rel, CAP, n, "/c/");
+    CHECK(n < 4627U);
+    n = sf4_fill(rel, CAP, n, 'e', 4627U - n);
+    CHECK(strlen(rel) == 4627U);
+    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    (void)sf4_fill(rel, CAP, n, 'e', 1U);
+    CHECK(sf4_name_rpc(&c, false, rel, 200U, NULL));
+    CHECK(sf4_name_rpc(&c, true, rel, strict ? 400U : 200U, SF4_WORDED("\"Index entry is too large.\"")));
 
     /* `.` and `..` as a collection id, with the byte offset of the segment in the whole name (the prefix is 42). */
     CHECK(sf4_name_case(&c, "./x", 400U,
@@ -2056,4 +2082,257 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
   }
   free(text);
   free(rel);
+}
+
+/* --- Production's wording for a value or a document over a limit --- */
+
+/* PATCH of document `c/d` with the JSON `fields` as the owner; `*rb` is the answer's body. */
+static uint16_t sf4_patch_fields(sf_ctx_t *c, const char *fields, femu_slice_t *rb) {
+  size_t cap = strlen(fields) + 32U;
+  char *body = (char *)malloc(cap);
+  CHECK(body != NULL);
+  snprintf(body, cap, "{\"fields\":%s}", fields);
+  uint16_t got = fsc_req(&c->svc, &c->arena, c->now, "PATCH", FSC_DOCS "/c/d", "", "owner", body, rb);
+  free(body);
+  return got;
+}
+
+/* Whether a write of `fields` answers `status`, with `text` in the body when one is given and the generic text when
+ * a refusal has none. */
+static bool sf4_fields_case(sf_ctx_t *c, const char *label, const char *fields, uint16_t status, const char *text) {
+  femu_slice_t rb;
+  uint16_t got = sf4_patch_fields(c, fields, &rb);
+  bool ok = got == status && (text == NULL || fsc_has(rb, text));
+  if (status == 400U && text == NULL) ok = ok && fsc_has(rb, "\"Invalid argument\"");
+  if (!ok) fprintf(stderr, "fields case %s: expected %u %s, answered %u %.*s\n", label, status, text != NULL ? text : "(generic)",
+                   got, (int)(rb.len < 500U ? rb.len : 500U), (const char *)rb.ptr);
+  return ok;
+}
+
+/* `{"<name>":{"stringValue":"<count x>"}` appended without the closing brace of the field. */
+static size_t sf4_string_field(char *out, size_t cap, size_t n, const char *name, size_t count) {
+  n = sf4_appendf(out, cap, n, "\"%s\":{\"stringValue\":\"", name);
+  n = sf4_fill(out, cap, n, 'x', count);
+  return sf4_appendf(out, cap, n, "\"}");
+}
+
+/* Reference `fireemu-core-firestore/src/store.rs` `validate_document` and `validate_value` (7040-7200): a string or
+ * bytes payload over 1,048,487 bytes is named by its top-level property, or is "an invalid nested entity" of it when
+ * a map holds it (`field_value_too_long`); an empty or over-long map key is an invalid nested entity too; under the
+ * production scope a key of a map an array holds is refused past 1,494 bytes ("Property array ...") and a path a
+ * document implies by nesting past 1,500 bytes (`check_stored_field_paths`, worded by `field_path.rs`
+ * `implied_path_too_long_message`: "Property " and the path, cut at 400 bytes). The document size is charged
+ * between the two (adapter-grpc `local.rs` `rest_limit_diagnostic` words it with grouped digits).
+ * The emulator profile keeps its limits and its generic text: the two production-scope refusals are not its. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void) {
+  enum { CAP = 1200000 };
+  char *f = (char *)malloc(CAP);
+  char *want = (char *)malloc(4096U);
+  CHECK(f != NULL && want != NULL);
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    size_t n;
+#define SF4_WORDED(text_) (strict ? (text_) : NULL)
+
+    /* A string of 1,048,487 bytes is written; one more byte is refused, named by its top-level property. */
+    n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, "b", 1048487U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    CHECK(sf4_fields_case(&c, "string at the limit", f, 200U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, "b", 1048488U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    CHECK(sf4_fields_case(&c, "string over the limit", f, 400U,
+                          SF4_WORDED("\"The value of property \\\"b\\\" is longer than 1048487 bytes.\"")));
+    n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, "a b", 1048488U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    CHECK(sf4_fields_case(&c, "quoted property", f, 400U,
+                          SF4_WORDED("\"The value of property \\\"`a b`\\\" is longer than 1048487 bytes.\"")));
+    /* Held by an array of the property it is still that property's value; held by a map it is a nested entity. */
+    n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"");
+    n = sf4_fill(f, CAP, n, 'x', 1048488U);
+    (void)sf4_appendf(f, CAP, n, "\"}]}}}");
+    CHECK(sf4_fields_case(&c, "string in an array", f, 400U,
+                          SF4_WORDED("\"The value of property \\\"a\\\" is longer than 1048487 bytes.\"")));
+    n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{");
+    n = sf4_string_field(f, CAP, n, "s", 1048488U);
+    (void)sf4_appendf(f, CAP, n, "}}}}");
+    CHECK(sf4_fields_case(&c, "string in a map", f, 400U, SF4_WORDED("\"Property m contains an invalid nested entity.\"")));
+
+    /* The document's size: 52 bytes of name and overhead, and each string its name, its bytes and two more. */
+    n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, "a", 600000U);
+    n = sf4_appendf(f, CAP, n, ",");
+    n = sf4_string_field(f, CAP, n, "b", 448518U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    CHECK(sf4_fields_case(&c, "document at the limit", f, 200U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, "a", 600000U);
+    n = sf4_appendf(f, CAP, n, ",");
+    n = sf4_string_field(f, CAP, n, "b", 448519U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    CHECK(sf4_fields_case(&c, "document over the limit", f, 400U,
+                          SF4_WORDED("\"Document '" SF4_NAME "c/d' cannot be written because its size (1,048,577 bytes) "
+                                     "exceeds the maximum allowed size of 1,048,576 bytes.\"")));
+
+    /* A map key that is empty or over 1,500 bytes is refused while the request is decoded, in both profiles, with
+     * the generic text (the reference words it as an invalid nested entity of the top-level property). */
+    CHECK(sf4_fields_case(&c, "empty key", "{\"m\":{\"mapValue\":{\"fields\":{\"\":{\"integerValue\":\"1\"}}}}}", 400U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"n\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1501U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}}}}");
+    CHECK(sf4_fields_case(&c, "key over 1500 bytes", f, 400U, NULL));
+
+    /* A key of a map an array holds: 1,494 bytes is written, 1,495 is refused under the strict profile only. */
+    n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1494U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}]}}}");
+    CHECK(sf4_fields_case(&c, "array-held key of 1494 bytes", f, 200U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1495U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}]}}}");
+    CHECK(sf4_fields_case(&c, "array-held key of 1495 bytes", f, strict ? 400U : 200U,
+                          SF4_WORDED("\"Property array contains an invalid nested entity.\"")));
+    /* The same key held by a map, not directly by the array's map, is bounded only by the implied path. */
+    n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1495U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}");
+    CHECK(sf4_fields_case(&c, "map-held key of 1495 bytes", f, 200U, NULL));
+
+    /* A path the document implies: `o...o.p...p` of 1,500 bytes is written, 1,501 is refused under the strict
+     * profile only, with "Property " and the first 391 bytes of the path. */
+    n = sf4_appendf(f, CAP, 0U, "{\"");
+    n = sf4_fill(f, CAP, n, 'o', 700U);
+    n = sf4_appendf(f, CAP, n, "\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'p', 799U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}");
+    CHECK(sf4_fields_case(&c, "implied path of 1500 bytes", f, 200U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{\"");
+    n = sf4_fill(f, CAP, n, 'o', 700U);
+    n = sf4_appendf(f, CAP, n, "\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'p', 800U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}");
+    size_t w = sf4_appendf(want, 4096U, 0U, "\"Property ");
+    w = sf4_fill(want, 4096U, w, 'o', 391U);
+    (void)sf4_appendf(want, 4096U, w, "\"");
+    CHECK(sf4_fields_case(&c, "implied path of 1501 bytes", f, strict ? 400U : 200U, SF4_WORDED(want)));
+    /* Of two properties with such a path the first in name order is the one named. */
+    n = sf4_appendf(f, CAP, 0U, "{");
+    for (int which = 0; which < 2; which++) {
+      n = sf4_appendf(f, CAP, n, "%s\"", which == 0 ? "" : ",");
+      n = sf4_fill(f, CAP, n, which == 0 ? 'z' : 'k', 700U);
+      n = sf4_appendf(f, CAP, n, "\":{\"mapValue\":{\"fields\":{\"");
+      n = sf4_fill(f, CAP, n, 'p', 800U);
+      n = sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}");
+    }
+    (void)sf4_appendf(f, CAP, n, "}");
+    w = sf4_appendf(want, 4096U, 0U, "\"Property ");
+    w = sf4_fill(want, 4096U, w, 'k', 391U);
+    (void)sf4_appendf(want, 4096U, w, "\"");
+    CHECK(sf4_fields_case(&c, "two implied paths", f, strict ? 400U : 200U, SF4_WORDED(want)));
+    /* The path runs through an array, and its segments are written as a field path writes them. */
+    n = sf4_appendf(f, CAP, 0U, "{\"a b\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"k\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'q', 1494U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}}}]}}}");
+    CHECK(sf4_fields_case(&c, "implied path through an array, 1500 bytes", f, 200U, NULL));
+    n = sf4_appendf(f, CAP, 0U, "{\"a b\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"k\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'q', 1495U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}}}]}}}");
+    w = sf4_appendf(want, 4096U, 0U, "\"Property `a b`.k.");
+    w = sf4_fill(want, 4096U, w, 'q', 400U - 17U);
+    (void)sf4_appendf(want, 4096U, w, "\"");
+    CHECK(sf4_fields_case(&c, "implied path through an array, 1501 bytes", f, strict ? 400U : 200U, SF4_WORDED(want)));
+    /* A commit words the same refusals, and writes nothing. */
+    femu_slice_t rb;
+    n = sf4_appendf(f, CAP, 0U, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "c/commit\",\"fields\":{\"a\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1495U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}]}}}}}]}");
+    uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", f, &rb);
+    CHECK(got == (strict ? 400U : 200U));
+    CHECK(!strict || fsc_has(rb, "\"Property array contains an invalid nested entity.\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/commit", "", "owner", NULL, &rb) == (strict ? 404U : 200U));
+#undef SF4_WORDED
+    sf_close(&c);
+  }
+  free(want);
+  free(f);
+}
+
+/* --- The bytes of an update mask's path --- */
+
+/* A commit and a batchWrite of one write of `c/mask<label>` under the update mask `path` (JSON-escaped), as the
+ * owner. Both must answer `status` (a batchWrite answers 200 with the refusal in its per-write status unless the
+ * request itself is refused, which a mask is), with `text` in the body when given. */
+static bool sf4_mask_case(sf_ctx_t *c, const char *label, const char *path, uint16_t status, const char *text) {
+  size_t cap = strlen(path) + 512U;
+  char *body = (char *)malloc(cap);
+  CHECK(body != NULL);
+  femu_slice_t rb;
+  bool ok = true;
+  static const char *const kRpc[] = {":commit", ":batchWrite"};
+  uint16_t got = 0U;
+  for (size_t r = 0U; r < 2U && ok; r++) {
+    char url[128];
+    snprintf(url, sizeof(url), FSC_DOCS "%s", kRpc[r]);
+    snprintf(body, cap, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "c/mask%s%zu\",\"fields\":{}},\"updateMask\":{\"fieldPaths\":[\"%s\"]}}]}",
+             label, r, path);
+    got = fsc_req(&c->svc, &c->arena, c->now, "POST", url, "", "owner", body, &rb);
+    ok = got == status && (text == NULL || fsc_has(rb, text));
+    if (status == 200U) ok = ok && !fsc_has(rb, "INVALID_ARGUMENT") && !fsc_has(rb, "\"code\":3");
+    if (status == 400U && text == NULL) ok = ok && fsc_has(rb, "\"Invalid argument\"");
+  }
+  if (!ok) fprintf(stderr, "mask case %s: expected %u %s, answered %u %.*s\n", label, status, text != NULL ? text : "(generic)", got,
+                   (int)(rb.len < 400U ? rb.len : 400U), (const char *)rb.ptr);
+  free(body);
+  return ok;
+}
+
+/* Reference `fireemu-adapter-grpc/src/encode.rs` `decode_mask` (158-190): "Production accepts 1,499 decoded
+ * field-path bytes in a mask but rejects 1,500; the stored-field path limit is a distinct inclusive boundary." The
+ * bytes are those of the decoded segments and one per dot, so backticks and escapes do not count. The strict
+ * profile refuses a mask path from 1,500 bytes with production's text; the emulator profile keeps taking 1,500 and
+ * its generic text past that. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_update_mask_path_bytes(void) {
+  enum { CAP = 4096 };
+  char path[CAP];
+  static const char kTooLong[] = "\"property path is longer than 1500 bytes.\"";
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    size_t n;
+    /* `o...o.i...i`: 750 + 1 + 748 = 1,499 bytes, then 1,500, then 1,501. */
+    n = sf4_fill(path, CAP, 0U, 'o', 750U);
+    n = sf4_appendf(path, CAP, n, ".");
+    (void)sf4_fill(path, CAP, n, 'i', 748U);
+    CHECK(sf4_mask_case(&c, "a", path, 200U, NULL));
+    (void)sf4_fill(path, CAP, n, 'i', 749U);
+    CHECK(sf4_mask_case(&c, "b", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    (void)sf4_fill(path, CAP, n, 'i', 750U);
+    CHECK(sf4_mask_case(&c, "c", path, 400U, strict ? kTooLong : NULL));
+    /* One segment. */
+    (void)sf4_fill(path, CAP, 0U, 's', 1499U);
+    CHECK(sf4_mask_case(&c, "d", path, 200U, NULL));
+    (void)sf4_fill(path, CAP, 0U, 's', 1500U);
+    CHECK(sf4_mask_case(&c, "e", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    /* A quoted segment counts its decoded bytes: `a b` (3) + 1 + 1,495 = 1,499, and with one more byte 1,500. */
+    n = sf4_appendf(path, CAP, 0U, "`a b`.");
+    (void)sf4_fill(path, CAP, n, 'x', 1495U);
+    CHECK(sf4_mask_case(&c, "f", path, 200U, NULL));
+    (void)sf4_fill(path, CAP, n, 'x', 1496U);
+    CHECK(sf4_mask_case(&c, "g", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    /* An escaped backtick is one byte: `a\`b` (3) + 1 + 1,495 = 1,499. */
+    n = sf4_appendf(path, CAP, 0U, "`a\\\\`b`.");
+    (void)sf4_fill(path, CAP, n, 'x', 1495U);
+    CHECK(sf4_mask_case(&c, "h", path, 200U, NULL));
+    (void)sf4_fill(path, CAP, n, 'x', 1496U);
+    CHECK(sf4_mask_case(&c, "i", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    /* A refused mask writes nothing. */
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskc0", "", "owner", NULL, &rb) == 404U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskb0", "", "owner", NULL, &rb) == (strict ? 404U : 200U));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maska0", "", "owner", NULL, &rb) == 200U);
+    sf_close(&c);
+  }
 }

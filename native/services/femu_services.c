@@ -1819,6 +1819,10 @@ static bool load_stored_doc(const femu_cow_btree_t *store,
 /* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
 #define FEMU_FS_MAX_VALUE_BYTES 1048487U
 #define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
+/* Largest charged document name the strict profile writes (reference `index_usage.rs`). */
+#define FEMU_FS_MAX_NAME_ENTRY_BYTES 4644U
+/* Longest field path, in the bytes of its segments joined by dots (reference `field_path.rs`). */
+#define FEMU_FS_MAX_PATH_BYTES 1500U
 
 /* Stored-value rules of the reference (`store.rs` validate_value): no array directly inside an
  * array, timestamps within the representable years, strings and bytes within the value limit. */
@@ -2336,6 +2340,227 @@ static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name) {
   return NULL;
 }
 
+/* --- Production's wording for a stored value over a limit (strict profile) --- */
+
+/* A property path while a document is walked: the names from the top-level property down, and their bytes joined by
+ * dots (reference `store.rs` `PropertyPath`). */
+typedef struct fs_prop_path {
+  const struct fs_prop_path *parent;
+  femu_slice_t name;
+  size_t bytes;
+} fs_prop_path_t;
+
+static femu_slice_t fs_prop_top(const fs_prop_path_t *path) {
+  while (path->parent != NULL) path = path->parent;
+  return path->name;
+}
+
+/* Appends one segment as a field path writes it (plain when `[A-Za-z_][A-Za-z0-9_]*`, else in backticks with a
+ * backslash before each backtick and backslash) while it fits in `cap`; `false` once the buffer is full. */
+static bool fs_prop_put_segment(char *out, size_t cap, size_t *n, femu_slice_t seg) {
+  bool simple = seg.len > 0U;
+  for (size_t i = 0U; i < seg.len && simple; i++) {
+    uint8_t ch = seg.ptr[i];
+    bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+    simple = alpha || (i > 0U && ch >= '0' && ch <= '9');
+  }
+  if (!simple) {
+    if (*n >= cap) return false;
+    out[(*n)++] = '`';
+  }
+  for (size_t i = 0U; i < seg.len; i++) {
+    if (!simple && (seg.ptr[i] == '`' || seg.ptr[i] == '\\')) {
+      if (*n >= cap) return false;
+      out[(*n)++] = '\\';
+    }
+    if (*n >= cap) return false;
+    out[(*n)++] = (char)seg.ptr[i];
+  }
+  if (!simple) {
+    if (*n >= cap) return false;
+    out[(*n)++] = '`';
+  }
+  return true;
+}
+
+/* The dotted canonical form of `path`, as far as `cap` bytes hold it. */
+static size_t fs_prop_canonical(const fs_prop_path_t *path, char *out, size_t cap) {
+  const fs_prop_path_t *chain[FEMU_MAX_NESTING_DEPTH + 4U];
+  size_t depth = 0U;
+  for (const fs_prop_path_t *at = path; at != NULL && depth < sizeof(chain) / sizeof(chain[0]); at = at->parent) {
+    chain[depth++] = at;
+  }
+  size_t n = 0U;
+  for (size_t i = depth; i > 0U; i--) {
+    if (i != depth) {
+      if (n >= cap) return n;
+      out[n++] = '.';
+    }
+    if (!fs_prop_put_segment(out, cap, &n, chain[i - 1U]->name)) return n;
+  }
+  return n;
+}
+
+static const char *fs_invalid_nested_entity(femu_arena_t *arena, const fs_prop_path_t *path) {
+  femu_slice_t top = fs_prop_top(path);
+  return fs_fmt(arena, "Property %.*s contains an invalid nested entity.", (int)top.len, (const char *)top.ptr);
+}
+
+/* The smaller of two map keys in the reference's order (its maps are sorted by the key's bytes). */
+static bool fs_key_before(femu_slice_t a, femu_slice_t b) {
+  size_t common = a.len < b.len ? a.len : b.len;
+  int c = common > 0U ? memcmp(a.ptr, b.ptr, common) : 0;
+  return c < 0 || (c == 0 && a.len < b.len);
+}
+
+/* Production's text for the first fault of a value (reference `store.rs` `validate_value`, with
+ * `field_value_too_long` and `invalid_nested_entity`), or NULL: a string or bytes payload over the value limit, an
+ * empty or over-long map key, and a key over 1,494 bytes of a map an array holds. A map is read in key order. */
+static const char *fs_value_refusal(femu_arena_t *arena, const femu_value_t *v, bool inside_array, const fs_prop_path_t *path,
+                                    uint32_t depth) {
+  if (v == NULL || depth > FEMU_MAX_NESTING_DEPTH + 2U) return NULL;
+  if ((v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES) && v->u.slice_val.len > FEMU_FS_MAX_VALUE_BYTES) {
+    if (path->parent != NULL) return fs_invalid_nested_entity(arena, path);
+    char name[2U * FEMU_MAX_FIELD_NAME_BYTES + 2U];
+    size_t n = fs_prop_canonical(path, name, sizeof(name));
+    return fs_fmt(arena, "The value of property \"%.*s\" is longer than %u bytes.", (int)n, name, FEMU_FS_MAX_VALUE_BYTES);
+  }
+  if (v->kind == FEMU_VAL_ARRAY) {
+    for (size_t i = 0U; i < v->u.array_val.count; i++) {
+      const char *text = fs_value_refusal(arena, &v->u.array_val.items[i], true, path, depth + 1U);
+      if (text != NULL) return text;
+    }
+    return NULL;
+  }
+  if (v->kind != FEMU_VAL_MAP) return NULL;
+  const char *first = NULL;
+  femu_slice_t first_key = femu_slice_from_bytes(NULL, 0U);
+  for (size_t i = 0U; i < v->u.map_val.count; i++) {
+    femu_slice_t key = v->u.map_val.entries[i].key;
+    if (first != NULL && !fs_key_before(key, first_key)) continue;
+    const char *text = NULL;
+    if (key.len == 0U || key.len > FEMU_MAX_FIELD_NAME_BYTES) {
+      text = fs_invalid_nested_entity(arena, path);
+    } else if (inside_array && key.len > 1494U) {
+      text = "Property array contains an invalid nested entity.";
+    } else {
+      fs_prop_path_t child = {path, key, path->bytes + 1U + key.len};
+      text = fs_value_refusal(arena, v->u.map_val.entries[i].value, false, &child, depth + 1U);
+    }
+    if (text != NULL) {
+      first = text;
+      first_key = key;
+    }
+  }
+  return first;
+}
+
+/* Production's text for the first path of more than 1,500 bytes a value implies by nesting (reference `store.rs`
+ * `check_stored_field_paths`, `field_path.rs` `implied_path_too_long_message`: "Property " and the path, 400 bytes
+ * in all), or NULL. */
+static const char *fs_implied_path_refusal(femu_arena_t *arena, const femu_value_t *v, const fs_prop_path_t *path, uint32_t depth) {
+  if (v == NULL || depth > FEMU_MAX_NESTING_DEPTH + 2U) return NULL;
+  if (path->bytes > FEMU_FS_MAX_PATH_BYTES) {
+    enum { PATH_ROOM = 400 - 9 };
+    char text[PATH_ROOM + 4];
+    size_t n = fs_prop_canonical(path, text, sizeof(text));
+    if (n > (size_t)PATH_ROOM) {
+      /* The reference cuts at a character boundary: back up while the first dropped byte continues a character. */
+      n = (size_t)PATH_ROOM;
+      while (n > 0U && (((uint8_t)text[n]) & 0xC0U) == 0x80U) n--;
+    }
+    return fs_fmt(arena, "Property %.*s", (int)n, text);
+  }
+  if (v->kind == FEMU_VAL_ARRAY) {
+    for (size_t i = 0U; i < v->u.array_val.count; i++) {
+      const char *text = fs_implied_path_refusal(arena, &v->u.array_val.items[i], path, depth + 1U);
+      if (text != NULL) return text;
+    }
+    return NULL;
+  }
+  if (v->kind != FEMU_VAL_MAP) return NULL;
+  const char *first = NULL;
+  femu_slice_t first_key = femu_slice_from_bytes(NULL, 0U);
+  for (size_t i = 0U; i < v->u.map_val.count; i++) {
+    femu_slice_t key = v->u.map_val.entries[i].key;
+    if (first != NULL && !fs_key_before(key, first_key)) continue;
+    fs_prop_path_t child = {path, key, path->bytes + 1U + key.len};
+    const char *text = fs_implied_path_refusal(arena, v->u.map_val.entries[i].value, &child, depth + 1U);
+    if (text != NULL) {
+      first = text;
+      first_key = key;
+    }
+  }
+  return first;
+}
+
+/* `value` in decimal with a comma between groups of three digits (reference `local.rs` `format_decimal`). */
+static void fs_format_grouped(uint64_t value, char out[32]) {
+  char digits[24];
+  int n = snprintf(digits, sizeof(digits), "%llu", (unsigned long long)value);
+  size_t w = 0U;
+  for (int i = 0; i < n; i++) {
+    if (i > 0 && (n - i) % 3 == 0) out[w++] = ',';
+    out[w++] = digits[i];
+  }
+  out[w] = '\0';
+}
+
+/* Whether the strict profile refuses to store `fields` as the document `doc_name`, leaving production's text
+ * (reference `store.rs` `validate_document`): the first faulty top-level property in name order
+ * (`fs_value_refusal`), then, with `whole_document`, the document's size (adapter-grpc `local.rs`
+ * `rest_limit_diagnostic`), then a path the document implies (`fs_implied_path_refusal`). The key and path bounds
+ * of a map an array holds are the production scope's alone: the emulator profile is not asked. A fault without
+ * known wording is left to the checks of both profiles. */
+static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_slice_t doc_name, const femu_value_t *fields,
+                              bool whole_document) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || fields == NULL || fields->kind != FEMU_VAL_MAP) return false;
+  const char *text = NULL;
+  femu_slice_t text_key = femu_slice_from_bytes(NULL, 0U);
+  for (size_t i = 0U; i < fields->u.map_val.count; i++) {
+    femu_slice_t key = fields->u.map_val.entries[i].key;
+    if (text != NULL && !fs_key_before(key, text_key)) continue;
+    fs_prop_path_t root = {NULL, key, key.len};
+    const char *found = fs_value_refusal(arena, fields->u.map_val.entries[i].value, false, &root, 0U);
+    if (found != NULL) {
+      text = found;
+      text_key = key;
+    }
+  }
+  if (text == NULL && whole_document && validate_fields_map_write(fields)) {
+    uint64_t size = fs_name_size(doc_name) + 32U + fs_value_size(fields, 0U);
+    if (size > (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES) {
+      char current[32], maximum[32];
+      fs_format_grouped(size, current);
+      fs_format_grouped((uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES, maximum);
+      text = fs_fmt(arena,
+                    "Document '%.*s' cannot be written because its size (%s bytes) exceeds the maximum allowed size of %s bytes.",
+                    (int)doc_name.len, (const char *)doc_name.ptr, current, maximum);
+    }
+  }
+  if (text == NULL) {
+    for (size_t i = 0U; i < fields->u.map_val.count; i++) {
+      femu_slice_t key = fields->u.map_val.entries[i].key;
+      if (text != NULL && !fs_key_before(key, text_key)) continue;
+      fs_prop_path_t root = {NULL, key, key.len};
+      const char *found = fs_implied_path_refusal(arena, fields->u.map_val.entries[i].value, &root, 0U);
+      if (found != NULL) {
+        text = found;
+        text_key = key;
+      }
+    }
+  }
+  /* The index accounting follows the document's own checks (reference `index_usage.rs`
+   * `DOCUMENT_NAME_ENTRY_BYTES`): production wrote a document whose name is charged 4,644 bytes and refused 4,645
+   * with this text, even for an empty document. The entries of the fields are not priced here. */
+  if (text == NULL && whole_document && fs_name_size(doc_name) > FEMU_FS_MAX_NAME_ENTRY_BYTES) {
+    text = "Index entry is too large.";
+  }
+  if (text == NULL) return false;
+  (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, text);
+  return true;
+}
+
 /* `femu_firestore_parse_document_path` for a name a request gave: a refusal leaves production's text for it (when
  * one is known) where `fs_err_text` finds it under the strict profile. */
 static femu_path_err_t fs_parse_doc_name(femu_arena_t *arena, femu_slice_t name, femu_doc_path_view_t *out_view) {
@@ -2591,6 +2816,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   femu_doc_path_view_t vw;
   if (fields_map == NULL || fields_map->kind != FEMU_VAL_MAP ||
       fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
+      fs_fields_refused(svc, arena, doc_name, fields_map, true) ||
       !validate_fields_map_write(fields_map) ||
       !fs_document_within_size_limit(doc_name, fields_map)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -2675,6 +2901,7 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
   femu_doc_path_view_t vw;
   if (fields_map == NULL || fields_map->kind != FEMU_VAL_MAP ||
       fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
+      fs_fields_refused(svc, arena, doc_name, fields_map, false) ||
       !validate_fields_map_write(fields_map)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
@@ -2711,7 +2938,8 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
   } else {
     merged = *fields_map;
   }
-  if (!validate_fields_map_write(&merged) || !fs_document_within_size_limit(doc_name, &merged)) {
+  if (fs_fields_refused(svc, arena, doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
+      !fs_document_within_size_limit(doc_name, &merged)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
 
@@ -3754,7 +3982,6 @@ static femu_svc_err_t validate_find_nearest_clause(const femu_structured_query_t
 
 static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b);
 
-#define FEMU_FS_MAX_PATH_BYTES 1500U
 #define FEMU_FS_MAX_DISJUNCTIONS 30U
 
 /* `__x__` (4 bytes or more): reserved everywhere except the exact `__name__` where a path allows it. */
@@ -3935,6 +4162,42 @@ static femu_svc_err_t fs_mask_failure(femu_services_t *svc, femu_arena_t *arena,
     }
   }
   return FEMU_SVC_ERR_INVALID_ARGUMENT;
+}
+
+/* The bytes of a parsed field path as the reference counts them: its decoded segments and one per dot, so the
+ * backticks of a quoted segment and the backslash of an escape are not counted. */
+static size_t fs_field_path_decoded_bytes(femu_slice_t fp) {
+  size_t bytes = 0U;
+  bool quoted = false;
+  for (size_t i = 0U; i < fp.len; i++) {
+    if (fp.ptr[i] == '`') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted && fp.ptr[i] == '\\' && i + 1U < fp.len) i++;
+    bytes++;
+  }
+  return bytes;
+}
+
+/* Whether the strict profile refuses a write's update mask, leaving production's text: a path that does not parse
+ * (`fs_field_path_refusal`), or one of 1,500 decoded bytes or more (reference adapter-grpc `encode.rs`
+ * `decode_mask`: "Production accepts 1,499 decoded field-path bytes in a mask but rejects 1,500; the stored-field
+ * path limit is a distinct inclusive boundary"). The emulator profile keeps its own bound and text. */
+static bool fs_update_mask_refused(femu_services_t *svc, femu_arena_t *arena, const femu_fs_mask_t *mask) {
+  if (svc->profile.kind != FEMU_PROFILE_STRICT) return false;
+  for (size_t i = 0U; mask != NULL && i < mask->count; i++) {
+    femu_slice_t fp = mask->field_paths[i];
+    if (!fs_field_path_is_valid(fp)) {
+      (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, fp));
+      return true;
+    }
+    if (fs_field_path_decoded_bytes(fp) >= FEMU_FS_MAX_PATH_BYTES) {
+      (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "property path is longer than 1500 bytes.");
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool fs_mask_paths_are_valid(const femu_fs_mask_t *mask) {
@@ -8109,6 +8372,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   /* Mask and transform field paths are decode-time errors in the reference (`decode.rs`): they
    * fail the whole commit before any write is looked at, and leave a transaction as it was. */
   for (size_t i = 0U; i < wcnt; i++) {
+    if (fs_update_mask_refused(svc, arena, &ops[i].update_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (!fs_mask_paths_are_valid(&ops[i].update_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
     for (size_t t = 0U; t < ops[i].transform_count; t++) {
       if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -8168,7 +8432,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
     } else if (op->kind == FEMU_WOP_UPDATE) {
-      if (!validate_fields_map_write(&op->update_fields)) {
+      if (fs_fields_refused(svc, arena, op->doc_name, &op->update_fields, false) ||
+          !validate_fields_map_write(&op->update_fields)) {
         femu_btree_destroy(out_final_tree);
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -8267,7 +8532,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         if (!tf_oom && tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return tf_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
-      if (!validate_fields_map_write(&merged) || !fs_document_within_size_limit(op->doc_name, &merged)) {
+      if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
+          !fs_document_within_size_limit(op->doc_name, &merged)) {
         femu_btree_destroy(out_final_tree);
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -9849,7 +10115,8 @@ static bool encode_pb_write_result_msg(svc_buf_t *b, uint32_t field_no, const fs
 
 /* `BatchWrite` refuses a request as a whole when a write names a malformed document or another
  * database, or the same document as another write. */
-static femu_svc_err_t fs_batch_write_check(femu_slice_t proj,
+static femu_svc_err_t fs_batch_write_check(femu_services_t *svc,
+                                           femu_slice_t proj,
                                            femu_slice_t db,
                                            const fs_write_op_t *ops,
                                            size_t wcnt,
@@ -9858,7 +10125,7 @@ static femu_svc_err_t fs_batch_write_check(femu_slice_t proj,
     femu_doc_path_view_t vw;
     if (fs_parse_doc_name(arena, ops[i].doc_name, &vw) != FEMU_PATH_OK ||
         !femu_slice_eq(vw.project_id, proj) || !femu_slice_eq(vw.database_id, db) ||
-        !fs_mask_paths_are_valid(&ops[i].update_mask)) {
+        fs_update_mask_refused(svc, arena, &ops[i].update_mask) || !fs_mask_paths_are_valid(&ops[i].update_mask)) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
     for (size_t t = 0U; t < ops[i].transform_count; t++) {
@@ -9995,7 +10262,7 @@ static bool rest_batch_write(femu_services_t *svc,
       FS_LIST_FAIL(op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
   }
-  femu_svc_err_t check_err = fs_batch_write_check(proj, db, ops, wcnt, arena);
+  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena);
   if (check_err != FEMU_SVC_OK) FS_LIST_FAIL(check_err);
 
   svc_buf_t results;
@@ -14402,7 +14669,7 @@ static void grpc_batch_write(femu_services_t *svc,
     }
     wi++;
   }
-  femu_svc_err_t check_err = fs_batch_write_check(proj, db, ops, wcnt, arena);
+  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena);
   if (check_err != FEMU_SVC_OK) {
     grpc_fail(svc, check_err, out_grpc_status, out_grpc_msg);
     return;
