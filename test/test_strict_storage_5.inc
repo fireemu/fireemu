@@ -21,7 +21,15 @@
   X(test_strict_storage5_checksum_ends_session)       \
   X(test_strict_storage5_running_hashes)              \
   X(test_strict_storage5_running_hashes_dialects)     \
-  X(test_strict_storage5_ac_bucket_project)
+  X(test_strict_storage5_ac_bucket_project) \
+  X(test_strict_storage5_finalizing_wrong_offset) \
+  X(test_strict_storage5_missing_media) \
+  X(test_strict_storage5_metadata_control_characters) \
+  X(test_strict_storage5_multipart_boundary) \
+  X(test_strict_storage5_fb_multipart_recording) \
+  X(test_strict_storage5_json_multipart_refusals) \
+  X(test_strict_storage5_put_clears_cache_control) \
+  X(test_strict_storage5_absent_and_malformed)
 
 #define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
 #define S5_NONE NULL, 0U
@@ -889,4 +897,279 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_ac_bucket_project(void) {
     CHECK(a4_req(&a, "GET", read, A4_HDRS(A4_OWNER), NULL, "") == 404U);
   }
   a4_close(&a);
+}
+
+/* --- More of the reference's Storage tests --- */
+
+/* Ports `firebase_finalizing_chunk_wrong_offsets_preserve_each_profiles_error_contract` (storage.rs:9058): a
+ * finalizing chunk at the wrong offset is refused in each profile's words, names no upload status and leaves the
+ * session active with the bytes it held; the right offset then completes it. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_finalizing_wrong_offset(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_fb_start(&s, "finalizing-offset.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "5", "cd") == 400U);
+    if (strict != 0) {
+      CHECK(s2_body_is("Client uploaded to the wrong offset (5 instead of 2)."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    } else {
+      CHECK(s3_str_is(&s, "error.message", "upload offset mismatch, expected 2"));
+      const femu_json_val_t *code = s3_at(s3_body(&s), "error.code");
+      CHECK(code != NULL && code->kind != FEMU_JSON_STRING);
+      CHECK(s5_ct_is("application/json; charset=utf-8"));
+    }
+    CHECK(s2_header("x-goog-upload-status") == NULL);
+    CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK(s2_header_is("x-goog-upload-size-received", "2"));
+    CHECK(!s5_stored(&s, "finalizing-offset.bin"));
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "2", "cd") == 200U);
+    CHECK(s5_req(&s, "GET", "/v0/b/" SS_BUCKET "/o/finalizing-offset.bin?alt=media", S5_NONE, "") == 200U);
+    CHECK(s2_body_is("abcd"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_missing_media_object_answers_text_html_as_production_does` (storage.rs:6550): a media read of an absent
+ * object on the JSON API spellings and the XML-style path is production's text, typed as HTML. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_missing_media(void) {
+  static const char *const k_paths[] = {"/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/storage/v1/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/download/storage/v1/b/" SS_BUCKET "/o/absent.txt?alt=media",
+                                        "/" SS_BUCKET "/absent.txt?alt=media"};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, NULL);
+    for (size_t i = 0U; i < 4U; i++) {
+      if (s5_req(&s, "GET", k_paths[i], S5_NONE, "") != 404U ||
+          !s5_ct_is(strict != 0 ? "text/html; charset=UTF-8" : "text/html; charset=utf-8") ||
+          !s2_body_is("No such object: " SS_BUCKET "/absent.txt")) {
+        fprintf(stderr, "s5: strict=%d %s: %u %s\n", strict, k_paths[i], g_s2.status, g_s2.ct != NULL ? g_s2.ct : "");
+        CHECK(false);
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports the PATCH cases of `metadata_with_control_characters_is_refused_at_the_boundary` (storage.rs:6592): a
+ * metadata string carrying a control character is refused at the input boundary on both dialects, so it is never
+ * echoed into a response header, and the object keeps the metadata it had. Each field is also accepted without the
+ * control character, so the refusal is the character's. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_metadata_control_characters(void) {
+  static const struct {
+    const char *path, *body;
+    size_t body_len;
+  } k_bad[] = {
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentType\": \"text/plain\r\nX-Injected: 1\"}", 0U},
+      {"/b/" SS_BUCKET "/o/x", "{\"contentDisposition\": \"inline\r\nX-Injected: 1\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"metadata\": {\"k\": \"a\0b\"}}", 28U},
+      {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"cacheControl\": \"no-cache\\u0000\"}", 0U},
+      {"/storage/v1/b/" SS_BUCKET "/o/x", "{\"contentLanguage\": \"en\\r\\nSet-Cookie: a=b\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentEncoding\": \"gzip\\u001f\"}", 0U},
+      {"/v0/b/" SS_BUCKET "/o/x", "{\"contentDisposition\": \"inline\\u007f\"}", 0U},
+  };
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, NULL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=x",
+                 S5_HDRS({"content-type", "text/plain"}), "hi") == 200U);
+    for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+      size_t len = k_bad[i].body_len != 0U ? k_bad[i].body_len : strlen(k_bad[i].body);
+      uint16_t status = s2_send_body(&s, S2_START, "PATCH", k_bad[i].path, S5_HDRS({"content-type", "application/json"}),
+                                     k_bad[i].body, len);
+      if (status != 400U) {
+        fprintf(stderr, "s5: strict=%d control-character case %zu answered %u\n", strict, i, status);
+        CHECK(false);
+      }
+      for (size_t h = 0U; h < g_s2.n; h++) {
+        for (size_t k = 0U; k < g_s2.h[h].value.len; k++) CHECK(g_s2.h[h].value.ptr[k] >= 0x20U && g_s2.h[h].value.ptr[k] != 0x7FU);
+      }
+    }
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/x", S5_NONE, "") == 200U);
+    CHECK(s3_str_is(&s, "contentType", "text/plain"));
+    CHECK(!s3_has(&s, "contentDisposition") && !s3_has(&s, "cacheControl") && !s3_has(&s, "contentLanguage"));
+    CHECK(!s3_has(&s, "metadata.k"));
+    /* Without the control character each dialect accepts the field. */
+    CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/x", S5_HDRS({"content-type", "application/json"}),
+                 "{\"contentDisposition\": \"inline\", \"metadata\": {\"k\": \"ab\"}}") == 200U);
+    CHECK(s5_req(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/x", S5_HDRS({"content-type", "application/json"}),
+                 "{\"cacheControl\": \"no-cache\"}") == 200U);
+    CHECK(s3_str_is(&s, "cacheControl", "no-cache"));
+    CHECK(s3_str_is(&s, "contentDisposition", "inline"));
+    s2_close(&s);
+  }
+}
+
+static uint16_t s5_multipart(s2_env_t *s, const char *route, const char *protocol, size_t boundary_len,
+                             const char *metadata) {
+  char boundary[9000], content_type[9100];
+  static char body[28000];
+  CHECK(boundary_len < sizeof(boundary));
+  memset(boundary, 'b', boundary_len);
+  boundary[boundary_len] = '\0';
+  snprintf(content_type, sizeof(content_type), "multipart/related; boundary=%s", boundary);
+  snprintf(body, sizeof(body),
+           "--%s\r\nContent-Type: application/json\r\n\r\n%s\r\n--%s\r\nContent-Type: text/plain\r\n\r\nhello\r\n--%s--",
+           boundary, metadata, boundary, boundary);
+  return s5_req(s, "POST", route, S5_HDRS({"content-type", content_type}, {"x-goog-upload-protocol", protocol}), body);
+}
+
+/* Ports `a_multipart_boundary_is_limited_to_seventy_characters` (storage.rs:10862) and
+ * `an_oversized_multipart_boundary_is_refused` (:6696): a boundary of 70 characters is accepted and one of 71, or of
+ * 8 KiB, refused on both dialects, in both profiles; a refused upload stores nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_boundary(void) {
+  static const struct {
+    const char *route, *protocol, *name;
+  } k_routes[] = {{"/v0/b/" SS_BUCKET "/o?name=%s&uploadType=multipart", "multipart", "fb"},
+                  {"/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=%s", NULL, "json"}};
+  static const struct {
+    size_t len;
+    uint16_t want;
+  } k_lens[] = {{1U, 200U}, {69U, 200U}, {70U, 200U}, {71U, 400U}, {72U, 400U}, {8192U, 400U}};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    for (size_t r = 0U; r < 2U; r++) {
+      for (size_t i = 0U; i < sizeof(k_lens) / sizeof(k_lens[0]); i++) {
+        char name[48], route[256];
+        snprintf(name, sizeof(name), "m-%s-%zu.txt", k_routes[r].name, k_lens[i].len);
+        snprintf(route, sizeof(route), k_routes[r].route, name);
+        uint16_t status = s5_multipart(&s, route, k_routes[r].protocol, k_lens[i].len, "{}");
+        if (status != k_lens[i].want) {
+          fprintf(stderr, "s5: strict=%d %s boundary of %zu answered %u\n", strict, k_routes[r].name, k_lens[i].len,
+                  status);
+          CHECK(false);
+        }
+        CHECK(s5_stored(&s, name) == (k_lens[i].want == 200U));
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `strict_firebase_multipart_follows_the_recording` (storage.rs:9335): under strict a Firebase multipart
+ * upload whose metadata names no type takes the data part's, and a body that is not two parts is production's
+ * plain-text refusal. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_recording(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_multipart(&s, "/v0/b/" SS_BUCKET "/o?name=m.txt&uploadType=multipart", "multipart", 8U,
+                       "{\"name\":\"m.txt\"}") == 200U);
+    CHECK(s3_str_is(&s, "contentType", strict != 0 ? "text/plain" : "application/octet-stream"));
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=n.txt",
+                 S5_HDRS({"x-goog-upload-protocol", "multipart"}, {"content-type", "multipart/related; boundary=b"}),
+                 "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--") == 400U);
+    if (strict != 0) {
+      CHECK(s2_body_is("Multipart body does not contain 2 or 3 parts."));
+      CHECK(s5_ct_is(S5_PLAIN));
+    }
+    CHECK(!s5_stored(&s, "n.txt"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `json_api_multipart_refusals_differ_between_the_profiles` (storage.rs:10905): the JSON API's refusals of a
+ * multipart body. Strict says `invalidPayloadSize` with the part count and answers the one recorded malformed
+ * metadata part with the parser's message; the emulator profile answers the official emulator's JSON for both. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_multipart_refusals(void) {
+  static const char k_route[] = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=m.bin";
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", k_route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+                 "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--") == 400U);
+    if (strict != 0) {
+      CHECK(s3_str_is(&s, "error.message", "Payload size invalid. Expected 2-3 payloads. Actual size: 1"));
+      CHECK(s3_str_is(&s, "error.errors.0.reason", "invalidPayloadSize"));
+    } else {
+      CHECK(s3_str_is(&s, "error.message", "Unexpected number of parts in request body"));
+    }
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, "{invalid-json") == 400U);
+    CHECK(s5_ct_is("text/html; charset=UTF-8") == (strict != 0));
+    static const char *const k_others[] = {"{", "{a b", "{\"a\":", "{a\"b", "[1"};
+    for (size_t i = 0U; i < 5U; i++) {
+      CHECK(s5_multipart(&s, k_route, NULL, 1U, k_others[i]) == 400U);
+      CHECK(!s2_body_has("between key:value pair"));
+    }
+    CHECK(s5_multipart(&s, k_route, NULL, 1U, "{a_b-1") == 400U);
+    CHECK(s2_body_has("a_b-1\\n") == (strict != 0));
+    CHECK(!s5_stored(&s, "m.bin"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_put_clears_the_cache_control_it_omits` (storage.rs:8615): a JSON API `PUT` clears the header-like fields
+ * it omits and keeps the content type it names. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_put_clears_cache_control(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=g.bin",
+                 S5_HDRS({"content-type", "application/octet-stream"}), "hello") == 200U);
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/g.bin", "{\"cacheControl\":\"private, max-age=0\"}") ==
+          200U);
+    CHECK(s3_str_is(&s, "cacheControl", "private, max-age=0"));
+    CHECK(s3_call(&s, "PUT", "/storage/v1/b/" SS_BUCKET "/o/g.bin",
+                  "{\"contentType\":\"text/plain\",\"metadata\":{\"marker\":\"second\"}}") == 200U);
+    CHECK(!s3_has(&s, "cacheControl"));
+    CHECK(s3_str_is(&s, "contentType", "text/plain"));
+    CHECK(s3_str_is(&s, "metadata.marker", "second"));
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_v0_patch_of_an_absent_object_answers_403_in_both_profiles` (storage.rs:2345),
+ * `an_absent_firebase_object_answers_the_recorded_json_not_found` (:2816) and
+ * `a_malformed_patch_body_answers_the_recorded_parser_errors` (:2841): the Firebase dialect's answers about an
+ * absent object and both dialects' answers to a PATCH body that is not JSON, in both profiles. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_absent_and_malformed(void) {
+  static const char k_not_found[] = "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Not Found.\"\n  }\n}";
+  static const char k_firebase[] = "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Parser Error\"\n  }\n}";
+  static const char k_gcs[] =
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Parse Error: Unexpected end of string. Expected an object "
+      "key or }.\\n\\n^\",\n    \"errors\": [\n      {\n        \"message\": \"Parse Error: Unexpected end of string. "
+      "Expected an object key or }.\\n\\n^\",\n        \"domain\": \"global\",\n        \"reason\": \"invalid\"\n      }\n    "
+      "]\n  }\n}\n";
+  CHECK(strlen(k_firebase) == 67U && strlen(k_gcs) == 318U);
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    for (int owner = 0; owner < 2; owner++) {
+      const s2_hdr_t h[2] = {{"content-type", "application/json"}, {"authorization", owner != 0 ? "Bearer owner" : NULL}};
+      CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/absent.txt", h, 2U, "{\"cacheControl\": \"no-cache\"}") == 403U);
+    }
+    static const struct {
+      const char *method, *path;
+    } k_absent[] = {{"GET", "/v0/b/" SS_BUCKET "/o/absent.txt"},
+                    {"GET", "/v0/b/" SS_BUCKET "/o/absent.txt?alt=media"},
+                    {"DELETE", "/v0/b/" SS_BUCKET "/o/absent.txt"}};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(s5_req(&s, k_absent[i].method, k_absent[i].path, S5_HDRS({"authorization", NULL}), "") == 404U);
+      CHECK(s2_body_is(k_not_found));
+      CHECK(s5_ct_is("application/json; charset=UTF-8"));
+    }
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=p.txt", S5_HDRS({"authorization", NULL}), "x") == 200U);
+    static const struct {
+      const char *path;
+      bool gcs;
+    } k_patch[] = {{"/v0/b/" SS_BUCKET "/o/p.txt", false},
+                   {"/v0/b/" SS_BUCKET "/o/absent.txt", false},
+                   {"/storage/v1/b/" SS_BUCKET "/o/p.txt", true},
+                   {"/storage/v1/b/" SS_BUCKET "/o/absent.txt", true}};
+    for (size_t i = 0U; i < 4U; i++) {
+      CHECK(s3_call(&s, "PATCH", k_patch[i].path, "{") == 400U);
+      if (!s2_body_is(k_patch[i].gcs ? k_gcs : k_firebase)) {
+        fprintf(stderr, "s5: strict=%d %s: %.*s\n", strict, k_patch[i].path, (int)g_s2.body.len,
+                (const char *)g_s2.body.ptr);
+        CHECK(false);
+      }
+      CHECK(s5_ct_is("application/json; charset=UTF-8"));
+    }
+    s2_close(&s);
+  }
 }

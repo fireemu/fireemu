@@ -5850,6 +5850,7 @@ typedef struct {
 static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out);
 static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h);
 static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs);
+static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary);
 
 /* Opens a session holding the target, the metadata document and the starter's credentials. */
 static femu_storage_upload_t *se_open_session(se_ctx_t *c,
@@ -6121,12 +6122,26 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
                                           (const char *)content_type.ptr));
     }
     const femu_json_val_t *doc = NULL;
-    if (!parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes) ||
-        !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+      if (c->strict) {
+        /* Production (recorded, lean-v5; reference `fb_upload`): a body that is not two parts is a plain-text 400,
+         * metadata that is not JSON is a JSON 400. */
+        if (!split && se_multipart_part_count(c->req->body, boundary) != 2U) {
+          return se_plain_text(c, 400U, "Multipart body does not contain 2 or 3 parts.");
+        }
+        if (split) return se_fb_err(c, 400U, femu_slice_from_cstr("Invalid metadata input."));
+      }
       return se_html_text(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
     const char *refusal = se_apply_patch(c, &m, doc, false, false);
     if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
+    /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
+    const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
+    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) && media_ct.len > 0U && media_ct.len <= 255U &&
+        se_header_safe(media_ct)) {
+      m.content_type = media_ct;
+    }
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
     m.content_type = content_type;
   }
@@ -6148,6 +6163,74 @@ static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
 static bool se_gcs_parse_error(se_ctx_t *c) {
   return se_prod_gcs_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"), "invalid",
                          NULL, NULL);
+}
+
+/* The JSON API's answer to a metadata body that is not JSON on the object and bucket routes (reference
+ * `gcs_parse_error`): production's parser words the one recorded body, `{` (stage 3 v9, both profiles); every other
+ * malformed body keeps the parser-neutral message. */
+static bool se_gcs_body_parse_error(se_ctx_t *c) {
+  if (se_is(trim_ascii_ws(c->req->body), "{")) {
+    return se_prod_gcs_err(
+        c, 400U, femu_slice_from_cstr("Parse Error: Unexpected end of string. Expected an object key or }.\n\n^"),
+        "invalid", NULL, NULL);
+  }
+  return se_gcs_parse_error(c);
+}
+
+/* --- Multipart refusals (strict) --- */
+
+/* The delimiter line at or after `from` that starts a line: the delimiter followed by a line break or the end, or by
+ * `--`, optional blanks and a line break or the end (reference `find_delimiter`). */
+static bool se_find_delimiter(femu_slice_t body, size_t from, const uint8_t *delim, size_t dlen, size_t *out_pos) {
+  for (size_t pos = from; pos + dlen <= body.len; pos++) {
+    if (pos != 0U && body.ptr[pos - 1U] != '\n') continue;
+    if (memcmp(body.ptr + pos, delim, dlen) != 0) continue;
+    size_t after = pos + dlen;
+    bool line_end = after == body.len || body.ptr[after] == '\r' || body.ptr[after] == '\n';
+    if (!line_end && after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') {
+      size_t q = after + 2U;
+      while (q < body.len && (body.ptr[q] == ' ' || body.ptr[q] == '\t')) q++;
+      line_end = q == body.len || body.ptr[q] == '\r' || body.ptr[q] == '\n';
+    }
+    if (line_end) {
+      *out_pos = pos;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* How many parts a multipart body has before its closing delimiter; 0 when the delimiters do not split it (reference
+ * `split_multipart_parts`, whose failure `parse_multipart` reports as zero parts). */
+static size_t se_multipart_part_count(femu_slice_t body, femu_slice_t boundary) {
+  uint8_t delim[80];
+  if (boundary.len > sizeof(delim) - 2U) return 0U;
+  delim[0] = '-';
+  delim[1] = '-';
+  memcpy(delim + 2U, boundary.ptr, boundary.len);
+  size_t dlen = 2U + boundary.len, cursor = 0U, count = 0U;
+  if (!se_find_delimiter(body, 0U, delim, dlen, &cursor)) return 0U;
+  for (;;) {
+    size_t after = cursor + dlen;
+    if (after + 2U <= body.len && body.ptr[after] == '-' && body.ptr[after + 1U] == '-') return count;
+    if (after < body.len && body.ptr[after] == '\r') after++;
+    if (after < body.len && body.ptr[after] == '\n') after++;
+    if (!se_find_delimiter(body, after, delim, dlen, &cursor)) return 0U;
+    count++;
+  }
+}
+
+/* The text after the brace when a metadata part is `{` and one bare word (reference `bare_word_after_brace`). */
+static bool se_bare_word_after_brace(femu_slice_t text, femu_slice_t *out_word) {
+  text = trim_ascii_ws(text);
+  if (text.len < 2U || text.ptr[0] != '{') return false;
+  for (size_t i = 1U; i < text.len; i++) {
+    uint8_t ch = text.ptr[i];
+    bool word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    if (!word) return false;
+  }
+  *out_word = femu_slice_from_bytes(text.ptr + 1U, text.len - 1U);
+  return true;
 }
 
 /* --- JSON API Preconditions (strict) ---
@@ -6670,7 +6753,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (get && se_is_unreadable_name(name)) return se_gcs_no_such_object(c, bucket, name, media);
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   const femu_json_val_t *doc = NULL;
-  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   if (get) {
     if (!se_generation_param(c, &has_gen, &gen)) return true;
     /* A generation by number may be a noncurrent one of a versioned bucket (reference `gcs_object` GET). */
@@ -6749,7 +6832,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
@@ -7021,7 +7104,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
   if (!se_bucket_conf(c, bucket, &conf)) return se_oom(c);
   if (patch || create) {
     const femu_json_val_t *doc = NULL;
-    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
     if (doc->kind != FEMU_JSON_OBJECT) {
       return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid JSON payload"), "invalid");
     }
@@ -7079,7 +7162,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
 /* `POST /storage/v1/b?project=...` (`buckets.insert`, strict): the body names the bucket. */
 static bool se_gcs_bucket_create(se_ctx_t *c) {
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   const femu_json_val_t *name =
       doc->kind == FEMU_JSON_OBJECT ? femu_json_object_get(doc, femu_slice_from_cstr("name")) : NULL;
   if (name == NULL || name->kind != FEMU_JSON_STRING) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
@@ -7219,9 +7302,35 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   } else if (se_is(upload_type, "multipart")) {
     femu_slice_t boundary, meta_part, media_ct;
     (void)se_hdr(c, "content-type", &content_type);
-    if (!extract_multipart_boundary(content_type, &boundary) ||
-        !parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes) ||
-        !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    bool bounded = extract_multipart_boundary(content_type, &boundary);
+    bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+      if (c->strict && bounded && !split) {
+        /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
+         * `invalidPayloadSize` with the part count. */
+        size_t parts = se_multipart_part_count(c->req->body, boundary);
+        if (parts != 2U) {
+          return se_gcs_err(c, 400U, se_fmt(c, "Payload size invalid. Expected 2-3 payloads. Actual size: %zu", parts),
+                            "invalidPayloadSize");
+        }
+      }
+      femu_slice_t word;
+      if (c->strict && split && se_bare_word_after_brace(meta_part, &word)) {
+        /* The one malformed metadata part recorded (lean-v4, lean-v5: `{invalid-json`): the JSON API parser's
+         * message, typed `text/html`, with the text after the brace and a caret under its end. */
+        femu_sbuf_t caret;
+        femu_sbuf_init(&caret, c->arena, 96U + 2U * word.len);
+        (void)femu_sbuf_puts(&caret, "Parse Error: Unexpected end of string. Expected : between key:value pair.\n");
+        (void)femu_sbuf_put(&caret, word.ptr, word.len);
+        (void)femu_sbuf_put_byte(&caret, (uint8_t)'\n');
+        for (size_t i = 0U; i < word.len; i++) (void)femu_sbuf_put_byte(&caret, (uint8_t)' ');
+        (void)femu_sbuf_put_byte(&caret, (uint8_t)'^');
+        femu_slice_t message;
+        if (!femu_sbuf_finish_arena(&caret, &message)) return se_oom(c);
+        (void)se_prod_gcs_err(c, 400U, message, "invalid", NULL, NULL);
+        *c->ct = "text/html; charset=UTF-8";
+        return true;
+      }
       return se_fb_err(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
     content_type = femu_slice_from_cstr("");
@@ -7638,17 +7747,20 @@ static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
 /* `GET /{bucket}/{object}`: the official emulator serves any such path as that object's bytes; strict first admits
  * the caller as production would. */
 static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  /* `alt=media` types a missing object's answer as the JSON API's media read does (reference `xml_style_get`). */
+  femu_slice_t alt = femu_slice_from_cstr("");
+  bool media = se_q(c, "alt", &alt) && se_is(alt, "media");
   if (c->strict) {
     /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
     if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
-      return se_gcs_no_such_object(c, bucket, name, false);
+      return se_gcs_no_such_object(c, bucket, name, media);
     }
     if (!se_xml_read_admitted(c, bucket, name)) return true;
   }
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
-  if (!found) return se_gcs_no_such_object(c, bucket, name, false);
+  if (!found) return se_gcs_no_such_object(c, bucket, name, media);
   return se_send_media(c, &m);
 }
 
