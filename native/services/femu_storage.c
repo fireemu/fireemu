@@ -5072,7 +5072,184 @@ static bool se_gcs_parse_error(se_ctx_t *c) {
                          NULL, NULL);
 }
 
+/* --- JSON API Preconditions (strict) ---
+ *
+ * The write and read guards of a JSON API request as production reads them (reference `precondition_named`,
+ * `parse_guard_long`, `Precondition::check`). The official emulator reads none of them, so the emulator profile parses
+ * nothing and every check passes. */
+
+typedef struct {
+  bool has_gen_match, has_meta_match, has_gen_not_match, has_meta_not_match;
+  uint64_t gen_match, meta_match, gen_not_match, meta_not_match;
+} se_pre_t;
+
+typedef enum { SE_PRE_OK, SE_PRE_NOT_MODIFIED, SE_PRE_FAILED } se_pre_outcome_t;
+
+/* Rust's `i64::from_str`: an optional sign, then decimal digits, within range. */
+static bool se_parse_i64(femu_slice_t s, int64_t *out) {
+  size_t i = 0U;
+  bool neg = false;
+  if (s.len > 0U && (s.ptr[0] == '+' || s.ptr[0] == '-')) {
+    neg = s.ptr[0] == '-';
+    i = 1U;
+  }
+  if (i >= s.len) return false;
+  uint64_t limit = neg ? (uint64_t)INT64_MAX + 1ULL : (uint64_t)INT64_MAX, v = 0ULL;
+  for (; i < s.len; i++) {
+    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
+    uint64_t d = (uint64_t)(s.ptr[i] - '0');
+    if (v > (limit - d) / 10ULL) return false;
+    v = v * 10ULL + d;
+  }
+  *out = neg ? (v == (uint64_t)INT64_MAX + 1ULL ? INT64_MIN : -(int64_t)v) : (int64_t)v;
+  return true;
+}
+
+/* `production_invalid_long`: 400 naming the parameter. */
+static bool se_invalid_long(se_ctx_t *c, const char *key, femu_slice_t value) {
+  femu_slice_t msg = se_fmt(c, "Invalid long value: '%.*s'.", (int)value.len, (const char *)value.ptr);
+  return se_prod_gcs_err(c, 400U, msg, "invalidParameter", "parameter", key);
+}
+
+/* One guard: `false` after writing the 400. A negative match guard never holds (`NEVER_A_GENERATION`); a negative
+ * not-match guard names no generation and is dropped. */
+static bool se_guard(se_ctx_t *c, const char *key, bool not_match, bool *has, uint64_t *value) {
+  femu_slice_t raw;
+  *has = false;
+  if (!se_q(c, key, &raw)) return true;
+  int64_t v = 0;
+  if (!se_parse_i64(raw, &v)) {
+    (void)se_invalid_long(c, key, raw);
+    return false;
+  }
+  if (v < 0) {
+    if (not_match) return true;
+    *value = UINT64_MAX;
+  } else {
+    *value = (uint64_t)v;
+  }
+  *has = true;
+  return true;
+}
+
+/* The guards named `{prefix}GenerationMatch` and so on; `false` after writing the refusal. */
+static bool se_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!c->strict) return true;
+  char k1[48], k2[48], k3[48], k4[48];
+  (void)snprintf(k1, sizeof(k1), "%sGenerationMatch", prefix);
+  (void)snprintf(k2, sizeof(k2), "%sMetagenerationMatch", prefix);
+  (void)snprintf(k3, sizeof(k3), "%sGenerationNotMatch", prefix);
+  (void)snprintf(k4, sizeof(k4), "%sMetagenerationNotMatch", prefix);
+  if (!se_guard(c, k1, false, &out->has_gen_match, &out->gen_match) ||
+      !se_guard(c, k2, false, &out->has_meta_match, &out->meta_match) ||
+      !se_guard(c, k3, true, &out->has_gen_not_match, &out->gen_not_match) ||
+      !se_guard(c, k4, true, &out->has_meta_not_match, &out->meta_not_match)) {
+    return false;
+  }
+  if ((out->has_gen_match && out->has_gen_not_match) || (out->has_meta_match && out->has_meta_not_match)) {
+    (void)se_gcs_err(c, 400U,
+                     se_fmt(c, "%s...Match and %s...NotMatch on the same field are mutually exclusive", prefix, prefix),
+                     "invalid");
+    return false;
+  }
+  return true;
+}
+
+/* `Precondition::check` against the live object, or `NULL` when there is none. */
+static se_pre_outcome_t se_pre_check(const se_pre_t *p, const se_obj_meta_t *m) {
+  if (m == NULL) {
+    bool only_absent_ok = (!p->has_gen_match || p->gen_match == 0ULL) && !p->has_meta_match &&
+                          !p->has_gen_not_match && !p->has_meta_not_match;
+    return only_absent_ok ? SE_PRE_OK : SE_PRE_FAILED;
+  }
+  if (p->has_gen_match && m->generation != p->gen_match) return SE_PRE_FAILED;
+  if (p->has_meta_match && m->metageneration != p->meta_match) return SE_PRE_FAILED;
+  if (p->has_gen_not_match && m->generation == p->gen_not_match) return SE_PRE_NOT_MODIFIED;
+  if (p->has_meta_not_match && m->metageneration == p->meta_not_match) return SE_PRE_NOT_MODIFIED;
+  return SE_PRE_OK;
+}
+
+/* Writes the answer of a guard that did not let the request through (`gcs_core_err`; a media read answers the 304
+ * as octet-stream and the 412 as an HTML sentence). */
+static bool se_pre_refuse(se_ctx_t *c, se_pre_outcome_t outcome, bool media) {
+  if (outcome == SE_PRE_NOT_MODIFIED) {
+    return se_reply(c, 304U, media ? "application/octet-stream" : "application/json", femu_slice_from_bytes(NULL, 0U));
+  }
+  static const char k_msg[] = "At least one of the pre-conditions you specified did not hold.";
+  if (media) return se_html_text(c, 412U, femu_slice_from_cstr(k_msg));
+  return se_prod_gcs_err(c, 412U, femu_slice_from_cstr(k_msg), "conditionNotMet", "header", "If-Match");
+}
+
+/* The `generation` selector under strict (`u64_param`): `false` after the 400 for a value that is no number. */
+static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
+  femu_slice_t raw;
+  *has = se_q(c, "generation", &raw);
+  if (!*has) return true;
+  if (femu_svc_parse_u64_strict(raw, gen)) return true;
+  (void)se_gcs_err(c, 400U, se_fmt(c, "invalid generation: \"%.*s\"", (int)raw.len, (const char *)raw.ptr), "invalid");
+  return false;
+}
+
+static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
+  femu_slice_t method = c->req->method;
+  se_obj_meta_t m;
+  bool found = false, has_gen = false;
+  uint64_t gen = 0ULL;
+  se_pre_t pre;
+  bool get = se_is(method, "GET"), del = se_is(method, "DELETE");
+  if (get && se_is_unreadable_name(name)) return se_gcs_no_such_object(c, bucket, name, media);
+  if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
+  const femu_json_val_t *doc = NULL;
+  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  if (get) {
+    if (!se_generation_param(c, &has_gen, &gen)) return true;
+    if (has_gen && found && gen != m.generation) found = false; /* Only the live generation is kept */
+    if (!found) return se_gcs_no_such_object(c, bucket, name, media);
+    if (!se_preconditions(c, "if", &pre)) return true;
+    se_pre_outcome_t outcome = se_pre_check(&pre, &m);
+    if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
+    return media ? se_send_media(c, &m) : se_reply_gcs_object(c, &m);
+  }
+  if (!se_preconditions(c, "if", &pre)) return true;
+  if (!se_generation_param(c, &has_gen, &gen)) return true;
+  if (has_gen && found && gen != m.generation) found = false;
+  if (!found) return se_gcs_no_such_object(c, bucket, name, false);
+  se_pre_outcome_t outcome = se_pre_check(&pre, &m);
+  if (del) {
+    if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
+    if (!se_remove(c, &m)) return true;
+    return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
+  }
+  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
+  if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
+  if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
+  m.metageneration++;
+  m.updated = se_now_rfc3339(c);
+  if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
+  return se_reply_gcs_object(c, &m);
+}
+
+/* An upload's guards against the live object it would replace; `false` after writing the refusal. */
+static bool se_upload_guard(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const se_pre_t *pre) {
+  se_obj_meta_t live;
+  bool found = false;
+  if (!se_load(c, bucket, name, &live, &found)) {
+    (void)se_oom(c);
+    return false;
+  }
+  se_pre_outcome_t outcome = se_pre_check(pre, found ? &live : NULL);
+  if (outcome == SE_PRE_OK) return true;
+  (void)se_pre_refuse(c, outcome, false);
+  return false;
+}
+
 static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media_route) {
+  if (c->strict) {
+    femu_slice_t alt = femu_slice_from_cstr("");
+    (void)se_q(c, "alt", &alt);
+    return se_gcs_object_strict(c, bucket, name, media_route || se_is(alt, "media"));
+  }
   femu_slice_t method = c->req->method, alt = femu_slice_from_cstr(""), want_gen;
   (void)se_q(c, "alt", &alt);
   bool media = media_route || se_is(alt, "media");
@@ -5267,6 +5444,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!finalize) return se_gcs_incomplete(c, u);
   se_obj_meta_t m;
   if (!se_session_meta(c, u, &m)) return se_oom(c);
+  /* The session URL carries the start's query, so its guards are read again at finalization. */
+  se_pre_t pre;
+  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
   (void)se_gcs_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
   if (*c->status == 200U) se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
   return true;
@@ -5315,6 +5495,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (!has_name) return se_plain_status(c, 400U);
   if (name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
   if (!se_names_ok(c, bucket, &name)) return true;
+  se_pre_t pre;
+  if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-upload-content-type", &content_type);
@@ -5335,6 +5517,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   const char *refusal = se_apply_patch(c, &m, doc, false, false);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (content_type.len > 0U) m.content_type = content_type;
+  if (!se_upload_guard(c, bucket, name, &pre)) return true;
   return se_gcs_commit(c, &m, bytes);
 }
 
