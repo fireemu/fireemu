@@ -1,0 +1,3305 @@
+/* Cloud Storage under the strict profile, third part: object versioning and the bucket resource, the listing filters
+   (`matchGlob`, `includeTrailingDelimiter`, the offsets) and the units behind them. test/test_main.c includes this file
+   after test_strict_storage_2.inc (whose `ss_` and `s2_` helpers it uses); each suite here is listed in
+   FEMU_TEST_SUITES_STRICT_STORAGE_3 and in test/suites/59-strict-storage-3.suite.
+
+   Each test names the reference test it ports (`crates/fireemu-core-storage/src/glob.rs`,
+   `crates/fireemu-adapter-http/tests/storage_versioning.rs`, `storage_obs_v41.rs`, `storage.rs`). */
+
+#define FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \
+  X(test_strict_storage3_glob_validate)      \
+  X(test_strict_storage3_glob_double_star)   \
+  X(test_strict_storage3_glob_constructs)    \
+  X(test_strict_storage3_bucket_versioning)  \
+  X(test_strict_storage3_bucket_patch_refusals) \
+  X(test_strict_storage3_versioned_overwrite)   \
+  X(test_strict_storage3_versioned_delete)      \
+  X(test_strict_storage3_versioned_copy)        \
+  X(test_strict_storage3_versioned_patch)       \
+  X(test_strict_storage3_versions_listing)      \
+  X(test_strict_storage3_versions_filters)      \
+  X(test_strict_storage3_list_filters)          \
+  X(test_strict_storage3_trailing_delimiter)    \
+  X(test_strict_storage3_list_resume)           \
+  X(test_strict_storage3_list_glob)             \
+  X(test_strict_storage3_public_url)            \
+  X(test_strict_storage3_acl_refusals)          \
+  X(test_strict_storage3_acl_requests)          \
+  X(test_strict_storage3_checksums)             \
+  X(test_strict_storage3_token_cap)             \
+  X(test_strict_storage3_listing_model)         \
+  X(test_strict_storage3_bucket_shape)          \
+  X(test_strict_storage3_bucket_lifecycle)      \
+  X(test_strict_storage3_copy_parse_error)      \
+  X(test_strict_storage3_bucket_names)          \
+  X(test_strict_storage3_cors_rules)            \
+  X(test_strict_storage3_cors_decisions)        \
+  X(test_strict_storage3_cors_route_edges)      \
+  X(test_strict_storage3_key_edges)             \
+  X(test_strict_storage3_query_occurrences)     \
+  X(test_strict_storage3_signed_url_edges)      \
+  X(test_strict_storage3_signing_parameters)    \
+  X(test_strict_storage3_v4_canonical)          \
+  X(test_strict_storage3_delete_framing)        \
+  X(test_strict_storage3_bucket_spellings)      \
+  X(test_strict_storage3_public_credentials)    \
+  X(test_strict_storage3_xml_delete)            \
+  X(test_strict_storage3_emulator_trailing)     \
+  X(test_strict_storage3_range_generation)      \
+  X(test_strict_storage3_md5_alphabet)          \
+  X(test_strict_storage3_acl_short_entities)    \
+  X(test_strict_storage3_bucket_patch_keeps)    \
+  X(test_strict_storage3_list_many)             \
+  X(test_strict_storage3_bucket_etag_units)     \
+  X(test_strict_storage3_version_key_units)     \
+  X(test_strict_storage3_version_cursor_units)  \
+  X(test_strict_storage3_bucket_conf_units)     \
+  X(test_strict_storage3_fields_units)          \
+  X(test_strict_storage3_glob_units)
+
+#include "femu_storage_glob.h"
+
+static bool s3_glob(const char *pattern, const char *name) {
+  femu_arena_t arena;
+  femu_st_glob_t g;
+  CHECK(femu_arena_init(&arena, 4096U));
+  CHECK(femu_st_glob_compile(femu_slice_from_cstr(pattern), &arena, &g));
+  bool got = femu_st_glob_matches(&g, femu_slice_from_cstr(name));
+  femu_arena_destroy(&arena);
+  return got;
+}
+
+static bool s3_refused(const char *pattern, const char *want) {
+  char msg[512];
+  bool refused = femu_st_glob_refusal(femu_slice_from_cstr(pattern), msg, sizeof(msg));
+  if (want == NULL) return !refused && msg[0] == '\0';
+  if (!refused || strstr(msg, want) == NULL) fprintf(stderr, "glob refusal of %s: \"%s\"\n", pattern, msg);
+  return refused && strstr(msg, want) != NULL;
+}
+
+/* Ports `validate_reports_the_recorded_refusals_and_accepts_everything_else` (glob.rs:563). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_glob_validate(void) {
+  static const char *const k_ok[] = {"gl/*", "", "gl/a\\", "a}", "a,b", "\\[a", "\\{a", "gl/{a,b}", "gl/[a-c]",
+                                     "[]]", "[!]]", "[a-]", "[\\]]"};
+  for (size_t i = 0U; i < sizeof(k_ok) / sizeof(k_ok[0]); i++) CHECK(s3_refused(k_ok[i], NULL));
+  CHECK(s3_refused("gl/[a",
+                   "Glob pattern character class has no closing ']' for opening '[' at index 3. Either add a closing "
+                   "']' or use '\\[' to match a literal '['."));
+  CHECK(s3_refused("gl/{a,b",
+                   "Glob pattern brace expansion opening '{' at index 3 has no closing '}'. Use '\\{' to match a "
+                   "literal '{'."));
+  /* The first unterminated opener is named; a closed pair inside does not hide it. */
+  CHECK(s3_refused("{a,{b}", "index 0"));
+  CHECK(s3_refused("x{a}{b", "index 4"));
+  CHECK(s3_refused("a[b{c", "character class"));
+  /* The index counts characters, not bytes. */
+  CHECK(s3_refused("\xc3\xa9[", "at index 1."));
+  CHECK(s3_refused("[", "at index 0."));
+  CHECK(s3_refused("[!", "at index 0."));
+  CHECK(s3_refused("[\\", "at index 0."));
+  CHECK(s3_refused("[a-\\", "at index 0."));
+  /* 1024 bytes pass, 1025 do not; the length counts bytes, and is checked first. */
+  char big[1400];
+  memset(big, 'a', 1024U);
+  big[1024] = '\0';
+  CHECK(s3_refused(big, NULL));
+  big[1024] = 'a';
+  big[1025] = '\0';
+  CHECK(s3_refused(big,
+                   "Maximum length of the glob pattern is 1024 bytes in UTF-8 encoding, but glob was 1025 bytes long."));
+  for (size_t i = 0U; i < 342U; i++) memcpy(big + 3U * i, "\xe3\x81\x82", 3U);
+  big[1026] = '\0';
+  CHECK(s3_refused(big, "1026 bytes"));
+  big[0] = '[';
+  memset(big + 1, 'a', 1099U);
+  big[1100] = '\0';
+  CHECK(s3_refused(big, "Maximum length"));
+  /* The reference over a small alphabet (glob.rs `reference_error`): every pattern of up to four characters. */
+  static const char k_alpha[] = "a[]{},\\*/!-";
+  size_t alpha = sizeof(k_alpha) - 1U, total = 1U, checked = 0U;
+  for (size_t len = 0U; len <= 4U; len++, total *= alpha) {
+    for (size_t code = 0U; code < total; code++) {
+      char pat[8];
+      size_t c = code;
+      for (size_t k = 0U; k < len; k++, c /= alpha) pat[k] = k_alpha[c % alpha];
+      pat[len] = '\0';
+      /* `reference_error`: escapes skip one, classes may start with `]`, braces by depth. */
+      bool bad = false;
+      size_t depth = 0U;
+      for (size_t at = 0U; at < len && !bad; at++) {
+        if (pat[at] == '\\') {
+          at++;
+        } else if (pat[at] == '[') {
+          size_t j = at + 1U;
+          if (j < len && (pat[j] == '!' || pat[j] == '^')) j++;
+          if (j >= len) {
+            bad = true;
+            break;
+          }
+          j += pat[j] == '\\' ? 2U : 1U;
+          bool closed = false;
+          while (j < len) {
+            if (pat[j] == ']') {
+              closed = true;
+              break;
+            }
+            j += pat[j] == '\\' ? 2U : 1U;
+          }
+          if (!closed) bad = true;
+          at = j;
+        } else if (pat[at] == '{') {
+          depth++;
+        } else if (pat[at] == '}') {
+          if (depth > 0U) depth--;
+        }
+      }
+      if (depth > 0U) bad = true;
+      char msg[512];
+      bool refused = femu_st_glob_refusal(femu_slice_from_cstr(pat), msg, sizeof(msg));
+      if (refused != bad) fprintf(stderr, "glob validate disagrees on \"%s\"\n", pat);
+      CHECK(refused == bad);
+      checked++;
+    }
+  }
+  CHECK(checked > 15000U);
+}
+
+/* Ports `double_star_slash_matches_no_directory_one_or_many` (glob.rs:540) and
+ * `double_star_slash_inserts_zero_or_more_directories` (glob.rs:595). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_glob_double_star(void) {
+  static const struct {
+    const char *name;
+    bool want;
+  } k_rows[] = {{"gl/c.txt", true},      {"gl/sub/c.txt", true}, {"gl/a/b/c.txt", true},
+                {"gl/sub/d.txt", false}, {"gl/c.txtx", false},  {"glc.txt", false}};
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    CHECK(s3_glob("gl/**/c.txt", k_rows[i].name) == k_rows[i].want);
+  }
+  char chain[64] = "gl/";
+  for (int i = 0; i < 8; i++) strcat(chain, "**/");
+  strcat(chain, "c.txt");
+  CHECK(s3_glob(chain, "gl/sub/c.txt") && s3_glob(chain, "gl/c.txt") && !s3_glob(chain, "gl/sub/d.txt"));
+  /* Not followed by a slash, `**` keeps its meaning; an escaped slash after it counts as a slash. */
+  CHECK(s3_glob("a**", "a/b/c"));
+  CHECK(s3_glob("**\\/x", "x"));
+  CHECK(s3_glob("{**/x,y}", "x"));
+  CHECK(s3_glob("{**/x,y}", "y") && s3_glob("{**/x,y}", "a/b/x") && !s3_glob("{**/x,y}", "a/y"));
+  /* Zero to three directories inserted between `p/` and `t`. */
+  static const char *const k_dirs[] = {"a", "bc", "abc"};
+  for (size_t n = 0U; n < 4U; n++) {
+    char name[64] = "p/", longer[80], other[64];
+    for (size_t d = 0U; d < n; d++) {
+      strcat(name, k_dirs[d % 3U]);
+      strcat(name, "/");
+    }
+    strcat(name, "t");
+    snprintf(longer, sizeof(longer), "%sdef", name);
+    snprintf(other, sizeof(other), "q/%s", name + 2);
+    CHECK(s3_glob("p/**/t", name));
+    CHECK(!s3_glob("p/**/t", longer));
+    CHECK(!s3_glob("p/**/t", other));
+  }
+}
+
+/* The constructs the module documents (glob.rs 1-15, `reused_matcher_keeps_its_buffers_after_every_exit` 502 and
+ * `thread_generation_wrap_clears_old_marks` 671), each with a near miss. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_glob_constructs(void) {
+  static const struct {
+    const char *pattern, *name;
+    bool want;
+  } k_rows[] = {
+      {"*", "a.txt", true},           {"*", "dir/a.txt", false},       {"*", "", true},
+      {"**", "dir/a/b", true},        {"**", "", true},                {"a*", "ab.txt", true},
+      {"a*", "b.txt", false},         {"dir/*", "dir/c.txt", true},    {"dir/*", "dir/sub/e.txt", false},
+      {"dir/**", "dir/sub/e.txt", true}, {"dir/**", "dir2/f.txt", false}, {"*.txt", "a.txt", true},
+      {"*.txt", "a.txtx", false},     {"*.txt", "d/a.txt", false},     {"?", "a", true},
+      {"?", "/", false},              {"?", "ab", false},              {"?", "", false},
+      {"[a-c]", "b", true},           {"[a-c]", "d", false},           {"[a-c]", "/", false},
+      {"[!a-c]", "d", true},          {"[^a-c]", "a", false},          {"[!a]", "/", false},
+      {"[]]", "]", true},             {"[]a]", "a", true},             {"[a-]", "-", true},
+      {"[\\]]", "]", true},           {"[a\\-c]", "-", true},          {"[a\\-c]", "b", false},
+      {"[\\]-a]", "^", true},         {"{a,b}", "a", true},            {"{a,b}", "b", true},
+      {"{a,b}", "c", false},          {"{a,b}", "a,b", false},         {"x{a,b,c}y", "xcy", true},
+      {"{a,{b,c}}d", "cd", true},     {"{a,{b,c}}d", "ad", true},      {"{a,{b,c}}d", "d", false},
+      {"{}", "", true},               {"{,a}", "", true},              {"{,a}", "a", true},
+      {"a}", "a}", true},             {"a,b", "a,b", true},            {"{a", "{a", true},
+      {"{a,b", "{a,b", true},         {"x{a}{b", "xa{b", true},        {"\\*", "*", true},
+      {"\\*", "a", false},            {"a\\", "a\\", true},            {"[a", "[a", true},
+      {"\xf0\x9f\x8c\xb8", "\xf0\x9f\x8c\xb8", true}, {"?", "\xf0\x9f\x8c\xb8", true}, {"??", "\xc3\xa9", false},
+      {"[\xc3\xa0-\xc3\xbf]", "\xc3\xa9", true},      {"a?c", "a\xff" "c", true},         {"{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?", "hello!", true},
+      {"{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?", "a/\xf0\x9f\x8c\xb8x", true},
+      {"{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?", "no", false},
+      {"{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?", "hello/a", false},
+      {"{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?", "", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    bool got = s3_glob(k_rows[i].pattern, k_rows[i].name);
+    if (got != k_rows[i].want) fprintf(stderr, "glob %s vs %s: got %d\n", k_rows[i].pattern, k_rows[i].name, got);
+    CHECK(got == k_rows[i].want);
+  }
+  /* One compiled glob reused for many names, and across a wrap of its generation counter. */
+  femu_arena_t arena;
+  femu_st_glob_t g;
+  CHECK(femu_arena_init(&arena, 4096U));
+  CHECK(femu_st_glob_compile(femu_slice_from_cstr("{hello,**/\xf0\x9f\x8c\xb8,[!a-z]*}?"), &arena, &g));
+  for (int round = 0; round < 3; round++) {
+    CHECK(femu_st_glob_matches(&g, femu_slice_from_cstr("hello!")));
+    CHECK(!femu_st_glob_matches(&g, femu_slice_from_cstr("no")));
+  }
+  g.generation = UINT32_MAX - 1U;
+  CHECK(femu_st_glob_matches(&g, femu_slice_from_cstr("hello!")));
+  CHECK(!femu_st_glob_matches(&g, femu_slice_from_cstr("hello/a")));
+  CHECK(femu_st_glob_matches(&g, femu_slice_from_cstr("A!")));
+  femu_arena_destroy(&arena);
+}
+
+/* --- Versioning and the bucket resource (storage_versioning.rs, storage_obs_v41.rs) --- */
+
+#define S3_BUCKET "demo-app.appspot.com"
+#define S3_B "/storage/v1/b/" S3_BUCKET
+
+typedef struct {
+  uint8_t kind; /* 0 finalized, 1 deleted, 2 metadata, 3 archived */
+  uint64_t generation;
+  bool has_deleted;
+} s3_event_t;
+
+static s3_event_t g_s3_events[64];
+static size_t g_s3_event_count;
+
+static uint64_t s3_generation_in(femu_slice_t json) {
+  static const char k_key[] = "\"generation\":\"";
+  for (size_t i = 0U; i + sizeof(k_key) - 1U <= json.len; i++) {
+    if (memcmp(json.ptr + i, k_key, sizeof(k_key) - 1U) != 0) continue;
+    uint64_t g = 0ULL;
+    for (size_t j = i + sizeof(k_key) - 1U; j < json.len && json.ptr[j] >= '0' && json.ptr[j] <= '9'; j++) {
+      g = g * 10ULL + (uint64_t)(json.ptr[j] - '0');
+    }
+    return g;
+  }
+  return 0ULL;
+}
+
+static bool s3_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
+                        femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
+  (void)ctx;
+  (void)bucket;
+  (void)name;
+  (void)created;
+  (void)deleted;
+  (void)admitted;
+  if (g_s3_event_count < 64U) {
+    g_s3_events[g_s3_event_count++] = (s3_event_t){kind, s3_generation_in(json), has_deleted};
+  }
+  return true;
+}
+
+/* The events announced since the last call, as `kind:generation` pairs joined with spaces. */
+static const char *s3_drain(void) {
+  static char out[1024];
+  size_t at = 0U;
+  static const char *const k_names[] = {"finalized", "deleted", "metadata", "archived"};
+  out[0] = '\0';
+  for (size_t i = 0U; i < g_s3_event_count && at < sizeof(out); i++) {
+    at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s:%" PRIu64, i > 0U ? " " : "",
+                           g_s3_events[i].kind < 4U ? k_names[g_s3_events[i].kind] : "?", g_s3_events[i].generation);
+  }
+  g_s3_event_count = 0U;
+  return out;
+}
+
+static bool s3_events_are(const char *want) {
+  const char *got = s3_drain();
+  if (strcmp(got, want) != 0) fprintf(stderr, "events: \"%s\", want \"%s\"\n", got, want);
+  return strcmp(got, want) == 0;
+}
+
+static void s3_open_profile(s2_env_t *s, bool strict) {
+  s2_open(s, false, SS_ALLOW_ALL);
+  if (!strict) {
+    femu_profile_set(&s->e.svc.profile, FEMU_PROFILE_EMULATOR);
+    femu_profile_set_production_exact(&s->e.svc.profile, false);
+  }
+  s->e.svc.on_st_stage_event = s3_on_event;
+  g_s3_event_count = 0U;
+}
+
+static void s3_open(s2_env_t *s) { s3_open_profile(s, true); }
+
+/* `method target` as the owner with a JSON body (`call` in the reference tests). */
+static uint16_t s3_call(s2_env_t *s, const char *method, const char *target, const char *body) {
+  static const s2_hdr_t k_json[] = {{"Content-Type", "application/json"}};
+  return s2_send_body(s, S2_START, method, target, k_json, 1U, body, strlen(body));
+}
+
+/* The last answer's body as JSON (NULL when it is not). */
+static const femu_json_val_t *s3_body(s2_env_t *s) {
+  femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(&s->e.arena, sizeof(*root));
+  femu_slice_t copy = femu_svc_arena_dup(&s->e.arena, g_s2.body);
+  if (root == NULL || copy.ptr == NULL || femu_json_parse(copy, &s->e.arena, root) != FEMU_JSON_OK) return NULL;
+  return root;
+}
+
+/* The value at `path` (members split by `.`, array indexes as numbers) of `v`, or NULL. */
+static const femu_json_val_t *s3_at(const femu_json_val_t *v, const char *path) {
+  char part[64];
+  while (v != NULL && *path != '\0') {
+    size_t n = strcspn(path, ".");
+    snprintf(part, sizeof(part), "%.*s", (int)n, path);
+    path += n + (path[n] == '.' ? 1U : 0U);
+    if (v->kind == FEMU_JSON_ARRAY) {
+      size_t i = (size_t)strtoul(part, NULL, 10);
+      v = i < v->u.array_val.count ? &v->u.array_val.items[i] : NULL;
+    } else if (v->kind == FEMU_JSON_OBJECT) {
+      v = femu_json_object_get(v, femu_slice_from_cstr(part));
+    } else {
+      v = NULL;
+    }
+  }
+  return v;
+}
+
+static bool s3_str_is(s2_env_t *s, const char *path, const char *want) {
+  const femu_json_val_t *v = s3_at(s3_body(s), path);
+  bool ok = v != NULL && v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(want));
+  if (!ok) fprintf(stderr, "%s is not \"%s\" in %.*s\n", path, want, (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  return ok;
+}
+
+static bool s3_has(s2_env_t *s, const char *path) { return s3_at(s3_body(s), path) != NULL; }
+
+/* Whether the last body equals the JSON `want`, as values. */
+static bool s3_body_eq(s2_env_t *s, const char *want) {
+  femu_json_val_t w;
+  femu_slice_t copy = femu_svc_arena_dup(&s->e.arena, femu_slice_from_cstr(want));
+  const femu_json_val_t *got = s3_body(s);
+  bool eq = got != NULL && femu_json_parse(copy, &s->e.arena, &w) == FEMU_JSON_OK && femu_json_value_eq(got, &w);
+  if (!eq) fprintf(stderr, "body: %.*s\nwant: %s\n", (int)g_s2.body.len, (const char *)g_s2.body.ptr, want);
+  return eq;
+}
+
+/* The `generation` of `v` (a resource), 0 when absent. */
+static uint64_t s3_gen_of(const femu_json_val_t *v) {
+  const femu_json_val_t *g = s3_at(v, "generation");
+  uint64_t out = 0ULL;
+  if (g != NULL && g->kind == FEMU_JSON_STRING) (void)femu_svc_parse_u64_strict(g->u.str_val, &out);
+  return out;
+}
+
+static uint64_t s3_upload_to(s2_env_t *s, const char *bucket, const char *name, const char *data) {
+  char target[256];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/%s/o?uploadType=media&name=%s", bucket, name);
+  CHECK(s3_call(s, "POST", target, data) == 200U);
+  return s3_gen_of(s3_body(s));
+}
+
+static uint64_t s3_upload(s2_env_t *s, const char *name, const char *data) {
+  return s3_upload_to(s, S3_BUCKET, name, data);
+}
+
+static void s3_set_versioning(s2_env_t *s, bool enabled) {
+  CHECK(s3_call(s, "PATCH", S3_B,
+                enabled ? "{\"versioning\":{\"enabled\":true}}" : "{\"versioning\":{\"enabled\":false}}") == 200U);
+}
+
+static uint16_t s3_object(s2_env_t *s, const char *method, const char *name, const char *query, const char *body) {
+  char target[256];
+  snprintf(target, sizeof(target), S3_B "/o/%s%s%s", name, query[0] != '\0' ? "?" : "", query);
+  return s3_call(s, method, target, body);
+}
+
+static bool s3_media_is(s2_env_t *s, const char *name, const char *query, const char *want) {
+  char q[128];
+  snprintf(q, sizeof(q), "alt=media%s%s", query[0] != '\0' ? "&" : "", query);
+  return s3_object(s, "GET", name, q, "") == 200U && femu_slice_eq(g_s2.body, femu_slice_from_cstr(want));
+}
+
+static const char *s3_gq(char *out, size_t cap, uint64_t generation) {
+  snprintf(out, cap, "generation=%" PRIu64, generation);
+  return out;
+}
+
+/* Ports `the_bucket_resource_reads_and_writes_versioning_only` (storage_versioning.rs:143) and
+ * `the_fields_projection_selects_nested_fields` (737), strict. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_versioning(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#bucket") && s3_str_is(&s, "name", S3_BUCKET));
+  CHECK(!s3_has(&s, "versioning"));
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U && s3_body_eq(&s, "{}"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#bucket"));
+  const femu_json_val_t *on = s3_at(s3_body(&s), "versioning.enabled");
+  CHECK(on != NULL && on->kind == FEMU_JSON_BOOL && on->u.bool_val);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":true}}"));
+  /* Once disabled, the PATCH answer and every later read say so. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false}}") == 200U);
+  const femu_json_val_t *off = s3_at(s3_body(&s), "versioning.enabled");
+  CHECK(off != NULL && off->kind == FEMU_JSON_BOOL && !off->u.bool_val);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":false}}"));
+  /* `fields` selects nested members. */
+  s3_set_versioning(&s, true);
+  static const struct {
+    const char *fields, *want;
+  } k_fields[] = {
+      {"versioning%2Fenabled", "{\"versioning\":{\"enabled\":true}}"},
+      {"versioning(enabled)", "{\"versioning\":{\"enabled\":true}}"},
+      {"name,versioning(enabled)", "{\"name\":\"" S3_BUCKET "\",\"versioning\":{\"enabled\":true}}"},
+      {"versioning(enabled,nothing),name", "{\"name\":\"" S3_BUCKET "\",\"versioning\":{\"enabled\":true}}"},
+      {"name,versioning(nothing,enabled)", "{\"name\":\"" S3_BUCKET "\",\"versioning\":{\"enabled\":true}}"},
+      {"versioning/nothing", "{\"versioning\":{}}"},
+      {"nothing", "{}"},
+      {"versioning,versioning/nothing", "{\"versioning\":{\"enabled\":true}}"},
+      {"versioning/nothing,versioning", "{\"versioning\":{\"enabled\":true}}"},
+      {"versioning/", "{\"versioning\":{}}"},
+      {"iamConfiguration/uniformBucketLevelAccess/enabled",
+       "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}"},
+      {"versioning/*", "{\"versioning\":{\"enabled\":true}}"},
+      {"versioning(enabled", "{\"versioning\":{\"enabled\":true}}"},
+      {"%20name%20,%20kind%20", "{\"name\":\"" S3_BUCKET "\",\"kind\":\"storage#bucket\"}"},
+  };
+  for (size_t i = 0U; i < sizeof(k_fields) / sizeof(k_fields[0]); i++) {
+    char target[256];
+    snprintf(target, sizeof(target), S3_B "?fields=%s", k_fields[i].fields);
+    CHECK(s3_call(&s, "GET", target, "") == 200U);
+    CHECK(s3_body_eq(&s, k_fields[i].want));
+  }
+  s2_close(&s);
+}
+
+/* Ports `a_bucket_patch_refuses_anything_but_versioning_enabled` (storage_versioning.rs:199), strict (where
+ * `labels` is accepted), and `a_bucket_that_does_not_exist_is_not_found_and_patching_it_stores_nothing` (688). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_refusals(void) {
+  s2_env_t s;
+  s3_open(&s);
+  static const char *const k_bad[] = {"[]",
+                                      "{\"versioning\": true}",
+                                      "{\"versioning\": {\"enabled\": \"yes\"}}",
+                                      "{\"versioning\": {\"enabled\": true, \"extra\": 1}}",
+                                      "{\"versioning\": {\"enabled\": true}, \"location\": \"EU\"}",
+                                      "not json",
+                                      "{\"versioning\": {}}",
+                                      "{\"versioning\": null}"};
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    CHECK(s3_call(&s, "PATCH", S3_B, k_bad[i]) == 400U);
+    CHECK(s3_call(&s, "GET", S3_B, "") == 200U && !s3_has(&s, "versioning"));
+    CHECK(s3_str_is(&s, "metageneration", "1"));
+  }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"location\":\"EU\"}") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "unsupported bucket field: location"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":1}}") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "versioning must be an object with a boolean enabled"));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  /* An empty body changes nothing and succeeds. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{}") == 200U && !s3_has(&s, "versioning"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "") == 200U && !s3_has(&s, "versioning"));
+
+  /* A bucket nobody created is a 404 and a PATCH of it stores nothing. */
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/ghost-bucket", "") == 404U);
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/ghost-bucket", "{\"versioning\":{\"enabled\":true}}") == 404U);
+  const femu_json_val_t *code = s3_at(s3_body(&s), "error.code");
+  CHECK(code != NULL && code->kind == FEMU_JSON_INT64 && code->u.int64_val == 404);
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "notFound"));
+  CHECK(s3_str_is(&s, "error.message", "The specified bucket does not exist."));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/ghost-bucket", "") == 404U);
+  /* The project's default buckets exist from the start; a bucket holding an object, or configured earlier, too. */
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/demo-app.firebasestorage.app", "") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  (void)s3_upload_to(&s, "other-bucket", "a.txt", "x");
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/other-bucket", "") == 200U);
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/other-bucket", "{\"versioning\":{\"enabled\":true}}") == 200U);
+  /* Configured, the bucket outlives its last object. */
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/other-bucket/o/a.txt?generation=0", "") == 404U);
+  /* Another bucket's configuration is its own. */
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U && s3_body_eq(&s, "{}"));
+  s2_close(&s);
+}
+
+/* Ports `an_overwrite_in_a_versioned_bucket_archives_and_the_old_generation_is_readable_by_number`
+ * (storage_versioning.rs:236) and `an_overwrite_in_an_unversioned_bucket_keeps_nothing_and_announces_no_archive`
+ * (294). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
+  s2_env_t s;
+  char q[64], want[128];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t first = s3_upload(&s, "o.txt", "before");
+  (void)s3_drain();
+  uint64_t second = s3_upload(&s, "o.txt", "updated");
+  CHECK(first != 0ULL && second > first);
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, second, first);
+  CHECK(s3_events_are(want));
+  CHECK(g_s3_events[1].has_deleted);
+  /* Without a generation: the live one. By number: the noncurrent one, bytes and metadata with timeDeleted. */
+  CHECK(s3_media_is(&s, "o.txt", "", "updated"));
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), first), "before"));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), first), "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == first && s3_has(&s, "timeDeleted"));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), second), "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == second && !s3_has(&s, "timeDeleted"));
+  /* An unknown generation is not found, in the media and the metadata form. */
+  CHECK(s3_object(&s, "GET", "o.txt", "generation=424242", "") == 404U);
+  CHECK(s3_object(&s, "GET", "o.txt", "generation=424242&alt=media", "") == 404U);
+  /* A generation that is no number is a 400. */
+  CHECK(s3_object(&s, "GET", "o.txt", "generation=x1", "") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "invalid generation: \"x1\""));
+  /* A third write archives the second; both old generations stay readable. */
+  uint64_t third = s3_upload(&s, "o.txt", "third");
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, third, second);
+  CHECK(s3_events_are(want));
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), first), "before"));
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), second), "updated"));
+  /* Another bucket is not versioned: its overwrite keeps nothing. */
+  uint64_t o1 = s3_upload_to(&s, "other-bucket", "o.txt", "x1");
+  (void)s3_upload_to(&s, "other-bucket", "o.txt", "x2");
+  (void)s3_drain();
+  char target[160];
+  snprintf(target, sizeof(target), "/storage/v1/b/other-bucket/o/o.txt?generation=%" PRIu64, o1);
+  CHECK(s3_call(&s, "GET", target, "") == 404U);
+  /* Disabling versioning keeps the generations already archived but archives nothing more. */
+  s3_set_versioning(&s, false);
+  uint64_t fourth = s3_upload(&s, "o.txt", "fourth");
+  CHECK(strstr(s3_drain(), "archived") == NULL);
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), second), "updated"));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), third), "") == 404U);
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), fourth), "fourth"));
+  s2_close(&s);
+
+  /* Unversioned (the emulator profile): the replaced generation is gone. */
+  s3_open_profile(&s, false);
+  first = s3_upload(&s, "o.txt", "before");
+  (void)s3_drain();
+  second = s3_upload(&s, "o.txt", "updated");
+  CHECK(strstr(s3_drain(), "archived") == NULL);
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), first), "") == 404U);
+  /* The emulator profile keeps the official emulator's bucket answers: no versioning to switch on. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") != 200U);
+  s2_close(&s);
+}
+
+/* Ports `deleting_by_number_is_permanent_and_a_plain_delete_of_a_versioned_object_archives_it` (storage_versioning.rs:315)
+ * and `deleting_an_unknown_generation_is_not_found_and_changes_nothing` (516). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_delete(void) {
+  s2_env_t s;
+  char q[64], want[64];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t first = s3_upload(&s, "o.txt", "one");
+  uint64_t second = s3_upload(&s, "o.txt", "two");
+  (void)s3_drain();
+  /* An unknown generation: 404 and nothing changes. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", "generation=424242", "") == 404U);
+  CHECK(s3_events_are(""));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), second), "") == 200U);
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), first), "") == 200U);
+  /* A noncurrent generation, by number: gone for good, a delete event. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", s3_gq(q, sizeof(q), first), "") == 204U);
+  CHECK(s2_header_is("content-length", "0") && g_s2.body.len == 0U);
+  snprintf(want, sizeof(want), "deleted:%" PRIu64, first);
+  CHECK(s3_events_are(want));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), first), "") == 404U);
+  CHECK(s3_media_is(&s, "o.txt", "", "two"));
+  /* A plain delete: the live one is archived, not removed, and no Deleted event. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", "", "") == 204U);
+  CHECK(s2_header_is("content-length", "0"));
+  snprintf(want, sizeof(want), "archived:%" PRIu64, second);
+  CHECK(s3_events_are(want));
+  CHECK(s3_object(&s, "GET", "o.txt", "", "") == 404U);
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), second), "two"));
+  /* The bucket holds only a noncurrent generation: it still exists and cannot be deleted. */
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 409U);
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "conflict"));
+  /* A plain delete of a name with no live object is not found. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", "", "") == 404U);
+  CHECK(s3_events_are(""));
+  /* The archived generation can then be deleted by number; deleting it twice is a 404. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", s3_gq(q, sizeof(q), second), "") == 204U);
+  snprintf(want, sizeof(want), "deleted:%" PRIu64, second);
+  CHECK(s3_events_are(want));
+  CHECK(s3_object(&s, "DELETE", "o.txt", s3_gq(q, sizeof(q), second), "") == 404U);
+  /* A live generation by number is deleted for good, even in a versioned bucket. */
+  uint64_t third = s3_upload(&s, "o.txt", "three");
+  (void)s3_drain();
+  CHECK(s3_object(&s, "DELETE", "o.txt", s3_gq(q, sizeof(q), third), "") == 204U);
+  snprintf(want, sizeof(want), "deleted:%" PRIu64, third);
+  CHECK(s3_events_are(want));
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), third), "") == 404U);
+  /* Empty again: the bucket can go (204, zero length), and its configuration with it. */
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 204U);
+  CHECK(s2_header_is("content-length", "0"));
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U && s3_body_eq(&s, "{}"));
+  /* A Firebase-dialect delete and an XML delete in a versioned bucket archive as well. */
+  s3_set_versioning(&s, true);
+  uint64_t fb = s3_upload(&s, "f.txt", "fire");
+  (void)s3_drain();
+  CHECK(s2_send(&s, "DELETE", "/v0/b/" S3_BUCKET "/o/f.txt", NULL, 0U) == 204U);
+  snprintf(want, sizeof(want), "archived:%" PRIu64, fb);
+  CHECK(s3_events_are(want));
+  CHECK(s3_media_is(&s, "f.txt", s3_gq(q, sizeof(q), fb), "fire"));
+  uint64_t xml = s3_upload(&s, "x.txt", "xml");
+  (void)s3_drain();
+  CHECK(s2_send(&s, "DELETE", "/" S3_BUCKET "/x.txt", NULL, 0U) == 204U);
+  snprintf(want, sizeof(want), "archived:%" PRIu64, xml);
+  CHECK(s3_events_are(want));
+  CHECK(s3_media_is(&s, "x.txt", s3_gq(q, sizeof(q), xml), "xml"));
+  s2_close(&s);
+}
+
+/* Ports `copy_resumable_and_multipart_overwrites_archive_too` (storage_versioning.rs:424, strict) and
+ * `copy_and_rewrite_can_read_a_noncurrent_source_generation` (550). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_copy(void) {
+  s2_env_t s;
+  char q[64], want[128], target[256];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t src = s3_upload(&s, "src.txt", "source");
+  uint64_t dst1 = s3_upload(&s, "dst.txt", "old");
+  (void)s3_drain();
+  CHECK(s3_call(&s, "POST", S3_B "/o/src.txt/copyTo/b/" S3_BUCKET "/o/dst.txt", "{}") == 200U);
+  uint64_t dst2 = s3_gen_of(s3_body(&s));
+  CHECK(dst2 != src && dst2 > dst1);
+  CHECK(s3_str_is(&s, "owner.entity", "user-fireemu"));
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, dst2, dst1);
+  CHECK(s3_events_are(want));
+  /* A multipart upload archives too. */
+  static const s2_hdr_t k_multi[] = {{"Content-Type", "multipart/related; boundary=BB"}};
+  static const char k_body[] = "--BB\r\nContent-Type: application/json\r\n\r\n{\"name\":\"dst.txt\"}\r\n"
+                               "--BB\r\nContent-Type: text/plain\r\n\r\nmulti\r\n--BB--\r\n";
+  CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=multipart", k_multi, 1U,
+                     k_body, sizeof(k_body) - 1U) == 200U);
+  uint64_t dst3 = s3_gen_of(s3_body(&s));
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, dst3, dst2);
+  CHECK(s3_events_are(want));
+
+  /* Restoring an old generation: copy it over the live name. */
+  uint64_t one = s3_upload(&s, "o.txt", "one");
+  uint64_t two = s3_upload(&s, "o.txt", "two");
+  (void)s3_drain();
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64, one);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  uint64_t restored = s3_gen_of(s3_body(&s));
+  CHECK(restored != one && !s3_has(&s, "timeDeleted"));
+  CHECK(s3_media_is(&s, "o.txt", "", "one"));
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, restored, two);
+  CHECK(s3_events_are(want));
+  /* The source version is still there, and a rewrite reads it too. */
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), one), "one"));
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/copy.txt?sourceGeneration=%" PRIu64, two);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#rewriteResponse") && s3_str_is(&s, "resource.size", "3"));
+  CHECK(s3_str_is(&s, "resource.owner.entity", "user-fireemu"));
+  CHECK(s3_media_is(&s, "copy.txt", "", "two"));
+  /* A generation that never existed is not found and changes nothing; one that is no number is a 400. */
+  (void)s3_drain();
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=424242", "{}") == 404U);
+  CHECK(s3_events_are(""));
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=-1", "{}") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "invalid sourceGeneration: \"-1\""));
+  CHECK(s3_object(&s, "GET", "x.txt", "", "") == 404U);
+  s2_close(&s);
+
+  /* The emulator profile: no owner member (`a_copy_or_rewrite_names_its_owner_in_strict_only`, 1292). */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "src.txt", "source");
+  CHECK(s3_call(&s, "POST", S3_B "/o/src.txt/copyTo/b/" S3_BUCKET "/o/dst.txt", "{}") == 200U);
+  CHECK(!s3_has(&s, "owner"));
+  CHECK(s3_call(&s, "POST", S3_B "/o/src.txt/rewriteTo/b/" S3_BUCKET "/o/dst.txt", "{}") == 200U);
+  CHECK(!s3_has(&s, "resource.owner"));
+  s2_close(&s);
+}
+
+/* Ports `patching_a_generation_changes_that_generation_and_never_the_live_object` (storage_versioning.rs:604) and
+ * `patching_an_unknown_generation_is_not_found_in_strict_and_patches_the_live_object_in_the_emulator` (656). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_patch(void) {
+  s2_env_t s;
+  char q[64], want[64];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t one = s3_upload(&s, "o.txt", "one");
+  uint64_t two = s3_upload(&s, "o.txt", "two");
+  (void)s3_drain();
+  CHECK(s3_object(&s, "PATCH", "o.txt", s3_gq(q, sizeof(q), one), "{\"metadata\":{\"k\":\"v\"}}") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == one && s3_str_is(&s, "metageneration", "2") && s3_str_is(&s, "metadata.k", "v"));
+  /* The live object is untouched. */
+  CHECK(s3_object(&s, "GET", "o.txt", "", "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == two && s3_str_is(&s, "metageneration", "1") && !s3_has(&s, "metadata"));
+  /* The noncurrent version keeps the change, and its bytes. */
+  CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), one), "") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "2") && s3_has(&s, "timeDeleted"));
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), one), "one"));
+  CHECK(s3_events_are(""));
+  /* The live generation by number patches the live object, as a plain patch does. */
+  CHECK(s3_object(&s, "PATCH", "o.txt", s3_gq(q, sizeof(q), two), "{\"contentType\":\"text/x-live\"}") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "2"));
+  snprintf(want, sizeof(want), "metadata:%" PRIu64, two);
+  CHECK(s3_events_are(want));
+  /* An unknown generation is not found in strict and changes nothing. */
+  CHECK(s3_object(&s, "PATCH", "o.txt", "generation=424242", "{\"contentType\":\"text/x\"}") == 404U);
+  CHECK(s3_object(&s, "GET", "o.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "2"));
+  CHECK(s3_events_are(""));
+  s2_close(&s);
+  /* The reference's emulator profile completes this patch (the official emulator never reads `generation` on one);
+   * the C emulator profile keeps the answer it gave before this unit (a 404), as the strict addendum asks. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "o.txt", "one");
+  CHECK(s3_object(&s, "PATCH", "o.txt", "generation=424242", "{\"contentType\":\"text/x\"}") == 404U);
+  s2_close(&s);
+}
+
+/* --- Listing filters and versions listings --- */
+
+/* The `name` members of `items` (or the strings of `prefixes`) of the last body, joined with commas. */
+static const char *s3_names(s2_env_t *s, const char *key) {
+  static char out[2048];
+  size_t at = 0U;
+  out[0] = '\0';
+  const femu_json_val_t *list = s3_at(s3_body(s), key);
+  if (list == NULL || list->kind != FEMU_JSON_ARRAY) return out;
+  for (size_t i = 0U; i < list->u.array_val.count && at < sizeof(out); i++) {
+    const femu_json_val_t *v = &list->u.array_val.items[i];
+    if (v->kind == FEMU_JSON_OBJECT) v = femu_json_object_get(v, femu_slice_from_cstr("name"));
+    if (v == NULL || v->kind != FEMU_JSON_STRING) continue;
+    at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s", i > 0U ? "," : "", (int)v->u.str_val.len,
+                           (const char *)v->u.str_val.ptr);
+  }
+  return out;
+}
+
+static bool s3_names_are(s2_env_t *s, const char *key, const char *want) {
+  const char *got = s3_names(s, key);
+  if (strcmp(got, want) != 0) fprintf(stderr, "%s: \"%s\", want \"%s\"\n", key, got, want);
+  return strcmp(got, want) == 0;
+}
+
+/* `nextPageToken` of the last body, URL-encoded for the next request, or "" at the end. */
+static const char *s3_token(s2_env_t *s) {
+  static char out[512];
+  const femu_json_val_t *t = s3_at(s3_body(s), "nextPageToken");
+  size_t at = 0U;
+  out[0] = '\0';
+  if (t == NULL || t->kind != FEMU_JSON_STRING) return out;
+  for (size_t i = 0U; i < t->u.str_val.len && at + 4U < sizeof(out); i++) {
+    uint8_t ch = t->u.str_val.ptr[i];
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' ||
+        ch == '-') {
+      out[at++] = (char)ch;
+    } else {
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%%%02X", ch);
+    }
+  }
+  out[at] = '\0';
+  return out;
+}
+
+static uint16_t s3_list(s2_env_t *s, const char *query, const char *token) {
+  static char target[10000];
+  snprintf(target, sizeof(target), S3_B "/o?%s%s%s", query, token[0] != '\0' ? "&pageToken=" : "", token);
+  return s3_call(s, "GET", target, "");
+}
+
+/* Every page of a listing joined: `name@generation` items (and prefixes after `|`), across pages. */
+static const char *s3_walk(s2_env_t *s, const char *query) {
+  static char out[4096];
+  char prefixes[1024] = "";
+  char token[512] = "";
+  size_t at = 0U, pat = 0U;
+  out[0] = '\0';
+  for (int guard = 0; guard < 100; guard++) {
+    CHECK(s3_list(s, query, token) == 200U);
+    const femu_json_val_t *body = s3_body(s);
+    const femu_json_val_t *items = s3_at(body, "items");
+    for (size_t i = 0U; items != NULL && i < items->u.array_val.count; i++) {
+      const femu_json_val_t *it = &items->u.array_val.items[i];
+      const femu_json_val_t *n = s3_at(it, "name");
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s@%" PRIu64, at > 0U ? "," : "", (int)n->u.str_val.len,
+                             (const char *)n->u.str_val.ptr, s3_gen_of(it));
+    }
+    const femu_json_val_t *pre = s3_at(body, "prefixes");
+    for (size_t i = 0U; pre != NULL && i < pre->u.array_val.count; i++) {
+      pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%.*s", pat > 0U ? "," : "",
+                              (int)pre->u.array_val.items[i].u.str_val.len,
+                              (const char *)pre->u.array_val.items[i].u.str_val.ptr);
+    }
+    snprintf(token, sizeof(token), "%s", s3_token(s));
+    if (token[0] == '\0') break;
+  }
+  if (pat > 0U) snprintf(out + at, sizeof(out) - at, "|%s", prefixes);
+  return out;
+}
+
+static const char *const k_s3_filter_names[] = {"a.txt", "b.txt", "dir/c.txt", "dir/d.txt", "dir2/e.txt", "zz.txt"};
+
+/* Uploads each of `k_s3_filter_names` twice (`upload_twice`), recording the generations. */
+static void s3_upload_twice(s2_env_t *s, uint64_t gens[6][2]) {
+  for (size_t round = 0U; round < 2U; round++) {
+    for (size_t i = 0U; i < 6U; i++) {
+      char target[160];
+      snprintf(target, sizeof(target), "%s", k_s3_filter_names[i]);
+      for (char *p = target; *p != '\0'; p++) {
+        if (*p == '/') {
+          memmove(p + 3, p + 1, strlen(p + 1) + 1U);
+          memcpy(p, "%2F", 3U);
+        }
+      }
+      gens[i][round] = s3_upload(s, target, round == 0U ? "1" : "22");
+    }
+  }
+}
+
+/* The expected walk of a versions listing over `gens` keeping the names `keep` selects (a bit per name). */
+static const char *s3_expected(uint64_t gens[6][2], unsigned keep) {
+  static char out[1024];
+  size_t at = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < 6U; i++) {
+    if ((keep & (1U << i)) == 0U) continue;
+    for (size_t r = 0U; r < 2U; r++) {
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", k_s3_filter_names[i],
+                             gens[i][r]);
+    }
+  }
+  return out;
+}
+
+static bool s3_walk_is(s2_env_t *s, const char *query, const char *want) {
+  const char *got = s3_walk(s, query);
+  if (strcmp(got, want) != 0) fprintf(stderr, "%s:\n  got  %s\n  want %s\n", query, got, want);
+  return strcmp(got, want) == 0;
+}
+
+/* Ports `versions_true_lists_every_generation_by_name_then_generation` (storage_versioning.rs:375),
+ * `a_versions_listing_folds_prefixes_and_pages_through_every_generation` (471),
+ * `a_versions_listing_refuses_a_page_token_it_cannot_read` (776),
+ * `a_versions_page_token_is_a_cursor_that_survives_writes_between_pages` (804) and
+ * `a_noncurrent_item_of_a_strict_versions_listing_carries_the_production_etag_of_its_generation` (1078). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versions_listing(void) {
+  s2_env_t s;
+  char want[512];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t a1 = s3_upload(&s, "a.txt", "1");
+  uint64_t a2 = s3_upload(&s, "a.txt", "22");
+  uint64_t c1 = s3_upload(&s, "c.txt", "3");
+  snprintf(want, sizeof(want), "a.txt@%" PRIu64 ",c.txt@%" PRIu64, a2, c1);
+  CHECK(s3_walk_is(&s, "", want));
+  CHECK(s3_walk_is(&s, "versions=false", want));
+  snprintf(want, sizeof(want), "a.txt@%" PRIu64 ",a.txt@%" PRIu64 ",c.txt@%" PRIu64, a1, a2, c1);
+  CHECK(s3_walk_is(&s, "versions=true", want));
+  CHECK(s3_list(&s, "versions=true", "") == 200U);
+  CHECK(s3_has(&s, "items.0.timeDeleted") && !s3_has(&s, "items.1.timeDeleted"));
+  /* Two generations of one object carry different etags. */
+  const femu_json_val_t *body = s3_body(&s);
+  CHECK(!femu_json_value_eq(s3_at(body, "items.0.etag"), s3_at(body, "items.1.etag")));
+  snprintf(want, sizeof(want), "c.txt@%" PRIu64, c1);
+  CHECK(s3_walk_is(&s, "versions=true&prefix=c", want));
+  /* Paged one at a time, every generation once, in order. */
+  snprintf(want, sizeof(want), "a.txt@%" PRIu64 ",a.txt@%" PRIu64 ",c.txt@%" PRIu64, a1, a2, c1);
+  CHECK(s3_walk_is(&s, "versions=true&maxResults=1", want));
+  CHECK(s3_list(&s, "versions=true&maxResults=1", "") == 200U);
+  snprintf(want, sizeof(want), "i:%" PRIu64 ":a.txt", a2);
+  CHECK(s3_str_is(&s, "nextPageToken", want));
+  /* A token that does not read is a 400; an empty one is no token. */
+  static const char *const k_bad[] = {"garbage", "3", "i%3Anotanumber%3Aa.txt", "i%3A12", "x%3A1%3Aa.txt", "i%3A-1%3Aa"};
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    CHECK(s3_list(&s, "versions=true", k_bad[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "Invalid pageToken") && s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  }
+  CHECK(s3_list(&s, "versions=true&pageToken=", "") == 200U);
+  /* A `+` generation reads as Rust's `u64` does; a prefix cursor starts at that prefix. */
+  snprintf(want, sizeof(want), "i%%3A%%2B%" PRIu64 "%%3Aa.txt", a2);
+  CHECK(s3_list(&s, "versions=true", want) == 200U && s3_names_are(&s, "items", "a.txt,c.txt"));
+  CHECK(s3_list(&s, "versions=true", "p%3Ab") == 200U && s3_names_are(&s, "items", "c.txt"));
+  s2_close(&s);
+
+  /* Folded and paged (471). */
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t d1 = s3_upload(&s, "dir%2Fa.txt", "1");
+  uint64_t d2 = s3_upload(&s, "dir%2Fa.txt", "22");
+  uint64_t d3 = s3_upload(&s, "dir%2Fb.txt", "3");
+  uint64_t top = s3_upload(&s, "top.txt", "4");
+  snprintf(want, sizeof(want), "top.txt@%" PRIu64 "|dir/", top);
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F", want));
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&maxResults=1", want));
+  CHECK(s3_list(&s, "versions=true&delimiter=%2F&maxResults=1", "") == 200U);
+  snprintf(want, sizeof(want), "i:%" PRIu64 ":top.txt", top);
+  CHECK(s3_str_is(&s, "nextPageToken", want) && s3_names_are(&s, "prefixes", "dir/") && !s3_has(&s, "items"));
+  /* Unfolded, pages of two: every generation exactly once. */
+  snprintf(want, sizeof(want), "dir/a.txt@%" PRIu64 ",dir/a.txt@%" PRIu64 ",dir/b.txt@%" PRIu64 ",top.txt@%" PRIu64, d1,
+           d2, d3, top);
+  CHECK(s3_walk_is(&s, "versions=true&maxResults=2", want));
+  /* A page that ends before a prefix names the prefix as its cursor. */
+  uint64_t b0 = s3_upload(&s, "b.txt", "5");
+  CHECK(s3_list(&s, "versions=true&delimiter=%2F&maxResults=1", "") == 200U);
+  CHECK(s3_str_is(&s, "nextPageToken", "p:dir/") && s3_names_are(&s, "items", "b.txt"));
+  CHECK(s3_list(&s, "versions=true&delimiter=%2F&maxResults=1", "p%3Adir%2F") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "dir/") && !s3_has(&s, "items"));
+  snprintf(want, sizeof(want), "b.txt@%" PRIu64 ",top.txt@%" PRIu64 "|dir/", b0, top);
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&maxResults=1", want));
+  s2_close(&s);
+
+  /* The cursor survives writes between pages (804). */
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  a1 = s3_upload(&s, "a.txt", "1");
+  a2 = s3_upload(&s, "a.txt", "22");
+  uint64_t b1 = s3_upload(&s, "b.txt", "3");
+  c1 = s3_upload(&s, "c.txt", "4");
+  CHECK(s3_list(&s, "versions=true&maxResults=1", "") == 200U);
+  CHECK(s3_gen_of(s3_at(s3_body(&s), "items.0")) == a1);
+  char token[256];
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  char q[64];
+  CHECK(s3_object(&s, "DELETE", "a.txt", s3_gq(q, sizeof(q), a1), "") == 204U);
+  char seen[512] = "";
+  size_t at = 0U;
+  while (token[0] != '\0') {
+    CHECK(s3_list(&s, "versions=true&maxResults=1", token) == 200U);
+    at += (size_t)snprintf(seen + at, sizeof(seen) - at, "%s%" PRIu64, at > 0U ? "," : "",
+                           s3_gen_of(s3_at(s3_body(&s), "items.0")));
+    snprintf(token, sizeof(token), "%s", s3_token(&s));
+  }
+  snprintf(want, sizeof(want), "%" PRIu64 ",%" PRIu64 ",%" PRIu64, a2, b1, c1);
+  CHECK(strcmp(seen, want) == 0);
+  s2_close(&s);
+}
+
+/* Ports `strict_versions_listing_honours_start_offset_end_offset_and_match_glob_on_every_generation`
+ * (storage_versioning.rs:989) and `a_filtered_versions_page_token_resumes_inside_the_filtered_listing` (1052). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versions_filters(void) {
+  s2_env_t s;
+  uint64_t gens[6][2];
+  char query[256], want[512];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  s3_upload_twice(&s, gens);
+  /* Names: a.txt b.txt dir/c.txt dir/d.txt dir2/e.txt zz.txt (bits 0..5). */
+  static const struct {
+    const char *extra;
+    unsigned keep;
+  } k_rows[] = {
+      {"&startOffset=b.txt", 0x3EU},
+      {"&endOffset=dir%2Fd.txt", 0x07U},
+      {"&startOffset=b.txt&endOffset=zz.txt", 0x1EU},
+      {"&matchGlob=dir%2F*", 0x0CU},
+      {"&matchGlob=**.txt&startOffset=b&endOffset=dir2%2F", 0x0EU},
+      {"", 0x3FU},
+  };
+  static const char *const k_paging[] = {"", "&maxResults=2", "&maxResults=1"};
+  for (size_t p = 0U; p < 3U; p++) {
+    for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+      snprintf(query, sizeof(query), "versions=true%s%s", k_rows[i].extra, k_paging[p]);
+      CHECK(s3_walk_is(&s, query, s3_expected(gens, k_rows[i].keep)));
+    }
+  }
+  /* The delimiter folds the names that passed the filters, and only those. */
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&matchGlob=dir%2F*", "|dir/"));
+  snprintf(want, sizeof(want), "%s|dir2/", s3_expected(gens, 0x20U));
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&startOffset=dir2%2F", want));
+  /* A filtered page token resumes inside the filtered listing. */
+  CHECK(s3_list(&s, "versions=true&matchGlob=dir%2F*&maxResults=1", "") == 200U);
+  CHECK(s3_gen_of(s3_at(s3_body(&s), "items.0")) == gens[2][0]);
+  char token[256];
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  CHECK(s3_list(&s, "versions=true&matchGlob=dir%2F*&maxResults=1", token) == 200U);
+  CHECK(s3_gen_of(s3_at(s3_body(&s), "items.0")) == gens[2][1]);
+  s2_close(&s);
+}
+
+/* Ports `strict_json_list_filters_follow_the_recorded_rows` (storage.rs:10446) and the `+N` page size (Rust's
+ * `usize::from_str`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_list_filters(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    uint64_t gens[6][2];
+    s3_open_profile(&s, strict != 0);
+    s3_upload_twice(&s, gens);
+    const char *all = "a.txt,b.txt,dir/c.txt,dir/d.txt,dir2/e.txt,zz.txt";
+    CHECK(s3_list(&s, "startOffset=b.txt&endOffset=zz.txt", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "b.txt,dir/c.txt,dir/d.txt,dir2/e.txt" : all));
+    CHECK(s3_list(&s, "matchGlob=dir%2F*", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "dir/c.txt,dir/d.txt" : all));
+    CHECK(s3_list(&s, "matchGlob=**.txt", "") == 200U && s3_names_are(&s, "items", all));
+    CHECK(s3_list(&s, "matchGlob=*.txt", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "a.txt,b.txt,zz.txt" : all));
+    /* A prefix appears only when a matching object lies under it. */
+    CHECK(s3_list(&s, "delimiter=%2F&matchGlob=dir2%2F*", "") == 200U);
+    CHECK(s3_names_are(&s, "prefixes", strict ? "dir2/" : "dir/,dir2/"));
+    /* The offsets alone: the start is inclusive, the end exclusive. */
+    CHECK(s3_list(&s, "startOffset=dir%2Fd.txt", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "dir/d.txt,dir2/e.txt,zz.txt" : all));
+    CHECK(s3_list(&s, "endOffset=dir%2Fd.txt", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "a.txt,b.txt,dir/c.txt" : all));
+    /* Without versioning, `versions=true` lists the live objects (filtered in strict). */
+    CHECK(s3_list(&s, "versions=true&endOffset=b.txt", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "a.txt" : all));
+    /* The page size: `+2` reads as 2 in strict; above 1000 is 1000; a size that is no number is the default. */
+    CHECK(s3_list(&s, "maxResults=%2B2", "") == 200U);
+    CHECK(s3_names_are(&s, "items", strict ? "a.txt,b.txt" : all));
+    CHECK(s3_list(&s, "maxResults=99999", "") == 200U && s3_names_are(&s, "items", all));
+    CHECK(s3_list(&s, "maxResults=x", "") == 200U && s3_names_are(&s, "items", all));
+    CHECK(s3_list(&s, "maxResults=%2B0", "") == 200U);
+    CHECK(strict ? s2_body_is("{\n  \"kind\": \"storage#objects\"\n}\n") : s3_has(&s, "items"));
+    CHECK(s3_list(&s, "maxResults=2&prefix=dir", "") == 200U);
+    CHECK(s3_names_are(&s, "items", "dir/c.txt,dir/d.txt") && s3_str_is(&s, "nextPageToken", "dir2/e.txt"));
+    s2_close(&s);
+  }
+}
+
+static void s3_put_names(s2_env_t *s, const char *const *names, size_t n) {
+  for (size_t i = 0U; i < n; i++) {
+    char target[160];
+    size_t at = 0U;
+    for (const char *p = names[i]; *p != '\0' && at + 4U < sizeof(target); p++) {
+      if (*p == '/') {
+        memcpy(target + at, "%2F", 3U);
+        at += 3U;
+      } else {
+        target[at++] = *p;
+      }
+    }
+    target[at] = '\0';
+    (void)s3_upload(s, target, "fire");
+  }
+}
+
+static const char *const k_s3_trailing[] = {"tl/d1/", "tl/d1/a.txt", "tl/d2/a.txt", "tl/f.txt"};
+static const char *const k_s3_paging[] = {"pg/a", "pg/b", "pg/c", "pg/d", "pg/e"};
+
+/* Ports `strict_include_trailing_delimiter_lists_the_placeholder_as_item_and_prefix` (storage_obs_v41.rs:279),
+ * `strict_pages_count_the_placeholder_and_its_prefix_once` (324), `the_emulator_profile_still_ignores_include_trailing_delimiter` (355; the no-delimiter case is in emulator_trailing) and
+ * `strict_include_trailing_delimiter_works_with_a_match_glob` (997). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_trailing_delimiter(void) {
+  s2_env_t s;
+  s3_open(&s);
+  s3_put_names(&s, k_s3_trailing, 4U);
+  const char *base = "prefix=tl%2F&delimiter=%2F";
+  char q[256];
+  CHECK(s3_list(&s, base, "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  snprintf(q, sizeof(q), "%s&includeTrailingDelimiter=true", base);
+  CHECK(s3_list(&s, q, "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  /* Production writes `prefixes` before `items`. */
+  const char *pre = strstr((const char *)g_s2.body.ptr, "\"prefixes\"");
+  const char *its = strstr((const char *)g_s2.body.ptr, "\"items\"");
+  CHECK(pre != NULL && its != NULL && pre < its);
+  snprintf(q, sizeof(q), "%s&includeTrailingDelimiter=false", base);
+  CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "tl/f.txt"));
+  /* Under the placeholder's own prefix the flag changes nothing. */
+  CHECK(s3_list(&s, "prefix=tl%2Fd1%2F&delimiter=%2F", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/d1/a.txt") && !s3_has(&s, "prefixes"));
+  CHECK(s3_list(&s, "prefix=tl%2Fd1%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/d1/a.txt") && !s3_has(&s, "prefixes"));
+  /* The flag needs a delimiter (an empty one is none); any other value is refused. */
+  CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=true", "") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "delimiter field required if include_trailing_delimiter field is set to true"));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=&includeTrailingDelimiter=true", "") == 400U);
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=TRUE", "") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "unsupported JSON API list parameter: includeTrailingDelimiter"));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=1", "") == 400U);
+  CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=false", "") == 200U);
+  /* Paged one entry at a time: the placeholder and its prefix are one entry. */
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/") && s3_names_are(&s, "prefixes", "tl/d1/"));
+  CHECK(s3_str_is(&s, "nextPageToken", "tl/d2/"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "tl%2Fd2%2F") == 200U);
+  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d2/") && s3_str_is(&s, "nextPageToken", "tl/f.txt"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "tl%2Ff.txt") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt") && !s3_has(&s, "prefixes") && !s3_has(&s, "nextPageToken"));
+  /* Without the flag the same prefix is one entry holding no item. */
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1", "") == 200U);
+  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d1/"));
+  /* With a glob: the pair still lists; a glob that rejects the placeholder leaves its prefix but not its item. */
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&matchGlob=tl%2F*%2F%3F*", "") == 200U);
+  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  /* In a versions listing the flag lists no placeholder item. */
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&versions=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt"));
+  s2_close(&s);
+
+  /* The emulator profile ignores the flag, whatever its value. */
+  s3_open_profile(&s, false);
+  s3_put_names(&s, k_s3_trailing, 4U);
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt"));
+  CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=yes", "") == 200U);
+  s2_close(&s);
+}
+
+static void s3_remove(s2_env_t *s, const char *name_enc) { CHECK(s3_object(s, "DELETE", name_enc, "", "") == 204U); }
+
+/* Ports `strict_a_token_whose_entry_was_deleted_continues_after_it` (storage_obs_v41.rs:379),
+ * `strict_a_token_naming_a_vanished_prefix_continues_after_it` (407) and
+ * `strict_a_glob_listing_continues_after_a_deleted_token_entry` (422). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
+  s2_env_t s;
+  char token[256];
+  s3_open(&s);
+  s3_put_names(&s, k_s3_paging, 5U);
+  const char *q = "prefix=pg%2F&maxResults=2";
+  CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  s3_remove(&s, "pg%2Fb");
+  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/c,pg/d"));
+  /* The first entry of the next page is deleted. */
+  CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/c"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  s3_remove(&s, "pg%2Fd");
+  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/e") && !s3_has(&s, "nextPageToken"));
+  /* Every entry after the page is deleted: an empty page, nothing is repeated. */
+  CHECK(s3_list(&s, "prefix=pg%2F&maxResults=1", "") == 200U && s3_names_are(&s, "items", "pg/a"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  s3_remove(&s, "pg%2Fc");
+  s3_remove(&s, "pg%2Fe");
+  CHECK(s3_list(&s, "prefix=pg%2F&maxResults=1", token) == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+  /* A token outside the prefix is ignored: the listing starts at the prefix. */
+  CHECK(s3_list(&s, "prefix=pg%2F", "zz") == 200U && s3_names_are(&s, "items", "pg/a"));
+  CHECK(s3_list(&s, "prefix=pg%2F", "pg%2Fb") == 200U && !s3_has(&s, "items"));
+  s2_close(&s);
+
+  /* A prefix that vanished is skipped, not restarted. */
+  s3_open(&s);
+  s3_put_names(&s, k_s3_trailing, 4U);
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1", "") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "tl/d1/"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  s3_remove(&s, "tl%2Fd2%2Fa.txt");
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1", token) == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt") && !s3_has(&s, "prefixes") && !s3_has(&s, "nextPageToken"));
+  s2_close(&s);
+
+  /* The same holds with a glob. */
+  s3_open(&s);
+  s3_put_names(&s, k_s3_paging, 5U);
+  CHECK(s3_list(&s, "matchGlob=pg%2F*&maxResults=2", "") == 200U);
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  s3_remove(&s, "pg%2Fc");
+  CHECK(s3_list(&s, "matchGlob=pg%2F*&maxResults=2", token) == 200U && s3_names_are(&s, "items", "pg/d,pg/e"));
+  s2_close(&s);
+}
+
+/* Ports `strict_match_glob_longer_than_1024_bytes_is_refused` (storage_obs_v41.rs:468),
+ * `strict_match_glob_with_an_unterminated_class_or_brace_is_refused` (508),
+ * `strict_match_glob_double_star_slash_matches_zero_directories_and_empty_is_no_filter` (537) and
+ * `the_emulator_profile_ignores_a_malformed_or_long_match_glob` (551). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_list_glob(void) {
+  static const char *const k_names[] = {"gl/a.txt", "gl/ab.txt", "gl/sub/c.txt", "md/plain.txt"};
+  static char query[9000];
+  char want[200];
+  s2_env_t s;
+  s3_open(&s);
+  s3_put_names(&s, k_names, 4U);
+  static const size_t k_lengths[] = {1024U, 1025U, 2048U, 4096U, 8000U};
+  for (size_t i = 0U; i < 5U; i++) {
+    size_t at = (size_t)snprintf(query, sizeof(query), "matchGlob=gl%%2F");
+    for (size_t k = 0U; k < k_lengths[i] - 3U; k++) query[at++] = 'a';
+    query[at] = '\0';
+    if (k_lengths[i] == 1024U) {
+      CHECK(s3_list(&s, query, "") == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+    } else {
+      CHECK(s3_list(&s, query, "") == 400U);
+      snprintf(want, sizeof(want),
+               "Maximum length of the glob pattern is 1024 bytes in UTF-8 encoding, but glob was %zu bytes long.",
+               k_lengths[i]);
+      CHECK(s3_str_is(&s, "error.message", want) && s3_str_is(&s, "error.errors.0.reason", "invalid"));
+    }
+  }
+  /* Bytes, not characters: 400 characters of 3 bytes are 1200 bytes. */
+  size_t at = (size_t)snprintf(query, sizeof(query), "matchGlob=");
+  for (size_t k = 0U; k < 400U; k++) at += (size_t)snprintf(query + at, sizeof(query) - at, "%%E3%%81%%82");
+  CHECK(s3_list(&s, query, "") == 400U);
+  CHECK(s3_str_is(&s, "error.message",
+                  "Maximum length of the glob pattern is 1024 bytes in UTF-8 encoding, but glob was 1200 bytes long."));
+  CHECK(s3_list(&s, "matchGlob=gl%2F%5Ba", "") == 400U);
+  CHECK(s3_str_is(&s, "error.message",
+                  "Glob pattern character class has no closing ']' for opening '[' at index 3. Either add a closing ']' "
+                  "or use '\\[' to match a literal '['."));
+  CHECK(s3_list(&s, "matchGlob=gl%2F%7Ba%2Cb", "") == 400U);
+  CHECK(s3_str_is(&s, "error.message",
+                  "Glob pattern brace expansion opening '{' at index 3 has no closing '}'. Use '\\{' to match a literal "
+                  "'{'."));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  /* A refused glob is refused before `maxResults=0` answers. */
+  CHECK(s3_list(&s, "matchGlob=gl%2F%5Ba&maxResults=0", "") == 400U);
+  /* A trailing escape is accepted and matches nothing. */
+  CHECK(s3_list(&s, "matchGlob=gl%2Fa%5C", "") == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+  /* `**` followed by a slash may match no directory; an empty glob filters nothing. */
+  at = (size_t)snprintf(query, sizeof(query), "matchGlob=gl%%2F");
+  for (size_t k = 0U; k < 8U; k++) at += (size_t)snprintf(query + at, sizeof(query) - at, "**%%2F");
+  snprintf(query + at, sizeof(query) - at, "c.txt");
+  CHECK(s3_list(&s, query, "") == 200U && s3_names_are(&s, "items", "gl/sub/c.txt"));
+  CHECK(s3_list(&s, "matchGlob=gl%2F**%2Fa.txt", "") == 200U && s3_names_are(&s, "items", "gl/a.txt"));
+  CHECK(s3_list(&s, "matchGlob=", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "gl/a.txt,gl/ab.txt,gl/sub/c.txt,md/plain.txt"));
+  CHECK(s3_list(&s, "matchGlob=gl%2Fa%7B,b%7D.txt", "") == 200U && s3_names_are(&s, "items", "gl/a.txt,gl/ab.txt"));
+  /* The glob composes with the prefix: both must hold. */
+  CHECK(s3_list(&s, "prefix=md&matchGlob=gl%2F**", "") == 200U && !s3_has(&s, "items"));
+  s2_close(&s);
+
+  /* The emulator profile ignores `matchGlob`, so none of its limits or syntax errors apply to it. */
+  s3_open_profile(&s, false);
+  s3_put_names(&s, k_names, 4U);
+  CHECK(s3_list(&s, "matchGlob=gl%2F%5Ba", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "gl/a.txt,gl/ab.txt,gl/sub/c.txt,md/plain.txt"));
+  at = (size_t)snprintf(query, sizeof(query), "matchGlob=");
+  for (size_t k = 0U; k < 2000U; k++) query[at++] = 'a';
+  query[at] = '\0';
+  CHECK(s3_list(&s, query, "") == 200U);
+  CHECK(s3_names_are(&s, "items", "gl/a.txt,gl/ab.txt,gl/sub/c.txt,md/plain.txt"));
+  s2_close(&s);
+}
+
+/* --- Object ACLs, the public URL, declared checksums and the download-token cap --- */
+
+/* `GET /{bucket}/{name}` (the public URL) with no credential at all. */
+static uint16_t s3_anonymous_get(s2_env_t *s, const char *bucket, const char *name) {
+  static const s2_hdr_t k_none[] = {{"Authorization", NULL}};
+  char target[256];
+  snprintf(target, sizeof(target), "/%s/%s", bucket, name);
+  return s2_send(s, "GET", target, k_none, 1U);
+}
+
+static uint16_t s3_make_public(s2_env_t *s, const char *bucket, const char *name, bool long_spelling) {
+  char target[256];
+  snprintf(target, sizeof(target), "%s/b/%s/o/%s/acl", long_spelling ? "/storage/v1" : "", bucket, name);
+  return s3_call(s, "POST", target, "{\"entity\":\"allUsers\",\"role\":\"READER\"}");
+}
+
+static bool s3_is_public(s2_env_t *s, const char *name) { return s3_anonymous_get(s, S3_BUCKET, name) == 200U; }
+
+/* Ports `strict_refuses_an_anonymous_read_of_a_private_object_by_its_public_url` (storage_permissive_gaps.rs:547),
+ * `the_emulator_profile_serves_the_public_url_to_anyone` (572),
+ * `make_public_opens_the_public_url_until_the_object_is_overwritten` (581),
+ * `only_all_users_reader_makes_an_object_public` (603) and `the_refusal_names_both_ways_to_make_an_object_public`
+ * (853). Allow and deny, another object, another bucket, and a new generation. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_public_url(void) {
+  for (int long_spelling = 0; long_spelling <= 1; long_spelling++) {
+    s2_env_t s;
+    char want[64];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    (void)s3_upload_to(&s, "other-bucket", "a.txt", "other");
+    /* Private: an anonymous read is refused, whether or not the object exists, and leaks no byte. */
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 403U);
+    CHECK(s2_body_has("<Code>AccessDenied</Code>") && s2_body_has("storage.objects.get") && !s2_body_has("hello"));
+    CHECK(s2_body_has("makePublic") && s2_body_has("storage.publicBuckets") && s2_body_has(S3_BUCKET));
+    CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "application/xml", 15U) == 0);
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "missing.txt") == 403U);
+    /* A caller who proves who it is reads it. */
+    CHECK(s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", NULL, 0U) == 200U && s2_body_is("hello"));
+    /* makePublic: the ACL entry answers, counts as a metadata update, and opens the public URL. */
+    (void)s3_drain();
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", long_spelling != 0) == 200U);
+    CHECK(s3_str_is(&s, "kind", "storage#objectAccessControl") && s3_str_is(&s, "entity", "allUsers") &&
+          s3_str_is(&s, "role", "READER") && s3_str_is(&s, "object", "a.txt") && s3_str_is(&s, "bucket", S3_BUCKET));
+    CHECK(s3_str_is(&s, "selfLink", "http://127.0.0.1:9199/storage/v1/b/" S3_BUCKET "/o/a.txt/acl/allUsers"));
+    uint64_t gen = s3_gen_of(s3_body(&s));
+    snprintf(want, sizeof(want), "metadata:%" PRIu64, gen);
+    CHECK(s3_events_are(want));
+    CHECK(s3_object(&s, "GET", "a.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "2"));
+    CHECK(!s3_has(&s, "publicRead"));
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+    /* Another object, and the same name in another bucket, stay private. */
+    (void)s3_upload(&s, "b.txt", "bee");
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "b.txt") == 403U);
+    CHECK(s3_anonymous_get(&s, "other-bucket", "a.txt") == 403U && s2_body_has("AccessDenied"));
+    /* A new generation of the object starts private again. */
+    (void)s3_upload(&s, "a.txt", "hello2");
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 403U && !s2_body_has("hello"));
+    s2_close(&s);
+  }
+  /* Only `allUsers` `READER` makes an object public. */
+  static const char *const k_not_public[] = {"{\"entity\":\"allAuthenticatedUsers\",\"role\":\"READER\"}",
+                                             "{\"entity\":\"user-alice@example.com\",\"role\":\"READER\"}",
+                                             "{\"entity\":\"allUsers\",\"role\":\"OWNER\"}"};
+  for (size_t i = 0U; i < 3U; i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_not_public[i]) == 200U);
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+  /* The emulator profile serves the public URL to anyone and keeps no ACL (its 501). */
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 501U);
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
+  s2_close(&s);
+}
+
+/* Ports `an_acl_entry_cloud_storage_does_not_know_is_a_400_under_strict` (storage_permissive_gaps.rs:632) and the
+ * uniform-access read of `strict_v3_ubla_acl_follows_bucket_creation_patch_reset_and_restore` (storage_cors.rs:1600),
+ * with control characters and NUL in the entity. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_refusals(void) {
+  static const char *const k_invalid[] = {
+      "{\"entity\":\"bogus\",\"role\":\"READER\"}",          "{\"entity\":\"allUsers\",\"role\":\"WRITER\"}",
+      "{\"entity\":\"allUsers\",\"role\":\"reader\"}",       "{\"entity\":\"user-\",\"role\":\"READER\"}",
+      "{\"entity\":\"project-owners-\",\"role\":\"READER\"}", "{\"entity\":\"project-admins-demo\",\"role\":\"READER\"}",
+      "{\"entity\":\"allusers\",\"role\":\"READER\"}",       "{\"entity\":\"allUsers\\u0000\",\"role\":\"READER\"}",
+      "{\"entity\":\"allUsers \",\"role\":\"READER\"}",      "{\"entity\":\"allUsers\",\"role\":\"READER\\n\"}",
+      "{\"entity\":\"\",\"role\":\"READER\"}"};
+  for (size_t i = 0U; i < sizeof(k_invalid) / sizeof(k_invalid[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_invalid[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid") && s3_str_is(&s, "error.message", "Invalid argument"));
+    CHECK(!s3_is_public(&s, "a.txt"));
+    CHECK(s3_object(&s, "GET", "a.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "1"));
+    s2_close(&s);
+  }
+  static const char *const k_missing[] = {"", "{}", "{\"entity\":\"allUsers\"}", "{\"role\":\"READER\"}", "not json",
+                                          "[]", "{\"entity\":1,\"role\":\"READER\"}"};
+  for (size_t i = 0U; i < sizeof(k_missing) / sizeof(k_missing[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", k_missing[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "required") && s3_str_is(&s, "error.message", "Required"));
+    s2_close(&s);
+  }
+  static const char *const k_entities[] = {"allUsers",
+                                           "allAuthenticatedUsers",
+                                           "user-alice@example.com",
+                                           "group-team@example.com",
+                                           "domain-example.com",
+                                           "project-owners-demo-app",
+                                           "project-editors-demo-app",
+                                           "project-viewers-demo-app"};
+  for (size_t i = 0U; i < sizeof(k_entities) / sizeof(k_entities[0]); i++) {
+    s2_env_t s;
+    char body[160];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    snprintf(body, sizeof(body), "{\"entity\":\"%s\",\"role\":\"OWNER\"}", k_entities[i]);
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", body) == 200U);
+    CHECK(s3_str_is(&s, "entity", k_entities[i]) && s3_str_is(&s, "role", "OWNER"));
+    s2_close(&s);
+  }
+  s2_env_t s;
+  s3_open(&s);
+  /* A missing object is a 404 before the entry is read; a name Cloud Storage cannot hold is refused. */
+  CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/missing.txt/acl", "{\"entity\":\"bogus\"}") == 404U);
+  CHECK(s3_call(&s, "POST", "/b/Bad_Bucket/o/a.txt/acl", "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 400U);
+  /* The legacy ACL read: refused under uniform bucket-level access, which a bucket PATCH turns on and off. */
+  (void)s3_upload(&s, "a.txt", "hello");
+  uint16_t plain = s3_call(&s, "GET", S3_B "/o/a.txt/acl", "");
+  CHECK(plain != 400U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 200U);
+  const femu_json_val_t *ubla = s3_at(s3_body(&s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  CHECK(ubla != NULL && ubla->kind == FEMU_JSON_BOOL && ubla->u.bool_val);
+  CHECK(s3_call(&s, "GET", S3_B "/o/a.txt/acl", "") == 400U);
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+  CHECK(s3_str_is(&s, "error.message",
+                  "Cannot get legacy ACL for an object when uniform bucket-level access is enabled. Read more at "
+                  "https://cloud.google.com/storage/docs/uniform-bucket-level-access"));
+  /* Another bucket is not under uniform access. */
+  (void)s3_upload_to(&s, "other-bucket", "a.txt", "x");
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/other-bucket/o/a.txt/acl", "") == plain);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "/o/a.txt/acl", "") == plain);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":true}}") == 400U);
+  s2_close(&s);
+}
+
+static uint16_t s3_multipart(s2_env_t *s, const char *query, const char *resource, const char *data) {
+  static const s2_hdr_t k_multi[] = {{"Content-Type", "multipart/related; boundary=BB"}};
+  char target[256], body[1024];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=multipart%s", query);
+  int n = snprintf(body, sizeof(body),
+                   "--BB\r\nContent-Type: application/json\r\n\r\n%s\r\n--BB\r\nContent-Type: text/plain\r\n\r\n%s\r\n"
+                   "--BB--\r\n",
+                   resource, data);
+  return s2_send_body(s, S2_START, "POST", target, k_multi, 1U, body, (size_t)n);
+}
+
+/* Ports `predefined_acl_public_read_on_an_upload_makes_the_object_public` (storage_permissive_gaps.rs:728),
+ * `a_copy_or_rewrite_is_private_unless_it_asks_for_a_public_destination` (1639),
+ * `a_multipart_upload_whose_resource_carries_an_all_users_reader_acl_is_public` (1676) and
+ * `make_private_and_a_deleted_all_users_entry_end_the_public_bit` (1740). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_requests(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=media.txt&predefinedAcl=publicRead",
+                "hello") == 200U);
+  CHECK(s3_is_public(&s, "media.txt"));
+  CHECK(s3_multipart(&s, "&name=multi.txt&predefinedAcl=publicRead", "{}", "hello") == 200U);
+  CHECK(s3_is_public(&s, "multi.txt"));
+  /* The resumable session URL repeats the start query, `predefinedAcl` included. */
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=resumable&name=resumable.txt&predefinedAcl=publicRead",
+                "{}") == 200U);
+  const char *location = s2_header("location");
+  CHECK(location != NULL && strncmp(location, "http://127.0.0.1:9199", 21U) == 0);
+  char session[512];
+  snprintf(session, sizeof(session), "%s", location + 21);
+  CHECK(s3_call(&s, "PUT", session, "hello") == 200U);
+  CHECK(s3_is_public(&s, "resumable.txt"));
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=private.txt&predefinedAcl=private",
+                "hello") == 200U);
+  CHECK(!s3_is_public(&s, "private.txt"));
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=plain.txt", "hello") == 200U);
+  CHECK(!s3_is_public(&s, "plain.txt"));
+  /* A multipart resource's `acl`: public iff it holds `allUsers` `READER`; it wins over the query. */
+  static const struct {
+    const char *name, *resource;
+    bool pub;
+  } k_resources[] = {
+      {"r-public.txt", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}", true},
+      {"r-owner.txt", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"}]}", false},
+      {"r-all-owner.txt", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"OWNER\"}]}", false},
+      {"r-user-reader.txt", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"READER\"}]}", false},
+      {"r-mixed.txt", "{\"acl\":[7,{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"},{\"entity\":\"allUsers\",\"role\":\"READER\"}]}",
+       true},
+      {"r-plain.txt", "{}", false},
+      {"r-not-array.txt", "{\"acl\":{\"entity\":\"allUsers\",\"role\":\"READER\"}}", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_resources) / sizeof(k_resources[0]); i++) {
+    char q[64];
+    snprintf(q, sizeof(q), "&name=%s", k_resources[i].name);
+    CHECK(s3_multipart(&s, q, k_resources[i].resource, "hello") == 200U);
+    CHECK(s3_is_public(&s, k_resources[i].name) == k_resources[i].pub);
+  }
+  CHECK(s3_multipart(&s, "&name=r-wins.txt&predefinedAcl=publicRead", "{\"acl\":[]}", "hello") == 200U);
+  CHECK(!s3_is_public(&s, "r-wins.txt"));
+  CHECK(s3_multipart(&s, "&name=r-not-array-q.txt&predefinedAcl=publicRead", "{\"acl\":\"x\"}", "hello") == 200U);
+  CHECK(s3_is_public(&s, "r-not-array-q.txt"));
+  s2_close(&s);
+
+  /* A copy or rewrite is private unless it asks for a public destination. */
+  static const char *const k_verbs[] = {"copyTo", "rewriteTo"};
+  for (size_t v = 0U; v < 2U; v++) {
+    char target[256];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/private.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && !s3_is_public(&s, "private.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/public.txt?destinationPredefinedAcl=publicRead",
+             k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && s3_is_public(&s, "public.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/other.txt?destinationPredefinedAcl=private",
+             k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && !s3_is_public(&s, "other.txt"));
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/" S3_BUCKET "/o/acl.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}") == 200U);
+    CHECK(s3_is_public(&s, "acl.txt"));
+    /* A copy into another bucket is private there too. */
+    snprintf(target, sizeof(target), S3_B "/o/a.txt/%s/b/other-bucket/o/a.txt", k_verbs[v]);
+    CHECK(s3_call(&s, "POST", target, "") == 200U && s3_anonymous_get(&s, "other-bucket", "a.txt") == 403U);
+    CHECK(s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+
+  /* makePrivate, a patched ACL without the entry, and a deleted `allUsers` entry end the public bit. */
+  static const struct {
+    const char *query, *body;
+  } k_undo[] = {{"predefinedAcl=private", "{}"},
+                {"predefinedAcl=projectPrivate", "{}"},
+                {"", "{\"acl\":[]}"},
+                {"", "{\"acl\":[{\"entity\":\"user-a@b.c\",\"role\":\"OWNER\"}]}"}};
+  for (size_t i = 0U; i < 4U; i++) {
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U && s3_is_public(&s, "a.txt"));
+    CHECK(s3_object(&s, "PATCH", "a.txt", k_undo[i].query, k_undo[i].body) == 200U);
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+  /* A patch that says nothing about the ACL leaves it; one that grants it makes the object public. */
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  (void)s3_upload(&s, "b.txt", "hello");
+  (void)s3_upload(&s, "c.txt", "hello");
+  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+  CHECK(s3_object(&s, "PATCH", "a.txt", "", "{\"contentType\":\"text/x\"}") == 200U && s3_is_public(&s, "a.txt"));
+  CHECK(s3_object(&s, "PATCH", "b.txt", "", "{\"acl\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}") == 200U);
+  CHECK(s3_is_public(&s, "b.txt"));
+  CHECK(s3_object(&s, "PATCH", "c.txt", "predefinedAcl=publicRead", "{}") == 200U && s3_is_public(&s, "c.txt"));
+  s2_close(&s);
+  /* `DELETE .../acl/{entity}`: another entity's entry is not the public one; `allUsers` ends it; a missing object is a
+   * 404. */
+  for (int long_spelling = 0; long_spelling <= 1; long_spelling++) {
+    const char *head = long_spelling != 0 ? "/storage/v1/b/" S3_BUCKET "/o/" : "/b/" S3_BUCKET "/o/";
+    char target[256];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+    (void)s3_drain();
+    snprintf(target, sizeof(target), "%sa.txt/acl/user-a%%40b.c", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && s3_is_public(&s, "a.txt"));
+    snprintf(target, sizeof(target), "%sa.txt/acl/allUsers", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && !s3_is_public(&s, "a.txt"));
+    CHECK(s3_events_are(""));
+    CHECK(s3_call(&s, "DELETE", target, "") == 204U && !s3_is_public(&s, "a.txt"));
+    snprintf(target, sizeof(target), "%smissing.txt/acl/allUsers", head);
+    CHECK(s3_call(&s, "DELETE", target, "") == 404U);
+    s2_close(&s);
+  }
+}
+
+/* The declared checksums of an upload (reference `verify_hashes`, `declared_hashes`, lean-v4 recordings): strict
+ * refuses a mismatch before anything is stored; the emulator profile verifies nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_checksums(void) {
+  static const char *const k_media = "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=h.txt";
+  static const struct {
+    const char *header, *value;
+    uint16_t status;
+    const char *message;
+  } k_rows[] = {
+      {"X-Goog-Hash", "crc32c=mnG7TA==,md5=XUFAKrxLKna5cZ2REBfFkg==", 200U, NULL},
+      {"X-Goog-Hash", " MD5 = XUFAKrxLKna5cZ2REBfFkg== , CRC32C = mnG7TA== ", 200U, NULL},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg", 200U, NULL},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg==,other=1,noequals", 200U, NULL},
+      {"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==", 400U,
+       "Provided MD5 hash \"1B2M2Y8AsgTpgAmY7PhCfg==\" doesn't match calculated MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\"."},
+      {"X-Goog-Hash", "crc32c=AAAAAA==", 400U,
+       "Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"mnG7TA==\"."},
+      {"X-Goog-Hash", "md5=abc", 400U, "Provided value (abc) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2R*BfFkg==", 400U,
+       "Provided value (XUFAKrxLKna5cZ2R*BfFkg==) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "crc32c=AAAA", 400U, "Invalid argument."},
+      {"X-Goog-Hash", "crc32c=AAAAAAAA", 400U, "Invalid argument."},
+      {"X-Goog-Hash", "md5=abc,crc32c=AAAA", 400U, "Provided value (abc) is not a base64-encoded 128-bit MD5 hash."},
+      {"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==,crc32c=AAAA", 400U, "Invalid argument."},
+      {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg==", 200U, NULL},
+      {"Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg==", 400U,
+       "Provided MD5 hash \"1B2M2Y8AsgTpgAmY7PhCfg==\" doesn't match calculated MD5 hash \"XUFAKrxLKna5cZ2REBfFkg==\"."},
+      {"X-Goog-Hash", "md5=XUFAKrxLKna5cZ2REBfFkg-=", 400U,
+       "Provided value (XUFAKrxLKna5cZ2REBfFkg-=) is not a base64-encoded 128-bit MD5 hash."},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    s2_env_t s;
+    s3_open(&s);
+    s2_hdr_t h[] = {{k_rows[i].header, k_rows[i].value}};
+    CHECK(s2_send_body(&s, S2_START, "POST", k_media, h, 1U, "hello", 5U) == k_rows[i].status);
+    if (k_rows[i].message != NULL) {
+      CHECK(s3_str_is(&s, "error.message", k_rows[i].message) && s3_str_is(&s, "error.errors.0.reason", "invalid"));
+      /* Nothing is stored. */
+      CHECK(s3_object(&s, "GET", "h.txt", "", "") == 404U);
+      CHECK(s3_events_are(""));
+    } else {
+      CHECK(s3_str_is(&s, "md5Hash", "XUFAKrxLKna5cZ2REBfFkg=="));
+    }
+    s2_close(&s);
+  }
+  /* `Content-MD5` overrides the md5 of `X-Goog-Hash`; the metadata of a multipart upload overrides both. */
+  s2_env_t s;
+  s3_open(&s);
+  s2_hdr_t both[] = {{"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="}, {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, both, 2U, "hello", 5U) == 200U);
+  CHECK(s3_multipart(&s, "&name=m.txt", "{\"md5Hash\":\"XUFAKrxLKna5cZ2REBfFkg==\",\"crc32c\":\"mnG7TA==\"}", "hello") ==
+        200U);
+  CHECK(s3_multipart(&s, "&name=m2.txt", "{\"md5Hash\":\"1B2M2Y8AsgTpgAmY7PhCfg==\"}", "hello") == 400U);
+  CHECK(s3_object(&s, "GET", "m2.txt", "", "") == 404U);
+  CHECK(s3_multipart(&s, "&name=m3.txt", "{\"crc32c\":\"AAAAAA==\"}", "hello") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "Provided CRC32C \"AAAAAA==\" doesn't match calculated CRC32C \"mnG7TA==\"."));
+  CHECK(s3_multipart(&s, "&name=m4.txt", "{\"md5Hash\":7}", "hello") == 200U);
+  /* An empty object's checksums. */
+  s2_hdr_t empty[] = {{"X-Goog-Hash", "crc32c=AAAAAA==,md5=1B2M2Y8AsgTpgAmY7PhCfg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=e.txt", empty,
+                     1U, "", 0U) == 200U);
+  /* A repeated header reads as empty, which declares nothing it can decode: md5 `""` is no 16 bytes. */
+  s2_hdr_t twice[] = {{"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}, {"Content-MD5", "XUFAKrxLKna5cZ2REBfFkg=="}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, twice, 2U, "hello", 5U) == 400U);
+  CHECK(s3_str_is(&s, "error.message", "Provided value () is not a base64-encoded 128-bit MD5 hash."));
+  s2_close(&s);
+  /* The emulator profile verifies nothing. */
+  s3_open_profile(&s, false);
+  s2_hdr_t wrong[] = {{"X-Goog-Hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg==,crc32c=AAAA"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_media, wrong, 1U, "hello", 5U) == 200U);
+  CHECK(s3_multipart(&s, "&name=m2.txt", "{\"md5Hash\":\"x\"}", "hello") == 200U);
+  s2_close(&s);
+}
+
+/* The download-token cap (`MAX_DOWNLOAD_TOKENS`, `add_download_token`): strict answers the 33rd token with the store's
+ * `MetadataTooLarge` 400 and changes nothing. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_token_cap(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s3_open_profile(&s, strict != 0);
+    CHECK(s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o?name=t.txt&uploadType=media", "hello") == 200U);
+    for (int i = 1; i < 32; i++) {
+      CHECK(s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o/t.txt?create_token=true", "") == 200U);
+    }
+    const femu_json_val_t *tokens = s3_at(s3_body(&s), "downloadTokens");
+    CHECK(tokens != NULL && tokens->kind == FEMU_JSON_STRING);
+    size_t commas = 0U;
+    for (size_t i = 0U; i < tokens->u.str_val.len; i++) commas += tokens->u.str_val.ptr[i] == ',' ? 1U : 0U;
+    CHECK(commas == 31U);
+    CHECK(s3_str_is(&s, "metageneration", "32"));
+    uint16_t status = s3_call(&s, "POST", "/v0/b/" S3_BUCKET "/o/t.txt?create_token=true", "");
+    if (strict != 0) {
+      CHECK(status == 400U);
+      CHECK(s3_str_is(&s, "error.message", "custom metadata too large") && s3_has(&s, "error.code"));
+      CHECK(s3_call(&s, "GET", "/v0/b/" S3_BUCKET "/o/t.txt", "") == 200U && s3_str_is(&s, "metageneration", "32"));
+    } else {
+      CHECK(status == 200U);
+    }
+    s2_close(&s);
+  }
+}
+
+/* --- The strict listing against a model, over the PICT rows of verification/pict/storage-strict-listing.pict --- */
+
+typedef struct {
+  bool versions;
+  const char *prefix;
+  bool delimiter;
+  bool trailing;
+  const char *glob, *start, *end;
+  unsigned page;
+} s3_listing_row_t;
+
+/* The names of the model bucket and how many generations each gets; `gone.txt` keeps only noncurrent ones. */
+static const char *const k_s3_pool[] = {"a.txt",         "ab.txt",     "b.txt",    "dir/", "dir/c.txt", "dir/d.txt",
+                                        "dir/sub/e.txt", "dir2/f.txt", "gone.txt", "z.txt"};
+static const unsigned k_s3_pool_gens[] = {2U, 1U, 2U, 1U, 2U, 1U, 1U, 2U, 2U, 1U};
+
+/* The model's matcher for each glob of the PICT model, written apart from the implementation. */
+static bool s3_model_glob(const char *glob, const char *name) {
+  size_t n = strlen(name);
+  if (strcmp(glob, "none") == 0 || strcmp(glob, "all") == 0) return true;
+  if (strcmp(glob, "star") == 0) return strchr(name, '/') == NULL;
+  if (strcmp(glob, "dirstar") == 0) return strncmp(name, "dir/", 4U) == 0 && strchr(name + 4, '/') == NULL;
+  if (strcmp(glob, "dirall") == 0) return strncmp(name, "dir/", 4U) == 0;
+  return n >= 4U && strcmp(name + n - 4U, ".txt") == 0 && strchr(name, '/') == NULL; /* txt */
+}
+
+static const char *s3_glob_param(const char *glob) {
+  if (strcmp(glob, "star") == 0) return "*";
+  if (strcmp(glob, "all") == 0) return "**";
+  if (strcmp(glob, "dirstar") == 0) return "dir%2F*";
+  if (strcmp(glob, "dirall") == 0) return "dir%2F**";
+  if (strcmp(glob, "txt") == 0) return "*.txt";
+  return NULL;
+}
+
+static void s3_param_encoded(char *out, size_t cap, size_t *at, const char *key, const char *value) {
+  *at += (size_t)snprintf(out + *at, cap - *at, "&%s=", key);
+  for (const char *p = value; *p != '\0' && *at + 4U < cap; p++) {
+    if (*p == '/') {
+      memcpy(out + *at, "%2F", 3U);
+      *at += 3U;
+    } else {
+      out[(*at)++] = *p;
+    }
+  }
+  out[*at] = '\0';
+}
+
+/* The expected walk of a row: the generations of the names that pass the prefix, the offsets and the glob, in name
+ * then generation order, folded at the delimiter, with a placeholder listed too when the row asks for it. */
+static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][2], const bool live[10]) {
+  static char out[4096];
+  char prefixes[512] = "", last[64] = "";
+  size_t at = 0U, pat = 0U;
+  out[0] = '\0';
+  size_t plen = strlen(row->prefix);
+  for (size_t i = 0U; i < 10U; i++) {
+    const char *name = k_s3_pool[i];
+    if (strncmp(name, row->prefix, plen) != 0) continue;
+    if (row->start[0] != '\0' && strcmp(name, row->start) < 0) continue;
+    if (row->end[0] != '\0' && strcmp(name, row->end) >= 0) continue;
+    if (!s3_model_glob(row->glob, name)) continue;
+    unsigned count = k_s3_pool_gens[i];
+    unsigned first = row->versions ? 0U : count - 1U;
+    if (!row->versions && !live[i]) continue;
+    const char *slash = row->delimiter ? strchr(name + plen, '/') : NULL;
+    if (slash != NULL) {
+      char folded[64];
+      snprintf(folded, sizeof(folded), "%.*s", (int)(slash - name + 1), name);
+      if (strcmp(folded, last) != 0) {
+        pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%s", pat > 0U ? "," : "", folded);
+        snprintf(last, sizeof(last), "%s", folded);
+      }
+      if (row->trailing && !row->versions && strcmp(folded, name) == 0) {
+        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][count - 1U]);
+      }
+      continue;
+    }
+    for (unsigned g = first; g < count; g++) {
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][g]);
+    }
+  }
+  if (pat > 0U) snprintf(out + at, sizeof(out) - at, "|%s", prefixes);
+  return out;
+}
+
+/* The strict listing (`versions`, `prefix`, `delimiter`, `includeTrailingDelimiter`, `matchGlob`, the offsets and the
+ * page size) equals the model on every row PICT generated for verification/pict/storage-strict-listing.pict (29 rows, every pair, and the
+ * required rows of its seed.tsv), however the pages are cut; reference `a_filtered_versions_listing_equals_
+ * the_reference_whatever_the_page_size` (storage_versioning.rs, proptest) over a pairwise table. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_listing_model(void) {
+  static const s3_listing_row_t k_rows[] = {
+      {false, "", false, false, "none", "", "", 1000U},
+      {true, "", false, false, "none", "", "", 1000U},
+      {false, "", true, true, "none", "", "", 1U},
+      {true, "", true, true, "all", "", "", 1U},
+      {false, "dir", true, true, "dirall", "", "", 2U},
+      {true, "", false, false, "dirstar", "b.txt", "z.txt", 1U},
+      {false, "", true, false, "txt", "dir/c.txt", "dir2/", 3U},
+      {true, "dir", true, true, "dirall", "z.txt", "z.txt", 3U},
+      {true, "dir", true, true, "star", "b.txt", "dir2/", 2U},
+      {false, "dir", true, true, "txt", "z.txt", "z.txt", 1000U},
+      {true, "dir", true, true, "dirstar", "dir/c.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "all", "z.txt", "dir2/", 1000U},
+      {false, "", false, false, "none", "z.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "dirall", "dir/c.txt", "dir/d.txt", 1U},
+      {false, "", true, true, "dirstar", "z.txt", "", 3U},
+      {false, "dir", false, false, "none", "dir/c.txt", "z.txt", 3U},
+      {false, "dir", true, true, "all", "dir/c.txt", "dir/d.txt", 3U},
+      {false, "dir", true, true, "all", "b.txt", "z.txt", 2U},
+      {true, "", true, true, "none", "b.txt", "dir/d.txt", 1000U},
+      {false, "", false, false, "star", "", "z.txt", 3U},
+      {true, "", true, true, "txt", "b.txt", "", 1U},
+      {false, "", false, false, "star", "dir/c.txt", "", 1000U},
+      {false, "", true, false, "dirall", "z.txt", "dir2/", 1U},
+      {false, "dir", true, false, "dirstar", "", "dir2/", 1000U},
+      {true, "", true, false, "dirall", "b.txt", "dir/d.txt", 1000U},
+      {false, "", false, false, "none", "b.txt", "dir2/", 3U},
+      {true, "", true, true, "star", "", "dir/d.txt", 1U},
+      {true, "", false, false, "star", "z.txt", "dir/d.txt", 2U},
+      {false, "dir", false, false, "txt", "", "dir/d.txt", 2U},
+  };
+  s2_env_t s;
+  uint64_t gens[10][2];
+  bool live[10];
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  for (unsigned round = 0U; round < 2U; round++) {
+    for (size_t i = 0U; i < 10U; i++) {
+      if (round >= k_s3_pool_gens[i]) continue;
+      char enc[64];
+      size_t at = 0U;
+      for (const char *p = k_s3_pool[i]; *p != '\0'; p++) {
+        if (*p == '/') {
+          memcpy(enc + at, "%2F", 3U);
+          at += 3U;
+        } else {
+          enc[at++] = *p;
+        }
+      }
+      enc[at] = '\0';
+      gens[i][round] = s3_upload(&s, enc, round == 0U ? "1" : "22");
+      live[i] = true;
+    }
+  }
+  /* `gone.txt` (index 8): a plain delete archives its live generation. */
+  CHECK(s3_object(&s, "DELETE", "gone.txt", "", "") == 204U);
+  live[8] = false;
+  for (size_t r = 0U; r < sizeof(k_rows) / sizeof(k_rows[0]); r++) {
+    const s3_listing_row_t *row = &k_rows[r];
+    char query[512];
+    size_t at = (size_t)snprintf(query, sizeof(query), "maxResults=%u", row->page);
+    if (row->versions) at += (size_t)snprintf(query + at, sizeof(query) - at, "&versions=true");
+    if (row->prefix[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "prefix", row->prefix);
+    if (row->delimiter) at += (size_t)snprintf(query + at, sizeof(query) - at, "&delimiter=%%2F");
+    if (row->trailing) at += (size_t)snprintf(query + at, sizeof(query) - at, "&includeTrailingDelimiter=true");
+    const char *glob = s3_glob_param(row->glob);
+    if (glob != NULL) at += (size_t)snprintf(query + at, sizeof(query) - at, "&matchGlob=%s", glob);
+    if (row->start[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "startOffset", row->start);
+    if (row->end[0] != '\0') s3_param_encoded(query, sizeof(query), &at, "endOffset", row->end);
+    char want[4096];
+    snprintf(want, sizeof(want), "%s", s3_model_walk(row, gens, live));
+    CHECK(s3_walk_is(&s, query, want));
+  }
+  s2_close(&s);
+}
+
+/* --- The bucket resource's recorded shape, labels, creation, deletion and spellings --- */
+
+/* The member names of an object of the last body (the top level, or the object a top-level member `within` holds),
+ * in the order written: a scan of the raw text, since the parsed object does not keep the order. */
+static const char *s3_member_order(s2_env_t *s, const char *within) {
+  static char out[1024];
+  size_t at = 0U, i = 0U, n = g_s2.body.len;
+  const char *t = (const char *)g_s2.body.ptr;
+  (void)s;
+  out[0] = '\0';
+  if (within != NULL) {
+    char key[64];
+    snprintf(key, sizeof(key), "\"%s\":", within);
+    size_t klen = strlen(key), k = 0U;
+    while (k + klen <= n && memcmp(t + k, key, klen) != 0) k++;
+    if (k + klen > n) return out;
+    i = k + klen;
+    while (i < n && t[i] == ' ') i++;
+    if (i >= n || t[i] != '{') return out;
+  }
+  int depth = 0;
+  bool expect_key = false;
+  for (; i < n; i++) {
+    char ch = t[i];
+    if (ch == '"') {
+      size_t start = ++i;
+      while (i < n && t[i] != '"') i += t[i] == '\\' ? 2U : 1U;
+      if (depth == 1 && expect_key) {
+        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s", at > 0U ? "," : "", (int)(i - start), t + start);
+        expect_key = false;
+      }
+    } else if (ch == '{' || ch == '[') {
+      depth++;
+      expect_key = ch == '{' && depth == 1;
+    } else if (ch == '}' || ch == ']') {
+      if (--depth == 0) break;
+    } else if (ch == ',' && depth == 1) {
+      expect_key = true;
+    }
+  }
+  return out;
+}
+
+static bool s3_order_is(s2_env_t *s, const char *within, const char *want) {
+  const char *got = s3_member_order(s, within);
+  if (strcmp(got, want) != 0) {
+    fprintf(stderr, "order: %s\nwant:  %s\nbody:  %.*s\n", got, want, (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  }
+  return strcmp(got, want) == 0;
+}
+
+/* Ports `strict_bucket_resource_has_the_recorded_members_order_and_headers` (storage_obs_v41.rs:710),
+ * `strict_bucket_patch_accepts_labels` (765) and `the_emulator_profile_keeps_its_bucket_stub` (853). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_shape(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_order_is(&s, NULL,
+                    "kind,selfLink,id,name,projectNumber,generation,metageneration,location,storageClass,etag,"
+                    "timeCreated,updated,softDeletePolicy,iamConfiguration,locationType,satisfiesPZI"));
+  CHECK(s3_order_is(&s, "iamConfiguration", "bucketPolicyOnly,uniformBucketLevelAccess,publicAccessPrevention"));
+  CHECK(s3_str_is(&s, "etag", "CAE=") && s2_header_is("etag", "CAE="));
+  const femu_json_val_t *pzi = s3_at(s3_body(&s), "satisfiesPZI");
+  CHECK(pzi != NULL && pzi->kind == FEMU_JSON_BOOL && pzi->u.bool_val);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "604800"));
+  CHECK(s3_str_is(&s, "iamConfiguration.publicAccessPrevention", "inherited"));
+  CHECK(s2_header_is("vary", "Origin, X-Origin"));
+  CHECK(s2_header("access-control-expose-headers") == NULL);
+  CHECK(s2_header_is("cache-control", "private, max-age=0, must-revalidate, no-transform"));
+  char first[2048];
+  snprintf(first, sizeof(first), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(s3_call(&s, "GET", S3_B "?projection=full", "") == 200U && s3_body_eq(&s, first));
+
+  /* Labels: accepted, written after `updated`; each patch moves the metageneration and its etag on. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"fireemu-obs\":\"v4\"}}") == 200U);
+  CHECK(s3_str_is(&s, "labels.fireemu-obs", "v4"));
+  CHECK(s3_str_is(&s, "metageneration", "2") && s3_str_is(&s, "etag", "CAI=") && s2_header_is("etag", "CAI="));
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(strstr(s3_member_order(&s, NULL), "updated,labels,softDeletePolicy") != NULL);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U && s3_str_is(&s, "labels.fireemu-obs", "v4"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"b\":\"2\",\"a\":\"1\"}}") == 200U);
+  CHECK(s3_order_is(&s, "labels", "a,b,fireemu-obs") && s3_str_is(&s, "metageneration", "3"));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"fireemu-obs\":null,\"a\":null,\"b\":null,\"never\":null}}") == 200U);
+  CHECK(!s3_has(&s, "labels") && s3_str_is(&s, "metageneration", "4") && s3_str_is(&s, "etag", "CAQ="));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "5"));
+  /* A refused patch changes nothing. */
+  static const char *const k_bad_labels[] = {"{\"labels\":{\"k\":1}}", "{\"labels\":[\"k\"]}", "{\"labels\":\"k\"}",
+                                             "{\"labels\":{\"ok\":\"v\",\"k\":true}}"};
+  for (size_t i = 0U; i < 4U; i++) {
+    CHECK(s3_call(&s, "PATCH", S3_B, k_bad_labels[i]) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "labels must be an object of strings"));
+  }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"location\":\"EU\"}") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U && s3_str_is(&s, "metageneration", "5") && !s3_has(&s, "labels"));
+  /* The labels of one bucket are its own. */
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"labels\":{\"k\":\"v\"}}") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/demo-app.firebasestorage.app", "") == 200U && !s3_has(&s, "labels"));
+  CHECK(s3_str_is(&s, "metageneration", "1"));
+  s2_close(&s);
+
+  /* The emulator profile keeps the official emulator's answer: the path reads as an object of the bucket `storage`.
+   * (The reference's emulator profile answers a 200 stub here; the C port kept the official emulator's 404.) */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_call(&s, "GET", S3_B, "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b/" S3_BUCKET) && s2_header("etag") == NULL);
+  CHECK(!s3_has(&s, "satisfiesPZI"));
+  s2_close(&s);
+}
+
+/* Ports `strict_bucket_create_accepts_labels_without_a_patch` (storage_obs_v41.rs:947),
+ * `strict_bucket_delete_answers_204_with_zero_length_and_json_type` (868),
+ * `the_emulator_profile_keeps_its_bucket_delete_answer` (885) and
+ * `strict_serves_the_bucket_resource_on_the_short_spelling_and_the_emulator_profile_keeps_the_official_answers`
+ * (storage_versioning.rs:1350). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
+  s2_env_t s;
+  s3_open(&s);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", "{\"name\":\"new-one.appspot.com\",\"labels\":{\"k\":null}}") ==
+        400U);
+  CHECK(s3_str_is(&s, "error.message", "labels must be an object of strings"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-one.appspot.com", "") == 404U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", "{\"name\":\"new-two.appspot.com\",\"labels\":{\"k\":\"v\"}}") ==
+        200U);
+  CHECK(s3_str_is(&s, "labels.k", "v") && s3_str_is(&s, "metageneration", "1") && s3_str_is(&s, "etag", "CAE="));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-two.appspot.com", "") == 200U && s3_str_is(&s, "labels.k", "v"));
+  /* The provisioning body production's tools send. */
+  CHECK(s3_call(&s, "POST", "/storage/v1/b",
+                "{\"name\":\"created-ubla\",\"location\":\"US-CENTRAL1\",\"iamConfiguration\":{\"uniformBucketLevelAccess\":"
+                "{\"enabled\":true}},\"softDeletePolicy\":{\"retentionDurationSeconds\":0}}") == 200U);
+  const femu_json_val_t *ubla = s3_at(s3_body(&s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  CHECK(ubla != NULL && ubla->kind == FEMU_JSON_BOOL && ubla->u.bool_val);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b",
+                "{\"name\":\"created-string\",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"0\"}}") == 200U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-soft\",\"softDeletePolicy\":{\"retentionDurationSeconds\":1}}") ==
+        400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-loc\",\"location\":\"EU\"}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"labels\":{}}") == 400U && s3_str_is(&s, "error.message", "Required"));
+  CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"Bad_Name\"}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "not json") == 400U);
+  /* A bucket's DELETE: 204 with an explicit zero length and a JSON type; a bucket with an object is a 409. */
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/new-two.appspot.com", "") == 204U);
+  CHECK(s2_header_is("content-length", "0") && g_s2.body.len == 0U);
+  CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/json") == 0);
+  CHECK(s2_header_is("vary", "Origin, X-Origin"));
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/new-two.appspot.com", "") == 404U);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 409U);
+  CHECK(s3_str_is(&s, "error.message", "The bucket you tried to delete is not empty."));
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/ghost-bucket", "") == 404U);
+  /* The short spelling: the same resource and state; its DELETE is not served. */
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  char lng[2048];
+  snprintf(lng, sizeof(lng), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(s3_call(&s, "GET", "/b/" S3_BUCKET, "") == 200U && s3_body_eq(&s, lng));
+  CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":true}}"));
+  CHECK(s3_call(&s, "GET", "/b/ghost-bucket", "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "The specified bucket does not exist."));
+  CHECK(s3_call(&s, "PATCH", "/b/ghost-bucket", "{\"versioning\":{\"enabled\":true}}") == 404U);
+  /* The short DELETE is not the bucket delete (it reads as the XML API's object path): the bucket stays. */
+  unsigned short_delete = s3_call(&s, "DELETE", "/b/" S3_BUCKET, "");
+  CHECK(short_delete >= 400U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
+  s2_close(&s);
+
+  /* The emulator profile: the official emulator's answers, and nothing stored. */
+  s3_open_profile(&s, false);
+  CHECK(s3_call(&s, "GET", "/b/" S3_BUCKET, "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "No such object: b/" S3_BUCKET));
+  CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 501U);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 404U && !s3_has(&s, "versioning"));
+  /* Nothing was stored: a strict server on the same store would still see no versioning (the PATCH was refused). */
+  (void)s3_upload(&s, "a.txt", "one");
+  (void)s3_upload(&s, "a.txt", "two");
+  CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_str_is(&s, "items.0.name", "a.txt"));
+  CHECK(!s3_has(&s, "items.1"));
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 501U);
+  CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "text/plain", 10U) == 0 && !s2_header_is("content-length", "0"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 501U);
+  s2_close(&s);
+}
+
+/* Ports `strict_copy_to_with_an_empty_text_body_is_a_parse_error` (storage_obs_v41.rs:567) and
+ * `the_emulator_profile_still_copies_with_an_empty_body` (694). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_copy_parse_error(void) {
+  static const char *const k_refused[] = {"text/plain;charset=UTF-8", "TEXT/PLAIN", "text/plain; charset=utf-8",
+                                          " Text/Plain ;Charset=UTF-8", "text/plain; charset =utf-8",
+                                          "text/plain;charset= UTF-8"};
+  static const char *const k_served[] = {"application/json",
+                                         "text/plain;charset=utf-8;charset=utf-8",
+                                         "text/plain; ;charset=utf-8",
+                                         "text/plain;charset=utf-8;",
+                                         "text/plain-extra",
+                                         "text/plainx;charset=UTF-8",
+                                         "text/plain; charset=latin1",
+                                         "text/plain; format=flowed",
+                                         "text/plain; charset=utf-8; format=flowed",
+                                         "text/plain; utf-8",
+                                         "text/plain; charset"};
+  const char *copy = S3_B "/o/a.txt/copyTo/b/" S3_BUCKET "/o/copy.txt";
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    s2_hdr_t h[] = {{"Content-Type", k_refused[i]}};
+    CHECK(s2_send_body(&s, S2_START, "POST", copy, h, 1U, "", 0U) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "Parse Error") && s3_str_is(&s, "error.errors.0.reason", "parseError"));
+    CHECK(s3_object(&s, "GET", "copy.txt", "", "") == 404U);
+  }
+  for (size_t i = 0U; i < sizeof(k_served) / sizeof(k_served[0]); i++) {
+    s2_hdr_t h[] = {{"Content-Type", k_served[i]}};
+    CHECK(s2_send_body(&s, S2_START, "POST", copy, h, 1U, "", 0U) == 200U);
+  }
+  /* No content type, a body, and a rewrite are served. */
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, NULL, 0U, "", 0U) == 200U);
+  s2_hdr_t text[] = {{"Content-Type", "text/plain;charset=UTF-8"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, text, 1U, "{}", 2U) == 200U);
+  CHECK(s2_send_body(&s, S2_START, "POST", S3_B "/o/a.txt/rewriteTo/b/" S3_BUCKET "/o/r.txt", text, 1U, "", 0U) == 200U);
+  s2_close(&s);
+  /* The emulator profile copies. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, text, 1U, "", 0U) == 200U);
+  CHECK(s2_send_body(&s, S2_START, "POST", copy, NULL, 0U, "", 0U) == 200U);
+  s2_close(&s);
+}
+
+/* --- femu_storage_config.c at its boundaries (mutation survivors of the first run) --- */
+
+static const char k_s3_len_min[] = "a bucket name has at least 3 characters";
+static const char k_s3_len_max[] = "a bucket name has at most 222 characters";
+static const char k_s3_alphabet[] = "a bucket name uses lowercase letters, digits, '-', '_' and '.' only";
+static const char k_s3_ends[] = "a bucket name starts and ends with a letter or a digit";
+static const char k_s3_component[] = "each dot-separated component of a bucket name has 1 to 63 characters";
+static const char k_s3_goog[] = "a bucket name does not start with 'goog' or contain 'google'";
+static const char k_s3_ip[] = "a bucket name is not shaped like an IP address";
+
+/* `n` copies of `ch`, then `tail`, in a static buffer per slot. */
+static const char *s3_repeat(unsigned slot, char ch, size_t n, const char *tail) {
+  static char bufs[4][300];
+  char *b = bufs[slot];
+  memset(b, ch, n);
+  snprintf(b + n, sizeof(bufs[0]) - n, "%s", tail);
+  return b;
+}
+
+/* `bucket_name_violation` (reference `name.rs`) at each boundary of its alphabet, lengths, components and shapes. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_names(void) {
+  char len222[260], len223[260];
+  /* 63 + 1 + 63 + 1 + 63 + 1 + 30 = 222 characters, every component within 63. */
+  snprintf(len222, sizeof(len222), "%s.%s.%s.%s", s3_repeat(0, 'a', 63U, ""), s3_repeat(1, 'b', 63U, ""),
+           s3_repeat(2, 'c', 63U, ""), s3_repeat(3, 'd', 30U, ""));
+  snprintf(len223, sizeof(len223), "%se", len222);
+  const struct {
+    const char *name;
+    const char *want; /* NULL: a valid name */
+  } k_cases[] = {
+      {"ab", k_s3_len_min},
+      {"abc", NULL},
+      {len222, NULL},
+      {len223, k_s3_len_max},
+      {s3_repeat(0, 'a', 63U, ""), NULL},
+      {s3_repeat(1, 'a', 64U, ""), k_s3_component},
+      {s3_repeat(2, 'a', 64U, ".b"), k_s3_component},
+      {"a..b", k_s3_component},
+      /* The alphabet, in the middle: each edge of each range, and the byte beside it. */
+      {"a0b", NULL},
+      {"a9b", NULL},
+      {"aab", NULL},
+      {"azb", NULL},
+      {"a-b", NULL},
+      {"a_b", NULL},
+      {"a/b", k_s3_alphabet},
+      {"a:b", k_s3_alphabet},
+      {"a`b", k_s3_alphabet},
+      {"a{b", k_s3_alphabet},
+      {"aAb", k_s3_alphabet},
+      {"a b", k_s3_alphabet},
+      /* The last byte is checked against the alphabet before the ends are. */
+      {"abC", k_s3_alphabet},
+      {"ab/", k_s3_alphabet},
+      /* The first and the last: a letter or a digit, each edge. */
+      {"0ab", NULL},
+      {"9ab", NULL},
+      {"zab", NULL},
+      {"ab0", NULL},
+      {"ab9", NULL},
+      {"aba", NULL},
+      {"abz", NULL},
+      {"-ab", k_s3_ends},
+      {"_ab", k_s3_ends},
+      {".ab", k_s3_ends},
+      {"ab-", k_s3_ends},
+      {"ab_", k_s3_ends},
+      {"ab.", k_s3_ends},
+      /* `goog` at the start (exactly four characters too) and `google` anywhere (at the very end too). */
+      {"goog", k_s3_goog},
+      {"googx", k_s3_goog},
+      {"agoogle", k_s3_goog},
+      {"agoogl", NULL},
+      {"gooa", NULL},
+      /* An IP address: four parts of decimal digits up to 255, each digit's edge. */
+      {"1.2.3.4", k_s3_ip},
+      {"1.2.3.0", k_s3_ip},
+      {"1.2.3.9", k_s3_ip},
+      {"0.9.90.255", k_s3_ip},
+      {"1.2.3.256", NULL},
+      {"1.2.3", NULL},
+      {"1.2.3.4.5", NULL},
+      {"1.2.3.4a", NULL},
+      {"1.2.3a.4", NULL},
+      {"a.b.c.d", NULL},
+      {"1.2.3.-4", NULL},
+      {"1.2.3._4", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *got = femu_storage_bucket_name_violation(femu_slice_from_cstr(k_cases[i].name));
+    bool ok = k_cases[i].want == NULL ? got == NULL : got != NULL && strcmp(got, k_cases[i].want) == 0;
+    if (!ok) fprintf(stderr, "bucket name %s: %s\n", k_cases[i].name, got != NULL ? got : "(valid)");
+    CHECK(ok);
+  }
+}
+
+/* `storage.cors` for one bucket from `json`; `false` (with the message in `err`) when refused. */
+static bool s3_cors(femu_storage_settings_t *s, const char *json, char *err, size_t cap) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_slice_from_cstr(json), &arena, &root) == FEMU_JSON_OK);
+  err[0] = '\0';
+  bool ok = femu_storage_settings_set_cors(s, femu_slice_from_cstr("bk"), &root, err, cap);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+/* The CORS rule parser at each edge of the origin, method and header alphabets, the age range and the quoting of an
+ * unknown key (reference `storage_cors.rs` `parse_rule`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_rules(void) {
+  static const struct {
+    const char *json;
+    const char *want; /* NULL: accepted */
+  } k_cases[] = {
+      /* Origins: printable ASCII from `!` to `~`, without `\`. */
+      {"[{\"origin\":[\"!\"]}]", NULL},
+      {"[{\"origin\":[\"~\"]}]", NULL},
+      {"[{\"origin\":[\"a\\\"b\"]}]", NULL},
+      {"[{\"origin\":[\"a b\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"ab \"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\u001fb\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\u007fb\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\\\b\"]}]", "[0]: origin holds an entry that is not valid"},
+      /* Methods: `A` to `Z` and `-`. */
+      {"[{\"method\":[\"AZ-\"]}]", NULL},
+      {"[{\"method\":[\"A@\"]}]", "[0]: method holds an entry that is not valid"},
+      {"[{\"method\":[\"A[\"]}]", "[0]: method holds an entry that is not valid"},
+      {"[{\"method\":[\"GEt\"]}]", "[0]: method holds an entry that is not valid"},
+      /* Header names: an HTTP token. */
+      {"[{\"responseHeader\":[\"azAZ09!#$%&'*+-.^_`|~\"]}]", NULL},
+      {"[{\"responseHeader\":[\"a@\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a[\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a{\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a/\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a:\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a\\u0000\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      /* The age: a whole number from 0 to 2^32 - 1. */
+      {"[{\"maxAgeSeconds\":0}]", NULL},
+      {"[{\"maxAgeSeconds\":4294967295}]", NULL},
+      {"[{\"maxAgeSeconds\":-1}]", "[0]: maxAgeSeconds must be a non-negative whole number"},
+      {"[{\"maxAgeSeconds\":4294967296}]", "[0]: maxAgeSeconds must be a non-negative whole number"},
+      /* An unknown key is quoted as Rust's `{:?}` does: control characters escaped, a space and `!` kept. */
+      {"[{\"a\\u001f b!\":1}]",
+       "[0]: has an unknown key \"a\\u{1f} b!\" (expected origin, method, responseHeader, maxAgeSeconds)"},
+      {"[{\"\\u007f\\u0001\\\"\\\\\\t\\n\\r\\u0000\":1}]",
+       "[0]: has an unknown key \"\\u{7f}\\u{1}\\\"\\\\\\t\\n\\r\\0\" (expected origin, method, responseHeader, "
+       "maxAgeSeconds)"},
+  };
+  char err[512];
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_storage_settings_t *s = femu_storage_settings_new();
+    CHECK(s != NULL);
+    bool ok = s3_cors(s, k_cases[i].json, err, sizeof(err));
+    bool want = k_cases[i].want == NULL ? ok : !ok && strcmp(err, k_cases[i].want) == 0;
+    if (!want) fprintf(stderr, "cors %s: %s\n", k_cases[i].json, ok ? "(accepted)" : err);
+    CHECK(want);
+    femu_storage_settings_free(s);
+  }
+  /* The ages kept. */
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL && s3_cors(s, "[{\"maxAgeSeconds\":4294967295},{\"maxAgeSeconds\":0},{}]", err, sizeof(err)));
+  const femu_storage_bucket_cors_t *c = femu_storage_settings_cors(s, femu_slice_from_cstr("bk"));
+  CHECK(c != NULL && c->rule_count == 3U && c->rules[0].max_age_seconds == 4294967295U);
+  CHECK(c->rules[1].max_age_seconds == 0U && c->rules[2].max_age_seconds == 3600U);
+  femu_storage_settings_free(s);
+  /* A long unknown key is cut inside its quotes: 157 of its characters fit the 160-byte buffer. */
+  char json[400], want[400];
+  snprintf(json, sizeof(json), "[{\"%s\":1}]", s3_repeat(0, 'x', 200U, ""));
+  snprintf(want, sizeof(want), "[0]: has an unknown key \"%s\" (expected origin, method, responseHeader, maxAgeSeconds)",
+           s3_repeat(1, 'x', 157U, ""));
+  s = femu_storage_settings_new();
+  CHECK(s != NULL && !s3_cors(s, json, err, sizeof(err)));
+  if (strcmp(err, want) != 0) fprintf(stderr, "long key: %s\n", err);
+  CHECK(strcmp(err, want) == 0);
+  femu_storage_settings_free(s);
+}
+
+static const char *s3_cors_header(const femu_storage_cors_headers_t *h, const char *name) {
+  static char value[256];
+  for (size_t i = 0U; i < h->count; i++) {
+    if (femu_slice_eq(h->name[i], femu_slice_from_cstr(name))) {
+      snprintf(value, sizeof(value), "%.*s", (int)h->value[i].len, (const char *)h->value[i].ptr);
+      return value;
+    }
+  }
+  return NULL;
+}
+
+static bool s3_cors_header_is(const femu_storage_cors_headers_t *h, const char *name, const char *want) {
+  const char *got = s3_cors_header(h, name);
+  if (got == NULL || strcmp(got, want) != 0) fprintf(stderr, "%s: %s, want %s\n", name, got ? got : "(none)", want);
+  return got != NULL && strcmp(got, want) == 0;
+}
+
+/* The CORS decisions (reference `BucketCors::actual`, `BucketCors::preflight`): header names compare without case at
+ * each edge of `A`-`Z`, every name of a rule is looked at, lists join with commas, and the answer keeps all its
+ * headers. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_decisions(void) {
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  char err[256];
+  CHECK(s != NULL && s3_cors(s,
+                             "[{\"origin\":[\"https://a.test\"],\"method\":[\"GET\",\"PUT\"],"
+                             "\"responseHeader\":[\"x-AZ\",\"az\",\"q\",\"`\",\"ab\"],\"maxAgeSeconds\":7},"
+                             "{\"origin\":[\"https://b.test\"],\"method\":[\"GET\"]},"
+                             "{\"origin\":[\"https://c.test\"],\"method\":[\"GET\"],\"responseHeader\":[\"a\",\"b\"]},"
+                             "{\"origin\":[\"*\"],\"method\":[\"*\"],\"responseHeader\":[\"*\"]}]",
+                             err, sizeof(err)));
+  const femu_storage_bucket_cors_t *c = femu_storage_settings_cors(s, femu_slice_from_cstr("bk"));
+  CHECK(c != NULL && femu_storage_settings_cors(s, femu_slice_from_cstr("other")) == NULL);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_storage_cors_headers_t h;
+  femu_slice_t a = femu_slice_from_cstr("https://a.test");
+  femu_slice_t get = femu_slice_from_cstr("GET");
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  /* Each case of `A`-`Z`, on the rule's side and on the request's; the last character counts. */
+  static const struct {
+    const char *request;
+    const char *allowed; /* NULL: the first rule refuses (the wildcard rule then answers) */
+  } k_names[] = {
+      {"X-az", "x-AZ"},
+      {"x-AZ", "x-AZ"},
+      {"AZ", "az"},
+      {"Az, aZ", "az"},
+      {"x-ay", NULL},
+      {"aY", NULL},
+      {"@", NULL},
+      {"Q", "q"},
+      {"AB", "ab"},
+      {"ac", NULL},
+      {"q, ,ab", "q,ab"},
+      {"\tq ,\r\nab\x0b,\x0c", "q,ab"},
+      {"x-az,q,`,ab", "x-AZ,q,`,ab"},
+  };
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    CHECK(femu_storage_cors_preflight(c, a, get, true, femu_slice_from_cstr(k_names[i].request), &arena, &h));
+    if (k_names[i].allowed != NULL) {
+      CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://a.test"));
+      CHECK(s3_cors_header_is(&h, "access-control-allow-headers", k_names[i].allowed));
+      CHECK(s3_cors_header_is(&h, "access-control-allow-methods", "GET,PUT"));
+      CHECK(s3_cors_header_is(&h, "access-control-max-age", "7"));
+      CHECK(s3_cors_header_is(&h, "vary", "Origin") && h.count == 5U);
+    } else {
+      CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "*") && s3_cors_header(&h, "vary") == NULL);
+      CHECK(s3_cors_header_is(&h, "access-control-allow-headers", k_names[i].request));
+    }
+  }
+  /* The wildcard rule echoes one requested header, and answers a preflight that requests none. */
+  femu_slice_t z = femu_slice_from_cstr("https://z.test");
+  CHECK(femu_storage_cors_preflight(c, z, get, true, femu_slice_from_cstr("x-one"), &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "x-one") && h.count == 4U);
+  CHECK(femu_storage_cors_preflight(c, z, get, false, none, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "") && s3_cors_header_is(&h, "access-control-max-age", "3600"));
+  CHECK(femu_storage_cors_preflight(c, a, get, false, none, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "") && h.count == 5U);
+  /* The last name of a rule is looked at too, and an actual answer joins the names with commas. */
+  femu_slice_t cc = femu_slice_from_cstr("https://c.test");
+  CHECK(femu_storage_cors_preflight(c, cc, get, true, femu_slice_from_cstr("b"), &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://c.test"));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "b"));
+  CHECK(femu_storage_cors_actual(c, cc, get, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-expose-headers", "a,b") && h.count == 3U);
+  /* A rule without response headers exposes none. */
+  femu_slice_t b = femu_slice_from_cstr("https://b.test");
+  CHECK(femu_storage_cors_actual(c, b, get, &arena, &h));
+  CHECK(h.count == 2U && s3_cors_header(&h, "access-control-expose-headers") == NULL);
+  CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://b.test"));
+  CHECK(femu_storage_cors_actual(c, a, get, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-expose-headers", "x-AZ,az,q,`,ab"));
+  /* No rule: nothing at all. */
+  CHECK(!femu_storage_cors_actual(NULL, a, get, &arena, &h) && h.count == 0U);
+  CHECK(!femu_storage_cors_preflight(NULL, a, get, false, none, &arena, &h) && h.count == 0U);
+  femu_arena_destroy(&arena);
+  femu_storage_settings_free(s);
+}
+
+/* The router's view of a path (reference `storage.rs` `route`, `decode_segment`, `fallthrough`, `cors_bucket`): each
+ * edge of the percent escapes' hex digits, UTF-8 of one byte, the fifth method of a list, the last character of a later
+ * segment, and paths that name no bucket for any method. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_route_edges(void) {
+  static const struct {
+    const char *method, *path;
+    bool json_api_endpoint, has_bucket;
+    const char *bucket;
+    bool firebase, json_api_route;
+  } k_cases[] = {
+      {"GET", "/v0/b/%30%39%3a%3f%3A%3F%0a%7f/o", false, true, "09:?:?\n\x7f", true, false},
+      {"GET", "/v0/b/%c2%a0%C2%A0%f0%9f%98%80%F0%9F%98%80%ef%bf%bd/o", false, true,
+       "\xc2\xa0\xc2\xa0\xf0\x9f\x98\x80\xf0\x9f\x98\x80\xef\xbf\xbd", true, false},
+      {"GET", "/v0/b/a%41/o", false, true, "aA", true, false},
+      {"GET", "/v0/b/%3g/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3G/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3:/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3`/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3@/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%g3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%G3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%ff/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%c3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/a%4/o", false, false, NULL, false, false},
+      {"DELETE", "/v0/b/bk/o/obj", false, true, "bk", true, false},
+      {"PATCH", "/v0/b/bk/o/obj", false, true, "bk", true, false},
+      {"DELETE", "/v0/b/bk/o", false, false, NULL, false, false},
+      /* The XML-style route: every later segment decodes, the last character of the last one included. */
+      {"GET", "/bk/a%41", false, true, "bk", false, false},
+      {"GET", "/bk/a/b%41", false, true, "bk", false, false},
+      {"GET", "/bk/a%4", false, false, NULL, false, false},
+      {"GET", "/bk/a%ff/b", false, false, NULL, false, false},
+      /* A JSON-API path that is no route, and an OPTIONS naming no bucket for any method. */
+      {"GET", "/storage/v1/zzz", false, true, "storage", false, false},
+      {"OPTIONS", "/", false, false, NULL, false, false},
+      {"OPTIONS", "/v0", false, true, "v0", false, false},
+      {"OPTIONS", "/storage/v1/zzz", false, true, "storage", false, false},
+      {"OPTIONS", "/storage/v1/b/bk/o/x", true, true, "bk", false, true},
+      {"GET", "/storage/v1/b/", true, true, "storage", false, false},
+      {"GET", "//storage/v1/b//", true, true, "storage", false, false},
+      {"GET", "/storage/v1/b/bk", true, true, "bk", false, true},
+      {"PATCH", "/b/bk", true, true, "bk", false, true},
+  };
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_storage_cors_route_t r;
+    CHECK(femu_storage_cors_route(femu_slice_from_cstr(k_cases[i].method), femu_slice_from_cstr(k_cases[i].path),
+                                  &arena, &r));
+    bool ok = r.json_api_endpoint == k_cases[i].json_api_endpoint && r.has_bucket == k_cases[i].has_bucket &&
+              (!r.has_bucket || (femu_slice_eq(r.bucket, femu_slice_from_cstr(k_cases[i].bucket)) &&
+                                 r.firebase == k_cases[i].firebase && r.json_api_route == k_cases[i].json_api_route));
+    if (!ok) {
+      fprintf(stderr, "cors route %s %s: json %d bucket %d fb %d jr %d\n", k_cases[i].method, k_cases[i].path,
+              r.json_api_endpoint, r.has_bucket, r.firebase, r.json_api_route);
+    }
+    CHECK(ok);
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* `INTEGER` of `content` (a leading zero octet added when `sign` is set) at `out`; the size written. */
+static size_t s3_der_int(uint8_t *out, const uint8_t *content, size_t len, bool sign) {
+  uint8_t tmp[300];
+  size_t n = 0U;
+  if (sign) tmp[n++] = 0U;
+  memcpy(tmp + n, content, len);
+  return s2_der(out, 0x02U, tmp, n + len);
+}
+
+/* One key file from raw DER `der` under `label`, with the given newline; its registration's message ("" when it
+ * registers). */
+static const char *s3_key_from_der(const uint8_t *der, size_t len, const char *label, const char *newline) {
+  static char pem[2048], err[256];
+  s2_pem(femu_slice_from_bytes(der, len), label, newline, pem, sizeof(pem));
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL);
+  bool ok = s2_add_key(s, pem, strlen(pem), err, sizeof(err));
+  if (ok) err[0] = '\0';
+  femu_storage_settings_free(s);
+  return err;
+}
+
+static const char *s3_key_text(const char *text) {
+  static char err[256];
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL);
+  bool ok = s2_add_key(s, text, strlen(text), err, sizeof(err));
+  if (ok) err[0] = '\0';
+  femu_storage_settings_free(s);
+  return err;
+}
+
+static bool s3_str_eq(const char *got, const char *want) {
+  if (strcmp(got, want) != 0) fprintf(stderr, "got \"%s\", want \"%s\"\n", got, want);
+  return strcmp(got, want) == 0;
+}
+
+/* The key reader at the edges of DER lengths, INTEGER magnitudes, the PEM framing, the JWK's base64url alphabet and a
+ * service account's email (reference `storage_signature.rs` `SignerKeys`, main.rs `load_signer_keys`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_key_edges(void) {
+  static const char k_not_a_key[] =
+      "a signing key file is not an RSA public or private key in PEM form, a service-account JSON or an RSA JWK";
+  static const char k_bad_json[] = "a signing key JSON is neither a service account nor an RSA JWK";
+  static const char k_short[] = "a signing key is shorter than 2048 bits";
+  static const char k_unsupported[] =
+      "a signing key is not a 2048-bit RSA key with exponent 65537, the only kind femu_cli verifies";
+  s2_make_keys();
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&g_s2_key, n_be);
+  static const uint8_t k_e[] = {0x01U, 0x00U, 0x01U};
+  uint8_t inner[800], der[820];
+  size_t at, total;
+
+  /* `RSA PUBLIC KEY` with the outer length in two, three and four octets. */
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  at += s3_der_int(inner + at, k_e, sizeof(k_e), false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), ""));
+  uint8_t long3[830];
+  long3[0] = 0x30U;
+  long3[1] = 0x83U;
+  long3[2] = 0x00U;
+  long3[3] = (uint8_t)(at >> 8U);
+  long3[4] = (uint8_t)at;
+  memcpy(long3 + 5, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(long3, at + 5U, "RSA PUBLIC KEY", "\n"), ""));
+  uint8_t long4[830];
+  long4[0] = 0x30U;
+  long4[1] = 0x84U;
+  long4[2] = 0x00U;
+  long4[3] = 0x00U;
+  long4[4] = (uint8_t)(at >> 8U);
+  long4[5] = (uint8_t)at;
+  memcpy(long4 + 6, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(long4, at + 6U, "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  /* The same `RSA PRIVATE KEY` (version, n, e), and a PEM whose Base64 runs up to the END line. */
+  uint8_t priv_inner[800], priv[820];
+  static const uint8_t k_version[] = {0x02U, 0x01U, 0x00U};
+  memcpy(priv_inner, k_version, sizeof(k_version));
+  memcpy(priv_inner + sizeof(k_version), inner, at);
+  size_t priv_len = s2_der(priv, 0x30U, priv_inner, sizeof(k_version) + at);
+  CHECK(s3_str_eq(s3_key_from_der(priv, priv_len, "RSA PRIVATE KEY", "\n"), ""));
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", ""), ""));
+
+  /* An exponent of 127 octets (short-form length 0x7F) is read, and is not 65537; a length octet of 0x80 (the
+   * indefinite form) is not DER. */
+  uint8_t big_e[128];
+  memset(big_e, 0, sizeof(big_e));
+  big_e[0] = 0x01U;
+  big_e[126] = 0x01U;
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  at += s3_der_int(inner + at, big_e, 127U, false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_unsupported));
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  inner[at++] = 0x02U;
+  inner[at++] = 0x80U;
+  memcpy(inner + at, big_e, 128U);
+  at += 128U;
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_not_a_key));
+
+  /* A zero modulus, in one octet or two, is not a key; one bit short is short. */
+  static const uint8_t k_zero1[] = {0x30U, 0x06U, 0x02U, 0x01U, 0x00U, 0x02U, 0x01U, 0x03U};
+  static const uint8_t k_zero2[] = {0x30U, 0x07U, 0x02U, 0x02U, 0x00U, 0x00U, 0x02U, 0x01U, 0x03U};
+  CHECK(s3_str_eq(s3_key_from_der(k_zero1, sizeof(k_zero1), "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  CHECK(s3_str_eq(s3_key_from_der(k_zero2, sizeof(k_zero2), "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  uint8_t n2047[FEMU_RSA2048_BYTES];
+  memcpy(n2047, n_be, sizeof(n2047));
+  n2047[0] = 0x40U;
+  at = s3_der_int(inner, n2047, sizeof(n2047), false);
+  at += s3_der_int(inner + at, k_e, sizeof(k_e), false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_short));
+
+  /* JWKs: padding dropped, leading zero octets of the modulus dropped, an all-zero modulus refused, and each byte beside
+   * the base64url alphabet's ranges refused. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  uint8_t padded_n[1U + FEMU_RSA2048_BYTES];
+  padded_n[0] = 0U;
+  memcpy(padded_n + 1, n_be, sizeof(n_be));
+  femu_slice_t n64, n64z;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), &arena, &n64) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(padded_n, sizeof(padded_n)), &arena, &n64z) == FEMU_CRYPTO_OK);
+  static char jwk[1024];
+  static const struct {
+    bool zero_n;
+    const char *e;
+    const char *want;
+  } k_jwks[] = {
+      {false, "AQAB", ""},       {false, "AQAB=", ""},          {true, "AQAB", ""},
+      {false, "AAEAAQ", ""},     {false, "AQA@", k_bad_json},   {false, "AQA[", k_bad_json},
+      {false, "AQA`", k_bad_json}, {false, "AQA{", k_bad_json}, {false, "AQA/", k_bad_json},
+      {false, "AQA:", k_bad_json}, {false, "AQAZ", k_unsupported}, {false, "AQAz", k_unsupported},
+      {false, "AQA9", k_unsupported},
+  };
+  for (size_t i = 0U; i < sizeof(k_jwks) / sizeof(k_jwks[0]); i++) {
+    femu_slice_t n = k_jwks[i].zero_n ? n64z : n64;
+    snprintf(jwk, sizeof(jwk), "{\"kty\":\"RSA\",\"n\":\"%.*s\",\"e\":\"%s\"}", (int)n.len, (const char *)n.ptr,
+             k_jwks[i].e);
+    if (strcmp(s3_key_text(jwk), k_jwks[i].want) != 0) fprintf(stderr, "jwk e=%s\n", k_jwks[i].e);
+    CHECK(s3_str_eq(s3_key_text(jwk), k_jwks[i].want));
+  }
+  CHECK(s3_str_eq(s3_key_text("{\"kty\":\"RSA\",\"n\":\"AA\",\"e\":\"AQAB\"}"), k_bad_json));
+  CHECK(s3_str_eq(s3_key_text("{\"kty\":\"RSA\",\"n\":\"AAAA\",\"e\":\"AQAB\"}"), k_bad_json));
+  /* One byte that is not UTF-8, and a lone `{`. */
+  CHECK(s3_str_eq(s3_key_text("\xff"), "a signing key file is not UTF-8 text"));
+  CHECK(s3_str_eq(s3_key_text("{"), k_bad_json));
+  CHECK(s3_str_eq(s3_key_text(" \t{ "), k_bad_json));
+
+  /* A service account's email: 1 to 256 characters without `/`, CR or LF, or the key registers without it. */
+  static char account[4096];
+  char email[300];
+  static const struct {
+    size_t len;
+    const char *tail;
+    bool kept;
+  } k_emails[] = {{0U, "", false},    {0U, "a", true},    {255U, "a", true}, {256U, "a", false},
+                  {0U, "ab/", false}, {0U, "/ab", false}, {0U, "a/b", false}, {0U, "ab\\r", false},
+                  {0U, "ab\\n", false}};
+  for (size_t i = 0U; i < sizeof(k_emails) / sizeof(k_emails[0]); i++) {
+    snprintf(email, sizeof(email), "%s", s3_repeat(0, 'e', k_emails[i].len, k_emails[i].tail));
+    s2_service_account(&g_s2_key, email, account, sizeof(account));
+    femu_storage_settings_t *s = femu_storage_settings_new();
+    char err[256];
+    CHECK(s != NULL && s2_add_key(s, account, strlen(account), err, sizeof(err)));
+    if (s->keys[0].has_email != k_emails[i].kept) fprintf(stderr, "email %s\n", email);
+    CHECK(s->key_count == 1U && s->keys[0].has_email == k_emails[i].kept);
+    if (k_emails[i].kept) CHECK(s->keys[0].email_len == strlen(email) && strcmp(s->keys[0].email, email) == 0);
+    femu_storage_settings_free(s);
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* --- femu_storage_xml.c at its boundaries (mutation survivors of the first run) --- */
+
+/* The decoded occurrences of `query` as `name:value|...`. */
+static const char *s3_occurrences(const char *query) {
+  static char out[512];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_st_query_t q;
+  CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(query), &arena, &q));
+  size_t at = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < q.count; i++) {
+    at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s:%.*s", i > 0U ? "|" : "", (int)q.names[i].len,
+                           (const char *)q.names[i].ptr, (int)q.values[i].len, (const char *)q.values[i].ptr);
+  }
+  femu_arena_destroy(&arena);
+  return out;
+}
+
+/* `query_occurrences` (reference `storage_xml.rs`): `&` splits, the first `=` divides, `+` is a space, and the escapes
+ * decode only when all are well formed (each edge of the hex digits) and the bytes are UTF-8. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_query_occurrences(void) {
+  static const struct {
+    const char *query, *want;
+  } k_cases[] = {
+      {"a=1&&b", "a:1|b:"},
+      {"ab", "ab:"},
+      {"=v&", ":v"},
+      {"a=b=c", "a:b=c"},
+      {"a+b=c+d", "a b:c d"},
+      {"%30%39%41%46%61%66=%0a", "09AFaf:\n"},
+      {"a=a%41", "a:aA"},
+      {"a=%c3%a9", "a:\xc3\xa9"},
+      {"%2B=%2b", "+:+"},
+      {"a=%ff", "a:%ff"},
+      {"a=%41%", "a:%41%"},
+      {"a=%4", "a:%4"},
+      {"a=%3/", "a:%3/"},
+      {"a=%3:", "a:%3:"},
+      {"a=%3@", "a:%3@"},
+      {"a=%3G", "a:%3G"},
+      {"a=%3`", "a:%3`"},
+      {"a=%3g", "a:%3g"},
+      {"a=%g0", "a:%g0"},
+      {"a=%/0", "a:%/0"},
+      {"a=%:0", "a:%:0"},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *got = s3_occurrences(k_cases[i].query);
+    if (strcmp(got, k_cases[i].want) != 0) fprintf(stderr, "occurrences %s: %s\n", k_cases[i].query, got);
+    CHECK(strcmp(got, k_cases[i].want) == 0);
+  }
+}
+
+static femu_st_signed_url_t s3_signed(const char *query, int64_t now, const char **details) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_st_query_t q;
+  CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(query), &arena, &q));
+  femu_st_signed_url_t got = femu_storage_check_signed_url(&q, now, details);
+  femu_arena_destroy(&arena);
+  return got;
+}
+
+/* `check_signed_url` (reference `storage_xml.rs` 60-140) at the edges of the lifetime, the clock skew, the expiry,
+ * the integer forms Rust's `from_str` reads and the case of the names. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_signed_url_edges(void) {
+  static const char k_date_bad[] = "X-Goog-Date is missing or is not YYYYMMDDTHHMMSSZ.";
+  static const char k_whole[] = "X-Goog-Expires is missing or is not a whole number.";
+  static const char k_range[] = "X-Goog-Expires must be between 1 and 604800 seconds.";
+  static const char k_unix[] = "Expires is missing or is not a Unix time.";
+  const int64_t date = 1704067200; /* 20240101T000000Z */
+  static const struct {
+    const char *query;
+    int64_t now;
+    femu_st_signed_url_t want;
+    const char *details;
+  } k_cases[] = {
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=604800", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=604801", 1704067200, FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=0", 1704067200, FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1", 1704067201, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1", 1704067202, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=%2B5", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=%2B", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=-1", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1/", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1:", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=18446744073709551615", 1704067200,
+       FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=18446744073709551616", 1704067200,
+       FEMU_ST_SIGNED_INVALID, k_whole},
+      /* Fifteen minutes of skew, not one second more. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200 - 900, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200 - 901, FEMU_ST_SIGNED_INVALID,
+       FEMU_STORAGE_SIGNED_DATE_IN_THE_FUTURE},
+      /* A clock at the end of time saturates instead of wrapping. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", INT64_MAX - 899, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", INT64_MAX, FEMU_ST_SIGNED_EXPIRED, ""},
+      /* The date: every digit, the T and the Z. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T00000xZ&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=2024010/T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=2024010:T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101X000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      /* Any case of a name; its last character counts. */
+      {"x-goog-signature=0&x-goog-date=20240101T000000Z&X-GOOG-EXPIRES=60", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-SignaturX=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_ABSENT, ""},
+      /* V2: `Expires` is a signed Unix time, inclusive. */
+      {"Signature=x&Expires=100", 100, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=100", 101, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"Signature=x&Expires=-5", -5, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=%2B5", 5, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=9223372036854775807", INT64_MAX, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=9223372036854775806", INT64_MAX, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"Signature=x&Expires=9223372036854775808", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=-9223372036854775808", INT64_MIN, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=-9223372036854775809", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=-", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"a=1", 0, FEMU_ST_SIGNED_ABSENT, ""},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *details = NULL;
+    femu_st_signed_url_t got = s3_signed(k_cases[i].query, k_cases[i].now, &details);
+    bool ok = got == k_cases[i].want && details != NULL && strcmp(details, k_cases[i].details) == 0;
+    if (!ok) fprintf(stderr, "signed url %s at %lld: %d %s\n", k_cases[i].query, (long long)k_cases[i].now, (int)got, details);
+    CHECK(ok);
+  }
+  (void)date;
+}
+
+/* `v4_signature_missing`, `conflicting_signing_parameter` and `v4_expiry_details` (reference `storage_xml.rs`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_signing_parameters(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  static const struct {
+    const char *query;
+    bool missing, conflicting;
+    const char *expiry; /* "" when it cannot be read */
+  } k_cases[] = {
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host",
+       true, false, "The provided token has expired. Request signature expired at: 2024-01-01T01:00:00+00:00"},
+      {"x-goog-algorithm=a&x-goog-credential=c&x-goog-date=20240101T000000Z&x-goog-expires=-3600&x-goog-signedheaders=h",
+       true, false, "The provided token has expired. Request signature expired at: 2023-12-31T23:00:00+00:00"},
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=0", false, false,
+       "The provided token has expired. Request signature expired at: 2024-01-01T00:00:00+00:00"},
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1&X-Goog-SignedHeaders=h&"
+       "X-Goog-Signature=0",
+       false, false, "The provided token has expired. Request signature expired at: 2024-01-01T00:00:01+00:00"},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=9223372036854775807", false, false, ""},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=-9223372036854775808", false, false, ""},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=x", false, false, ""},
+      {"X-Goog-Expires=60", false, false, ""},
+      {"Expires=1&expires=2", false, true, ""},
+      {"Expires=1&expires=1", false, false, ""},
+      {"x-goog-date=20240101T000000Z&X-Goog-Date=20240101T000001Z&X-Goog-Expires=1", false, true,
+       "The provided token has expired. Request signature expired at: 2024-01-01T00:00:02+00:00"},
+      {"X-Goog-Expires=1&x-goog-expires=2", false, true, ""},
+      {"X-Goog-Expires=1&x-goog-expireS=1&a=1&a=2", false, false, ""},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_st_query_t q;
+    CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(k_cases[i].query), &arena, &q));
+    femu_slice_t expiry = femu_storage_v4_expiry_details(&q, &arena);
+    bool ok = femu_storage_v4_signature_missing(&q) == k_cases[i].missing &&
+              femu_storage_conflicting_signing_parameter(&q) == k_cases[i].conflicting &&
+              femu_slice_eq(expiry, femu_slice_from_cstr(k_cases[i].expiry));
+    if (!ok) fprintf(stderr, "parameters %s: expiry %.*s\n", k_cases[i].query, (int)expiry.len, (const char *)expiry.ptr);
+    CHECK(ok);
+  }
+  /* `host_without_port`: a numeric port goes, anything else stays; an IPv6 literal keeps its brackets. */
+  static const struct {
+    const char *host, *want;
+  } k_hosts[] = {{"h:80", "h"},       {"h:0", "h"},           {"h:9", "h"},          {":80", ""},
+                 {"h:", "h:"},        {"h:x", "h:x"},         {"h:8x", "h:8x"},      {"h:x8", "h:x8"},
+                 {"h:/", "h:/"},      {"h", "h"},             {"[::1]:80", "[::1]"}, {"::1", "::1"},
+                 {"a:b:80", "a:b:80"}, {"[::1]", "[::1]"}};
+  for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
+    femu_slice_t got = femu_storage_host_without_port(femu_slice_from_cstr(k_hosts[i].host));
+    if (!femu_slice_eq(got, femu_slice_from_cstr(k_hosts[i].want))) fprintf(stderr, "host %s\n", k_hosts[i].host);
+    CHECK(femu_slice_eq(got, femu_slice_from_cstr(k_hosts[i].want)));
+  }
+  femu_slice_t esc = femu_storage_xml_escape(femu_slice_from_cstr("a&b<c>d\"'&&<<>>"), &arena);
+  CHECK(femu_slice_eq(esc, femu_slice_from_cstr("a&amp;b&lt;c&gt;d\"'&amp;&amp;&lt;&lt;&gt;&gt;")));
+  femu_arena_destroy(&arena);
+}
+
+typedef struct {
+  const char *name, *value;
+} s3_hdr_t;
+
+static bool s3_header_fn(void *ctx, femu_slice_t lower_name, femu_slice_t *out) {
+  for (const s3_hdr_t *h = (const s3_hdr_t *)ctx; h->name != NULL; h++) {
+    if (femu_slice_eq(lower_name, femu_slice_from_cstr(h->name))) {
+      *out = femu_slice_from_cstr(h->value);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* `verify_v4`'s canonical request (reference `storage_signature.rs` `canonical_request`), read back from a mismatch:
+ * the path re-encoded, every parameter but the signature encoded and sorted by name then value (the last one too), the
+ * signed header names lower-cased at each edge of `A`-`Z`, their values' whitespace collapsed, a missing header empty;
+ * and a query that does not read is a mismatch only when it names the signature. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_v4_canonical(void) {
+  s2_make_keys();
+  static char pem[1024];
+  s2_public_pem(&g_s2_key, pem, sizeof(pem));
+  femu_storage_settings_t *keys = femu_storage_settings_new();
+  char err[256];
+  CHECK(keys != NULL && s2_add_key(keys, pem, strlen(pem), err, sizeof(err)));
+  static const s3_hdr_t k_headers[] = {{"host", "h.test:8080"}, {"x-az", "  a \t b  "}, {"x-@[", "v"},
+                                       {"x-sp", " c"},          {"x-one", "x y"},       {NULL, NULL}};
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_slice_t to_sign, canonical;
+  femu_slice_t get = femu_slice_from_cstr("GET");
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/a%20b/%7e"),
+                               femu_slice_from_cstr("b=2&ab=1&X-Goog-Signature=00&a=2&a=1&X-Goog-SignedHeaders="
+                                                    "HOST%3Bx-AZ%3Bx-%40%5B%3Bx-missing%3B%3Bx-sp%3BX-ONE&"
+                                                    "v=AZaz09-_.~%5B%60%7B%3A%40%2F%20"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  static const char k_want[] =
+      "GET\n/bk/a%20b/~\n"
+      "X-Goog-SignedHeaders=HOST%3Bx-AZ%3Bx-%40%5B%3Bx-missing%3B%3Bx-sp%3BX-ONE&a=1&a=2&ab=1&b=2&"
+      "v=AZaz09-_.~%5B%60%7B%3A%40%2F%20\n"
+      "host:h.test:8080\nx-az:a b\nx-@[:v\nx-missing:\nx-sp:c\nx-one:x y\n\n"
+      "HOST;x-AZ;x-@[;x-missing;;x-sp;X-ONE\nUNSIGNED-PAYLOAD";
+  if (!femu_slice_eq(canonical, femu_slice_from_cstr(k_want))) {
+    fprintf(stderr, "canonical:\n%.*s\n", (int)canonical.len, (const char *)canonical.ptr);
+  }
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr(k_want)));
+  CHECK(to_sign.len > 0U && strncmp((const char *)to_sign.ptr, "GOOG4-RSA-SHA256\n", 17U) == 0);
+  /* Single-character names sort by name before value; a pair already in order stays. */
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr("b=1&a=2&X-Goog-Signature=0"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr("GET\n/bk/o\na=2&b=1\n\n\nUNSIGNED-PAYLOAD")));
+  /* A malformed path escape keeps the path as it came. */
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/%zz"), femu_slice_from_cstr("X-Goog-Signature=0&a=1"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr("GET\n/bk/%zz\na=1\n\n\nUNSIGNED-PAYLOAD")));
+  /* Queries that do not read: a mismatch when any part names the signature (the last one, with or without `=`). */
+  static const struct {
+    const char *query;
+    femu_st_verdict_t want;
+  } k_unreadable[] = {
+      {"a=%zz&X-Goog-Signature=1", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&X-Goog-Signature", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&x-goog-signature=", FEMU_ST_VERDICT_MISMATCH},
+      {"X-Goog-%53ignature=1&a=%zz", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&b=1", FEMU_ST_VERDICT_NOT_V4},
+      {"a=%zz&X-Goog-Signatur", FEMU_ST_VERDICT_NOT_V4},
+      {"a=1", FEMU_ST_VERDICT_NOT_V4},
+  };
+  for (size_t i = 0U; i < sizeof(k_unreadable) / sizeof(k_unreadable[0]); i++) {
+    femu_st_verdict_t got =
+        femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr(k_unreadable[i].query),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical);
+    if (got != k_unreadable[i].want) fprintf(stderr, "unreadable %s: %d\n", k_unreadable[i].query, (int)got);
+    CHECK(got == k_unreadable[i].want);
+  }
+  /* No key: never a V4 verdict. */
+  CHECK(femu_storage_verify_v4(NULL, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr("X-Goog-Signature=0"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_NOT_V4);
+  femu_arena_destroy(&arena);
+  femu_storage_settings_free(keys);
+}
+
+/* --- Delete framing and the bucket spellings over many names --- */
+
+static bool s3_zero_204(void) {
+  bool ok = g_s2.status == 204U && g_s2.body.len == 0U && s2_header_is("content-length", "0");
+  if (!ok) fprintf(stderr, "delete: %u, %zu bytes\n", (unsigned)g_s2.status, g_s2.body.len);
+  return ok;
+}
+
+/* Ports `every_outcome_of_an_object_delete_answers_204_with_a_zero_content_length` (storage_versioning.rs:1236): a
+ * removal, a delete by generation and an archive all answer 204 with `content-length: 0` and no body in strict. The
+ * emulator profile has no versioning in the C port, so only its removal is checked there. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_delete_framing(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    s2_env_t s;
+    s3_open_profile(&s, strict != 0);
+    (void)s3_upload(&s, "plain.txt", "1");
+    /* The emulator profile's 204 carries no explicit length in the C port (the reference adds one in both). */
+    CHECK(s3_call(&s, "DELETE", S3_B "/o/plain.txt", "") == 204U && g_s2.body.len == 0U);
+    CHECK(strict == 0 ? s2_header("content-length") == NULL : s3_zero_204());
+    CHECK(s3_object(&s, "GET", "plain.txt", "", "") == 404U);
+    if (strict != 0) {
+      s3_set_versioning(&s, true);
+      uint64_t first = s3_upload(&s, "o.txt", "1");
+      (void)s3_upload(&s, "o.txt", "22");
+      char target[128];
+      snprintf(target, sizeof(target), S3_B "/o/o.txt?generation=%" PRIu64, first);
+      CHECK(s3_call(&s, "DELETE", target, "") == 204U && s3_zero_204());
+      CHECK(s3_call(&s, "DELETE", S3_B "/o/o.txt", "") == 204U && s3_zero_204());
+      /* Both generations are gone from the live view; the archived one is still listed as a version. */
+      CHECK(s3_object(&s, "GET", "o.txt", "", "") == 404U);
+      CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_names_are(&s, "items", "o.txt"));
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `the_spellings_agree_and_only_declared_buckets_exist` and `the_emulator_profile_never_serves_the_short_spelling`
+ * (storage_versioning.rs:1490, 1507, proptest) over a fixed set of names: in strict both spellings answer alike and
+ * exactly the declared (`storage.buckets`) and default buckets exist; the emulator profile never serves the short one. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_spellings(void) {
+  static const char *const k_names[] = {"abc", "a-1", "zz9-bucket", "q0123456789abcdefghij", "m-m-m"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    for (int declared = 0; declared < 2; declared++) {
+      char long_path[96], short_path[96];
+      snprintf(long_path, sizeof(long_path), "/storage/v1/b/%s", k_names[i]);
+      snprintf(short_path, sizeof(short_path), "/b/%s", k_names[i]);
+      s2_env_t s;
+      s3_open(&s);
+      if (declared != 0) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, k_names[i]);
+      unsigned long_status = s3_call(&s, "GET", long_path, "");
+      char long_body[2048];
+      snprintf(long_body, sizeof(long_body), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+      CHECK(long_status == (declared != 0 ? 200U : 404U));
+      CHECK(s3_call(&s, "GET", short_path, "") == long_status && s3_body_eq(&s, long_body));
+      s2_close(&s);
+
+      s3_open_profile(&s, false);
+      if (declared != 0) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, k_names[i]);
+      CHECK(s3_call(&s, "GET", short_path, "") == 404U);
+      CHECK(s3_call(&s, "PATCH", short_path, "{\"versioning\":{\"enabled\":true}}") == 501U);
+      s2_close(&s);
+    }
+  }
+}
+
+/* --- The public URL's credentials, download tokens, public buckets and the emulator's ACL entry delete --- */
+
+/* Ports `only_a_non_empty_bearer_counts_as_a_credential_on_the_public_url`,
+ * `a_firebase_download_token_url_does_not_need_the_public_bit`,
+ * `a_public_bucket_serves_every_object_to_a_credential_less_read` and
+ * `deleting_an_acl_entry_is_the_official_emulators_501_outside_strict` (storage_permissive_gaps.rs). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_public_credentials(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  static const char *const k_served[] = {"Bearer owner", "Bearer ya29.a0AfH6", "Bearer x"};
+  static const char *const k_refused[] = {"", "Bearer", "Bearer ", "Basic dXNlcjpwdw==", "Firebase abc.def.ghi",
+                                          "bearer x"};
+  for (size_t i = 0U; i < sizeof(k_served) / sizeof(k_served[0]); i++) {
+    s2_hdr_t h[] = {{"Authorization", k_served[i]}};
+    if (s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", h, 1U) != 200U) fprintf(stderr, "served %s\n", k_served[i]);
+    CHECK(g_s2.status == 200U && s2_body_is("hello"));
+  }
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    s2_hdr_t h[] = {{"Authorization", k_refused[i]}};
+    if (s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", h, 1U) != 403U) fprintf(stderr, "refused \"%s\"\n", k_refused[i]);
+    CHECK(g_s2.status == 403U && !s2_body_has("hello"));
+  }
+
+  /* A Firebase download-token URL reads a private object without credentials. */
+  s2_hdr_t text[] = {{"Content-Type", "text/plain"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", "/v0/b/" S3_BUCKET "/o?name=token.txt&uploadType=media", text, 1U, "hello",
+                     5U) == 200U);
+  char token[128];
+  CHECK(s3_str_is(&s, "name", "token.txt"));
+  const femu_json_val_t *t = s3_at(s3_body(&s), "downloadTokens");
+  CHECK(t != NULL && t->kind == FEMU_JSON_STRING && t->u.str_val.len > 0U && t->u.str_val.len < sizeof(token));
+  snprintf(token, sizeof(token), "%.*s", (int)t->u.str_val.len, (const char *)t->u.str_val.ptr);
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" S3_BUCKET "/o/token.txt?alt=media&token=%s", token);
+  static const s2_hdr_t k_none[] = {{"Authorization", NULL}};
+  CHECK(s2_send(&s, "GET", target, k_none, 1U) == 200U && s2_body_is("hello"));
+  /* The public URL still needs the bit (the Firebase API's read is the rules' to decide; these allow everything). */
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "token.txt") == 403U);
+  s2_close(&s);
+
+  /* A public bucket serves every object of its own, and only its own. */
+  s3_open(&s);
+  s2_list(&s, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, S3_BUCKET);
+  (void)s3_upload(&s, "a.txt", "hello");
+  (void)s3_upload_to(&s, "demo-app.firebasestorage.app", "a.txt", "private");
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  CHECK(s3_anonymous_get(&s, "demo-app.firebasestorage.app", "a.txt") == 403U && !s2_body_has("private"));
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "missing.txt") == 404U);
+  s2_close(&s);
+
+  /* The emulator profile: deleting an ACL entry is the official emulator's 501 on both spellings. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_object(&s, "GET", "a.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+}
+
+/* --- The XML API's DELETE and the routes it must not capture --- */
+
+/* Ports `strict_xml_delete_removes_an_object_and_repeats_as_no_such_key`,
+ * `the_emulator_profile_keeps_the_501_for_an_xml_delete` and `strict_unrelated_deletes_and_unknown_routes_keep_their_501_and_their_unframed_headers`
+ * (storage_obs_v41.rs:897-990). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 204U && g_s2.body.len == 0U);
+  CHECK(s2_header_is("content-length", "0") && g_s2.ct == NULL);
+  CHECK(s2_header_is("vary", "Origin") && s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_header("expires") != NULL);
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "", "") == 404U);
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 404U);
+  CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "application/xml; charset=UTF-8") == 0);
+  CHECK(s2_header_is("vary", "Origin") && s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_body_is("<?xml version='1.0' encoding='UTF-8'?><Error><Code>NoSuchKey</Code><Message>The specified key does "
+                   "not exist.</Message><Details>No such object: " S3_BUCKET "/gl/a.txt</Details></Error>"));
+  /* Routes the XML DELETE must not capture keep their 501, unframed; the object survives all of them. */
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  static const struct {
+    const char *method, *path;
+  } k_routes[] = {
+      {"DELETE", "/download/storage/v1/b/" S3_BUCKET "/o/gl%2Fa.txt"},
+      {"DELETE", "/" S3_BUCKET},
+      {"DELETE", "/storage/v1/b/" S3_BUCKET "/o"},
+      {"DELETE", "/upload/storage/v1/b/" S3_BUCKET "/o/x"},
+      {"PATCH", "/upload/storage/v1/b/" S3_BUCKET "/o"},
+      {"PUT", "/storage/v1/b/" S3_BUCKET},
+  };
+  for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
+    unsigned st = s3_call(&s, k_routes[i].method, k_routes[i].path, "");
+    /* Unframed: no `pragma` or `etag`. (The reference also answers `vary: Origin` without an `Origin` header; the C
+     * port adds the official emulator's CORS headers only to a request that has one.) */
+    bool ok = st == 501U && s2_header("pragma") == NULL && s2_header("etag") == NULL && s2_header("vary") == NULL;
+    if (!ok) {
+      fprintf(stderr, "%s %s: %u vary %s\n", k_routes[i].method, k_routes[i].path, st,
+              s2_header("vary") != NULL ? s2_header("vary") : "-");
+    }
+    CHECK(ok);
+  }
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+  /* The official emulator has no XML DELETE route. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "gl%2Fa.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/" S3_BUCKET "/gl/a.txt", "") == 501U);
+  CHECK(s3_object(&s, "GET", "gl%2Fa.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
+}
+
+/* Ports `the_emulator_profile_still_ignores_include_trailing_delimiter` (storage_obs_v41.rs): the emulator profile
+ * answers the parameter, with or without a delimiter, and lists no placeholder for it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_emulator_trailing(void) {
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  static const char *const k_names[] = {"tl%2Fd1%2F", "tl%2Fd1%2Fa.txt", "tl%2Fd2%2Fa.txt", "tl%2Ff.txt"};
+  for (size_t i = 0U; i < 4U; i++) (void)s3_upload(&s, k_names[i], "x");
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  /* Strict lists the placeholder as an item too. */
+  s2_close(&s);
+  s3_open(&s);
+  for (size_t i = 0U; i < 4U; i++) (void)s3_upload(&s, k_names[i], "x");
+  CHECK(s3_call(&s, "GET", S3_B "/o?prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  s2_close(&s);
+}
+
+/* Ports `a_gcs_range_reads_the_selected_noncurrent_spilled_generation` (storage.rs; the spill to disk has no C
+ * counterpart): a range read of a noncurrent generation reads that generation's bytes and names it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_range_generation(void) {
+  s2_env_t s;
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t old = s3_upload(&s, "versions.bin", "old-body");
+  uint64_t current = s3_upload(&s, "versions.bin", "latest-version");
+  char target[160], gen[32];
+  static const s2_hdr_t k_range[] = {{"range", "bytes=1-3"}};
+  snprintf(target, sizeof(target), S3_B "/o/versions.bin?alt=media&generation=%" PRIu64, old);
+  snprintf(gen, sizeof(gen), "%" PRIu64, old);
+  CHECK(s2_send(&s, "GET", target, k_range, 1U) == 206U && s2_body_is("ld-"));
+  CHECK(s2_header_is("x-goog-generation", gen) && s2_header_is("content-range", "bytes 1-3/8"));
+  snprintf(gen, sizeof(gen), "%" PRIu64, current);
+  CHECK(s2_send(&s, "GET", S3_B "/o/versions.bin?alt=media", k_range, 1U) == 206U && s2_body_is("ate"));
+  CHECK(s2_header_is("x-goog-generation", gen) && s2_header_is("content-range", "bytes 1-3/14"));
+  /* A generation the object never had is a 404, ranged or not. */
+  snprintf(target, sizeof(target), S3_B "/o/versions.bin?alt=media&generation=%" PRIu64, current + 1U);
+  CHECK(s2_send(&s, "GET", target, k_range, 1U) == 404U && !s2_body_has("ate"));
+  s2_close(&s);
+}
+
+/* --- Edges the final mutation run found untested --- */
+
+/* A declared MD5 is decoded character by character: every class boundary of the alphabet ('0', '9', 'z', '/') decodes
+ * to the digest it names, and a neighbour just outside a class ('@', '[', '`', '{', ':') is no base64 at all. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_md5_alphabet(void) {
+  static const char k_target[] = "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=h.txt";
+  static const char k_md5[] = "ika/1RGmnmmORh03xz9r3Q=="; /* md5("p149") */
+  s2_env_t s;
+  s3_open(&s);
+  s2_hdr_t good[] = {{"Content-MD5", k_md5}};
+  CHECK(s2_send_body(&s, S2_START, "POST", k_target, good, 1U, "p149", 4U) == 200U);
+  CHECK(s3_str_is(&s, "md5Hash", k_md5));
+  static const char k_outside[] = {'@', '[', '`', '{', ':'};
+  for (size_t i = 0U; i < sizeof(k_outside); i++) {
+    char bad[sizeof(k_md5)], want[128];
+    memcpy(bad, k_md5, sizeof(k_md5));
+    bad[5] = k_outside[i];
+    s2_hdr_t h[] = {{"Content-MD5", bad}};
+    CHECK(s2_send_body(&s, S2_START, "POST", k_target, h, 1U, "p149", 4U) == 400U);
+    snprintf(want, sizeof(want), "Provided value (%s) is not a base64-encoded 128-bit MD5 hash.", bad);
+    CHECK(s3_str_is(&s, "error.message", want));
+  }
+  s2_close(&s);
+}
+
+/* An ACL entity is a known prefix and at least one character after it. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_acl_short_entities(void) {
+  static const char *const k_short[] = {"user-a", "group-g", "domain-d", "project-owners-p", "project-editors-e",
+                                        "project-viewers-v"};
+  for (size_t i = 0U; i < sizeof(k_short) / sizeof(k_short[0]); i++) {
+    s2_env_t s;
+    char body[96];
+    s3_open(&s);
+    (void)s3_upload(&s, "a.txt", "hello");
+    snprintf(body, sizeof(body), "{\"entity\":\"%s\",\"role\":\"READER\"}", k_short[i]);
+    CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", body) == 200U && s3_str_is(&s, "entity", k_short[i]));
+    CHECK(!s3_is_public(&s, "a.txt"));
+    s2_close(&s);
+  }
+}
+
+static bool s3_bucket_flags_are(s2_env_t *s, bool ubla, int versioning) {
+  if (s3_call(s, "GET", S3_B, "") != 200U) return false;
+  const femu_json_val_t *u = s3_at(s3_body(s), "iamConfiguration.uniformBucketLevelAccess.enabled");
+  const femu_json_val_t *v = s3_at(s3_body(s), "versioning.enabled");
+  if (u == NULL || u->kind != FEMU_JSON_BOOL || u->u.bool_val != ubla) return false;
+  if (versioning < 0) return v == NULL;
+  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val == (versioning > 0);
+}
+
+/* A bucket PATCH changes only the settings it names: uniform access and versioning each keep their value across a
+ * patch of the other, and an explicit `false` reads back as `false`. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_keeps(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "x");
+  CHECK(s3_bucket_flags_are(&s, false, -1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 200U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, true, 1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 1));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false}}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 0));
+  CHECK(s3_call(&s, "PATCH", S3_B, "{}") == 200U);
+  CHECK(s3_bucket_flags_are(&s, false, 0));
+  s2_close(&s);
+}
+
+/* A strict listing of more names than the first scan buffer holds (32) keeps every name, in order. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_list_many(void) {
+  s2_env_t s;
+  s3_open(&s);
+  char want[40 * 8] = "";
+  size_t at = 0U;
+  for (unsigned i = 0U; i < 40U; i++) {
+    char name[16];
+    snprintf(name, sizeof(name), "n%02u", i);
+    (void)s3_upload(&s, name, "x");
+    at += (size_t)snprintf(want + at, sizeof(want) - at, "%s%s", i == 0U ? "" : ",", name);
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o", "") == 200U && s3_names_are(&s, "items", want));
+  s2_close(&s);
+}
+
+/* --- femu_storage_versions.c and femu_storage_glob.c, unit by unit (edges the final mutation run found untested) --- */
+
+#include "femu_storage_versions.h"
+
+static bool s3_slice_is(femu_slice_t got, const char *want) {
+  bool ok = got.len == strlen(want) && memcmp(got.ptr, want, got.len) == 0;
+  if (!ok) fprintf(stderr, "got \"%.*s\", want \"%s\"\n", (int)got.len, (const char *)got.ptr, want);
+  return ok;
+}
+
+/* The bucket etag is the base64 of a protobuf varint field 1 holding the metageneration, cut to what `cap` holds. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_etag_units(void) {
+  static const struct {
+    uint64_t mg;
+    const char *etag;
+  } k_cases[] = {{1U, "CAE="},         {127U, "CH8="},      {128U, "CIAB"}, {129U, "CIEB"},
+                 {16383U, "CP9/"}, {16384U, "CICAAQ=="}, {UINT64_MAX, "CP///////////wE="}};
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    char out[32];
+    size_t n = femu_st_bucket_etag(k_cases[i].mg, out, sizeof(out));
+    CHECK(n == strlen(k_cases[i].etag) && strcmp(out, k_cases[i].etag) == 0);
+  }
+  /* A group of four is written only with room for it and the terminator. */
+  char out[16];
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(128U, out, 4U) == 0U && out[0] == '\0');
+  CHECK(femu_st_bucket_etag(128U, out, 5U) == 4U && strcmp(out, "CIAB") == 0);
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(16384U, out, 8U) == 4U && strcmp(out, "CICA") == 0);
+  CHECK(femu_st_bucket_etag(16384U, out, 9U) == 8U && strcmp(out, "CICAAQ==") == 0);
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(1U, out, 1U) == 0U && out[0] == '\0');
+  memset(out, 'X', sizeof(out));
+  CHECK(femu_st_bucket_etag(1U, out, 0U) == 0U && out[0] == 'X');
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_version_key_units(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_slice_t bucket = femu_slice_from_cstr("b"), key, name;
+  uint64_t gen = 0U;
+  /* Round trips, an empty name (the shortest key) and a generation of nines included. */
+  static const char *const k_names[] = {"", "a", "dir/x.txt"};
+  static const uint64_t k_gens[] = {0U, 9U, 99999999999999999ULL, UINT64_MAX};
+  for (size_t i = 0U; i < 3U; i++) {
+    for (size_t j = 0U; j < 4U; j++) {
+      CHECK(femu_st_version_key(bucket, femu_slice_from_cstr(k_names[i]), k_gens[j], &arena, &key));
+      CHECK(femu_st_version_key_split(key, bucket, &name, &gen));
+      CHECK(s3_slice_is(name, k_names[i]) && gen == k_gens[j]);
+      CHECK(!femu_st_version_key_split(femu_slice_from_bytes(key.ptr, key.len - 1U), bucket, &name, &gen));
+    }
+  }
+  /* A digit outside `0`..`9` (`/` and `:` are its neighbours) is no key. */
+  static const char k_bad[] = {'/', ':'};
+  for (size_t i = 0U; i < sizeof(k_bad); i++) {
+    uint8_t raw[40];
+    memcpy(raw, "ver/b/a\0" "00000000000000000001", 28U);
+    raw[27] = k_bad[i];
+    CHECK(!femu_st_version_key_split(femu_slice_from_bytes(raw, 28U), bucket, &name, &gen));
+    raw[27] = '9';
+    CHECK(femu_st_version_key_split(femu_slice_from_bytes(raw, 28U), bucket, &name, &gen) && gen == 9U);
+  }
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_version_cursor_units(void) {
+  femu_st_version_cursor_t c;
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("p:"), &c) && c.prefix && c.name.len == 0U);
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("p:dir/"), &c) && c.prefix && s3_slice_is(c.name, "dir/"));
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:5:"), &c) && !c.prefix && c.generation == 5U &&
+        c.name.len == 0U);
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:+7:a:b"), &c) && c.generation == 7U &&
+        s3_slice_is(c.name, "a:b"));
+  CHECK(femu_st_version_cursor_parse(femu_slice_from_cstr("i:18446744073709551615:n"), &c) &&
+        c.generation == UINT64_MAX);
+  static const char *const k_refused[] = {"",   "p",    "i",    "i:",   "i:5",  "i::n", "i:+:n",
+                                          "i:1/:n", "i:/:n", "i:-1:n", "i:18446744073709551616:n", "x:1:n", "i:99999999999999999999:n"};
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    CHECK(!femu_st_version_cursor_parse(femu_slice_from_cstr(k_refused[i]), &c));
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_conf_units(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_st_bucket_conf_t conf;
+  femu_slice_t out;
+  /* Only a positive stored metageneration is taken. */
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":0}"), &arena, &conf) &&
+        conf.metageneration == 1U);
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":-1}"), &arena, &conf) &&
+        conf.metageneration == 1U);
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":2}"), &arena, &conf) &&
+        conf.metageneration == 2U);
+  /* Settings never named are left out; an explicit `false` is written and makes the bucket known. */
+  femu_st_bucket_conf_init(&conf);
+  CHECK(!femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) && s3_slice_is(out, "{\"metageneration\":1,\"labels\":{}}"));
+  conf.versioning = 0;
+  CHECK(femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"versioning\":false,\"labels\":{}}"));
+  conf.versioning = -1;
+  conf.uniform_access = 0;
+  CHECK(femu_st_bucket_conf_known(&conf));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"uniformAccess\":false,\"labels\":{}}"));
+  /* Labels stay sorted past the first block of eight; an empty key or value is a label too; removal closes the gap. */
+  femu_st_bucket_conf_init(&conf);
+  static const char *const k_keys[] = {"k5", "k1", "k9", "k3", "k7", "k2", "k8", "k4", "k6", "k0"};
+  for (size_t i = 0U; i < 10U; i++) {
+    CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr(k_keys[i]), femu_slice_from_cstr(k_keys[i]), false,
+                                    &arena));
+  }
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr(""), femu_slice_from_cstr(""), false, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("k4"), femu_slice_from_cstr(""), false, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("k5"), femu_slice_from_cstr(""), true, &arena));
+  CHECK(femu_st_bucket_conf_label(&conf, femu_slice_from_cstr("zz"), femu_slice_from_cstr(""), true, &arena));
+  CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) &&
+        s3_slice_is(out, "{\"metageneration\":1,\"labels\":{\"\":\"\",\"k0\":\"k0\",\"k1\":\"k1\",\"k2\":\"k2\",\"k3\":"
+                         "\"k3\",\"k4\":\"\",\"k6\":\"k6\",\"k7\":\"k7\",\"k8\":\"k8\",\"k9\":\"k9\"}}"));
+  femu_arena_destroy(&arena);
+}
+
+static bool s3_fields_is(const char *json, const char *spec, const char *want) {
+  femu_arena_t arena;
+  femu_slice_t out;
+  CHECK(femu_arena_init(&arena, 16384U));
+  bool ok = femu_st_fields_project(femu_slice_from_cstr(json), femu_slice_from_cstr(spec), &arena, &out) &&
+            s3_slice_is(out, want);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_fields_units(void) {
+  /* More than four names (the mask grows); a blank part selects nothing; a stray `)` closes nothing. */
+  CHECK(s3_fields_is("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6}", "a,b,c,d,e", "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5}"));
+  CHECK(s3_fields_is("{\" \":1,\"a\":2}", "a, ", "{\"a\":2}"));
+  CHECK(s3_fields_is("{\"a)\":1,\"b\":2,\"c\":3}", "a),b", "{\"a)\":1,\"b\":2}"));
+  /* `name()` selects no member of it, not one named `)`. */
+  CHECK(s3_fields_is("{\"a\":{\")\":1,\"x\":2},\"b\":3}", "a()", "{\"a\":{}}"));
+  CHECK(s3_fields_is("{\"a\":{\"x\":1,\"y\":2},\"b\":3}", "a(x)", "{\"a\":{\"x\":1}}"));
+}
+
+/* Glob edges: an escaped range end, characters that differ only in their last continuation byte, and a range whose
+ * end is a three-byte character with the lead byte's bit 3 set. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_glob_units(void) {
+  CHECK(s3_refused("[a-\\b]", NULL));
+  CHECK(s3_glob("[a-\\b]", "b") && s3_glob("[a-\\b]", "a") && !s3_glob("[a-\\b]", "c"));
+  CHECK(!s3_glob("\xe3\x82\xa2", "\xe3\x82\xa4"));             /* ア, イ */
+  CHECK(!s3_glob("\xc3\xa9", "\xc3\xa8"));                     /* é, è */
+  CHECK(!s3_glob("\xf0\x9f\x8c\xb8", "\xf0\x9f\x8c\xba"));     /* 🌸, 🌺 */
+  CHECK(s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "\xe3\x82\xa2")); /* [ぁ-語] holds ア */
+  CHECK(!s3_glob("[\xe3\x81\x81-\xe8\xaa\x9e]", "a"));
+  CHECK(s3_glob("[a-\xd0\xa8]", "b") && !s3_glob("[a-\xd0\xa8]", "\xd1\x89")); /* [a-Ш] holds b, not щ */
+  /* The message buffer: untouched with no room, emptied with room for the terminator only. */
+  char msg[4] = {'X', 'X', 'X', 'X'};
+  CHECK(!femu_st_glob_refusal(femu_slice_from_cstr("a"), msg, 0U) && msg[0] == 'X');
+  CHECK(!femu_st_glob_refusal(femu_slice_from_cstr("a"), msg, 1U) && msg[0] == '\0');
+}

@@ -1,0 +1,8 @@
+Versions	Prefix	Delimiter	Trailing	Glob	Start	End	Page
+off	none	none	off	none	none	none	1000
+on	none	none	off	none	none	none	1000
+off	none	slash	on	none	none	none	1
+on	none	slash	on	all	none	none	1
+off	dir	slash	on	dirall	none	none	2
+on	none	none	off	dirstar	b.txt	z.txt	1
+off	none	slash	off	txt	dir/c.txt	dir2/	3
