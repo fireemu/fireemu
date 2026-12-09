@@ -4707,6 +4707,7 @@ static bool se_fb_patch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!se_load(c, bucket, name, &existing, &found)) return se_oom(c);
   if (!found) return se_fb_denied(c, FEMU_CEL_METHOD_UPDATE);
   patched = existing;
+  // tmt:ignore[comparison-boundary] defensive copy: se_apply_patch reallocates the map before any write, and a stored map never holds the token key it removes in place
   if (existing.custom_count > 0U) {
     patched.custom = NULL;
     patched.custom_count = 0U;
