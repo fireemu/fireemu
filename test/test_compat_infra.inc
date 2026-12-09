@@ -923,7 +923,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   memset(&qp, 0, sizeof(qp));
 
   /* Auth: every entry of the table declines and leaves the reply untouched. */
-  CHECK(femu_auth_extra_route_count() == 3U);
+  CHECK(femu_auth_extra_route_count() == 4U);
   for (size_t i = 0U; i < femu_auth_extra_route_count(); i++) {
     uint16_t st = 999U;
     const char *reason = "untouched", *ct = "untouched";

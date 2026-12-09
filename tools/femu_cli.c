@@ -18,6 +18,7 @@
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_profile.h"
+#include "femu_ps_diff.h"
 #include "femu_re2.h"
 #include "femu_server.h"
 #include "femu_services.h"
@@ -104,6 +105,8 @@ static int cmd_diff_pb_order(void) {
   femu_arena_destroy(&arena);
   return 0;
 }
+
+#include "femu_cli_rtdb.inc"
 
 static int cmd_diff_path(void) {
   char *line = NULL;
@@ -1392,8 +1395,14 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "up") == 0) {
     return cmd_up(argc, argv);
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-pubsub") == 0) {
+    return femu_ps_diff_main(stdin, stdout);
+  }
   if (argc >= 2 && strcmp(argv[1], "diff-pb-order") == 0) {
     return cmd_diff_pb_order();
+  }
+  if (argc >= 2 && strcmp(argv[1], "diff-rtdb") == 0) {
+    return cmd_diff_rtdb();
   }
   if (argc >= 2 && strcmp(argv[1], "diff-path") == 0) {
     return cmd_diff_path();
