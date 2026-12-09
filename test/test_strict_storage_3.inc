@@ -702,7 +702,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_copy(void) {
 }
 
 /* Ports `patching_a_generation_changes_that_generation_and_never_the_live_object` (storage_versioning.rs:604) and
- * `patching_an_unknown_generation_is_not_found_in_strict_...` (656). */
+ * `patching_an_unknown_generation_is_not_found_in_strict_and_patches_the_live_object_in_the_emulator` (656). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_patch(void) {
   s2_env_t s;
   char q[64], want[64];
@@ -1060,7 +1060,7 @@ static const char *const k_s3_trailing[] = {"tl/d1/", "tl/d1/a.txt", "tl/d2/a.tx
 static const char *const k_s3_paging[] = {"pg/a", "pg/b", "pg/c", "pg/d", "pg/e"};
 
 /* Ports `strict_include_trailing_delimiter_lists_the_placeholder_as_item_and_prefix` (storage_obs_v41.rs:279),
- * `strict_pages_count_the_placeholder_and_its_prefix_once` (324), `the_emulator_profile_still_ignores_...` (355) and
+ * `strict_pages_count_the_placeholder_and_its_prefix_once` (324), `the_emulator_profile_still_ignores_include_trailing_delimiter` (355; the no-delimiter case is in emulator_trailing) and
  * `strict_include_trailing_delimiter_works_with_a_match_glob` (997). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_trailing_delimiter(void) {
   s2_env_t s;
@@ -2956,8 +2956,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_public_credentials(void) {
 
 /* --- The XML API's DELETE and the routes it must not capture --- */
 
-/* Ports `strict_xml_delete_removes_an_object_and_repeats_as_no_such_key`, `the_emulator_profile_keeps_the_501_for_an_
- * xml_delete` and `strict_unrelated_deletes_and_unknown_routes_keep_their_501_and_their_unframed_headers`
+/* Ports `strict_xml_delete_removes_an_object_and_repeats_as_no_such_key`,
+ * `the_emulator_profile_keeps_the_501_for_an_xml_delete` and `strict_unrelated_deletes_and_unknown_routes_keep_their_501_and_their_unframed_headers`
  * (storage_obs_v41.rs:897-990). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
   s2_env_t s;
