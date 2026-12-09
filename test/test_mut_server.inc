@@ -20,7 +20,8 @@
   X(test_mut_server_held_writes) \
   X(test_mut_server_fn_origin_join) \
   X(test_mut_server_fn_timeout_log) \
-  X(test_mut_server_last_header_fields)
+  X(test_mut_server_last_header_fields) \
+  X(test_mut_server_fn_startup_admission)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1018,4 +1019,79 @@ static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
     }
   }
   femu_server_destroy(&srv);
+}
+
+/* --- `femu_server_pump_reentrant_once`: admission while the worker starts --- */
+
+/* A runner that, before its hello, sends `GET /` to the data, Functions and (when `ports.json` names it) Storage
+ * ports, and names one function per port after whether an answer came within 400 ms: `fsyes`, `fsno`, `stna` (no
+ * port to try), ... */
+static const char kMsProbeRunner[] =
+    "import { readFileSync, existsSync } from 'node:fs';\n"
+    "import net from 'node:net';\n"
+    "const probe = (port) => new Promise((resolve) => {\n"
+    "  if (!port) { resolve('na'); return; }\n"
+    "  const s = net.connect(port, '127.0.0.1');\n"
+    "  let got = '';\n"
+    "  let done = false;\n"
+    "  const fin = (v) => { if (!done) { done = true; s.destroy(); resolve(v); } };\n"
+    "  s.on('connect', () => s.write('GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n'));\n"
+    "  s.on('data', (d) => { got += d; if (got.includes('\\r\\n\\r\\n')) fin('yes'); });\n"
+    "  s.on('error', () => fin('err'));\n"
+    "  setTimeout(() => fin('no'), 400);\n"
+    "});\n"
+    "const port = (v) => Number(String(v || '').split(':').pop()) || 0;\n"
+    "const st = existsSync('ports.json') ? JSON.parse(readFileSync('ports.json', 'utf8')).storage : 0;\n"
+    "const [a, b, c] = await Promise.all([probe(port(process.env.FIRESTORE_EMULATOR_HOST)),\n"
+    "  probe(port(process.env.FIREEMU_FUNCTIONS_HOST)), probe(st)]);\n"
+    "const fn = (n) => ({ name: n, region: 'us-central1', generation: 2, trigger: { type: 'http', callable: false } });\n"
+    "const j = JSON.stringify({ type: 'hello', runner: 'node', httpPort: 9,\n"
+    "  manifest: { functions: [fn('fs' + a), fn('fn' + b), fn('st' + c)] }, appCheck: { instrumentation: 'ok' } });\n"
+    "process.stdout.write(Buffer.byteLength(j) + '\\n' + j);\n"
+    "process.stdin.on('end', () => process.exit(0));\n"
+    "process.stdin.resume();\n";
+
+static void ms_fn_keys(femu_server_t *srv, const char *project, const char *want) {
+  static uint8_t resp[8192];
+  char path[128];
+  snprintf(path, sizeof(path), "/%s/us-central1/missing", project);
+  const char *r = ao_send(srv, srv->bound_functions_port, "GET", path, "", "", resp, sizeof(resp));
+  CHECK(strncmp(r, "HTTP/1.1 404 Not Found\r\n", 24U) == 0);
+  const char *keys = strstr(m7_http_body(resp), "valid functions are: ");
+  CHECK(keys != NULL && strcmp(keys + 21, want) == 0);
+}
+
+/* While the first worker starts, the data and Functions ports admit nobody (their clients wait in the backlog);
+ * while a worker restarts after `/reset`, every data port (Storage included) is served. */
+static FEMU_TEST_NOINLINE void test_mut_server_fn_startup_admission(void) {
+  ms_fake_fn_t f;
+  ms_fake_fn_setup_with(&f, kMsProbeRunner, "{}", false);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-fk";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  cfg.functions_dir = f.dir;
+  cfg.functions_runner_script = f.runner;
+  cfg.storage_port_enabled = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  /* The probes were left in the listeners' backlogs: no connection was taken during startup. */
+  CHECK(ms_active_conns(&srv) == 0U);
+  ms_fn_keys(&srv, "demo-fk", "us-central1-fsno, us-central1-fnno, us-central1-stna");
+
+  char ports[64];
+  snprintf(ports, sizeof(ports), "{\"storage\":%u}", (unsigned)srv.bound_storage_port);
+  m7_write_text_file(f.dir, "ports.json", ports);
+  static uint8_t resp[8192];
+  static const char kReset[] = "POST /reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  size_t got = loopback_exchange_eof(&srv, srv.bound_http_port, (const uint8_t *)kReset, sizeof(kReset) - 1U, resp,
+                                     sizeof(resp));
+  CHECK(got > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  ms_fn_keys(&srv, "demo-fk", "us-central1-fsyes, us-central1-fnyes, us-central1-styes");
+  femu_server_destroy(&srv);
+  char p[384];
+  snprintf(p, sizeof(p), "%s/ports.json", f.dir);
+  (void)unlink(p);
+  ms_fake_fn_cleanup(&f);
 }
