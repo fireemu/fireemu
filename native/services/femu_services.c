@@ -3606,6 +3606,26 @@ static void collect_query_eq_constraints(const femu_query_filter_t *f,
     }
     return;
   }
+  if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_IN) {
+    /* An `in` makes its field one of the candidates (reference `rules.rs` `abstract_resource`, `RulesValue::OneOf`),
+     * and a comparison with them is decided only when every candidate answers the same (`eval.rs` `unanimous`). The
+     * proof here holds a field to one value, so only a list of one value (or of that value repeated) constrains it,
+     * as its equality does; any other list leaves the field undetermined. A `__name__` `in` names no exact document. */
+    if (f->value.kind != FEMU_VAL_ARRAY || f->value.u.array_val.count == 0U ||
+        femu_slice_eq(f->field_path, femu_slice_from_cstr("__name__"))) {
+      return;
+    }
+    const femu_value_t *items = f->value.u.array_val.items;
+    for (size_t i = 1U; i < f->value.u.array_val.count; i++) {
+      bool same = fs_values_query_eq_checked(&items[0], &items[i], arena, &plan->oom);
+      if (plan->oom || !same) return;
+    }
+    femu_query_filter_t eq = *f;
+    eq.fop = FEMU_QOP_EQUAL;
+    eq.value = items[0];
+    collect_query_eq_constraints(&eq, arena, plan);
+    return;
+  }
   if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_EQUAL) {
     if (femu_slice_eq(f->field_path, femu_slice_from_cstr("__name__"))) {
       if ((f->value.kind == FEMU_VAL_REFERENCE || f->value.kind == FEMU_VAL_STRING) &&

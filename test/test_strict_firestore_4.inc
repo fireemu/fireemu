@@ -20,7 +20,8 @@
   X(test_strict_firestore_4_update_mask_path_bytes) \
   X(test_strict_firestore_4_batch_write_texts) \
   X(test_strict_firestore_4_index_link_shapes) \
-  X(test_strict_firestore_4_index_canonical_filters)
+  X(test_strict_firestore_4_index_canonical_filters) \
+  X(test_strict_firestore_4_rules_query_in)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2749,4 +2750,74 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_filters(v
   CHECK(femu_fs_index_same_with_implied_name(sf4_index(&a, "qvec C n:asc,emb:vector3"), sf4_index(&a, "qvec C n:asc,emb:vector3")));
   CHECK(!femu_fs_index_same_with_implied_name(sf4_index(&a, "qvec C n:asc,emb:vector3"), sf4_index(&a, "qvec C n:asc,emb:vector2")));
   femu_arena_destroy(&a);
+}
+
+/* --- Rules query proofs: an `in` filter --- */
+
+/* runQuery on collection `col` with `where` (a JSON filter) as `bearer`. */
+static uint16_t sf4_query(sf_ctx_t *c, const char *bearer, const char *col, const char *where) {
+  char body[1024];
+  snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"where\":%s}}", col, where);
+  femu_slice_t rb;
+  return fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":runQuery", "", bearer, body, &rb);
+}
+
+static const char *sf4_in(char *out, size_t cap, const char *field, const char *values) {
+  snprintf(out, cap, "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"%s\"},\"op\":\"IN\",\"value\":{\"arrayValue\":{\"values\":[%s]}}}}",
+           field, values);
+  return out;
+}
+
+/* Reference adapter-grpc `rules.rs` `abstract_resource` (1965-1977): an `in` filter makes its field one of the
+ * candidates (`RulesValue::OneOf`), and core-rules `eval.rs` (4859-4868, `unanimous`) decides a comparison with it only
+ * when every candidate answers the same. So `owner in [uid]` (fs-rules `query/constraints#owner-in-own`) and `public in
+ * [true]` (`#public-in`) are proven like the equality, as is a list repeating the one value; a list holding another
+ * value, an empty one or a different value is not proven and the query is refused. A `__name__` `in` is not taken for
+ * an exact document. Both profiles plan the proof the same way. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_set_rules(&c.svc,
+                                  femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                       "/databases/{db}/documents { "
+                                                       "match /q/{d} { allow list: if request.auth != null && "
+                                                       "resource.data.owner == request.auth.uid; } "
+                                                       "match /qp/{d} { allow list: if resource.data.public == true; } "
+                                                       "match /qn/{d} { allow list: if resource.data.n is int; } "
+                                                       "match /qd/{d} { allow list: if resource.data.owner == 'a' || "
+                                                       "resource.data.owner == 'b'; } } }"),
+                                  NULL, NULL) == FEMU_CEL_OK);
+    const char *alice = sf_user(&c, "alice");
+    char f[512];
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"alice\"}")) == 200U);
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"alice\"},{\"stringValue\":\"alice\"}")) == 200U);
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"bob\"}")) == 403U);
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"alice\"},{\"stringValue\":\"bob\"}")) == 403U);
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"bob\"},{\"stringValue\":\"alice\"}")) == 403U);
+    CHECK(sf4_query(&c, NULL, "q", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"alice\"}")) == 403U);
+    CHECK(sf4_query(&c, alice, "q", sf4_in(f, sizeof(f), "other", "{\"stringValue\":\"alice\"}")) == 403U);
+    CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":true}")) == 200U);
+    CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":false}")) == 403U);
+    CHECK(sf4_query(&c, NULL, "qp", sf4_in(f, sizeof(f), "public", "{\"booleanValue\":true},{\"booleanValue\":false}")) == 403U);
+    /* Every candidate satisfying a different disjunct proves nothing: each comparison is undetermined. */
+    CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"},{\"stringValue\":\"b\"}")) == 403U);
+    CHECK(sf4_query(&c, NULL, "qd", sf4_in(f, sizeof(f), "owner", "{\"stringValue\":\"a\"}")) == 200U);
+    /* A query number cannot establish its Rules type, as with an equality. */
+    CHECK(sf4_query(&c, NULL, "qn", sf4_in(f, sizeof(f), "n", "{\"integerValue\":\"1\"}")) == 403U);
+    /* An `in` agreeing with an equality on the same field is the same constraint. A disagreeing one (a query matching
+     * nothing) is left unproven, the side that refuses. */
+    char both[1200];
+    snprintf(both, sizeof(both),
+             "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[%s,{\"fieldFilter\":{\"field\":{\"fieldPath\":\"public\"},"
+             "\"op\":\"EQUAL\",\"value\":{\"booleanValue\":true}}}]}}",
+             sf4_in(f, sizeof(f), "public", "{\"booleanValue\":true}"));
+    CHECK(sf4_query(&c, NULL, "qp", both) == 200U);
+    snprintf(both, sizeof(both),
+             "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[%s,{\"fieldFilter\":{\"field\":{\"fieldPath\":\"public\"},"
+             "\"op\":\"EQUAL\",\"value\":{\"booleanValue\":true}}}]}}",
+             sf4_in(f, sizeof(f), "public", "{\"booleanValue\":false}"));
+    CHECK(sf4_query(&c, NULL, "qp", both) == 403U);
+    sf_close(&c);
+  }
 }
