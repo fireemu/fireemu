@@ -984,6 +984,16 @@ static FEMU_TEST_NOINLINE void test_wiring_1_capability_published(void) {
       s3_send(&srv, port, "GET", k_list, w1_basic(&arena, first), NULL, 0U, resp, sizeof(resp));
       CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
     }
+    /* The control API never says it, with or without the control token. */
+    static const char *const k_control[] = {"/v1/sessions/default", "/v1/sessions", "/v1/capabilities", "/v1/rules", "/v1/nothing-here"};
+    char control_auth[128];
+    s3_bearer(&srv, control_auth);
+    for (size_t r = 0U; r < sizeof(k_control) / sizeof(k_control[0]); r++) {
+      s3_ctl(&srv, "GET", k_control[r], control_auth, NULL, resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 ") == resp && strstr(resp, srv.storage_capability) == NULL && strstr(resp, "fireemu:") == NULL);
+      s3_ctl(&srv, "GET", k_control[r], w1_basic(&arena, srv.storage_capability), NULL, resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 ") == resp && strstr(resp, srv.storage_capability) == NULL);
+    }
     /* The control token is not the capability. */
     s3_send(&srv, port, "GET", k_list, w1_basic(&arena, srv.control_token), NULL, 0U, resp, sizeof(resp));
     CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
