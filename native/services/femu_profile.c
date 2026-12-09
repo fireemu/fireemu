@@ -195,6 +195,9 @@ static const char *const k_devdef_names[FEMU_DEVDEF_COUNT] = {
  * `productionExact`, the `appCheck` block's own rule, or the profile's default. */
 static const char *devdef_source(const femu_profile_t *p, femu_devdef_key_t key) {
   if ((p->explicit_keys & (1U << (unsigned)key)) != 0U) return "explicit";
+  if (key == FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION && p->pubsub_dead_letter_from_project_numbers) {
+    return "derived from pubsub.projectNumbers";
+  }
   if (p->production_exact) return "productionExact";
   if (key == FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS && p->appcheck_block) return "derived from the appCheck block";
   return "default";

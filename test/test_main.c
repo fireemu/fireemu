@@ -25241,6 +25241,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_ps_2.inc"
 #include "test_rtdb_1.inc"
 #include "test_rtdb_2.inc"
+#include "test_infra_s3.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
@@ -25396,7 +25397,8 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_PS_1(X) \
   FEMU_TEST_SUITES_PS_2(X) \
   FEMU_TEST_SUITES_RTDB_1(X) \
-  FEMU_TEST_SUITES_RTDB_2(X)
+  FEMU_TEST_SUITES_RTDB_2(X) \
+  FEMU_TEST_SUITES_INFRA_S3(X)
 
 typedef struct {
   const char *name;

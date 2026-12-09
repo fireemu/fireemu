@@ -44,6 +44,9 @@ typedef struct {
   bool enabled;
   uint16_t port;                      /* `0` = OS-assigned */
   const struct femu_product_ops *ops; /* what the port serves (`femu_product_port.h`) */
+  /* The `ready.json` `environment` variable that carries the port's `127.0.0.1:<port>` (`NULL` = none). Only
+   * `[A-Z0-9_]` names are written. */
+  const char *ready_env;
 } femu_server_product_port_t;
 
 typedef struct {
@@ -72,6 +75,9 @@ typedef struct {
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
   uint32_t h2_max_concurrent_streams;
   femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  /* `projects.requireDemoPrefix` set to false: `POST /v1/sessions` takes a project without the `demo-` prefix.
+   * The default (false) keeps the reference's default of requiring it. */
+  bool sessions_allow_non_demo_projects;
 } femu_server_config_t;
 
 typedef struct {
@@ -251,6 +257,9 @@ typedef struct {
   const struct femu_product_ops *product_ops[FEMU_SERVER_MAX_PRODUCT_PORTS];
   void *product_ctx[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
+  /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
+  struct femu_session_registry *sessions;
+  bool sessions_allow_non_demo_projects;
 
   /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
    * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s), and under the

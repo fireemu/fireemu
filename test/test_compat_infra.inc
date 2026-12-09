@@ -537,10 +537,11 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
  * a known key is named once. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
  * with spaces, and the smallest documents. */
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
-  static const char *const k_sections[] = {"limits", "network", "projects", "events", "eventarc", "pubsub",
-                                           "database", "hosting", "scheduler", "remoteConfig", "trace"};
-  static const char *const k_known[] = {"catalog", "allowedHosts", "requireDemoPrefix", "delivery", "authentication",
-                                        "projectNumbers", "defaultAccess", "cacheControl", "overlap", "updateUser",
+  /* `projects`, `pubsub` and `database` are read now (test_infra_s3.inc). */
+  static const char *const k_sections[] = {"limits", "network", "events", "eventarc",
+                                           "hosting", "scheduler", "remoteConfig", "trace"};
+  static const char *const k_known[] = {"catalog", "allowedHosts", "delivery", "authentication",
+                                        "cacheControl", "overlap", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
     femu_config_t cfg;
@@ -940,8 +941,9 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   /* Server tables. */
   static const femu_server_table_t k_tables[] = {FEMU_SERVER_TABLE_CONTROL_HTTP1, FEMU_SERVER_TABLE_DATA_HTTP1};
   for (size_t t = 0U; t < 2U; t++) {
-    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c). */
-    CHECK(femu_server_http1_route_count(k_tables[t]) == (t == 0U ? 1U : 2U));
+    /* The data table also carries the Firestore Admin API (femu_firestore_admin.c), the control table the session
+     * registry (femu_control_sessions.c). */
+    CHECK(femu_server_http1_route_count(k_tables[t]) == 2U);
     for (size_t i = 0U; i < femu_server_http1_route_count(k_tables[t]); i++) {
       femu_server_route_reply_t reply;
       memset(&reply, 0, sizeof(reply));

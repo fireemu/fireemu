@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "femu_profile.h"
 #include "femu_firestore_admin.h"
@@ -19,6 +20,9 @@
  *   database. A named entry's rules are reported through `note` (this build holds one Firestore ruleset).
  * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
  *   `"default"`, else the first one).
+ * - `emulators.database` and `emulators.pubsub` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
+ *   naming one enables the product, `port` sets its port. `host` must be a string and is not applied (every port
+ *   of this build listens on loopback). The other entries of `emulators` are reported through `note`.
  * - Every other top-level key is reported through `note` and ignored.
  *
  * Paths are joined to `base_dir` (the directory holding the file, `.` when it has none), as the reference joins
@@ -43,6 +47,10 @@ typedef struct {
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
+  /* `emulators.database` / `emulators.pubsub`: the entry is present, and whether it carries a `port`. */
+  bool has_database, has_database_port;
+  bool has_pubsub, has_pubsub_port;
+  uint16_t database_port, pubsub_port;
 } femu_firebase_json_t;
 
 /* Receives one note, without a prefix. */

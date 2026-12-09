@@ -88,6 +88,9 @@ schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
+# 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。
+schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 
 # Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"
