@@ -58,7 +58,31 @@ typedef struct {
   size_t content_length;
   bool is_chunked;
   size_t framed_total_len;
+
+  /* Streaming (reference `http.rs` `forward_stream_body`): with a policy, once the head has arrived every byte is
+   * relayed as it comes (`relayed_len` of `resp_buf` so far) instead of when the answer is complete. `body_seen` counts
+   * the body's data bytes against `stream_limit`; a chunked body is scanned from `chunk_scan_off` (relative to
+   * `header_end`), where its whole chunks so far end. */
+  uint8_t stream_policy;
+  bool streaming;
+  size_t relayed_len;
+  size_t stream_limit;
+  size_t chunk_scan_off;
+  size_t chunk_decoded;
 } femu_fn_http_proxy_t;
+
+/* `femu_fn_http_proxy_t.stream_policy` (reference `StreamResponsePolicy`). */
+#define RT_STREAM_NONE 0U
+/* A v2 callable called with exactly `Accept: text/event-stream`: every answer streams, under the 10 MiB limit, and a
+ * non-identity `Content-Encoding` is refused. */
+#define RT_STREAM_CALLABLE 1U
+/* A v2 HTTP function whose caller accepts `text/event-stream`: every answer streams; an answer that is an event stream
+ * has the callable's rules, any other keeps the buffered response limit and its encoding. */
+#define RT_STREAM_PROGRESSIVE_SSE 2U
+
+/* Production's limit on a streamed response of a second-generation function (reference
+ * `MAX_STREAMING_FUNCTION_RESPONSE_BYTES`). */
+#define RT_MAX_STREAMED_RESPONSE_BYTES (10U * 1024U * 1024U)
 
 struct femu_fn_runtime {
   femu_server_t *srv;
@@ -1128,17 +1152,31 @@ static bool rt_hdr_ieq(femu_slice_t s, const char *lit) {
   return true;
 }
 
+/* How much of a chunked body has arrived, for a body forwarded while it streams: `complete_wire` bytes hold
+ * `complete_decoded` data bytes in whole chunks, and the chunk after them has `partial_data` of its data bytes so far. */
+typedef struct {
+  size_t complete_wire;
+  size_t complete_decoded;
+  size_t partial_data;
+} rt_chunk_progress_t;
+
 /* RFC 9112 §7.1 chunked body validator and optional decoder:
- *   0 = valid prefix so far, need more bytes
+ *   0 = valid prefix so far, need more bytes (`progress_opt` set if non-NULL)
  *   1 = complete valid chunked body (`*out_wire_consumed` set; `decoded_opt` populated if non-NULL)
  *  -1 = malformed chunked encoding */
 static int rt_parse_chunked_body(const uint8_t *body,
                                  size_t body_len,
                                  fn_dynbuf_t *decoded_opt,
-                                 size_t *out_wire_consumed) {
+                                 size_t *out_wire_consumed,
+                                 rt_chunk_progress_t *progress_opt) {
   size_t pos = 0U;
   size_t total_decoded = 0U;
+  if (progress_opt != NULL) memset(progress_opt, 0, sizeof(*progress_opt));
   for (;;) {
+    if (progress_opt != NULL) {
+      progress_opt->complete_wire = pos;
+      progress_opt->complete_decoded = total_decoded;
+    }
     size_t line_end = pos;
     bool found_crlf = false;
     while (line_end < body_len) {
@@ -1179,7 +1217,10 @@ static int rt_parse_chunked_body(const uint8_t *body,
     pos = line_end + 2U;
     if (chunk_sz > 0U) {
       if (total_decoded + chunk_sz > FEMU_FN_MAX_RESPONSE_BYTES) return -1;
-      if (body_len - pos < chunk_sz + 2U) return 0;
+      if (body_len - pos < chunk_sz + 2U) {
+        if (progress_opt != NULL) progress_opt->partial_data = body_len - pos < chunk_sz ? body_len - pos : chunk_sz;
+        return 0;
+      }
       if (body[pos + chunk_sz] != '\r' || body[pos + chunk_sz + 1U] != '\n') return -1;
       if (decoded_opt) {
         fn_db_append(decoded_opt, (const char *)(body + pos), chunk_sz);
@@ -1314,7 +1355,9 @@ static int rt_parse_http_resp_headers(const uint8_t *buf, size_t len, rt_http_re
   return 1;
 }
 
-static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
+/* Parses the upstream head once it has arrived (after dropping any interim `1xx` heads). `false` while it has not, or
+ * when it is malformed (`framing_error`). */
+static bool rt_parse_upstream_head(femu_fn_http_proxy_t *px) {
   if (px->framing_error) return false;
   if (!px->headers_parsed) {
     for (size_t interim = femu_fn_http_interim_head_len(px->resp_buf, px->resp_len); interim > 0U;
@@ -1336,7 +1379,11 @@ static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
     px->is_chunked = hdr.is_chunked;
     px->no_body_status = (px->req_is_head || hdr.status_code == 204U || hdr.status_code == 304U);
   }
+  return true;
+}
 
+static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
+  if (!rt_parse_upstream_head(px)) return false;
   if (px->no_body_status) {
     px->framed_total_len = px->header_end;
     return true;
@@ -1351,7 +1398,7 @@ static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
   if (px->is_chunked) {
     size_t consumed = 0U;
     int crc = rt_parse_chunked_body(
-        px->resp_buf + px->header_end, px->resp_len - px->header_end, NULL, &consumed);
+        px->resp_buf + px->header_end, px->resp_len - px->header_end, NULL, &consumed, NULL);
     if (crc < 0) {
       px->framing_error = true;
       return false;
@@ -1369,9 +1416,10 @@ static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *
   bool close_unframed = (!px->has_content_length && !px->is_chunked && !px->no_body_status);
   bool close_after = (!px->client_keep_alive) || close_unframed;
   size_t wire_len = px->framed_total_len > 0U ? px->framed_total_len : px->resp_len;
+  size_t from = px->relayed_len < wire_len ? px->relayed_len : wire_len; /* What a stream already relayed */
   if (c && c->active) {
     c->paused_fn_proxy = false;
-    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf, wire_len, close_after);
+    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, wire_len - from, close_after);
     femu_server_resume_conn(rt->srv, c);
   }
   rt_proxy_close_slot(rt, px);
@@ -1406,6 +1454,177 @@ static void rt_fail_http_proxy(femu_fn_runtime_t *rt,
   }
 }
 
+static void rt_send_http_text(femu_fn_runtime_t *rt,
+                              femu_conn_t *c,
+                              uint16_t status,
+                              const char *reason,
+                              const char *content_type,
+                              const char *body,
+                              size_t body_len,
+                              bool keep_alive);
+
+/* Ends an exchange whose head the caller may already have: nothing more is sent and its connection is closed, so the
+ * caller sees the body stop before its end (reference `pump_stream`: a stream's terminal error aborts the response
+ * body; a caller that went away gets nothing more). The runner sees its connection closed. */
+static void rt_drop_streamed_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
+  femu_conn_t *c = px->client_conn;
+  rt_proxy_close_slot(rt, px);
+  if (c && c->active) {
+    c->paused_fn_proxy = false;
+    (void)femu_server_send_conn_raw(rt->srv, c, NULL, 0U, true);
+  }
+}
+
+/* The `index`-th field `name` of the upstream head, its value without surrounding blanks. */
+static bool rt_head_field(const uint8_t *buf, size_t header_end, const char *name, size_t index, femu_slice_t *out) {
+  size_t name_len = strlen(name);
+  size_t seen = 0U;
+  const uint8_t *status_end = (const uint8_t *)memchr(buf, '\n', header_end);
+  if (status_end == NULL) return false;
+  size_t pos = (size_t)(status_end - buf) + 1U;
+  while (pos < header_end) {
+    const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', header_end - pos);
+    if (nl == NULL) break;
+    size_t end = (size_t)(nl - buf);
+    size_t line_end = (end > pos && buf[end - 1U] == '\r') ? end - 1U : end;
+    if (line_end - pos > name_len && buf[pos + name_len] == ':' &&
+        rt_hdr_ieq(femu_slice_from_bytes(buf + pos, name_len), name) && seen++ == index) {
+      size_t v = pos + name_len + 1U;
+      while (v < line_end && (buf[v] == ' ' || buf[v] == '\t')) v++;
+      while (line_end > v && (buf[line_end - 1U] == ' ' || buf[line_end - 1U] == '\t')) line_end--;
+      *out = femu_slice_from_bytes(buf + v, line_end - v);
+      return true;
+    }
+    pos = end + 1U;
+  }
+  return false;
+}
+
+/* Whether a field value is text a header map renders (`HeaderValue::to_str`: visible ASCII, space and tab). */
+static bool rt_field_is_text(femu_slice_t v) {
+  for (size_t i = 0U; i < v.len; i++) {
+    uint8_t b = v.ptr[i];
+    if (b != '\t' && (b < 0x20U || b >= 0x7FU)) return false;
+  }
+  return true;
+}
+
+static femu_slice_t rt_trim_blanks(femu_slice_t v) {
+  while (v.len > 0U && (v.ptr[0] == ' ' || v.ptr[0] == '\t')) v = femu_slice_from_bytes(v.ptr + 1U, v.len - 1U);
+  while (v.len > 0U && (v.ptr[v.len - 1U] == ' ' || v.ptr[v.len - 1U] == '\t')) v.len--;
+  return v;
+}
+
+/* Whether a media type (the part before any `;`) is `text/event-stream`, in any case. */
+static bool rt_media_is_event_stream(femu_slice_t value) {
+  const uint8_t *semi = (const uint8_t *)memchr(value.ptr, ';', value.len);
+  femu_slice_t media = semi != NULL ? femu_slice_from_bytes(value.ptr, (size_t)(semi - value.ptr)) : value;
+  return rt_hdr_ieq(rt_trim_blanks(media), "text/event-stream");
+}
+
+/* Whether the answer gets the callable stream's rules (reference `forward_stream_body` `strict_stream_checks`): always
+ * for a callable, and for an HTTP function when the answer's first `Content-Type` is an event stream. */
+static bool rt_stream_strict_checks(const femu_fn_http_proxy_t *px) {
+  if (px->stream_policy == RT_STREAM_CALLABLE) return true;
+  femu_slice_t ct;
+  return rt_head_field(px->resp_buf, px->header_end, "content-type", 0U, &ct) && rt_field_is_text(ct) &&
+         rt_media_is_event_stream(ct);
+}
+
+/* Whether any `Content-Encoding` field of the answer is other than `identity` (an unrenderable one counts). */
+static bool rt_stream_encoded(const femu_fn_http_proxy_t *px) {
+  femu_slice_t v;
+  for (size_t i = 0U; rt_head_field(px->resp_buf, px->header_end, "content-encoding", i, &v); i++) {
+    if (!rt_field_is_text(v) || !rt_hdr_ieq(v, "identity")) return true;
+  }
+  return false;
+}
+
+/* Starts relaying a streamed answer whose head has arrived. `false` when it is refused instead (a `502` with the text
+ * the reference's `simple(BAD_GATEWAY, ...)` answers); the slot is then closed. */
+static bool rt_begin_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
+  bool strict = rt_stream_strict_checks(px);
+  if (strict && rt_stream_encoded(px)) {
+    static const char k_refusal[] = "refusing a streamed response with a non-identity content encoding";
+    femu_conn_t *c = px->client_conn;
+    bool ka = px->client_keep_alive;
+    rt_proxy_close_slot(rt, px);
+    if (c && c->active) {
+      c->paused_fn_proxy = false;
+      rt_send_http_text(rt, c, 502U, "Bad Gateway", "text/plain; charset=utf-8", k_refusal, sizeof(k_refusal) - 1U, ka);
+      femu_server_resume_conn(rt->srv, c);
+    }
+    return false;
+  }
+  px->streaming = true;
+  px->stream_limit = strict ? (size_t)RT_MAX_STREAMED_RESPONSE_BYTES : (size_t)FEMU_FN_MAX_RESPONSE_BYTES;
+  return true;
+}
+
+/* How far a streamed body has come: whether it is complete (`framed_total_len` set) and how many of its data bytes have
+ * arrived. `false` on malformed framing. A close-delimited body completes only at the upstream's end. */
+static bool rt_stream_scan(femu_fn_http_proxy_t *px, bool *out_complete, size_t *out_seen) {
+  size_t body_len = px->resp_len - px->header_end;
+  *out_complete = false;
+  *out_seen = body_len;
+  if (px->no_body_status) {
+    px->framed_total_len = px->header_end;
+    *out_complete = true;
+    *out_seen = 0U;
+  } else if (px->has_content_length) {
+    if (body_len >= px->content_length) {
+      px->framed_total_len = px->header_end + px->content_length;
+      *out_complete = true;
+      *out_seen = px->content_length;
+    }
+  } else if (px->is_chunked) {
+    rt_chunk_progress_t progress;
+    size_t consumed = 0U;
+    int crc = rt_parse_chunked_body(px->resp_buf + px->header_end + px->chunk_scan_off, body_len - px->chunk_scan_off,
+                                    NULL, &consumed, &progress);
+    if (crc < 0) return false;
+    if (crc == 1) {
+      px->framed_total_len = px->header_end + px->chunk_scan_off + consumed;
+      *out_complete = true;
+      *out_seen = px->chunk_decoded + progress.complete_decoded;
+    } else {
+      px->chunk_scan_off += progress.complete_wire;
+      px->chunk_decoded += progress.complete_decoded;
+      *out_seen = px->chunk_decoded + progress.partial_data;
+    }
+  }
+  return true;
+}
+
+/* Relays what arrived since the last call, and ends the exchange once the answer is complete. A body past the limit,
+ * with broken framing or cut short by the runner is dropped (reference `StreamCompletion::TooLarge` and `Upstream`). */
+static void rt_pump_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, bool upstream_ended) {
+  bool complete = false;
+  size_t seen = 0U;
+  if (!rt_stream_scan(px, &complete, &seen) || seen > px->stream_limit) {
+    rt_drop_streamed_proxy(rt, px);
+    return;
+  }
+  if (!complete && upstream_ended) {
+    if (px->has_content_length || px->is_chunked) {
+      rt_drop_streamed_proxy(rt, px);
+      return;
+    }
+    px->framed_total_len = px->resp_len;
+    complete = true;
+  }
+  if (complete) {
+    rt_complete_http_proxy(rt, px);
+    return;
+  }
+  femu_conn_t *c = px->client_conn;
+  if (px->resp_len > px->relayed_len && c && c->active) {
+    size_t from = px->relayed_len;
+    px->relayed_len = px->resp_len;
+    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, px->resp_len - from, false);
+  }
+}
+
 static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint32_t events) {
   if (!px->active) return;
 
@@ -1432,7 +1651,15 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
       if (r < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        rt_fail_http_proxy(rt, px, 502U, "Bad Gateway", "{\"error\":\"upstream read failed\"}");
+        if (px->streaming) {
+          rt_drop_streamed_proxy(rt, px);
+        } else {
+          rt_fail_http_proxy(rt, px, 502U, "Bad Gateway", "{\"error\":\"upstream read failed\"}");
+        }
+        return;
+      }
+      if (r == 0 && px->streaming) {
+        rt_pump_stream(rt, px, true);
         return;
       }
       if (r == 0) {
@@ -1449,6 +1676,10 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
         return;
       }
 
+      if (px->resp_len + (size_t)r > FEMU_FN_MAX_RESPONSE_BYTES && px->streaming) {
+        rt_drop_streamed_proxy(rt, px);
+        return;
+      }
       if (px->resp_len + (size_t)r > FEMU_FN_MAX_RESPONSE_BYTES) {
         rt_fail_http_proxy(
             rt, px, 502U, "Bad Gateway", "{\"error\":\"function response exceeded 64 MiB limit\"}");
@@ -1460,6 +1691,10 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
         while (ncap < px->resp_len + (size_t)r) ncap *= 2U;
         if (ncap > FEMU_FN_MAX_RESPONSE_BYTES) ncap = FEMU_FN_MAX_RESPONSE_BYTES;
         uint8_t *nb = (uint8_t *)realloc(px->resp_buf, ncap);
+        if (!nb && px->streaming) {
+          rt_drop_streamed_proxy(rt, px);
+          return;
+        }
         if (!nb) {
           rt_fail_http_proxy(rt, px, 500U, "Internal Server Error", "{\"error\":\"out of memory\"}");
           return;
@@ -1470,6 +1705,15 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
       memcpy(px->resp_buf + px->resp_len, tmp, (size_t)r);
       px->resp_len += (size_t)r;
 
+      if (px->stream_policy != RT_STREAM_NONE && !px->streaming && rt_parse_upstream_head(px) &&
+          !rt_begin_stream(rt, px)) {
+        return;
+      }
+      if (px->streaming) {
+        rt_pump_stream(rt, px, false);
+        if (!px->active) return;
+        continue;
+      }
       if (rt_parse_upstream_response_complete(px)) {
         rt_complete_http_proxy(rt, px);
         return;
@@ -1603,12 +1847,136 @@ static void rt_timeout_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *p
     size_t msg_len = (size_t)mlen < sizeof(msg) ? (size_t)mlen : sizeof(msg) - 1U;
     femu_fn_outbox_append_log(&rt->outbox, now_v_ms, "WARN", px->function_name, "", msg, msg_len);
   }
+  if (px->streaming) {
+    /* The head is out: the stream is cut off (reference `StreamCompletion::TimedOut`). */
+    rt_drop_streamed_proxy(rt, px);
+    return;
+  }
   rt_proxy_close_slot(rt, px);
   if (c && c->active) {
     c->paused_fn_proxy = false;
     rt_send_http_text(rt, c, 500U, "Internal Server Error", NULL, k_body, sizeof(k_body) - 1U, ka);
     femu_server_resume_conn(rt->srv, c);
   }
+}
+
+/* Whether a callable call asks for the stream: its first `Accept` field is exactly `text/event-stream` (reference
+ * `http.rs` `accepts_callable_stream`; the SDK compares the same text). */
+static bool rt_accepts_callable_stream(const femu_http1_req_t *req) {
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (rt_hdr_ieq(req->headers[i].name, "accept")) {
+      return rt_slice_eq_cstr(req->headers[i].value, "text/event-stream");
+    }
+  }
+  return false;
+}
+
+/* Whether `v` parses as a Rust `f64` (`str::parse`: an optional sign, then `inf`, `infinity`, `nan` in any case, or
+ * decimal digits with an optional fraction and exponent) whose value is not above zero. Text that does not parse is
+ * `false`, so it never refuses anything. */
+static bool rt_q_not_positive(femu_slice_t v) {
+  size_t i = 0U;
+  bool negative = false;
+  if (i < v.len && (v.ptr[i] == '+' || v.ptr[i] == '-')) negative = v.ptr[i++] == '-';
+  femu_slice_t word = femu_slice_from_bytes(v.ptr + i, v.len - i);
+  if (rt_hdr_ieq(word, "inf") || rt_hdr_ieq(word, "infinity")) return negative;
+  size_t j = i;
+  size_t digits = 0U;
+  while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, digits++;
+  if (j < v.len && v.ptr[j] == '.') {
+    j++;
+    while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, digits++;
+  }
+  if (digits == 0U) return false; /* Includes `nan`, which is never `<= 0` */
+  if (j < v.len && (v.ptr[j] == 'e' || v.ptr[j] == 'E')) {
+    j++;
+    if (j < v.len && (v.ptr[j] == '+' || v.ptr[j] == '-')) j++;
+    size_t exp_digits = 0U;
+    while (j < v.len && v.ptr[j] >= '0' && v.ptr[j] <= '9') j++, exp_digits++;
+    if (exp_digits == 0U) return false;
+  }
+  if (j != v.len) return false;
+  char *text = (char *)malloc(v.len + 1U);
+  if (text == NULL) return false;
+  memcpy(text, v.ptr, v.len);
+  text[v.len] = '\0';
+  double q = strtod(text, NULL); /* The same decimal grammar; an underflow is zero, as in Rust */
+  free(text);
+  return q <= 0.0;
+}
+
+/* Whether a caller of an HTTP function accepts an event stream (reference `http.rs` `accepts_event_stream`): some
+ * `Accept` field renderable as text has a list member whose media type is `text/event-stream` and whose `q`, when it
+ * parses as a number, is above zero. */
+static bool rt_accepts_event_stream(const femu_http1_req_t *req) {
+  for (size_t i = 0U; i < req->header_count; i++) {
+    femu_slice_t value = req->headers[i].value;
+    if (!rt_hdr_ieq(req->headers[i].name, "accept") || !rt_field_is_text(value)) continue;
+    size_t start = 0U;
+    while (start <= value.len) {
+      const uint8_t *comma = (const uint8_t *)memchr(value.ptr + start, ',', value.len - start);
+      size_t end = comma != NULL ? (size_t)(comma - value.ptr) : value.len;
+      femu_slice_t member = femu_slice_from_bytes(value.ptr + start, end - start);
+      bool accepted = rt_media_is_event_stream(member);
+      const uint8_t *param = (const uint8_t *)memchr(member.ptr, ';', member.len);
+      while (accepted && param != NULL) {
+        size_t p_start = (size_t)(param - member.ptr) + 1U;
+        const uint8_t *next = (const uint8_t *)memchr(member.ptr + p_start, ';', member.len - p_start);
+        size_t p_end = next != NULL ? (size_t)(next - member.ptr) : member.len;
+        femu_slice_t p = femu_slice_from_bytes(member.ptr + p_start, p_end - p_start);
+        const uint8_t *eq = (const uint8_t *)memchr(p.ptr, '=', p.len);
+        if (eq != NULL && rt_hdr_ieq(rt_trim_blanks(femu_slice_from_bytes(p.ptr, (size_t)(eq - p.ptr))), "q") &&
+            rt_q_not_positive(rt_trim_blanks(femu_slice_from_bytes(eq + 1, p.len - (size_t)(eq - p.ptr) - 1U)))) {
+          accepted = false;
+        }
+        param = next;
+      }
+      if (accepted) return true;
+      start = end + 1U;
+    }
+  }
+  return false;
+}
+
+/* The runtime's own refusal of a callable call (reference `http.rs` `callable_credential_refusal`, with the callable
+ * CORS headers of `with_local_cors`): the JSON envelope under `status` (`application/json; charset=utf-8`, reference
+ * `callable.rs`), or, on a streaming call, the SDK wrapper's one SSE record of it under the `200` it never replaces and
+ * without a `Content-Type` (`streaming_callable_refusal`). */
+static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
+                                     femu_conn_t *c,
+                                     femu_slice_t origin,
+                                     bool streaming,
+                                     uint16_t status,
+                                     const char *reason,
+                                     const char *json_envelope,
+                                     bool keep_alive) {
+  if (c == NULL || !c->active) return;
+  bool valid_origin = origin.len > 0U && origin.len <= 1024U;
+  for (size_t i = 0U; valid_origin && i < origin.len; i++) {
+    if (origin.ptr[i] < 0x20U || origin.ptr[i] == 0x7FU) valid_origin = false;
+  }
+  femu_http_header_t cors[2];
+  cors[0].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
+  cors[0].value = origin;
+  cors[1].name = femu_slice_from_cstr("Vary");
+  cors[1].value = femu_slice_from_cstr("Origin");
+  fn_dynbuf_t body;
+  fn_db_init(&body, strlen(json_envelope) + 8U);
+  if (streaming) fn_db_puts(&body, "data: ");
+  fn_db_puts(&body, json_envelope);
+  if (streaming) fn_db_puts(&body, "\n\n");
+  femu_arena_t tmp;
+  femu_slice_t wire;
+  if (!body.oom && femu_arena_init(&tmp, body.len + origin.len + 512U)) {
+    if (femu_http1_format_response(&tmp, streaming ? 200U : status, streaming ? "OK" : reason,
+                                   streaming ? NULL : "application/json; charset=utf-8", valid_origin ? cors : NULL,
+                                   valid_origin ? 2U : 0U, femu_slice_from_bytes((const uint8_t *)body.buf, body.len),
+                                   keep_alive, &wire)) {
+      (void)femu_server_send_conn_raw(rt->srv, c, wire.ptr, wire.len, !keep_alive);
+    }
+    femu_arena_destroy(&tmp);
+  }
+  fn_db_free(&body);
 }
 
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
@@ -1701,13 +2069,22 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   }
 
   bool is_callable = (def->kind == FEMU_FN_TRIG_CALLABLE);
+  bool is_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
+  /* Reference `http.rs` `respond`: a second-generation callable streams for exactly `Accept: text/event-stream`
+   * (never its CORS preflight), a second-generation HTTP function for any caller that accepts an event stream. */
+  uint8_t stream_policy = RT_STREAM_NONE;
+  if (is_callable && !is_preflight && def->generation == 2U && rt_accepts_callable_stream(req)) {
+    stream_policy = RT_STREAM_CALLABLE;
+  } else if (!is_callable && def->generation == 2U && rt_accepts_event_stream(req)) {
+    stream_policy = RT_STREAM_PROGRESSIVE_SSE;
+  }
   femu_slice_t cors_origin = is_callable ? origin_val : femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_auth_b64 = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_auth_hdr = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_appcheck_b64 = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_appcheck_hdr = femu_slice_from_bytes(NULL, 0U);
 
-  if (is_callable && !femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
+  if (is_callable && !is_preflight) {
     size_t appcheck_cnt = 0U;
     femu_slice_t appcheck_val = femu_slice_from_bytes(NULL, 0U);
     size_t auth_cnt = 0U;
@@ -1752,28 +2129,29 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
       }
     }
 
+    static const char k_unauthenticated[] = "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}";
+    /* Keys in the order `serde_json::json!` writes them (sorted; reference `callable.rs`
+     * `replay_unsupported_response`). */
+    static const char k_replay_unsupported[] =
+        "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
+        "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
+        "\"UNIMPLEMENTED\"}}";
+    const char *refusal = NULL;
+    uint16_t refusal_status = 0U;
+    const char *refusal_reason = NULL;
     if (!appcheck_admitted && def->enforce_app_check) {
-      femu_arena_destroy(&arena);
-      femu_server_send_conn_json_cors(
-          rt->srv,
-          client_conn,
-          401U,
-          "Unauthorized",
-          cors_origin,
-          "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}",
-          ka);
-      return;
+      refusal = k_unauthenticated;
+      refusal_status = 401U;
+      refusal_reason = "Unauthorized";
+    } else if (appcheck_admitted && def->consume_app_check_token) {
+      refusal = k_replay_unsupported;
+      refusal_status = 501U;
+      refusal_reason = "Not Implemented";
     }
-    if (appcheck_admitted && def->consume_app_check_token) {
+    if (refusal != NULL) {
       femu_arena_destroy(&arena);
-      femu_server_send_conn_json_cors(
-          rt->srv,
-          client_conn,
-          501U,
-          "Not Implemented",
-          cors_origin,
-          "{\"error\":{\"message\":\"consumeAppCheckToken needs limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":\"UNIMPLEMENTED\",\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"}}}",
-          ka);
+      rt_send_callable_refusal(rt, client_conn, cors_origin, stream_policy == RT_STREAM_CALLABLE, refusal_status,
+                               refusal_reason, refusal, ka);
       return;
     }
 
@@ -1928,6 +2306,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   }
   snprintf(px->function_name, sizeof(px->function_name), "%s", def->name);
   px->timeout_ms = def->timeout_ms;
+  px->stream_policy = stream_policy;
   px->deadline_mono_ms = rt_mono_ms() + (uint64_t)def->timeout_ms;
   px->req_buf = (uint8_t *)ureq.buf;
   px->req_len = ureq.len;
@@ -2186,7 +2565,8 @@ static bool rt_cb_auth_blocking(void *ctx,
     if (rt_parse_chunked_body((const uint8_t *)(resp.buf + bhdr.header_end),
                               resp.len - bhdr.header_end,
                               &chunk_dec,
-                              &consumed) != 1 ||
+                              &consumed,
+                              NULL) != 1 ||
         chunk_dec.oom) {
       fn_db_free(&chunk_dec);
       fn_db_free(&resp);
@@ -2919,8 +3299,13 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 3. Check active HTTP/Callable proxy deadlines */
   for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
-    if (rt->proxies[i].active && now_m_ms >= rt->proxies[i].deadline_mono_ms) {
-      rt_timeout_http_proxy(rt, &rt->proxies[i], now_v_ms);
+    femu_fn_http_proxy_t *px = &rt->proxies[i];
+    if (px->active && px->stream_policy != RT_STREAM_NONE && px->client_conn != NULL && px->client_conn->peer_eof) {
+      /* The caller of a stream went away: the runner's connection is dropped, which aborts the callable's
+       * `response.signal` (reference `StreamCompletion::ClientGone`). */
+      rt_drop_streamed_proxy(rt, px);
+    } else if (px->active && now_m_ms >= px->deadline_mono_ms) {
+      rt_timeout_http_proxy(rt, px, now_v_ms);
     }
   }
 

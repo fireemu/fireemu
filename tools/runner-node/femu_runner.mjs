@@ -190,15 +190,14 @@ function classifyCallableError(error, httpsErrorCtors) {
       const rawCode = error.code;
       const code = FUNCTION_ERROR_CODES.get(rawCode);
       if (code && code.canonicalName !== "OK") {
+        // The order of `HttpsError.toJSON` in `firebase-functions`: `details` (when set), `message`, `status`.
         const body = {
           error: {
+            ...(error.details === undefined ? {} : { details: error.details }),
             message: typeof error.message === "string" ? error.message : "",
             status: code.canonicalName,
           },
         };
-        if (error.details !== undefined) {
-          body.error.details = error.details;
-        }
         return { status: code.status, body };
       }
     }
@@ -1269,6 +1268,84 @@ function setCallableCors(req, res) {
   }
 }
 
+// --- The callable protocol of `firebase-functions` (`lib/common/providers/https.js` `wrapOnCallHandler`) ---
+//
+// The runtime verifies the caller's credentials and hands them over in its own headers, so the SDK's wrapper (which
+// would decode the tokens again) is not run; everything else it does is done here the same way: request validation,
+// the `@type` decoding of `data`, the v2 request and response objects (`acceptsStreaming`, `sendChunk`, `signal`),
+// server-sent events for a v2 call that sends exactly `Accept: text/event-stream`, the heartbeat comment, the
+// encoding of the result, and the error envelope.
+
+const LONG_TYPE = "type.googleapis.com/google.protobuf.Int64Value";
+const UNSIGNED_LONG_TYPE = "type.googleapis.com/google.protobuf.UInt64Value";
+const DEFAULT_HEARTBEAT_SECONDS = 30;
+
+function encodeSSE(data) {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+// The SDK's `encode`: `undefined` becomes `null`, and a value JSON cannot carry (a non-finite number, a bigint, a
+// symbol) throws, which answers `INTERNAL`.
+function encodeCallableValue(data) {
+  if (data === null || typeof data === "undefined") return null;
+  if (data instanceof Number) data = data.valueOf();
+  if (Number.isFinite(data)) return data;
+  if (typeof data === "boolean" || typeof data === "string") return data;
+  if (Array.isArray(data)) return data.map(encodeCallableValue);
+  if (typeof data === "object" || typeof data === "function") {
+    const obj = {};
+    for (const [k, v] of Object.entries(data)) obj[k] = encodeCallableValue(v);
+    return obj;
+  }
+  throw new Error("Data cannot be encoded in JSON.");
+}
+
+// The SDK's `decode`: the two protobuf integer wrappers become numbers; any other `@type` throws.
+function decodeCallableValue(data) {
+  if (data === null) return data;
+  if (data["@type"]) {
+    if (data["@type"] === LONG_TYPE || data["@type"] === UNSIGNED_LONG_TYPE) {
+      const value = parseFloat(data.value);
+      if (!Number.isNaN(value)) return value;
+    }
+    throw new Error("Data cannot be decoded from JSON.");
+  }
+  if (Array.isArray(data)) return data.map(decodeCallableValue);
+  if (typeof data === "object") {
+    const obj = {};
+    for (const [k, v] of Object.entries(data)) obj[k] = decodeCallableValue(v);
+    return obj;
+  }
+  return data;
+}
+
+// The SDK's `isValidRequest`.
+function isValidCallableRequest(req) {
+  if (!req.body) return false;
+  if (req.method !== "POST") return false;
+  let contentType = String(req.headers["content-type"] || "").toLowerCase();
+  const semiColon = contentType.indexOf(";");
+  if (semiColon >= 0) contentType = contentType.slice(0, semiColon).trim();
+  if (contentType !== "application/json") return false;
+  if (typeof req.body.data === "undefined") return false;
+  return Object.keys(req.body).every((field) => field === "data");
+}
+
+// The wrapper options this runtime honours besides App Check, as `instrumentCallables` observed them: the heartbeat
+// interval (`undefined` is the SDK default, `null` or `0` none) and the v2 `authPolicy`.
+function callableWrapperOptions(fn) {
+  const observed = callableAppCheckOptionsOf(fn);
+  const heartbeatSeconds = observed?.heartbeatSeconds === undefined ? DEFAULT_HEARTBEAT_SECONDS : observed.heartbeatSeconds;
+  return { heartbeatSeconds, authPolicy: typeof observed?.authPolicy === "function" ? observed.authPolicy : undefined };
+}
+
+class CallableRefusal extends Error {
+  constructor(status, canonicalName, message) {
+    super(message);
+    this.refusal = { status, body: { error: { message, status: canonicalName } } };
+  }
+}
+
 async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAppCheck, httpsErrorCtors) {
   setCallableCors(req, res);
   if (req.method === "OPTIONS") {
@@ -1276,44 +1353,99 @@ async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAp
     res.end();
     return;
   }
-  if (req.method !== "POST") {
-    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
-    return;
-  }
-  const ct = String(req.headers["content-type"] || "").toLowerCase();
-  if (!ct.includes("application/json")) {
-    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
-    return;
-  }
-  const body = req.body;
-  if (!body || typeof body !== "object" || Array.isArray(body) || !Object.hasOwn(body, "data")) {
-    res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
-    return;
-  }
-  for (const key of Object.keys(body)) {
-    if (key !== "data") {
-      res.status(400).json({ error: { message: "Bad Request", status: "INVALID_ARGUMENT" } });
+  const v2 = spec.generation !== 1;
+  const streamRequested = req.headers.accept === "text/event-stream";
+  const { heartbeatSeconds, authPolicy } = callableWrapperOptions(fn);
+  const abortController = new AbortController();
+  let heartbeat = null;
+  const clearHeartbeat = () => {
+    if (heartbeat) {
+      globalThis.clearTimeout(heartbeat);
+      heartbeat = null;
+    }
+  };
+  const scheduleHeartbeat = () => {
+    clearHeartbeat();
+    if (abortController.signal.aborted) return;
+    heartbeat = globalThis.setTimeout(() => {
+      if (!abortController.signal.aborted) {
+        res.write(": ping\n\n");
+        scheduleHeartbeat();
+      }
+    }, heartbeatSeconds * 1000);
+  };
+  res.on("close", () => {
+    clearHeartbeat();
+    abortController.abort();
+  });
+  try {
+    if (!isValidCallableRequest(req)) throw new CallableRefusal(400, "INVALID_ARGUMENT", "Bad Request");
+    if (streamRequested && !v2) {
+      throw new CallableRefusal(400, "INVALID_ARGUMENT", "Unsupported Accept header 'text/event-stream'");
+    }
+    const context = { rawRequest: req };
+    if (verifiedAuth) context.auth = verifiedAuth;
+    if (verifiedAppCheck) context.app = verifiedAppCheck;
+    const instanceIdToken = req.headers["firebase-instance-id-token"];
+    if (instanceIdToken) context.instanceIdToken = instanceIdToken;
+    const data = decodeCallableValue(req.body.data);
+    if (v2 && authPolicy && !(await authPolicy(context.auth ?? null, data))) {
+      throw new CallableRefusal(403, "PERMISSION_DENIED", "Permission Denied");
+    }
+    const target = typeof fn.run === "function" ? fn.run : fn;
+    let result;
+    if (!v2) {
+      result = await target(data, context);
+    } else {
+      const request = { ...context, data, acceptsStreaming: streamRequested };
+      const response = {
+        sendChunk(chunk) {
+          if (!streamRequested || abortController.signal.aborted) return Promise.resolve(false);
+          return new Promise((resolve, reject) => {
+            const wrote = res.write(encodeSSE({ message: chunk }), (error) => (error ? reject(error) : resolve(wrote)));
+            if (wrote && heartbeat !== null && heartbeatSeconds > 0) scheduleHeartbeat();
+          });
+        },
+        signal: abortController.signal,
+      };
+      if (streamRequested) {
+        res.statusCode = 200;
+        if (heartbeatSeconds !== null && heartbeatSeconds > 0) scheduleHeartbeat();
+      }
+      result = await target(request, response);
+      clearHeartbeat();
+    }
+    if (abortController.signal.aborted) {
+      res.end();
       return;
     }
-  }
-  try {
-    const authCtx = verifiedAuth || undefined;
-    const appCtx = verifiedAppCheck || undefined;
-    let result;
-    if (spec.generation === 1) {
-      const target = typeof fn.run === "function" ? fn.run : fn;
-      result = await target(body.data, { auth: authCtx, app: appCtx, rawRequest: req });
+    const responseBody = { result: encodeCallableValue(result) };
+    if (v2 && streamRequested) {
+      res.write(encodeSSE(responseBody));
+      res.end();
     } else {
-      const target = typeof fn.run === "function" ? fn.run : fn;
-      result = await target({ data: body.data, auth: authCtx, app: appCtx, rawRequest: req });
+      res.status(200).json(responseBody);
     }
-    res.status(200).json({ result: result === undefined ? null : result });
   } catch (err) {
-    const classified = classifyCallableError(err, httpsErrorCtors);
-    if (classified.status === 500) {
-      emitLog("ERROR", formatDiagnostic(err), true, spec.name);
+    if (abortController.signal.aborted) {
+      res.end();
+      return;
     }
-    res.status(classified.status).json(classified.body);
+    let classified;
+    if (err instanceof CallableRefusal) {
+      classified = err.refusal;
+    } else {
+      classified = classifyCallableError(err, httpsErrorCtors);
+      if (classified.status === 500) emitLog("ERROR", formatDiagnostic(err), true, spec.name);
+    }
+    if (v2 && streamRequested) {
+      res.write(encodeSSE(classified.body));
+      res.end();
+    } else {
+      res.status(classified.status).json(classified.body);
+    }
+  } finally {
+    clearHeartbeat();
   }
 }
 
