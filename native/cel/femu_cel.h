@@ -177,6 +177,10 @@ typedef struct {
   uint32_t max_doc_reads; /* `0` uses service default (`10` Firestore, `2` Storage) */
   femu_cel_doc_lookup_fn doc_lookup;
   void *doc_lookup_ctx;
+  /* Firestore get()/exists()/getAfter()/existsAfter() of a path that is no document of the request's database (the
+   * database of `path_segs`) fail instead of reading a missing document (reference `eval.rs` `read_document`,
+   * FS-8; the strict profile). */
+  bool non_document_access_fails;
 } femu_cel_eval_req_t;
 
 typedef struct {
@@ -258,6 +262,15 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
                                 femu_cel_ruleset_t **out_rules,
                                 uint32_t *out_err_line,
                                 uint32_t *out_err_col);
+
+/* `femu_cel_compile` with the meaning of a lone surrogate escape (reference `ast::LoneSurrogates`): under
+ * `lone_surrogates_production` (the strict profile) it is its own unit, not U+FFFD, and a regular expression call it
+ * takes part in fails; `femu_cel_compile` is the official emulator's U+FFFD. */
+femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
+                                     bool lone_surrogates_production,
+                                     femu_cel_ruleset_t **out_rules,
+                                     uint32_t *out_err_line,
+                                     uint32_t *out_err_col);
 
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 

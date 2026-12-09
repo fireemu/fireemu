@@ -181,13 +181,15 @@ typedef struct {
 
 /* Starts or continues the wait episode of one request before its dispatch. The services' fields are
  * saved so that a dispatch nested in this one (a re-entrant reactor turn) leaves them as they were. */
-static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint64_t *deadline_ms) {
+static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint64_t *deadline_ms,
+                                       femu_i128_t *virtual_start) {
   tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended};
   if (*owner == 0ULL) {
     srv->next_tx_wait_owner++;
     if (srv->next_tx_wait_owner == 0ULL) srv->next_tx_wait_owner = 1ULL;
     *owner = srv->next_tx_wait_owner;
     *deadline_ms = tx_wait_now_ms() + (uint64_t)srv->tx_contention_wait_ms;
+    *virtual_start = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   }
   srv->services.tx_wait_owner = *owner;
   srv->services.tx_wait_contended = false;
@@ -196,11 +198,25 @@ static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint
 
 /* After the dispatch: `true` when the request is to be held and dispatched again; otherwise its
  * episode ends and its wait record, if any, is dropped. */
-static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *owner, uint64_t *deadline_ms) {
+/* Whether the virtual clock has run a strict wait that started at `virtual_start` (reference `local.rs`: under the
+ * strict profile the wait is over when either clock has run it; the emulator profile counts wall time only). */
+static bool tx_wait_virtual_over(femu_server_t *srv, femu_i128_t virtual_start) {
+  if (srv->services.profile.kind != FEMU_PROFILE_STRICT) return false;
+  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  femu_i128_t wait = femu_i128_from_sec_nanos((int64_t)(srv->tx_contention_wait_ms / 1000U),
+                                              (uint32_t)(srv->tx_contention_wait_ms % 1000U) * 1000000U);
+  femu_i128_t deadline;
+  /* An end past the clock's range is never reached. */
+  if (!femu_i128_checked_add(virtual_start, wait, &deadline)) return false;
+  return femu_i128_cmp(now, deadline) >= 0;
+}
+
+static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *owner, uint64_t *deadline_ms,
+                           femu_i128_t virtual_start) {
   bool contended = srv->services.tx_wait_contended;
   srv->services.tx_wait_owner = saved.owner;
   srv->services.tx_wait_contended = saved.contended;
-  if (contended && tx_wait_now_ms() < *deadline_ms) return true;
+  if (contended && tx_wait_now_ms() < *deadline_ms && !tx_wait_virtual_over(srv, virtual_start)) return true;
   femu_services_tx_wait_cancel(&srv->services, *owner);
   *owner = 0ULL;
   *deadline_ms = 0ULL;
@@ -1574,7 +1590,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     uint64_t prev_mut = srv->services.mutation_seq;
     bool prev_paused = c->paused_reentrant;
     c->paused_reentrant = true;
-    tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
+    tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms, &c->tx_wait_virtual_start);
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       &dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -1587,7 +1603,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       &extra_cnt,
                                                       &rbody);
     c->paused_reentrant = prev_paused;
-    if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms)) {
+    if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms, c->tx_wait_virtual_start)) {
       /* Held: the request stays unconsumed in `rbuf` and is dispatched again (`retry_tx_lock_waiters`). */
       c->paused_tx_lock = true;
       return;
@@ -2269,7 +2285,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                              &framed,
                                              &framed_len);
     } else {
-      tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
+      tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
       (void)femu_services_write_stream_step(&srv->services,
                                             st->write_state,
                                             auth_hdr,
@@ -2281,7 +2297,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                             &framed,
                                             &framed_len,
                                             &mutated);
-      if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms)) {
+      if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
         /* Held: a contended step changes neither the store nor the stream's tokens, so the message
          * stays in `data_buf` and is stepped again (`retry_tx_lock_waiters`). */
         free(framed);
@@ -2422,7 +2438,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     }
     return;
   }
-  tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
+  tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
   bool handled = femu_services_dispatch_grpc_framed(&srv->services,
                                                     path,
                                                     auth_hdr,
@@ -2434,7 +2450,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
                                                     &framed,
                                                     &framed_len,
                                                     &mutated);
-  if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms)) {
+  if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
     /* Held: the stream keeps its request and is dispatched again (`retry_tx_lock_waiters`). */
     free(framed);
     st->paused_tx_lock = true;
@@ -3507,6 +3523,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   /* The audience an ID token must name on Firestore, Storage and callables. */
   srv->services.project_id = femu_slice_from_cstr(srv->project_id);
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
+  /* Reference `daemon.rs` `contention_for`: production showed a 20 s wait (STRICT_CONTENTION_WAIT). */
+  if (srv->services.profile.kind == FEMU_PROFILE_STRICT) srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
   if ((cfg->firestore_rules.len > 0U &&

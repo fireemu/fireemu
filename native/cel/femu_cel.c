@@ -308,6 +308,10 @@ struct femu_cel_ruleset {
   femu_re2_prog_t *regexes;
   uint32_t regex_count;
   uint32_t regex_cap;
+
+  /* Reference `ast::LoneSurrogates::Production` (the strict profile): a lone surrogate escape is held as its own unit,
+   * not as U+FFFD. */
+  bool lone_surrogates_production;
 };
 
 /* --- Lexer & Recursive-Descent Parser --- */
@@ -508,11 +512,13 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
           if (ok_lo && lo >= 0xDC00U && lo <= 0xDFFFU) {
             p->pos += 6U;
             cp = 0x10000U + (((cp - 0xD800U) << 10U) | (lo - 0xDC00U));
-          } else {
+          } else if (!p->rs->lone_surrogates_production) {
             cp = 0xFFFDU;
           }
         } else if (cp >= 0xD800U && cp <= 0xDFFFU) {
-          cp = 0xFFFDU;
+          /* Production holds the unit, encoded as generalized UTF-8 (`ED A0..BF 80..BF`), which no stored or
+           * well-formed text holds; the official emulator's lone unit is U+FFFD here. */
+          if (!p->rs->lone_surrogates_production) cp = 0xFFFDU;
         } else if (cp > 0x10FFFFU) {
           free(buf);
           return p_fail(p, FEMU_CEL_ERR_SYNTAX, p->pos);
@@ -777,6 +783,39 @@ static bool parse_path_segments(cel_parser_t *p,
   *out_segs = arr;
   *out_count = cnt;
   return true;
+}
+
+/* Whether `at` starts a lone surrogate unit a strict-profile literal holds (`ED A0..BF 80..BF`). */
+static bool cel_lone_unit_at(femu_slice_t s, size_t at) {
+  return at + 3U <= s.len && s.ptr[at] == 0xEDU && s.ptr[at + 1U] >= 0xA0U && s.ptr[at + 1U] <= 0xBFU &&
+         s.ptr[at + 2U] >= 0x80U && s.ptr[at + 2U] <= 0xBFU;
+}
+
+/* Bytes of the character or lone unit at `at`, or 0 when the text is not well formed there. */
+static size_t cel_text_step(femu_slice_t s, size_t at) {
+  if (cel_lone_unit_at(s, at)) return 3U;
+  return femu_utf8_step(s.ptr, s.len, at);
+}
+
+/* UTF-16 units of `s`, a lone unit counting one (reference `utf16_len` of `IllFormed`). */
+static bool cel_text_utf16_units(femu_slice_t s, size_t *out_units) {
+  size_t units = 0U;
+  for (size_t at = 0U; at < s.len;) {
+    size_t w = cel_text_step(s, at);
+    if (w == 0U) return false;
+    units += (w == 4U) ? 2U : 1U;
+    at += w;
+  }
+  *out_units = units;
+  return true;
+}
+
+/* Whether `s` holds a lone surrogate unit (reference `RulesValue::IllFormed`). */
+static bool cel_text_has_lone_unit(femu_slice_t s) {
+  for (size_t at = 0U; at + 3U <= s.len; at++) {
+    if (cel_lone_unit_at(s, at)) return true;
+  }
+  return false;
 }
 
 static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t pat) {
@@ -1047,7 +1086,7 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
       int32_t regex_slot = -1;
       /* Compile-time literal pattern validation on `.matches("...")` and `.split("...")` */
       if (e->kind == CEL_AST_MEMBER && argc >= 1U && tmp_args[0]->kind == CEL_AST_STR &&
-          tmp_args[0]->parens == 0U &&
+          tmp_args[0]->parens == 0U && !cel_text_has_lone_unit(tmp_args[0]->u.str_v) &&
           ((argc == 1U && femu_slice_eq(e->u.member_v.name, femu_slice_from_cstr("matches"))) ||
            (argc == 1U && femu_slice_eq(e->u.member_v.name, femu_slice_from_cstr("split"))))) {
         regex_slot = register_precompiled_regex(p->rs, tmp_args[0]->u.str_v);
@@ -2035,6 +2074,14 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
                                 femu_cel_ruleset_t **out_rules,
                                 uint32_t *out_err_line,
                                 uint32_t *out_err_col) {
+  return femu_cel_compile_lone(source, false, out_rules, out_err_line, out_err_col);
+}
+
+femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
+                                     bool lone_surrogates_production,
+                                     femu_cel_ruleset_t **out_rules,
+                                     uint32_t *out_err_line,
+                                     uint32_t *out_err_col) {
   if (out_err_line != NULL) *out_err_line = 1U;
   if (out_err_col != NULL) *out_err_col = 1U;
   if (out_rules == NULL) return FEMU_CEL_ERR_SYNTAX;
@@ -2062,6 +2109,7 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
   if (rs == NULL) return FEMU_CEL_ERR_OOM;
   femu_arena_init(&rs->arena, 8192U);
   rs->rules_version = 1U;
+  rs->lone_surrogates_production = lone_surrogates_production;
 
   uint32_t top_scope = alloc_scope(rs, UINT32_MAX);
   if (top_scope == UINT32_MAX) {
@@ -2461,7 +2509,7 @@ static femu_cel_val_t cel_utf16_slice_op(femu_slice_t s,
                                          bool is_single_index,
                                          femu_arena_t *arena) {
   size_t total_units = 0U;
-  if (s.len > 0U && !femu_utf8_utf16_units(s.ptr, s.len, &total_units)) {
+  if (s.len > 0U && !cel_text_utf16_units(s, &total_units)) {
     return make_soft_err();
   }
   if (is_single_index) {
@@ -2493,7 +2541,7 @@ static femu_cel_val_t cel_utf16_slice_op(femu_slice_t s,
   size_t at = 0U;
 
   while (at < s.len && cur_u16 < want_hi) {
-    size_t w = femu_utf8_step(s.ptr, s.len, at);
+    size_t w = cel_text_step(s, at);
     if (w == 0U) return make_soft_err();
     size_t uw = (w == 4U) ? 2U : 1U;
     size_t next_u16 = cur_u16 + uw;
@@ -2784,11 +2832,27 @@ typedef struct {
   uint32_t user_call_depth;
 } cel_vm_t;
 
+/* Whether `path` is `databases/<the request's database>/documents/<collection>/<id>...` with an even, non-zero number
+ * of segments after `documents` (reference adapter-grpc `rules.rs` `document_segments`). */
+static bool cel_is_request_database_document(const femu_cel_eval_req_t *req, const femu_cel_val_t *path) {
+  const femu_slice_t *segs = path->u.path_v.segs;
+  size_t count = path->u.path_v.count;
+  if (count < 5U || (count - 3U) % 2U != 0U) return false;
+  if (req->path_segs == NULL || req->path_seg_count < 2U) return false;
+  return femu_slice_eq(segs[0], femu_slice_from_cstr("databases")) &&
+         femu_slice_eq(segs[2], femu_slice_from_cstr("documents")) && femu_slice_eq(segs[1], req->path_segs[1]);
+}
+
 static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
                                       const femu_cel_val_t *path_arg,
                                       bool after_write,
                                       bool want_exists_bool) {
   if (path_arg->kind != FEMU_CEL_VAL_PATH) {
+    return make_soft_err();
+  }
+  /* Not a read: a path that is no document is refused before it is charged or cached (`eval.rs` `read_document`). */
+  if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE &&
+      !cel_is_request_database_document(vm->req, path_arg)) {
     return make_soft_err();
   }
   femu_slice_t cpath = format_path_canonical(path_arg, vm->arena);
@@ -3242,7 +3306,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     femu_slice_t s = recv->u.slice_v;
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("size"))) {
       size_t units = 0U;
-      if (s.len > 0U && !femu_utf8_utf16_units(s.ptr, s.len, &units)) return make_soft_err();
+      if (s.len > 0U && !cel_text_utf16_units(s, &units)) return make_soft_err();
       return make_int_val((int64_t)units);
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("lower"))) {
@@ -3277,6 +3341,9 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       bv.u.slice_v = s;
       return bv;
     }
+    /* A lone surrogate unit (a strict-profile literal, `ED A0..BF 80..BF`) is not UTF-8, so RE2 refuses a pattern,
+     * subject or replacement holding one and matches(), replace() and split() fail, as production's do (reference
+     * `eval.rs` `ill_formed_string_call`: `m-hi-lit`, `rep-hi`, `split-hi`). */
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("matches")) &&
         args[0].kind == FEMU_CEL_VAL_STRING) {
       femu_re2_prog_t dyn_prog;

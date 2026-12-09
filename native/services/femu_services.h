@@ -242,6 +242,9 @@ typedef struct {
   femu_arena_t tx_arena;
   /* Ended to break a lock cycle: its requests answer ABORTED with cross-transaction contention. */
   bool deadlock_victim;
+  /* Terminated because its write commit was refused while read-only (strict): reads and commits on it then answer
+   * INVALID_ARGUMENT, and a rollback OK (reference `store.rs` `TransactionState::CommitRefused`). */
+  bool commit_refused;
   /* While a commit of this transaction waits for another's locks: the request that waits (a
    * server-chosen owner id, never `0`) and the writes it would make. */
   uint64_t wait_owner;
@@ -304,6 +307,9 @@ typedef struct {
   char *final_resp_json;
   size_t final_resp_json_len;
 } femu_storage_upload_t;
+
+#define FEMU_FS_MAX_DECLARED_DATABASES 16U
+#define FEMU_FS_DATABASE_ID_MAX 64U
 
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
@@ -392,7 +398,24 @@ typedef struct {
   void *storage_note_ctx;
   size_t storage_noted_count;
   char storage_noted[FEMU_STORAGE_MAX_NOTED_BUCKETS][FEMU_STORAGE_NOTED_BUCKET_CAP];
+
+  /* The named Firestore databases that exist without a request having created them (reference `local.rs`
+   * `declared_databases`): the configuration's, or ones a create path brought into being. `(default)` always
+   * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
+  size_t fs_declared_db_count;
+  uint8_t fs_declared_db_len[FEMU_FS_MAX_DECLARED_DATABASES];
+  char fs_declared_db[FEMU_FS_MAX_DECLARED_DATABASES][FEMU_FS_DATABASE_ID_MAX];
+
+  /* Production's text for the error the request being dispatched is answered with, under the strict profile
+   * (NUL-terminated, static or in the request's arena), with the error it explains; NULL: the profile's generic
+   * text. Set just before an error is returned and read by the reply. */
+  const char *fs_err_detail;
+  femu_svc_err_t fs_err_detail_code;
 } femu_services_t;
+
+/* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either
+ * profile. `false`: an invalid id, or the table is full. */
+bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,
