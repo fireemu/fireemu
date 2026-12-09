@@ -170,6 +170,24 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
   return femu_bearer_check_claims(svc, policy, arena, out);
 }
 
+femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io) {
+  if (!io->decoded) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  if (io->verdict != FEMU_BEARER_OK) return io->verdict;
+  const femu_json_val_t *fb = femu_json_object_get(&io->claims, femu_slice_from_cstr("firebase"));
+  const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
+  if (tenant != NULL && tenant->u.str_val.len > 0U) return FEMU_BEARER_OK;
+  const femu_json_val_t *sub = bearer_string(&io->claims, "sub");
+  bool found = false;
+  auth_user_rec_t account;
+  memset(&account, 0, sizeof(account));
+  if (sub == NULL || !load_user_by_uid(&svc->auth_store, sub->u.str_val, arena, &found, &account, NULL)) {
+    return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  }
+  if (!found) return bearer_refuse(io, FEMU_BEARER_UNKNOWN_USER);
+  if (account.disabled) return bearer_refuse(io, FEMU_BEARER_USER_DISABLED);
+  return FEMU_BEARER_OK;
+}
+
 /* Whether a value the token carried may be quoted in a message: short, printable ASCII, no quote or backslash. */
 static bool bearer_plain(femu_slice_t s) {
   if (s.len == 0U || s.len > 256U) return false;
@@ -219,6 +237,8 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
       if (bearer_plain(result->actual)) return bearer_join(arena, "unknown tenant \"", result->actual, "\"", none, "");
       break;
     case FEMU_BEARER_EXPIRED: return femu_slice_from_cstr("token expired");
+    case FEMU_BEARER_UNKNOWN_USER: return femu_slice_from_cstr("token subject is not a known user");
+    case FEMU_BEARER_USER_DISABLED: return femu_slice_from_cstr("user is disabled");
     case FEMU_BEARER_OK:
     case FEMU_BEARER_MALFORMED:
     default: break;

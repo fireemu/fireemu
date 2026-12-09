@@ -18,6 +18,7 @@
   X(test_wiring_1_decode_agrees_with_auth) \
   X(test_wiring_1_claims)                  \
   X(test_wiring_1_storage_refusals)        \
+  X(test_wiring_1_storage_accounts)        \
   X(test_wiring_1_unsigned_sessions_keep)  \
   X(test_wiring_1_jwks)                    \
   X(test_wiring_1_capability_published)    \
@@ -110,8 +111,10 @@ static void w1_open_with(w1_env_t *x, bool strict, bool signing) {
   uint16_t st = w1_storage(x, "POST", "/v0/b/p1.appspot.com/o", "name=f.txt", "Bearer owner", "x");
   if (st != 200U) fprintf(stderr, "w1 seed object: %u %.*s\n", st, (int)x->st_body.len, (const char *)x->st_body.ptr);
   CHECK(st == 200U);
-  /* The first Auth request draws the session key. */
-  CHECK(sac_owner(&x->e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config", "", "") == 200U);
+  /* The first Auth request draws the session key. Only the administrator's sign-up chooses the uid the rules name;
+     Cloud Storage takes a token only while its account exists. */
+  CHECK(sac_owner_post(&x->e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+                       "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
   if (signing) {
     uint8_t n_be[FEMU_RSA2048_BYTES];
     CHECK(x->e.svc.auth_session_key_ready);
@@ -224,9 +227,6 @@ static FEMU_TEST_NOINLINE void test_wiring_1_issued_tokens(void) {
   for (int strict = 0; strict <= 1; strict++) {
     w1_env_t x;
     w1_open(&x, strict != 0);
-    /* Only the administrator's sign-up chooses the uid the rules name. */
-    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
-                         "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
     CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
     const char *mine = sa2_member(&x.e, "idToken");
     const char *other = sat_sign_up(&x.e, "other@example.com", NULL, NULL);
@@ -664,6 +664,64 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
     huge[20] = '.';
     huge[30] = '.';
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", huge, "") == (strict ? 401U : 403U));
+    w1_close(&x);
+  }
+}
+
+/* Cloud Storage consults the account of a signed token and Firestore does not (reference `verify_for_project` ->
+   `verify_id_token_account`; `verify_firestore_token`: "a token of an account ... that was disabled, or that was
+   deleted is honoured until it expires"). An account that is unknown or disabled names nobody on Storage, in both
+   profiles; one whose refresh tokens were revoked still does (`JwtError::Revoked` is admitted). */
+static FEMU_TEST_NOINLINE void test_wiring_1_storage_accounts(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    w1_env_t x;
+    w1_open(&x, strict != 0);
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *tok = sa2_member(&x.e, "idToken");
+    const char *fb = w1_authz(&x, "Firebase", tok), *bearer = w1_authz(&x, "Bearer", tok);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", fb, "") == 200U && w1_firestore(&x, W1_DOC, bearer) == 200U);
+
+    /* A subject the store never held, under the session's own signature. */
+    w1_spec_t s = w1_good();
+    s.uid = "ghost";
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user") && !w1_storage_has(&x, "ghost"));
+    /* One character short of, and past, a real uid. */
+    s.uid = "u";
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+    s.uid = "u11";
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
+
+    /* Revoked refresh tokens: Storage still honours the ID token. */
+    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                         "{\"localId\":\"u1\",\"validSince\":\"1800000000\"}") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", fb, "") == 200U);
+
+    /* Disabled: refused on Storage, read or delete; honoured on Firestore. Enabled again: taken again. */
+    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                         "{\"localId\":\"u1\",\"disableUser\":true}") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", fb, "") == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: user is disabled") && !w1_storage_has(&x, "eyJ"));
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", bearer, "") == 401U);
+    CHECK(w1_firestore(&x, W1_DOC, bearer) == 200U);
+    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                         "{\"localId\":\"u1\",\"disableUser\":false}") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", fb, "") == 200U);
+
+    /* Deleted: the same split. */
+    CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"u1\"}") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", fb, "") == 401U);
+    CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
+    CHECK(w1_firestore(&x, W1_DOC, bearer) == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
+
+    /* The account check is the last one: a token that is also expired says so. */
+    s = w1_good();
+    s.expiry = W1_EXP_EXPIRED;
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U && w1_storage_has(&x, "token expired"));
+    femu_bearer_result_t r;
+    memset(&r, 0, sizeof(r));
+    CHECK(femu_bearer_check_account(&x.e.svc, &x.e.arena, &r) == FEMU_BEARER_MALFORMED);
     w1_close(&x);
   }
 }

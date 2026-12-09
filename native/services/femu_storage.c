@@ -4405,8 +4405,8 @@ static bool se_json_to_cel(const femu_json_val_t *j, femu_arena_t *arena, femu_c
  * caller; no unsigned token does (`mock_fallback`). A token whose header or signature does not stand is 401 under
  * strict, except the recorded anonymous shape (the `Firebase` scheme and a non-empty value without a dot), and no
  * caller in the emulator profile. A token the session signed is then judged: another project's audience is a plain
- * 403 under strict, and a wrong issuer or audience, a tenant the project never made or an expired token (Storage
- * honours nothing past `exp`) is 401 with the reference's reason. The token is never written to the answer.
+ * 403 under strict, and a wrong issuer or audience, a tenant the project never made, an expired token (Storage
+ * honours nothing past `exp`) or a subject that is no account or a disabled one is 401 with the reference's reason. The token is never written to the answer.
  * Returns `false` after writing the refusal. */
 static bool se_resolve_signed_principal(se_ctx_t *c, femu_slice_t tok, bool firebase_scheme) {
   femu_bearer_result_t verified;
@@ -4416,6 +4416,7 @@ static bool se_resolve_signed_principal(se_ctx_t *c, femu_slice_t tok, bool fire
   } else {
     femu_bearer_policy_t policy = {c->svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
     femu_bearer_verdict_t verdict = femu_bearer_check_claims(c->svc, &policy, c->arena, &verified);
+    if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(c->svc, c->arena, &verified);
     const femu_json_val_t *aud = femu_json_object_get(&verified.claims, femu_slice_from_cstr("aud"));
     bool foreign = aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, c->svc->project_id);
     if (c->strict && foreign) {

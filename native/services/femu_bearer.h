@@ -21,7 +21,9 @@ typedef enum {
   FEMU_BEARER_ISSUER,
   FEMU_BEARER_AUDIENCE,
   FEMU_BEARER_TENANT, /* `firebase.tenant` names no tenant of this project */
-  FEMU_BEARER_EXPIRED
+  FEMU_BEARER_EXPIRED,
+  FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project */
+  FEMU_BEARER_USER_DISABLED
 } femu_bearer_verdict_t;
 
 /* What the request's surface expects of the claims. */
@@ -65,6 +67,12 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
                                          const femu_bearer_policy_t *policy,
                                          femu_arena_t *arena,
                                          femu_bearer_result_t *out);
+
+/* The account of a token whose claims stood (reference `verify_id_token_account`, which Cloud Storage runs and
+ * Firestore does not): the subject must be an account of the project, and not a disabled one. Revoked refresh tokens
+ * do not refuse it (Storage honours such a token). A token of a tenant is not judged here: the tenant's accounts are
+ * reachable only inside an Auth request. */
+femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io);
 
 /* The reference's text for a refusal (`JwtError`'s `Display`), in the arena; a value the token carried is quoted only
  * when it is plain printable ASCII, and a refusal without one is `malformed token`. Never contains the token. */
