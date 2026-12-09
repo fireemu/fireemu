@@ -163,6 +163,9 @@ $(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
 	$(SAN_CC) $(SAN_CFLAGS) -DFEMU_FUZZ_STANDALONE -DFEMU_FUZZ_TARGET_$(shell echo $* | tr a-z A-Z) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 -include $(wildcard $(FUZZ_LIB_OBJS:.o=.d) $(patsubst %,$(FUZZ_OBJ_ROOT)/harness_%.d,$(FUZZ_TARGETS)))
+# The included dependency files are by-products of compilation, never targets: without this, make tries to remake
+# `harness_<t>.d` through the built-in `%: %.o` link rule and compiles a bogus `harness_<t>.d.o`.
+%.d: ;
 
 build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
 	@mkdir -p build/fuzz
