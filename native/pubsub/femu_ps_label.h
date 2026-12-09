@@ -30,7 +30,8 @@ extern const uint32_t femu_ps_debug_escape_count;
 
 /* Whether `scalar` lies in one of the `n` sorted, disjoint inclusive ranges `[first[i], last[i]]`. */
 bool femu_ps_ranges_contain(_array const uint32_t *first, _array const uint32_t *last, uint32_t n, uint32_t scalar)
-  _requires(first._length == n && last._length == n);
+  _requires(first._length == n && last._length == n)
+  _ensures(n == 0 ==> return == false);
 
 /* `\p{Ll}` or `\p{Lo}` (`is_lowercase_or_other_letter`). */
 bool femu_ps_is_lowercase_or_other_letter(uint32_t scalar);

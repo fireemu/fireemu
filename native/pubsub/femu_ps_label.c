@@ -4,6 +4,7 @@
 
 bool femu_ps_ranges_contain(_array const uint32_t *first, _array const uint32_t *last, uint32_t n, uint32_t scalar)
   _requires(first._length == n && last._length == n)
+  _ensures(n == 0 ==> return == false)
 {
   uint32_t lo = 0U;
   uint32_t hi = n;
