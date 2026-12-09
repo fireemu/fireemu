@@ -54,6 +54,7 @@ SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
+SERVICES_SRCS += native/services/femu_bearer.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 # Pub/Sub (native/pubsub): one file per line.
@@ -70,6 +71,9 @@ PUBSUB_SRCS += native/pubsub/femu_ps_pb_wire.c
 PUBSUB_SRCS += native/pubsub/generated/femu_ps_pb_schema.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_resource.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_registry.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pb_delivery.c
+PUBSUB_SRCS += native/pubsub/femu_ps_registry_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -86,6 +90,8 @@ RTDB_SRCS += native/rtdb/femu_rtdb_rules_file.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_parse.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_check.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_regex.c
+RTDB_SRCS += native/rtdb/femu_rtdb_json.c
+RTDB_SRCS += native/rtdb/femu_rtdb_body.c
 LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
@@ -165,6 +171,8 @@ FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
 FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
+FUZZ_TARGETS += ps_registry
+FUZZ_TARGETS += rtdb_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

@@ -102,6 +102,9 @@ schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 # 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
+# 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。
+schedule_tlc ResetRestoreWhole "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ResetRestoreWhole store_first Whole
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
@@ -114,5 +117,12 @@ schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
 schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
+# Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
+schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
+schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
+schedule_tlc_violation PubsubRegistry no_detach AttachedToLiveIncarnation
+schedule_tlc_violation PubsubRegistry no_record IssuedCursorResolves
+schedule_tlc_violation PubsubRegistry snapshots_by_name TopicSnapshotsOfThisIncarnation
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

@@ -17,6 +17,7 @@ jiff-tzdb = "1"
 fireemu-core-events = { path = "../../../firebase-emulator/crates/fireemu-core-events" }
 fireemu-core-pubsub = { path = "../../../firebase-emulator/crates/fireemu-core-pubsub" }
 fireemu-core-database = { path = "../../../firebase-emulator/crates/fireemu-core-database" }
+fireemu-adapter-database = { path = "../../../firebase-emulator/crates/fireemu-adapter-database" }
 fireemu-proto-firestore = { path = "../../../firebase-emulator/crates/fireemu-proto-firestore" }
 fireemu-proto-pubsub = { path = "../../../firebase-emulator/crates/fireemu-proto-pubsub" }
 prost = "0.13"

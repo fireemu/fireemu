@@ -14,6 +14,8 @@ use fireemu_core_pubsub::{Filter, PubSubError, PubsubMessage, SubscriptionName, 
 
 #[path = "pubsub_pb.rs"]
 mod pb_wire;
+#[path = "pubsub_registry.rs"]
+mod registry;
 
 /// Deterministic generator (splitmix64), so a divergence reproduces.
 struct Rng(u64);
@@ -416,6 +418,7 @@ pub fn run_diff_pubsub(c_cli: &str) {
     label_cases(&mut rng, &mut s);
     let scalars = scalar_cases(&mut s);
     assert_eq!(scalars, 0x11_0000 - 0x800);
+    let sequences = registry::registry_cases(&mut rng, &mut s);
 
     let mut child = Command::new(c_cli)
         .arg("diff-pubsub")
@@ -466,7 +469,7 @@ pub fn run_diff_pubsub(c_cli: &str) {
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-        "[diff-oracle] Pub/Sub names, messages, labels, filters and Unicode tables ({} cases: {summary}; {scalars} scalars) matched `fireemu_core_pubsub` and Rust `{{:?}}` 100% (0 divergences).",
+        "[diff-oracle] Pub/Sub names, messages, labels, filters, Unicode tables and registry operations ({} cases: {summary}; {scalars} scalars; {sequences} registry sequences) matched `fireemu_core_pubsub` and Rust `{{:?}}` 100% (0 divergences).",
         lines.len()
     );
     pb_wire::run_diff_pubsub_pb(c_cli);

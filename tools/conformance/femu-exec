@@ -248,7 +248,14 @@ def main() -> int:
         # 準備がすべて済んでから、要求された場所へready fileを置く（途中の状態を見せない）。
         if requested_ready is not None:
             staging = requested_ready.with_name(requested_ready.name + ".femu-exec.tmp")
-            staging.write_text(ready_file.read_text(encoding="utf-8"), encoding="utf-8")
+            # ready fileは制御トークンを（構成によってはStorageの能力資格情報も）含むので、参照と同じく0600で置く。
+            try:
+                staging.unlink()
+            except FileNotFoundError:
+                pass
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(ready_file.read_text(encoding="utf-8"))
             os.replace(staging, requested_ready)
 
         child_proc = subprocess.Popen(child, env=env)
