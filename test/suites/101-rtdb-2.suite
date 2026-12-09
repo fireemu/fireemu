@@ -9,3 +9,4 @@ test_rtdb_2_oom_atomicity
 test_rtdb_2_limits
 test_rtdb_2_json_helpers
 test_rtdb_2_golden_scripts
+test_rtdb_2_mutation_boundaries

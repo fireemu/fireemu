@@ -14,7 +14,8 @@
   X(test_rtdb_2_oom_atomicity)            \
   X(test_rtdb_2_limits)                   \
   X(test_rtdb_2_json_helpers)             \
-  X(test_rtdb_2_golden_scripts)
+  X(test_rtdb_2_golden_scripts)           \
+  X(test_rtdb_2_mutation_boundaries)
 
 /* --- Helpers --- */
 
@@ -993,5 +994,143 @@ static FEMU_TEST_NOINLINE void test_rtdb_2_golden_scripts(void) {
   fclose(fp);
   rt2_close(&t);
   CHECK(rows >= 1000U);
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+}
+
+/* --- O11: boundaries the first mutation run left open --- */
+
+/* The allocating steps of one write on a new tree. */
+static size_t rt2_write_steps(const char *line) {
+  rt2_t t;
+  rt2_open(&t);
+  femu_rtdb_tree_debug_fail_at(0U);
+  CHECK(strncmp(rt2_run(&t, line), "Ok", 2U) == 0);
+  size_t steps = femu_rtdb_tree_debug_steps();
+  rt2_close(&t);
+  return steps;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_2_mutation_boundaries(void) {
+  /* A leaf rewritten with another value of the same kind and length is a change (the unchanged check compares
+     bytes, not lengths), and so is a priority string of the same length. */
+  static const char *const cases[][2] = {
+    {"W\tp:/s\t\"abc\"", "Ok\t\"abc\""},
+    {"W\tp:/s\t\"abd\"", "Ok\t\"abd\""},
+    {"G\tp:/s\te", "\"abd\""},
+    {"W\tp:/t\ttrue", "Ok\ttrue"},
+    {"W\tp:/t\tfalse", "Ok\tfalse"},
+    {"G\tp:/t\te", "false"},
+    {"W\tp:/t\ttrue", "Ok\ttrue"},
+    {"G\tp:/t\te", "true"},
+    {"W\tp:/q\t{\".value\":1,\".priority\":\"pa\"}", "Ok\t{\".priority\":\"pa\",\".value\":1}"},
+    {"W\tp:/q\t{\".value\":1,\".priority\":\"pb\"}", "Ok\t{\".priority\":\"pb\",\".value\":1}"},
+    {"G\tp:/q\te", "{\".priority\":\"pb\",\".value\":1}"},
+    /* Twenty digits that wrap to 0 in 64 bits, and the byte after '9': neither is an array index. */
+    {"W\tp:/a\t{\"18446744073709551616\":1}", "Ok\t{\"18446744073709551616\":1}"},
+    {"G\tp:/a\tp", "{\"18446744073709551616\":1}"},
+    {"W\tp:/c\t{\"0\":1,\"1\":1,\"2\":1,\"3\":1,\"4\":1,\":\":1}", "Ok\t{\"0\":1,\"1\":1,\"2\":1,\"3\":1,\"4\":1,\":\":1}"},
+    {"G\tp:/c\tp", "{\"0\":1,\"1\":1,\"2\":1,\"3\":1,\"4\":1,\":\":1}"},
+    /* Deleting below a leaf removes nothing, so no ancestor is pruned. */
+    {"W\tp:/l\t1", "Ok\t1"},
+    {"W\tp:/l/b/c\tnull", "Ok\tnull"},
+    {"G\tp:/l\te", "1"},
+  };
+  rt2_expect_all(cases, RT2_COUNT(cases));
+
+  /* A record of 128 bytes is written from the stack buffer; one of 129 bytes takes one more allocating step. */
+  static char line[4096];
+  size_t at = (size_t)snprintf(line, sizeof(line), "W\tp:/x\t\"");
+  at = rt2_repeat(line, at, "a", 126U);
+  rt2_repeat(line, at, "\"", 1U);
+  size_t small = rt2_write_steps(line);
+  at = (size_t)snprintf(line, sizeof(line), "W\tp:/x\t\"");
+  at = rt2_repeat(line, at, "a", 127U);
+  rt2_repeat(line, at, "\"", 1U);
+  CHECK(rt2_write_steps(line) == small + 1U);
+
+  /* A built path whose encoding leaves eight bytes of the key buffer: an integer key (nine bytes) does not fit,
+     and one that leaves nine does. Both name nothing. */
+  rt2_t t;
+  rt2_open(&t);
+  at = (size_t)snprintf(line, sizeof(line), "G\tk:");
+  at = rt2_repeat(line, at, "1/", 427U);
+  rt2_repeat(line, at, "ab/7\tp", 1U);
+  rt2_expect(&t, line, "null");
+  at = (size_t)snprintf(line, sizeof(line), "G\tk:");
+  at = rt2_repeat(line, at, "1/", 426U);
+  rt2_repeat(line, at, "a/a/a/a/7\tp", 1U);
+  rt2_expect(&t, line, "null");
+  /* A one-byte key under a path that fills the path buffer: too long, not an invalid key. */
+  at = (size_t)snprintf(line, sizeof(line), "C\tk:");
+  at = rt2_repeat(line, at, "b", 768U);
+  at = rt2_repeat(line, at, "/", 1U);
+  at = rt2_repeat(line, at, "b", 768U);
+  rt2_repeat(line, at, "\tz\t1", 1U);
+  rt2_expect(&t, line, "PathTooLong");
+
+  /* The next child: `after` of exactly the path limit is a key, one byte more is not; the name must fit `cap`. */
+  rt2_expect(&t, "W\tp:/n\t{\"zz\":1,\"zzz\":2}", "Ok\t{\"zz\":1,\"zzz\":2}");
+  femu_rtdb_path_t root, parent;
+  femu_rtdb_path_root(&root);
+  CHECK(femu_rtdb_path_child(&root, (const uint8_t *)"n", 1U, &parent) == FEMU_RTDB_OK);
+  static uint8_t after[FEMU_RTDB_MAX_PATH_BYTES + 1U];
+  uint8_t name[8];
+  size_t name_len = 0U;
+  memset(after, 'y', sizeof(after));
+  CHECK(femu_rtdb_tree_next_child(&t.script.tree, &parent, after, FEMU_RTDB_MAX_PATH_BYTES, name, sizeof(name),
+                                  &name_len));
+  CHECK(name_len == 2U && memcmp(name, "zz", 2U) == 0);
+  CHECK(!femu_rtdb_tree_next_child(&t.script.tree, &parent, after, FEMU_RTDB_MAX_PATH_BYTES + 1U, name,
+                                   sizeof(name), &name_len));
+  name_len = 0U;
+  CHECK(femu_rtdb_tree_next_child(&t.script.tree, &parent, (const uint8_t *)"zz", 2U, name, 3U, &name_len));
+  CHECK(name_len == 3U && memcmp(name, "zzz", 3U) == 0);
+  memset(name, 0, sizeof(name));
+  CHECK(!femu_rtdb_tree_next_child(&t.script.tree, &parent, (const uint8_t *)"zz", 2U, name, 2U, &name_len));
+  CHECK(name[0] == 0U);
+  rt2_close(&t);
+
+  /* Buffers of the exact size, so that a read or write one past the end is an error under the sanitizers. */
+  uint8_t *key = (uint8_t *)malloc(3U);
+  uint8_t *seg = (uint8_t *)malloc(5U);
+  uint8_t *back = (uint8_t *)malloc(3U);
+  CHECK(key != NULL && seg != NULL && back != NULL);
+  memcpy(key, "abc", 3U);
+  CHECK(femu_rtdb_tree_encode_key(key, 3U, seg) == 5U);
+  size_t back_len = 0U;
+  CHECK(femu_rtdb_tree_decode_key(seg, 5U, back, &back_len) == 5U && back_len == 3U && memcmp(back, key, 3U) == 0);
+  /* Without its terminator the segment is not one. */
+  CHECK(femu_rtdb_tree_decode_key(seg, 4U, back, &back_len) == 0U);
+  uint8_t *open_seg = (uint8_t *)malloc(4U);
+  CHECK(open_seg != NULL);
+  memcpy(open_seg, seg, 4U);
+  CHECK(femu_rtdb_tree_decode_key(open_seg, 4U, back, &back_len) == 0U);
+  free(open_seg);
+  free(back);
+  free(seg);
+  free(key);
+
+  /* An object without the member looked for, its members in a buffer of the exact size. */
+  femu_rtdb_json_t one = {0};
+  one.kind = FEMU_RTDB_JSON_NUMBER;
+  femu_rtdb_member_t *members = (femu_rtdb_member_t *)malloc(sizeof(*members));
+  CHECK(members != NULL);
+  members[0].key = (const uint8_t *)"a";
+  members[0].key_len = 1U;
+  members[0].value = &one;
+  femu_rtdb_json_t object = {0};
+  object.kind = FEMU_RTDB_JSON_OBJECT;
+  object.members = members;
+  object.count = 1U;
+  CHECK(!femu_rtdb_json_has_server_value(&object));
+  free(members);
+
+  /* Two and three members out of order are sorted (the last merge pass is not skipped). */
+  femu_rtdb_member_t pair[2] = {{(const uint8_t *)"b", 1U, &one}, {(const uint8_t *)"a", 1U, &one}};
+  CHECK(femu_rtdb_json_sort_members(pair, 2U) == 2U && pair[0].key[0] == 'a' && pair[1].key[0] == 'b');
+  femu_rtdb_member_t three[3] = {
+    {(const uint8_t *)"c", 1U, &one}, {(const uint8_t *)"b", 1U, &one}, {(const uint8_t *)"a", 1U, &one}};
+  CHECK(femu_rtdb_json_sort_members(three, 3U) == 3U);
+  CHECK(three[0].key[0] == 'a' && three[1].key[0] == 'b' && three[2].key[0] == 'c');
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 }
