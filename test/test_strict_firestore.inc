@@ -68,6 +68,29 @@ static uint32_t sf_grpc_get(sf_ctx_t *c, const char *authorization, const char *
   return sf_grpc(c, "GetDocument", authorization, pb, n, out_msg);
 }
 
+/* A Listen request opening a documents target (`target_id` 1) on `doc`, in `database`. */
+static size_t sf_listen_request_in(uint8_t *req, const char *database, const char *doc) {
+  uint8_t docs[256], target[300];
+  size_t dn = m5_pb_cstr(docs, 2U, doc);
+  size_t tn = m5_pb_bytes(target, 3U, docs, dn);
+  tn += m5_pb_varint_field(target + tn, 5U, 1U);
+  size_t rn = m5_pb_cstr(req, 1U, database);
+  return rn + m5_pb_bytes(req + rn, 2U, target, tn);
+}
+
+static size_t sf_listen_request(uint8_t *req, const char *doc) {
+  return sf_listen_request_in(req, "projects/p1/databases/(default)", doc);
+}
+
+/* Whether `len` bytes at `p` hold `needle`. */
+static bool sf_bytes_have(const uint8_t *p, size_t len, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; p != NULL && i + n <= len; i++) {
+    if (memcmp(p + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
 /* Reference `rules.rs` `without_ruleset` and `require_owner`: production refuses every end-user request to a database
  * that has no ruleset with its usual denial (strict); the official emulator allows it (emulator). The owner is never
  * judged. */
@@ -199,6 +222,33 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     uint8_t pb[256];
     size_t n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/named-db");
     CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", pb, n, &msg) == (strict ? 5U : 0U));
+    /* The Write and Listen streams' first requests name the database too. */
+    {
+      femu_grpc_write_stream_t *ws = femu_services_write_stream_create(&c.svc);
+      CHECK(ws != NULL);
+      uint32_t st = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0U;
+      bool mutated = false;
+      CHECK(femu_services_write_stream_step(&c.svc, ws, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, n),
+                                            c.now, &c.arena, &st, &msg, &framed, &flen, &mutated));
+      free(framed);
+      CHECK(st == (strict ? 5U : 0U));
+      if (strict) CHECK(msg != NULL && strcmp(msg, kMissing) == 0);
+      femu_services_write_stream_destroy(ws);
+      uint8_t req[512];
+      size_t rn = sf_listen_request_in(req, "projects/p1/databases/named-db", "projects/p1/databases/named-db/documents/c/a");
+      femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c.svc);
+      CHECK(ls != NULL);
+      framed = NULL;
+      flen = 0U;
+      CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
+                                             c.now, &c.arena, &st, &msg, &framed, &flen));
+      free(framed);
+      CHECK(st == (strict ? 5U : 0U));
+      if (strict) CHECK(msg != NULL && strcmp(msg, kMissing) == 0);
+      femu_services_listen_stream_destroy(ls);
+    }
     /* `(default)` always exists. */
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
     CHECK(sf_grpc_get(&c, "Bearer owner", FSC_NAME "/c/a", &msg) == 0U);
@@ -338,6 +388,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
       {"'a\\ud83d'.split(',').size() == 1", true, false},
       {"'a,b'.split('\\ud83d').size() == 1", true, false},
       {"'a,b'.split(',').size() == 2", true, true},
+      /* Each end of the surrogate ranges is one unit; the characters either side of them are ordinary ones. */
+      {"'\\ud800'.size() == 1 && '\\udbff'.size() == 1 && '\\udc00'.size() == 1 && '\\udfff'.size() == 1", true, true},
+      {"'\\ud7ff'.size() == 1 && '\\ue000'.size() == 1 && '\\ud7ff' != '\\ufffd'", true, true},
+      {"'\\ud800' != '\\udfff'", false, true},
+      {"'\\udbff' == '\\ufffd'", true, false},
   };
   const size_t n = sizeof(kCases) / sizeof(kCases[0]);
   char rules[8192];
@@ -363,6 +418,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
       if (got != (allows ? 404U : 403U)) fprintf(stderr, "lone surrogates: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
       CHECK(got == (allows ? 404U : 403U));
     }
+    /* Storage rules are compiled the same way (the data port's `/v0` takes tokens of the emulator's project). */
+    c.svc.project_id = femu_slice_from_cstr("p1");
+    CHECK(femu_services_set_storage_rules(&c.svc,
+                                          femu_slice_from_cstr("rules_version = '2'; service firebase.storage { match "
+                                                               "/b/{bucket}/o/{name} { allow read: if '\\ud83d' != "
+                                                               "'\\ufffd'; } }"),
+                                          NULL, NULL) == FEMU_CEL_OK);
+    femu_slice_t rb;
+    uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", "/v0/b/p1.appspot.com/o/x", "", user, NULL, &rb);
+    if (got != (strict ? 404U : 403U)) fprintf(stderr, "lone storage: profile %d answered %u %.*s\n", strict, got, (int)rb.len, (const char *)rb.ptr);
+    CHECK(got == (strict ? 404U : 403U));
     sf_close(&c);
   }
 }
@@ -401,7 +467,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_non_document_access(void) {
     used += (size_t)snprintf(rules + used, sizeof(rules) - used, " match /c%zu/{d} { allow get: if %s; }", i, kCases[i].expr);
     CHECK(used < sizeof(rules));
   }
-  used += (size_t)snprintf(rules + used, sizeof(rules) - used, " } }");
+  /* A query is judged the same way. */
+  used += (size_t)snprintf(rules + used, sizeof(rules) - used,
+                           " match /q/{d} { allow list: if !exists(/databases/$(database)/documents/ctl); } } }");
   CHECK(used < sizeof(rules));
   for (int strict = 0; strict <= 1; strict++) {
     sf_ctx_t c;
@@ -418,6 +486,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_non_document_access(void) {
       if (got != (allows ? 404U : 403U)) fprintf(stderr, "non-document access: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
       CHECK(got == (allows ? 404U : 403U));
     }
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", user,
+                  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}]}}", &rb) == (strict ? 403U : 200U));
     sf_close(&c);
   }
 }
@@ -535,11 +605,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
       femu_slice_t rb;
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);
       int64_t now_s = femu_services_i128_to_ts(c.now).seconds;
-      char e1[96], e2[96], e3[96], e4[96];
+      char e1[96], e2[96], e3[96], e4[96], e5[96], e6[96];
       snprintf(e1, sizeof(e1), ",\"exp\":%lld", (long long)(now_s - 29));
       snprintf(e2, sizeof(e2), ",\"exp\":%lld", (long long)(now_s - 30));
       snprintf(e3, sizeof(e3), ",\"iat\":%lld", (long long)(now_s + 1));
       snprintf(e4, sizeof(e4), ",\"auth_time\":%lld", (long long)(now_s + 1));
+      snprintf(e5, sizeof(e5), ",\"iat\":%lld", (long long)now_s);
+      snprintf(e6, sizeof(e6), ",\"auth_time\":%lld", (long long)now_s);
       const struct {
         const char *authz;
         uint16_t strict_status; /* the emulator profile's is 200 or 401: `emulator_ok` */
@@ -554,6 +626,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
           {sf_id_token(&c, kTyp, e3, "iat"), 403U, true, NULL},
           {sf_id_token(&c, kTyp, "", "iat"), 403U, true, NULL},
           {sf_id_token(&c, kTyp, e4, "auth_time"), 403U, true, NULL},
+          {sf_id_token(&c, kTyp, e5, "iat"), 200U, true, NULL},
+          {sf_id_token(&c, kTyp, e6, "auth_time"), 200U, true, NULL},
           {sf_id_token(&c, kTyp, "", "auth_time"), 403U, true, NULL},
           {sf_id_token(&c, kTyp, "", "iss"), 403U, true, NULL},
           {sf_id_token(&c, kTyp, ",\"iss\":\"https://securetoken.google.com/p2\"", "iss"), 403U, true, NULL},
@@ -582,6 +656,41 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
       if (strict) CHECK(msg != NULL && strcmp(msg, kExpired) == 0);
       CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", "iat"), FSC_NAME "/c/a", &msg) == (strict ? 7U : 0U));
       CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", ""), FSC_NAME "/c/a", &msg) == 0U);
+      /* A Listen stream keeps its caller's token: a sync after a write is judged as that caller, not anonymously. */
+      CHECK(femu_services_set_rules(&c.svc,
+                                    femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                         "/databases/{db}/documents/{p=**} { allow read: if "
+                                                         "request.auth != null; allow write: if true; } }"),
+                                    NULL, NULL) == FEMU_CEL_OK);
+      for (int signed_in = 0; signed_in <= 1; signed_in++) {
+        uint8_t req[512];
+        size_t rn = sf_listen_request(req, FSC_NAME "/c/a");
+        femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c.svc);
+        CHECK(ls != NULL);
+        uint32_t st = 99U;
+        uint8_t *framed = NULL;
+        size_t flen = 0U;
+        const char *authz = signed_in ? sf_id_token(&c, kTyp, "", "") : "";
+        CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr(authz), femu_slice_from_bytes(req, rn), c.now,
+                                               &c.arena, &st, &msg, &framed, &flen));
+        bool denied = sf_bytes_have(framed, flen, "Missing or insufficient permissions.");
+        free(framed);
+        CHECK(st == 0U && denied == (signed_in == 0));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner",
+                      signed_in ? "{\"fields\":{\"n\":{\"integerValue\":\"6\"}}}" : "{\"fields\":{\"n\":{\"integerValue\":\"5\"}}}",
+                      &rb) == 200U);
+        if (signed_in) {
+          framed = NULL;
+          flen = 0U;
+          CHECK(femu_services_listen_stream_sync(&c.svc, ls, c.now, &c.arena, &st, &msg, &framed, &flen));
+          denied = sf_bytes_have(framed, flen, "Missing or insufficient permissions.");
+          bool changed = sf_bytes_have(framed, flen, FSC_NAME "/c/a");
+          free(framed);
+          if (!(st == 0U && !denied && changed)) fprintf(stderr, "listen sync: strict %d exact %d st %u denied %d changed %d len %zu\n", strict, exact, st, denied, changed, flen);
+          CHECK(st == 0U && !denied && changed);
+        }
+        femu_services_listen_stream_destroy(ls);
+      }
       sf_close(&c);
     }
   }
@@ -608,6 +717,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
       {"orderBy=a%20sideways", "Invalid order by clause \\\"a sideways\\\"."},
       {"orderBy=a,", "Invalid order by clause \\\"a,\\\"."},
       {"orderBy=a,a", "order by clause cannot contain duplicate fields a"},
+      {"orderBy=a,b", NULL},
+      {"orderBy=b,a,b", "order by clause cannot contain duplicate fields b"},
+      {"pageSize=%2B", "Invalid value at 'page_size' (TYPE_INT32), \\\"+\\\""},
       {"showMissing=true&orderBy=a", "cannot specify an order when show_missing is true"},
       {"showMissing=", "Invalid value at 'show_missing' (TYPE_BOOL), \\\"\\\""},
       {"pageToken=garbage", "invalid page token"},
@@ -648,6 +760,42 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
     snprintf(q, sizeof(q), "pageToken=%s&orderBy=a", tok);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 400U);
     CHECK(fsc_has(rb, strict ? "\"Invalid page token.\"" : "\"Invalid argument\""));
+    /* A token is this build's shape (16 lower-case hex digits, a newline, a name) or garbage; production answers the
+     * first with "Invalid page token." when it is not this listing's, the second with "invalid page token". */
+    static const struct {
+      const char *raw;
+      bool ours;
+    } kTokens[] = {
+        {"0123456789abcdef\nx", true},  {"0123456789abcdef\n", false}, {"0123456789abcdeg\nx", false},
+        {"/123456789abcdef\nx", false}, {":123456789abcdef\nx", false}, {"`123456789abcdef\nx", false},
+        {"g123456789abcdef\nx", false}, {"0123456789abcdef-x", false},  {"9fa0456789abcdef\nx", true},
+    };
+    for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
+      femu_slice_t enc;
+      CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].raw), &c.arena, &enc) == FEMU_CRYPTO_OK);
+      snprintf(q, sizeof(q), "pageToken=%.*s", (int)enc.len, (const char *)enc.ptr);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 400U);
+      const char *want = !strict ? "\"Invalid argument\"" : kTokens[i].ours ? "\"Invalid page token.\"" : "\"invalid page token\"";
+      if (!fsc_has(rb, want)) fprintf(stderr, "page token %zu answered %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
+      CHECK(fsc_has(rb, want));
+    }
+    /* The longest token read is 16 KiB of text (`FEMU_FS_MAX_PAGE_TOKEN_BYTES`); one byte more is no token at all. */
+    {
+      enum { SF_MAX_PAGE_TOKEN_BYTES = 16384 };
+      size_t raw_len = (SF_MAX_PAGE_TOKEN_BYTES / 4U) * 3U;
+      char *raw = (char *)femu_arena_alloc(&c.arena, raw_len);
+      CHECK(raw != NULL);
+      memset(raw, 'x', raw_len);
+      memcpy(raw, "0123456789abcdef\n", 17U);
+      femu_slice_t enc;
+      CHECK(femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)raw, raw_len), &c.arena, &enc) == FEMU_CRYPTO_OK);
+      CHECK(enc.len == SF_MAX_PAGE_TOKEN_BYTES);
+      char *big = (char *)femu_arena_alloc(&c.arena, enc.len + 16U);
+      CHECK(big != NULL);
+      snprintf(big, enc.len + 16U, "pageToken=%.*s", (int)enc.len, (const char *)enc.ptr);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", big, "owner", NULL, &rb) == 400U);
+      CHECK(fsc_has(rb, strict ? "\"Invalid page token.\"" : "\"Invalid argument\""));
+    }
     sf_close(&c);
   }
 }

@@ -787,7 +787,7 @@ static bool parse_path_segments(cel_parser_t *p,
 
 /* Whether `at` starts a lone surrogate unit a strict-profile literal holds (`ED A0..BF 80..BF`). */
 static bool cel_lone_unit_at(femu_slice_t s, size_t at) {
-  return at < s.len && s.len - at >= 3U && s.ptr[at] == 0xEDU && s.ptr[at + 1U] >= 0xA0U && s.ptr[at + 1U] <= 0xBFU &&
+  return at + 3U <= s.len && s.ptr[at] == 0xEDU && s.ptr[at + 1U] >= 0xA0U && s.ptr[at + 1U] <= 0xBFU &&
          s.ptr[at + 2U] >= 0x80U && s.ptr[at + 2U] <= 0xBFU;
 }
 
@@ -3341,17 +3341,9 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       bv.u.slice_v = s;
       return bv;
     }
-    /* Production fails a regular expression call that a lone surrogate unit takes part in (reference `eval.rs`
-     * `ill_formed_string_call`: `m-hi-lit`, `rep-hi`, `split-hi`); only a strict-profile literal holds one. */
-    if (argc >= 1U && argc <= 2U &&
-        (femu_slice_eq(mname, femu_slice_from_cstr("matches")) || femu_slice_eq(mname, femu_slice_from_cstr("replace")) ||
-         femu_slice_eq(mname, femu_slice_from_cstr("split")))) {
-      bool lone = cel_text_has_lone_unit(s);
-      for (size_t i = 0U; i < argc; i++) {
-        if (args[i].kind == FEMU_CEL_VAL_STRING && cel_text_has_lone_unit(args[i].u.slice_v)) lone = true;
-      }
-      if (lone) return make_soft_err();
-    }
+    /* A lone surrogate unit (a strict-profile literal, `ED A0..BF 80..BF`) is not UTF-8, so RE2 refuses a pattern,
+     * subject or replacement holding one and matches(), replace() and split() fail, as production's do (reference
+     * `eval.rs` `ill_formed_string_call`: `m-hi-lit`, `rep-hi`, `split-hi`). */
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("matches")) &&
         args[0].kind == FEMU_CEL_VAL_STRING) {
       femu_re2_prog_t dyn_prog;

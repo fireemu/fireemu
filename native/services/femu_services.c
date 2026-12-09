@@ -5470,7 +5470,6 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.abstract_path = abstract_path;
   ereq.max_doc_reads = FEMU_CEL_DOC_READS_STORAGE;
   ereq.doc_lookup = svc_doc_lookup_cb;
-  ereq.non_document_access_fails = svc->profile.kind == FEMU_PROFILE_STRICT;
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
