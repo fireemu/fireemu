@@ -1080,7 +1080,7 @@ static void ms_fn_keys(femu_server_t *srv, const char *project, const char *want
   CHECK(keys != NULL && strcmp(keys + 21, want) == 0);
 }
 
-/* While the first worker starts, the data and Functions ports admit nobody (their clients wait in the backlog);
+/* While the first worker starts, the data, Functions and Storage ports admit nobody (their clients wait in the backlog);
  * while a worker restarts after `/reset`, every data port (Storage included) is served. */
 static FEMU_TEST_NOINLINE void test_mut_server_fn_startup_admission(void) {
   ms_fake_fn_t f;
@@ -1094,14 +1094,30 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_startup_admission(void) {
   cfg.functions_runner_script = f.runner;
   cfg.storage_port_enabled = true;
   femu_server_t srv;
-  CHECK(femu_server_init(&srv, &cfg));
+  /* The Storage port is fixed beforehand (the worker is not told it): a free port is taken from the OS and given back,
+   * and another is tried if it was taken in between. */
+  bool started = false;
+  for (int attempt = 0; attempt < 5 && !started; attempt++) {
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(probe >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t sl = sizeof(sa);
+    CHECK(bind(probe, (struct sockaddr *)&sa, sizeof(sa)) == 0 && getsockname(probe, (struct sockaddr *)&sa, &sl) == 0);
+    close(probe);
+    cfg.storage_port = ntohs(sa.sin_port);
+    char ports[64];
+    snprintf(ports, sizeof(ports), "{\"storage\":%u}", (unsigned)cfg.storage_port);
+    m7_write_text_file(f.dir, "ports.json", ports);
+    started = femu_server_init(&srv, &cfg);
+  }
+  CHECK(started && srv.bound_storage_port == cfg.storage_port);
   /* The probes were left in the listeners' backlogs: no connection was taken during startup. */
   CHECK(ms_active_conns(&srv) == 0U);
-  ms_fn_keys(&srv, "demo-fk", "us-central1-fsno, us-central1-fnno, us-central1-stna");
+  ms_fn_keys(&srv, "demo-fk", "us-central1-fsno, us-central1-fnno, us-central1-stno");
 
-  char ports[64];
-  snprintf(ports, sizeof(ports), "{\"storage\":%u}", (unsigned)srv.bound_storage_port);
-  m7_write_text_file(f.dir, "ports.json", ports);
   static uint8_t resp[8192];
   static const char kReset[] = "POST /reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
   size_t got = loopback_exchange_eof(&srv, srv.bound_http_port, (const uint8_t *)kReset, sizeof(kReset) - 1U, resp,
