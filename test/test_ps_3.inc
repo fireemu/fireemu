@@ -33,7 +33,8 @@
   X(test_ps_3_subscription_update_read)   \
   X(test_ps_3_ack_token)                  \
   X(test_ps_3_delivery_requests)          \
-  X(test_ps_3_delivery_responses)
+  X(test_ps_3_delivery_responses)         \
+  X(test_ps_3_mutation_gaps)
 
 /* --- Shared helpers --- */
 
@@ -3787,4 +3788,167 @@ static FEMU_TEST_NOINLINE void test_ps_3_delivery_responses(void) {
   }
   CHECK(refused > 0U);
   ps2_end();
+}
+
+/* --- Boundaries the mutation run found unobserved --- */
+
+static bool ps3_same_error(const femu_ps_error_t *a, const femu_ps_error_t *b) {
+  bool ok = a->code == b->code && a->message != NULL && b->message != NULL && a->message_len == b->message_len &&
+            memcmp(a->message, b->message, a->message_len) == 0;
+  if (!ok) fprintf(stderr, "ps3: [%s] differs from [%s]\n", femu_ps_error_message(a), femu_ps_error_message(b));
+  return ok;
+}
+
+/* The production check of a subscription with these labels fails with the error of the label `bad_key` alone. */
+static void ps3_labels_fail_like(const femu_ps_attr_t *labels, size_t count, const char *bad_key) {
+  femu_ps_subscription_config_t c = ps3_config(PS3_S, PS3_T);
+  c.labels = labels;
+  c.label_count = count;
+  femu_ps_error_t got, want;
+  femu_ps_error_init(&got);
+  femu_ps_error_init(&want);
+  CHECK(!femu_ps_subscription_config_validate_production(&c, &got));
+  CHECK(!femu_ps_label_validate(ps2_s(bad_key), ps2_s("v"), &want));
+  CHECK(ps3_same_error(&got, &want));
+  femu_ps_error_reset(&got);
+  femu_ps_error_reset(&want);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_3_mutation_gaps(void) {
+  /* A negative duration with a one-nanosecond part: -1s + 1ns and -2s + 999999999ns. */
+  femu_ps_duration_t almost_minus_one = {-1, 1};
+  femu_ps_duration_t past_minus_one = {-2, 999999999};
+  CHECK(ps3_human_is(almost_minus_one, "-0.999999999s"));
+  CHECK(ps3_human_is(past_minus_one, "-1.000000001s"));
+
+  /* Labels are checked in key order whatever order they arrive in (the reference walks a BTreeMap). */
+  femu_ps_attr_t two_bad[2] = {{ps2_s("z!"), ps2_s("v")}, {ps2_s("a!"), ps2_s("v")}};
+  ps3_labels_fail_like(two_bad, 2U, "a!");
+  femu_ps_attr_t two_bad_sorted[2] = {{ps2_s("a!"), ps2_s("v")}, {ps2_s("z!"), ps2_s("v")}};
+  ps3_labels_fail_like(two_bad_sorted, 2U, "a!");
+  femu_ps_attr_t last_bad[3] = {{ps2_s("m"), ps2_s("v")}, {ps2_s("a"), ps2_s("v")}, {ps2_s("z!"), ps2_s("v")}};
+  ps3_labels_fail_like(last_bad, 3U, "z!");
+  femu_ps_attr_t middle_bad[4] = {
+      {ps2_s("z"), ps2_s("v")}, {ps2_s("m!"), ps2_s("v")}, {ps2_s("a"), ps2_s("v")}, {ps2_s("n!"), ps2_s("v")}};
+  ps3_labels_fail_like(middle_bad, 4U, "m!");
+  femu_ps_attr_t unsorted_good[3] = {{ps2_s("m"), ps2_s("v")}, {ps2_s("a"), ps2_s("v")}, {ps2_s("z"), ps2_s("v")}};
+  femu_ps_subscription_config_t good = ps3_config(PS3_S, PS3_T);
+  good.labels = unsorted_good;
+  good.label_count = 3U;
+  PS3_OK(femu_ps_subscription_config_validate_production(&good, &err));
+
+  /* Two input bytes make three characters, and the byte after them is not read. */
+  uint8_t two[3] = {0x01U, 0x02U, 0xffU};
+  char text[8];
+  CHECK(femu_ps_base64_nopad(two, 2U, false, text) == 3U && strcmp(text, "AQI") == 0);
+  uint8_t *exact = malloc(2U);
+  CHECK(exact != NULL);
+  exact[0] = 0xfbU;
+  exact[1] = 0xffU;
+  CHECK(femu_ps_base64_nopad(exact, 2U, true, text) == 3U && strcmp(text, "-_8") == 0);
+  CHECK(femu_ps_base64_nopad(exact, 2U, false, text) == 3U && strcmp(text, "+/8") == 0);
+  free(exact);
+
+  /* Four cursors fill a context's first allocation; looking up a fifth, unknown one stays inside it. */
+  femu_ps_registry_t *reg = ps3_registry();
+  femu_slice_t ctx = ps2_s("projects/p/topics");
+  femu_slice_t names[6] = {ps2_s("a"), ps2_s("b"), ps2_s("c"), ps2_s("d"), ps2_s("e"), ps2_s("f")};
+  femu_ps_page_t page;
+  char cursor[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+  cursor[0] = '\0';
+  for (int i = 0; i < 4; i++) {
+    PS3_OK(femu_ps_registry_paginate(reg, ctx, names, 6U, 1, ps2_s(cursor), true, &page, &err));
+    CHECK(page.first == (size_t)i && page.count == 1U && page.next_page_token.len == FEMU_PS_PAGE_TOKEN_LEN);
+    memcpy(cursor, page.token, sizeof(cursor));
+  }
+  char unknown[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+  femu_ps_page_token((const uint8_t *)"never-listed", 12U, unknown);
+  PS3_FAILS_LIKE(femu_ps_registry_paginate(reg, ctx, names, 6U, 1, ps2_s(unknown), true, &page, &err),
+                 FEMU_PS_INVALID_ARGUMENT, "Invalid page token given (token=");
+  /* The fifth cursor needs more room; when that allocation fails the page is refused and the four stay known. */
+  for (size_t fail = 1U; fail <= 2U; fail++) {
+    femu_ps_registry_debug_fail_at(fail);
+    femu_ps_error_t oom;
+    femu_ps_error_init(&oom);
+    bool ok = femu_ps_registry_paginate(reg, ctx, names, 6U, 1, ps2_s(cursor), true, &page, &oom);
+    femu_ps_registry_debug_fail_at(0U);
+    CHECK(!ok && oom.code == FEMU_PS_RESOURCE_EXHAUSTED);
+    femu_ps_error_reset(&oom);
+  }
+  femu_slice_t fewer[2] = {ps2_s("e"), ps2_s("f")};
+  PS3_OK(femu_ps_registry_paginate(reg, ctx, fewer, 2U, 1, ps2_s(cursor), true, &page, &err));
+  CHECK(page.first == 0U && page.count == 1U);
+  PS3_OK(femu_ps_registry_paginate(reg, ctx, names, 6U, 1, ps2_s(cursor), true, &page, &err));
+  CHECK(page.first == 4U && page.count == 1U);
+
+  /* A context that is exactly `{topic}/` or `projects/{project}/` belongs to that topic or project. */
+  femu_slice_t topic_ctx = ps2_s(PS3_T "/");
+  femu_slice_t project_ctx = ps2_s("projects/q/");
+  femu_slice_t deleted[2] = {ps2_s("c"), ps2_s("d")};
+  char topic_cursor[FEMU_PS_PAGE_TOKEN_LEN + 1U];
+  PS3_OK(femu_ps_registry_paginate(reg, topic_ctx, names, 6U, 2, ps2_s(""), true, &page, &err));
+  memcpy(topic_cursor, page.token, sizeof(topic_cursor));
+  PS3_OK(femu_ps_registry_paginate(reg, project_ctx, names, 6U, 2, ps2_s(""), true, &page, &err));
+  PS3_OK(femu_ps_registry_paginate(reg, topic_ctx, deleted, 2U, 2, ps2_s(topic_cursor), true, &page, &err));
+  PS3_OK(femu_ps_registry_paginate(reg, project_ctx, deleted, 2U, 2, ps2_s(topic_cursor), true, &page, &err));
+  PS3_OK(femu_ps_registry_delete_topic(reg, ps2_s(PS3_T), &err));
+  femu_ps_registry_clear_project(reg, ps2_s("q"));
+  PS3_FAILS_LIKE(femu_ps_registry_paginate(reg, topic_ctx, deleted, 2U, 2, ps2_s(topic_cursor), true, &page, &err),
+                 FEMU_PS_INVALID_ARGUMENT, "Invalid page token given (token=");
+  PS3_FAILS_LIKE(femu_ps_registry_paginate(reg, project_ctx, deleted, 2U, 2, ps2_s(topic_cursor), true, &page, &err),
+                 FEMU_PS_INVALID_ARGUMENT, "Invalid page token given (token=");
+  femu_ps_registry_free(reg);
+
+  /* A snapshot name that ends at `/snapshots/` has the shape and an empty id; one cut short has not the shape. */
+  reg = ps3_registry();
+  femu_ps_snapshot_t snap;
+  femu_ps_error_t got, want;
+  femu_ps_error_init(&got);
+  femu_ps_error_init(&want);
+  CHECK(!femu_ps_registry_get_snapshot(reg, ps2_s("projects/p/snapshots/"), 0, &snap, &got));
+  CHECK(!femu_ps_validate_resource_id(ps2_s(""), "snapshot", &want));
+  CHECK(ps3_same_error(&got, &want));
+  femu_ps_error_reset(&got);
+  femu_ps_error_reset(&want);
+  PS3_FAILS(femu_ps_registry_get_snapshot(reg, ps2_s("projects/p/snapshots"), 0, &snap, &err),
+            FEMU_PS_INVALID_ARGUMENT, "snapshot name must be projects/{p}/snapshots/{s}");
+  /* The prefix check does not read past a name shorter than the prefix (the buffer ends with the name). */
+  char *shorter = malloc(8U);
+  CHECK(shorter != NULL);
+  memcpy(shorter, "projects", 8U);
+  PS3_FAILS(femu_ps_registry_get_snapshot(reg, femu_slice_from_bytes((const uint8_t *)shorter, 8U), 0, &snap, &err),
+            FEMU_PS_INVALID_ARGUMENT, "snapshot name must be projects/{p}/snapshots/{s}");
+  free(shorter);
+
+  /* A snapshot is there one nanosecond before its expiry and gone at it. */
+  const int64_t week = FEMU_PS_SNAPSHOT_TTL_SECONDS * 1000000000LL;
+  const int64_t t0 = 1000;
+  PS3_OK(ps3_create_snapshot(reg, "projects/p/snapshots/n-0", PS3_S, t0, &err));
+  PS3_OK(femu_ps_registry_get_snapshot(reg, ps2_s("projects/p/snapshots/n-0"), t0 + week - 1, &snap, &err));
+  CHECK(snap.expire_at_nanos == t0 + week);
+  PS3_FAILS(femu_ps_registry_get_snapshot(reg, ps2_s("projects/p/snapshots/n-0"), t0 + week, &snap, &err),
+            FEMU_PS_NOT_FOUND, "snapshot projects/p/snapshots/n-0 not found");
+
+  /* The earliest expiry is tracked to the nanosecond: a later snapshot that expires one nanosecond before an earlier
+   * one (its oldest unacknowledged message is that much older) goes first. */
+  PS3_OK(ps3_create_snapshot(reg, "projects/p/snapshots/n-1", PS3_S, t0, &err));
+  femu_ps_snapshot_source_t older = {true, t0 - 1};
+  PS3_OK(femu_ps_registry_create_snapshot(reg, ps2_s("projects/p/snapshots/n-2"), ps2_s(PS3_S), NULL, 0U, t0, &older,
+                                          &snap, &err));
+  CHECK(snap.expire_at_nanos == t0 + week - 1);
+  CHECK(ps3_snapshots_are(reg, "p", t0 + week - 2, "projects/p/snapshots/n-1,projects/p/snapshots/n-2"));
+  CHECK(ps3_snapshots_are(reg, "p", t0 + week - 1, "projects/p/snapshots/n-1"));
+  CHECK(ps3_snapshots_are(reg, "p", t0 + week, ""));
+
+  /* At the end of the clock the expiry saturates exactly where the sum would pass INT64_MAX. */
+  static const int64_t kBack[3] = {1, 0, -1};
+  static const char *const kNames[3] = {"projects/p/snapshots/e-0", "projects/p/snapshots/e-1",
+                                        "projects/p/snapshots/e-2"};
+  for (size_t i = 0U; i < 3U; i++) {
+    int64_t now = INT64_MAX - week - kBack[i];
+    PS3_OK(femu_ps_registry_create_snapshot(reg, ps2_s(kNames[i]), ps2_s(PS3_S), NULL, 0U, now, NULL, &snap, &err));
+    CHECK(snap.created_at_nanos == now);
+    CHECK(snap.expire_at_nanos == (kBack[i] > 0 ? INT64_MAX - 1 : INT64_MAX));
+  }
+  femu_ps_registry_free(reg);
 }
