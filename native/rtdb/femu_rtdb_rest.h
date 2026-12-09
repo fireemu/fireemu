@@ -230,6 +230,9 @@ typedef struct {
   bool inspect_needs_owner;
   /* 0: FEMU_RTDB_REST_ARENA_MAX_BYTES. */
   size_t arena_max_bytes;
+  /* The largest answer body; a longer one is answered 500 instead (0: FEMU_RTDB_REST_MAX_RESPONSE_BYTES). The
+   * reference has no bound; this one keeps an answer inside what the port may queue for a client. */
+  size_t response_max_bytes;
 } femu_rtdb_rest_options_t;
 
 /* The reference's defaults: `fake-server`, everything allowed, the emulator profile. */
@@ -287,6 +290,13 @@ typedef struct {
 } femu_rtdb_request_t;
 
 #define FEMU_RTDB_RESPONSE_MAX_HEADERS 10U
+#define FEMU_RTDB_REST_MAX_RESPONSE_BYTES ((size_t)1024U * 1024U * 1024U)
+
+/* The Realtime Database's product port (femu_rtdb_server.c): the daemon's options, HTTP in and out. */
+struct femu_product_ops;
+extern const struct femu_product_ops femu_rtdb_product_ops;
+/* The database behind the port's context (for tests). */
+struct femu_rtdb_db *femu_rtdb_server_db(void *ctx);
 
 /* What is not served yet (`femu_rtdb_rest_pending`). */
 typedef enum {

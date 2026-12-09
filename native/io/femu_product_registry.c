@@ -41,6 +41,9 @@ const femu_product_ops_t femu_product_unimplemented_pubsub_ops = {
 /* --- The products ---
  * One row per product; a product's writer replaces `ops` in its own row with the product's ops. */
 
+/* The Realtime Database's port (native/rtdb/femu_rtdb_server.c). */
+extern const femu_product_ops_t femu_rtdb_product_ops;
+
 typedef struct {
   const char *name;
   uint16_t default_port;
@@ -51,7 +54,7 @@ typedef struct {
 
 static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
     [FEMU_PRODUCT_DATABASE] = {"database", FEMU_PRODUCT_PORT_DATABASE_DEFAULT, "FIREBASE_DATABASE_EMULATOR_HOST",
-                               &femu_product_unimplemented_database_ops, &femu_product_unimplemented_database_ops},
+                               &femu_rtdb_product_ops, &femu_product_unimplemented_database_ops},
 
     [FEMU_PRODUCT_PUBSUB] = {"pubsub", FEMU_PRODUCT_PORT_PUBSUB_DEFAULT, "PUBSUB_EMULATOR_HOST",
                              &femu_product_unimplemented_pubsub_ops, &femu_product_unimplemented_pubsub_ops},

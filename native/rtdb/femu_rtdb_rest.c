@@ -122,6 +122,7 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   memcpy(db->default_namespace, name.ptr, name.len + 1U);
   db->options.default_namespace = db->default_namespace;
   if (db->options.arena_max_bytes == 0U) db->options.arena_max_bytes = FEMU_RTDB_REST_ARENA_MAX_BYTES;
+  if (db->options.response_max_bytes == 0U) db->options.response_max_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
   femu_rtdb_push_id_init(&db->push_ids, seed);
   return db;
 }
@@ -1556,6 +1557,9 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
     answer_malformed_escape(response, request->target, db->options.core.production_shapes);
   } else {
     dispatch(&call);
+  }
+  if (response->body.len > db->options.response_max_bytes) {
+    answer_error(response, 500U, "The answer is larger than this server sends");
   }
   femu_arena_destroy(&arena);
 }

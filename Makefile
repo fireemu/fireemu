@@ -90,6 +90,7 @@ RTDB_SRCS += native/rtdb/femu_rtdb_body.c
 RTDB_SRCS += native/rtdb/femu_rtdb_namespace.c
 RTDB_SRCS += native/rtdb/femu_rtdb_request.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rest.c
+RTDB_SRCS += native/rtdb/femu_rtdb_server.c
 LIB_SRCS += $(RTDB_SRCS)
 
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
