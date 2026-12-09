@@ -13,7 +13,8 @@
   X(test_strict_firestore_4_index_missing_report) \
   X(test_strict_firestore_4_index_properties) \
   X(test_strict_firestore_4_rules_many_siblings) \
-  X(test_strict_firestore_4_session_signed_tokens)
+  X(test_strict_firestore_4_session_signed_tokens) \
+  X(test_strict_firestore_4_rules_before_preconditions)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -1829,4 +1830,83 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   CHECK(sf4_get_as(&c, femu_slice_from_cstr(sf_user(&c, "alice")), "own/bob", &rb) == 403U);
   sf_close(&other);
   sf_close(&c);
+}
+
+/* --- A commit's rules are judged before its preconditions --- */
+
+#define SF4_NAME "projects/p1/databases/(default)/documents/"
+
+/* POST `:commit` of one or two writes; each write is `{"update":{"name":...,"fields":{"n":1}},"currentDocument":<pc>}`. */
+static uint16_t sf4_commit(sf_ctx_t *c, const char *bearer, const char *doc1, const char *pc1, const char *doc2,
+                           const char *pc2, femu_slice_t *rb) {
+  char body[1024];
+  size_t n = sf4_appendf(body, sizeof(body), 0U,
+                         "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}%s%s}",
+                         doc1, pc1 != NULL ? ",\"currentDocument\":" : "", pc1 != NULL ? pc1 : "");
+  if (doc2 != NULL) {
+    n = sf4_appendf(body, sizeof(body), n,
+                    ",{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{\"n\":{\"integerValue\":\"1\"}}}%s%s}", doc2,
+                    pc2 != NULL ? ",\"currentDocument\":" : "", pc2 != NULL ? pc2 : "");
+  }
+  (void)sf4_appendf(body, sizeof(body), n, "]}");
+  return fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":commit", "", bearer, body, rb);
+}
+
+/* Reference `fireemu-adapter-grpc/src/rules.rs` `authorize_writes` (1359-1436): every write of a commit is judged
+ * against its preview before the store applies it, the precondition only naming the method ("the precondition then
+ * refuses it if it does not hold"); `encode.rs` `status_from_error` (333-335) words the refusal of a create.
+ * So under the strict profile a caller the rules refuse learns nothing about the document: not that it exists, not
+ * that it is missing, not its update time. The emulator profile keeps answering the precondition first. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_before_preconditions(void) {
+  static const char kAbsent[] = "{\"exists\":false}";
+  static const char kPresent[] = "{\"exists\":true}";
+  static const char kStale[] = "{\"updateTime\":\"2001-01-01T00:00:00Z\"}";
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_set_rules(&c.svc,
+                                  femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                       "/databases/{db}/documents/own/{uid}/docs/{d} { allow write: if "
+                                                       "request.auth.uid == uid; } }"),
+                                  NULL, NULL) == FEMU_CEL_OK);
+    femu_slice_t rb;
+    CHECK(sf4_commit(&c, "owner", "own/alice/docs/x", NULL, NULL, NULL, &rb) == 200U);
+    const char *alice = sf_user(&c, "alice");
+    const char *bob = sf_user(&c, "bob");
+
+    /* Denied: Bob on Alice's documents, whatever the precondition would have said. */
+    uint16_t got = sf4_commit(&c, bob, "own/alice/docs/x", kAbsent, NULL, NULL, &rb);
+    CHECK(got == (strict ? 403U : 409U));
+    CHECK(!strict || fsc_has(rb, "Missing or insufficient permissions."));
+    got = sf4_commit(&c, bob, "own/alice/docs/missing", kPresent, NULL, NULL, &rb);
+    CHECK(got == (strict ? 403U : 404U));
+    got = sf4_commit(&c, bob, "own/alice/docs/x", kStale, NULL, NULL, &rb);
+    CHECK(got == (strict ? 403U : 400U));
+    CHECK(!strict || !fsc_has(rb, "FAILED_PRECONDITION"));
+    got = sf4_commit(&c, bob, "own/alice/docs/missing", kStale, NULL, NULL, &rb);
+    CHECK(got == (strict ? 403U : 400U));
+    /* A later write the rules refuse hides an earlier write's failed precondition too. */
+    got = sf4_commit(&c, alice, "own/alice/docs/x", kAbsent, "own/bob/docs/y", NULL, &rb);
+    CHECK(got == (strict ? 403U : 409U));
+    got = sf4_commit(&c, alice, "own/bob/docs/y", NULL, "own/alice/docs/x", kAbsent, &rb);
+    CHECK(got == (strict ? 403U : 409U));
+
+    /* Allowed by the rules: the precondition answers, and names the document under the strict profile. */
+    CHECK(sf4_commit(&c, alice, "own/alice/docs/x", kAbsent, NULL, NULL, &rb) == 409U);
+    CHECK(fsc_has(rb, "ALREADY_EXISTS"));
+    CHECK(fsc_has(rb, strict ? "\"Document already exists: " SF4_NAME "own/alice/docs/x\"" : "\"Document already exists\""));
+    CHECK(sf4_commit(&c, alice, "own/alice/docs/missing", kPresent, NULL, NULL, &rb) == 404U);
+    CHECK(sf4_commit(&c, alice, "own/alice/docs/x", kStale, NULL, NULL, &rb) == 400U);
+    CHECK(fsc_has(rb, "FAILED_PRECONDITION"));
+    CHECK(sf4_commit(&c, alice, "own/alice/docs/new", kAbsent, "own/alice/docs/x", kAbsent, &rb) == 409U);
+    /* Nothing above was written: the document a refused batch would have created is still missing. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/own/alice/docs/new", "", "owner", NULL, &rb) == 404U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/own/alice/docs/missing", "", "owner", NULL, &rb) == 404U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/own/bob/docs/y", "", "owner", NULL, &rb) == 404U);
+    CHECK(sf4_commit(&c, alice, "own/alice/docs/new", kAbsent, "own/alice/docs/x", kPresent, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/own/alice/docs/new", "", "owner", NULL, &rb) == 200U);
+    /* The owner credential is not judged by rules, so its precondition answers as before. */
+    CHECK(sf4_commit(&c, "owner", "own/alice/docs/x", kAbsent, NULL, NULL, &rb) == 409U);
+    sf_close(&c);
+  }
 }

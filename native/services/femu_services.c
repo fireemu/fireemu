@@ -6358,7 +6358,7 @@ static bool reply_svc_err(const femu_services_t *svc,
       return reply_json_err(arena, 404U, "Not Found", "NOT_FOUND", fs_err_text(svc, err, "Document not found"),
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_ALREADY_EXISTS:
-      return reply_json_err(arena, 409U, "Conflict", "ALREADY_EXISTS", "Document already exists",
+      return reply_json_err(arena, 409U, "Conflict", "ALREADY_EXISTS", fs_err_text(svc, err, "Document already exists"),
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_ABORTED:
       return reply_json_err(arena, 409U, "Conflict", "ABORTED",
@@ -7948,6 +7948,13 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
   return false;
 }
 
+/* A failed precondition's answer. Under the strict profile a create of a document that exists names it (reference
+ * adapter-grpc `encode.rs` `status_from_error`: "Document already exists: {name}"). */
+static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena) {
+  if (err != FEMU_SVC_ERR_ALREADY_EXISTS) return err;
+  return fs_fail(svc, err, fs_fmt(arena, "Document already exists: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
+}
+
 static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                         femu_slice_t proj,
                                         femu_slice_t db,
@@ -8056,6 +8063,15 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   femu_i128_t commit_ns = any_non_verify ? next_firestore_commit_ns(svc, now) : eff_firestore_now(svc, now);
   femu_timestamp_t commit_ts = i128_to_ts(commit_ns);
   bool actual_mut = false;
+  /* Under the strict profile a caller the rules judge is answered by the rules before any precondition (reference
+   * adapter-grpc `rules.rs` `authorize_writes`: every write is judged against its preview, the precondition only
+   * naming the method, and the store refuses a precondition that does not hold afterwards). The first failed
+   * precondition waits here while the batch is staged as if it held; it is answered once every write passed the
+   * rules, so a refused caller does not learn whether a document exists or when it changed. */
+  bool rules_judge = !admin_bypass && (svc->active_rules != NULL || fs_unruled_refuses(svc));
+  bool rules_first = rules_judge && svc->profile.kind == FEMU_PROFILE_STRICT;
+  femu_svc_err_t held_precond = FEMU_SVC_OK;
+  femu_slice_t held_precond_doc = femu_slice_from_bytes(NULL, 0U);
 
   for (size_t i = 0U; i < wcnt; i++) {
     const fs_write_op_t *op = &ops[i];
@@ -8111,10 +8127,15 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     bool is_ver = (op->kind == FEMU_WOP_VERIFY);
     femu_svc_err_t perr = check_precond(
         pc_ptr, staged[i].had_existing, staged[i].before_doc.update_time, !is_del && !is_ver, is_del);
-    if (perr != FEMU_SVC_OK) {
+    if (perr != FEMU_SVC_OK && rules_first && perr != FEMU_SVC_ERR_INVALID_ARGUMENT) {
+      if (held_precond == FEMU_SVC_OK) {
+        held_precond = perr;
+        held_precond_doc = op->doc_name;
+      }
+    } else if (perr != FEMU_SVC_OK) {
       femu_btree_destroy(out_final_tree);
       if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-      return perr;
+      return fs_precond_refusal(svc, perr, op->doc_name, arena);
     }
 
     if (op->kind == FEMU_WOP_DELETE) {
@@ -8216,7 +8237,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   }
 
   /* Evaluate Security Rules (`get()` = pre-batch store, `getAfter()` = `out_final_tree`) */
-  if (!admin_bypass && (svc->active_rules != NULL || fs_unruled_refuses(svc)) && wcnt > 0U) {
+  if (rules_judge && wcnt > 0U) {
     svc_read_budget_t commit_budget;
     memset(&commit_budget, 0, sizeof(commit_budget));
     for (size_t i = 0U; i < wcnt; i++) {
@@ -8252,6 +8273,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         return rerr;
       }
     }
+  }
+  if (held_precond != FEMU_SVC_OK) {
+    femu_btree_destroy(out_final_tree);
+    if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+    return fs_precond_refusal(svc, held_precond, held_precond_doc, arena);
   }
 
   /* Another active read-write transaction's locks: the write waits or is refused, and changes
@@ -12449,7 +12475,7 @@ static uint32_t svc_err_to_grpc_code(const femu_services_t *svc, femu_svc_err_t 
     case FEMU_SVC_OK:                     *out_msg = ""; return FEMU_GRPC_OK;
     case FEMU_SVC_ERR_INVALID_ARGUMENT:   *out_msg = fs_err_text(svc, err, "Invalid argument"); return FEMU_GRPC_INVALID_ARGUMENT;
     case FEMU_SVC_ERR_NOT_FOUND:          *out_msg = fs_err_text(svc, err, "Document not found"); return FEMU_GRPC_NOT_FOUND;
-    case FEMU_SVC_ERR_ALREADY_EXISTS:     *out_msg = "Document already exists"; return 6U; /* ALREADY_EXISTS */
+    case FEMU_SVC_ERR_ALREADY_EXISTS:     *out_msg = fs_err_text(svc, err, "Document already exists"); return 6U; /* ALREADY_EXISTS */
     case FEMU_SVC_ERR_PERMISSION_DENIED:
       *out_msg = fs_err_text(svc, err, "Missing or insufficient permissions.");
       return 7U; /* PERMISSION_DENIED */
