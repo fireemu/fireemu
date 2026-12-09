@@ -41,7 +41,8 @@
   X(test_strict_storage3_signing_parameters)    \
   X(test_strict_storage3_v4_canonical)          \
   X(test_strict_storage3_delete_framing)        \
-  X(test_strict_storage3_bucket_spellings)
+  X(test_strict_storage3_bucket_spellings)      \
+  X(test_strict_storage3_public_credentials)
 
 #include "femu_storage_glob.h"
 
@@ -2888,4 +2889,64 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_spellings(void) {
       s2_close(&s);
     }
   }
+}
+
+/* --- The public URL's credentials, download tokens, public buckets and the emulator's ACL entry delete --- */
+
+/* Ports `only_a_non_empty_bearer_counts_as_a_credential_on_the_public_url`,
+ * `a_firebase_download_token_url_does_not_need_the_public_bit`,
+ * `a_public_bucket_serves_every_object_to_a_credential_less_read` and
+ * `deleting_an_acl_entry_is_the_official_emulators_501_outside_strict` (storage_permissive_gaps.rs). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_public_credentials(void) {
+  s2_env_t s;
+  s3_open(&s);
+  (void)s3_upload(&s, "a.txt", "hello");
+  static const char *const k_served[] = {"Bearer owner", "Bearer ya29.a0AfH6", "Bearer x"};
+  static const char *const k_refused[] = {"", "Bearer", "Bearer ", "Basic dXNlcjpwdw==", "Firebase abc.def.ghi",
+                                          "bearer x"};
+  for (size_t i = 0U; i < sizeof(k_served) / sizeof(k_served[0]); i++) {
+    s2_hdr_t h[] = {{"Authorization", k_served[i]}};
+    if (s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", h, 1U) != 200U) fprintf(stderr, "served %s\n", k_served[i]);
+    CHECK(g_s2.status == 200U && s2_body_is("hello"));
+  }
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    s2_hdr_t h[] = {{"Authorization", k_refused[i]}};
+    if (s2_send(&s, "GET", "/" S3_BUCKET "/a.txt", h, 1U) != 403U) fprintf(stderr, "refused \"%s\"\n", k_refused[i]);
+    CHECK(g_s2.status == 403U && !s2_body_has("hello"));
+  }
+
+  /* A Firebase download-token URL reads a private object without credentials. */
+  s2_hdr_t text[] = {{"Content-Type", "text/plain"}};
+  CHECK(s2_send_body(&s, S2_START, "POST", "/v0/b/" S3_BUCKET "/o?name=token.txt&uploadType=media", text, 1U, "hello",
+                     5U) == 200U);
+  char token[128];
+  CHECK(s3_str_is(&s, "name", "token.txt"));
+  const femu_json_val_t *t = s3_at(s3_body(&s), "downloadTokens");
+  CHECK(t != NULL && t->kind == FEMU_JSON_STRING && t->u.str_val.len > 0U && t->u.str_val.len < sizeof(token));
+  snprintf(token, sizeof(token), "%.*s", (int)t->u.str_val.len, (const char *)t->u.str_val.ptr);
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" S3_BUCKET "/o/token.txt?alt=media&token=%s", token);
+  static const s2_hdr_t k_none[] = {{"Authorization", NULL}};
+  CHECK(s2_send(&s, "GET", target, k_none, 1U) == 200U && s2_body_is("hello"));
+  /* The public URL still needs the bit (the Firebase API's read is the rules' to decide; these allow everything). */
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "token.txt") == 403U);
+  s2_close(&s);
+
+  /* A public bucket serves every object of its own, and only its own. */
+  s3_open(&s);
+  s2_list(&s, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, S3_BUCKET);
+  (void)s3_upload(&s, "a.txt", "hello");
+  (void)s3_upload_to(&s, "demo-app.firebasestorage.app", "a.txt", "private");
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
+  CHECK(s3_anonymous_get(&s, "demo-app.firebasestorage.app", "a.txt") == 403U && !s2_body_has("private"));
+  CHECK(s3_anonymous_get(&s, S3_BUCKET, "missing.txt") == 404U);
+  s2_close(&s);
+
+  /* The emulator profile: deleting an ACL entry is the official emulator's 501 on both spellings. */
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "a.txt", "hello");
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
+  CHECK(s3_object(&s, "GET", "a.txt", "alt=media", "") == 200U && s2_body_is("hello"));
+  s2_close(&s);
 }
