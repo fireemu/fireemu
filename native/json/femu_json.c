@@ -109,6 +109,7 @@ static bool f64_digits_read_back(const char *digits, size_t nd, long e10, double
   size_t n = 0U;
   if (signbit(v)) text[n++] = '-';
   text[n++] = digits[0];
+  // tmt:ignore[comparison-boundary,integer-threshold] '5.e3' reads as 5e3; two digits run together fail, and the next precision finds them with a 0 that is stripped
   if (nd > 1U) {
     text[n++] = '.';
     memcpy(text + n, digits + 1, nd - 1U);
@@ -128,21 +129,26 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
     return strlen(out);
   }
   /* Shortest digits: for each count of significant digits, the correctly rounded one, else the
-   * decimal one step above or below it (beside a power of two the interval that reads back as `v`
-   * is narrower below than above, so the nearest decimal can fall outside while its neighbour is
-   * inside). At 17 digits the correctly rounded decimal always reads back. */
+   * decimal one step above it. At a power of two the interval that reads back as `v` is narrower
+   * below than above, so a correctly rounded decimal below `v` can fall outside while the one above
+   * is inside. The step below never helps: a correctly rounded decimal above `v` that fails lies
+   * beyond the wider half, and the one below it is at least as far on the narrower side. At 17
+   * digits the correctly rounded decimal always reads back. */
   char digits[24];
   size_t nd = 0U;
   long e10 = 0L;
   bool found = false;
+  // tmt:ignore[integer-threshold] 17 significant digits always read back, so the loop never reaches an 18th
   for (int prec = 0; prec <= 16 && !found; prec++) {
     char sci[48];
     int sn = c_locale_snprintf_e(sci, sizeof(sci), prec, v);
+    // tmt:ignore[comparison-boundary,integer-threshold] %.16e of a finite double is at most 24 bytes and does not fail in the C locale
     if (sn <= 0 || (size_t)sn >= sizeof(sci)) return 0U;
     const char *p = sci;
     if (*p == '-') p++;
     nd = 0U;
     while (*p != '\0' && *p != 'e') {
+      // tmt:ignore[integer-threshold] %e writes only digits, '.', a sign and 'e', never '/' or ':'
       if (*p >= '0' && *p <= '9') digits[nd++] = *p;
       p++;
     }
@@ -157,6 +163,7 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
     memcpy(up, digits, nd);
     long up_e10 = e10;
     size_t i = nd;
+    // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the step up is taken only at powers of two, and none of the 2098 needs a carry (checked)
     while (i > 0U && up[i - 1U] == '9') up[--i] = '0';
     if (i == 0U) {
       up[0] = '1';
@@ -168,28 +175,10 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
       memcpy(digits, up, nd);
       e10 = up_e10;
       found = true;
-      break;
-    }
-    /* One step down: subtract one in the last place, borrowing (1.000 becomes 9.999 with the
-     * exponent before). */
-    char down[24];
-    memcpy(down, digits, nd);
-    long down_e10 = e10;
-    i = nd;
-    while (i > 0U && down[i - 1U] == '0') down[--i] = '9';
-    if (i > 0U) down[i - 1U]--;
-    if (down[0] == '0') {
-      memmove(down, down + 1, nd - 1U);
-      down[nd - 1U] = '9';
-      down_e10--;
-    }
-    if (f64_digits_read_back(down, nd, down_e10, v)) {
-      memcpy(digits, down, nd);
-      e10 = down_e10;
-      found = true;
     }
   }
   if (!found) return 0U;
+  // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] the digits found never end in 0 (a shorter count would read back first), so nothing is stripped
   while (nd > 1U && digits[nd - 1U] == '0') nd--;
   /* `zmij` layout: the digits d1..dn stand for 0.d1..dn x 10^kk. */
   long length = (long)nd;
@@ -207,6 +196,7 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
       if (j == kk) out[n++] = '.';
       out[n++] = digits[j];
     }
+  // tmt:ignore[integer-threshold] kk <= 1 differs only at 1, which the branch before takes
   } else if (kk > -5 && kk <= 0) {
     out[n++] = '0';
     out[n++] = '.';
@@ -219,6 +209,7 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
       for (long j = 1; j < length; j++) out[n++] = digits[j];
     }
     int en = snprintf(out + n, FEMU_JSON_F64_MAX_BYTES - n, kk - 1L >= 0 ? "e+%ld" : "e%ld", kk - 1L);
+    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of an exponent always writes something
     if (en <= 0) return 0U;
     n += (size_t)en;
   }
