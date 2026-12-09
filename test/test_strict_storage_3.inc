@@ -35,7 +35,11 @@
   X(test_strict_storage3_cors_rules)            \
   X(test_strict_storage3_cors_decisions)        \
   X(test_strict_storage3_cors_route_edges)      \
-  X(test_strict_storage3_key_edges)
+  X(test_strict_storage3_key_edges)             \
+  X(test_strict_storage3_query_occurrences)     \
+  X(test_strict_storage3_signed_url_edges)      \
+  X(test_strict_storage3_signing_parameters)    \
+  X(test_strict_storage3_v4_canonical)
 
 #include "femu_storage_glob.h"
 
@@ -2545,4 +2549,276 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_key_edges(void) {
     femu_storage_settings_free(s);
   }
   femu_arena_destroy(&arena);
+}
+
+/* --- femu_storage_xml.c at its boundaries (mutation survivors of the first run) --- */
+
+/* The decoded occurrences of `query` as `name:value|...`. */
+static const char *s3_occurrences(const char *query) {
+  static char out[512];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_st_query_t q;
+  CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(query), &arena, &q));
+  size_t at = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < q.count; i++) {
+    at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%.*s:%.*s", i > 0U ? "|" : "", (int)q.names[i].len,
+                           (const char *)q.names[i].ptr, (int)q.values[i].len, (const char *)q.values[i].ptr);
+  }
+  femu_arena_destroy(&arena);
+  return out;
+}
+
+/* `query_occurrences` (reference `storage_xml.rs`): `&` splits, the first `=` divides, `+` is a space, and the escapes
+ * decode only when all are well formed (each edge of the hex digits) and the bytes are UTF-8. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_query_occurrences(void) {
+  static const struct {
+    const char *query, *want;
+  } k_cases[] = {
+      {"a=1&&b", "a:1|b:"},
+      {"ab", "ab:"},
+      {"=v&", ":v"},
+      {"a=b=c", "a:b=c"},
+      {"a+b=c+d", "a b:c d"},
+      {"%30%39%41%46%61%66=%0a", "09AFaf:\n"},
+      {"a=a%41", "a:aA"},
+      {"a=%c3%a9", "a:\xc3\xa9"},
+      {"%2B=%2b", "+:+"},
+      {"a=%ff", "a:%ff"},
+      {"a=%41%", "a:%41%"},
+      {"a=%4", "a:%4"},
+      {"a=%3/", "a:%3/"},
+      {"a=%3:", "a:%3:"},
+      {"a=%3@", "a:%3@"},
+      {"a=%3G", "a:%3G"},
+      {"a=%3`", "a:%3`"},
+      {"a=%3g", "a:%3g"},
+      {"a=%g0", "a:%g0"},
+      {"a=%/0", "a:%/0"},
+      {"a=%:0", "a:%:0"},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *got = s3_occurrences(k_cases[i].query);
+    if (strcmp(got, k_cases[i].want) != 0) fprintf(stderr, "occurrences %s: %s\n", k_cases[i].query, got);
+    CHECK(strcmp(got, k_cases[i].want) == 0);
+  }
+}
+
+static femu_st_signed_url_t s3_signed(const char *query, int64_t now, const char **details) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_st_query_t q;
+  CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(query), &arena, &q));
+  femu_st_signed_url_t got = femu_storage_check_signed_url(&q, now, details);
+  femu_arena_destroy(&arena);
+  return got;
+}
+
+/* `check_signed_url` (reference `storage_xml.rs` 60-140) at the edges of the lifetime, the clock skew, the expiry,
+ * the integer forms Rust's `from_str` reads and the case of the names. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_signed_url_edges(void) {
+  static const char k_date_bad[] = "X-Goog-Date is missing or is not YYYYMMDDTHHMMSSZ.";
+  static const char k_whole[] = "X-Goog-Expires is missing or is not a whole number.";
+  static const char k_range[] = "X-Goog-Expires must be between 1 and 604800 seconds.";
+  static const char k_unix[] = "Expires is missing or is not a Unix time.";
+  const int64_t date = 1704067200; /* 20240101T000000Z */
+  static const struct {
+    const char *query;
+    int64_t now;
+    femu_st_signed_url_t want;
+    const char *details;
+  } k_cases[] = {
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=604800", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=604801", 1704067200, FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=0", 1704067200, FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1", 1704067201, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1", 1704067202, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=%2B5", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=%2B", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=-1", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1/", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1:", 1704067200, FEMU_ST_SIGNED_INVALID, k_whole},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=18446744073709551615", 1704067200,
+       FEMU_ST_SIGNED_INVALID, k_range},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=18446744073709551616", 1704067200,
+       FEMU_ST_SIGNED_INVALID, k_whole},
+      /* Fifteen minutes of skew, not one second more. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200 - 900, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200 - 901, FEMU_ST_SIGNED_INVALID,
+       FEMU_STORAGE_SIGNED_DATE_IN_THE_FUTURE},
+      /* A clock at the end of time saturates instead of wrapping. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", INT64_MAX - 899, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", INT64_MAX, FEMU_ST_SIGNED_EXPIRED, ""},
+      /* The date: every digit, the T and the Z. */
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T00000xZ&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=2024010/T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=2024010:T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101X000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      {"X-Goog-Signature=0&X-Goog-Date=20240101T000000&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_INVALID, k_date_bad},
+      /* Any case of a name; its last character counts. */
+      {"x-goog-signature=0&x-goog-date=20240101T000000Z&X-GOOG-EXPIRES=60", 1704067200, FEMU_ST_SIGNED_VALID, ""},
+      {"X-Goog-SignaturX=0&X-Goog-Date=20240101T000000Z&X-Goog-Expires=60", 1704067200, FEMU_ST_SIGNED_ABSENT, ""},
+      /* V2: `Expires` is a signed Unix time, inclusive. */
+      {"Signature=x&Expires=100", 100, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=100", 101, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"Signature=x&Expires=-5", -5, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=%2B5", 5, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=9223372036854775807", INT64_MAX, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=9223372036854775806", INT64_MAX, FEMU_ST_SIGNED_EXPIRED, ""},
+      {"Signature=x&Expires=9223372036854775808", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=-9223372036854775808", INT64_MIN, FEMU_ST_SIGNED_VALID, ""},
+      {"Signature=x&Expires=-9223372036854775809", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=-", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x&Expires=", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"Signature=x", 0, FEMU_ST_SIGNED_INVALID, k_unix},
+      {"a=1", 0, FEMU_ST_SIGNED_ABSENT, ""},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *details = NULL;
+    femu_st_signed_url_t got = s3_signed(k_cases[i].query, k_cases[i].now, &details);
+    bool ok = got == k_cases[i].want && details != NULL && strcmp(details, k_cases[i].details) == 0;
+    if (!ok) fprintf(stderr, "signed url %s at %lld: %d %s\n", k_cases[i].query, (long long)k_cases[i].now, (int)got, details);
+    CHECK(ok);
+  }
+  (void)date;
+}
+
+/* `v4_signature_missing`, `conflicting_signing_parameter` and `v4_expiry_details` (reference `storage_xml.rs`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_signing_parameters(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  static const struct {
+    const char *query;
+    bool missing, conflicting;
+    const char *expiry; /* "" when it cannot be read */
+  } k_cases[] = {
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=3600&X-Goog-SignedHeaders=host",
+       true, false, "The provided token has expired. Request signature expired at: 2024-01-01T01:00:00+00:00"},
+      {"x-goog-algorithm=a&x-goog-credential=c&x-goog-date=20240101T000000Z&x-goog-expires=-3600&x-goog-signedheaders=h",
+       true, false, "The provided token has expired. Request signature expired at: 2023-12-31T23:00:00+00:00"},
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=0", false, false,
+       "The provided token has expired. Request signature expired at: 2024-01-01T00:00:00+00:00"},
+      {"X-Goog-Algorithm=a&X-Goog-Credential=c&X-Goog-Date=20240101T000000Z&X-Goog-Expires=1&X-Goog-SignedHeaders=h&"
+       "X-Goog-Signature=0",
+       false, false, "The provided token has expired. Request signature expired at: 2024-01-01T00:00:01+00:00"},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=9223372036854775807", false, false, ""},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=-9223372036854775808", false, false, ""},
+      {"X-Goog-Date=20240101T000000Z&X-Goog-Expires=x", false, false, ""},
+      {"X-Goog-Expires=60", false, false, ""},
+      {"Expires=1&expires=2", false, true, ""},
+      {"Expires=1&expires=1", false, false, ""},
+      {"x-goog-date=20240101T000000Z&X-Goog-Date=20240101T000001Z&X-Goog-Expires=1", false, true,
+       "The provided token has expired. Request signature expired at: 2024-01-01T00:00:02+00:00"},
+      {"X-Goog-Expires=1&x-goog-expires=2", false, true, ""},
+      {"X-Goog-Expires=1&x-goog-expireS=1&a=1&a=2", false, false, ""},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_st_query_t q;
+    CHECK(femu_storage_query_occurrences(femu_slice_from_cstr(k_cases[i].query), &arena, &q));
+    femu_slice_t expiry = femu_storage_v4_expiry_details(&q, &arena);
+    bool ok = femu_storage_v4_signature_missing(&q) == k_cases[i].missing &&
+              femu_storage_conflicting_signing_parameter(&q) == k_cases[i].conflicting &&
+              femu_slice_eq(expiry, femu_slice_from_cstr(k_cases[i].expiry));
+    if (!ok) fprintf(stderr, "parameters %s: expiry %.*s\n", k_cases[i].query, (int)expiry.len, (const char *)expiry.ptr);
+    CHECK(ok);
+  }
+  /* `host_without_port`: a numeric port goes, anything else stays; an IPv6 literal keeps its brackets. */
+  static const struct {
+    const char *host, *want;
+  } k_hosts[] = {{"h:80", "h"},       {"h:0", "h"},           {"h:9", "h"},          {":80", ""},
+                 {"h:", "h:"},        {"h:x", "h:x"},         {"h:8x", "h:8x"},      {"h:x8", "h:x8"},
+                 {"h:/", "h:/"},      {"h", "h"},             {"[::1]:80", "[::1]"}, {"::1", "::1"},
+                 {"a:b:80", "a:b:80"}, {"[::1]", "[::1]"}};
+  for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
+    femu_slice_t got = femu_storage_host_without_port(femu_slice_from_cstr(k_hosts[i].host));
+    if (!femu_slice_eq(got, femu_slice_from_cstr(k_hosts[i].want))) fprintf(stderr, "host %s\n", k_hosts[i].host);
+    CHECK(femu_slice_eq(got, femu_slice_from_cstr(k_hosts[i].want)));
+  }
+  femu_slice_t esc = femu_storage_xml_escape(femu_slice_from_cstr("a&b<c>d\"'&&<<>>"), &arena);
+  CHECK(femu_slice_eq(esc, femu_slice_from_cstr("a&amp;b&lt;c&gt;d\"'&amp;&amp;&lt;&lt;&gt;&gt;")));
+  femu_arena_destroy(&arena);
+}
+
+typedef struct {
+  const char *name, *value;
+} s3_hdr_t;
+
+static bool s3_header_fn(void *ctx, femu_slice_t lower_name, femu_slice_t *out) {
+  for (const s3_hdr_t *h = (const s3_hdr_t *)ctx; h->name != NULL; h++) {
+    if (femu_slice_eq(lower_name, femu_slice_from_cstr(h->name))) {
+      *out = femu_slice_from_cstr(h->value);
+      return true;
+    }
+  }
+  return false;
+}
+
+/* `verify_v4`'s canonical request (reference `storage_signature.rs` `canonical_request`), read back from a mismatch:
+ * the path re-encoded, every parameter but the signature encoded and sorted by name then value (the last one too), the
+ * signed header names lower-cased at each edge of `A`-`Z`, their values' whitespace collapsed, a missing header empty;
+ * and a query that does not read is a mismatch only when it names the signature. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_v4_canonical(void) {
+  s2_make_keys();
+  static char pem[1024];
+  s2_public_pem(&g_s2_key, pem, sizeof(pem));
+  femu_storage_settings_t *keys = femu_storage_settings_new();
+  char err[256];
+  CHECK(keys != NULL && s2_add_key(keys, pem, strlen(pem), err, sizeof(err)));
+  static const s3_hdr_t k_headers[] = {{"host", "h.test:8080"}, {"x-az", "  a \t b  "}, {"x-@[", "v"},
+                                       {"x-sp", " c"},          {"x-one", "x y"},       {NULL, NULL}};
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_slice_t to_sign, canonical;
+  femu_slice_t get = femu_slice_from_cstr("GET");
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/a%20b/%7e"),
+                               femu_slice_from_cstr("b=2&ab=1&X-Goog-Signature=00&a=2&a=1&X-Goog-SignedHeaders="
+                                                    "HOST%3Bx-AZ%3Bx-%40%5B%3Bx-missing%3B%3Bx-sp%3BX-ONE&"
+                                                    "v=AZaz09-_.~%5B%60%7B%3A%40%2F%20"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  static const char k_want[] =
+      "GET\n/bk/a%20b/~\n"
+      "X-Goog-SignedHeaders=HOST%3Bx-AZ%3Bx-%40%5B%3Bx-missing%3B%3Bx-sp%3BX-ONE&a=1&a=2&ab=1&b=2&"
+      "v=AZaz09-_.~%5B%60%7B%3A%40%2F%20\n"
+      "host:h.test:8080\nx-az:a b\nx-@[:v\nx-missing:\nx-sp:c\nx-one:x y\n\n"
+      "HOST;x-AZ;x-@[;x-missing;;x-sp;X-ONE\nUNSIGNED-PAYLOAD";
+  if (!femu_slice_eq(canonical, femu_slice_from_cstr(k_want))) {
+    fprintf(stderr, "canonical:\n%.*s\n", (int)canonical.len, (const char *)canonical.ptr);
+  }
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr(k_want)));
+  CHECK(to_sign.len > 0U && strncmp((const char *)to_sign.ptr, "GOOG4-RSA-SHA256\n", 17U) == 0);
+  /* Single-character names sort by name before value; a pair already in order stays. */
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr("b=1&a=2&X-Goog-Signature=0"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr("GET\n/bk/o\na=2&b=1\n\n\nUNSIGNED-PAYLOAD")));
+  /* A malformed path escape keeps the path as it came. */
+  CHECK(femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/%zz"), femu_slice_from_cstr("X-Goog-Signature=0&a=1"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_MISMATCH);
+  CHECK(femu_slice_eq(canonical, femu_slice_from_cstr("GET\n/bk/%zz\na=1\n\n\nUNSIGNED-PAYLOAD")));
+  /* Queries that do not read: a mismatch when any part names the signature (the last one, with or without `=`). */
+  static const struct {
+    const char *query;
+    femu_st_verdict_t want;
+  } k_unreadable[] = {
+      {"a=%zz&X-Goog-Signature=1", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&X-Goog-Signature", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&x-goog-signature=", FEMU_ST_VERDICT_MISMATCH},
+      {"X-Goog-%53ignature=1&a=%zz", FEMU_ST_VERDICT_MISMATCH},
+      {"a=%zz&b=1", FEMU_ST_VERDICT_NOT_V4},
+      {"a=%zz&X-Goog-Signatur", FEMU_ST_VERDICT_NOT_V4},
+      {"a=1", FEMU_ST_VERDICT_NOT_V4},
+  };
+  for (size_t i = 0U; i < sizeof(k_unreadable) / sizeof(k_unreadable[0]); i++) {
+    femu_st_verdict_t got =
+        femu_storage_verify_v4(keys, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr(k_unreadable[i].query),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical);
+    if (got != k_unreadable[i].want) fprintf(stderr, "unreadable %s: %d\n", k_unreadable[i].query, (int)got);
+    CHECK(got == k_unreadable[i].want);
+  }
+  /* No key: never a V4 verdict. */
+  CHECK(femu_storage_verify_v4(NULL, get, femu_slice_from_cstr("/bk/o"), femu_slice_from_cstr("X-Goog-Signature=0"),
+                               s3_header_fn, (void *)k_headers, &arena, &to_sign, &canonical) == FEMU_ST_VERDICT_NOT_V4);
+  femu_arena_destroy(&arena);
+  femu_storage_settings_free(keys);
 }
