@@ -26,11 +26,14 @@ typedef struct {
 
 /* Splits nanoseconds since the epoch as `to_timestamp` does (convert.rs:57): floor division, so `nanos` is always in
  * [0, 999999999]. */
-void femu_ps_pb_time_from_nanos(int64_t total_nanos, femu_ps_pb_time_t *out);
+void femu_ps_pb_time_from_nanos(int64_t total_nanos, _out femu_ps_pb_time_t *out)
+  _ensures(out->nanos >= 0 && out->nanos <= 999999999);
 /* Whether a duration is canonical and non-negative (`duration_from_proto`, convert.rs:538). */
-bool femu_ps_pb_duration_is_canonical(int64_t seconds, int32_t nanos);
+bool femu_ps_pb_duration_is_canonical(int64_t seconds, int32_t nanos)
+  _ensures(return == (seconds >= 0 && nanos >= 0 && nanos <= 999999999));
 /* `validate_strict_ack_deadline` (convert.rs:598): 0 or 10..=600. */
-bool femu_ps_pb_strict_ack_deadline_ok(int32_t value);
+bool femu_ps_pb_strict_ack_deadline_ok(int32_t value)
+  _ensures(return == (value == 0 || (value >= 10 && value <= 600)));
 
 /* --- Field tables (convert.rs:190-325) --- */
 

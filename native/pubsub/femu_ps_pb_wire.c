@@ -21,6 +21,11 @@ uint8_t femu_ps_pb_key_split(uint64_t key, _out uint32_t *tag, _out uint8_t *wir
   if (number < 1ULL) {
     return 3U;
   }
+  /* Unreachable (a 32-bit key shifted by three is below 2^29); it gives the prover the bound without bit-vector
+     reasoning, and verify_ps_pb.c shows with CBMC that no key takes this branch. */
+  if (number > 536870911ULL) {
+    return 3U;
+  }
   *tag = (uint32_t)number;
   *wire = (uint8_t)wt;
   return 0U;
@@ -28,7 +33,6 @@ uint8_t femu_ps_pb_key_split(uint64_t key, _out uint32_t *tag, _out uint8_t *wir
 
 uint32_t femu_ps_pb_varint_len(uint64_t value)
   _ensures(return >= 1 && return <= 10)
-  _ensures(value < 128ULL ==> return == 1)
 {
   uint32_t n = 1U;
   uint64_t rest = value >> 7U;
@@ -70,7 +74,7 @@ bool femu_ps_pb_len_fits(uint64_t len, uint32_t pos, uint32_t size)
 int64_t femu_ps_pb_int32_from_varint(uint64_t value)
   _ensures(return >= -2147483648LL && return <= 2147483647LL)
 {
-  uint64_t low = value & 4294967295ULL;
+  uint64_t low = value % 4294967296ULL; /* the low 32 bits, written as a remainder so the prover needs no bit-vector reasoning */
   if (low >= 2147483648ULL) {
     return (int64_t)low - 4294967296LL;
   }

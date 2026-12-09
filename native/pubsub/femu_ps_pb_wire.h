@@ -35,6 +35,7 @@
 #include "femu_arena.h"
 #include "femu_ps_error.h"
 #include "femu_slice.h"
+#include "pal.h"
 
 typedef enum {
   FEMU_PS_PB_KIND_INT32 = 0,
@@ -133,15 +134,26 @@ typedef struct {
 
 /* Splits a field key as prost's `decode_key` does. Returns 0 and sets `*tag` (1..2^29-1) and `*wire` (0..5); 1 when
  * the key exceeds 32 bits; 2 when the wire type is 6 or 7; 3 when the field number is 0. */
-uint8_t femu_ps_pb_key_split(uint64_t key, uint32_t *tag, uint8_t *wire);
+uint8_t femu_ps_pb_key_split(uint64_t key, _out uint32_t *tag, _out uint8_t *wire)
+  _ensures(return <= 3)
+  _ensures(return == 1 ==> key > 4294967295ULL)
+  _ensures(key > 4294967295ULL ==> return == 1)
+  _ensures(return == 0 ==> (*tag >= 1 && *tag <= 536870911 && *wire <= 5));
 /* Bytes of the varint encoding of `value` (1..10). */
-uint32_t femu_ps_pb_varint_len(uint64_t value);
+uint32_t femu_ps_pb_varint_len(uint64_t value)
+  _ensures(return >= 1 && return <= 10);
 /* Writes the varint encoding of `value` into `out` (10 bytes of room) and returns its length. */
-uint32_t femu_ps_pb_varint_put(uint64_t value, uint8_t *out);
+uint32_t femu_ps_pb_varint_put(uint64_t value, _array uint8_t *out)
+  _requires(out._length == 10)
+  _ensures(out._length == 10)
+  _ensures(return >= 1 && return <= 10);
 /* Whether `len` bytes are available at `pos` of a `size`-byte input (`pos <= size`). */
-bool femu_ps_pb_len_fits(uint64_t len, uint32_t pos, uint32_t size);
+bool femu_ps_pb_len_fits(uint64_t len, uint32_t pos, uint32_t size)
+  _requires(pos <= size)
+  _ensures(return == (len <= (uint64_t)(size - pos)));
 /* The int32 a varint decodes to (prost: `value as i32`), sign-extended. */
-int64_t femu_ps_pb_int32_from_varint(uint64_t value);
+int64_t femu_ps_pb_int32_from_varint(uint64_t value)
+  _ensures(return >= -2147483648LL && return <= 2147483647LL);
 
 /* --- Decoding --- */
 
