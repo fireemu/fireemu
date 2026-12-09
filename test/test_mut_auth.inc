@@ -23,7 +23,8 @@
   X(test_mut_auth_custom_token_uid) \
   X(test_mut_auth_update_indexes) \
   X(test_mut_auth_idp_short_email) \
-  X(test_mut_auth_callable_token)
+  X(test_mut_auth_callable_token) \
+  X(test_mut_auth_totp_sessions)
 
 /* One Auth emulator over the services dispatcher, with the last response copied out NUL-terminated. */
 typedef struct {
@@ -1650,5 +1651,52 @@ static FEMU_TEST_NOINLINE void test_mut_auth_callable_token(void) {
                                              &uid, &claims));
     }
   }
+  mauth_close(m);
+}
+
+/* Starts a TOTP enrollment for the session `tok`: the secret and the session into `secret` and `session`. */
+static void mauth_totp_start(mauth_t *m, const char *tok, char *secret, size_t secret_cap, char *session, size_t session_cap) {
+  static char req[4600];
+  snprintf(req, sizeof(req), "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok);
+  CHECK(mauth_req(m, false, "POST", "/v2/accounts/mfaEnrollment:start", req) == 200U);
+  CHECK(mauth_field(m, "sharedSecretKey", secret, secret_cap));
+  CHECK(mauth_field(m, "sessionInfo", session, session_cap));
+}
+
+/* An account's TOTP enrollment sessions are kept side by side: three started, each listed, and the middle one
+   still finalizes after a later one was started; a finalized session is gone, the others stay. */
+static FEMU_TEST_NOINLINE void test_mut_auth_totp_sessions(void) {
+  mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
+                  "{\"users\":[{\"localId\":\"tt\",\"email\":\"tt@example.com\",\"emailVerified\":true}]}") == 200U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:update", "{\"localId\":\"tt\",\"password\":\"password123\"}") == 200U);
+  femu_http_header_t admin_h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  CHECK(mauth_req_h(m, "PATCH", "/v2/projects/p1/config", "updateMask=mfa", &admin_h, 1U,
+                    "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\","
+                    "\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+  CHECK(mauth_req(m, false, "POST", "/v1/accounts:signInWithPassword",
+                  "{\"email\":\"tt@example.com\",\"password\":\"password123\"}") == 200U);
+  static char tok[4096], req[4800];
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  static char secret[3][64], session[3][96];
+  for (int i = 0; i < 3; i++) mauth_totp_start(m, tok, secret[i], sizeof(secret[i]), session[i], sizeof(session[i]));
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/totpCodes", "") == 200U);
+  CHECK(mauth_array_len(m, "totpCodes") == 3U);
+  int64_t now_sec = 1700003000LL;
+  for (int i = 0; i < 3; i++) CHECK(mauth_has(m, mf_totp_code(secret[i], now_sec)));
+
+  /* The middle session finalizes with its own code. */
+  snprintf(req, sizeof(req),
+           "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", tok,
+           session[1], mf_totp_code(secret[1], now_sec));
+  CHECK(mauth_req(m, false, "POST", "/v2/accounts/mfaEnrollment:finalize", req) == 200U);
+  CHECK(mauth_field(m, "idToken", tok, sizeof(tok)));
+  /* It is spent; the first and the last are still pending. */
+  CHECK(mauth_req(m, false, "POST", "/v2/accounts/mfaEnrollment:finalize", req) == 400U);
+  CHECK(mauth_req(m, false, "GET", "/emulator/v1/projects/p1/totpCodes", "") == 200U);
+  CHECK(mauth_has(m, mf_totp_code(secret[0], now_sec)) && mauth_has(m, mf_totp_code(secret[2], now_sec)));
+  CHECK(mauth_has(m, "\"pendingEnrollment\":true"));
+  mauth_lookup(m, "tt");
+  CHECK(mauth_has(m, "totpInfo"));
   mauth_close(m);
 }

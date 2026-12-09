@@ -21,3 +21,4 @@ test_mut_auth_custom_token_uid
 test_mut_auth_update_indexes
 test_mut_auth_idp_short_email
 test_mut_auth_callable_token
+test_mut_auth_totp_sessions
