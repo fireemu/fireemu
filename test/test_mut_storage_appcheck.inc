@@ -15,7 +15,8 @@
   X(test_mut_storage_names_and_links)            \
   X(test_mut_storage_fb_list)                    \
   X(test_mut_storage_upload_bounds)              \
-  X(test_mut_storage_metadata)
+  X(test_mut_storage_metadata)                   \
+  X(test_mut_storage_resumable)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
@@ -1627,6 +1628,106 @@ static FEMU_TEST_NOINLINE void test_mut_storage_metadata(void) {
         !sp_body_has(&w, "\"contentLanguage\""));
   CHECK(sp_header(&w, "content-disposition", hv, sizeof(hv)) == NULL && sp_header(&w, "content-encoding", hv, sizeof(hv)) == NULL &&
         sp_header(&w, "cache-control", hv, sizeof(hv)) == NULL && sp_header(&w, "content-language", hv, sizeof(hv)) == NULL);
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+/* Starts a Firebase resumable upload of `name`; the upload ID, or "" when the start was refused. */
+static const char *mst_fb_start(sp_world_t *w, const char *name, const char *ct_header, femu_slice_t ct, const char *body) {
+  femu_http_header_t h[4] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                             {femu_slice_from_cstr("X-Goog-Upload-Protocol"), femu_slice_from_cstr("resumable")},
+                             {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr("start")},
+                             {femu_slice_from_cstr(ct_header != NULL ? ct_header : "X-Unused"), ct}};
+  static char id[128];
+  id[0] = '\0';
+  if (sp_call(w, "POST", "/v0/b/b1/o", mf_fmt("name=%s", name), h, 4U, femu_slice_from_cstr(body)) != 200U) return id;
+  CHECK(sp_header(w, "x-gupload-uploadid", id, sizeof(id)) != NULL);
+  return id;
+}
+
+static uint16_t mst_fb_command(sp_world_t *w, const char *name, const char *id, const char *command, const char *body) {
+  femu_http_header_t h[3] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                             {femu_slice_from_cstr("X-Goog-Upload-Command"), femu_slice_from_cstr(command)},
+                             {femu_slice_from_cstr("X-Goog-Upload-Offset"), femu_slice_from_cstr("0")}};
+  return sp_call(w, "POST", "/v0/b/b1/o", mf_fmt("name=%s&upload_id=%s", name, id), h, 3U,
+                 femu_slice_from_cstr(body != NULL ? body : ""));
+}
+
+/* Resumable uploads in both dialects: the metadata document's contentType wins over the content-type header, a
+ * header value is bounded to 255 bytes, a finished session answers its query and a repeated finalize, and the plain
+ * statuses carry their reason phrases. */
+static FEMU_TEST_NOINLINE void test_mut_storage_resumable(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  char hv[64], id[128];
+
+  /* Firebase dialect. */
+  snprintf(id, sizeof(id), "%s",
+           mst_fb_start(&w, "fr", "X-Goog-Upload-Header-Content-Type", femu_slice_from_cstr("text/b"),
+                        "{\"contentType\":\"text/a\"}"));
+  CHECK(id[0] != '\0');
+  CHECK(mst_fb_command(&w, "fr", id, "query", NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("OK")));
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "active") == 0);
+  CHECK(mst_fb_command(&w, "fr", id, "upload, finalize", "abc") == 200U);
+  CHECK(sp_body_has(&w, "\"contentType\":\"text/a\""));
+  CHECK(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)) != NULL && strcmp(hv, "final") == 0);
+  CHECK(mst_fb_command(&w, "fr", id, "finalize", NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("OK")));
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
+  CHECK(mst_fb_command(&w, "fr", id, "query", NULL) == 200U);
+  CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
+  CHECK(mst_fb_command(&w, "fr", id, "cancel", NULL) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Upload has already been finalized.")));
+  CHECK(mst_fb_command(&w, "fr", "nope", "query", NULL) == 404U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Found")));
+
+  static char ct[300];
+  memset(ct, 'c', 256U);
+  memcpy(ct, "t/", 2U);
+  const struct {
+    size_t len;
+    bool kept;
+  } k_cts[] = {{255U, true}, {256U, false}};
+  for (size_t i = 0U; i < 2U; i++) {
+    snprintf(id, sizeof(id), "%s",
+             mst_fb_start(&w, "fc", "X-Goog-Upload-Header-Content-Type",
+                          femu_slice_from_bytes((const uint8_t *)ct, k_cts[i].len), ""));
+    CHECK(id[0] != '\0');
+    CHECK(mst_fb_command(&w, "fc", id, "upload, finalize", "abc") == 200U);
+    CHECK(sp_body_has(&w, mf_fmt("\"contentType\":\"%.255s\"", ct)) == k_cts[i].kept);
+  }
+
+  /* JSON API dialect. */
+  {
+    femu_http_header_t h = {femu_slice_from_cstr("X-Upload-Content-Type"), femu_slice_from_cstr("text/b")};
+    CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=gr", &h, 1U,
+                  femu_slice_from_cstr("{\"contentType\":\"text/a\"}")) == 200U);
+    char location[512];
+    CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+    const char *query = strchr(location, '?');
+    CHECK(query != NULL);
+    femu_http_header_t cr = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("bytes 0-*/*")};
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 200U);
+    CHECK(sp_body_has(&w, "\"contentType\":\"text/a\""));
+    CHECK(sp_call(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=gh", &h, 1U,
+                  femu_slice_from_cstr("{}")) == 200U);
+    CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
+    query = strchr(location, '?');
+    CHECK(query != NULL);
+    CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 200U);
+    CHECK(sp_body_has(&w, "\"contentType\":\"text/b\""));
+  }
+  /* An empty upload_id is no ID; a one-byte one is looked up. */
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=", NULL, NULL, NULL) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=x", NULL, NULL, NULL) == 404U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Found")));
 
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
