@@ -101,9 +101,17 @@ bool femu_fs_index_same_with_implied_name(const femu_fs_index_def_t *a, const fe
 /* An index as production's Explain plan summary prints it: `(g ASC, n ASC, __name__ ASC)`. */
 const char *femu_fs_index_properties(const femu_fs_index_def_t *index, femu_arena_t *arena);
 
-/* How many index scans one DNF disjunct of `query` becomes in the plan summary (`!=` two, `not-in` one more than its
- * values), per disjunct in DNF order; `counts` holds `plan->scan_count` entries. `false` when the arena is exhausted
- * or the query does not plan. */
-bool femu_fs_index_scan_counts(const femu_structured_query_t *query, femu_arena_t *arena, size_t *counts, size_t cap);
+/* One disjunct of a query's DNF as the planner reads it (`Query::dnf`): its atoms (an `in` becomes equalities, an
+ * `array-contains-any` single-value ones; paths canonical) and how many index scans it becomes in the plan summary
+ * (`!=` two, `not-in` one more than its values). */
+typedef struct {
+  size_t count;
+  femu_query_filter_t *atoms;
+  size_t scans;
+} femu_fs_disjunct_t;
+
+/* The DNF of `query` (one empty disjunct when it has no filter), in the planner's order: the plan's `scans` follow it.
+ * `false` when the arena is exhausted or the query does not plan. */
+bool femu_fs_index_dnf(const femu_structured_query_t *query, femu_arena_t *arena, femu_fs_disjunct_t **out, size_t *count);
 
 #endif

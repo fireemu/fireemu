@@ -2400,21 +2400,47 @@ const char *femu_fs_index_properties(const femu_fs_index_def_t *index, femu_aren
   return fsi_buf_finish(&b, arena);
 }
 
-bool femu_fs_index_scan_counts(const femu_structured_query_t *query, femu_arena_t *arena, size_t *counts, size_t cap) {
+static const femu_query_fop_t k_fsi_fops[] = {FEMU_QOP_EQUAL, FEMU_QOP_NOT_EQUAL, FEMU_QOP_LESS_THAN,
+                                             FEMU_QOP_LESS_THAN_OR_EQUAL, FEMU_QOP_GREATER_THAN,
+                                             FEMU_QOP_GREATER_THAN_OR_EQUAL, FEMU_QOP_ARRAY_CONTAINS, FEMU_QOP_IN,
+                                             FEMU_QOP_ARRAY_CONTAINS_ANY, FEMU_QOP_NOT_IN};
+static const femu_query_uop_t k_fsi_uops[] = {FEMU_UOP_IS_NULL, FEMU_UOP_IS_NAN, FEMU_UOP_IS_NOT_NULL, FEMU_UOP_IS_NOT_NAN};
+
+bool femu_fs_index_dnf(const femu_structured_query_t *query, femu_arena_t *arena, femu_fs_disjunct_t **out, size_t *count) {
   fsi_ctx_t ctx = {arena, false, false};
   fsi_query_t q;
+  *out = NULL;
+  *count = 0U;
   if (!fsi_read_query(&ctx, query, &q)) return false;
   fsi_dnf_t dnf;
-  if (!fsi_query_dnf(&ctx, &q, &dnf) || dnf.n > cap) return false;
+  if (!fsi_query_dnf(&ctx, &q, &dnf)) return false;
+  femu_fs_disjunct_t *d = (femu_fs_disjunct_t *)femu_arena_alloc(arena, (dnf.n + 1U) * sizeof(*d));
+  if (d == NULL) return false;
   for (size_t i = 0U; i < dnf.n; i++) {
-    size_t n = 1U;
-    for (size_t k = 0U; k < dnf.d[i].n; k++) {
+    size_t n = dnf.d[i].n;
+    femu_query_filter_t *atoms = (femu_query_filter_t *)femu_arena_alloc(arena, (n + 1U) * sizeof(*atoms));
+    if (atoms == NULL) return false;
+    size_t scans = 1U;
+    for (size_t k = 0U; k < n; k++) {
       const fsi_filter_t *a = dnf.d[i].atoms[k];
-      if (a->kind != FSI_FIELD) continue;
-      if (a->op == OP_NE) n *= 2U;
-      else if (a->op == OP_NIN && a->value->kind == FEMU_VAL_ARRAY) n *= a->value->u.array_val.count + 1U;
+      memset(&atoms[k], 0, sizeof(atoms[k]));
+      atoms[k].field_path = femu_slice_from_cstr(a->path->canon);
+      if (a->kind == FSI_FIELD) {
+        atoms[k].kind = FEMU_FILTER_FIELD;
+        atoms[k].fop = k_fsi_fops[a->op];
+        atoms[k].value = *a->value;
+        if (a->op == OP_NE) scans *= 2U;
+        if (a->op == OP_NIN) scans *= a->value->u.array_val.count + 1U;
+      } else {
+        atoms[k].kind = FEMU_FILTER_UNARY;
+        atoms[k].uop = k_fsi_uops[a->op];
+      }
     }
-    counts[i] = n;
+    d[i].count = n;
+    d[i].atoms = atoms;
+    d[i].scans = scans;
   }
+  *out = d;
+  *count = dnf.n;
   return true;
 }
