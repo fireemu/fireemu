@@ -6424,7 +6424,13 @@ static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket) {
 /* `GET /{bucket}/{object}`: the official emulator serves any such path as that object's bytes; strict first admits
  * the caller as production would. */
 static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
-  if (c->strict && !se_xml_read_admitted(c, bucket)) return true;
+  if (c->strict) {
+    /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
+    if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
+      return se_gcs_no_such_object(c, bucket, name, false);
+    }
+    if (!se_xml_read_admitted(c, bucket)) return true;
+  }
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);

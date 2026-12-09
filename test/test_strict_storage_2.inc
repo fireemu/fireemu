@@ -29,7 +29,11 @@
   X(test_strict_storage2_xml_read_admission)  \
   X(test_strict_storage2_xml_signed_read)     \
   X(test_strict_storage2_xml_caller_times)    \
-  X(test_strict_storage2_signing_keys)
+  X(test_strict_storage2_signing_keys)        \
+  X(test_strict_storage2_xml_signed_delete)   \
+  X(test_strict_storage2_xml_put_range_and_type) \
+  X(test_strict_storage2_cors_exposed_lists)  \
+  X(test_strict_storage2_cors_vary_once)
 
 #include "femu_config.h"
 #include "femu_storage_config.h"
@@ -2024,4 +2028,189 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_signing_keys(void) {
   }
   CHECK(remove(good) == 0 && remove(bad) == 0 && rmdir(dir) == 0);
   femu_arena_destroy(&arena);
+}
+
+/* --- What the mutation run showed untested (XML signed requests, CORS answers) --- */
+
+/* A signed DELETE is verified like a signed upload (reference `xml_style_delete`: `Valid` → `verify_signed_url`), header
+ * names match whatever their case, a repeated header reads as empty, and a name Cloud Storage cannot hold is a 404
+ * before any permission check (`xml_style_get`). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_signed_delete(void) {
+  s2_make_keys();
+  s2_env_t s;
+  s2_open_with_key(&s);
+  ss_seed(&s.e, SS_BUCKET, "d.txt");
+  static const s2_hdr_t k_host_only[] = {{"host", S2_HOST}};
+  s2_url_t del, tampered, other;
+  s2_sign(&del, &g_s2_key, S2_EMAIL, "DELETE", "d.txt", S2_DATE, "3600", k_host_only, 1U);
+  tampered = del;
+  size_t len = strlen(tampered.query);
+  tampered.query[len - 1U] = tampered.query[len - 1U] == '0' ? '1' : '0';
+  s2_url_target(&tampered);
+  CHECK(s2_send(&s, "DELETE", tampered.target, k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_body_has("<Code>SignatureDoesNotMatch</Code>"));
+  other = del;
+  (void)snprintf(other.path, sizeof(other.path), "/%s/e.txt", SS_BUCKET);
+  s2_url_target(&other);
+  CHECK(s2_send(&s, "DELETE", other.target, k_s2_anonymous, 1U) == 403U);
+  /* A GET under the DELETE signature is another method. */
+  CHECK(s2_send(&s, "GET", del.target, k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_exists(&s, "d.txt"));
+  CHECK(s2_send(&s, "DELETE", del.target, k_s2_anonymous, 1U) == 204U);
+  CHECK(!s2_exists(&s, "d.txt"));
+  /* No signed URL: a bearer or a client library deletes, nobody else. */
+  ss_seed(&s.e, SS_BUCKET, "e.txt");
+  CHECK(s2_send(&s, "DELETE", "/" SS_BUCKET "/e.txt", k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_body_is(S2_XML_HEAD "AccessDenied</Code><Message>Access denied.</Message></Error>"));
+  static const s2_hdr_t k_library[] = {{"authorization", NULL}, {"x-goog-api-client", "gl-go/1.22"}};
+  CHECK(s2_send(&s, "DELETE", "/" SS_BUCKET "/e.txt", k_library, 2U) == 204U);
+  CHECK(s2_send(&s, "DELETE", "/" SS_BUCKET "/e.txt", NULL, 0U) == 404U);
+  CHECK(s2_body_has("<Code>NoSuchKey</Code>"));
+
+  /* Header names in any case; a header sent twice reads as empty, so the signature no longer matches. */
+  s2_url_t put;
+  s2_signed_put(&put, "case.png");
+  static const s2_hdr_t k_upper[] = {
+      {"authorization", NULL}, {"CONTENT-TYPE", "image/png"}, {"X-Goog-Content-Length-Range", "0,10"}};
+  CHECK(s2_put(&s, put.target, k_upper, 3U, "png!") == 200U);
+  static const s2_hdr_t k_twice[] = {{"authorization", NULL},
+                                     {"content-type", "image/png"},
+                                     {"Content-Type", "image/png"},
+                                     {"x-goog-content-length-range", "0,10"}};
+  s2_signed_put(&put, "twice.png");
+  CHECK(s2_put(&s, put.target, k_twice, 4U, "png!") == 403U);
+  CHECK(s2_body_has("content-type:\nhost:"));
+  CHECK(!s2_exists(&s, "twice.png"));
+
+  /* A bucket or object name Cloud Storage cannot hold is not found, before the anonymous caller is refused. */
+  CHECK(s2_anonymous_get(&s, "Bad_Bucket", "a.txt") == 404U);
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "a%0Ab") == 404U);
+  CHECK(s2_anonymous_get(&s, SS_BUCKET, "fine.txt") == 403U);
+  s2_close(&s);
+}
+
+/* `check_content_length_range` and the stored content type of a signed upload (no key registered). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_range_and_type(void) {
+  s2_env_t s;
+  s2_open(&s, false, SS_ALLOW_ALL);
+  static const char k_target[] =
+      "/" SS_BUCKET "/r.png?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600"
+      "&X-Goog-SignedHeaders=content-type%3Bhost%3Bx-goog-content-length-range";
+  static const struct {
+    const char *range;
+    uint16_t status;
+  } k_ranges[] = {
+      {"0,4", 200U},      {" 0 , 4 ", 200U}, {"+0,+4", 200U},  {"4,4", 200U},     {"5,4", 400U},
+      {"a,4", 400U},      {"4", 400U},       {"0,", 400U},     {",4", 400U},      {"-1,4", 400U},
+      {"0,4x", 400U},     {"0,18446744073709551615", 200U},    {"0,18446744073709551616", 400U},
+      {"0,99999999999999999999", 400U},
+  };
+  for (size_t i = 0U; i < sizeof(k_ranges) / sizeof(k_ranges[0]); i++) {
+    s2_hdr_t h[3] = {{"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", k_ranges[i].range}};
+    uint16_t got = s2_put(&s, k_target, h, 3U, "png!");
+    if (got != k_ranges[i].status) fprintf(stderr, "range \"%s\": %u\n", k_ranges[i].range, (unsigned)got);
+    CHECK(got == k_ranges[i].status);
+    if (got == 400U) {
+      CHECK(s2_body_is(S2_XML_HEAD "InvalidArgument</Code><Message>Invalid content length range.</Message></Error>"));
+    }
+  }
+  /* The bounds are inclusive. */
+  static const s2_hdr_t k_five[] = {{"authorization", NULL}, {"content-type", "image/png"}, {"x-goog-content-length-range", "5,9"}};
+  CHECK(s2_put(&s, k_target, k_five, 3U, "12345") == 200U);
+  CHECK(s2_put(&s, k_target, k_five, 3U, "1234") == 400U && s2_body_has("EntityTooSmall"));
+  CHECK(s2_put(&s, k_target, k_five, 3U, "123456789") == 200U);
+  CHECK(s2_put(&s, k_target, k_five, 3U, "1234567890") == 400U && s2_body_has("EntityTooLarge"));
+  /* The content type is the request's. None stores the default; so do an empty one (the reference stores it empty: a known divergence, the C metadata reads an empty type as the default) and one over 255 bytes, which the C port refuses to store on every upload route. */
+  static const char k_plain[] = "/" SS_BUCKET "/t.bin?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600";
+  char type255[256], type256[257];
+  memset(type255, 'a', sizeof(type255));
+  memcpy(type255, "text/", 5U);
+  type255[255] = '\0';
+  memcpy(type256, type255, 255U);
+  type256[255] = 'a';
+  type256[256] = '\0';
+  const struct {
+    const char *type;
+    const char *stored;
+  } k_types[] = {{NULL, "application/octet-stream"},
+                 {"", "application/octet-stream"},
+                 {"x", "x"},
+                 {type255, type255},
+                 {type256, "application/octet-stream"}};
+  for (size_t i = 0U; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
+    s2_hdr_t h[2] = {{"authorization", NULL}, {"content-type", k_types[i].type}};
+    CHECK(s2_put(&s, k_plain, h, 2U, "bytes") == 200U);
+    CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/t.bin", NULL, 0U) == 200U);
+    char want[320];
+    (void)snprintf(want, sizeof(want), "\"contentType\": \"%s\"", k_types[i].stored);
+    if (!s2_body_has(want)) fprintf(stderr, "content type %zu: %.*s\n", i, (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+    CHECK(s2_body_has(want));
+  }
+  s2_close(&s);
+}
+
+/* The JSON API's exposed headers, whole, for the answers production recorded (storage_server.rs:796-840): a metadata
+ * read (an `etag` in the body), a missing object (`Pragma`, no `ETag`), a media read and a media read of a missing
+ * object (no longer media). */
+static FEMU_TEST_NOINLINE void test_strict_storage2_cors_exposed_lists(void) {
+  s2_env_t s;
+  s2_configured(&s, false, NULL);
+  static const s2_hdr_t k_origin[] = {{"origin", S2_ORIGIN}};
+  static const struct {
+    const char *target;
+    uint16_t status;
+    const char *exposed;
+  } k_cases[] = {
+      {"/storage/v1/b/" SS_BUCKET "/o/a.txt", 200U,
+       "Cache-Control, Content-Length, Content-Type, Date, ETag, Expires, Server, Transfer-Encoding, Vary, "
+       "X-GUploader-UploadID, X-Goog-Gcs-Base-Ts, X-Google-Trace"},
+      {"/storage/v1/b/" SS_BUCKET "/o/missing.txt", 404U,
+       "Cache-Control, Content-Length, Content-Type, Date, Expires, Pragma, Server, Transfer-Encoding, Vary, "
+       "X-GUploader-UploadID, X-Goog-Gcs-Base-Ts, X-Google-Trace"},
+      {"/storage/v1/b/" SS_BUCKET "/o/missing.txt?alt=media", 404U,
+       "Cache-Control, Content-Length, Content-Type, Date, Expires, Pragma, Server, Transfer-Encoding, Vary, "
+       "X-GUploader-UploadID, X-Goog-Gcs-Base-Ts, X-Google-Trace"},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    CHECK(s2_send(&s, "GET", k_cases[i].target, k_origin, 1U) == k_cases[i].status);
+    const char *got = s2_header("access-control-expose-headers");
+    if (got == NULL || strcmp(got, k_cases[i].exposed) != 0) fprintf(stderr, "exposed %zu: %s\n", i, got != NULL ? got : "(none)");
+    CHECK(got != NULL && strcmp(got, k_cases[i].exposed) == 0);
+    CHECK(s2_header_is("vary", "Origin, X-Origin"));
+  }
+  /* A media read exposes its object headers; `ETag` follows the answer's own header. */
+  CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt?alt=media", k_origin, 1U) == 200U);
+  CHECK(s2_exposes("Content-Disposition") && s2_exposes("Last-Modified") && s2_exposes("Pragma") &&
+        s2_exposes("X-Goog-Generation") && s2_exposes("X-Goog-Hash") && s2_exposes("X-Goog-Metageneration") &&
+        s2_exposes("X-Goog-Gcs-Base-Ts") && !s2_exposes("Location"));
+  CHECK(s2_exposes("ETag") == (s2_header("etag") != NULL));
+  /* A media read under another method is not one. */
+  CHECK(s2_send(&s, "DELETE", "/storage/v1/b/" SS_BUCKET "/o/missing.txt?alt=media", k_origin, 1U) == 404U);
+  CHECK(!s2_exposes("Content-Disposition") && s2_exposes("Pragma"));
+  s2_close(&s);
+}
+
+/* `with_bucket_cors`: a configured rule's `Vary: Origin` is added once, never next to an answer's own `Vary` that names
+ * `Origin` already. */
+static FEMU_TEST_NOINLINE void test_strict_storage2_cors_vary_once(void) {
+  s2_env_t s;
+  s2_configured(&s, false, kS2Rule);
+  static const s2_hdr_t k_origin[] = {{"origin", S2_ORIGIN}};
+  char reads[2][160];
+  s2_reads(SS_BUCKET, reads);
+  for (size_t r = 0U; r < 2U; r++) {
+    CHECK(s2_send(&s, "GET", reads[r], k_origin, 1U) == 200U);
+    size_t naming = 0U;
+    for (size_t i = 0U; i < g_s2.n; i++) {
+      if (!s2_ieq(g_s2.h[i].name, "vary")) continue;
+      femu_slice_t v = g_s2.h[i].value;
+      for (size_t k = 0U; k + 6U <= v.len; k++) {
+        if (memcmp(v.ptr + k, "Origin", 6U) == 0 && (k + 6U == v.len || v.ptr[k + 6U] == ',')) naming++;
+      }
+    }
+    if (naming != 1U) fprintf(stderr, "vary on read %zu names Origin %zu times\n", r, naming);
+    CHECK(naming == 1U);
+    CHECK(s2_header_is("access-control-allow-origin", S2_ORIGIN));
+  }
+  s2_close(&s);
 }
