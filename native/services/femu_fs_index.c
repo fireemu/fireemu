@@ -199,7 +199,8 @@ typedef struct {
 /* `IndexSet::single_field_modes`: the most specific override of the field or of a map ancestor, else the builtin. */
 static fsi_modes_t fsi_single_field_modes(const fsi_set_t *set, femu_slice_t collection, const fsi_path_t *field) {
   for (size_t k = field->nseg + 1U; k-- > 0U;) {
-    for (size_t i = 0U; i < set->nover; i++) {
+    /* The latest declaration of a key wins (`BTreeMap::insert`). */
+    for (size_t i = set->nover; i-- > 0U;) {
       const fsi_override_t *o = &set->over[i];
       if (o->field->nseg != k || !femu_slice_eq(o->group, collection)) continue;
       bool prefix = true;

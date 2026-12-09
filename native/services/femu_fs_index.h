@@ -22,30 +22,6 @@
  *
  * Everything the planner returns lives in the caller's arena. */
 
-/* One automatic single-field index mode of a field override (`indexes[]` of a `fieldOverrides` entry). */
-typedef struct {
-  bool group; /* `COLLECTION_GROUP` scope; otherwise `COLLECTION` */
-  femu_fs_index_mode_t mode;
-  uint32_t dimension; /* `FEMU_FS_INDEX_VECTOR` only */
-} femu_fs_sf_mode_t;
-
-/* A single-field override: the automatic modes of `field` (canonical; "" for the collection group's `*` default) and
- * of its map descendants that declare none of their own. */
-typedef struct {
-  const char *collection_group;
-  const char *field;
-  size_t mode_count;
-  const femu_fs_sf_mode_t *modes;
-} femu_fs_field_override_t;
-
-/* The indexes a query on one database may use: the composites in catalog order and the single-field overrides. */
-typedef struct {
-  const femu_fs_index_def_t *const *composites;
-  size_t composite_count;
-  const femu_fs_field_override_t *overrides;
-  size_t override_count;
-} femu_fs_index_set_t;
-
 /* `IndexValidationPolicy`. */
 typedef enum {
   FEMU_FS_INDEX_POLICY_PRODUCTION = 0,        /* strict, `firestore.missingIndexes: "refuse"` */

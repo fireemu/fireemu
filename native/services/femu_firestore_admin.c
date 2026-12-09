@@ -1,4 +1,5 @@
 #include "femu_firestore_admin.h"
+#include "femu_fs_index.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -76,12 +77,16 @@ typedef struct {
   char operation[96];
   bool configured; /* a withdrawn configured index (kept for `deleted`) */
   bool deleted;
+  uint64_t deleted_seq; /* the order of deletes (`IndexRegistry::deleted` takes the latest) */
 } fsa_index_t;
 
 typedef struct {
   char database[FSA_ID_MAX];
   size_t count;
   femu_fs_index_def_t *defs;
+  /* The file's single-field overrides (heap strings and modes). */
+  size_t override_count;
+  femu_fs_field_override_t *overrides;
 } fsa_configured_t;
 
 /* A configured index withdrawn by a delete in one project's database. */
@@ -89,6 +94,7 @@ typedef struct {
   char project[FSA_ID_MAX];
   char database[FSA_ID_MAX];
   char id[16];
+  uint64_t seq; /* the order of deletes */
 } fsa_withdrawn_t;
 
 struct femu_fs_admin {
@@ -113,6 +119,7 @@ struct femu_fs_admin {
   fsa_withdrawn_t *dropped;
   size_t configured_count;
   fsa_configured_t configured[FSA_MAX_CONFIGURED_FILES];
+  uint64_t delete_seq;
 };
 
 /* --- Small helpers --- */
@@ -222,12 +229,22 @@ void femu_fs_admin_reset(femu_fs_admin_t *a) {
   a->started = false;
 }
 
+static void fsa_overrides_free(femu_fs_field_override_t *o, size_t n) {
+  for (size_t i = 0U; i < n; i++) {
+    free((void *)o[i].collection_group);
+    free((void *)o[i].field);
+    free((void *)o[i].modes);
+  }
+  free(o);
+}
+
 void femu_fs_admin_destroy(femu_fs_admin_t *a) {
   if (a == NULL) return;
   femu_fs_admin_reset(a);
   for (size_t i = 0U; i < a->configured_count; i++) {
     for (size_t k = 0U; k < a->configured[i].count; k++) fsa_def_free(&a->configured[i].defs[k]);
     free(a->configured[i].defs);
+    fsa_overrides_free(a->configured[i].overrides, a->configured[i].override_count);
   }
   free(a);
 }
@@ -1738,6 +1755,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
       fsa_index_t *ix = fsa_live_index(c->a, i, project, database);
       if (ix != NULL && fsa_eq(ix->id, id)) {
         ix->deleted = true;
+        ix->deleted_seq = ++c->a->delete_seq;
         removed = true;
       }
     }
@@ -1753,6 +1771,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
           (void)fsa_copy_id(w->project, project);
           (void)fsa_copy_id(w->database, database);
           memcpy(w->id, view[i].id, sizeof(w->id));
+          w->seq = ++c->a->delete_seq;
           break;
         }
       }
@@ -2137,6 +2156,152 @@ static bool fsa_cfg_field(const femu_json_val_t *f, femu_arena_t *arena, femu_fs
   return true;
 }
 
+static char *fsa_strdup_cstr(const char *s, size_t n) {
+  char *d = (char *)malloc(n + 1U);
+  if (d != NULL) {
+    memcpy(d, s, n);
+    d[n] = '\0';
+  }
+  return d;
+}
+
+/* The mode of one index of a field override (`parse_field_overrides`, emulator checks); NULL with `err` set. */
+static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t path, femu_fs_sf_mode_t *out, char *err,
+                                  size_t cap) {
+  int fp = (int)(path.len > 200U ? 200U : path.len);
+  femu_slice_t scope = femu_slice_from_cstr("COLLECTION");
+  const femu_json_val_t *qs = femu_json_object_get(index, femu_slice_from_cstr("queryScope"));
+  if (qs != NULL && qs->kind == FEMU_JSON_STRING) scope = qs->u.str_val;
+  if (femu_slice_eq(scope, femu_slice_from_cstr("COLLECTION_GROUP"))) {
+    out->group = true;
+  } else if (femu_slice_eq(scope, femu_slice_from_cstr("COLLECTION"))) {
+    out->group = false;
+  } else {
+    return fsa_cfg_fail(err, cap, "unsupported queryScope %.*s", (int)(scope.len > 200U ? 200U : scope.len),
+                        (const char *)scope.ptr);
+  }
+  const femu_json_val_t *order = femu_json_object_get(index, femu_slice_from_cstr("order"));
+  const femu_json_val_t *array = femu_json_object_get(index, femu_slice_from_cstr("arrayConfig"));
+  const femu_json_val_t *vector = femu_json_object_get(index, femu_slice_from_cstr("vectorConfig"));
+  const femu_json_val_t *search = femu_json_object_get(index, femu_slice_from_cstr("searchConfig"));
+  bool order_str = order != NULL && order->kind == FEMU_JSON_STRING;
+  bool array_str = array != NULL && array->kind == FEMU_JSON_STRING;
+  if (search != NULL && search->kind != FEMU_JSON_NULL) {
+    bool truthy = (order != NULL && order->kind != FEMU_JSON_STRING && fsa_json_truthy(order)) ||
+                  (array != NULL && array->kind != FEMU_JSON_STRING && fsa_json_truthy(array));
+    if (truthy) return fsa_cfg_fail(err, cap, "field override %.*s: invalid order or arrayConfig", fp, (const char *)path.ptr);
+    if (!order_str && !array_str) {
+      return fsa_cfg_fail(err, cap,
+                          "field override %.*s: searchConfig is only accepted in a composite index (indexes[].fields), not "
+                          "in a field override",
+                          fp, (const char *)path.ptr);
+    }
+  }
+  out->dimension = 0U;
+  if (order_str && !array_str && vector == NULL && femu_slice_eq(order->u.str_val, femu_slice_from_cstr("ASCENDING"))) {
+    out->mode = FEMU_FS_INDEX_ASCENDING;
+  } else if (order_str && !array_str && vector == NULL && femu_slice_eq(order->u.str_val, femu_slice_from_cstr("DESCENDING"))) {
+    out->mode = FEMU_FS_INDEX_DESCENDING;
+  } else if (!order_str && array_str && vector == NULL && femu_slice_eq(array->u.str_val, femu_slice_from_cstr("CONTAINS"))) {
+    out->mode = FEMU_FS_INDEX_CONTAINS;
+  } else if (!order_str && !array_str && vector != NULL) {
+    uint32_t dim = fsa_dimension(vector);
+    if (dim < 1U || dim > 2048U) {
+      return fsa_cfg_fail(err, cap, "field override %.*s: vectorConfig.dimension must be an integer from 1 through 2048", fp,
+                          (const char *)path.ptr);
+    }
+    const femu_json_val_t *flat = vector->kind == FEMU_JSON_OBJECT ? femu_json_object_get(vector, femu_slice_from_cstr("flat")) : NULL;
+    if (flat == NULL || flat->kind != FEMU_JSON_OBJECT) {
+      return fsa_cfg_fail(err, cap, "field override %.*s: vectorConfig.flat is required", fp, (const char *)path.ptr);
+    }
+    out->mode = FEMU_FS_INDEX_VECTOR;
+    out->dimension = dim;
+  } else {
+    return fsa_cfg_fail(err, cap, "field override %.*s: exactly one order, arrayConfig, or vectorConfig is required", fp,
+                        (const char *)path.ptr);
+  }
+  return true;
+}
+
+/* The `fieldOverrides` of an index file (`parse_field_overrides`, emulator checks): heap entries in `*out`. */
+static bool fsa_cfg_overrides(const femu_json_val_t *root, femu_arena_t *arena, femu_fs_field_override_t **out, size_t *count,
+                              char *err, size_t cap) {
+  *out = NULL;
+  *count = 0U;
+  const femu_json_val_t *list = femu_json_object_get(root, femu_slice_from_cstr("fieldOverrides"));
+  if (list == NULL || list->kind != FEMU_JSON_ARRAY || list->u.array_val.count == 0U) return true;
+  size_t n = list->u.array_val.count;
+  femu_fs_field_override_t *o = (femu_fs_field_override_t *)calloc(n, sizeof(*o));
+  if (o == NULL) return fsa_cfg_fail(err, cap, "out of memory");
+  size_t m = 0U;
+  bool ok = true;
+  for (size_t i = 0U; ok && i < n; i++) {
+    const femu_json_val_t *ov = &list->u.array_val.items[i];
+    femu_slice_t group, path;
+    if (ov->kind != FEMU_JSON_OBJECT || fsa_str_member(ov, "collectionGroup", &group) == NULL) {
+      ok = fsa_cfg_fail(err, cap, "fieldOverride without collectionGroup");
+      break;
+    }
+    if (fsa_str_member(ov, "fieldPath", &path) == NULL) {
+      ok = fsa_cfg_fail(err, cap, "fieldOverride without fieldPath");
+      break;
+    }
+    const femu_json_val_t *ttl = femu_json_object_get(ov, femu_slice_from_cstr("ttl"));
+    if (ttl != NULL && ttl->kind != FEMU_JSON_BOOL) {
+      ok = fsa_cfg_fail(err, cap, "field override %.*s: ttl must be a boolean", (int)(path.len > 200U ? 200U : path.len),
+                        (const char *)path.ptr);
+      break;
+    }
+    const femu_json_val_t *indexes = femu_json_object_get(ov, femu_slice_from_cstr("indexes"));
+    if (indexes == NULL || indexes->kind != FEMU_JSON_ARRAY) continue;
+    size_t k = indexes->u.array_val.count;
+    femu_fs_sf_mode_t *modes = (femu_fs_sf_mode_t *)calloc(k > 0U ? k : 1U, sizeof(*modes));
+    if (modes == NULL) {
+      ok = fsa_cfg_fail(err, cap, "out of memory");
+      break;
+    }
+    size_t nm = 0U;
+    for (size_t j = 0U; ok && j < k; j++) {
+      femu_fs_sf_mode_t mode;
+      const femu_json_val_t *ix = &indexes->u.array_val.items[j];
+      if (ix->kind != FEMU_JSON_OBJECT) {
+        ok = fsa_cfg_fail(err, cap, "field override %.*s: exactly one order, arrayConfig, or vectorConfig is required",
+                          (int)(path.len > 200U ? 200U : path.len), (const char *)path.ptr);
+        break;
+      }
+      ok = fsa_cfg_override_mode(ix, path, &mode, err, cap);
+      bool dup = false;
+      for (size_t q = 0U; ok && q < nm; q++) {
+        dup |= modes[q].group == mode.group && modes[q].mode == mode.mode && modes[q].dimension == mode.dimension;
+      }
+      if (ok && !dup) modes[nm++] = mode;
+    }
+    if (ok && !fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
+    femu_slice_t canonical = femu_slice_from_cstr("");
+    bool wildcard = femu_slice_eq(path, femu_slice_from_cstr("*"));
+    if (ok && !wildcard && !femu_services_canonical_field_path(path, arena, &canonical)) {
+      ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
+    }
+    if (!ok) {
+      free(modes);
+      break;
+    }
+    o[m].collection_group = fsa_strdup_cstr((const char *)group.ptr, group.len);
+    o[m].field = fsa_strdup_cstr((const char *)canonical.ptr, canonical.len);
+    o[m].modes = modes;
+    o[m].mode_count = nm;
+    m++;
+    if (o[m - 1U].collection_group == NULL || o[m - 1U].field == NULL) ok = fsa_cfg_fail(err, cap, "out of memory");
+  }
+  if (!ok) {
+    fsa_overrides_free(o, m);
+    return false;
+  }
+  *out = o;
+  *count = m;
+  return true;
+}
+
 bool femu_fs_admin_configure_indexes(femu_services_t *svc,
                                      femu_slice_t database,
                                      femu_slice_t text,
@@ -2216,6 +2381,9 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
       fsa_def_free(&d);
     }
   }
+  femu_fs_field_override_t *overrides = NULL;
+  size_t override_count = 0U;
+  if (ok) ok = fsa_cfg_overrides(&root, &arena, &overrides, &override_count, err, err_cap);
   femu_arena_destroy(&arena);
   if (!ok) {
     for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
@@ -2230,6 +2398,7 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
     if (a->configured_count >= FSA_MAX_CONFIGURED_FILES) {
       for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
       free(defs);
+      fsa_overrides_free(overrides, override_count);
       return fsa_cfg_fail(err, err_cap, "%s: more index files than femu_cli holds", path);
     }
     slot = &a->configured[a->configured_count++];
@@ -2238,9 +2407,12 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
   } else {
     for (size_t i = 0U; i < slot->count; i++) fsa_def_free(&slot->defs[i]);
     free(slot->defs);
+    fsa_overrides_free(slot->overrides, slot->override_count);
   }
   slot->defs = defs;
   slot->count = count;
+  slot->overrides = overrides;
+  slot->override_count = override_count;
   return true;
 }
 
@@ -2309,4 +2481,97 @@ bool femu_fs_admin_data_route(femu_server_t *srv,
   reply->body = body;
   reply->notify_listeners = mutated;
   return true;
+}
+
+/* --- The planner's catalog (`local.rs` `planning_indexes`, `IndexRegistry::overlay` / `building` / `deleted`) --- */
+
+bool femu_fs_admin_planning_set(const femu_services_t *svc,
+                                femu_slice_t project,
+                                femu_slice_t database,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                femu_fs_index_set_t *out) {
+  memset(out, 0, sizeof(*out));
+  femu_fs_admin_t *a = svc->fs_admin;
+  if (a == NULL) return true;
+  const fsa_configured_t *cfg = fsa_configured_of(a, database);
+  size_t cap = (cfg != NULL ? cfg->count : 0U) + a->index_count + 1U;
+  const femu_fs_index_def_t **comp = (const femu_fs_index_def_t **)femu_arena_alloc(arena, cap * sizeof(*comp));
+  if (comp == NULL) return false;
+  size_t n = 0U;
+  bool dropped = fsa_listed(a->dropped, a->dropped_count, project, database, NULL);
+  if (cfg != NULL && !dropped) {
+    for (size_t i = 0U; i < cfg->count; i++) {
+      char id[16];
+      fsa_configured_id(&cfg->defs[i], id);
+      if (fsa_listed(a->withdrawn, a->withdrawn_count, project, database, id)) continue;
+      comp[n++] = &cfg->defs[i];
+    }
+  }
+  for (size_t k = 0U; k < a->index_count; k++) {
+    const fsa_index_t *ix = &a->indexes[k];
+    if (ix->deleted || !fsa_eq(ix->project, project) || !fsa_eq(ix->database, database) || !fsa_index_ready(ix, now)) continue;
+    bool present = false;
+    for (size_t i = 0U; i < n && !present; i++) present = fsa_def_eq(comp[i], &ix->def);
+    if (!present) comp[n++] = &ix->def;
+  }
+  out->composites = comp;
+  out->composite_count = n;
+  /* A dropped database's file overrides go with it too (`FieldRegistry::forget`). */
+  if (cfg != NULL && !dropped) {
+    out->overrides = cfg->overrides;
+    out->override_count = cfg->override_count;
+  }
+  return true;
+}
+
+bool femu_fs_admin_building_index(const femu_services_t *svc,
+                                  femu_slice_t project,
+                                  femu_slice_t database,
+                                  const femu_fs_index_def_t *requirement,
+                                  femu_i128_t now,
+                                  char id[16]) {
+  const femu_fs_admin_t *a = svc->fs_admin;
+  if (a == NULL) return false;
+  for (size_t k = 0U; k < a->index_count; k++) {
+    const fsa_index_t *ix = &a->indexes[k];
+    if (ix->deleted || !fsa_eq(ix->project, project) || !fsa_eq(ix->database, database) || fsa_index_ready(ix, now)) continue;
+    if (femu_fs_index_same_with_implied_name(&ix->def, requirement)) {
+      memcpy(id, ix->id, 16U);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool femu_fs_admin_deleted_index(const femu_services_t *svc,
+                                 femu_slice_t project,
+                                 femu_slice_t database,
+                                 const femu_fs_index_def_t *requirement,
+                                 char id[16]) {
+  const femu_fs_admin_t *a = svc->fs_admin;
+  if (a == NULL) return false;
+  uint64_t best = 0U;
+  for (size_t k = 0U; k < a->index_count; k++) {
+    const fsa_index_t *ix = &a->indexes[k];
+    if (!ix->deleted || ix->deleted_seq <= best || !fsa_eq(ix->project, project) || !fsa_eq(ix->database, database)) continue;
+    if (femu_fs_index_same_with_implied_name(&ix->def, requirement)) {
+      best = ix->deleted_seq;
+      memcpy(id, ix->id, 16U);
+    }
+  }
+  const fsa_configured_t *cfg = fsa_configured_of(a, database);
+  for (size_t w = 0U; cfg != NULL && w < a->withdrawn_count; w++) {
+    const fsa_withdrawn_t *wd = &a->withdrawn[w];
+    if (wd->seq <= best || !fsa_eq(wd->project, project) || !fsa_eq(wd->database, database)) continue;
+    for (size_t i = 0U; i < cfg->count; i++) {
+      char cid[16];
+      fsa_configured_id(&cfg->defs[i], cid);
+      if (strcmp(cid, wd->id) == 0 && femu_fs_index_same_with_implied_name(&cfg->defs[i], requirement)) {
+        best = wd->seq;
+        memcpy(id, wd->id, 16U);
+      }
+    }
+  }
+  return best > 0U;
 }

@@ -46,6 +46,30 @@ typedef struct {
   femu_fs_index_field_t *fields;
 } femu_fs_index_def_t;
 
+/* One automatic single-field index mode of a field override (`indexes[]` of a `fieldOverrides` entry). */
+typedef struct {
+  bool group; /* `COLLECTION_GROUP` scope; otherwise `COLLECTION` */
+  femu_fs_index_mode_t mode;
+  uint32_t dimension; /* `FEMU_FS_INDEX_VECTOR` only */
+} femu_fs_sf_mode_t;
+
+/* A single-field override: the automatic modes of `field` (canonical; "" for the collection group's `*` default) and
+ * of its map descendants that declare none of their own. */
+typedef struct {
+  const char *collection_group;
+  const char *field;
+  size_t mode_count;
+  const femu_fs_sf_mode_t *modes;
+} femu_fs_field_override_t;
+
+/* The indexes a query on one database may use: the composites in catalog order and the single-field overrides. */
+typedef struct {
+  const femu_fs_index_def_t *const *composites;
+  size_t composite_count;
+  const femu_fs_field_override_t *overrides;
+  size_t override_count;
+} femu_fs_index_set_t;
+
 typedef struct femu_fs_admin femu_fs_admin_t;
 
 /* Production's rule for a database id `databases.create` accepts (reference `admin/rest.rs` `valid_database_id`):
@@ -94,6 +118,34 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
 size_t femu_fs_admin_configured_indexes(const femu_services_t *svc,
                                         femu_slice_t database,
                                         const femu_fs_index_def_t **out);
+
+/* The indexes a query on `database` of `project` may use at `now` (reference `local.rs` `planning_indexes`): the
+ * index file's composites and field overrides, less those deleted through the Admin API or gone with their database,
+ * plus every READY index the Admin API created. Arrays in `arena`; strings point into the catalog until it next
+ * changes. `false` when the arena is exhausted. */
+bool femu_fs_admin_planning_set(const femu_services_t *svc,
+                                femu_slice_t project,
+                                femu_slice_t database,
+                                femu_i128_t now,
+                                femu_arena_t *arena,
+                                femu_fs_index_set_t *out);
+
+/* The id of the live index an Admin create still builds whose definition `requirement` names (implied `__name__`
+ * aside), copied to `id` (16 bytes); `false` when there is none (`IndexRegistry::building`). */
+bool femu_fs_admin_building_index(const femu_services_t *svc,
+                                  femu_slice_t project,
+                                  femu_slice_t database,
+                                  const femu_fs_index_def_t *requirement,
+                                  femu_i128_t now,
+                                  char id[16]);
+
+/* The id of the most recently deleted index (created or configured) that `requirement` names
+ * (`IndexRegistry::deleted`). */
+bool femu_fs_admin_deleted_index(const femu_services_t *svc,
+                                 femu_slice_t project,
+                                 femu_slice_t database,
+                                 const femu_fs_index_def_t *requirement,
+                                 char id[16]);
 
 /* What the catalog says of a data-plane request to `database` of `project` (reference `catalog.rs`
  * `data_plane_refusal`): live (in the catalog), deleted (and not created again), refused by its mode, or unknown (never seen by the Admin
