@@ -26,7 +26,10 @@
   X(test_strict_auth_3_refresh_custom_session)       \
   X(test_strict_auth_3_refresh_auth_time)            \
   X(test_strict_auth_3_send_code_shape)              \
-  X(test_strict_auth_3_import_stored_form)
+  X(test_strict_auth_3_import_stored_form)           \
+  X(test_strict_auth_3_reader_edges)                 \
+  X(test_strict_auth_3_pwhash_work_bounds)           \
+  X(test_strict_auth_3_pwhash_block_edges)
 static const char kSa3Project[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
 
 static void sa3_allow_tenants(sac_env_t *e) {
@@ -49,6 +52,13 @@ static const char *sa3_victim(sac_env_t *e, const char *tenant, const char *uid,
 /* A reset forgets tenants but neither the creation sequence nor the tenants deleted in this run (the reference's
    `apply_default_scope_reset` retains `next_tenant_id` and `deleted_tenants`, store.rs 7460-7560): an ID is never
    handed out twice, so a token of an earlier tenant never names a later one. */
+static bool sa3_count_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  (void)key;
+  (void)val;
+  *(size_t *)ctx += 1U;
+  return true;
+}
+
 static FEMU_TEST_NOINLINE void test_strict_auth_3_reset_keeps_tenant_history(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
@@ -76,6 +86,27 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reset_keeps_tenant_history(voi
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, live_tok, NULL)) == 400U);
   CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, live_tok, live)), "INVALID_TENANT_ID"));
   CHECK(sa2_token(&e, sa2_refresh_body(&e, live_rt)) == 400U);
+  /* The records behind it, through two more resets: the deletion, the ID of the tenant the first reset removed,
+     and those of the two tenants the second one removes. Keeping them reports success. */
+  bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
+  femu_services_reset_all(&e.svc);
+  femu_cow_btree_t before;
+  femu_btree_fork_view(&e.svc.auth_store, &before);
+  (void)femu_btree_reset_state(&e.svc.auth_store);
+  CHECK(femu_auth_tenant_keep_history(&e.svc, &before));
+  char key[96];
+  femu_slice_t record;
+  snprintf(key, sizeof(key), "tgone/%s", gone);
+  CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr(key), &record));
+  snprintf(key, sizeof(key), "tpast/%s", gone);
+  CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr(key), &record));
+  snprintf(key, sizeof(key), "tpast/%s", live);
+  CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr(key), &record));
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr("tpast/")};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("tpast0")};
+  size_t past = 0U;
+  (void)femu_btree_range_scan(&e.svc.auth_store, from, to, false, 0U, 0U, sa3_count_cb, &past);
+  CHECK(past == 3U);
   sac_close(&e);
 
   /* The emulator profile's generated IDs are the sequence itself. */
@@ -1439,5 +1470,212 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_stored_form(void) {
   at[4] = '-';
   at[5] = '1';
   CHECK(auth_imported_hash_check(true, femu_slice_from_cstr(text), password, &arena) == AUTH_IMPORTED_NO_MATCH);
+  femu_arena_destroy(&arena);
+}
+
+/* The edges of the strict attribute and import-row readers (found by mutation testing): which bytes are a name in
+   Gson's diagnostic, the longest malformed text that is scanned, the line a value's first byte is on, the digits
+   of a row's time and the largest time an account stores, a one-byte attribute text, and a `fakeHash:` marker with
+   nothing after it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_reader_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", "{\"localId\":\"ca\"}") == 200U);
+  static const char kGeneric[] = "INVALID_CLAIMS : customAttributes must be a JSON object";
+  /* Name bytes: letters, `_`, `$`, and digits after the first; their neighbours in ASCII are not. */
+  static const struct {
+    const char *attributes, *path;
+  } kNames[] = {
+      {"{a b", "column 5 path $.a\\n"},     {"{z b", "column 5 path $.z\\n"},     {"{A b", "column 5 path $.A\\n"},
+      {"{Z b", "column 5 path $.Z\\n"},     {"{_ b", "column 5 path $._\\n"},     {"{$ b", "column 5 path $.$\\n"},
+      {"{a0 b", "column 6 path $.a0\\n"},   {"{a9 b", "column 6 path $.a9\\n"},   {"{a z", "column 5 path $.a\\n"},
+      {"{a Z", "column 5 path $.a\\n"},     {"{a A", "column 5 path $.a\\n"},     {"{a a", "column 5 path $.a\\n"},
+      {"{a b\nc", "line 1 column 5 path $.a\\n"}, {"{a\nb\n", "line 2 column 2 path $.a\\n"},
+      {"{` b", NULL}, {"{{ b", NULL}, {"{@ b", NULL}, {"{[ b", NULL}, {"{0 b", NULL}, {"{a/ b", NULL}, {"{a: b", NULL},
+      {"{a `", NULL}, {"{a {", NULL}, {"{a @", NULL}, {"{a [", NULL}, {"{a 0", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+    uint16_t st = sa3_set_attributes(&e, kNames[i].attributes);
+    bool ok = kNames[i].path != NULL ? sac_is(&e, st, 400U, kNames[i].path) && sac_has(&e, "MalformedJsonException: Expected ':' at line")
+                                     : sa2_refused_with(&e, st, kGeneric);
+    if (!ok) fprintf(stderr, "name row %zu\n", i);
+    CHECK(ok);
+  }
+  /* 1024 bytes of malformed text are scanned, 1025 are not. */
+  char text[1100];
+  memset(text, ' ', sizeof(text));
+  memcpy(text, "{a", 2U);
+  memcpy(text + 1023, "b", 2U);
+  CHECK(sac_is(&e, sa3_set_attributes(&e, text), 400U, "at line 1 column 1025 path $.a\\n"));
+  text[1023] = ' ';
+  memcpy(text + 1024, "b", 2U);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), kGeneric));
+
+  /* A row's attributes of one byte are judged as any other. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"one\",\"customAttributes\":\"7\"}]}"), 200U,
+               "\"error\":[{\"index\":0,\"message\":\"INVALID_CLAIMS : Not a JSON Object: 7\"}]"));
+  /* A `fakeHash` whose password marker ends the text holds the empty password; without the marker it is no hash. */
+  CHECK(sac_is(&e,
+               sac_owner_post(&e, kSa3BatchCreate,
+                              "{\"users\":[{\"localId\":\"f1\",\"passwordHash\":\"fakeHash:salt=s:password=\"},"
+                              "{\"localId\":\"f2\",\"passwordHash\":\"fakeHash:salt=s:password\"},{\"localId\":\"f3\",\"passwordHash\":\"fakeHash:\"}]}"),
+               200U,
+               "\"error\":[{\"index\":0,\"message\":\"WEAK_PASSWORD : Password should be at least 6 characters\"},"
+               "{\"index\":1,\"message\":\"INVALID_PASSWORD_HASH\"},{\"index\":2,\"message\":\"INVALID_PASSWORD_HASH\"}]"));
+  /* A time's digits are 0-9 alone. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"d1\",\"createdAt\":\"1/2\"}]}"), 400U, "(TYPE_INT64), \\\"1/2\\\""));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"d1\",\"lastLoginAt\":\"1:2\"}]}"), 400U, "(TYPE_INT64), \\\"1:2\\\""));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"d1\",\"createdAt\":\"09\",\"lastLoginAt\":\"90\"}]}"), 200U, "{"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"d1\""), 200U, "\"createdAt\":\"9\",\"lastLoginAt\":\"90\""));
+  /* The largest times an account stores have 18 digits; one more and the import's instant stands. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate,
+                       "{\"users\":[{\"localId\":\"m1\",\"createdAt\":\"999999999999999999\",\"lastLoginAt\":\"999999999999999999\"},"
+                       "{\"localId\":\"m2\",\"createdAt\":\"1000000000000000000\",\"lastLoginAt\":\"1000000000000000000\"},"
+                       "{\"localId\":\"m3\",\"createdAt\":\"-999999999999999999\",\"lastLoginAt\":\"-999999999999999999\"},"
+                       "{\"localId\":\"m4\",\"createdAt\":\"-1000000000000000000\",\"lastLoginAt\":\"-1000000000000000000\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"m1\""), 200U, "\"createdAt\":\"999999999999999999\",\"lastLoginAt\":\"999999999999999999\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"m2\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "lastLoginAt"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"m3\""), 200U, "\"createdAt\":\"-999999999999999999\",\"lastLoginAt\":\"-999999999999999999\""));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"m4\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "lastLoginAt"));
+  sac_close(&e);
+}
+
+/* The work bounds (`within_work_bounds`), at each bound and one step beyond it, for every algorithm; and the cost
+   of a bcrypt string as its own parser splits it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_work_bounds(void) {
+  static const uint8_t kBytes[200] = {0};
+  static const struct {
+    femu_pwhash_spec_t spec;
+    const char *hash; /* NULL: `hash_len` zero bytes */
+    size_t hash_len;
+    bool want;
+  } kRows[] = {
+      {{.algorithm = FEMU_PWHASH_MD5, .rounds = 0U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_MD5, .rounds = 8192U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_MD5, .rounds = 8193U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_SHA, .rounds = 8192U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_SHA, .rounds = 8193U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_HMAC, .rounds = 4000000000U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_PBKDF, .rounds = 0U}, NULL, 32U, false},
+      {{.algorithm = FEMU_PWHASH_PBKDF, .rounds = 1U}, NULL, 32U, true},
+      {{.algorithm = FEMU_PWHASH_PBKDF, .rounds = 120000U}, NULL, 128U, true},
+      {{.algorithm = FEMU_PWHASH_PBKDF, .rounds = 120001U}, NULL, 32U, false},
+      {{.algorithm = FEMU_PWHASH_PBKDF, .rounds = 1U}, NULL, 129U, false},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 0U, .memory_cost = 14U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 1U, .memory_cost = 1U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 8U, .memory_cost = 14U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 9U, .memory_cost = 14U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 8U, .memory_cost = 0U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_FIREBASE_SCRYPT, .rounds = 8U, .memory_cost = 15U}, NULL, 0U, false},
+      /* Standard scrypt: N up to 2^25 (with nothing to hold), 128 * r * N up to 32 MiB, that times p up to 128 MiB. */
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 25U, .block_size = 0U, .parallelization = 1U, .dk_len = 32U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 26U, .block_size = 0U, .parallelization = 1U, .dk_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 1U, .block_size = 131072U, .parallelization = 1U, .dk_len = 32U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 1U, .block_size = 131073U, .parallelization = 1U, .dk_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 1U, .block_size = 131072U, .parallelization = 4U, .dk_len = 32U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 1U, .block_size = 131072U, .parallelization = 5U, .dk_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 0U, .dk_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 16U, .dk_len = 32U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 17U, .dk_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 1U, .dk_len = 0U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 1U, .dk_len = 1U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 1U, .dk_len = 1024U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_STANDARD_SCRYPT, .log_n = 4U, .block_size = 8U, .parallelization = 1U, .dk_len = 1025U}, NULL, 0U, false},
+      /* bcrypt: the cost is the second non-empty `$` token, at most 16. */
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$16$x", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$17$x", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$5", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$5x", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "a$5", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$$2b$$5$$", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$x$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$9$", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$08$", 0U, true},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$1/$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$1:$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$4294967296$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$2b", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "$", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "", 0U, false},
+      {{.algorithm = FEMU_PWHASH_BCRYPT}, "\xff$5", 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 0U, .iterations = 1U, .parallelism = 1U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 1U, .iterations = 1U, .parallelism = 1U, .hash_len = 1U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 32768U, .iterations = 16U, .parallelism = 16U, .hash_len = 1024U}, NULL, 0U, true},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 32769U, .iterations = 1U, .parallelism = 1U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 0U, .parallelism = 1U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 17U, .parallelism = 1U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 1U, .parallelism = 0U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 1U, .parallelism = 17U, .hash_len = 32U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 1U, .parallelism = 1U, .hash_len = 0U}, NULL, 0U, false},
+      {{.algorithm = FEMU_PWHASH_ARGON2, .memory_kib = 64U, .iterations = 1U, .parallelism = 1U, .hash_len = 1025U}, NULL, 0U, false},
+      {{.algorithm = (femu_pwhash_algorithm_t)0}, NULL, 0U, false},
+      {{.algorithm = (femu_pwhash_algorithm_t)((int)FEMU_PWHASH_ARGON2 + 1)}, NULL, 0U, false},
+  };
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) {
+    femu_slice_t hash = kRows[i].hash != NULL ? femu_slice_from_cstr(kRows[i].hash) : femu_slice_from_bytes(kBytes, kRows[i].hash_len);
+    bool got = femu_pwhash_within_work_bounds(&kRows[i].spec, hash);
+    if (got != kRows[i].want) fprintf(stderr, "work bounds row %zu\n", i);
+    CHECK(got == kRows[i].want);
+  }
+}
+
+/* Block and output edges of the primitives (found by mutation testing; the values are OpenSSL's): an HMAC key of
+   one byte, of exactly the block size and of one byte more; PBKDF2 and scrypt outputs one byte short of and one
+   byte beyond a digest; a scrypt password of the block size and of one byte more; Argon2 at the largest work
+   memory. Outputs go to buffers of their exact size, so a byte too many is an overrun under ASan. */
+static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_block_edges(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  uint8_t mac[FEMU_PWHASH_MAX_DIGEST_BYTES];
+  femu_slice_t message = femu_slice_from_cstr("message");
+  CHECK(femu_pwhash_hmac(FEMU_PWHASH_FAMILY_SHA256, femu_slice_from_cstr("k"), message, mac));
+  CHECK(sa3_hex_is(mac, 32U, "9831a5afefa770d5fe6c985f6c343796ca3d27651d69e24864f1f9948debfacf"));
+  CHECK(femu_pwhash_hmac(FEMU_PWHASH_FAMILY_SHA256, sa3_repeat(&arena, 'k', 64U), message, mac));
+  CHECK(sa3_hex_is(mac, 32U, "890f3a16e0ca0aaa3bf180f70fa8e3970b3fd6505e98fde157988dcc19d1685c"));
+  CHECK(femu_pwhash_hmac(FEMU_PWHASH_FAMILY_SHA256, sa3_repeat(&arena, 'k', 65U), message, mac));
+  CHECK(sa3_hex_is(mac, 32U, "0c256505306af48015530c139bb7add5ad7a6a9291cd511278a067e765816fbd"));
+  CHECK(femu_pwhash_hmac(FEMU_PWHASH_FAMILY_SHA512, sa3_repeat(&arena, 'k', 128U), message, mac));
+  CHECK(sa3_hex_is(mac, 64U,
+                   "805f06d4d6d9c923f1a7efd79ca62a1478d7c4e894197141c86ff559583f500e6c2c704f9dd8c308a9e28e35537b5a8991d8ae7decbd1d3da1807a1c7c45ea55"));
+  CHECK(femu_pwhash_hmac(FEMU_PWHASH_FAMILY_SHA512, sa3_repeat(&arena, 'k', 129U), message, mac));
+  CHECK(sa3_hex_is(mac, 64U,
+                   "45fbc89230c41637233ee17b490378762bbbf97f33ca184570a79d3bd33ec952313f97605c20aa4b2ca01760fe03f3f454cd03db86acb45ec652fb97c66a4878"));
+
+  /* PBKDF2: every length is a prefix of the longer output (RFC 7914's PBKDF2-HMAC-SHA256 vector is checked above). */
+  femu_slice_t password = femu_slice_from_cstr("passwd"), salt = femu_slice_from_cstr("salt");
+  uint8_t full[64];
+  CHECK(femu_pwhash_pbkdf2(FEMU_PWHASH_FAMILY_SHA256, password, salt, 1U, full, sizeof(full)));
+  CHECK(sa3_hex_is(full, 64U,
+                   "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"));
+  static const size_t kLengths[] = {1U, 31U, 32U, 33U, 63U};
+  for (size_t i = 0U; i < sizeof(kLengths) / sizeof(kLengths[0]); i++) {
+    uint8_t *part = (uint8_t *)malloc(kLengths[i]);
+    CHECK(part != NULL);
+    memset(part, 0xAA, kLengths[i]);
+    CHECK(femu_pwhash_pbkdf2(FEMU_PWHASH_FAMILY_SHA256, password, salt, 1U, part, kLengths[i]));
+    CHECK(memcmp(part, full, kLengths[i]) == 0);
+    free(part);
+  }
+
+  femu_slice_t scrypt_salt = femu_slice_from_cstr("salt-value-01");
+  uint8_t *derived = (uint8_t *)malloc(33U);
+  CHECK(derived != NULL);
+  memset(derived, 0xAA, 33U);
+  CHECK(femu_pwhash_scrypt(sa3_repeat(&arena, 'a', 64U), scrypt_salt, 4U, 1U, 1U, derived, 33U));
+  CHECK(sa3_hex_is(derived, 33U, "e8e9ee7ab5da904ed9b464f4ec058622ff30af2121bcb95f3e1c3439da5f799f3e"));
+  free(derived);
+  derived = (uint8_t *)malloc(31U);
+  CHECK(derived != NULL);
+  CHECK(femu_pwhash_scrypt(sa3_repeat(&arena, 'a', 65U), scrypt_salt, 4U, 1U, 1U, derived, 31U));
+  CHECK(sa3_hex_is(derived, 31U, "494e3cadb0227d020986209266f87337b2d97f9baabf55ef79f6693ce71d17"));
+  free(derived);
+
+  /* Argon2 takes exactly the largest work memory (128 MiB) and nothing above it. */
+  uint8_t tag[32];
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  CHECK(femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, 128U << 10, 1U, password, scrypt_salt, none, none, tag, sizeof(tag)));
+  CHECK(!femu_pwhash_argon2(FEMU_ARGON2_ID, 0x13U, 1U, (128U << 10) + 1U, 1U, password, scrypt_salt, none, none, tag, sizeof(tag)));
   femu_arena_destroy(&arena);
 }
