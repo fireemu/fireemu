@@ -7432,6 +7432,7 @@ static bool fs_page_token_decode(femu_slice_t token,
     memset(out_values, 0, sizeof(*out_values));
     out_values->kind = FEMU_VAL_ARRAY;
   }
+  // tmt:ignore[integer-threshold] tokens written here stay near 11 KiB (6 KiB name, 1536-byte cursor); one near 16 KiB never decodes
   if (token.len == 0U || token.len > FEMU_FS_MAX_PAGE_TOKEN_BYTES) return false;
   femu_slice_t raw;
   if (femu_base64url_decode(token, arena, &raw) != FEMU_CRYPTO_OK) return false;
@@ -7451,6 +7452,7 @@ static bool fs_page_token_decode(femu_slice_t token,
   if (last_end == raw.len) return true;
   femu_slice_t cur_b64 = femu_slice_from_bytes(raw.ptr + last_end + 1U, raw.len - last_end - 1U);
   femu_slice_t cur;
+  // tmt:ignore[comparison-boundary,integer-threshold] a pre-bound only: 3072 base64 bytes decode past the 1536-byte cursor bound checked next
   if (out_values == NULL || cur_b64.len == 0U || cur_b64.len > 2U * FEMU_FS_MAX_TOKEN_CURSOR_BYTES ||
       femu_base64url_decode(cur_b64, arena, &cur) != FEMU_CRYPTO_OK || cur.len == 0U ||
       cur.len > FEMU_FS_MAX_TOKEN_CURSOR_BYTES) {

@@ -1933,6 +1933,13 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_collection_ids(void) {
   CHECK(mf_is(&e, "{}"));
   CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", body) == 200U);
   CHECK(mf_is(&e, "{\"collectionIds\":[\"b\"]}"));
+  /* A token after a one-letter id (the identity line and one byte) continues. */
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", "{\"pageSize\":1}") == 200U);
+  CHECK(mf_has(&e, "{\"collectionIds\":[\"a\"],\"nextPageToken\":"));
+  CHECK(fsc_json_str(e.rb, "nextPageToken", tok, sizeof(tok)));
+  (void)snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\"}", tok);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", body) == 200U);
+  CHECK(mf_has(&e, "{\"collectionIds\":[\"a-b\"],\"nextPageToken\":"));
   mf_env_destroy(&e);
 }
 
