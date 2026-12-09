@@ -720,15 +720,71 @@ static bool control_port_serves_auth(femu_slice_t path) {
 
 /* App Check lives with the services so every product gate reaches it. It is created even without a configuration:
  * callables verify App Check tokens whatever the product modes are, and the control plane mints test tokens. */
+static void wipe_bytes(void *p, size_t n) {
+  volatile uint8_t *vp = (volatile uint8_t *)p;
+  for (size_t i = 0U; i < n; i++) vp[i] = 0U;
+}
+
+/* Draws the per-run Storage capability and installs it in App Check (reference `daemon.rs` 2832 `random_secret`,
+ * `entropy.rs` `hex_128`: 16 bytes of the operating system's CSPRNG as 32 lower-case hex digits). It comes from
+ * nowhere else: no configuration key and no flag names one. `false` when no entropy could be read or the value could
+ * not be installed; the server then does not start. */
+static bool draw_storage_capability(femu_server_t *srv) {
+  static const char kHex[] = "0123456789abcdef";
+  uint8_t raw[16];
+  if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
+  for (size_t i = 0U; i < sizeof(raw); i++) {
+    srv->storage_capability[2U * i] = kHex[raw[i] >> 4U];
+    srv->storage_capability[2U * i + 1U] = kHex[raw[i] & 0x0FU];
+  }
+  srv->storage_capability[2U * sizeof(raw)] = '\0';
+  wipe_bytes(raw, sizeof(raw));
+  return femu_appcheck_set_storage_capability(srv->services.appcheck,
+                                              femu_slice_from_bytes((const uint8_t *)srv->storage_capability, 32U));
+}
+
+/* Whether the configuration sets `appCheck.storageServerRequests` to `capability`. `config_json` is the `appCheck`
+ * section or a document carrying it (as `femu_appcheck_configure` takes it), already validated. `false` on a
+ * document that says anything else, or that cannot be read here. */
+static bool config_asks_for_storage_capability(const char *config_json) {
+  femu_arena_t arena;
+  size_t len = strlen(config_json);
+  if (!femu_arena_init(&arena, len * 16U + 65536U)) return false;
+  bool asked = false;
+  femu_json_val_t root;
+  uint8_t *copy = (uint8_t *)femu_arena_alloc(&arena, len + 1U);
+  if (copy != NULL) {
+    memcpy(copy, config_json, len);
+    if (femu_json_parse(femu_slice_from_bytes(copy, len), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT) {
+      const femu_json_val_t *section = femu_json_object_get(&root, femu_slice_from_cstr("appCheck"));
+      if (section == NULL || section->kind != FEMU_JSON_OBJECT) section = &root;
+      const femu_json_val_t *mode = femu_json_object_get(section, femu_slice_from_cstr("storageServerRequests"));
+      asked = mode != NULL && mode->kind == FEMU_JSON_STRING &&
+              femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("capability"));
+    }
+  }
+  femu_arena_destroy(&arena);
+  return asked;
+}
+
 static bool init_appcheck(femu_server_t *srv, const char *config_json) {
   srv->services.appcheck = femu_appcheck_create();
   if (srv->services.appcheck == NULL) return false;
+  if (!draw_storage_capability(srv)) {
+    fprintf(stderr, "femu_server_init: cannot draw the Storage capability\n");
+    return false;
+  }
   if (config_json == NULL) return true;
   char err[256] = {0};
   if (!femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
     fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
     return false;
   }
+  /* Reference `main.rs` `child_environment` 3360-3371: the endpoint carries the capability only while Storage App
+   * Check is `enforced` and server-side requests are admitted by capability. */
+  srv->storage_capability_published =
+      femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_ENFORCED &&
+      config_asks_for_storage_capability(config_json);
   return true;
 }
 
@@ -3893,6 +3949,12 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     }
     unsigned st_port =
         (unsigned)(srv->bound_storage_port != 0U ? srv->bound_storage_port : srv->bound_firestore_port);
+    /* The userinfo of `STORAGE_EMULATOR_HOST`: the only channel the unmodified Google client forwards to a custom
+     * endpoint (`http://fireemu:<capability>@host:port`), and empty in every other configuration. */
+    char st_userinfo[48] = "";
+    if (srv->storage_capability_published) {
+      (void)snprintf(st_userinfo, sizeof(st_userinfo), "fireemu:%s@", srv->storage_capability);
+    }
     int dn;
     if (srv->fn_rt != NULL) {
       dn = snprintf(
@@ -3904,7 +3966,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\","
+          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\","
           "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s}}",
           (long)getpid(),
           srv->project_id,
@@ -3914,6 +3976,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
           st_port,
+          st_userinfo,
           st_port,
           (unsigned)srv->bound_functions_port,
           product_env);
@@ -3926,7 +3989,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://127.0.0.1:%u\"%s}}",
+          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_http_port,
@@ -3934,12 +3997,16 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
           st_port,
+          st_userinfo,
           st_port,
           product_env);
     }
-    if (dn <= 0 || (size_t)dn >= sizeof(desc) ||
-        !femu_ready_file_publish(
-            &srv->ready_file, cfg->ready_file, femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn))) {
+    wipe_bytes(st_userinfo, sizeof(st_userinfo));
+    bool published = dn > 0 && (size_t)dn < sizeof(desc) &&
+                     femu_ready_file_publish(&srv->ready_file, cfg->ready_file,
+                                             femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn));
+    wipe_bytes(desc, sizeof(desc));
+    if (!published) {
       femu_server_destroy(srv);
       return false;
     }
@@ -3999,6 +4066,8 @@ void femu_server_destroy(femu_server_t *srv) {
   femu_event_loop_destroy(&srv->loop);
   femu_appcheck_destroy(srv->services.appcheck);
   srv->services.appcheck = NULL;
+  wipe_bytes(srv->storage_capability, sizeof(srv->storage_capability));
+  srv->storage_capability_published = false;
   femu_services_destroy(&srv->services);
   femu_btree_destroy(&srv->store);
   femu_arena_destroy(&srv->scratch_arena);

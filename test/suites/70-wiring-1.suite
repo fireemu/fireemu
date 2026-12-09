@@ -7,3 +7,7 @@ test_wiring_1_claims
 test_wiring_1_storage_refusals
 test_wiring_1_unsigned_sessions_keep
 test_wiring_1_jwks
+test_wiring_1_capability_published
+test_wiring_1_capability_withheld
+test_wiring_1_capability_cli
+test_wiring_1_rules_routes

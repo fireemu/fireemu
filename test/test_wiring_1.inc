@@ -19,7 +19,11 @@
   X(test_wiring_1_claims)                  \
   X(test_wiring_1_storage_refusals)        \
   X(test_wiring_1_unsigned_sessions_keep)  \
-  X(test_wiring_1_jwks)
+  X(test_wiring_1_jwks)                    \
+  X(test_wiring_1_capability_published)    \
+  X(test_wiring_1_capability_withheld)     \
+  X(test_wiring_1_capability_cli)          \
+  X(test_wiring_1_rules_routes)
 
 /* Declared in native/services/femu_auth_internal.h, which the tests do not include. */
 bool auth_decode_session_jwt(const femu_services_t *svc, femu_slice_t tok, femu_arena_t *arena, femu_json_val_t *out_claims);
@@ -790,5 +794,328 @@ static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
     CHECK(strstr(resp, "\"keys\"") == NULL && strstr(resp, "HTTP/1.1 200 ") != resp);
     femu_server_destroy(&srv);
   }
+  femu_arena_destroy(&arena);
+}
+
+/* --- The Storage Capability --- */
+
+#define W1_AC_APPS "\"apps\":[{\"projectId\":\"demo-test\",\"projectNumber\":\"1234567890\",\"appId\":\"1:1234567890:web:w1\"}]"
+
+/* An `appCheck` configuration document with Storage in `mode` and `storageServerRequests` as given (NULL: unset). */
+static const char *w1_ac_config(char *out, size_t cap, const char *mode, const char *server_requests, bool wrapped) {
+  char requests[64] = "";
+  if (server_requests != NULL) snprintf(requests, sizeof(requests), "\"storageServerRequests\":\"%s\",", server_requests);
+  int n = snprintf(out, cap, "%s{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,%s" W1_AC_APPS
+                             ",\"services\":{\"storage\":\"%s\"}}%s",
+                   wrapped ? "{\"schemaVersion\":1,\"appCheck\":" : "", requests, mode, wrapped ? "}" : "");
+  CHECK(n > 0 && (size_t)n < cap);
+  return out;
+}
+
+/* A server with the Storage port open and `appcheck_json` (NULL: no App Check configuration), publishing `ready`. */
+static void w1_capability_server(femu_server_t *srv, const char *appcheck_json, const char *ready) {
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.storage_port_enabled = true;
+  cfg.appcheck_config_json = appcheck_json;
+  cfg.ready_file = ready;
+  if (ready != NULL) (void)unlink(ready);
+  CHECK(femu_server_init(srv, &cfg));
+}
+
+/* Whether `text` is 32 lower-case hexadecimal digits (reference `entropy.rs` `hex_128`). */
+static bool w1_is_hex_128(const char *text) {
+  if (strlen(text) != 32U) return false;
+  for (size_t i = 0U; i < 32U; i++) {
+    if (!((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f'))) return false;
+  }
+  return true;
+}
+
+/* `Authorization: Basic base64("fireemu:" + capability)`, as a header line. */
+static const char *w1_basic(femu_arena_t *arena, const char *capability) {
+  char plain[320];
+  snprintf(plain, sizeof(plain), "fireemu:%s", capability);
+  femu_slice_t b64;
+  CHECK(femu_base64_std_encode(femu_slice_from_cstr(plain), arena, &b64) == FEMU_CRYPTO_OK);
+  char *out = (char *)femu_arena_alloc(arena, b64.len + 32U);
+  CHECK(out != NULL);
+  snprintf(out, b64.len + 32U, "Authorization: Basic %.*s\r\n", (int)b64.len, (const char *)b64.ptr);
+  return out;
+}
+
+/* The value of `"STORAGE_EMULATOR_HOST"` in a ready file's text, copied to `out` ("" when absent). */
+static const char *w1_storage_endpoint(const char *ready_text, char *out, size_t cap) {
+  static const char k_name[] = "\"STORAGE_EMULATOR_HOST\":\"";
+  out[0] = '\0';
+  const char *at = strstr(ready_text, k_name);
+  /* `FIREBASE_STORAGE_EMULATOR_HOST` ends with the same name: take the one that starts a member. */
+  while (at != NULL && at > ready_text && at[-1] != ',' && at[-1] != '{') at = strstr(at + 1, k_name);
+  if (at == NULL) return out;
+  at += sizeof(k_name) - 1U;
+  const char *end = strchr(at, '"');
+  CHECK(end != NULL && (size_t)(end - at) < cap);
+  memcpy(out, at, (size_t)(end - at));
+  out[end - at] = '\0';
+  return out;
+}
+
+/* The server draws the per-run Storage capability at startup and installs it in App Check (reference `daemon.rs`
+   2832 `random_secret`, `StorageState.admin_capability`): 128 bits from the operating system, never a configured
+   value, different on every start. The ready file's `environment.STORAGE_EMULATOR_HOST` carries it as URL userinfo
+   exactly while Storage App Check is `enforced` and `appCheck.storageServerRequests` is `capability` (`main.rs`
+   `child_environment` 3360-3371), and then the JSON API admits the request that presents it and refuses one that
+   presents anything else. */
+static FEMU_TEST_NOINLINE void test_wiring_1_capability_published(void) {
+  static char text[4096], resp[8192], doc[1024];
+  char ready[128], endpoint[160], want[160], first[33];
+  snprintf(ready, sizeof(ready), "build/w1_ready_%ld.json", (long)getpid());
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  first[0] = '\0';
+  for (int run = 0; run < 2; run++) {
+    femu_server_t srv;
+    w1_capability_server(&srv, w1_ac_config(doc, sizeof(doc), "enforced", "capability", run == 1), ready);
+    CHECK(w1_is_hex_128(srv.storage_capability));
+    /* Another start, another capability. */
+    if (run == 0) memcpy(first, srv.storage_capability, 33U);
+    else CHECK(strcmp(first, srv.storage_capability) != 0);
+
+    s3_read_file(ready, text, sizeof(text));
+    snprintf(want, sizeof(want), "http://fireemu:%s@127.0.0.1:%u", srv.storage_capability, (unsigned)srv.bound_storage_port);
+    CHECK(strcmp(w1_storage_endpoint(text, endpoint, sizeof(endpoint)), want) == 0);
+    /* Nowhere else in the file: the Firebase SDK's variable stays a bare host. */
+    snprintf(want, sizeof(want), "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_storage_port);
+    CHECK(strstr(text, want) != NULL);
+    const char *once = strstr(text, srv.storage_capability);
+    CHECK(once != NULL && strstr(once + 1, srv.storage_capability) == NULL);
+    /* The file is the owner's alone (reference `readiness.rs`: created 0600, published by a hard link). */
+    struct stat st;
+    CHECK(stat(ready, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    /* The capability opens the JSON API; nothing else does. */
+    uint16_t port = srv.bound_storage_port;
+    static const char k_list[] = "/storage/v1/b/demo-test.appspot.com/o";
+    s3_send(&srv, port, "GET", k_list, w1_basic(&arena, srv.storage_capability), NULL, 0U, resp, sizeof(resp));
+    if (strstr(resp, "HTTP/1.1 200 ") != resp) fprintf(stderr, "w1 capability: %.300s\n", resp);
+    CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+    s3_send(&srv, port, "GET", k_list, NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 ") == resp && strstr(resp, "APP_CHECK_REQUIRED") != NULL);
+    char wrong[33];
+    for (size_t at = 0U; at < 32U; at += 31U) {
+      memcpy(wrong, srv.storage_capability, 33U);
+      wrong[at] = wrong[at] == '0' ? '1' : '0';
+      s3_send(&srv, port, "GET", k_list, w1_basic(&arena, wrong), NULL, 0U, resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 403 ") == resp && strstr(resp, srv.storage_capability) == NULL && strstr(resp, wrong) == NULL);
+    }
+    memcpy(wrong, srv.storage_capability, 31U);
+    wrong[31] = '\0';
+    s3_send(&srv, port, "GET", k_list, w1_basic(&arena, wrong), NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
+    /* The previous run's capability is worth nothing now. */
+    if (run == 1) {
+      s3_send(&srv, port, "GET", k_list, w1_basic(&arena, first), NULL, 0U, resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
+    }
+    /* The control token is not the capability. */
+    s3_send(&srv, port, "GET", k_list, w1_basic(&arena, srv.control_token), NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
+    femu_server_destroy(&srv);
+    /* Shutdown wipes the server's copy and withdraws the file. */
+    CHECK(srv.storage_capability[0] == '\0' && access(ready, F_OK) != 0);
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* Every other configuration draws and installs a capability too, and publishes none: the endpoint is the plain
+   `http://host:port` (`@google-cloud/storage` 8.1 and later refuse a URL with credentials), and the value is in no
+   answer of the control or data ports. */
+static FEMU_TEST_NOINLINE void test_wiring_1_capability_withheld(void) {
+  static char text[4096], resp[65536], doc[1024];
+  char ready[128], endpoint[160], want[160];
+  snprintf(ready, sizeof(ready), "build/w1_ready_%ld.json", (long)getpid());
+  const struct {
+    const char *mode, *server_requests;
+    bool configured;
+  } rows[] = {
+      {NULL, NULL, false},
+      {"enforced", "loopback", true},
+      {"enforced", NULL, true}, /* the default is loopback */
+      {"unenforced", "capability", true},
+      {"off", "capability", true},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    for (int wrapped = 0; wrapped <= 1; wrapped++) {
+      femu_server_t srv;
+      w1_capability_server(&srv, rows[i].configured ? w1_ac_config(doc, sizeof(doc), rows[i].mode, rows[i].server_requests, wrapped != 0) : NULL,
+                           ready);
+      CHECK(w1_is_hex_128(srv.storage_capability));
+      s3_read_file(ready, text, sizeof(text));
+      snprintf(want, sizeof(want), "http://127.0.0.1:%u", (unsigned)srv.bound_storage_port);
+      CHECK(strcmp(w1_storage_endpoint(text, endpoint, sizeof(endpoint)), want) == 0);
+      CHECK(strstr(text, srv.storage_capability) == NULL && strstr(text, "fireemu:") == NULL && strchr(text, '@') == NULL);
+
+      char auth[128];
+      s3_bearer(&srv, auth);
+      static const char *const k_control[] = {"/v1/sessions/default", "/v1/sessions", "/v1/capabilities", "/v1/config", "/v1/rules",
+                                              "/v1/app-check/observations", "/v1/jwks", "/v1/nothing-here"};
+      for (size_t r = 0U; r < sizeof(k_control) / sizeof(k_control[0]); r++) {
+        s3_ctl(&srv, "GET", k_control[r], auth, NULL, resp, sizeof(resp));
+        CHECK(strstr(resp, "HTTP/1.1 ") == resp && strstr(resp, srv.storage_capability) == NULL && strstr(resp, "fireemu:") == NULL);
+      }
+      static const char *const k_storage[] = {"/storage/v1/b/demo-test.appspot.com/o", "/storage/v1/b", "/v0/b/demo-test.appspot.com/o", "/"};
+      for (size_t r = 0U; r < sizeof(k_storage) / sizeof(k_storage[0]); r++) {
+        s3_send(&srv, srv.bound_storage_port, "GET", k_storage[r], "Authorization: Basic ZmlyZWVtdTp3cm9uZw==\r\n", NULL, 0U, resp, sizeof(resp));
+        CHECK(strstr(resp, "HTTP/1.1 ") == resp && strstr(resp, srv.storage_capability) == NULL);
+      }
+      femu_server_destroy(&srv);
+      CHECK(srv.storage_capability[0] == '\0');
+    }
+  }
+}
+
+/* `femu_cli up` with a configuration that asks for the capability: the ready file carries it, and neither the
+   daemon's standard output nor its standard error does (the banner, the notes and the profile line name no secret).
+   A value given on the command line or in the configuration is never taken for it. */
+static FEMU_TEST_NOINLINE void test_wiring_1_capability_cli(void) {
+  static char text[4096], out[16384], errout[16384], conf_text[2048], doc[1024];
+  char dir[] = "/tmp/femu_w1_cli_XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char ready[128], conf[128], out_path[128], err_path[128], endpoint[160];
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+  snprintf(conf, sizeof(conf), "%s/fireemu.json", dir);
+  snprintf(out_path, sizeof(out_path), "%s/stdout.txt", dir);
+  snprintf(err_path, sizeof(err_path), "%s/stderr.txt", dir);
+  for (int capability = 0; capability <= 1; capability++) {
+    int cn = snprintf(conf_text, sizeof(conf_text), "{\"schemaVersion\":1,\"appCheck\":%s}",
+                      w1_ac_config(doc, sizeof(doc), "enforced", capability ? "capability" : "loopback", false));
+    CHECK(cn > 0 && (size_t)cn < sizeof(conf_text));
+    FILE *fp = fopen(conf, "w");
+    CHECK(fp != NULL && fputs(conf_text, fp) >= 0 && fclose(fp) == 0);
+    (void)unlink(ready);
+    int in[2];
+    CHECK(pipe(in) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      int o = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600), e = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(127);
+      close(in[1]);
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+            "--storage-port", "0", "--config", conf, "--ready-file", ready, "--owner-stdin", (char *)NULL);
+      _exit(127);
+    }
+    close(in[0]);
+    bool up = false;
+    for (int spin = 0; spin < 2000 && !up; spin++) {
+      int wstatus = 0;
+      if (waitpid(pid, &wstatus, WNOHANG) == pid) break;
+      up = access(ready, F_OK) == 0;
+      if (!up) usleep(5000);
+    }
+    if (!up) {
+      s3_read_file(err_path, errout, sizeof(errout));
+      fprintf(stderr, "w1 cli did not start: %s\n", errout);
+    }
+    CHECK(up);
+    s3_read_file(ready, text, sizeof(text));
+    close(in[1]);
+    int wstatus = 0;
+    CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    s3_read_file(out_path, out, sizeof(out));
+    s3_read_file(err_path, errout, sizeof(errout));
+    w1_storage_endpoint(text, endpoint, sizeof(endpoint));
+    if (capability) {
+      CHECK(strncmp(endpoint, "http://fireemu:", 15U) == 0 && strlen(endpoint) > 48U && endpoint[47] == '@');
+      char value[33];
+      memcpy(value, endpoint + 15, 32U);
+      value[32] = '\0';
+      CHECK(w1_is_hex_128(value));
+      CHECK(strstr(out, value) == NULL && strstr(errout, value) == NULL);
+    } else {
+      CHECK(strncmp(endpoint, "http://127.0.0.1:", 17U) == 0 && strchr(text, '@') == NULL);
+    }
+    CHECK(strstr(out, "fireemu:") == NULL && strstr(errout, "fireemu:") == NULL);
+    CHECK(access(ready, F_OK) != 0);
+  }
+  (void)unlink(conf);
+  (void)unlink(out_path);
+  (void)unlink(err_path);
+  (void)rmdir(dir);
+}
+
+/* --- The Control API's Rules Routes --- */
+
+/* `PUT /v1/rules` answers `{"loaded":true}` and `GET /v1/rules` the loaded source (reference `control.rs` 1110-1130:
+   `{"loaded": r.is_loaded(), "source": r.source}`; `source` is null while nothing is loaded). The source is written
+   as a JSON string whatever it holds; the route is the control port's alone and wants the control token where the
+   server requires one. */
+static FEMU_TEST_NOINLINE void test_wiring_1_rules_routes(void) {
+  static char resp[16384];
+  char auth[128];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U * 1024U));
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.require_control_auth = true;
+  CHECK(femu_server_init(&srv, &cfg));
+  s3_bearer(&srv, auth);
+  static const char k_none[] = "{\"loaded\":false,\"source\":null}";
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/rules", auth, NULL, resp, sizeof(resp)), 200U, k_none));
+  CHECK(strstr(resp, "Content-Type: application/json\r\n") != NULL);
+
+  /* A source with a quote, a backslash, a newline and a non-ASCII comment comes back as the same text. */
+  static const char k_source[] = "rules_version = '2';\n// \"quoted\" \\ back \xE3\x81\x82\nservice cloud.firestore { match "
+                                 "/databases/{db}/documents/{p=**} { allow read: if true; } }";
+  static const char k_put[] = "{\"source\":\"rules_version = '2';\\n// \\\"quoted\\\" \\\\ back \xE3\x81\x82\\nservice cloud.firestore { "
+                              "match /databases/{db}/documents/{p=**} { allow read: if true; } }\"}";
+  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/rules", auth, k_put, resp, sizeof(resp)), 200U, "{\"loaded\":true}"));
+  CHECK(strstr(resp, "Content-Type: application/json\r\n") != NULL && srv.services.active_rules != NULL);
+  s3_ctl(&srv, "GET", "/v1/rules", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  const char *body = strstr(resp, "\r\n\r\n");
+  CHECK(body != NULL && strncmp(body + 4, "{\"loaded\":true,\"source\":\"", 25U) == 0);
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_svc_arena_dup(&arena, femu_slice_from_cstr(body + 4)), &arena, &root) == FEMU_JSON_OK);
+  CHECK(root.kind == FEMU_JSON_OBJECT && root.u.object_val.count == 2U);
+  const femu_json_val_t *source = femu_json_object_get(&root, femu_slice_from_cstr("source"));
+  const femu_json_val_t *loaded = femu_json_object_get(&root, femu_slice_from_cstr("loaded"));
+  CHECK(loaded != NULL && loaded->kind == FEMU_JSON_BOOL && loaded->u.bool_val);
+  CHECK(source != NULL && source->kind == FEMU_JSON_STRING && femu_slice_eq(source->u.str_val, femu_slice_from_cstr(k_source)));
+  /* The query string is not part of the path; the body of a GET is not read. */
+  s3_ctl(&srv, "GET", "/v1/rules?x=1", auth, "{\"source\":\"x\"}", resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"loaded\":true") != NULL);
+
+  /* A source that does not parse is refused and leaves what was loaded. */
+  s3_ctl(&srv, "PUT", "/v1/rules", auth, "{\"source\":\"service cloud.firestore {\"}", resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 400 ") == resp && strstr(resp, "\"loaded\"") == NULL);
+  s3_ctl(&srv, "PUT", "/v1/rules", auth, "{\"nothing\":1}", resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") != resp && strstr(resp, "\"loaded\"") == NULL);
+  s3_ctl(&srv, "GET", "/v1/rules", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "{\"loaded\":true,\"source\":\"rules_version") != NULL);
+
+  /* Without the control token, or with the wrong one, neither route answers and nothing of the source is said. */
+  s3_ctl(&srv, "GET", "/v1/rules", NULL, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 401 ") == resp && strstr(resp, "loaded") == NULL && strstr(resp, "rules_version") == NULL);
+  s3_ctl(&srv, "GET", "/v1/rules", "Authorization: Bearer 0000\r\n", NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 401 ") == resp && strstr(resp, "rules_version") == NULL);
+  s3_ctl(&srv, "PUT", "/v1/rules", NULL, S3_ALLOW_ALL_RULES, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 401 ") == resp && strstr(resp, "loaded") == NULL);
+  /* Nearby paths and the data port do not serve it. */
+  static const char *const k_near[] = {"/v1/rules/", "/v1/rule", "/v1/ruless", "/v1/Rules"};
+  for (size_t i = 0U; i < sizeof(k_near) / sizeof(k_near[0]); i++) {
+    s3_ctl(&srv, "GET", k_near[i], auth, NULL, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 ") != resp && strstr(resp, "rules_version") == NULL);
+  }
+  s3_ctl(&srv, "POST", "/v1/rules", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") != resp && strstr(resp, "rules_version") == NULL);
+  s3_send(&srv, srv.bound_firestore_port, "GET", "/v1/rules", auth, NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "\"loaded\"") == NULL && strstr(resp, "rules_version") == NULL);
+
+  /* Unloaded: null again. */
+  CHECK(s3_is(s3_ctl(&srv, "DELETE", "/v1/rules", auth, NULL, resp, sizeof(resp)), 200U, "{\"loaded\":false}"));
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/rules", auth, NULL, resp, sizeof(resp)), 200U, k_none));
+  femu_server_destroy(&srv);
   femu_arena_destroy(&arena);
 }
