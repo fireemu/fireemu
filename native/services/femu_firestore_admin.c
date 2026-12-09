@@ -306,8 +306,8 @@ static void fsa_encode_index_id(uint64_t seed, char out[16]) {
 
 /* `is_index_id`: URL-safe base64 of `0x08` and a terminated varint. */
 static bool fsa_is_index_id(femu_slice_t id) {
-  if (id.len == 0U || id.len > 15U) return false;
-  uint8_t bytes[16];
+  if (id.len == 0U) return false;
+  uint8_t first = 0U, last = 0U;
   size_t n = 0U;
   uint32_t acc = 0U;
   unsigned bits = 0U;
@@ -331,12 +331,14 @@ static bool fsa_is_index_id(femu_slice_t id) {
     bits += 6U;
     if (bits >= 8U) {
       bits -= 8U;
-      bytes[n++] = (uint8_t)(acc >> bits);
+      last = (uint8_t)(acc >> bits);
+      if (n == 0U) first = last;
+      n++;
       acc &= (1U << bits) - 1U;
     }
   }
   if (id.len % 4U == 1U) return false;
-  return n >= 2U && bytes[0] == 0x08U && (bytes[n - 1U] & 0x80U) == 0U;
+  return n >= 2U && first == 0x08U && (last & 0x80U) == 0U;
 }
 
 /* `opaque_id` (`operations.rs`): URL-safe base64 of SHA-256 digests of the seed and a counter, cut to `length`. */
@@ -432,6 +434,27 @@ static bool fsa_error_details(fsa_reply_t *r, const char *code, const char *mess
 
 static bool fsa_error(fsa_reply_t *r, const char *code, const char *message) {
   return fsa_error_details(r, code, message, NULL);
+}
+
+/* A refusal that echoes `value` whole between `before` and `after` (the reference formats the value into the text). */
+static bool fsa_error_echo(fsa_reply_t *r, const char *code, const char *before, femu_slice_t value, const char *after) {
+  femu_sbuf_t m;
+  femu_sbuf_init(&m, r->arena, strlen(before) + value.len + strlen(after) + 1U);
+  (void)femu_sbuf_puts(&m, before);
+  if (value.len > 0U) (void)femu_sbuf_put(&m, value.ptr, value.len);
+  (void)femu_sbuf_puts(&m, after);
+  (void)femu_sbuf_put_byte(&m, '\0');
+  femu_slice_t text;
+  if (!femu_sbuf_finish_arena(&m, &text)) return fsa_error(r, "INTERNAL", "Out of memory");
+  return fsa_error(r, code, (const char *)text.ptr);
+}
+
+/* `str::trim` for the ASCII whitespace a query parameter can carry. */
+static femu_slice_t fsa_trim(femu_slice_t s) {
+  size_t a = 0U, z = s.len;
+  while (a < z && strchr(" \t\n\v\f\r", s.ptr[a]) != NULL && s.ptr[a] != '\0') a++;
+  while (z > a && strchr(" \t\n\v\f\r", s.ptr[z - 1U]) != NULL && s.ptr[z - 1U] != '\0') z--;
+  return femu_slice_from_bytes(s.ptr + a, z - a);
 }
 
 static bool fsa_errorf(fsa_reply_t *r, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -1360,8 +1383,8 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   }
   if (type < 0) return fsa_error(&c->r, "INVALID_ARGUMENT", "database type must be set.");
   if (!fsa_location_exists(loc->u.str_val)) {
-    return fsa_errorf(&c->r, "PERMISSION_DENIED", "Permission denied on 'locations/%.*s' (or it may not exist).",
-                      (int)(loc->u.str_val.len > 200U ? 200U : loc->u.str_val.len), (const char *)loc->u.str_val.ptr);
+    return fsa_error_echo(&c->r, "PERMISSION_DENIED", "Permission denied on 'locations/", loc->u.str_val,
+                          "' (or it may not exist).");
   }
   const femu_json_val_t *cmek = fsa_member(c, "cmekConfig");
   if (cmek != NULL && cmek->kind != FEMU_JSON_NULL) {
@@ -1442,32 +1465,20 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   return fsa_ok(&c->r, op);
 }
 
-static bool fsa_mask_has(const femu_slice_t *mask, size_t n, const char *a, const char *b) {
-  if (n == 0U) return true;
-  for (size_t i = 0U; i < n; i++) {
-    if (fsa_eq(a, mask[i]) || fsa_eq(b, mask[i])) return true;
-  }
-  return false;
-}
-
 static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
   femu_slice_t raw = femu_slice_from_bytes(NULL, 0U);
   (void)fsa_param(c, "updateMask", &raw);
-  femu_slice_t mask[16];
-  size_t n = 0U;
+  /* The paths named (all of them when the mask names none). */
+  bool any_path = false, want_protection = false, want_concurrency = false, want_type = false;
   for (size_t i = 0U; i <= raw.len && raw.len > 0U;) {
     size_t st = i;
     while (i < raw.len && raw.ptr[i] != ',') i++;
-    size_t a = st, z = i;
-    while (a < z && raw.ptr[a] == ' ') a++;
-    while (z > a && raw.ptr[z - 1U] == ' ') z--;
-    if (z > a) {
-      femu_slice_t p = femu_slice_from_bytes(raw.ptr + a, z - a);
-      static const char *const k_ok[] = {"deleteProtectionState", "delete_protection_state", "concurrencyMode",
-                                         "concurrency_mode", "type"};
-      bool ok = false;
-      for (size_t k = 0U; k < 5U; k++) ok = ok || fsa_eq(k_ok[k], p);
-      if (!ok) {
+    femu_slice_t p = fsa_trim(femu_slice_from_bytes(raw.ptr + st, i - st));
+    if (p.len > 0U) {
+      bool protection = fsa_eq("deleteProtectionState", p) || fsa_eq("delete_protection_state", p);
+      bool concurrency = fsa_eq("concurrencyMode", p) || fsa_eq("concurrency_mode", p);
+      bool type_path = fsa_eq("type", p);
+      if (!protection && !concurrency && !type_path) {
         if (fsa_eq("pointInTimeRecoveryEnablement", p) || fsa_eq("point_in_time_recovery_enablement", p)) {
           return fsa_error(&c->r, "UNIMPLEMENTED",
                            "fireemu does not serve backups, backup schedules, restore, clone or point-in-time recovery "
@@ -1481,10 +1492,14 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
         }
         return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid updateMask for database proto.");
       }
-      if (n < 16U) mask[n++] = p;
+      any_path = true;
+      want_protection = want_protection || protection;
+      want_concurrency = want_concurrency || concurrency;
+      want_type = want_type || type_path;
     }
     i++;
   }
+  if (!any_path) want_protection = want_concurrency = want_type = true;
   int concurrency = -1, protection = -1, type = -1;
   bool refused = false;
   if (!FSA_ENUM(c, "concurrencyMode", "database.concurrency_mode", "Database.ConcurrencyMode", k_concurrency, &concurrency,
@@ -1499,24 +1514,23 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   }
   if (!FSA_ENUM(c, "type", "database.type", "Database.DatabaseType", k_types, &type, &refused) || refused) return true;
   fsa_db_t *d = fsa_get(c->svc, c->a, project, database);
-  if (type >= 0 && fsa_mask_has(mask, n, "type", "type") && d != NULL) {
+  if (type >= 0 && want_type && d != NULL) {
     femu_slice_t key;
     if (!fsa_first_document(c->svc, project, database, c->arena, &key)) return fsa_error(&c->r, "INTERNAL", "Out of memory");
     if (key.len > 0U) {
-      return fsa_errorf(&c->r, "FAILED_PRECONDITION",
-                        "A document with key '%.*s' exists in the database. The database must be empty to make this "
-                        "change. Delete this document and try again.",
-                        (int)(key.len > 1500U ? 1500U : key.len), (const char *)key.ptr);
+      return fsa_error_echo(&c->r, "FAILED_PRECONDITION", "A document with key '", key,
+                            "' exists in the database. The database must be empty to make this change. Delete this "
+                            "document and try again.");
     }
   }
   if (d == NULL) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
-  if (fsa_mask_has(mask, n, "concurrencyMode", "concurrency_mode") && concurrency >= 0) {
+  if (want_concurrency && concurrency >= 0) {
     d->concurrency = (fsa_concurrency_t)concurrency;
   }
-  if (fsa_mask_has(mask, n, "deleteProtectionState", "delete_protection_state") && protection >= 0) {
+  if (want_protection && protection >= 0) {
     d->delete_protection = protection == 1;
   }
-  if (fsa_mask_has(mask, n, "type", "type") && type >= 0) d->type = (fsa_type_t)type;
+  if (want_type && type >= 0) d->type = (fsa_type_t)type;
   d->update_time = c->now;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
@@ -1695,8 +1709,7 @@ static bool fsa_indexes(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project,
   }
   if (rest_count == 1U && femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
     if (!fsa_is_index_id(id)) {
-      return fsa_errorf(&c->r, "INVALID_ARGUMENT", "Invalid index resource id \"%.*s\".", (int)(id.len > 200U ? 200U : id.len),
-                        (const char *)id.ptr);
+      return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Invalid index resource id \"", id, "\".");
     }
     size_t n = 0U;
     fsa_view_t *view = fsa_view(c->a, project, database, &n);
@@ -1795,28 +1808,22 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
       if (femu_slice_eq(c->qp.keys[i], femu_slice_from_cstr("filter"))) f = c->qp.vals[i], filter = -2;
     }
     if (filter == -2) {
-      size_t a = 0U, z = f.len;
-      while (a < z && f.ptr[a] == ' ') a++;
-      while (z > a && f.ptr[z - 1U] == ' ') z--;
-      f = femu_slice_from_bytes(f.ptr + a, z - a);
+      f = fsa_trim(f);
       filter = -1;
       if (f.len > 0U) {
         const uint8_t *eq = (const uint8_t *)memchr(f.ptr, '=', f.len);
         if (eq == NULL) {
-          return fsa_errorf(&c->r, "INVALID_ARGUMENT", "Error evaluating filter: Filtering does not support GLOBAL comparator %.*s.",
-                            (int)(f.len > 200U ? 200U : f.len), (const char *)f.ptr);
+          return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Error evaluating filter: Filtering does not support GLOBAL comparator ",
+                                f, ".");
         }
-        femu_slice_t field = femu_slice_from_bytes(f.ptr, (size_t)(eq - f.ptr));
-        femu_slice_t value = femu_slice_from_bytes(eq + 1, f.len - (size_t)(eq - f.ptr) - 1U);
-        while (field.len > 0U && field.ptr[field.len - 1U] == ' ') field.len--;
-        while (value.len > 0U && value.ptr[0] == ' ') value = femu_slice_from_bytes(value.ptr + 1, value.len - 1U);
+        femu_slice_t field = fsa_trim(femu_slice_from_bytes(f.ptr, (size_t)(eq - f.ptr)));
+        femu_slice_t value = fsa_trim(femu_slice_from_bytes(eq + 1, f.len - (size_t)(eq - f.ptr) - 1U));
         if (femu_slice_eq(field, femu_slice_from_cstr("done")) && femu_slice_eq(value, femu_slice_from_cstr("true"))) {
           filter = 1;
         } else if (femu_slice_eq(field, femu_slice_from_cstr("done")) && femu_slice_eq(value, femu_slice_from_cstr("false"))) {
           filter = 0;
         } else {
-          return fsa_errorf(&c->r, "INVALID_ARGUMENT", "Error evaluating filter: Unsupported filter %.*s.",
-                            (int)(f.len > 200U ? 200U : f.len), (const char *)f.ptr);
+          return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Error evaluating filter: Unsupported filter ", f, ".");
         }
       }
     }

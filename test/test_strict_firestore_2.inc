@@ -25,7 +25,8 @@
   X(test_strict_firestore_2_admin_hostile_input) \
   X(test_strict_firestore_2_admin_pict) \
   X(test_strict_firestore_2_firebase_json_small_buffers) \
-  X(test_strict_firestore_2_query_refusal_edges)
+  X(test_strict_firestore_2_query_refusal_edges) \
+  X(test_strict_firestore_2_admin_edges)
 
 /* Collects notes, one per line. */
 static void sf2_collect_note(void *ctx, const char *text) {
@@ -1646,4 +1647,246 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void)
     CHECK(msg != NULL && strcmp(msg, "Malformed ListDocumentsRequest") == 0);
   }
   sf_close(&c);
+}
+
+/* The Admin API's edges, from the mutation survivors: generated names against the reference's algorithms (ported
+ * independently in the scratch `golden_ids.py`), index ids and their characters, the patch mask, the operations
+ * filter, the operations a database keeps, the cooldown's clamp, the etag's characters, enum values at index zero,
+ * the path forms and the location list's paging. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_edges(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  femu_slice_t rb;
+  char text[512];
+  /* Names: `opaque_id` of the operation seeds and `encode_index_id` of the index seed. */
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"name\":\"projects/p1/databases/abcd/operations/"
+                    "o0q3YmwRXcZr_rh_drMHCMQUS6jIUTdKgd16vZokyJcw_nAupmE41tZjUk7Wj1\""));
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/abcd", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"name\":\"projects/p1/databases/abcd/operations/ifSuM1qj1WKzV7cR-GYc0Epq8DbUBmQlDue4k1CZIT\""));
+  CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", SF2_COMPOSITE, &rb) == 200U);
+  CHECK(fsc_has(rb, "operations/ltJc0J4jRAUXbboPE3nHV5wT46V5dEB7Eo3TMPAym1U7Xr-iGb-qmjUzCjDNgarqCCrRX8tUM8meJpjlWCuks8qX\""));
+  CHECK(fsc_has(rb, "indexes/COar7JCai8Z1\""));
+  CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
+                  "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"x\",\"order\":\"ASCENDING\"},"
+                  "{\"fieldPath\":\"y\",\"order\":\"ASCENDING\"}]}",
+                  &rb) == 200U);
+  CHECK(fsc_has(rb, "indexes/CITQtN2XgKR9\""));
+  CHECK(sf2_admin(&c, "GET", SF2_IDX "/COar7JCai8Z1", NULL, "owner", NULL, &rb) == 200U);
+
+  /* Index ids (`is_index_id`): base64url of 0x08 and a terminated varint, of any length. */
+  static const char *const k_valid[] = {"CAA",  "CIAZ", "CIAa", "CIAz", "CA0", "CIA9",
+                                        "CIA-", "CIA_", "CAAA", "CAB",  "CNyL7fXbp9hfAAAA"};
+  for (size_t i = 0U; i < sizeof(k_valid) / sizeof(k_valid[0]); i++) {
+    char path[160];
+    snprintf(path, sizeof(path), SF2_IDX "/%s", k_valid[i]);
+    uint16_t st = sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb);
+    if (st != 404U) fprintf(stderr, "valid id %s: %u\n", k_valid[i], (unsigned)st);
+    CHECK(st == 404U);
+  }
+  static const char *const k_invalid[] = {"CA",  "CAAAA", "CIA", "CICA", "CA@", "CA[", "CA`",
+                                          "CA{", "CA.",   "CA%3A", "CA+",  "CA=", "CA%5C"};
+  for (size_t i = 0U; i < sizeof(k_invalid) / sizeof(k_invalid[0]); i++) {
+    char path[160], want[200];
+    snprintf(path, sizeof(path), SF2_IDX "/%s", k_invalid[i]);
+    CHECK(sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb) == 400U);
+    snprintf(want, sizeof(want), "Invalid index resource id \"%s\".",
+             strcmp(k_invalid[i], "CA%5C") == 0 ? "CA\\" : strcmp(k_invalid[i], "CA%3A") == 0 ? "CA:" : k_invalid[i]);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", want));
+  }
+  /* The id is echoed whole. */
+  {
+    static char path[600], want[600];
+    char id[302];
+    memset(id, 'x', 301U);
+    id[0] = '@';
+    id[301] = '\0';
+    snprintf(path, sizeof(path), SF2_IDX "/%s", id);
+    CHECK(sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb) == 400U);
+    snprintf(want, sizeof(want), "Invalid index resource id \"%s\".", id);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", want));
+  }
+
+  /* The patch mask: a path repeated past 16 entries does not hide the next one; whitespace and empty entries. */
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=mask", "owner", SF2_NATIVE, &rb) == 200U);
+  {
+    char mask[400] = "updateMask=";
+    for (int k = 0; k < 17; k++) strcat(mask, "type,");
+    strcat(mask, "deleteProtectionState");
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", mask, "owner",
+                    "{\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/mask", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\""));
+  }
+  /* A mask of only commas and blanks names nothing: every field of the body applies. */
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", "updateMask=%20,%09,", "owner",
+                  "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\",\"concurrencyMode\":\"OPTIMISTIC\"}",
+                  &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/mask", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"") &&
+        fsc_has(rb, "\"concurrencyMode\":\"OPTIMISTIC\""));
+  /* A tab-padded path names one field: the other field of the body is left alone. */
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", "updateMask=%09concurrencyMode%20", "owner",
+                  "{\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\",\"concurrencyMode\":\"PESSIMISTIC\"}",
+                  &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/mask", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"") &&
+        fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\""));
+  /* Fields the body leaves out keep their values. */
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", NULL, "owner", "{\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}",
+                  &rb) == 200U);
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", NULL, "owner", "{}", &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/mask", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"") &&
+        fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\"") && fsc_has(rb, "\"type\":\"FIRESTORE_NATIVE\""));
+  static const struct {
+    const char *mask;
+    const char *status;
+    const char *message;
+  } k_masks[] = {
+      {"updateMask=bogus", "INVALID_ARGUMENT", "Invalid updateMask for database proto."},
+      {"updateMask=type,bogus", "INVALID_ARGUMENT", "Invalid updateMask for database proto."},
+      {"updateMask=location_id", "INVALID_ARGUMENT", "Changing database location is not supported."},
+      {"updateMask=databaseEdition", "INVALID_ARGUMENT", "Changing the edition of a database is not supported."},
+  };
+  for (size_t i = 0U; i < sizeof(k_masks) / sizeof(k_masks[0]); i++) {
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/mask", k_masks[i].mask, "owner", "{}", &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, k_masks[i].status, k_masks[i].message));
+  }
+  /* The first value of an enum: PESSIMISTIC on an Enterprise database, FIRESTORE_NATIVE over DATASTORE_MODE, and
+   * DELETE_PROTECTION_DISABLED. */
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=entp", "owner",
+                  "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"databaseEdition\":\"ENTERPRISE\","
+                  "\"concurrencyMode\":\"PESSIMISTIC\"}",
+                  &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/entp", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\""));
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=dsmode", "owner",
+                  "{\"locationId\":\"us-central1\",\"type\":\"DATASTORE_MODE\"}", &rb) == 200U);
+  CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/dsmode", "updateMask=type", "owner", "{\"type\":\"FIRESTORE_NATIVE\"}", &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/dsmode", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"type\":\"FIRESTORE_NATIVE\""));
+
+  /* Operations: the filter is trimmed and echoed whole; a database keeps its 128 newest operations. */
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=%09done%20=%20true%0A", "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done=false", "owner", NULL, &rb) == 200U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=%20", "owner", NULL, &rb) == 200U);
+  {
+    static char query[700], want[700];
+    char tail[302];
+    memset(tail, 'q', 301U);
+    tail[301] = '\0';
+    snprintf(query, sizeof(query), "filter=%s", tail);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", query, "owner", NULL, &rb) == 400U);
+    snprintf(want, sizeof(want), "Error evaluating filter: Filtering does not support GLOBAL comparator %s.", tail);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", want));
+    snprintf(query, sizeof(query), "filter=done=%s", tail);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", query, "owner", NULL, &rb) == 400U);
+    snprintf(want, sizeof(want), "Error evaluating filter: Unsupported filter done=%s.", tail);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", want));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=x=true", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Error evaluating filter: Unsupported filter x=true."));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter=done=", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/operations", "filter==true", "owner", NULL, &rb) == 400U);
+  }
+  {
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=opsx", "owner", SF2_NATIVE, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, text, sizeof(text)));
+    char first[600];
+    snprintf(first, sizeof(first), "/v1/%s", text);
+    for (int k = 0; k < 127; k++) {
+      CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/opsx", NULL, "owner", "{}", &rb) == 200U);
+    }
+    CHECK(sf2_admin(&c, "GET", first, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/opsx", NULL, "owner", "{}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", first, NULL, "owner", NULL, &rb) == 404U);
+  }
+
+  /* The cooldown is clamped to production's 300 seconds. */
+  femu_fs_admin_set_deleted_id_cooldown(&c.svc, 301);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=clmp", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/clmp", NULL, "owner", NULL, &rb) == 200U);
+  sf2_advance(&c, 1000000000LL);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=clmp", "owner", SF2_NATIVE, &rb) == 400U);
+  CHECK(sf2_is_error(rb, 400U, "FAILED_PRECONDITION",
+                     "Database ID 'clmp' is not available in project 'p1'. Please retry in 299 seconds."));
+  femu_fs_admin_set_deleted_id_cooldown(&c.svc, -5);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=clmp", "owner", SF2_NATIVE, &rb) == 200U);
+
+  /* The etag's alphabet: base64 characters are well formed (stale: ABORTED), others are not (INTERNAL). */
+  static const char *const k_etags[] = {"AZaz", "09+/", "-_==", "AAAA"};
+  for (size_t i = 0U; i < sizeof(k_etags) / sizeof(k_etags[0]); i++) {
+    char q[64];
+    /* `+` and `/` travel percent-encoded. */
+    snprintf(q, sizeof(q), "etag=%s", strcmp(k_etags[i], "09+/") == 0 ? "09%2B%2F" : k_etags[i]);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/clmp", q, "owner", NULL, &rb) == 409U);
+  }
+  static const char *const k_bad_etags[] = {"@AAA", "[AAA", "`AAA", "{AAA", "/AA.", "AA:A", "AAA", "AAAAA"};
+  for (size_t i = 0U; i < sizeof(k_bad_etags) / sizeof(k_bad_etags[0]); i++) {
+    char q[64];
+    snprintf(q, sizeof(q), "etag=%s", k_bad_etags[i]);
+    CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/clmp", q, "owner", NULL, &rb) == 500U);
+  }
+
+  /* Path forms: the prefix alone is not the Admin API's; an empty segment is refused; export actions are on a
+   * database, not the collection. */
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/", NULL, "owner", NULL, &rb) == 0U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/databases/", NULL, "owner", NULL, &rb) == 400U);
+  CHECK(sf2_admin(&c, "POST", "/v1/projects/p1/databases:exportDocuments", NULL, "owner", "{}", &rb) == 0U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default):exportDocuments", NULL, "owner", "{}", &rb) == 501U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS ":restore", NULL, "owner", "{}", &rb) == 501U);
+  CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/backupSchedules", NULL, "owner", NULL, &rb) == 501U);
+  /* A one-byte body that does not parse is no body. */
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=onebyte", "owner", "x", &rb) == 400U);
+  /* A 63-byte id is a database id; 64 bytes are none. */
+  {
+    char id[65], path[160];
+    memset(id, 'a', 63U);
+    id[63] = '\0';
+    snprintf(path, sizeof(path), "databaseId=%s", id);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, path, "owner", SF2_NATIVE, &rb) == 200U);
+    snprintf(path, sizeof(path), SF2_DBS "/%s", id);
+    CHECK(sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb) == 200U);
+    snprintf(path, sizeof(path), SF2_DBS "/%s/collectionGroups/-/indexes", id);
+    CHECK(sf2_admin(&c, "GET", path, NULL, "owner", NULL, &rb) == 200U);
+  }
+  /* Locations: a page size cuts the list; zero or one past the end shows all. */
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", "pageSize=2", "owner", NULL, &rb) == 200U);
+  size_t two = 0U;
+  for (size_t i = 0U; i + 10U < rb.len; i++) two += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(two == 2U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", "pageSize=0", "owner", NULL, &rb) == 200U);
+  size_t all = 0U;
+  for (size_t i = 0U; i + 10U < rb.len; i++) all += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(all > 2U);
+  char page[32];
+  snprintf(page, sizeof(page), "pageSize=%zu", all - 1U);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", page, "owner", NULL, &rb) == 200U);
+  size_t less = 0U;
+  for (size_t i = 0U; i + 10U < rb.len; i++) less += memcmp(rb.ptr + i, "\"locationId\"", 12U) == 0 ? 1U : 0U;
+  CHECK(less == all - 1U);
+  snprintf(page, sizeof(page), "pageSize=%zu", all);
+  CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/locations", page, "owner", NULL, &rb) == 200U);
+  /* A location that does not exist is echoed whole. */
+  {
+    static char body[700], want[700];
+    char loc[302];
+    memset(loc, 'l', 301U);
+    loc[301] = '\0';
+    snprintf(body, sizeof(body), "{\"locationId\":\"%s\",\"type\":\"FIRESTORE_NATIVE\"}", loc);
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=faraway", "owner", body, &rb) == 403U);
+    snprintf(want, sizeof(want), "Permission denied on 'locations/%s' (or it may not exist).", loc);
+    CHECK(sf2_is_error(rb, 403U, "PERMISSION_DENIED", want));
+  }
+  sf_close(&c);
+
+  /* Another project under `refuseUnknownProjects` is refused under strict only. */
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    c.svc.project_id = femu_slice_from_cstr("p1");
+    c.svc.profile.refuse_unknown_projects = true;
+    CHECK(sf2_admin(&c, "GET", "/v1/projects/p2/databases", NULL, "owner", NULL, &rb) == (strict ? 403U : 200U));
+    CHECK(sf2_admin(&c, "GET", SF2_DBS, NULL, "owner", NULL, &rb) == 200U);
+    sf_close(&c);
+  }
 }
