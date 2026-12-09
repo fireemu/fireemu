@@ -53,6 +53,7 @@ typedef struct {
   bool headers_parsed;
   bool framing_error;
   bool no_body_status;
+  uint16_t status_code;
   size_t header_end;
   bool has_content_length;
   size_t content_length;
@@ -165,6 +166,11 @@ struct femu_fn_runtime {
 #define RT_TAG_STDIN(rt)  ((void *)&(rt)->stdin_fd)
 #define RT_TAG_STDOUT(rt) ((void *)&(rt)->stdout_fd)
 #define RT_TAG_STDERR(rt) ((void *)&(rt)->stderr_fd)
+
+/* Whether the daemon runs the strict profile (production's behaviour where the official emulator differs). */
+static bool rt_strict(const femu_fn_runtime_t *rt) {
+  return rt->srv->services.profile.kind == FEMU_PROFILE_STRICT;
+}
 
 /* --- Dynamic Byte/String Builder --- */
 
@@ -658,7 +664,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
    * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
   static const char *const k_daemon_routes[] = {
       "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
-      "FIREEMU_AUTH_BLOCKING_JWKS",
+      "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE",
   };
   for (size_t i = 0U; i < rt->user_env.count; i++) {
     const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
@@ -692,11 +698,14 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  char fixed_vars[19][512];
+  char fixed_vars[20][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER_SECRET=%s", rt->runner_secret);
+  /* The profile the runner serves HTTP under (reference runner `FIREEMU_HTTP_PROFILE`): the strict profile leaves the
+   * SDK's `enableCors` off and answers a body the parser refuses with production's page. */
+  snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_HTTP_PROFILE=%s", rt_strict(rt) ? "strict" : "emulator");
   snprintf(fixed_vars[n_fixed++], 512U, "GCLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++],
@@ -1402,6 +1411,7 @@ static bool rt_parse_upstream_head(femu_fn_http_proxy_t *px) {
     px->has_content_length = hdr.has_content_length;
     px->content_length = hdr.content_length;
     px->is_chunked = hdr.is_chunked;
+    px->status_code = hdr.status_code;
     px->no_body_status = (px->req_is_head || hdr.status_code == 204U || hdr.status_code == 304U);
   }
   return true;
@@ -1436,7 +1446,35 @@ static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
   return false;
 }
 
+static bool rt_head_field(const uint8_t *buf, size_t header_end, const char *name, size_t index, femu_slice_t *out);
+
+/* Strict: a `204`, or an answer relayed as a stream, that names no `Content-Type` gets `text/html` (reference `http.rs`
+ * `strict_default_content_type`, recorded from production's front end). The field goes in before the blank line that
+ * ends the head; nothing of the answer may have been relayed yet. On an allocation failure the answer stays untyped. */
+static void rt_strict_default_content_type(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
+  static const char k_field[] = "Content-Type: text/html\r\n";
+  const size_t add = sizeof(k_field) - 1U;
+  femu_slice_t existing;
+  if (!rt_strict(rt) || (px->status_code != 204U && !px->streaming) ||
+      rt_head_field(px->resp_buf, px->header_end, "content-type", 0U, &existing)) {
+    return;
+  }
+  if (px->resp_len + add > px->resp_cap) {
+    uint8_t *grown = (uint8_t *)realloc(px->resp_buf, px->resp_len + add);
+    if (grown == NULL) return;
+    px->resp_buf = grown;
+    px->resp_cap = px->resp_len + add;
+  }
+  size_t at = px->header_end - 2U; /* The final CRLF of the head */
+  memmove(px->resp_buf + at + add, px->resp_buf + at, px->resp_len - at);
+  memcpy(px->resp_buf + at, k_field, add);
+  px->header_end += add;
+  px->resp_len += add;
+  if (px->framed_total_len > 0U) px->framed_total_len += add;
+}
+
 static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
+  if (!px->streaming) rt_strict_default_content_type(rt, px);
   femu_conn_t *c = px->client_conn;
   bool close_unframed = (!px->has_content_length && !px->is_chunked && !px->no_body_status);
   bool close_after = (!px->client_keep_alive) || close_unframed;
@@ -1583,6 +1621,7 @@ static bool rt_begin_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
   }
   px->streaming = true;
   px->stream_limit = strict ? (size_t)RT_MAX_STREAMED_RESPONSE_BYTES : (size_t)FEMU_FN_MAX_RESPONSE_BYTES;
+  rt_strict_default_content_type(rt, px);
   return true;
 }
 
@@ -1880,7 +1919,13 @@ static void rt_timeout_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *p
   rt_proxy_close_slot(rt, px);
   if (c && c->active) {
     c->paused_fn_proxy = false;
-    rt_send_http_text(rt, c, 500U, "Internal Server Error", NULL, k_body, sizeof(k_body) - 1U, ka);
+    if (rt_strict(rt)) {
+      /* Production's front end (reference `runtime.rs` `http_timeout_response`, strict). */
+      static const char k_strict_body[] = "upstream request timeout";
+      rt_send_http_text(rt, c, 504U, "Gateway Timeout", "text/plain", k_strict_body, sizeof(k_strict_body) - 1U, ka);
+    } else {
+      rt_send_http_text(rt, c, 500U, "Internal Server Error", NULL, k_body, sizeof(k_body) - 1U, ka);
+    }
     femu_server_resume_conn(rt->srv, c);
   }
 }
@@ -1974,17 +2019,22 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
                                      uint16_t status,
                                      const char *reason,
                                      const char *json_envelope,
+                                     bool vary_always,
                                      bool keep_alive) {
   if (c == NULL || !c->active) return;
   bool valid_origin = origin.len > 0U && origin.len <= 1024U;
   for (size_t i = 0U; valid_origin && i < origin.len; i++) {
     if (origin.ptr[i] < 0x20U || origin.ptr[i] == 0x7FU) valid_origin = false;
   }
-  femu_http_header_t cors[2];
-  cors[0].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
-  cors[0].value = origin;
-  cors[1].name = femu_slice_from_cstr("Vary");
-  cors[1].value = femu_slice_from_cstr("Origin");
+  /* `Vary: Origin` goes with a reflected origin; `vary_always` sends it without one too (the wrapper's CORS middleware
+   * answers every request, reference `strict_callable_credential_refusal`). */
+  femu_http_header_t cors_fields[2];
+  cors_fields[0].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
+  cors_fields[0].value = origin;
+  cors_fields[1].name = femu_slice_from_cstr("Vary");
+  cors_fields[1].value = femu_slice_from_cstr("Origin");
+  const femu_http_header_t *cors = valid_origin ? cors_fields : (vary_always ? cors_fields + 1 : NULL);
+  size_t cors_count = valid_origin ? 2U : (vary_always ? 1U : 0U);
   fn_dynbuf_t body;
   fn_db_init(&body, strlen(json_envelope) + 8U);
   if (streaming) fn_db_puts(&body, "data: ");
@@ -1994,14 +2044,29 @@ static void rt_send_callable_refusal(femu_fn_runtime_t *rt,
   femu_slice_t wire;
   if (!body.oom && femu_arena_init(&tmp, body.len + origin.len + 512U)) {
     if (femu_http1_format_response(&tmp, streaming ? 200U : status, streaming ? "OK" : reason,
-                                   streaming ? NULL : "application/json; charset=utf-8", valid_origin ? cors : NULL,
-                                   valid_origin ? 2U : 0U, femu_slice_from_bytes((const uint8_t *)body.buf, body.len),
+                                   streaming ? NULL : "application/json; charset=utf-8", cors, cors_count,
+                                   femu_slice_from_bytes((const uint8_t *)body.buf, body.len),
                                    keep_alive, &wire)) {
       (void)femu_server_send_conn_raw(rt->srv, c, wire.ptr, wire.len, !keep_alive);
     }
     femu_arena_destroy(&tmp);
   }
   fn_db_free(&body);
+}
+
+/* The caller's address as text (`std::net::IpAddr` `Display`: dotted IPv4, compressed IPv6), `127.0.0.1` when the
+ * socket cannot name its peer. */
+static void rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
+  struct sockaddr_storage peer;
+  socklen_t len = (socklen_t)sizeof(peer);
+  memset(&peer, 0, sizeof(peer));
+  snprintf(out, cap, "127.0.0.1");
+  if (getpeername(c->fd, (struct sockaddr *)&peer, &len) != 0) return;
+  if (peer.ss_family == AF_INET) {
+    (void)inet_ntop(AF_INET, &((const struct sockaddr_in *)&peer)->sin_addr, out, (socklen_t)cap);
+  } else if (peer.ss_family == AF_INET6) {
+    (void)inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)&peer)->sin6_addr, out, (socklen_t)cap);
+  }
 }
 
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
@@ -2155,31 +2220,6 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     }
 
     static const char k_unauthenticated[] = "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}";
-    /* Keys in the order `serde_json::json!` writes them (sorted; reference `callable.rs`
-     * `replay_unsupported_response`). */
-    static const char k_replay_unsupported[] =
-        "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
-        "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
-        "\"UNIMPLEMENTED\"}}";
-    const char *refusal = NULL;
-    uint16_t refusal_status = 0U;
-    const char *refusal_reason = NULL;
-    if (!appcheck_admitted && def->enforce_app_check) {
-      refusal = k_unauthenticated;
-      refusal_status = 401U;
-      refusal_reason = "Unauthorized";
-    } else if (appcheck_admitted && def->consume_app_check_token) {
-      refusal = k_replay_unsupported;
-      refusal_status = 501U;
-      refusal_reason = "Not Implemented";
-    }
-    if (refusal != NULL) {
-      femu_arena_destroy(&arena);
-      rt_send_callable_refusal(rt, client_conn, cors_origin, stream_policy == RT_STREAM_CALLABLE, refusal_status,
-                               refusal_reason, refusal, ka);
-      return;
-    }
-
     /* `CallableTrust`: one `Bearer` value that is an ID token of an enabled account of this project, verified
      * against the account (`femu_auth_verify_callable_token`); `Bearer owner` and App Check tokens are not one. */
     if (auth_cnt == 1U && auth_val.len > 7U && memcmp(auth_val.ptr, "Bearer ", 7U) == 0) {
@@ -2208,6 +2248,53 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
         }
         fn_db_free(&vjson);
       }
+    }
+
+    /* Strict ingress judges the credential before anything else (reference `http.rs` `respond` and
+     * `strict_callable_credential`): no credential, or an empty one, goes on unauthenticated; the one Bearer ID token
+     * of a user of this project verified above goes on as that user; any other single credential is the callable
+     * wrapper's own `401 UNAUTHENTICATED` envelope (production's wrapper refuses it), and more than one
+     * `Authorization` field is the front end's 401 page (the runner's HTTP server would keep only one of them). */
+    if (rt_strict(rt) && auth_cnt >= 2U) {
+      static const char k_unauthorized_page[] =
+          "\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>401 "
+          "Unauthorized</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Unauthorized</h1>\n<h2>Your "
+          "client does not have permission to the requested URL <code>/</code>.</h2>\n<h2></h2>\n</body></html>\n";
+      femu_arena_destroy(&arena);
+      rt_send_http_text(rt, client_conn, 401U, "Unauthorized", "text/html; charset=UTF-8", k_unauthorized_page,
+                        sizeof(k_unauthorized_page) - 1U, ka);
+      return;
+    }
+    if (rt_strict(rt) && auth_cnt == 1U && auth_val.len > 0U && verified_auth_b64.len == 0U) {
+      femu_arena_destroy(&arena);
+      rt_send_callable_refusal(rt, client_conn, cors_origin, stream_policy == RT_STREAM_CALLABLE, 401U, "Unauthorized",
+                               k_unauthenticated, true, ka);
+      return;
+    }
+
+    /* Keys in the order `serde_json::json!` writes them (sorted; reference `callable.rs`
+     * `replay_unsupported_response`). */
+    static const char k_replay_unsupported[] =
+        "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
+        "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
+        "\"UNIMPLEMENTED\"}}";
+    const char *refusal = NULL;
+    uint16_t refusal_status = 0U;
+    const char *refusal_reason = NULL;
+    if (!appcheck_admitted && def->enforce_app_check) {
+      refusal = k_unauthenticated;
+      refusal_status = 401U;
+      refusal_reason = "Unauthorized";
+    } else if (appcheck_admitted && def->consume_app_check_token) {
+      refusal = k_replay_unsupported;
+      refusal_status = 501U;
+      refusal_reason = "Not Implemented";
+    }
+    if (refusal != NULL) {
+      femu_arena_destroy(&arena);
+      rt_send_callable_refusal(rt, client_conn, cors_origin, stream_policy == RT_STREAM_CALLABLE, refusal_status,
+                               refusal_reason, refusal, false, ka);
+      return;
     }
   }
 
@@ -2259,6 +2346,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   fn_db_printf(&ureq, "X-Fireemu-Runner-Secret: %s\r\n", rt->runner_secret);
   fn_db_puts(&ureq, "Connection: close\r\n");
   fn_db_printf(&ureq, "Content-Length: %zu\r\n", req->body.len);
+  const bool strict = rt_strict(rt);
 
   for (size_t i = 0U; i < req->header_count; i++) {
     femu_slice_t hn = req->headers[i].name;
@@ -2273,10 +2361,20 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     if (is_callable && (rt_hdr_ieq(hn, "authorization") || rt_hdr_ieq(hn, "x-firebase-appcheck"))) {
       continue;
     }
+    if (strict && (rt_hdr_ieq(hn, "x-forwarded-for") || rt_hdr_ieq(hn, "x-forwarded-proto"))) {
+      continue;
+    }
     fn_db_append(&ureq, (const char *)hn.ptr, hn.len);
     fn_db_puts(&ureq, ": ");
     fn_db_append(&ureq, (const char *)hv.ptr, hv.len);
     fn_db_puts(&ureq, "\r\n");
+  }
+  if (strict) {
+    /* Where the request came from, as production's front end sets it (reference `http.rs`
+     * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
+    char peer[INET6_ADDRSTRLEN];
+    rt_peer_address(client_conn, peer, sizeof(peer));
+    fn_db_printf(&ureq, "X-Forwarded-For: %s\r\nX-Forwarded-Proto: https\r\n", peer);
   }
   if (is_callable && verified_auth_b64.len > 0U) {
     fn_db_puts(&ureq, "Authorization: ");
@@ -2359,6 +2457,18 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
 }
 
 /* --- Synchronous Blocking Auth Bridge (with Non-Blocking Re-Entrant Reactor Pump!) --- */
+
+/* Identity Platform's deadline for a blocking function (reference `functions.rs` `BLOCKING_AUTH_DEADLINE`). */
+#define RT_BLOCKING_AUTH_DEADLINE_MS 7000U
+
+uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, bool *out_own_timeout_first) {
+  if (!strict || (function_timeout_ms > 0U && function_timeout_ms <= RT_BLOCKING_AUTH_DEADLINE_MS)) {
+    *out_own_timeout_first = true;
+    return function_timeout_ms;
+  }
+  *out_own_timeout_first = false;
+  return RT_BLOCKING_AUTH_DEADLINE_MS;
+}
 
 static bool rt_cb_auth_blocking(void *ctx,
                                 uint8_t blocking_kind,
@@ -2487,7 +2597,8 @@ static bool rt_cb_auth_blocking(void *ctx,
   fn_db_append(&req_wire, body.buf, body.len);
   fn_db_free(&body);
 
-  uint64_t deadline = rt_mono_ms() + (uint64_t)def->timeout_ms;
+  bool own_timeout_first = true;
+  uint64_t deadline = rt_mono_ms() + femu_fn_blocking_wait_ms(def->timeout_ms, rt_strict(rt), &own_timeout_first);
   size_t wpos = 0U;
   fn_dynbuf_t resp;
   fn_db_init(&resp, 2048U);
@@ -2547,8 +2658,20 @@ static bool rt_cb_auth_blocking(void *ctx,
 
   if (rt_is_stopping(rt) || !eof_seen || io_err || resp.oom) {
     fn_db_free(&resp);
-    if (!rt_is_stopping(rt) && !eof_seen && !io_err) {
+    bool elapsed = !rt_is_stopping(rt) && !eof_seen && !io_err;
+    if (elapsed) {
       rt_recover_after_worker_death(rt, "blocking auth function timed out");
+    }
+    if (elapsed && rt_strict(rt)) {
+      /* Production's answers (reference `BlockingFunctionFailure::function_timeout` and `::timeout`): the function's
+       * own platform stops it first with a 5xx, or Identity Platform's deadline elapses with its own 400. */
+      if (out_http_status) *out_http_status = own_timeout_first ? 504U : 400U;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "DEADLINE_EXCEEDED");
+      if (out_err_msg) {
+        snprintf(out_err_msg, err_msg_cap, "%s",
+                 own_timeout_first ? "Function timeout exceeded." : "Cloud function deadline exceeded.");
+      }
+      return false;
     }
     if (out_http_status) *out_http_status = 503U;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");

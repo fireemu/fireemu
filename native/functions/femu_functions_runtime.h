@@ -52,6 +52,12 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req);
 
+/* How long a Blocking Auth call waits for a function whose timeout is `function_timeout_ms` (reference `functions.rs`
+ * `blocking_auth_wait` with `blocking_auth_deadline`). Strict: the function's own timeout when it is within Identity
+ * Platform's seven seconds (`*out_own_timeout_first` = true), else seven seconds (false). The emulator profile waits
+ * for the function's timeout (true). */
+uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, bool *out_own_timeout_first);
+
 /* Handle Control Plane Functions/PubSub/AwaitIdle/ClockRunDue endpoints; returns `true` if handled. */
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
