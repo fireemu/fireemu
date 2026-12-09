@@ -13,6 +13,7 @@
   X(test_strict_firestore_3_override_refusals) \
   X(test_strict_firestore_3_explain_query) \
   X(test_strict_firestore_3_explain_aggregation) \
+  X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
   X(test_strict_firestore_3_pict_index_gate)
@@ -657,6 +658,178 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_explain_aggregation(void)
 
 /* `explainOptions` goes through production's transcoder: an unknown member, or an `analyze` that is not a boolean, is
  * refused in its words; `"true"` and `"false"` read as booleans. */
+/* A gRPC call; `out` (optional) receives a copy of the framed answer in the arena. */
+static uint32_t sf3_grpc(sf_ctx_t *c, const char *rpc, const uint8_t *pb, size_t n, const char **msg, femu_slice_t *out) {
+  uint8_t *framed = NULL;
+  size_t flen = 0U;
+  uint32_t st = fsc_grpc(&c->svc, &c->arena, c->now, rpc, "Bearer owner", pb, n, msg, &framed, &flen, NULL);
+  if (out != NULL) {
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(&c->arena, flen + 1U);
+    CHECK(copy != NULL);
+    if (flen > 0U) memcpy(copy, framed, flen);
+    *out = femu_slice_from_bytes(copy, flen);
+  }
+  free(framed);
+  return st;
+}
+
+/* The number of gRPC frames of `framed` (each a 1-byte flag and a 4-byte big-endian length), or SIZE_MAX when the
+ * frames do not add up. */
+static size_t sf3_frames(femu_slice_t framed) {
+  size_t count = 0U, pos = 0U;
+  while (pos < framed.len) {
+    if (pos + 5U > framed.len) return SIZE_MAX;
+    size_t len = ((size_t)framed.ptr[pos + 1U] << 24) | ((size_t)framed.ptr[pos + 2U] << 16) |
+                 ((size_t)framed.ptr[pos + 3U] << 8) | (size_t)framed.ptr[pos + 4U];
+    pos += 5U + len;
+    count++;
+  }
+  return pos == framed.len ? count : SIZE_MAX;
+}
+
+/* The offset of `needle` in `framed`, or SIZE_MAX. */
+static size_t sf3_find(femu_slice_t framed, const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= framed.len; i++) {
+    if (memcmp(framed.ptr + i, needle, n) == 0) return i;
+  }
+  return SIZE_MAX;
+}
+
+/* `StructuredQuery { 2: from qn, 3?: where <field> == <v>, 4?: order_by <order> DESCENDING }`. */
+static size_t sf3_pb_query(uint8_t *sq, const char *field, uint64_t v, const char *order) {
+  uint8_t from[16], ref[32], value[16], ff[96], filter[128], ord[64];
+  size_t fn = fsc_pb_str(from, 0U, 2U, "qn");
+  size_t n = fsc_pb_bytes(sq, 0U, 2U, from, fn);
+  if (field != NULL) {
+    size_t rn = fsc_pb_str(ref, 0U, 2U, field);
+    size_t vn = m5_pb_varint_field(value, 2U, v);           /* Value.integer_value */
+    size_t ffn = fsc_pb_bytes(ff, 0U, 1U, ref, rn);         /* FieldFilter.field */
+    ffn += m5_pb_varint_field(ff + ffn, 2U, 5U);            /* FieldFilter.op = EQUAL */
+    ffn = fsc_pb_bytes(ff, ffn, 3U, value, vn);             /* FieldFilter.value */
+    size_t fin = fsc_pb_bytes(filter, 0U, 2U, ff, ffn);     /* Filter.field_filter */
+    n = fsc_pb_bytes(sq, n, 3U, filter, fin);
+  }
+  if (order != NULL) {
+    size_t rn = fsc_pb_str(ref, 0U, 2U, order);
+    size_t on = fsc_pb_bytes(ord, 0U, 1U, ref, rn);
+    on += m5_pb_varint_field(ord + on, 2U, 2U);             /* Order.direction = DESCENDING */
+    n = fsc_pb_bytes(sq, n, 4U, ord, on);
+  }
+  return n;
+}
+
+/* `RunQueryRequest { 1: parent, 2: structured_query, 10?: explain_options { 1: analyze } }`; `explain` -1 for none. */
+static size_t sf3_pb_run_query(uint8_t *req, const uint8_t *sq, size_t sn, int explain) {
+  size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+  n = fsc_pb_bytes(req, n, 2U, sq, sn);
+  if (explain >= 0) {
+    uint8_t eo[8];
+    size_t en = explain > 0 ? m5_pb_varint_field(eo, 1U, 1U) : 0U;
+    n = fsc_pb_bytes(req, n, 10U, eo, en);
+  }
+  return n;
+}
+
+/* The same explain over gRPC (`RunQueryResponse.explain_metrics` = 11, `RunAggregationQueryResponse.explain_metrics`
+ * = 10, `ExplainMetrics` as protobuf with `Struct` entries), the index gate's refusals as status 9 with production's
+ * text, and a malformed `explain_options` refused. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  sf3_seed_numbers(&c);
+  uint8_t sq[512], req[768];
+  const char *msg = NULL;
+  femu_slice_t out;
+  size_t sn = sf3_pb_query(sq, "g", 1U, NULL);
+  /* Without explain: the three documents, no metrics. */
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, &out) == 0U);
+  CHECK(sf3_frames(out) == 3U && sf3_find(out, "/qn/d5") != SIZE_MAX && sf3_find(out, "properties") == SIZE_MAX);
+  /* Plan only: one frame holding the plan alone. */
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, 0), &msg, &out) == 0U);
+  CHECK(sf3_frames(out) == 1U);
+  CHECK(sf3_find(out, "/qn/") == SIZE_MAX && sf3_find(out, "executionStats") == SIZE_MAX);
+  CHECK(sf3_find(out, "properties") != SIZE_MAX && sf3_find(out, "(g ASC, __name__ ASC)") != SIZE_MAX);
+  CHECK(sf3_find(out, "query_scope") != SIZE_MAX && sf3_find(out, "Collection group") == SIZE_MAX);
+  /* The whole plan-only answer: `RunQueryResponse { 11: ExplainMetrics { 1: PlanSummary { 1: Struct {
+   * properties: "(g ASC, __name__ ASC)", query_scope: "Collection" } } } }`. */
+  {
+    static const uint8_t k_want[] = {
+        0x5a, 0x48, 0x0a, 0x46, 0x0a, 0x44,
+        0x0a, 0x25, 0x0a, 0x0a, 'p', 'r', 'o', 'p', 'e', 'r', 't', 'i', 'e', 's', 0x12, 0x17, 0x1a, 0x15,
+        '(', 'g', ' ', 'A', 'S', 'C', ',', ' ', '_', '_', 'n', 'a', 'm', 'e', '_', '_', ' ', 'A', 'S', 'C', ')',
+        0x0a, 0x1b, 0x0a, 0x0b, 'q', 'u', 'e', 'r', 'y', '_', 's', 'c', 'o', 'p', 'e', 0x12, 0x0c, 0x1a, 0x0a,
+        'C', 'o', 'l', 'l', 'e', 'c', 't', 'i', 'o', 'n'};
+    CHECK(out.len == 5U + sizeof(k_want) && memcmp(out.ptr + 5U, k_want, sizeof(k_want)) == 0);
+  }
+  /* Analyzed: the documents, the metrics on the last frame only. */
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, 1), &msg, &out) == 0U);
+  CHECK(sf3_frames(out) == 3U);
+  size_t last = sf3_find(out, "/qn/d5");
+  size_t stats = sf3_find(out, "index_entries_scanned");
+  CHECK(last != SIZE_MAX && stats != SIZE_MAX && stats > sf3_find(out, "/qn/d3"));
+  CHECK(sf3_find(out, "billing_details") != SIZE_MAX && sf3_find(out, "small_ops") != SIZE_MAX);
+  CHECK(sf3_find(out, "knn_vector_index_entries_billable") == SIZE_MAX);
+  /* A composite no index serves: production's text; plan-only its short text. */
+  sn = sf3_pb_query(sq, "g", 1U, "n");
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, NULL) == 9U);
+  CHECK(sf3_starts(msg, "The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/"
+                        "project/p1/firestore/indexes?create_composite="));
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, 1), &msg, NULL) == 9U);
+  CHECK(sf3_starts(msg, "The query requires an index."));
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, 0), &msg, NULL) == 9U);
+  CHECK(msg != NULL && strcmp(msg, "no matching index found.") == 0);
+  /* A malformed `explain_options` (a truncated varint). */
+  {
+    size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+    n = fsc_pb_bytes(req, n, 2U, sq, sn);
+    static const uint8_t k_bad[] = {0x08U, 0x80U};
+    n = fsc_pb_bytes(req, n, 10U, k_bad, sizeof(k_bad));
+    CHECK(sf3_grpc(&c, "RunQuery", req, n, &msg, NULL) == 3U);
+  }
+  /* Count, over gRPC: `StructuredAggregationQuery { 1: query, 3: Aggregation { 1: Count {}, 7: alias } }`. */
+  {
+    uint8_t agg[32], saq[600];
+    size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
+    size_t an = fsc_pb_bytes(agg, 0U, 1U, "", 0U);
+    an = fsc_pb_str(agg, an, 7U, "c");
+    size_t sqn = fsc_pb_bytes(saq, 0U, 1U, sq, qn);
+    sqn = fsc_pb_bytes(saq, sqn, 3U, agg, an);
+    for (int explain = -1; explain <= 1; explain++) {
+      size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+      n = fsc_pb_bytes(req, n, 2U, saq, sqn);
+      if (explain >= 0) {
+        uint8_t eo[8];
+        size_t en = explain > 0 ? m5_pb_varint_field(eo, 1U, 1U) : 0U;
+        n = fsc_pb_bytes(req, n, 8U, eo, en);
+      }
+      CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
+      CHECK(sf3_frames(out) == 1U);
+      bool has_metrics = sf3_find(out, "(__name__ ASC)") != SIZE_MAX;
+      bool has_stats = sf3_find(out, "index_entries_billable") != SIZE_MAX;
+      /* The result (`AggregationResult.aggregate_fields` entry `c` = 6) rides with a read time, not with a plan. */
+      bool has_result = sf3_find(out, "\x0a\x01" "c") != SIZE_MAX;
+      CHECK(has_metrics == (explain >= 0));
+      CHECK(has_stats == (explain > 0));
+      CHECK(has_result == (explain != 0));
+    }
+    /* Malformed explain options. */
+    size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+    n = fsc_pb_bytes(req, n, 2U, saq, sqn);
+    static const uint8_t k_bad[] = {0x08U, 0x80U};
+    n = fsc_pb_bytes(req, n, 8U, k_bad, sizeof(k_bad));
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, NULL) == 3U);
+  }
+  sf_close(&c);
+  /* The emulator profile keeps serving the composite query (no gate without explain). */
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  sf3_seed_numbers(&c);
+  sn = sf3_pb_query(sq, "g", 1U, "n");
+  CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, &out) == 0U);
+  CHECK(sf3_frames(out) == 3U);
+  sf_close(&c);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_explain_options(void) {
   sf_ctx_t c;
   femu_slice_t rb;

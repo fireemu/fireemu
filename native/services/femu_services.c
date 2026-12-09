@@ -5042,79 +5042,79 @@ static femu_svc_err_t fs_explain_index_entries(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-static void fs_explain_put_u64(svc_buf_t *b, const char *key, uint64_t v, bool first) {
-  char tmp[96];
-  int n = snprintf(tmp, sizeof(tmp), "%s\"%s\":\"%" PRIu64 "\"", first ? "" : ",", key, v);
-  (void)sbuf_put(b, tmp, (size_t)n);
+/* What an explain answers (`ExplainMetrics`), computed once and written as JSON or protobuf. */
+typedef struct {
+  const char *properties;
+  bool group_scope;
+} fs_explain_used_t;
+
+typedef struct {
+  fs_explain_used_t *used;
+  size_t used_count;
+  bool has_exec;
+  int64_t results_returned;
+  uint64_t duration_ns;
+  uint64_t reads; /* 0: omitted */
+  bool has_debug;
+  uint64_t scanned, documents, billable, knn;
+  bool has_knn, min_query_cost;
+} fs_explain_metrics_t;
+
+static bool fs_explain_add_used(fs_explain_metrics_t *m, const char *properties, bool group_scope) {
+  if (m->used_count >= FS_EXPLAIN_MAX_PLAN_ENTRIES) return true;
+  m->used[m->used_count].properties = properties != NULL ? properties : "()";
+  m->used[m->used_count].group_scope = group_scope;
+  m->used_count++;
+  return true;
 }
 
-/* `debug_stats`. */
-static void fs_explain_debug_stats(svc_buf_t *b, uint64_t scanned, uint64_t documents, uint64_t billable, bool has_knn,
-                                   uint64_t knn, bool min_query_cost) {
-  (void)sbuf_puts(b, "\"debugStats\":{");
-  fs_explain_put_u64(b, "index_entries_scanned", scanned, true);
-  fs_explain_put_u64(b, "documents_scanned", documents, false);
-  (void)sbuf_puts(b, ",\"billing_details\":{");
-  fs_explain_put_u64(b, "index_entries_billable", billable, true);
-  fs_explain_put_u64(b, "documents_billable", documents, false);
-  fs_explain_put_u64(b, "min_query_cost", min_query_cost ? 1U : 0U, false);
-  fs_explain_put_u64(b, "small_ops", 0U, false);
-  if (has_knn) fs_explain_put_u64(b, "knn_vector_index_entries_billable", knn, false);
-  (void)sbuf_puts(b, "}}");
+static void fs_explain_set_debug(fs_explain_metrics_t *m, uint64_t scanned, uint64_t documents, uint64_t billable,
+                                 bool has_knn, uint64_t knn, bool min_query_cost) {
+  m->has_debug = true;
+  m->scanned = scanned;
+  m->documents = documents;
+  m->billable = billable;
+  m->has_knn = has_knn;
+  m->knn = knn;
+  m->min_query_cost = min_query_cost;
 }
 
-static void fs_explain_exec_head(svc_buf_t *b, const fs_explain_exec_t *e, uint64_t reads) {
-  char tmp[96];
-  (void)sbuf_puts(b, ",\"executionStats\":{");
-  if (e->results_returned != 0) {
-    int n = snprintf(tmp, sizeof(tmp), "\"resultsReturned\":\"%" PRId64 "\",", e->results_returned);
-    (void)sbuf_put(b, tmp, (size_t)n);
-  }
-  int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", e->duration_ns / 1000000000ULL,
-                   e->duration_ns % 1000000000ULL);
-  (void)sbuf_put(b, tmp, (size_t)n);
-  if (reads > 0U) fs_explain_put_u64(b, "readOperations", reads, false);
-}
-
-static void fs_explain_index_used(svc_buf_t *b, const femu_fs_index_def_t *ix, bool first, femu_arena_t *arena) {
-  const char *props = femu_fs_index_properties(ix, arena);
-  if (!first) (void)sbuf_put_byte(b, ',');
-  (void)sbuf_puts(b, "{\"properties\":");
-  (void)sbuf_put_json_str(b, femu_slice_from_cstr(props != NULL ? props : "()"));
-  (void)sbuf_puts(b, ix->collection_group_scope ? ",\"query_scope\":\"Collection group\"}"
-                                                : ",\"query_scope\":\"Collection\"}");
-}
-
-/* `"explainMetrics":{...}` (`explain_metrics`): `exec` NULL for a plan-only explain. */
-static bool fs_explain_put(svc_buf_t *b,
-                           const femu_structured_query_t *q,
-                           bool aggregation,
-                           const femu_aggregation_t *aggs,
-                           size_t agg_count,
-                           const femu_fs_plan_t *plan,
-                           const fs_explain_exec_t *exec,
-                           femu_arena_t *arena) {
+/* `explain_metrics`: `exec` NULL for a plan-only explain. */
+static bool fs_explain_metrics(const femu_structured_query_t *q,
+                               bool aggregation,
+                               const femu_aggregation_t *aggs,
+                               size_t agg_count,
+                               const femu_fs_plan_t *plan,
+                               const fs_explain_exec_t *exec,
+                               femu_arena_t *arena,
+                               fs_explain_metrics_t *m) {
+  memset(m, 0, sizeof(*m));
   bool planned = plan->kind == FEMU_FS_PLAN_USE_INDEX || plan->kind == FEMU_FS_PLAN_MERGE || plan->kind == FEMU_FS_PLAN_ASSUMED;
   bool empty = q->has_limit && q->limit == 0U;
-  (void)sbuf_puts(b, "\"explainMetrics\":{\"planSummary\":{");
+  if (exec != NULL) {
+    m->has_exec = true;
+    m->results_returned = exec->results_returned;
+    m->duration_ns = exec->duration_ns;
+  }
   if (planned) {
     femu_fs_disjunct_t *dnf = NULL;
     size_t dn = 0U;
     if (!femu_fs_index_dnf(q, arena, &dnf, &dn)) return false;
-    size_t used = 0U;
+    size_t total = 0U;
+    for (size_t i = 0U; i < dn && i < plan->scan_count; i++) total += dnf[i].scans * plan->scans[i].count;
+    if (total > FS_EXPLAIN_MAX_PLAN_ENTRIES) total = FS_EXPLAIN_MAX_PLAN_ENTRIES;
+    m->used = (fs_explain_used_t *)femu_arena_alloc(arena, (total + 1U) * sizeof(fs_explain_used_t));
+    if (m->used == NULL) return false;
     if (!(empty && !aggregation)) {
       for (size_t i = 0U; i < dn && i < plan->scan_count; i++) {
         for (size_t s = 0U; s < dnf[i].scans; s++) {
-          for (size_t m = 0U; m < plan->scans[i].count && used < FS_EXPLAIN_MAX_PLAN_ENTRIES; m++) {
-            if (used == 0U) (void)sbuf_puts(b, "\"indexesUsed\":[");
-            fs_explain_index_used(b, &plan->scans[i].indexes[m], used == 0U, arena);
-            used++;
+          for (size_t k = 0U; k < plan->scans[i].count; k++) {
+            const femu_fs_index_def_t *ix = &plan->scans[i].indexes[k];
+            (void)fs_explain_add_used(m, femu_fs_index_properties(ix, arena), ix->collection_group_scope);
           }
         }
       }
     }
-    if (used > 0U) (void)sbuf_put_byte(b, ']');
-    (void)sbuf_put_byte(b, '}');
     if (exec != NULL) {
       uint64_t entries = exec->has_index_entries ? exec->index_entries : 0U;
       uint64_t scanned, documents, billable, reads, knn = 0U;
@@ -5139,26 +5139,21 @@ static bool fs_explain_put(svc_buf_t *b,
         billable = 0U;
         reads = exec->entries;
       }
-      fs_explain_exec_head(b, exec, reads > 0U ? reads : 1U);
-      (void)sbuf_put_byte(b, ',');
-      fs_explain_debug_stats(b, scanned, documents, billable, has_knn, knn, reads == 0U);
-      (void)sbuf_put_byte(b, '}');
+      m->reads = reads > 0U ? reads : 1U;
+      fs_explain_set_debug(m, scanned, documents, billable, has_knn, knn, reads == 0U);
     }
-    (void)sbuf_put_byte(b, '}');
     return true;
   }
   /* `unplanned_metrics`: only the unconstrained collection name scan is modeled. */
+  m->used = (fs_explain_used_t *)femu_arena_alloc(arena, sizeof(fs_explain_used_t));
+  if (m->used == NULL) return false;
   bool count_only = aggregation && agg_count == 1U && aggs[0].op == FEMU_AGG_COUNT;
   bool name_order = q->order_count == 0U ||
                     (q->order_count == 1U && femu_slice_eq(q->order_by[0].field_path, femu_slice_from_cstr("__name__")));
   bool name_desc = q->order_count == 1U && q->order_by[0].descending;
   bool modeled = (!aggregation || count_only) && !q->all_descendants && q->where == NULL && !q->find_nearest.present &&
                  !q->start_at.present && !q->end_at.present && name_order;
-  if (modeled && (aggregation || !empty)) {
-    (void)sbuf_puts(b, name_desc ? "\"indexesUsed\":[{\"properties\":\"(__name__ DESC)\",\"query_scope\":\"Collection\"}]"
-                                 : "\"indexesUsed\":[{\"properties\":\"(__name__ ASC)\",\"query_scope\":\"Collection\"}]");
-  }
-  (void)sbuf_put_byte(b, '}');
+  if (modeled && (aggregation || !empty)) (void)fs_explain_add_used(m, name_desc ? "(__name__ DESC)" : "(__name__ ASC)", false);
   if (exec != NULL) {
     uint64_t entries = exec->entries;
     if (count_only && aggs[0].has_up_to) {
@@ -5168,15 +5163,230 @@ static bool fs_explain_put(svc_buf_t *b,
     uint64_t documents = aggregation ? 0U : entries;
     uint64_t billable = aggregation ? entries : 0U;
     uint64_t reads = aggregation ? (entries + 999U) / 1000U : entries;
-    fs_explain_exec_head(b, exec, modeled ? (reads > 0U ? reads : 1U) : 0U);
+    m->reads = modeled ? (reads > 0U ? reads : 1U) : 0U;
     if (modeled) {
-      (void)sbuf_put_byte(b, ',');
-      fs_explain_debug_stats(b, aggregation ? (entries > 0U ? entries : 1U) : entries, documents, billable, false, 0U,
-                             reads == 0U);
+      fs_explain_set_debug(m, aggregation ? (entries > 0U ? entries : 1U) : entries, documents, billable, false, 0U,
+                           reads == 0U);
+    }
+  }
+  return true;
+}
+
+static void fs_explain_put_u64(svc_buf_t *b, const char *key, uint64_t v, bool first) {
+  char tmp[96];
+  int n = snprintf(tmp, sizeof(tmp), "%s\"%s\":\"%" PRIu64 "\"", first ? "" : ",", key, v);
+  (void)sbuf_put(b, tmp, (size_t)n);
+}
+
+/* `"explainMetrics":{...}` */
+static void fs_explain_put_json(svc_buf_t *b, const fs_explain_metrics_t *m) {
+  (void)sbuf_puts(b, "\"explainMetrics\":{\"planSummary\":{");
+  for (size_t i = 0U; i < m->used_count; i++) {
+    (void)sbuf_puts(b, i == 0U ? "\"indexesUsed\":[{\"properties\":" : ",{\"properties\":");
+    (void)sbuf_put_json_str(b, femu_slice_from_cstr(m->used[i].properties));
+    (void)sbuf_puts(b, m->used[i].group_scope ? ",\"query_scope\":\"Collection group\"}"
+                                              : ",\"query_scope\":\"Collection\"}");
+  }
+  if (m->used_count > 0U) (void)sbuf_put_byte(b, ']');
+  (void)sbuf_put_byte(b, '}');
+  if (m->has_exec) {
+    char tmp[96];
+    (void)sbuf_puts(b, ",\"executionStats\":{");
+    if (m->results_returned != 0) {
+      int n = snprintf(tmp, sizeof(tmp), "\"resultsReturned\":\"%" PRId64 "\",", m->results_returned);
+      (void)sbuf_put(b, tmp, (size_t)n);
+    }
+    int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", m->duration_ns / 1000000000ULL,
+                     m->duration_ns % 1000000000ULL);
+    (void)sbuf_put(b, tmp, (size_t)n);
+    if (m->reads > 0U) fs_explain_put_u64(b, "readOperations", m->reads, false);
+    if (m->has_debug) {
+      (void)sbuf_puts(b, ",\"debugStats\":{");
+      fs_explain_put_u64(b, "index_entries_scanned", m->scanned, true);
+      fs_explain_put_u64(b, "documents_scanned", m->documents, false);
+      (void)sbuf_puts(b, ",\"billing_details\":{");
+      fs_explain_put_u64(b, "index_entries_billable", m->billable, true);
+      fs_explain_put_u64(b, "documents_billable", m->documents, false);
+      fs_explain_put_u64(b, "min_query_cost", m->min_query_cost ? 1U : 0U, false);
+      fs_explain_put_u64(b, "small_ops", 0U, false);
+      if (m->has_knn) fs_explain_put_u64(b, "knn_vector_index_entries_billable", m->knn, false);
+      (void)sbuf_puts(b, "}}");
     }
     (void)sbuf_put_byte(b, '}');
   }
   (void)sbuf_put_byte(b, '}');
+}
+
+/* `inner` as the length-delimited field `field_no` of `b`; `inner` is freed. */
+static void fs_pb_put_msg(svc_buf_t *b, uint32_t field_no, svc_buf_t *inner) {
+  if (inner->oom) b->oom = true;
+  (void)sbuf_put_tag_len(b, field_no, inner->len);
+  (void)sbuf_put(b, inner->buf, inner->len);
+  sbuf_free(inner);
+}
+
+static void fs_pb_put_str(svc_buf_t *b, uint32_t field_no, const char *s) {
+  size_t n = strlen(s);
+  (void)sbuf_put_tag_len(b, field_no, n);
+  (void)sbuf_put(b, s, n);
+}
+
+/* One `google.protobuf.Struct` field (`1: map<string, Value>`) holding `value` (a `Value` message, freed). */
+static void fs_pb_struct_field(svc_buf_t *st, const char *key, svc_buf_t *value) {
+  svc_buf_t e;
+  sbuf_init(&e, st->arena, 32U);
+  fs_pb_put_str(&e, 1U, key);
+  fs_pb_put_msg(&e, 2U, value);
+  fs_pb_put_msg(st, 1U, &e);
+}
+
+/* A Struct field whose value is the decimal string of `v` (`Value { 3: string_value }`). */
+static void fs_pb_struct_u64(svc_buf_t *st, const char *key, uint64_t v) {
+  char tmp[32];
+  (void)snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
+  svc_buf_t value;
+  sbuf_init(&value, st->arena, 32U);
+  fs_pb_put_str(&value, 3U, tmp);
+  fs_pb_struct_field(st, key, &value);
+}
+
+/* A Struct field whose value is the Struct `inner` (`Value { 5: struct_value }`, freed). */
+static void fs_pb_struct_struct(svc_buf_t *st, const char *key, svc_buf_t *inner) {
+  svc_buf_t value;
+  sbuf_init(&value, st->arena, inner->len + 8U);
+  fs_pb_put_msg(&value, 5U, inner);
+  fs_pb_struct_field(st, key, &value);
+}
+
+/* `ExplainMetrics { 1: PlanSummary { 1: repeated Struct indexes_used }, 2: ExecutionStats { 1: results_returned,
+ * 3: Duration execution_duration, 4: read_operations, 5: Struct debug_stats } }` as field `field_no` of `b`. */
+static void fs_explain_put_pb(svc_buf_t *b, uint32_t field_no, const fs_explain_metrics_t *m) {
+  femu_arena_t *arena = b->arena;
+  svc_buf_t metrics, summary;
+  sbuf_init(&metrics, arena, 128U);
+  sbuf_init(&summary, arena, 64U);
+  for (size_t i = 0U; i < m->used_count; i++) {
+    svc_buf_t used, value;
+    sbuf_init(&used, arena, 64U);
+    sbuf_init(&value, arena, 32U);
+    fs_pb_put_str(&value, 3U, m->used[i].properties);
+    fs_pb_struct_field(&used, "properties", &value);
+    sbuf_init(&value, arena, 32U);
+    fs_pb_put_str(&value, 3U, m->used[i].group_scope ? "Collection group" : "Collection");
+    fs_pb_struct_field(&used, "query_scope", &value);
+    fs_pb_put_msg(&summary, 1U, &used);
+  }
+  fs_pb_put_msg(&metrics, 1U, &summary);
+  if (m->has_exec) {
+    svc_buf_t stats;
+    sbuf_init(&stats, arena, 128U);
+    if (m->results_returned != 0) {
+      (void)sbuf_put_byte(&stats, 0x08U);
+      (void)sbuf_put_varint(&stats, (uint64_t)m->results_returned);
+    }
+    svc_buf_t duration;
+    sbuf_init(&duration, arena, 16U);
+    uint64_t secs = m->duration_ns / 1000000000ULL, nanos = m->duration_ns % 1000000000ULL;
+    if (secs > 0U) {
+      (void)sbuf_put_byte(&duration, 0x08U);
+      (void)sbuf_put_varint(&duration, secs);
+    }
+    if (nanos > 0U) {
+      (void)sbuf_put_byte(&duration, 0x10U);
+      (void)sbuf_put_varint(&duration, nanos);
+    }
+    fs_pb_put_msg(&stats, 3U, &duration);
+    if (m->reads > 0U) {
+      (void)sbuf_put_byte(&stats, 0x20U);
+      (void)sbuf_put_varint(&stats, m->reads);
+    }
+    if (m->has_debug) {
+      svc_buf_t debug, billing;
+      sbuf_init(&debug, arena, 128U);
+      sbuf_init(&billing, arena, 128U);
+      fs_pb_struct_u64(&debug, "index_entries_scanned", m->scanned);
+      fs_pb_struct_u64(&debug, "documents_scanned", m->documents);
+      fs_pb_struct_u64(&billing, "index_entries_billable", m->billable);
+      fs_pb_struct_u64(&billing, "documents_billable", m->documents);
+      fs_pb_struct_u64(&billing, "min_query_cost", m->min_query_cost ? 1U : 0U);
+      fs_pb_struct_u64(&billing, "small_ops", 0U);
+      if (m->has_knn) fs_pb_struct_u64(&billing, "knn_vector_index_entries_billable", m->knn);
+      fs_pb_struct_struct(&debug, "billing_details", &billing);
+      fs_pb_put_msg(&stats, 5U, &debug);
+    }
+    fs_pb_put_msg(&metrics, 2U, &stats);
+  }
+  fs_pb_put_msg(b, field_no, &metrics);
+}
+
+/* `"explainMetrics":{...}` (`explain_metrics`): `exec` NULL for a plan-only explain. */
+static bool fs_explain_put(svc_buf_t *b,
+                           const femu_structured_query_t *q,
+                           bool aggregation,
+                           const femu_aggregation_t *aggs,
+                           size_t agg_count,
+                           const femu_fs_plan_t *plan,
+                           const fs_explain_exec_t *exec,
+                           femu_arena_t *arena) {
+  fs_explain_metrics_t m;
+  if (!fs_explain_metrics(q, aggregation, aggs, agg_count, plan, exec, arena, &m)) return false;
+  fs_explain_put_json(b, &m);
+  return true;
+}
+
+/* What an analyzed aggregation read: the documents the query matches (up to its limit and offset) and the index
+ * entries of its plan. */
+static femu_svc_err_t fs_explain_aggregation_exec(femu_services_t *svc,
+                                                  femu_slice_t proj,
+                                                  femu_slice_t db,
+                                                  const femu_cow_btree_t *rtree,
+                                                  const femu_structured_query_t *q,
+                                                  const femu_aggregation_t *aggs,
+                                                  size_t agg_count,
+                                                  const femu_fs_plan_t *plan,
+                                                  uint64_t started,
+                                                  femu_i128_t now,
+                                                  femu_arena_t *arena,
+                                                  fs_explain_exec_t *exec) {
+  fs_explain_exec_t e = {1, 0U, false, 0U, 0U};
+  femu_fs_doc_t *docs = NULL;
+  size_t dc = 0U;
+  femu_svc_err_t err = fs_explain_scan(svc, proj, db, rtree, q, (femu_query_filter_t *)q->where, q->where != NULL ? 1U : 0U,
+                                       now, arena, &docs, &dc);
+  if (err != FEMU_SVC_OK) return err;
+  e.entries = dc;
+  if (q->has_limit && e.entries > (uint64_t)q->limit + q->offset) e.entries = (uint64_t)q->limit + q->offset;
+  if (plan->scan_count > 0U) {
+    err = fs_explain_index_entries(svc, proj, db, rtree, q, true, aggs, agg_count, plan, now, arena, &e.index_entries);
+    if (err != FEMU_SVC_OK) return err;
+    e.has_index_entries = true;
+  }
+  e.duration_ns = fs_monotonic_ns() - started;
+  *exec = e;
+  return FEMU_SVC_OK;
+}
+
+/* `ExplainOptions { 1: bool analyze }` of a gRPC request: present means at least a plan. */
+static bool fs_pb_explain_options(femu_slice_t pb, fs_explain_t *out) {
+  *out = FS_EXPLAIN_PLAN;
+  uint32_t pos = 0U, lim = (uint32_t)pb.len;
+  while (pos < lim) {
+    uint32_t fno = 0U, next = 0U;
+    uint8_t wt = 0U;
+    if (FemuPbWire_pb_read_tag((uint8_t *)(uintptr_t)pb.ptr, lim, pos, lim, &fno, &wt, &next) != 0U) return false;
+    pos = next;
+    if (fno == 1U && wt == 0U) {
+      uint64_t v = 0U;
+      uint32_t after = 0U;
+      if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)pb.ptr, lim, pos, lim, &v, &after) != 0U) return false;
+      pos = after;
+      *out = v != 0U ? FS_EXPLAIN_ANALYZE : FS_EXPLAIN_PLAN;
+    } else {
+      uint32_t sn = 0U;
+      if (FemuPbWire_pb_skip_payload((uint8_t *)(uintptr_t)pb.ptr, lim, wt, pos, lim, &sn) != 0U) return false;
+      pos = sn;
+    }
+  }
   return true;
 }
 
@@ -5205,20 +5415,9 @@ static femu_svc_err_t fs_reply_aggregation_explain(femu_services_t *svc,
   (void)sbuf_put_byte(&rb, '{');
   fs_explain_exec_t exec = {1, 0U, false, 0U, 0U};
   if (explain == FS_EXPLAIN_ANALYZE) {
-    /* `entries`: the documents the query matches, up to its limit and offset. */
-    femu_fs_doc_t *docs = NULL;
-    size_t dc = 0U;
-    femu_svc_err_t err = fs_explain_scan(svc, proj, db, rtree, q, (femu_query_filter_t *)q->where, q->where != NULL ? 1U : 0U,
-                                         now, arena, &docs, &dc);
+    femu_svc_err_t err = fs_explain_aggregation_exec(svc, proj, db, rtree, q, aggs, agg_count, plan, started, now, arena,
+                                                     &exec);
     if (err != FEMU_SVC_OK) return err;
-    exec.entries = dc;
-    if (q->has_limit && exec.entries > (uint64_t)q->limit + q->offset) exec.entries = (uint64_t)q->limit + q->offset;
-    if (plan->scan_count > 0U) {
-      err = fs_explain_index_entries(svc, proj, db, rtree, q, true, aggs, agg_count, plan, now, arena, &exec.index_entries);
-      if (err != FEMU_SVC_OK) return err;
-      exec.has_index_entries = true;
-    }
-    exec.duration_ns = fs_monotonic_ns() - started;
     char rtime[FEMU_RFC3339_MAX_BYTES];
     (void)femu_format_rfc3339(read_ns, true, rtime, NULL);
     (void)sbuf_puts(&rb, "\"result\":{\"aggregateFields\":{");
@@ -15007,11 +15206,12 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     return true;
   }
 
-  /* 9. `RunQuery` (`1: parent, 2: structured_query, 5: tx, 6: new_tx, 7: read_time`) */
+  /* 9. `RunQuery` (`1: parent, 2: structured_query, 5: tx, 6: new_tx, 7: read_time, 10: explain_options`) */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("RunQuery"))) {
     femu_slice_t parent_res = femu_slice_from_cstr("");
     femu_slice_t sq_pb = femu_slice_from_cstr("");
     bool has_sq = false, has_tx = false, has_new_tx = false, has_rt = false;
+    fs_explain_t explain = FS_EXPLAIN_NONE;
     femu_slice_t tx_tok = femu_slice_from_bytes(NULL, 0U);
     parsed_tx_opts_t ntx_opts;
     memset(&ntx_opts, 0, sizeof(ntx_opts));
@@ -15027,7 +15227,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         return true;
       }
       pos = next;
-      if (wt == 2U && (fno == 1U || fno == 2U || fno == 5U || fno == 6U || fno == 7U)) {
+      if (wt == 2U && (fno == 1U || fno == 2U || fno == 5U || fno == 6U || fno == 7U || fno == 10U)) {
         uint32_t pf = 0U, pl = 0U;
         if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &pf, &pl) != 0U) {
           *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
@@ -15057,6 +15257,10 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
             return true;
           }
           has_rt = true;
+        } else if (fno == 10U && !fs_pb_explain_options(sl, &explain)) {
+          *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+          *out_grpc_msg = "Malformed explain_options";
+          return true;
         }
       } else {
         uint32_t sn = 0U;
@@ -15089,6 +15293,15 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       return true;
     }
 
+    femu_fs_plan_t plan;
+    femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
+    if (gerr != FEMU_SVC_OK) {
+      if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+      *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
+      return true;
+    }
+
+    uint64_t explain_started = fs_monotonic_ns();
     femu_fs_doc_t *docs = NULL;
     size_t dcnt = 0U;
     size_t skipped = 0U;
@@ -15104,6 +15317,28 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
+    }
+    fs_explain_metrics_t metrics;
+    if (explain != FS_EXPLAIN_NONE) {
+      fs_explain_exec_t exec = {(int64_t)dcnt, (uint64_t)dcnt + skipped, false, 0U, 0U};
+      if (explain == FS_EXPLAIN_ANALYZE && plan.scan_count > 0U) {
+        femu_svc_err_t xerr = fs_explain_index_entries(svc, proj, db, rtree, &sq, false, NULL, 0U, &plan, now, arena,
+                                                       &exec.index_entries);
+        if (xerr != FEMU_SVC_OK) {
+          if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+          *out_grpc_status = svc_err_to_grpc_code(svc, xerr, out_grpc_msg);
+          return true;
+        }
+        exec.has_index_entries = true;
+      }
+      exec.duration_ns = fs_monotonic_ns() - explain_started;
+      if (!fs_explain_metrics(&sq, false, NULL, 0U, &plan, explain == FS_EXPLAIN_ANALYZE ? &exec : NULL, arena,
+                              &metrics)) {
+        if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Out of memory";
+        return true;
+      }
     }
 
     femu_timestamp_t out_rts = i128_to_ts(read_ns);
@@ -15121,8 +15356,17 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       (void)sbuf_put_grpc_frame(&wire, txf.buf, txf.len);
       sbuf_free(&txf);
     }
-    if (dcnt == 0U || skipped > 0U) {
-      /* `RunQueryResponse { 3: read_time, 4?: skipped_results }` */
+    if (explain == FS_EXPLAIN_PLAN) {
+      /* A plan-only explain answers the plan alone (`RunQueryResponse { 11: explain_metrics }`). */
+      svc_buf_t mb;
+      sbuf_init(&mb, arena, 128U);
+      fs_explain_put_pb(&mb, 11U, &metrics);
+      (void)sbuf_put_grpc_frame(&wire, mb.buf, mb.len);
+      if (mb.oom) wire.oom = true;
+      sbuf_free(&mb);
+      dcnt = 0U;
+    } else if (dcnt == 0U || skipped > 0U) {
+      /* `RunQueryResponse { 3: read_time, 4?: skipped_results, 11?: explain_metrics }` */
       svc_buf_t hb;
       sbuf_init(&hb, arena, 64U);
       (void)encode_pb_timestamp_msg(&hb, 3U, out_rts);
@@ -15130,7 +15374,9 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         (void)sbuf_put_byte(&hb, 0x20U); /* field 4, varint */
         (void)sbuf_put_varint(&hb, (uint64_t)skipped);
       }
+      if (explain == FS_EXPLAIN_ANALYZE && dcnt == 0U) fs_explain_put_pb(&hb, 11U, &metrics);
       (void)sbuf_put_grpc_frame(&wire, hb.buf, hb.len);
+      if (hb.oom) wire.oom = true;
       sbuf_free(&hb);
     }
 
@@ -15138,7 +15384,8 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       femu_slice_t doc_pb;
       svc_buf_t row_pb;
       sbuf_init(&row_pb, arena, 128U);
-      if (!femu_fs_doc_to_pb(&docs[i], NULL, arena, &doc_pb) ||
+      if (explain == FS_EXPLAIN_ANALYZE && i + 1U == dcnt) fs_explain_put_pb(&row_pb, 11U, &metrics);
+      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, arena, &doc_pb) ||
           !sbuf_put_tag_len(&row_pb, 1U, doc_pb.len) ||
           !sbuf_put(&row_pb, doc_pb.ptr, doc_pb.len) ||
           !encode_pb_timestamp_msg(&row_pb, 3U, out_rts) ||
@@ -15164,11 +15411,13 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     return true;
   }
 
-  /* 10. `RunAggregationQuery` (`1: parent, 2: structured_aggregation_query, 4: tx, 5: new_tx, 6: read_time`) */
+  /* 10. `RunAggregationQuery` (`1: parent, 2: structured_aggregation_query, 4: tx, 5: new_tx, 6: read_time,
+   * 8: explain_options`) */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("RunAggregationQuery"))) {
     femu_slice_t parent_res = femu_slice_from_cstr("");
     femu_slice_t saq_pb = femu_slice_from_cstr("");
     bool has_saq = false, has_tx = false, has_new_tx = false, has_rt = false;
+    fs_explain_t explain = FS_EXPLAIN_NONE;
     femu_slice_t tx_tok = femu_slice_from_bytes(NULL, 0U);
     parsed_tx_opts_t ntx_opts;
     memset(&ntx_opts, 0, sizeof(ntx_opts));
@@ -15184,7 +15433,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         return true;
       }
       pos = next;
-      if (wt == 2U && (fno == 1U || fno == 2U || fno == 4U || fno == 5U || fno == 6U)) {
+      if (wt == 2U && (fno == 1U || fno == 2U || fno == 4U || fno == 5U || fno == 6U || fno == 8U)) {
         uint32_t pf = 0U, pl = 0U;
         if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &pf, &pl) != 0U) {
           *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
@@ -15214,6 +15463,10 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
             return true;
           }
           has_rt = true;
+        } else if (fno == 8U && !fs_pb_explain_options(sl, &explain)) {
+          *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+          *out_grpc_msg = "Malformed explain_options";
+          return true;
         }
       } else {
         uint32_t sn = 0U;
@@ -15259,6 +15512,15 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       return true;
     }
 
+    femu_fs_plan_t plan;
+    femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
+    if (gerr != FEMU_SVC_OK) {
+      if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+      *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
+      return true;
+    }
+
+    uint64_t explain_started = fs_monotonic_ns();
     femu_map_entry_t *agg_ents = NULL;
     size_t agg_out_cnt = 0U;
     femu_svc_err_t aerr = femu_fs_run_aggregation_query(
@@ -15267,6 +15529,24 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, aerr, out_grpc_msg);
       return true;
+    }
+    fs_explain_metrics_t metrics;
+    if (explain != FS_EXPLAIN_NONE) {
+      fs_explain_exec_t exec = {1, 0U, false, 0U, 0U};
+      femu_svc_err_t xerr = FEMU_SVC_OK;
+      if (explain == FS_EXPLAIN_ANALYZE) {
+        xerr = fs_explain_aggregation_exec(svc, proj, db, rtree, &sq, aggs, agg_cnt, &plan, explain_started, now, arena,
+                                           &exec);
+      }
+      if (xerr == FEMU_SVC_OK && !fs_explain_metrics(&sq, true, aggs, agg_cnt, &plan,
+                                                     explain == FS_EXPLAIN_ANALYZE ? &exec : NULL, arena, &metrics)) {
+        xerr = FEMU_SVC_ERR_OOM;
+      }
+      if (xerr != FEMU_SVC_OK) {
+        if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
+        *out_grpc_status = svc_err_to_grpc_code(svc, xerr, out_grpc_msg);
+        return true;
+      }
     }
     if (rtx != NULL &&
         !tx_record_query_read_ex(
@@ -15285,16 +15565,20 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         res_pb.oom = true;
       }
     }
-    /* `RunAggregationQueryResponse { 1: AggregationResult result, 2?: transaction, 3: read_time }` */
+    /* `RunAggregationQueryResponse { 1: AggregationResult result, 2?: transaction, 3: read_time,
+     * 10?: explain_metrics }`: a plan-only explain answers no result and no read time. */
     svc_buf_t resp_pb;
     sbuf_init(&resp_pb, arena, res_pb.len + 64U);
-    (void)sbuf_put_tag_len(&resp_pb, 1U, res_pb.len);
-    (void)sbuf_put(&resp_pb, res_pb.buf, res_pb.len);
+    if (explain != FS_EXPLAIN_PLAN) {
+      (void)sbuf_put_tag_len(&resp_pb, 1U, res_pb.len);
+      (void)sbuf_put(&resp_pb, res_pb.buf, res_pb.len);
+    }
     if (minted_tx) {
       (void)sbuf_put_tag_len(&resp_pb, 2U, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put(&resp_pb, new_tok, FEMU_TX_TOKEN_BYTES);
     }
-    (void)encode_pb_timestamp_msg(&resp_pb, 3U, i128_to_ts(read_ns));
+    if (explain != FS_EXPLAIN_PLAN) (void)encode_pb_timestamp_msg(&resp_pb, 3U, i128_to_ts(read_ns));
+    if (explain != FS_EXPLAIN_NONE) fs_explain_put_pb(&resp_pb, 10U, &metrics);
     bool res_oom = res_pb.oom;
     sbuf_free(&res_pb);
 
