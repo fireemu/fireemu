@@ -37,7 +37,8 @@
   X(test_strict_storage4_resumable_running_hashes)     \
   X(test_strict_storage4_unframed_stamps)              \
   X(test_strict_storage4_checksum_profiles)            \
-  X(test_strict_storage4_ac_legacy_port_binding)
+  X(test_strict_storage4_ac_legacy_port_binding)       \
+  X(test_strict_storage4_ac_operation_labels)
 
 #define A4_BUCKET "demo-app.appspot.com"
 #define A4_APP "1:1234567890:web:local-test-app"
@@ -1653,6 +1654,54 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_legacy_port_binding(void)
   a4_close(&a);
 }
 
+/* The operation label each route records (reference `handle_request`: `storage.read`, `storage.upload`,
+ * `storage.delete`, `storage.list`, `storage.request`), and the routes strict alone serves as JSON API routes
+ * (`POST /storage/v1/b`, `DELETE /storage/v1/b/{b}`), which a loopback server-side request reaches without a token;
+ * the emulator profile's catch-all does not. */
+static FEMU_TEST_NOINLINE void test_strict_storage4_ac_operation_labels(void) {
+  static const struct {
+    const char *method, *path, *want;
+  } k_cases[] = {
+      {"GET", "/" A4_BUCKET "/labels/o.txt", "storage.read"},
+      {"GET", "/" A4_BUCKET, "storage.request"},
+      {"PUT", "/" A4_BUCKET "/labels/p.txt", "storage.upload"},
+      {"DELETE", "/" A4_BUCKET "/labels/p.txt", "storage.request"},
+      {"POST", "/" A4_BUCKET, "storage.upload"},
+      {"POST", "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=media&name=u.txt", "storage.upload"},
+      {"POST", "/storage/v1/b/" A4_BUCKET "/o/labels%2Fo.txt/copyTo/b/" A4_BUCKET "/o/c.txt", "storage.upload"},
+      {"GET", "/storage/v1/b/" A4_BUCKET "/o/labels%2Fo.txt", "storage.read"},
+      {"PATCH", "/storage/v1/b/" A4_BUCKET "/o/labels%2Fo.txt", "storage.upload"},
+      {"DELETE", "/storage/v1/b/" A4_BUCKET "/o/labels%2Fo.txt", "storage.delete"},
+      {"GET", "/storage/v1/b/" A4_BUCKET "/o", "storage.list"},
+      {"GET", "/v0/b/" A4_BUCKET "/o", "storage.list"},
+      {"POST", "/v0/b/" A4_BUCKET "/o?name=f.txt", "storage.upload"},
+      {"GET", "/storage/v1/b/" A4_BUCKET, "storage.request"},
+  };
+  a4_env_t a;
+  a4_open(&a, "unenforced");
+  static a4_obs_t obs[64];
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    size_t before = a4_observations(&a, obs, 64U);
+    (void)a4_req(&a, k_cases[i].method, k_cases[i].path, A4_HDRS({"origin", "http://localhost:5173"}), NULL, "x");
+    size_t count = a4_observations(&a, obs, 64U);
+    CHECK(count == before + 1U);
+    if (strcmp(obs[count - 1U].operation, k_cases[i].want) != 0) {
+      fprintf(stderr, "a4: %s %s: %s, want %s\n", k_cases[i].method, k_cases[i].path, obs[count - 1U].operation,
+              k_cases[i].want);
+      CHECK(false);
+    }
+  }
+  a4_close(&a);
+  for (int strict = 1; strict >= 0; strict--) {
+    a4_open_with(&a, "enforced", "loopback", strict != 0);
+    (void)a4_req(&a, "POST", "/storage/v1/b?project=demo-app", A4_NONE, NULL, "{\"name\":\"made-bucket\"}");
+    CHECK(a4_app_check_required(&a) == (strict == 0));
+    (void)a4_req(&a, "DELETE", "/storage/v1/b/made-bucket", A4_NONE, NULL, "");
+    CHECK(a4_app_check_required(&a) == (strict == 0));
+    a4_close(&a);
+  }
+}
+
 /* The capability setter: an over-long capability is refused and leaves the previous one in place; clearing it
  * removes the credential. */
 static FEMU_TEST_NOINLINE void test_strict_storage4_ac_capability_setter(void) {
@@ -1667,6 +1716,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_capability_setter(void) {
   long_cap[256] = '\0';
   CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr(long_cap)));
   CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", A4_CAPABILITY_AUTH}), NULL, "") == 403U);
+  CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("x")));
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTp4"}), NULL, "") == 200U);
+  /* The owner credential sent twice is no credential (a repeated `Authorization` reads as empty). */
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS(A4_OWNER, A4_OWNER), NULL, "") == 403U);
+  CHECK(a4_req(&a, "GET", k_list, A4_HDRS(A4_OWNER), NULL, "") == 200U);
   CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("ab")));
   CHECK(a4_req(&a, "GET", k_list, A4_HDRS({"authorization", "Basic ZmlyZWVtdTphYg=="}), NULL, "") == 200U);
   CHECK(femu_appcheck_set_storage_capability(a.ac, femu_slice_from_cstr("abc")));

@@ -725,6 +725,12 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
         {"[::0:1]:80", true}, {"[::1]:", false}, {"[::1]:x", false}, {"[::ffff:127.0.0.1]", false},
         {"[1::]", false}, {"[::1::]", false}, {"[0:0:0:0:0:0:0:0:1]", false}, {"", false}, {"user@localhost", false},
         {"[::]", false}, {"[::00001]", false}, {"[0::1]", true}, {"[::1:]", false}, {"[:1]", false},
+        /* Mutation survivors: the octet bound, the IPv4 tail's position, the group count with and without `::`,
+         * the last group checked, a four-digit group. */
+        {"127.0.0.255", true}, {"127.0.0.256", false}, {"127.256.0.1", false},
+        {"[0:0:0:0:0:0:0.0.0.1]", true}, {"[0:0:0:0:0:0:0:0.0.0.1]", false}, {"[::0.0.0.1]", true},
+        {"[0::0:0:0:0:0:1]", true}, {"[0:0:0:0::0:0:0:1]", false}, {"[0:0:0:0:0:0:1:1]", false},
+        {"[::0001]", true}, {"[1:0:0:0:0:0:0:1]", false},
     };
     for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
       mac_req(&req, "GET", femu_slice_from_cstr("/storage/v1/b/b/o"));
