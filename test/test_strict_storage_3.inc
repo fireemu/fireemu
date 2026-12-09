@@ -30,7 +30,12 @@
   X(test_strict_storage3_listing_model)         \
   X(test_strict_storage3_bucket_shape)          \
   X(test_strict_storage3_bucket_lifecycle)      \
-  X(test_strict_storage3_copy_parse_error)
+  X(test_strict_storage3_copy_parse_error)      \
+  X(test_strict_storage3_bucket_names)          \
+  X(test_strict_storage3_cors_rules)            \
+  X(test_strict_storage3_cors_decisions)        \
+  X(test_strict_storage3_cors_route_edges)      \
+  X(test_strict_storage3_key_edges)
 
 #include "femu_storage_glob.h"
 
@@ -2027,4 +2032,517 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_copy_parse_error(void) {
   CHECK(s2_send_body(&s, S2_START, "POST", copy, text, 1U, "", 0U) == 200U);
   CHECK(s2_send_body(&s, S2_START, "POST", copy, NULL, 0U, "", 0U) == 200U);
   s2_close(&s);
+}
+
+/* --- femu_storage_config.c at its boundaries (mutation survivors of the first run) --- */
+
+static const char k_s3_len_min[] = "a bucket name has at least 3 characters";
+static const char k_s3_len_max[] = "a bucket name has at most 222 characters";
+static const char k_s3_alphabet[] = "a bucket name uses lowercase letters, digits, '-', '_' and '.' only";
+static const char k_s3_ends[] = "a bucket name starts and ends with a letter or a digit";
+static const char k_s3_component[] = "each dot-separated component of a bucket name has 1 to 63 characters";
+static const char k_s3_goog[] = "a bucket name does not start with 'goog' or contain 'google'";
+static const char k_s3_ip[] = "a bucket name is not shaped like an IP address";
+
+/* `n` copies of `ch`, then `tail`, in a static buffer per slot. */
+static const char *s3_repeat(unsigned slot, char ch, size_t n, const char *tail) {
+  static char bufs[4][300];
+  char *b = bufs[slot];
+  memset(b, ch, n);
+  snprintf(b + n, sizeof(bufs[0]) - n, "%s", tail);
+  return b;
+}
+
+/* `bucket_name_violation` (reference `name.rs`) at each boundary of its alphabet, lengths, components and shapes. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_names(void) {
+  char len222[260], len223[260];
+  /* 63 + 1 + 63 + 1 + 63 + 1 + 30 = 222 characters, every component within 63. */
+  snprintf(len222, sizeof(len222), "%s.%s.%s.%s", s3_repeat(0, 'a', 63U, ""), s3_repeat(1, 'b', 63U, ""),
+           s3_repeat(2, 'c', 63U, ""), s3_repeat(3, 'd', 30U, ""));
+  snprintf(len223, sizeof(len223), "%se", len222);
+  const struct {
+    const char *name;
+    const char *want; /* NULL: a valid name */
+  } k_cases[] = {
+      {"ab", k_s3_len_min},
+      {"abc", NULL},
+      {len222, NULL},
+      {len223, k_s3_len_max},
+      {s3_repeat(0, 'a', 63U, ""), NULL},
+      {s3_repeat(1, 'a', 64U, ""), k_s3_component},
+      {s3_repeat(2, 'a', 64U, ".b"), k_s3_component},
+      {"a..b", k_s3_component},
+      /* The alphabet, in the middle: each edge of each range, and the byte beside it. */
+      {"a0b", NULL},
+      {"a9b", NULL},
+      {"aab", NULL},
+      {"azb", NULL},
+      {"a-b", NULL},
+      {"a_b", NULL},
+      {"a/b", k_s3_alphabet},
+      {"a:b", k_s3_alphabet},
+      {"a`b", k_s3_alphabet},
+      {"a{b", k_s3_alphabet},
+      {"aAb", k_s3_alphabet},
+      {"a b", k_s3_alphabet},
+      /* The last byte is checked against the alphabet before the ends are. */
+      {"abC", k_s3_alphabet},
+      {"ab/", k_s3_alphabet},
+      /* The first and the last: a letter or a digit, each edge. */
+      {"0ab", NULL},
+      {"9ab", NULL},
+      {"zab", NULL},
+      {"ab0", NULL},
+      {"ab9", NULL},
+      {"aba", NULL},
+      {"abz", NULL},
+      {"-ab", k_s3_ends},
+      {"_ab", k_s3_ends},
+      {".ab", k_s3_ends},
+      {"ab-", k_s3_ends},
+      {"ab_", k_s3_ends},
+      {"ab.", k_s3_ends},
+      /* `goog` at the start (exactly four characters too) and `google` anywhere (at the very end too). */
+      {"goog", k_s3_goog},
+      {"googx", k_s3_goog},
+      {"agoogle", k_s3_goog},
+      {"agoogl", NULL},
+      {"gooa", NULL},
+      /* An IP address: four parts of decimal digits up to 255, each digit's edge. */
+      {"1.2.3.4", k_s3_ip},
+      {"1.2.3.0", k_s3_ip},
+      {"1.2.3.9", k_s3_ip},
+      {"0.9.90.255", k_s3_ip},
+      {"1.2.3.256", NULL},
+      {"1.2.3", NULL},
+      {"1.2.3.4.5", NULL},
+      {"1.2.3.4a", NULL},
+      {"1.2.3a.4", NULL},
+      {"a.b.c.d", NULL},
+      {"1.2.3.-4", NULL},
+      {"1.2.3._4", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const char *got = femu_storage_bucket_name_violation(femu_slice_from_cstr(k_cases[i].name));
+    bool ok = k_cases[i].want == NULL ? got == NULL : got != NULL && strcmp(got, k_cases[i].want) == 0;
+    if (!ok) fprintf(stderr, "bucket name %s: %s\n", k_cases[i].name, got != NULL ? got : "(valid)");
+    CHECK(ok);
+  }
+}
+
+/* `storage.cors` for one bucket from `json`; `false` (with the message in `err`) when refused. */
+static bool s3_cors(femu_storage_settings_t *s, const char *json, char *err, size_t cap) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_slice_from_cstr(json), &arena, &root) == FEMU_JSON_OK);
+  err[0] = '\0';
+  bool ok = femu_storage_settings_set_cors(s, femu_slice_from_cstr("bk"), &root, err, cap);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+/* The CORS rule parser at each edge of the origin, method and header alphabets, the age range and the quoting of an
+ * unknown key (reference `storage_cors.rs` `parse_rule`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_rules(void) {
+  static const struct {
+    const char *json;
+    const char *want; /* NULL: accepted */
+  } k_cases[] = {
+      /* Origins: printable ASCII from `!` to `~`, without `\`. */
+      {"[{\"origin\":[\"!\"]}]", NULL},
+      {"[{\"origin\":[\"~\"]}]", NULL},
+      {"[{\"origin\":[\"a\\\"b\"]}]", NULL},
+      {"[{\"origin\":[\"a b\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"ab \"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\u001fb\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\u007fb\"]}]", "[0]: origin holds an entry that is not valid"},
+      {"[{\"origin\":[\"a\\\\b\"]}]", "[0]: origin holds an entry that is not valid"},
+      /* Methods: `A` to `Z` and `-`. */
+      {"[{\"method\":[\"AZ-\"]}]", NULL},
+      {"[{\"method\":[\"A@\"]}]", "[0]: method holds an entry that is not valid"},
+      {"[{\"method\":[\"A[\"]}]", "[0]: method holds an entry that is not valid"},
+      {"[{\"method\":[\"GEt\"]}]", "[0]: method holds an entry that is not valid"},
+      /* Header names: an HTTP token. */
+      {"[{\"responseHeader\":[\"azAZ09!#$%&'*+-.^_`|~\"]}]", NULL},
+      {"[{\"responseHeader\":[\"a@\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a[\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a{\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a/\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a:\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      {"[{\"responseHeader\":[\"a\\u0000\"]}]", "[0]: responseHeader holds an entry that is not valid"},
+      /* The age: a whole number from 0 to 2^32 - 1. */
+      {"[{\"maxAgeSeconds\":0}]", NULL},
+      {"[{\"maxAgeSeconds\":4294967295}]", NULL},
+      {"[{\"maxAgeSeconds\":-1}]", "[0]: maxAgeSeconds must be a non-negative whole number"},
+      {"[{\"maxAgeSeconds\":4294967296}]", "[0]: maxAgeSeconds must be a non-negative whole number"},
+      /* An unknown key is quoted as Rust's `{:?}` does: control characters escaped, a space and `!` kept. */
+      {"[{\"a\\u001f b!\":1}]",
+       "[0]: has an unknown key \"a\\u{1f} b!\" (expected origin, method, responseHeader, maxAgeSeconds)"},
+      {"[{\"\\u007f\\u0001\\\"\\\\\\t\\n\\r\\u0000\":1}]",
+       "[0]: has an unknown key \"\\u{7f}\\u{1}\\\"\\\\\\t\\n\\r\\0\" (expected origin, method, responseHeader, "
+       "maxAgeSeconds)"},
+  };
+  char err[512];
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_storage_settings_t *s = femu_storage_settings_new();
+    CHECK(s != NULL);
+    bool ok = s3_cors(s, k_cases[i].json, err, sizeof(err));
+    bool want = k_cases[i].want == NULL ? ok : !ok && strcmp(err, k_cases[i].want) == 0;
+    if (!want) fprintf(stderr, "cors %s: %s\n", k_cases[i].json, ok ? "(accepted)" : err);
+    CHECK(want);
+    femu_storage_settings_free(s);
+  }
+  /* The ages kept. */
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL && s3_cors(s, "[{\"maxAgeSeconds\":4294967295},{\"maxAgeSeconds\":0},{}]", err, sizeof(err)));
+  const femu_storage_bucket_cors_t *c = femu_storage_settings_cors(s, femu_slice_from_cstr("bk"));
+  CHECK(c != NULL && c->rule_count == 3U && c->rules[0].max_age_seconds == 4294967295U);
+  CHECK(c->rules[1].max_age_seconds == 0U && c->rules[2].max_age_seconds == 3600U);
+  femu_storage_settings_free(s);
+  /* A long unknown key is cut inside its quotes: 157 of its characters fit the 160-byte buffer. */
+  char json[400], want[400];
+  snprintf(json, sizeof(json), "[{\"%s\":1}]", s3_repeat(0, 'x', 200U, ""));
+  snprintf(want, sizeof(want), "[0]: has an unknown key \"%s\" (expected origin, method, responseHeader, maxAgeSeconds)",
+           s3_repeat(1, 'x', 157U, ""));
+  s = femu_storage_settings_new();
+  CHECK(s != NULL && !s3_cors(s, json, err, sizeof(err)));
+  if (strcmp(err, want) != 0) fprintf(stderr, "long key: %s\n", err);
+  CHECK(strcmp(err, want) == 0);
+  femu_storage_settings_free(s);
+}
+
+static const char *s3_cors_header(const femu_storage_cors_headers_t *h, const char *name) {
+  static char value[256];
+  for (size_t i = 0U; i < h->count; i++) {
+    if (femu_slice_eq(h->name[i], femu_slice_from_cstr(name))) {
+      snprintf(value, sizeof(value), "%.*s", (int)h->value[i].len, (const char *)h->value[i].ptr);
+      return value;
+    }
+  }
+  return NULL;
+}
+
+static bool s3_cors_header_is(const femu_storage_cors_headers_t *h, const char *name, const char *want) {
+  const char *got = s3_cors_header(h, name);
+  if (got == NULL || strcmp(got, want) != 0) fprintf(stderr, "%s: %s, want %s\n", name, got ? got : "(none)", want);
+  return got != NULL && strcmp(got, want) == 0;
+}
+
+/* The CORS decisions (reference `BucketCors::actual`, `BucketCors::preflight`): header names compare without case at
+ * each edge of `A`-`Z`, every name of a rule is looked at, lists join with commas, and the answer keeps all its
+ * headers. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_decisions(void) {
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  char err[256];
+  CHECK(s != NULL && s3_cors(s,
+                             "[{\"origin\":[\"https://a.test\"],\"method\":[\"GET\",\"PUT\"],"
+                             "\"responseHeader\":[\"x-AZ\",\"az\",\"q\",\"`\",\"ab\"],\"maxAgeSeconds\":7},"
+                             "{\"origin\":[\"https://b.test\"],\"method\":[\"GET\"]},"
+                             "{\"origin\":[\"https://c.test\"],\"method\":[\"GET\"],\"responseHeader\":[\"a\",\"b\"]},"
+                             "{\"origin\":[\"*\"],\"method\":[\"*\"],\"responseHeader\":[\"*\"]}]",
+                             err, sizeof(err)));
+  const femu_storage_bucket_cors_t *c = femu_storage_settings_cors(s, femu_slice_from_cstr("bk"));
+  CHECK(c != NULL && femu_storage_settings_cors(s, femu_slice_from_cstr("other")) == NULL);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_storage_cors_headers_t h;
+  femu_slice_t a = femu_slice_from_cstr("https://a.test");
+  femu_slice_t get = femu_slice_from_cstr("GET");
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  /* Each case of `A`-`Z`, on the rule's side and on the request's; the last character counts. */
+  static const struct {
+    const char *request;
+    const char *allowed; /* NULL: the first rule refuses (the wildcard rule then answers) */
+  } k_names[] = {
+      {"X-az", "x-AZ"},
+      {"x-AZ", "x-AZ"},
+      {"AZ", "az"},
+      {"Az, aZ", "az"},
+      {"x-ay", NULL},
+      {"aY", NULL},
+      {"@", NULL},
+      {"Q", "q"},
+      {"AB", "ab"},
+      {"ac", NULL},
+      {"q, ,ab", "q,ab"},
+      {"\tq ,\r\nab\x0b,\x0c", "q,ab"},
+      {"x-az,q,`,ab", "x-AZ,q,`,ab"},
+  };
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    CHECK(femu_storage_cors_preflight(c, a, get, true, femu_slice_from_cstr(k_names[i].request), &arena, &h));
+    if (k_names[i].allowed != NULL) {
+      CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://a.test"));
+      CHECK(s3_cors_header_is(&h, "access-control-allow-headers", k_names[i].allowed));
+      CHECK(s3_cors_header_is(&h, "access-control-allow-methods", "GET,PUT"));
+      CHECK(s3_cors_header_is(&h, "access-control-max-age", "7"));
+      CHECK(s3_cors_header_is(&h, "vary", "Origin") && h.count == 5U);
+    } else {
+      CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "*") && s3_cors_header(&h, "vary") == NULL);
+      CHECK(s3_cors_header_is(&h, "access-control-allow-headers", k_names[i].request));
+    }
+  }
+  /* The wildcard rule echoes one requested header, and answers a preflight that requests none. */
+  femu_slice_t z = femu_slice_from_cstr("https://z.test");
+  CHECK(femu_storage_cors_preflight(c, z, get, true, femu_slice_from_cstr("x-one"), &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "x-one") && h.count == 4U);
+  CHECK(femu_storage_cors_preflight(c, z, get, false, none, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "") && s3_cors_header_is(&h, "access-control-max-age", "3600"));
+  CHECK(femu_storage_cors_preflight(c, a, get, false, none, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "") && h.count == 5U);
+  /* The last name of a rule is looked at too, and an actual answer joins the names with commas. */
+  femu_slice_t cc = femu_slice_from_cstr("https://c.test");
+  CHECK(femu_storage_cors_preflight(c, cc, get, true, femu_slice_from_cstr("b"), &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://c.test"));
+  CHECK(s3_cors_header_is(&h, "access-control-allow-headers", "b"));
+  CHECK(femu_storage_cors_actual(c, cc, get, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-expose-headers", "a,b") && h.count == 3U);
+  /* A rule without response headers exposes none. */
+  femu_slice_t b = femu_slice_from_cstr("https://b.test");
+  CHECK(femu_storage_cors_actual(c, b, get, &arena, &h));
+  CHECK(h.count == 2U && s3_cors_header(&h, "access-control-expose-headers") == NULL);
+  CHECK(s3_cors_header_is(&h, "access-control-allow-origin", "https://b.test"));
+  CHECK(femu_storage_cors_actual(c, a, get, &arena, &h));
+  CHECK(s3_cors_header_is(&h, "access-control-expose-headers", "x-AZ,az,q,`,ab"));
+  /* No rule: nothing at all. */
+  CHECK(!femu_storage_cors_actual(NULL, a, get, &arena, &h) && h.count == 0U);
+  CHECK(!femu_storage_cors_preflight(NULL, a, get, false, none, &arena, &h) && h.count == 0U);
+  femu_arena_destroy(&arena);
+  femu_storage_settings_free(s);
+}
+
+/* The router's view of a path (reference `storage.rs` `route`, `decode_segment`, `fallthrough`, `cors_bucket`): each
+ * edge of the percent escapes' hex digits, UTF-8 of one byte, the fifth method of a list, the last character of a later
+ * segment, and paths that name no bucket for any method. */
+static FEMU_TEST_NOINLINE void test_strict_storage3_cors_route_edges(void) {
+  static const struct {
+    const char *method, *path;
+    bool json_api_endpoint, has_bucket;
+    const char *bucket;
+    bool firebase, json_api_route;
+  } k_cases[] = {
+      {"GET", "/v0/b/%30%39%3a%3f%3A%3F%0a%7f/o", false, true, "09:?:?\n\x7f", true, false},
+      {"GET", "/v0/b/%c2%a0%C2%A0%f0%9f%98%80%F0%9F%98%80%ef%bf%bd/o", false, true,
+       "\xc2\xa0\xc2\xa0\xf0\x9f\x98\x80\xf0\x9f\x98\x80\xef\xbf\xbd", true, false},
+      {"GET", "/v0/b/a%41/o", false, true, "aA", true, false},
+      {"GET", "/v0/b/%3g/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3G/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3:/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3`/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%3@/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%g3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%G3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%ff/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/%c3/o", false, false, NULL, false, false},
+      {"GET", "/v0/b/a%4/o", false, false, NULL, false, false},
+      {"DELETE", "/v0/b/bk/o/obj", false, true, "bk", true, false},
+      {"PATCH", "/v0/b/bk/o/obj", false, true, "bk", true, false},
+      {"DELETE", "/v0/b/bk/o", false, false, NULL, false, false},
+      /* The XML-style route: every later segment decodes, the last character of the last one included. */
+      {"GET", "/bk/a%41", false, true, "bk", false, false},
+      {"GET", "/bk/a/b%41", false, true, "bk", false, false},
+      {"GET", "/bk/a%4", false, false, NULL, false, false},
+      {"GET", "/bk/a%ff/b", false, false, NULL, false, false},
+      /* A JSON-API path that is no route, and an OPTIONS naming no bucket for any method. */
+      {"GET", "/storage/v1/zzz", false, true, "storage", false, false},
+      {"OPTIONS", "/", false, false, NULL, false, false},
+      {"OPTIONS", "/v0", false, true, "v0", false, false},
+      {"OPTIONS", "/storage/v1/zzz", false, true, "storage", false, false},
+      {"OPTIONS", "/storage/v1/b/bk/o/x", true, true, "bk", false, true},
+      {"GET", "/storage/v1/b/", true, true, "storage", false, false},
+      {"GET", "//storage/v1/b//", true, true, "storage", false, false},
+      {"GET", "/storage/v1/b/bk", true, true, "bk", false, true},
+      {"PATCH", "/b/bk", true, true, "bk", false, true},
+  };
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_storage_cors_route_t r;
+    CHECK(femu_storage_cors_route(femu_slice_from_cstr(k_cases[i].method), femu_slice_from_cstr(k_cases[i].path),
+                                  &arena, &r));
+    bool ok = r.json_api_endpoint == k_cases[i].json_api_endpoint && r.has_bucket == k_cases[i].has_bucket &&
+              (!r.has_bucket || (femu_slice_eq(r.bucket, femu_slice_from_cstr(k_cases[i].bucket)) &&
+                                 r.firebase == k_cases[i].firebase && r.json_api_route == k_cases[i].json_api_route));
+    if (!ok) {
+      fprintf(stderr, "cors route %s %s: json %d bucket %d fb %d jr %d\n", k_cases[i].method, k_cases[i].path,
+              r.json_api_endpoint, r.has_bucket, r.firebase, r.json_api_route);
+    }
+    CHECK(ok);
+  }
+  femu_arena_destroy(&arena);
+}
+
+/* `INTEGER` of `content` (a leading zero octet added when `sign` is set) at `out`; the size written. */
+static size_t s3_der_int(uint8_t *out, const uint8_t *content, size_t len, bool sign) {
+  uint8_t tmp[300];
+  size_t n = 0U;
+  if (sign) tmp[n++] = 0U;
+  memcpy(tmp + n, content, len);
+  return s2_der(out, 0x02U, tmp, n + len);
+}
+
+/* One key file from raw DER `der` under `label`, with the given newline; its registration's message ("" when it
+ * registers). */
+static const char *s3_key_from_der(const uint8_t *der, size_t len, const char *label, const char *newline) {
+  static char pem[2048], err[256];
+  s2_pem(femu_slice_from_bytes(der, len), label, newline, pem, sizeof(pem));
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL);
+  bool ok = s2_add_key(s, pem, strlen(pem), err, sizeof(err));
+  if (ok) err[0] = '\0';
+  femu_storage_settings_free(s);
+  return err;
+}
+
+static const char *s3_key_text(const char *text) {
+  static char err[256];
+  femu_storage_settings_t *s = femu_storage_settings_new();
+  CHECK(s != NULL);
+  bool ok = s2_add_key(s, text, strlen(text), err, sizeof(err));
+  if (ok) err[0] = '\0';
+  femu_storage_settings_free(s);
+  return err;
+}
+
+static bool s3_str_eq(const char *got, const char *want) {
+  if (strcmp(got, want) != 0) fprintf(stderr, "got \"%s\", want \"%s\"\n", got, want);
+  return strcmp(got, want) == 0;
+}
+
+/* The key reader at the edges of DER lengths, INTEGER magnitudes, the PEM framing, the JWK's base64url alphabet and a
+ * service account's email (reference `storage_signature.rs` `SignerKeys`, main.rs `load_signer_keys`). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_key_edges(void) {
+  static const char k_not_a_key[] =
+      "a signing key file is not an RSA public or private key in PEM form, a service-account JSON or an RSA JWK";
+  static const char k_bad_json[] = "a signing key JSON is neither a service account nor an RSA JWK";
+  static const char k_short[] = "a signing key is shorter than 2048 bits";
+  static const char k_unsupported[] =
+      "a signing key is not a 2048-bit RSA key with exponent 65537, the only kind femu_cli verifies";
+  s2_make_keys();
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&g_s2_key, n_be);
+  static const uint8_t k_e[] = {0x01U, 0x00U, 0x01U};
+  uint8_t inner[800], der[820];
+  size_t at, total;
+
+  /* `RSA PUBLIC KEY` with the outer length in two, three and four octets. */
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  at += s3_der_int(inner + at, k_e, sizeof(k_e), false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), ""));
+  uint8_t long3[830];
+  long3[0] = 0x30U;
+  long3[1] = 0x83U;
+  long3[2] = 0x00U;
+  long3[3] = (uint8_t)(at >> 8U);
+  long3[4] = (uint8_t)at;
+  memcpy(long3 + 5, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(long3, at + 5U, "RSA PUBLIC KEY", "\n"), ""));
+  uint8_t long4[830];
+  long4[0] = 0x30U;
+  long4[1] = 0x84U;
+  long4[2] = 0x00U;
+  long4[3] = 0x00U;
+  long4[4] = (uint8_t)(at >> 8U);
+  long4[5] = (uint8_t)at;
+  memcpy(long4 + 6, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(long4, at + 6U, "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  /* The same `RSA PRIVATE KEY` (version, n, e), and a PEM whose Base64 runs up to the END line. */
+  uint8_t priv_inner[800], priv[820];
+  static const uint8_t k_version[] = {0x02U, 0x01U, 0x00U};
+  memcpy(priv_inner, k_version, sizeof(k_version));
+  memcpy(priv_inner + sizeof(k_version), inner, at);
+  size_t priv_len = s2_der(priv, 0x30U, priv_inner, sizeof(k_version) + at);
+  CHECK(s3_str_eq(s3_key_from_der(priv, priv_len, "RSA PRIVATE KEY", "\n"), ""));
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", ""), ""));
+
+  /* An exponent of 127 octets (short-form length 0x7F) is read, and is not 65537; a length octet of 0x80 (the
+   * indefinite form) is not DER. */
+  uint8_t big_e[128];
+  memset(big_e, 0, sizeof(big_e));
+  big_e[0] = 0x01U;
+  big_e[126] = 0x01U;
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  at += s3_der_int(inner + at, big_e, 127U, false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_unsupported));
+  at = s3_der_int(inner, n_be, sizeof(n_be), true);
+  inner[at++] = 0x02U;
+  inner[at++] = 0x80U;
+  memcpy(inner + at, big_e, 128U);
+  at += 128U;
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_not_a_key));
+
+  /* A zero modulus, in one octet or two, is not a key; one bit short is short. */
+  static const uint8_t k_zero1[] = {0x30U, 0x06U, 0x02U, 0x01U, 0x00U, 0x02U, 0x01U, 0x03U};
+  static const uint8_t k_zero2[] = {0x30U, 0x07U, 0x02U, 0x02U, 0x00U, 0x00U, 0x02U, 0x01U, 0x03U};
+  CHECK(s3_str_eq(s3_key_from_der(k_zero1, sizeof(k_zero1), "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  CHECK(s3_str_eq(s3_key_from_der(k_zero2, sizeof(k_zero2), "RSA PUBLIC KEY", "\n"), k_not_a_key));
+  uint8_t n2047[FEMU_RSA2048_BYTES];
+  memcpy(n2047, n_be, sizeof(n2047));
+  n2047[0] = 0x40U;
+  at = s3_der_int(inner, n2047, sizeof(n2047), false);
+  at += s3_der_int(inner + at, k_e, sizeof(k_e), false);
+  total = s2_der(der, 0x30U, inner, at);
+  CHECK(s3_str_eq(s3_key_from_der(der, total, "RSA PUBLIC KEY", "\n"), k_short));
+
+  /* JWKs: padding dropped, leading zero octets of the modulus dropped, an all-zero modulus refused, and each byte beside
+   * the base64url alphabet's ranges refused. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  uint8_t padded_n[1U + FEMU_RSA2048_BYTES];
+  padded_n[0] = 0U;
+  memcpy(padded_n + 1, n_be, sizeof(n_be));
+  femu_slice_t n64, n64z;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), &arena, &n64) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(padded_n, sizeof(padded_n)), &arena, &n64z) == FEMU_CRYPTO_OK);
+  static char jwk[1024];
+  static const struct {
+    bool zero_n;
+    const char *e;
+    const char *want;
+  } k_jwks[] = {
+      {false, "AQAB", ""},       {false, "AQAB=", ""},          {true, "AQAB", ""},
+      {false, "AAEAAQ", ""},     {false, "AQA@", k_bad_json},   {false, "AQA[", k_bad_json},
+      {false, "AQA`", k_bad_json}, {false, "AQA{", k_bad_json}, {false, "AQA/", k_bad_json},
+      {false, "AQA:", k_bad_json}, {false, "AQAZ", k_unsupported}, {false, "AQAz", k_unsupported},
+      {false, "AQA9", k_unsupported},
+  };
+  for (size_t i = 0U; i < sizeof(k_jwks) / sizeof(k_jwks[0]); i++) {
+    femu_slice_t n = k_jwks[i].zero_n ? n64z : n64;
+    snprintf(jwk, sizeof(jwk), "{\"kty\":\"RSA\",\"n\":\"%.*s\",\"e\":\"%s\"}", (int)n.len, (const char *)n.ptr,
+             k_jwks[i].e);
+    if (strcmp(s3_key_text(jwk), k_jwks[i].want) != 0) fprintf(stderr, "jwk e=%s\n", k_jwks[i].e);
+    CHECK(s3_str_eq(s3_key_text(jwk), k_jwks[i].want));
+  }
+  CHECK(s3_str_eq(s3_key_text("{\"kty\":\"RSA\",\"n\":\"AA\",\"e\":\"AQAB\"}"), k_bad_json));
+  CHECK(s3_str_eq(s3_key_text("{\"kty\":\"RSA\",\"n\":\"AAAA\",\"e\":\"AQAB\"}"), k_bad_json));
+  /* One byte that is not UTF-8, and a lone `{`. */
+  CHECK(s3_str_eq(s3_key_text("\xff"), "a signing key file is not UTF-8 text"));
+  CHECK(s3_str_eq(s3_key_text("{"), k_bad_json));
+  CHECK(s3_str_eq(s3_key_text(" \t{ "), k_bad_json));
+
+  /* A service account's email: 1 to 256 characters without `/`, CR or LF, or the key registers without it. */
+  static char account[4096];
+  char email[300];
+  static const struct {
+    size_t len;
+    const char *tail;
+    bool kept;
+  } k_emails[] = {{0U, "", false},    {0U, "a", true},    {255U, "a", true}, {256U, "a", false},
+                  {0U, "ab/", false}, {0U, "/ab", false}, {0U, "a/b", false}, {0U, "ab\\r", false},
+                  {0U, "ab\\n", false}};
+  for (size_t i = 0U; i < sizeof(k_emails) / sizeof(k_emails[0]); i++) {
+    snprintf(email, sizeof(email), "%s", s3_repeat(0, 'e', k_emails[i].len, k_emails[i].tail));
+    s2_service_account(&g_s2_key, email, account, sizeof(account));
+    femu_storage_settings_t *s = femu_storage_settings_new();
+    char err[256];
+    CHECK(s != NULL && s2_add_key(s, account, strlen(account), err, sizeof(err)));
+    if (s->keys[0].has_email != k_emails[i].kept) fprintf(stderr, "email %s\n", email);
+    CHECK(s->key_count == 1U && s->keys[0].has_email == k_emails[i].kept);
+    if (k_emails[i].kept) CHECK(s->keys[0].email_len == strlen(email) && strcmp(s->keys[0].email, email) == 0);
+    femu_storage_settings_free(s);
+  }
+  femu_arena_destroy(&arena);
 }
