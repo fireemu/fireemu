@@ -25,5 +25,6 @@ exclude = "native/services/generated/*"
 exclude = "native/functions/generated/*"
 deterministic = true
 timeout_as_killed = true
-jobs = 4
+# テストは待ちが大半でCPUをほとんど使わない（同時32本でも失敗なし、2026-12-09）。ビルドの分を残して16にする。
+jobs = 16
 profile = "targeted"

@@ -17334,10 +17334,21 @@ static FEMU_TEST_NOINLINE void test_m7_functions_port_reference_routing_cors_tim
   pid_at = strstr((const char *)resp, "\"pid\":");
   CHECK(pid_at != NULL && strtol(pid_at + 6, NULL, 10) == worker_pid);
 
-  /* The worker (with the handler still pending in it) does not outlive the server. */
+  /* The worker (with the handler still pending in it) does not outlive the server. The reported pid is the
+   * Node process itself, which a launcher shim (Volta's `node`) may have started as its own child: destroy
+   * reaps the direct child and SIGKILLs the whole process group, and the system reaps the orphaned grandchild
+   * a moment later (under load, after destroy returns). Wait up to 2 s for it to be gone. */
   femu_server_destroy(&srv);
   if (worker_pid > 1L) {
-    CHECK(kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH);
+    bool worker_gone = false;
+    for (int w = 0; w < 400 && !worker_gone; w++) {
+      worker_gone = kill((pid_t)worker_pid, 0) != 0 && errno == ESRCH;
+      if (!worker_gone) {
+        struct timespec ts = {0, 5000000L};
+        nanosleep(&ts, NULL);
+      }
+    }
+    CHECK(worker_gone);
   }
   char p[384];
   snprintf(p, sizeof(p), "%s/package.json", fn_dir); (void)unlink(p);
