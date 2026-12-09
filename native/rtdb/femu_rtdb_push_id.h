@@ -32,12 +32,16 @@ typedef struct {
  * (all digits are then 0). */
 bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len)
   _requires(digits._length == len)
-  _ensures(digits._length == len);
+  _requires(_forall(size_t k, k < len ==> digits[k] < 64))
+  _ensures(digits._length == len)
+  _ensures(_forall(size_t k, k < len ==> digits[k] < 64))
+  _ensures(!return ==> _forall(size_t k, k < len ==> digits[k] == 0));
 
 /* The 8 alphabet indices of `time`, most significant first (`time` modulo 2^48). */
 void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t out_len)
   _requires(out._length == out_len && out_len == 8)
-  _ensures(out._length == out_len);
+  _ensures(out._length == out_len)
+  _ensures(_forall(size_t k, k < 8 ==> out[k] < 64));
 
 /* --- Generator API --- */
 

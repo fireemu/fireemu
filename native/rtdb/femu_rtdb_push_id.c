@@ -4,11 +4,16 @@
 
 bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len)
   _requires(digits._length == len)
+  _requires(_forall(size_t k, k < len ==> digits[k] < 64))
   _ensures(digits._length == len)
+  _ensures(_forall(size_t k, k < len ==> digits[k] < 64))
+  _ensures(!return ==> _forall(size_t k, k < len ==> digits[k] == 0))
 {
   size_t i = len;
   while (i > 0U)
     _invariant(i <= len && digits._length == len)
+    _invariant(_forall(size_t k, k < len ==> digits[k] < 64))
+    _invariant(_forall(size_t k, (k >= i && k < len) ==> digits[k] == 0))
   {
     i = i - 1U;
     if (digits[i] >= 63U) {
@@ -24,11 +29,13 @@ bool femu_rtdb_push_id_increment_random(_array uint8_t *digits, size_t len)
 void femu_rtdb_push_id_stamp_digits(uint64_t time, _array uint8_t *out, size_t out_len)
   _requires(out._length == out_len && out_len == 8)
   _ensures(out._length == out_len)
+  _ensures(_forall(size_t k, k < 8 ==> out[k] < 64))
 {
   uint64_t rest = time;
   size_t i = out_len;
   while (i > 0U)
     _invariant(i <= 8 && out._length == out_len && out_len == 8)
+    _invariant(_forall(size_t k, (k >= i && k < 8) ==> out[k] < 64))
   {
     i = i - 1U;
     out[i] = (uint8_t)(rest % 64U);

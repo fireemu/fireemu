@@ -5,9 +5,8 @@
 /* --- C-with-PAL verified kernels --- */
 
 bool femu_rtdb_key_byte_forbidden(uint8_t b)
+  _ensures(return == FEMU_RTDB_KEY_FORBIDDEN_SPEC(b))
   _ensures(b >= 128 ==> !return)
-  _ensures(b < 32 ==> return)
-  _ensures(b == 127 ==> return)
 {
   /* '.' 46, '$' 36, '#' 35, '[' 91, ']' 93, '/' 47, and the ASCII control characters. */
   return b < 32U || b == 127U || b == 46U || b == 36U || b == 35U || b == 91U || b == 93U || b == 47U;
@@ -16,10 +15,13 @@ bool femu_rtdb_key_byte_forbidden(uint8_t b)
 size_t femu_rtdb_key_find_forbidden(_array const uint8_t *key, size_t len)
   _requires(key._length == len)
   _ensures(return <= len)
+  _ensures(return < len ==> FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[return]))
+  _ensures(_forall(size_t k, k < return ==> !FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[k])))
 {
   size_t at = 0U;
   while (at < len)
     _invariant(at <= len)
+    _invariant(_forall(size_t k, k < at ==> !FEMU_RTDB_KEY_FORBIDDEN_SPEC(key[k])))
   {
     if (femu_rtdb_key_byte_forbidden(key[at])) {
       return at;
@@ -33,7 +35,11 @@ bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t
   _requires(key._length == len)
   _ensures(return ==> len >= 1)
   _ensures(return ==> *out_value >= -9999999999 && *out_value <= 9999999999)
+  _ensures(return ==> _forall(size_t k, (k < len && !(k == 0 && key[0] == 45)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
+  _ensures(return && key[0] == 45 ==> len >= 2)
+  _ensures(return && *out_value < 0 ==> key[0] == 45)
 {
+  *out_value = 0;
   size_t at = 0U;
   bool negative = false;
   if (len > 0U && key[0U] == 45U) {
@@ -46,7 +52,8 @@ bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t
   }
   /* Leading zeros are free. */
   while (at < len && key[at] == 48U)
-    _invariant(at <= len)
+    _invariant(at <= len && (negative ==> (len >= 2 && key[0] == 45 && at >= 1)) && (!negative ==> key[0] != 45))
+    _invariant(_forall(size_t k, (k < at && !(k == 0 && negative)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
   {
     at = at + 1U;
   }
@@ -55,6 +62,8 @@ bool femu_rtdb_key_int_value(_array const uint8_t *key, size_t len, _out int64_t
   int64_t value = 0;
   while (at < len)
     _invariant(at <= len && value >= 0 && value <= 9999999999)
+    _invariant((negative ==> (len >= 2 && key[0] == 45 && at >= 1)) && (!negative ==> key[0] != 45))
+    _invariant(_forall(size_t k, (k < at && !(k == 0 && negative)) ==> FEMU_RTDB_DIGIT_SPEC(key[k])))
   {
     uint8_t c = key[at];
     if (c < 48U || c > 57U || value > 999999999) {
