@@ -26,8 +26,8 @@
  * `out_of_memory` set (the reference aborts instead). Expiry that a failed call already applied stays applied: it
  * depends only on the clock and the next call would apply it anyway.
  *
- * Not here: the forwarding of dead-lettered messages to their topic and its IAM check (PS-5), snapshots capturing
- * publications and seek (PS-6). */
+ * Not here: the forwarding of dead-lettered messages to their topic and its IAM check (femu_ps_dead_letter.h),
+ * snapshots capturing publications and seek (PS-6). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -202,6 +202,15 @@ void femu_ps_sub_modify_ack_deadline(femu_ps_sub_state_t *state, const femu_ps_s
                                      femu_slice_t ack_id, uint32_t seconds, femu_ps_times_t times);
 /* `complete_forward` (subscription.rs:1054): acknowledges the pending transfer of `message_id`. */
 bool femu_ps_sub_complete_forward(femu_ps_sub_state_t *state, femu_slice_t message_id);
+/* `forwarding_attempt` (subscription.rs:1066): the delivery attempts of the pending transfer of this exact record
+ * (compared by identity, not by id). False when the subscription holds no such transfer. */
+bool femu_ps_sub_forwarding_attempt(const femu_ps_sub_state_t *state, const femu_ps_stored_t *message,
+                                    uint32_t *attempt);
+/* `resume_forward` (subscription.rs:1076): the pending transfer of this exact record becomes deliverable at once. */
+void femu_ps_sub_resume_forward(femu_ps_sub_state_t *state, const femu_ps_stored_t *message, femu_ps_times_t times);
+/* `pending_forwards` (subscription.rs:1093): writes up to `max` records of pending transfers, in log order (borrowed),
+ * and returns how many there are in all. */
+size_t femu_ps_sub_pending_forwards(const femu_ps_sub_state_t *state, femu_ps_stored_t **out, size_t max);
 /* `convert_to_lease_clock` (subscription.rs:482): rewrites every retry time and lease deadline written in the other
  * clock, keeping its distance from now. Run after a change between pull and push delivery. */
 void femu_ps_sub_convert_to_lease_clock(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
@@ -216,7 +225,14 @@ typedef struct femu_ps_broker {
   uint64_t message_counter;   /* messages numbered so far */
   uint64_t ack_rng;           /* SplitMix64 state */
   int64_t push_minimum_nanos; /* inherited by new subscriptions */
+  /* Dead-letter authority (femu_ps_dead_letter.h). Neither a reset nor a new seed changes them (state.rs:679). */
+  bool dead_letter_iam;
+  bool dead_letter_grants_required;
+  struct femu_ps_project_numbers *project_numbers; /* NULL: none configured */
 } femu_ps_broker_t;
+
+/* Frees what the broker owns (the project numbers). */
+void femu_ps_broker_free(femu_ps_broker_t *broker);
 
 /* state.rs:284: the ack stream is the seed mixed with a fixed tag. */
 void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed);
@@ -278,7 +294,9 @@ typedef struct {
 } femu_ps_pull_request_t;
 
 /* `pull_with_dead_letters_admitted` (state.rs:2478): expires lapsed leases, then pulls with ack ids from the
- * registry's stream. The dead-lettered messages are returned for PS-5 to forward. */
+ * registry's stream. A dead-letter policy limits the attempts only while forwarding is authorized
+ * (`femu_ps_dead_letter_authorized`). The reserved messages are returned, not forwarded (`femu_ps_pull_forwarding`
+ * forwards them). */
 bool femu_ps_pull(femu_ps_registry_t *reg, femu_slice_t subscription, const femu_ps_pull_request_t *request,
                   femu_ps_times_t times, femu_ps_pull_result_t *result, femu_ps_error_t *err);
 /* `acknowledge` (state.rs:2595). `acked` may be NULL. The adapter calls `femu_ps_expire_lapsed` first, so a lease that

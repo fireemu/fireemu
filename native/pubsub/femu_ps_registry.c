@@ -1077,6 +1077,7 @@ void femu_ps_registry_clear(femu_ps_registry_t *reg) {
 void femu_ps_registry_free(femu_ps_registry_t *reg) {
   if (reg == NULL) return;
   femu_ps_registry_clear(reg);
+  femu_ps_broker_free(&reg->broker);
   free(reg->topics.items);
   free(reg->subs.items);
   free(reg->snapshots.items);
