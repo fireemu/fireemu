@@ -67,7 +67,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\"r\"}}", "/p/", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(fb.databases[0].rules, "/p/r") == 0);
 
-  /* The array form: each entry declares its database; a named entry's rules are reported (one ruleset here). */
+  /* The array form: each entry declares its database with its own rules and index file. */
   notes[0] = '\0';
   CHECK(sf2_parse("{\"firestore\":[{\"database\":\"(default)\",\"rules\":\"d.rules\"},"
                   "{\"database\":\"txn-0123456789abcdef0123456789abcdef\",\"rules\":\"n.rules\",\"indexes\":\"n.json\"},"
@@ -80,8 +80,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
   CHECK(strcmp(fb.databases[2].database, "other") == 0 && fb.databases[2].indexes[0] == '\0');
   CHECK(femu_firebase_json_database(&fb, "other") == &fb.databases[2]);
   CHECK(femu_firebase_json_database(&fb, "absent") == NULL);
-  CHECK(strcmp(notes, "firestore[1].rules (database txn-0123456789abcdef0123456789abcdef) is not read: femu_cli holds one "
-                      "Firestore ruleset, the (default) database's\n") == 0);
+  CHECK(strcmp(notes, "") == 0); /* a named entry's rules are its database's own (`femu_cli up` loads them) */
   /* An entry without `database` is the default database; an empty array declares nothing. */
   CHECK(sf2_parse("{\"firestore\":[{\"rules\":\"r\"}]}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(fb.database_count == 1U && strcmp(fb.databases[0].database, "(default)") == 0);

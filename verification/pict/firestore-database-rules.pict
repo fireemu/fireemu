@@ -1,0 +1,14 @@
+# Which Security Rules decide a client request to a Firestore database (reference adapter-grpc rules.rs
+# rules_for_database; native/services/femu_services.c femu_services_firestore_ruleset). The database is (default), one
+# firebase.json declares with rules, one it declares without rules, one given rules at run time, or one without any.
+# test_strict_firestore_5_database_rules_pict runs every row and checks the verdict against the database's own rules.
+# The seed rows are the R4 rows that failed before (a named database under strict judged by the default rules), the
+# emulator fallback, a declared database without rules, and the all-default row.
+Profile: strict, emulator
+Database: default, declared, declared_bare, runtime, unruled
+DefaultRules: none, open, closed
+OwnRules: -, open, closed, signed_in
+Principal: anonymous, signed_in, owner
+Surface: get, patch, query, commit, batchGet, grpc_get, grpc_query, listen
+
+IF [Database] IN {"default", "declared_bare", "unruled"} THEN [OwnRules] = "-" ELSE [OwnRules] <> "-";

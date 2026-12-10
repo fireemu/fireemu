@@ -131,10 +131,6 @@ static bool fbj_firestore_entry(fbj_ctx_t *c, const femu_json_val_t *entry, cons
     return fbj_fail(c, "firebase.json: firestore declares more than %u databases, more than femu_cli holds",
                     FEMU_FIREBASE_JSON_MAX_DATABASES);
   }
-  if (db.rules[0] != '\0' && strcmp(db.database, "(default)") != 0) {
-    fbj_note(c, "%s.rules (database %s) is not read: femu_cli holds one Firestore ruleset, the (default) database's", label,
-             db.database);
-  }
   c->out->databases[c->out->database_count++] = db;
   return true;
 }

@@ -444,6 +444,149 @@ bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store)
   return femu_services_init_with_csprng(svc, firestore_store, svc_csprng_bytes);
 }
 
+/* --- Each named database's own Security Rules (reference adapter-grpc `rules.rs` `rules_for_database`) --- */
+
+static bool fs_database_id_is_valid(femu_slice_t db);
+
+static bool fs_is_default_database(femu_slice_t database) {
+  return femu_slice_eq(database, femu_slice_from_cstr("(default)"));
+}
+
+/* The table entry of `database`, or NULL. */
+static femu_fs_database_ruleset_t *fs_db_ruleset_find(const femu_services_t *svc, femu_slice_t database) {
+  for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) {
+    const femu_fs_database_ruleset_t *e = &svc->fs_db_rulesets[i];
+    if (femu_slice_eq(femu_slice_from_bytes((const uint8_t *)e->database, e->database_len), database)) {
+      return (femu_fs_database_ruleset_t *)(uintptr_t)e;
+    }
+  }
+  return NULL;
+}
+
+static void fs_db_ruleset_clear(femu_fs_database_ruleset_t *e) {
+  femu_cel_destroy(e->rules); /* NULL is a no-op */
+  free(e->source);
+  memset(e, 0, sizeof(*e));
+}
+
+const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t database) {
+  const femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+  if (e != NULL && e->declared) return e->rules;
+  if (fs_is_default_database(database)) return svc->active_rules;
+  if (e != NULL) return e->rules;
+  /* A database with no ruleset of its own: production refuses it (strict); the official emulator decides it with the
+   * default rules (emulator). */
+  return svc->profile.refuse_without_ruleset ? NULL : svc->active_rules;
+}
+
+/* Compiles `rules_source` (empty: no ruleset) under the profile's meaning of lone surrogates, with a copy of it. */
+static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
+                                         femu_slice_t rules_source,
+                                         femu_cel_ruleset_t **out_rules,
+                                         char **out_source,
+                                         uint32_t *out_line,
+                                         uint32_t *out_col) {
+  *out_rules = NULL;
+  *out_source = NULL;
+  if (rules_source.len == 0U) return FEMU_CEL_OK;
+  femu_cel_err_t err = femu_cel_compile_lone(rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
+                                             out_rules, out_line, out_col);
+  if (err != FEMU_CEL_OK) return err;
+  char *copy = (char *)malloc(rules_source.len + 1U);
+  if (copy == NULL) {
+    femu_cel_destroy(*out_rules);
+    *out_rules = NULL;
+    return FEMU_CEL_ERR_OOM;
+  }
+  memcpy(copy, rules_source.ptr, rules_source.len);
+  copy[rules_source.len] = '\0';
+  *out_source = copy;
+  return FEMU_CEL_OK;
+}
+
+/* A valid named database id (at most 63 bytes, `fs_database_id_is_valid`) fits an entry's name. */
+_Static_assert(FEMU_FS_DATABASE_ID_MAX > 63U, "a database id fits femu_fs_database_ruleset_t.database");
+
+/* Puts the compiled ruleset in the entry of `database`, a valid named database id (made when missing); false, with
+ * nothing changed, when the table is full. */
+static bool fs_db_ruleset_store(femu_services_t *svc,
+                                femu_slice_t database,
+                                bool declare,
+                                femu_cel_ruleset_t *rules,
+                                char *source,
+                                size_t source_len) {
+  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+  if (e == NULL) {
+    if (svc->fs_db_ruleset_count >= FEMU_FS_MAX_DATABASE_RULESETS) return false;
+    e = &svc->fs_db_rulesets[svc->fs_db_ruleset_count++];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->database, database.ptr, database.len);
+    e->database_len = (uint8_t)database.len;
+  }
+  femu_cel_destroy(e->rules);
+  free(e->source);
+  e->declared = e->declared || declare;
+  e->rules = rules;
+  e->source = source;
+  e->source_len = source_len;
+  return true;
+}
+
+static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
+                                             femu_slice_t database,
+                                             femu_slice_t rules_source,
+                                             bool declare,
+                                             uint32_t *out_line,
+                                             uint32_t *out_col) {
+  if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
+  if (fs_is_default_database(database)) return femu_services_set_rules(svc, rules_source, out_line, out_col);
+  if (!fs_database_id_is_valid(database)) return FEMU_CEL_ERR_SYNTAX;
+  /* Only a declaration names a database without rules; a load at run time must compile. */
+  if (rules_source.len == 0U && !declare) return FEMU_CEL_ERR_SYNTAX;
+  femu_cel_ruleset_t *rules = NULL;
+  char *source = NULL;
+  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col);
+  if (err != FEMU_CEL_OK) return err;
+  if (!fs_db_ruleset_store(svc, database, declare, rules, source, rules_source.len)) {
+    femu_cel_destroy(rules);
+    free(source);
+    return FEMU_CEL_ERR_OOM;
+  }
+  return FEMU_CEL_OK;
+}
+
+femu_cel_err_t femu_services_declare_database_rules(femu_services_t *svc,
+                                                    femu_slice_t database,
+                                                    femu_slice_t rules_source,
+                                                    uint32_t *out_line,
+                                                    uint32_t *out_col) {
+  return fs_load_database_rules(svc, database, rules_source, true, out_line, out_col);
+}
+
+femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
+                                                femu_slice_t database,
+                                                femu_slice_t rules_source,
+                                                uint32_t *out_line,
+                                                uint32_t *out_col) {
+  return fs_load_database_rules(svc, database, rules_source, false, out_line, out_col);
+}
+
+void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t database) {
+  femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
+  if (e == NULL || e->declared) return;
+  fs_db_ruleset_clear(e);
+  size_t at = (size_t)(e - svc->fs_db_rulesets);
+  size_t last = svc->fs_db_ruleset_count - 1U;
+  if (at != last) svc->fs_db_rulesets[at] = svc->fs_db_rulesets[last];
+  memset(&svc->fs_db_rulesets[last], 0, sizeof(svc->fs_db_rulesets[last]));
+  svc->fs_db_ruleset_count = last;
+}
+
+static void fs_db_rulesets_destroy(femu_services_t *svc) {
+  for (size_t i = 0U; i < svc->fs_db_ruleset_count; i++) fs_db_ruleset_clear(&svc->fs_db_rulesets[i]);
+  svc->fs_db_ruleset_count = 0U;
+}
+
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
   femu_storage_clear_uploads(svc);
@@ -460,6 +603,7 @@ void femu_services_destroy(femu_services_t *svc) {
   free(svc->active_rules_source);
   svc->active_rules_source = NULL;
   svc->active_rules_source_len = 0U;
+  fs_db_rulesets_destroy(svc);
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
   femu_fs_admin_destroy(svc->fs_admin);
   svc->fs_admin = NULL;
@@ -2614,8 +2758,8 @@ static femu_path_err_t fs_parse_doc_name(femu_arena_t *arena, femu_slice_t name,
 /* Whether an end user's request is refused because no Firestore ruleset is loaded (reference `rules.rs`
  * `without_ruleset`): production refuses every client request to a database without a `cloud.firestore` release
  * with its usual denial (the strict profile); the official emulator allows it (the emulator profile). */
-static bool fs_unruled_refuses(const femu_services_t *svc) {
-  return svc->active_rules == NULL && svc->profile.refuse_without_ruleset;
+static bool fs_unruled_refuses(const femu_services_t *svc, femu_slice_t database) {
+  return femu_services_firestore_ruleset(svc, database) == NULL && svc->profile.refuse_without_ruleset;
 }
 
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
@@ -2639,8 +2783,10 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
                                                   const femu_cel_val_t *request_query,
                                                   femu_arena_t *arena) {
   if (bypass_rules) return FEMU_SVC_OK;
-  if (svc->active_rules == NULL) {
-    return fs_unruled_refuses(svc) ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
+  /* The database's own ruleset (reference `rules.rs` `evaluate`: `rules_for_database`). */
+  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, vw->database_id);
+  if (rules == NULL) {
+    return svc->profile.refuse_without_ruleset ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
   }
 
   femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];
@@ -2698,7 +2844,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
-  if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+  if (femu_cel_evaluate(rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
     return FEMU_SVC_ERR_OOM;
   }
   if (multi_budget != NULL && multi_budget->exceeded) {
@@ -3723,8 +3869,9 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
                                                        femu_i128_t now,
                                                        femu_arena_t *arena) {
   if (bypass_rules) return FEMU_SVC_OK;
-  if (svc->active_rules == NULL) {
-    return fs_unruled_refuses(svc) ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
+  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, database_id);
+  if (rules == NULL) {
+    return svc->profile.refuse_without_ruleset ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
   }
 
   const femu_query_filter_t *branches[32];
@@ -3865,7 +4012,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       ereq.doc_lookup_ctx = &lctx;
 
       femu_cel_eval_res_t eres;
-      if (femu_cel_evaluate(svc->active_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+      if (femu_cel_evaluate(rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
         return FEMU_SVC_ERR_OOM;
       }
       if (q_budget.exceeded || eres.decision != FEMU_CEL_DECISION_ALLOW) {
@@ -7021,6 +7168,18 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
                                     const char **out_reason,
                                     const char **out_content_type,
                                     femu_slice_t *out_body) {
+  return femu_services_handle_put_database_rules(svc, femu_slice_from_cstr("(default)"), body, arena, out_status,
+                                                 out_reason, out_content_type, out_body);
+}
+
+bool femu_services_handle_put_database_rules(femu_services_t *svc,
+                                             femu_slice_t database,
+                                             femu_slice_t body,
+                                             femu_arena_t *arena,
+                                             uint16_t *out_status,
+                                             const char **out_reason,
+                                             const char **out_content_type,
+                                             femu_slice_t *out_body) {
   femu_slice_t rsrc = body;
   femu_json_val_t jr;
   if (femu_json_parse(body, arena, &jr) == FEMU_JSON_OK && jr.kind == FEMU_JSON_OBJECT) {
@@ -7049,7 +7208,12 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
     }
   }
   uint32_t ln = 1U, cl = 1U;
-  femu_cel_err_t cerr = femu_services_set_rules(svc, rsrc, &ln, &cl);
+  femu_cel_err_t cerr = femu_services_set_database_rules(svc, database, rsrc, &ln, &cl);
+  if (cerr == FEMU_CEL_ERR_OOM && !femu_slice_eq(database, femu_slice_from_cstr("(default)"))) {
+    return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
+                          "femu_cli holds no more rulesets of named databases", out_status, out_reason,
+                          out_content_type, out_body);
+  }
   if (cerr != FEMU_CEL_OK) {
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
                           "Failed to compile security rules",
@@ -8621,7 +8785,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
    * naming the method, and the store refuses a precondition that does not hold afterwards). The first failed
    * precondition waits here while the batch is staged as if it held; it is answered once every write passed the
    * rules, so a refused caller does not learn whether a document exists or when it changed. */
-  bool rules_judge = !admin_bypass && (svc->active_rules != NULL || fs_unruled_refuses(svc));
+  bool rules_judge = !admin_bypass && (femu_services_firestore_ruleset(svc, db) != NULL || fs_unruled_refuses(svc, db));
   bool rules_first = rules_judge && svc->profile.kind == FEMU_PROFILE_STRICT;
   femu_svc_err_t held_precond = FEMU_SVC_OK;
   femu_slice_t held_precond_doc = femu_slice_from_bytes(NULL, 0U);
@@ -9894,7 +10058,8 @@ static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *a
  * may call them, whatever the rules allow; without one, anyone may, unless requests without a
  * ruleset are refused (strict) (reference `rules.rs` require_owner). */
 static bool fs_owner_only_refuses(const femu_services_t *svc, bool admin_bypass) {
-  return (svc->active_rules != NULL || fs_unruled_refuses(svc)) && !admin_bypass;
+  femu_slice_t def = femu_slice_from_cstr("(default)");
+  return (svc->active_rules != NULL || fs_unruled_refuses(svc, def)) && !admin_bypass;
 }
 
 /* The listing a `ListCollectionIds` token belongs to: a cursor of collection ids within one
@@ -10066,24 +10231,27 @@ static int fs_size_cmp(const void *a, const void *b) {
   return x < y ? -1 : (x > y ? 1 : 0);
 }
 
-/* The cursors for `count` over `docs` (in key order): indexes into `docs`, in key order. */
-static femu_svc_err_t fs_partition_cursors(const femu_fs_doc_t *docs,
-                                           size_t doc_count,
-                                           size_t count,
-                                           femu_arena_t *arena,
-                                           size_t **out_idx,
-                                           size_t *out_n) {
+bool femu_fs_partition_is_sample(femu_slice_t relative_path) {
+  return fs_partition_key_hash("sample", relative_path) % FS_PARTITION_SAMPLE_ONE_IN == 0U;
+}
+
+femu_svc_err_t femu_fs_partition_cursors(const femu_slice_t *names,
+                                         size_t name_count,
+                                         size_t count,
+                                         femu_arena_t *arena,
+                                         size_t **out_idx,
+                                         size_t *out_n) {
   *out_idx = NULL;
   *out_n = 0U;
-  if (doc_count == 0U || count == 0U) return FEMU_SVC_OK;
+  if (name_count == 0U || count == 0U) return FEMU_SVC_OK;
   fs_partition_sample_t *samples =
-      (fs_partition_sample_t *)femu_arena_alloc(arena, doc_count * sizeof(fs_partition_sample_t));
+      (fs_partition_sample_t *)femu_arena_alloc(arena, name_count * sizeof(fs_partition_sample_t));
   if (samples == NULL) return FEMU_SVC_ERR_OOM;
   size_t n = 0U;
-  for (size_t i = 0U; i < doc_count; i++) {
+  for (size_t i = 0U; i < name_count; i++) {
     femu_doc_path_view_t vw;
-    if (femu_firestore_parse_document_path(docs[i].name, &vw) != FEMU_PATH_OK) continue;
-    if (fs_partition_key_hash("sample", vw.relative_path) % FS_PARTITION_SAMPLE_ONE_IN != 0U) continue;
+    if (femu_firestore_parse_document_path(names[i], &vw) != FEMU_PATH_OK) continue;
+    if (!femu_fs_partition_is_sample(vw.relative_path)) continue;
     samples[n].priority = fs_partition_key_hash("priority", vw.relative_path);
     samples[n].index = i;
     n++;
@@ -10100,15 +10268,16 @@ static femu_svc_err_t fs_partition_cursors(const femu_fs_doc_t *docs,
   return FEMU_SVC_OK;
 }
 
-/* What the reference answers for a parsed query's shape (`partition.rs` check_query, then the
- * order and filter check of `local.rs`): a refusal (its text), or NULL with `*out_split` saying
- * whether the query is split at all (not a kindless group, nor one without an explicit order). */
-static const char *fs_partition_check_query(const femu_structured_query_t *sq, bool *out_split) {
+const char *femu_fs_partition_check_query(const femu_structured_query_t *sq,
+                                          bool production_refusals,
+                                          bool *out_split) {
   *out_split = false;
   if (sq->collection_id.len == 0U && sq->all_descendants) return NULL;
   if (!sq->all_descendants) return "Query must select all descendant collections.";
   if (sq->has_limit) return "Query limit is not supported.";
   if (sq->offset != 0U) return "Query offset is not supported.";
+  /* Only production refuses a projection: the emulator profile adds no rejection. */
+  if (production_refusals && sq->select_present) return "Property masks are not supported.";
   if (sq->start_at.present) return "Query start cursors are not supported.";
   if (sq->end_at.present) return "Query end cursors are not supported.";
   if (sq->order_count == 0U) return NULL;
@@ -10177,12 +10346,141 @@ static bool fs_partition_token_parse(femu_slice_t tok, uint64_t *version, uint64
   return fs_partition_token_u64(tok, &pos, ':', index) && pos == tok.len;
 }
 
+/* A PartitionQuery request, decoded from either transport. */
+typedef struct {
+  femu_slice_t parent_rel; /* Empty: the database root; anything else is an ancestor query */
+  bool has_query;
+  int64_t count;
+  femu_slice_t page_token;
+  int64_t page_size;
+  bool has_read_time;
+  femu_i128_t read_time;
+} fs_partition_req_t;
+
+/* One page of cursors: document names in key order, and the token of the next page (empty on the last). */
+typedef struct {
+  const femu_slice_t *names;
+  size_t name_count;
+  char next_token[96];
+  size_t next_token_len;
+} fs_partition_page_t;
+
+/* `local.rs` partition_query's refusals that come before the query is read, in its order: an ancestor parent, no
+ * query, a count that is not positive, a negative page size. Their texts are production's. */
+static const char *fs_partition_precheck(const fs_partition_req_t *req) {
+  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
+  if (req->parent_rel.len > 0U) return "Ancestor queries are not supported.";
+  if (!req->has_query) return "Query is required.";
+  if (req->count <= 0) return "Partition count must be greater than zero.";
+  if (req->page_size < 0) return "Page size must be nonnegative.";
+  return NULL;
+}
+
+/* The rest of `local.rs` partition_query, shared by REST and gRPC: the query's shape, the page token, the version the
+ * cuts are computed at, and the page. On a refusal with production's own text, returns INVALID_ARGUMENT (or
+ * UNIMPLEMENTED for findNearest) with `*out_refusal` set; any other failure leaves it NULL. */
+static femu_svc_err_t fs_partition_page(femu_services_t *svc,
+                                        femu_slice_t proj,
+                                        femu_slice_t db,
+                                        const fs_partition_req_t *req,
+                                        const femu_structured_query_t *sq,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        fs_partition_page_t *out,
+                                        const char **out_refusal) {
+  memset(out, 0, sizeof(*out));
+  *out_refusal = NULL;
+  if (sq->find_nearest.present) {
+    *out_refusal = "PartitionQuery does not support findNearest";
+    return FEMU_SVC_ERR_UNIMPLEMENTED;
+  }
+  bool split = false;
+  *out_refusal = femu_fs_partition_check_query(sq, svc->profile.kind == FEMU_PROFILE_STRICT, &split);
+  if (*out_refusal != NULL) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+
+  uint64_t fingerprint = fs_partition_fingerprint(svc, proj, db, sq->collection_id, (size_t)req->count,
+                                                  req->has_read_time, req->read_time);
+  bool has_token_version = false;
+  uint64_t token_version = 0U;
+  uint64_t start = 0U;
+  if (req->page_token.len > 0U) {
+    uint64_t bound = 0U;
+    if (!fs_partition_token_parse(req->page_token, &token_version, &bound, &start)) {
+      *out_refusal = "invalid page token";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    if (bound != fs_partition_token_bound(fingerprint, token_version)) {
+      *out_refusal = "Invalid page token.";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    has_token_version = true;
+  }
+  /* The version the cuts are computed at: the token's, else the read time asked for, else now. */
+  femu_i128_t version_ns;
+  const femu_cow_btree_t *rtree = svc->firestore_store;
+  if (has_token_version) {
+    version_ns.hi = 0;
+    version_ns.lo = token_version;
+    if (femu_i128_cmp(version_ns, eff_firestore_now(svc, now)) > 0) {
+      *out_refusal = "Invalid page token.";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) return rerr;
+  } else if (req->has_read_time) {
+    version_ns = req->read_time;
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) return rerr;
+  } else {
+    version_ns = observe_firestore_read_ns(svc, now);
+  }
+  if (version_ns.hi != 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+
+  size_t *cuts = NULL;
+  size_t cut_count = 0U;
+  femu_slice_t *names = NULL;
+  if (split) {
+    femu_fs_doc_t *docs = NULL;
+    size_t dcnt = 0U;
+    femu_svc_err_t qerr =
+        femu_fs_run_query_ex(svc, proj, db, sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
+    if (qerr != FEMU_SVC_OK) return qerr;
+    names = (femu_slice_t *)femu_arena_alloc(arena, (dcnt > 0U ? dcnt : 1U) * sizeof(femu_slice_t));
+    if (names == NULL) return FEMU_SVC_ERR_OOM;
+    for (size_t i = 0U; i < dcnt; i++) names[i] = docs[i].name;
+    femu_svc_err_t perr = femu_fs_partition_cursors(names, dcnt, (size_t)req->count, arena, &cuts, &cut_count);
+    if (perr != FEMU_SVC_OK) return perr;
+  }
+  if (start > (uint64_t)cut_count) {
+    *out_refusal = "invalid page_token";
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  size_t page = req->page_size > 0 ? (size_t)req->page_size : (cut_count > 0U ? cut_count : 1U);
+  size_t end = (size_t)start + page;
+  // tmt:ignore[comparison-boundary,comparison-margin] a page is at least one, so end == start only on overflow; end == cut_count is clipped to itself
+  if (end > cut_count || end < (size_t)start) end = cut_count;
+  if (end > (size_t)start) {
+    femu_slice_t *page_names = (femu_slice_t *)femu_arena_alloc(arena, (end - (size_t)start) * sizeof(femu_slice_t));
+    if (page_names == NULL) return FEMU_SVC_ERR_OOM;
+    for (size_t i = (size_t)start; i < end; i++) page_names[i - (size_t)start] = names[cuts[i]];
+    out->names = page_names;
+    out->name_count = end - (size_t)start;
+  }
+  if (end < cut_count) {
+    int n = snprintf(out->next_token, sizeof(out->next_token), "%llu:%llu:%zu", (unsigned long long)version_ns.lo,
+                     (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
+    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of three numbers always writes some
+    out->next_token_len = n > 0 ? (size_t)n : 0U;
+  }
+  return FEMU_SVC_OK;
+}
+
 #define FS_PARTITION_REFUSE(msg)                                                                              \
   return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", (msg), out_status, out_reason, \
                         out_content_type, out_body)
 
-/* REST `:partitionQuery` on `parent_rel` (empty: the database root; anything else is an ancestor
- * query, which is refused). */
+/* REST `:partitionQuery` on `parent_rel` (`rest/mod.rs` partition_query: the body is read whole, then
+ * `local.rs` partition_query runs). */
 static bool rest_partition_query(femu_services_t *svc,
                                  femu_slice_t proj,
                                  femu_slice_t db,
@@ -10211,122 +10509,70 @@ static bool rest_partition_query(femu_services_t *svc,
   if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, &sq)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
+  fs_partition_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.parent_rel = parent_rel;
+  req.has_query = true;
+  req.page_token = femu_slice_from_cstr("");
+  req.read_time = femu_i128_from_sec_nanos(0, 0U);
   /* `partitionCount`: an int64, as a string or a number; absent is 0. */
-  int64_t count = 0;
   const femu_json_val_t *jcount = femu_json_object_get(&jbody, femu_slice_from_cstr("partitionCount"));
   if (jcount != NULL) {
     bool ok = false;
     if (jcount->kind == FEMU_JSON_STRING) {
-      ok = parse_i64_decimal_slice(jcount->u.str_val, &count);
+      ok = parse_i64_decimal_slice(jcount->u.str_val, &req.count);
     } else if (jcount->kind == FEMU_JSON_INT64) {
-      count = jcount->u.int64_val;
+      req.count = jcount->u.int64_val;
       ok = true;
     }
     if (!ok) FS_PARTITION_REFUSE("partitionCount must be an integer");
   }
-  femu_slice_t page_token = femu_slice_from_cstr("");
   const femu_json_val_t *jtok = femu_json_object_get(&jbody, femu_slice_from_cstr("pageToken"));
   if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
     if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-    page_token = jtok->u.str_val;
+    req.page_token = jtok->u.str_val;
   }
-  int64_t page_size = 0;
-  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &page_size)) {
+  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &req.page_size)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
-  bool has_read_time = false;
-  femu_i128_t read_time = femu_i128_from_sec_nanos(0, 0U);
   const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
   if (jrt != NULL && jrt->kind != FEMU_JSON_NULL) {
-    if (jrt->kind != FEMU_JSON_STRING || femu_parse_rfc3339(jrt->u.str_val, &read_time, NULL) != FEMU_CLOCK_OK) {
+    if (jrt->kind != FEMU_JSON_STRING ||
+        femu_parse_rfc3339(jrt->u.str_val, &req.read_time, NULL) != FEMU_CLOCK_OK) {
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
-    has_read_time = true;
+    req.has_read_time = true;
   }
 
-  /* The checks of `local.rs` partition_query, in its order. */
-  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
-  if (parent_rel.len > 0U) FS_PARTITION_REFUSE("Ancestor queries are not supported.");
-  if (count <= 0) FS_PARTITION_REFUSE("Partition count must be greater than zero.");
-  if (page_size < 0) FS_PARTITION_REFUSE("Page size must be nonnegative.");
-  if (sq.find_nearest.present) {
-    return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", "PartitionQuery does not support findNearest",
-                          out_status, out_reason, out_content_type, out_body);
-  }
-  bool split = false;
-  const char *refusal = fs_partition_check_query(&sq, &split);
+  const char *refusal = fs_partition_precheck(&req);
   if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
-
-  uint64_t fingerprint =
-      fs_partition_fingerprint(svc, proj, db, sq.collection_id, (size_t)count, has_read_time, read_time);
-  bool has_token_version = false;
-  uint64_t token_version = 0U;
-  uint64_t start = 0U;
-  if (page_token.len > 0U) {
-    uint64_t bound = 0U;
-    if (!fs_partition_token_parse(page_token, &token_version, &bound, &start)) {
-      FS_PARTITION_REFUSE("invalid page token");
-    }
-    if (bound != fs_partition_token_bound(fingerprint, token_version)) FS_PARTITION_REFUSE("Invalid page token.");
-    has_token_version = true;
+  fs_partition_page_t page;
+  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  if (refusal != NULL && err == FEMU_SVC_ERR_UNIMPLEMENTED) {
+    return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", refusal, out_status, out_reason,
+                          out_content_type, out_body);
   }
-  /* The version the cuts are computed at: the token's, else the read time asked for, else now. */
-  femu_i128_t version_ns;
-  const femu_cow_btree_t *rtree = svc->firestore_store;
-  if (has_token_version) {
-    version_ns.hi = 0;
-    version_ns.lo = token_version;
-    if (femu_i128_cmp(version_ns, eff_firestore_now(svc, now)) > 0) FS_PARTITION_REFUSE("Invalid page token.");
-    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
-    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
-  } else if (has_read_time) {
-    version_ns = read_time;
-    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
-    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
-  } else {
-    version_ns = observe_firestore_read_ns(svc, now);
-  }
-  if (version_ns.hi != 0) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-
-  size_t *cuts = NULL;
-  size_t cut_count = 0U;
-  femu_fs_doc_t *docs = NULL;
-  if (split) {
-    size_t dcnt = 0U;
-    femu_svc_err_t qerr =
-        femu_fs_run_query_ex(svc, proj, db, &sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
-    if (qerr != FEMU_SVC_OK) FS_LIST_FAIL(qerr);
-    femu_svc_err_t perr = fs_partition_cursors(docs, dcnt, (size_t)count, arena, &cuts, &cut_count);
-    if (perr != FEMU_SVC_OK) FS_LIST_FAIL(perr);
-  }
-  if (start > (uint64_t)cut_count) FS_PARTITION_REFUSE("invalid page_token");
-  size_t page = page_size > 0 ? (size_t)page_size : (cut_count > 0U ? cut_count : 1U);
-  size_t end = (size_t)start + page;
-  // tmt:ignore[comparison-boundary,comparison-margin] a page is at least one, so end == start only on overflow; end == cut_count is clipped to itself
-  if (end > cut_count || end < (size_t)start) end = cut_count;
+  if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
+  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
 
   /* proto3 JSON: an empty list and a false `before` are left out. */
   svc_buf_t rb;
   sbuf_init(&rb, arena, 128U);
   (void)sbuf_put_byte(&rb, '{');
-  if (end > (size_t)start) {
+  if (page.name_count > 0U) {
     (void)sbuf_puts(&rb, "\"partitions\":[");
-    for (size_t i = (size_t)start; i < end; i++) {
-      if (i > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+    for (size_t i = 0U; i < page.name_count; i++) {
+      if (i > 0U) (void)sbuf_put_byte(&rb, ',');
       (void)sbuf_puts(&rb, "{\"values\":[{\"referenceValue\":");
-      (void)sbuf_put_json_str(&rb, docs[cuts[i]].name);
+      (void)sbuf_put_json_str(&rb, page.names[i]);
       (void)sbuf_puts(&rb, "}]}");
     }
     (void)sbuf_put_byte(&rb, ']');
   }
-  if (end < cut_count) {
-    char next[96];
-    int n = snprintf(next, sizeof(next), "%llu:%llu:%zu", (unsigned long long)version_ns.lo,
-                     (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
-    if (end > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+  if (page.next_token_len > 0U) {
+    if (page.name_count > 0U) (void)sbuf_put_byte(&rb, ',');
     (void)sbuf_puts(&rb, "\"nextPageToken\":");
-    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of three numbers always writes some
-    (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)next, n > 0 ? (size_t)n : 0U));
+    (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)page.next_token, page.next_token_len));
   }
   (void)sbuf_put_byte(&rb, '}');
   if (!sbuf_finish_arena(&rb, out_body)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
@@ -14724,6 +14970,109 @@ static void grpc_list_collection_ids(femu_services_t *svc,
   grpc_reply(&msg, arena, out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len);
 }
 
+/* `PartitionQuery` (`1: parent, 2: structured_query, 3: partition_count, 4: page_token, 5: page_size,
+ * 6: read_time`): the request is decoded, then only the owner may call it while a ruleset is loaded (`service.rs`
+ * partition_query), then `local.rs` partition_query runs as for REST (`fs_partition_precheck`, the query, then
+ * `fs_partition_page`). */
+static void grpc_partition_query(femu_services_t *svc,
+                                 femu_slice_t pb_req,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint32_t *out_grpc_status,
+                                 const char **out_grpc_msg,
+                                 uint8_t **out_framed_heap,
+                                 size_t *out_framed_len) {
+  femu_slice_t parent = femu_slice_from_cstr("");
+  femu_slice_t sq_pb = femu_slice_from_cstr("");
+  fs_partition_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.page_token = femu_slice_from_cstr("");
+  req.read_time = femu_i128_from_sec_nanos(0, 0U);
+  uint32_t pos = 0U;
+  while (pos < pb_req.len) {
+    grpc_pb_field_t f;
+    bool ok = grpc_pb_next_field(pb_req, &pos, &f);
+    if (ok && f.number >= 1U && f.number <= 6U) {
+      ok = f.wire_type == (f.number == 3U || f.number == 5U ? 0U : 2U);
+      if (ok && f.number == 1U) parent = f.bytes;
+      if (ok && f.number == 2U) {
+        req.has_query = true;
+        sq_pb = f.bytes;
+      }
+      if (ok && f.number == 3U) req.count = (int64_t)f.varint;
+      if (ok && f.number == 4U) req.page_token = f.bytes;
+      if (ok && f.number == 5U) req.page_size = grpc_pb_int32(f.varint);
+      if (ok && f.number == 6U) {
+        femu_timestamp_t ts = {0};
+        ok = pb_parse_timestamp_msg(f.bytes, &ts);
+        req.has_read_time = ok;
+        req.read_time = femu_i128_from_sec_nanos(ts.seconds, ts.nanos);
+      }
+    }
+    if (!ok) {
+      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+      *out_grpc_msg = "Malformed PartitionQueryRequest";
+      return;
+    }
+  }
+  if (fs_owner_only_refuses(svc, admin_bypass)) {
+    grpc_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_status, out_grpc_msg);
+    return;
+  }
+  femu_slice_t proj, db;
+  if (!parse_parent_resource_name(parent, &proj, &db, &req.parent_rel)) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = "Invalid parent";
+    return;
+  }
+  const char *refusal = fs_partition_precheck(&req);
+  if (refusal != NULL) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = refusal;
+    return;
+  }
+  femu_structured_query_t sq;
+  s_fs_decode_detail = NULL;
+  if (!pb_parse_structured_query_msg(sq_pb, req.parent_rel, arena, &sq)) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT && s_fs_decode_detail != NULL
+                        ? s_fs_decode_detail
+                        : "Invalid PartitionQueryRequest";
+    return;
+  }
+  fs_partition_page_t page;
+  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  if (refusal != NULL) {
+    *out_grpc_status = err == FEMU_SVC_ERR_UNIMPLEMENTED ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = refusal;
+    return;
+  }
+  if (err != FEMU_SVC_OK) {
+    grpc_fail(svc, err, out_grpc_status, out_grpc_msg);
+    return;
+  }
+
+  /* `PartitionQueryResponse { 1: repeated Cursor partitions, 2: next_page_token }`, each cursor
+   * `{ 1: values [{ 5: reference_value }] }` with `before` false (left out). */
+  svc_buf_t msg;
+  sbuf_init(&msg, arena, 128U);
+  for (size_t i = 0U; i < page.name_count; i++) {
+    svc_buf_t value, cursor;
+    sbuf_init(&value, arena, page.names[i].len + 8U);
+    (void)sbuf_put_tag_len(&value, 5U, page.names[i].len);
+    (void)sbuf_put(&value, page.names[i].ptr, page.names[i].len);
+    sbuf_init(&cursor, arena, page.names[i].len + 16U);
+    fs_pb_put_msg(&cursor, 1U, &value);
+    fs_pb_put_msg(&msg, 1U, &cursor);
+  }
+  if (page.next_token_len > 0U) {
+    (void)sbuf_put_tag_len(&msg, 2U, page.next_token_len);
+    (void)sbuf_put(&msg, (const uint8_t *)page.next_token, page.next_token_len);
+  }
+  grpc_reply(&msg, arena, out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len);
+}
+
 /* `ListDocuments` (`1: parent, 2: collection_id, 3: page_size, 4: page_token, 6: order_by,
  * 7: mask, 8: transaction, 10: read_time, 12: show_missing`): a `list` query the rules judge. */
 static void grpc_list_documents(femu_services_t *svc,
@@ -16282,6 +16631,11 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
                              out_framed_len);
     return true;
   }
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("PartitionQuery"))) {
+    grpc_partition_query(svc, pb_req, admin_bypass, now, arena, out_grpc_status, out_grpc_msg, out_framed_heap,
+                         out_framed_len);
+    return true;
+  }
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ListDocuments"))) {
     grpc_list_documents(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg, out_framed_heap,
                         out_framed_len);
@@ -17796,8 +18150,11 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
            * If read access was revoked (e.g. `public: true -> false`), emit `DocumentRemove`
            * (field 6, path + `removed_target_ids` only) so private fields are NEVER leaked! */
           femu_doc_path_view_t dvw;
-          bool can_read_cur = admin_bypass || (svc->active_rules == NULL && !fs_unruled_refuses(svc));
-          if (!can_read_cur && femu_firestore_parse_document_path(odn, &dvw) == FEMU_PATH_OK) {
+          bool parsed = femu_firestore_parse_document_path(odn, &dvw) == FEMU_PATH_OK;
+          femu_slice_t ldb = parsed ? dvw.database_id : femu_slice_from_cstr("(default)");
+          bool can_read_cur =
+              admin_bypass || (femu_services_firestore_ruleset(svc, ldb) == NULL && !fs_unruled_refuses(svc, ldb));
+          if (!can_read_cur && parsed) {
             femu_cel_method_t mth = t->is_docs_target ? FEMU_CEL_METHOD_GET : FEMU_CEL_METHOD_LIST;
             /* A query target is judged as its `list` was: with the nine-key `request.query` of the
              * target's query, not `limit` / `offset` alone. */

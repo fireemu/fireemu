@@ -1207,6 +1207,28 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
     fprintf(stderr, "error: %s\n", err);
     return false;
   }
+  /* Each named database's own rules (reference `daemon.rs` 2441-2459): the file its entry names, or none, in which case
+   * the database has no ruleset (strict refuses its client requests; it never takes the (default) database's). A file
+   * that cannot be read or does not compile stops the start. */
+  for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+    if (strcmp(db->database, "(default)") == 0) continue;
+    size_t n = 0U;
+    char *text = NULL;
+    if (db->rules[0] != '\0') {
+      text = read_config_rules(db->rules, &n);
+      if (text == NULL) return false;
+    }
+    uint32_t line = 0U, col = 0U;
+    femu_cel_err_t cerr = femu_services_declare_database_rules(
+        &srv->services, femu_slice_from_cstr(db->database), femu_slice_from_bytes((const uint8_t *)text, n), &line, &col);
+    free(text);
+    if (cerr != FEMU_CEL_OK) {
+      fprintf(stderr, "error: %s: the rules of database %s cannot be loaded (line %u, column %u)\n",
+              db->rules[0] != '\0' ? db->rules : "firebase.json", db->database, (unsigned)line, (unsigned)col);
+      return false;
+    }
+  }
   /* Each database's `firestore.indexes.json` (reference `daemon.rs` 2553 and 2627, `control.rs` `load_index_file`): its
    * composite indexes are the database's from the start; a file that cannot be read or is refused stops the start. */
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
