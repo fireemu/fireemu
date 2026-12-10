@@ -326,3 +326,117 @@ fn a_namespace_belongs_to_the_project_it_names() {
     assert_eq!(project_of("demo-other"), "demo-other");
     assert_eq!(project_of("-default-rtdb"), "-default-rtdb");
 }
+
+/// Every row of `fixtures/java-double-official-emulator-4.11.2.tsv` (the official emulator on
+/// loopback under JDK 21, 2026-12-11, written by `tools/rtdb-java-double/record.py`): the number
+/// PUT as the body and the number GET answers, read and written through the same path as REST.
+#[test]
+fn doubles_read_back_as_the_official_emulator_writes_them() {
+    let rows = include_str!("fixtures/java-double-official-emulator-4.11.2.tsv");
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for line in rows.lines().filter(|line| !line.starts_with('#')) {
+        let (sent, want) = line.split_once('\t').expect("two columns");
+        let got = get(&stored(sent), Format::Plain, Style::Compact);
+        if got != want {
+            wrong.push(format!("{sent}: want {want}, got {got}"));
+        }
+        checked += 1;
+    }
+    assert!(checked > 7000, "{checked} rows");
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The two ways the shortest digits alone are not Java's: a double one digit would do is
+/// written with the nearest two digits, and of two decimals as near the even one is taken.
+#[test]
+fn java_writes_two_digits_at_least_and_breaks_ties_to_even() {
+    let cases = [
+        (f64::from_bits(1), "4.9E-324"),
+        (-f64::from_bits(1), "-4.9E-324"),
+        (f64::from_bits(2), "9.9E-324"),
+        (f64::from_bits(3), "1.5E-323"),
+        (f64::from_bits(4), "2.0E-323"),
+        (f64::from_bits(5), "2.5E-323"),
+        (f64::from_bits(8), "4.0E-323"),
+        (f64::from_bits(20), "9.9E-323"),
+        (1e-323, "9.9E-324"),
+        (1e23, "1.0E23"),
+        (1_000_000_000_000_000.25, "1.0000000000000002E15"),
+        (-1_000_000_000_000_000.25, "-1.0000000000000002E15"),
+        (1_000_000_000_000_000.75, "1.0000000000000008E15"),
+        (2e-3, "0.002"),
+        (5.0, "5.0"),
+    ];
+    for (value, text) in cases {
+        assert_eq!(java_double(value), text, "{value:e}");
+    }
+}
+
+/// Every row of the PICT table `fixtures/java-double.pict.tsv` (sign, layout, length of the
+/// shortest digits, a tie between two decimals as near, subnormal or not) has at least one
+/// recorded double of that kind in the official emulator's table, which the test above checks.
+#[test]
+fn the_recorded_doubles_cover_every_pict_row() {
+    let digits_of = |text: &str| -> String {
+        let mantissa = text
+            .trim_start_matches('-')
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or("");
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        digits
+            .trim_start_matches('0')
+            .trim_end_matches('0')
+            .to_owned()
+    };
+    let mut kinds = std::collections::HashSet::new();
+    let rows = include_str!("fixtures/java-double-official-emulator-4.11.2.tsv");
+    for line in rows.lines().filter(|line| !line.starts_with('#')) {
+        let (sent, official) = line.split_once('\t').expect("two columns");
+        let value: f64 = sent.parse().expect("a double");
+        let magnitude = value.abs();
+        let shortest = digits_of(&format!("{magnitude:e}"));
+        let digits = match shortest.len() {
+            1 => "one",
+            17 => "seventeen",
+            _ => "few",
+        };
+        let tie = if digits == "seventeen" && digits_of(official) != shortest {
+            "even_tie"
+        } else {
+            "none"
+        };
+        let layout = if magnitude < 1e-3 {
+            "sci_small"
+        } else if magnitude < 1e7 {
+            "plain"
+        } else {
+            "sci_large"
+        };
+        let sign = if value < 0.0 { "neg" } else { "pos" };
+        let range = if magnitude < f64::MIN_POSITIVE {
+            "subnormal"
+        } else {
+            "normal"
+        };
+        kinds.insert([sign, layout, digits, tie, range].join("\t"));
+    }
+    let table = include_str!("fixtures/java-double.pict.tsv");
+    let missing: Vec<&str> = table
+        .lines()
+        .skip(1)
+        .map(str::trim_end)
+        .filter(|row| !kinds.contains(*row))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no recorded double for:\n{}",
+        missing.join("\n")
+    );
+}

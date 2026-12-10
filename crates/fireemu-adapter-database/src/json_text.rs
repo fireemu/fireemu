@@ -338,9 +338,12 @@ fn write_object(
     );
 }
 
-/// A double as Java's `Double.toString` writes it: the shortest digits that read back to
-/// the same double, in plain notation for magnitudes in [10^-3, 10^7) and as `d.dddE±n`
-/// otherwise, always with a digit after the point.
+/// A double as Java's `Double.toString` writes it (JDK 19 and later, the JREs firebase-tools
+/// runs the emulator on): of the shortest decimals that read back to the same double the
+/// nearest, the one with an even last digit when two are as near, and at least two digits,
+/// the nearest two-digit decimal when one digit would do (`4.9E-324`, not `5.0E-324`); in
+/// plain notation for magnitudes in [10^-3, 10^7) and as `d.dddE±n` otherwise, always with a
+/// digit after the point.
 pub fn java_double(value: f64) -> String {
     // The core holds only finite numbers; the text for anything else is Java's.
     if value.is_nan() {
@@ -357,12 +360,14 @@ pub fn java_double(value: f64) -> String {
         }
         .to_owned();
     }
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let sign = if value < 0.0 { "-" } else { "" };
     let magnitude = value.abs();
+    let (mut digits, mut exponent) = shortest_digits(magnitude);
+    if digits.len() == 1 {
+        if let Some(two) = nearest_two_digits(magnitude) {
+            (digits, exponent) = two;
+        }
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
     if (1e-3..1e7).contains(&magnitude) {
         if exponent >= 0 {
             let point = usize::try_from(exponent).unwrap_or(0) + 1;
@@ -385,4 +390,38 @@ pub fn java_double(value: f64) -> String {
         let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
         format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
     }
+}
+
+/// The shortest digits that read back to `magnitude` (finite and above zero), the nearest of
+/// them and the even one of two as near, as serde_json's writer (Ryu) finds them; and the
+/// decimal exponent of the first digit. Rust's `{:e}` takes the upper of two as near
+/// (`1.0000000000000003E15` for 1000000000000000.25, where Java writes `...02E15`).
+fn shortest_digits(magnitude: f64) -> (String, i32) {
+    let text = serde_json::to_string(&magnitude).unwrap_or_default();
+    let (mantissa, written) = text.split_once('e').unwrap_or((&text, "0"));
+    let written: i32 = written.parse().unwrap_or(0);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{whole}{fraction}");
+    let significant = all.trim_start_matches('0');
+    let leading = all.len() - significant.len();
+    let digits = significant.trim_end_matches('0');
+    let exponent =
+        i32::try_from(whole.len()).unwrap_or(0) - 1 - i32::try_from(leading).unwrap_or(0) + written;
+    (digits.to_owned(), exponent)
+}
+
+/// When one digit reads back to `magnitude`, the two-digit decimal nearest it and its
+/// exponent, if that reads back too and is not the single digit and a zero: only the smallest
+/// doubles are far enough apart for that (`4.9E-324` and `9.9E-324`).
+fn nearest_two_digits(magnitude: f64) -> Option<(String, i32)> {
+    let two = format!("{magnitude:.1e}");
+    if two.parse::<f64>() != Ok(magnitude) {
+        return None;
+    }
+    let (mantissa, exponent) = two.split_once('e')?;
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if digits.ends_with('0') {
+        return None;
+    }
+    Some((digits, exponent.parse().ok()?))
 }

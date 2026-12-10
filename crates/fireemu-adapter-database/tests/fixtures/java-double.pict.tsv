@@ -1,0 +1,13 @@
+Sign	Layout	Digits	Tie	Range
+pos	sci_small	one	none	subnormal
+pos	sci_large	seventeen	even_tie	normal
+pos	plain	one	none	normal
+neg	sci_small	one	none	subnormal
+neg	sci_large	few	none	normal
+pos	sci_small	few	none	normal
+neg	plain	few	none	normal
+neg	sci_small	seventeen	none	subnormal
+neg	plain	seventeen	even_tie	normal
+neg	sci_small	seventeen	even_tie	normal
+neg	sci_small	few	none	subnormal
+neg	sci_large	one	none	normal
