@@ -1,0 +1,1031 @@
+/* The Emulator UI listener (native/ui): the embedded app under /ui, the browser policy in front of /ui/api, and the
+   fronts that forward to the data and control ports. test/test_main.c includes this file last; each suite is listed in
+   FEMU_TEST_SUITES_UI_1 and in test/suites/130-ui-1.suite.
+
+   Reference: `crates/fireemu-adapter-ui/src/lib.rs` (`guard` 367-405, `config_json` 409-458, `handle` 461-517),
+   `assets.rs` (`content_type` 37-52, `index_html` 63-77, `resolve_with` 100-137), `api.rs` (the fronts) and
+   `tests/ui.rs` (the cases ported below name the reference test they follow). */
+
+#include <ctype.h>
+
+#include "femu_ui.h"
+#include "femu_ui_assets.h"
+
+#define FEMU_TEST_SUITES_UI_1(X)  \
+  X(test_ui_1_asset_resolve)      \
+  X(test_ui_1_pure_checks)        \
+  X(test_ui_1_root_redirect)      \
+  X(test_ui_1_index_page)         \
+  X(test_ui_1_static_assets)      \
+  X(test_ui_1_guard)              \
+  X(test_ui_1_firestore_front)    \
+  X(test_ui_1_auth_front)         \
+  X(test_ui_1_storage_front)      \
+  X(test_ui_1_control_front)      \
+  X(test_ui_1_unwired)            \
+  X(test_ui_1_forward_path)       \
+  X(test_ui_1_bodies)             \
+  X(test_ui_1_firestore_watch)    \
+  X(test_ui_1_cli)
+
+/* --- A daemon with the UI port --- */
+
+static void ui1_start(femu_server_t *srv) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1788004800LL, 0U); /* 2026-08-29T12:00:00Z */
+  femu_ui_enable(&cfg, 0U);
+  CHECK(cfg.product_ports[FEMU_UI_PRODUCT_SLOT].enabled && cfg.product_ports[FEMU_UI_PRODUCT_SLOT].ops == &femu_ui_ops);
+  CHECK(femu_server_init(srv, &cfg));
+  CHECK(femu_ui_bound_port(srv) != 0U);
+}
+
+/* Writes `req` to `port` on a fresh connection and reads until the server closes it (every request below says
+   `Connection: close`) or the spins run out. */
+static size_t ui1_exchange(femu_server_t *srv, uint16_t port, const uint8_t *req, size_t req_len, char *resp,
+                           size_t cap) {
+  int fd = m7_connect_loopback(port);
+  size_t sent = 0U, got = 0U;
+  for (int spin = 0; spin < 20000; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (sent < req_len) {
+      ssize_t w = write(fd, req + sent, req_len - sent);
+      if (w > 0) sent += (size_t)w;
+    }
+    ssize_t r = read(fd, resp + got, cap - 1U - got);
+    if (r > 0) {
+      got += (size_t)r;
+      if (got + 1U >= cap) break;
+    } else if (r == 0) {
+      break;
+    }
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  resp[got] = '\0';
+  return got;
+}
+
+/* One request to the UI port: `headers` are whole lines (`Name: value\r\n`); `Host` is added unless `headers` names
+   one or `host` is NULL. */
+static char g_ui1_req[600000];
+static size_t ui1_send_ex(femu_server_t *srv, const char *method, const char *target, const char *host,
+                          const char *headers, const void *body, size_t body_len, char *resp, size_t cap) {
+  char host_line[160] = "";
+  if (host != NULL) snprintf(host_line, sizeof(host_line), "Host: %s\r\n", host);
+  int n = snprintf(g_ui1_req, sizeof(g_ui1_req), "%s %s HTTP/1.1\r\n%sConnection: close\r\n%sContent-Length: %zu\r\n\r\n",
+                   method, target, host_line, headers != NULL ? headers : "", body_len);
+  CHECK(n > 0 && (size_t)n + body_len < sizeof(g_ui1_req));
+  if (body_len > 0U) memcpy(g_ui1_req + n, body, body_len);
+  return ui1_exchange(srv, femu_ui_bound_port(srv), (const uint8_t *)g_ui1_req, (size_t)n + body_len, resp, cap);
+}
+
+static char g_ui1_auth[160];
+static const char *ui1_token(const femu_server_t *srv) {
+  snprintf(g_ui1_auth, sizeof(g_ui1_auth), "Authorization: Bearer %s\r\n", srv->control_token);
+  return g_ui1_auth;
+}
+
+/* An API request as the page sends it: loopback Host and the control token. */
+static size_t ui1_api(femu_server_t *srv, const char *method, const char *target, const char *json, char *resp,
+                      size_t cap) {
+  char headers[400];
+  snprintf(headers, sizeof(headers), "%s%s", ui1_token(srv), json != NULL ? "Content-Type: application/json\r\n" : "");
+  return ui1_send_ex(srv, method, target, "127.0.0.1:4000", headers, json, json != NULL ? strlen(json) : 0U, resp, cap);
+}
+
+static unsigned ui1_status(const char *resp) {
+  unsigned status = 0U;
+  if (sscanf(resp, "HTTP/1.1 %u ", &status) != 1) return 0U;
+  return status;
+}
+
+static const char *ui1_body(const char *resp) {
+  const char *sep = strstr(resp, "\r\n\r\n");
+  return sep != NULL ? sep + 4 : "";
+}
+
+/* The value of header `name` (case-insensitive) in the head of `resp`, copied to `out`; false when absent. */
+static bool ui1_header(const char *resp, const char *name, char *out, size_t cap) {
+  const char *end = strstr(resp, "\r\n\r\n");
+  const char *line = strstr(resp, "\r\n");
+  size_t nlen = strlen(name);
+  while (line != NULL && end != NULL && line < end) {
+    line += 2;
+    if (strncasecmp(line, name, nlen) == 0 && line[nlen] == ':') {
+      const char *v = line + nlen + 1;
+      while (*v == ' ') v++;
+      const char *e = strstr(v, "\r\n");
+      size_t len = (size_t)(e - v);
+      if (len >= cap) len = cap - 1U;
+      memcpy(out, v, len);
+      out[len] = '\0';
+      return true;
+    }
+    line = strstr(line, "\r\n");
+  }
+  return false;
+}
+
+static bool ui1_is(const char *resp, unsigned status, const char *body) {
+  bool ok = ui1_status(resp) == status && (body == NULL || strcmp(ui1_body(resp), body) == 0);
+  if (!ok) fprintf(stderr, "want %u %s\n got %.800s\n", status, body != NULL ? body : "(any)", resp);
+  return ok;
+}
+
+static bool ui1_has(const char *resp, unsigned status, const char *needle) {
+  bool ok = ui1_status(resp) == status && strstr(ui1_body(resp), needle) != NULL;
+  if (!ok) fprintf(stderr, "want %u containing %s\n got %.800s\n", status, needle, resp);
+  return ok;
+}
+
+static char g_ui1_resp[40U * 1024U * 1024U];
+#define UI1_RESP g_ui1_resp, sizeof(g_ui1_resp)
+
+/* --- The pure parts --- */
+
+static const femu_ui_bundle_file_t k_ui1_files[] = {
+    {"assets/app-1.js", (const uint8_t *)"js", 2U},
+    {"assets/app-1.css", (const uint8_t *)"css", 3U},
+    {"favicon.svg", (const uint8_t *)"<svg/>", 6U},
+    {"index.html", (const uint8_t *)"<html><head><title>t</title></head><body></body></html>", 55U},
+    {"fireemu-ui.json", (const uint8_t *)"{}", 2U},
+};
+
+static femu_ui_asset_kind_t ui1_resolve(const char *path, size_t *index) {
+  return femu_ui_asset_resolve(femu_slice_from_cstr(path), k_ui1_files, sizeof(k_ui1_files) / sizeof(k_ui1_files[0]),
+                               index);
+}
+
+/* Reference `resolve_with`: the root and `index.html` render the page, `..` and the build marker are refused, a known
+   file is served, an unknown name with an extension is not found, anything else is an app route. */
+static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
+  size_t idx = 99U;
+  CHECK(ui1_resolve("", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("/", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("///", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("/index.html", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("//index.html", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("/assets/app-1.js", &idx) == FEMU_UI_ASSET_FILE && idx == 0U);
+  CHECK(ui1_resolve("//assets/app-1.css", &idx) == FEMU_UI_ASSET_FILE && idx == 1U);
+  CHECK(ui1_resolve("/favicon.svg", &idx) == FEMU_UI_ASSET_FILE && idx == 2U);
+  CHECK(ui1_resolve("/fireemu-ui.json", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/assets/../index.html", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/..", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/a..b", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/missing.js", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/assets/app-1.js/", &idx) == FEMU_UI_ASSET_INDEX); /* last segment empty: an app route */
+  CHECK(ui1_resolve("/firestore/data/users", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("/a.b/route", &idx) == FEMU_UI_ASSET_INDEX);
+  CHECK(ui1_resolve("/%2e%2e/secret", &idx) == FEMU_UI_ASSET_INDEX); /* not decoded: a route, never a file */
+  CHECK(ui1_resolve("/assets/app-1.j", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/assets/app-1.jss", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/Assets/app-1.js", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/index.htm", &idx) == FEMU_UI_ASSET_NOT_FOUND);
+  CHECK(ui1_resolve("/index.html/", &idx) == FEMU_UI_ASSET_INDEX);
+  /* A NUL inside the name never matches a file (the guard refuses it earlier anyway). */
+  CHECK(femu_ui_asset_resolve(femu_slice_from_bytes((const uint8_t *)"/favicon.svg\0x", 14U), k_ui1_files, 5U, &idx) ==
+        FEMU_UI_ASSET_NOT_FOUND);
+
+  size_t off = 9U;
+  CHECK(femu_ui_path_classify((const uint8_t *)"//x.js", 6U, &off) == FEMU_UI_PATH_FILE_ONLY && off == 2U);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/a/b", 4U, &off) == FEMU_UI_PATH_FILE_OR_ROUTE && off == 1U);
+  CHECK(femu_ui_path_classify((const uint8_t *)"", 0U, &off) == FEMU_UI_PATH_INDEX && off == 0U);
+  CHECK(femu_ui_path_classify((const uint8_t *)"index.html", 10U, &off) == FEMU_UI_PATH_INDEX && off == 0U);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/fireemu-ui.json", 16U, &off) == FEMU_UI_PATH_REFUSED);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/fireemu-ui.jsonx", 17U, &off) == FEMU_UI_PATH_FILE_ONLY);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/x..", 4U, &off) == FEMU_UI_PATH_REFUSED);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/x.", 3U, &off) == FEMU_UI_PATH_FILE_ONLY);
+  CHECK(femu_ui_path_classify((const uint8_t *)"/.", 2U, &off) == FEMU_UI_PATH_FILE_ONLY);
+
+  /* Content types and cache policy (reference `content_type`, `resolve_with`). */
+  static const struct {
+    const char *name, *type;
+  } k_types[] = {{"a.html", "text/html; charset=utf-8"},
+                 {"a.js", "text/javascript; charset=utf-8"},
+                 {"a.mjs", "text/javascript; charset=utf-8"},
+                 {"a.css", "text/css; charset=utf-8"},
+                 {"a.json", "application/json; charset=utf-8"},
+                 {"a.map", "application/json; charset=utf-8"},
+                 {"a.webmanifest", "application/json; charset=utf-8"},
+                 {"a.svg", "image/svg+xml"},
+                 {"a.png", "image/png"},
+                 {"a.ico", "image/x-icon"},
+                 {"a.woff2", "font/woff2"},
+                 {"a.woff", "font/woff"},
+                 {"a.txt", "text/plain; charset=utf-8"},
+                 {"a.wasm", "application/octet-stream"},
+                 {"noext", "application/octet-stream"},
+                 {"a.JS", "application/octet-stream"},
+                 {"dir.js/file", "application/octet-stream"},
+                 {"x.tar.css", "text/css; charset=utf-8"}};
+  for (size_t i = 0U; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
+    CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr(k_types[i].name)), k_types[i].type) == 0);
+  }
+  CHECK(strcmp(femu_ui_cache_control(FEMU_UI_ASSET_FILE, femu_slice_from_cstr("assets/a.js")),
+               "public, max-age=31536000, immutable") == 0);
+  CHECK(strcmp(femu_ui_cache_control(FEMU_UI_ASSET_FILE, femu_slice_from_cstr("favicon.svg")), "no-cache") == 0);
+  CHECK(strcmp(femu_ui_cache_control(FEMU_UI_ASSET_FILE, femu_slice_from_cstr("assetsx/a.js")), "no-cache") == 0);
+  CHECK(strcmp(femu_ui_cache_control(FEMU_UI_ASSET_INDEX, femu_slice_from_cstr("assets/a.js")), "no-cache") == 0);
+
+  /* The configuration goes in front of `</head>`, every `<` escaped, with the nonce. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_slice_t page;
+  CHECK(femu_ui_render_index(k_ui1_files, 5U, femu_slice_from_cstr("{\"x\":\"</script><b>\"}"),
+                             femu_slice_from_cstr("00ff"), &arena, &page));
+  static const char k_want[] =
+      "<html><head><title>t</title><script nonce=\"00ff\">window.__FIREEMU__ = "
+      "{\"x\":\"\\u003c/script>\\u003cb>\"};</script></head><body></body></html>";
+  CHECK(page.len == sizeof(k_want) - 1U && memcmp(page.ptr, k_want, page.len) == 0);
+  /* Without `</head>` the script goes first; without an `index.html` a minimal page is used. */
+  static const femu_ui_bundle_file_t k_headless[] = {{"index.html", (const uint8_t *)"<p>x</p>", 8U}};
+  CHECK(femu_ui_render_index(k_headless, 1U, femu_slice_from_cstr("{}"), femu_slice_from_cstr("n"), &arena, &page));
+  static const char k_want2[] = "<script nonce=\"n\">window.__FIREEMU__ = {};</script><p>x</p>";
+  CHECK(page.len == sizeof(k_want2) - 1U && memcmp(page.ptr, k_want2, page.len) == 0);
+  CHECK(femu_ui_render_index(k_ui1_files, 2U, femu_slice_from_cstr("1"), femu_slice_from_cstr("n"), &arena, &page));
+  static const char k_want3[] =
+      "<!doctype html><html><head><script nonce=\"n\">window.__FIREEMU__ = 1;</script></head><body></body></html>";
+  CHECK(page.len == sizeof(k_want3) - 1U && memcmp(page.ptr, k_want3, page.len) == 0);
+  /* A page that runs out of room fails cleanly. */
+  femu_arena_t tiny;
+  CHECK(femu_arena_init(&tiny, 8U));
+  CHECK(!femu_ui_render_index(k_ui1_files, 5U, femu_slice_from_cstr("{}"), femu_slice_from_cstr("n"), &tiny, &page) ||
+        page.len > 0U);
+  femu_arena_destroy(&tiny);
+  femu_arena_destroy(&arena);
+
+  /* The embedded app is the real one: an `index.html` that loads its bundle from /ui/assets, and no build manifest. */
+  CHECK(femu_ui_bundle_file_count > 1U && strlen(femu_ui_bundle_source_commit) == 40U);
+  bool has_index = false;
+  for (size_t i = 0U; i < femu_ui_bundle_file_count; i++) {
+    CHECK(strncmp(femu_ui_bundle_files[i].path, ".vite", 5U) != 0);
+    if (strcmp(femu_ui_bundle_files[i].path, "index.html") == 0) {
+      has_index = true;
+      CHECK(memmem(femu_ui_bundle_files[i].bytes, femu_ui_bundle_files[i].len, "/ui/assets/", 11U) != NULL);
+    }
+  }
+  CHECK(has_index);
+}
+
+/* Reference `host_and_control_character_checks` and the forwarded-path rule. */
+static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
+  static const char *const k_local[] = {"localhost:4000", "127.0.0.1", "127.0.0.2", "LOCALHOST:4000", "[::1]:4000",
+                                        "localhost", "[::1]", "127.255.255.255:65535", "localhost:+80"};
+  for (size_t i = 0U; i < sizeof(k_local) / sizeof(k_local[0]); i++) {
+    CHECK(femu_ui_host_is_local(femu_slice_from_cstr(k_local[i])));
+  }
+  static const char *const k_foreign[] = {"evil.example:4000", "localhost.", "127.attacker.example",
+                                          "127.0.0.1.evil.example", "", "foo.localhost", "localhost:", "localhost:65536",
+                                          "localhost/", "localhost?x", "localhost#", "user@localhost", "[::2]",
+                                          "128.0.0.1", "localhost:80:80", "[::1", "0.0.0.0"};
+  for (size_t i = 0U; i < sizeof(k_foreign) / sizeof(k_foreign[0]); i++) {
+    CHECK(!femu_ui_host_is_local(femu_slice_from_cstr(k_foreign[i])));
+  }
+  CHECK(!femu_ui_host_is_local(femu_slice_from_bytes((const uint8_t *)"localhost\0", 10U)));
+
+  CHECK(femu_ui_has_control_chars(femu_slice_from_bytes((const uint8_t *)"a\0b", 3U)));
+  CHECK(femu_ui_has_control_chars(femu_slice_from_cstr("a\nb")));
+  CHECK(femu_ui_has_control_chars(femu_slice_from_cstr("\x1f")));
+  CHECK(femu_ui_has_control_chars(femu_slice_from_cstr("x\x7f")));
+  CHECK(!femu_ui_has_control_chars(femu_slice_from_cstr("/ui/api/config?x=%00")));
+  CHECK(!femu_ui_has_control_chars(femu_slice_from_cstr(" ~\x80\xff")));
+  CHECK(!femu_ui_has_control_chars(femu_slice_from_cstr("")));
+
+  static const char *const k_ok[] = {"v1/projects/p/databases/(default)/documents/a/b", "", "/", "a//b", "a/...",
+                                     "a/.../b", "a.b/c", "o/dir%2Fhello.txt", "a/%2", "a/%zz", "a/.b", "a/b."};
+  for (size_t i = 0U; i < sizeof(k_ok) / sizeof(k_ok[0]); i++) {
+    CHECK(femu_ui_forward_path_ok(femu_slice_from_cstr(k_ok[i])));
+  }
+  static const char *const k_bad[] = {"..", ".", "a/..", "a/../b", "./a", "a/./b", "%2e%2e/a", "%2E%2e/a", "a/%2e",
+                                      "a/.%2E", "a%2f..%2fb", "a%2F.%2Fb", "a/..%2f", "a%2f..", "%2e"};
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    CHECK(!femu_ui_forward_path_ok(femu_slice_from_cstr(k_bad[i])));
+  }
+}
+
+/* --- The listener --- */
+
+/* Reference `only_get_and_head_at_the_ui_root_redirect_to_the_app`. */
+static FEMU_TEST_NOINLINE void test_ui_1_root_redirect(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  char v[256];
+  for (int head = 0; head < 2; head++) {
+    ui1_send_ex(&srv, head ? "HEAD" : "GET", "/", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 302U, ""));
+    CHECK(ui1_header(g_ui1_resp, "location", v, sizeof(v)) && strcmp(v, "/ui/") == 0);
+    ui1_send_ex(&srv, head ? "HEAD" : "GET", "/missing", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 404U, NULL));
+  }
+  ui1_send_ex(&srv, "POST", "/", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  ui1_send_ex(&srv, "GET", "/uix", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, NULL));
+  femu_server_destroy(&srv);
+}
+
+/* The nonce of a page: the 32 hex digits after `'nonce-` in its policy. */
+static bool ui1_nonce(const char *resp, char out[33]) {
+  char csp[1024];
+  if (!ui1_header(resp, "content-security-policy", csp, sizeof(csp))) return false;
+  const char *at = strstr(csp, "'nonce-");
+  if (at == NULL) return false;
+  at += 7;
+  for (size_t i = 0U; i < 32U; i++) {
+    if (!isxdigit((unsigned char)at[i])) return false;
+    out[i] = at[i];
+  }
+  out[32] = '\0';
+  return at[32] == '\'';
+}
+
+/* Reference `config_describes_the_runtime_and_the_page_carries_it` and the page half of
+   `browser_requests_need_a_loopback_origin_host_and_the_control_token`. */
+static FEMU_TEST_NOINLINE void test_ui_1_index_page(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  char v[1024], n1[33], n2[33], want[160];
+  /* A page on localhost without the token loads the app. */
+  ui1_send_ex(&srv, "GET", "/ui/", "127.0.0.1:4000", "Origin: http://127.0.0.1:4000\r\n", NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "text/html; charset=utf-8") == 0);
+  CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-cache") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-frame-options", v, sizeof(v)) && strcmp(v, "DENY") == 0);
+  CHECK(ui1_header(g_ui1_resp, "referrer-policy", v, sizeof(v)) && strcmp(v, "no-referrer") == 0);
+  CHECK(ui1_nonce(g_ui1_resp, n1));
+  CHECK(ui1_header(g_ui1_resp, "content-security-policy", v, sizeof(v)));
+  snprintf(want, sizeof(want), "default-src 'self'; script-src 'self' 'nonce-%s'; style-src 'self' 'unsafe-inline'; ", n1);
+  CHECK(strncmp(v, want, strlen(want)) == 0);
+  CHECK(strcmp(v + strlen(want), "connect-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors "
+                                 "'none'; base-uri 'none'; form-action 'self'") == 0);
+  const char *body = ui1_body(g_ui1_resp);
+  snprintf(want, sizeof(want), "<script nonce=\"%s\">window.__FIREEMU__ = {", n1);
+  CHECK(strstr(body, want) != NULL);
+  CHECK(strstr(body, srv.control_token) != NULL);
+  CHECK(strstr(body, "\"project\":\"demo-ui\"") != NULL);
+  CHECK(strstr(body, "\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}]") != NULL);
+  CHECK(strstr(body, "/ui/assets/") != NULL && strstr(body, "</head>") > strstr(body, want));
+  /* Each page has its own nonce. */
+  ui1_send_ex(&srv, "GET", "/ui/", "localhost:4000", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 200U && ui1_nonce(g_ui1_resp, n2) && strcmp(n1, n2) != 0);
+  /* `/ui` and `/ui/index.html` are the same page. */
+  ui1_send_ex(&srv, "GET", "/ui", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__"));
+  ui1_send_ex(&srv, "GET", "/ui/index.html", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__"));
+  /* HEAD answers the head of the page. */
+  ui1_send_ex(&srv, "HEAD", "/ui/", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 200U && ui1_header(g_ui1_resp, "content-type", v, sizeof(v)));
+
+  /* GET /ui/api/config answers the same configuration (as JSON, not cached). */
+  ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "application/json; charset=utf-8") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  body = ui1_body(g_ui1_resp);
+  snprintf(want, sizeof(want), "\"controlToken\":\"%s\"", srv.control_token);
+  CHECK(strstr(body, want) != NULL);
+  char addr[64];
+  snprintf(addr, sizeof(addr), "\"firestoreAddr\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+  CHECK(strstr(body, addr) != NULL);
+  snprintf(addr, sizeof(addr), "\"httpAddr\":\"127.0.0.1:%u\"", (unsigned)srv.bound_http_port);
+  CHECK(strstr(body, addr) != NULL);
+  snprintf(addr, sizeof(addr), "\"uiAddr\":\"127.0.0.1:%u\"", (unsigned)femu_ui_bound_port(&srv));
+  CHECK(strstr(body, addr) != NULL);
+  CHECK(strstr(body, "\"appCheckEnabled\":false,\"authEnabled\":true,\"clockMode\":\"frozen\",\"clockPinned\":true,") ==
+        body + 1);
+  CHECK(strstr(body, "\"databaseAddr\":null,\"databaseEnabled\":false,\"edition\":\"standard\",") != NULL);
+  CHECK(strstr(body, "\"firestoreEnabled\":true,\"firestoreIndexesFile\":null,\"firestoreMissingIndexesMode\":\"assume\","
+                     "\"functionsAddr\":null,\"functionsClockDate\":\"real\",\"functionsConfigured\":false,"
+                     "\"functionsSource\":null,\"hostingAddr\":null,\"hostingServed\":false,") != NULL);
+  CHECK(strstr(body, "\"hosts\":{\"allowNonLoopbackHosts\":false,\"allowed\":[],\"defaultNames\":[\"localhost\"],"
+                     "\"defaultSuffixes\":[\".localhost\",\".internal\",\".firebaseio.com\",\".firebasedatabase.app\","
+                     "\".cloudworkstations.dev\",\".test\",\".local\",\".home.arpa\",\".app.github.dev\"]},") != NULL);
+  CHECK(strstr(body, "\"project\":\"demo-ui\",\"pubsubAddr\":null,\"pubsubEnabled\":false,\"remoteConfigEnabled\":false,"
+                     "\"rulesEnforced\":true,\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}],") != NULL);
+  CHECK(strstr(body, "\"storageDefaultBucket\":\"both\",\"storageEnabled\":true,") != NULL);
+  CHECK(strstr(body, "\"uiBundled\":true,\"version\":\"" FEMU_VERSION "\"}") != NULL);
+  /* A second session is listed. */
+  char ctl[256];
+  snprintf(ctl, sizeof(ctl), "%sContent-Type: application/json\r\n", ui1_token(&srv));
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions", "{\"project\":\"demo-two\",\"name\":\"two\"}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
+  CHECK(strstr(ui1_body(g_ui1_resp), "\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"},{\"name\":\"two\","
+                                     "\"project\":\"demo-two\"}]") != NULL);
+  /* Other methods are refused. */
+  ui1_api(&srv, "POST", "/ui/api/config", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  ui1_send_ex(&srv, "POST", "/ui/", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  ui1_send_ex(&srv, "DELETE", "/ui/assets/x.js", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, NULL));
+  femu_server_destroy(&srv);
+}
+
+/* Deep links load the app; unknown files, the build marker and `..` are not found; the bundle is served with its
+   content type and the immutable cache policy. */
+static FEMU_TEST_NOINLINE void test_ui_1_static_assets(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  char v[256];
+  ui1_send_ex(&srv, "GET", "/ui/firestore/data/users", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__"));
+  ui1_send_ex(&srv, "GET", "/ui/%2e%2e/%2e%2e/etc/passwd", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__")); /* a route of the app, never a file */
+  static const char *const k_missing[] = {"/ui/missing.js", "/ui/fireemu-ui.json", "/ui/../index.html",
+                                          "/ui/assets/../index.html", "/ui/..", "/ui/.vite/manifest.json",
+                                          "/ui/assets/missing.css"};
+  for (size_t i = 0U; i < sizeof(k_missing) / sizeof(k_missing[0]); i++) {
+    ui1_send_ex(&srv, "GET", k_missing[i], "localhost", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  }
+  /* Every embedded file is served with its own bytes. */
+  size_t served = 0U;
+  for (size_t i = 0U; i < femu_ui_bundle_file_count; i++) {
+    const femu_ui_bundle_file_t *f = &femu_ui_bundle_files[i];
+    if (strcmp(f->path, "index.html") == 0) continue;
+    char target[300];
+    snprintf(target, sizeof(target), "/ui/%s", f->path);
+    size_t got = ui1_send_ex(&srv, "GET", target, "localhost", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    const char *body = ui1_body(g_ui1_resp);
+    CHECK((size_t)(g_ui1_resp + got - body) == f->len && memcmp(body, f->bytes, f->len) == 0);
+    CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) &&
+          strcmp(v, femu_ui_content_type(femu_slice_from_cstr(f->path))) == 0);
+    CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) &&
+          strcmp(v, strncmp(f->path, "assets/", 7U) == 0 ? "public, max-age=31536000, immutable" : "no-cache") == 0);
+    CHECK(ui1_header(g_ui1_resp, "x-frame-options", v, sizeof(v)) && strcmp(v, "DENY") == 0);
+    served++;
+  }
+  CHECK(served + 1U == femu_ui_bundle_file_count);
+  femu_server_destroy(&srv);
+}
+
+/* Reference `browser_requests_need_a_loopback_origin_host_and_the_control_token`,
+   `buckets_are_listed_per_session_project_and_a_missing_host_is_refused` (the Host half) and `server.rs` (OPTIONS). */
+static FEMU_TEST_NOINLINE void test_ui_1_guard(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  char line[200];
+  static const char k_token_required[] =
+      "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : requests to the UI API need Authorization: Bearer "
+      "<control token>\"}}";
+  /* A page without the token. */
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", "Origin: http://127.0.0.1:4000\r\n", NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  /* With it. */
+  snprintf(line, sizeof(line), "Origin: http://127.0.0.1:4000\r\n%s", ui1_token(&srv));
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", line, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  /* In the query instead: refused. */
+  char target[200];
+  snprintf(target, sizeof(target), "/ui/api/config?token=%s", srv.control_token);
+  ui1_send_ex(&srv, "GET", target, "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  /* Without an Origin, the token is required all the same; a wrong one, a short one, another scheme. */
+  static const char *const k_bad_auth[] = {"", "Authorization: Bearer nope\r\n", "Authorization: Bearer \r\n",
+                                           "Authorization: Basic x\r\n"};
+  for (size_t i = 0U; i < sizeof(k_bad_auth) / sizeof(k_bad_auth[0]); i++) {
+    ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", k_bad_auth[i], NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  }
+  /* The token with one character changed, and with a byte more. */
+  char forged[120];
+  snprintf(forged, sizeof(forged), "Authorization: Bearer %s\r\n", srv.control_token);
+  forged[22] = forged[22] == 'a' ? 'b' : 'a';
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", forged, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  snprintf(forged, sizeof(forged), "Authorization: Bearer %s0\r\n", srv.control_token);
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", forged, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  /* The token in lower case `bearer` is not the scheme the reference reads. */
+  snprintf(forged, sizeof(forged), "Authorization: bearer %s\r\n", srv.control_token);
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", forged, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  /* Every API route sits behind the token, the unknown ones too. */
+  static const char *const k_routes[] = {"/ui/api/firestore/v1/projects/demo-ui/databases/(default)/documents/a/b",
+                                         "/ui/api/auth/emulator/v1/projects/demo-ui/oobCodes",
+                                         "/ui/api/storage/buckets", "/ui/api/control/v1/sessions", "/ui/api/functions",
+                                         "/ui/api/firestore/watch", "/ui/api/nothing", "/ui/api"};
+  for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
+    ui1_send_ex(&srv, "GET", k_routes[i], "localhost", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 403U, k_token_required));
+  }
+  /* A foreign origin with the token: refused (by the port's own guard first). */
+  snprintf(line, sizeof(line), "Origin: https://evil.example\r\n%s", ui1_token(&srv));
+  ui1_send_ex(&srv, "GET", "/ui/api/config", "127.0.0.1:4000", line, NULL, 0U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, srv.control_token) == NULL);
+  ui1_send_ex(&srv, "GET", "/ui/", "127.0.0.1:4000", "Origin: null\r\n", NULL, 0U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, srv.control_token) == NULL);
+  /* A foreign Host, also one the product ports admit (`*.localhost`): refused before anything, the app included. */
+  static const char *const k_hosts[] = {"attacker.example:4000", "foo.localhost:4000", "localhost.", "127.0.0.1.nip.io"};
+  for (size_t i = 0U; i < sizeof(k_hosts) / sizeof(k_hosts[0]); i++) {
+    ui1_send_ex(&srv, "GET", "/ui/", k_hosts[i], ui1_token(&srv), NULL, 0U, UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, srv.control_token) == NULL);
+    ui1_send_ex(&srv, "GET", "/ui/api/config", k_hosts[i], ui1_token(&srv), NULL, 0U, UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, srv.control_token) == NULL);
+  }
+  ui1_send_ex(&srv, "GET", "/ui/", "foo.localhost:4000", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U,
+               "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_HOST : the UI answers only to localhost / 127.0.0.1 / "
+               "[::1]\"}}"));
+  /* No Host (HTTP/1.0): refused. */
+  static const char k_http10[] = "GET /ui/ HTTP/1.0\r\n\r\n";
+  ui1_exchange(&srv, femu_ui_bound_port(&srv), (const uint8_t *)k_http10, sizeof(k_http10) - 1U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 0U || strstr(g_ui1_resp, " 403 ") != NULL);
+  CHECK(strstr(g_ui1_resp, "window.__FIREEMU__") == NULL);
+  /* A control character in the target: refused (the request line parser or the guard). */
+  static const char k_ctl[] = "GET /ui/api/config?x=a\x01" "b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  ui1_exchange(&srv, femu_ui_bound_port(&srv), (const uint8_t *)k_ctl, sizeof(k_ctl) - 1U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 400U, NULL));
+  /* A preflight: refused, whatever it names. */
+  ui1_send_ex(&srv, "OPTIONS", "/ui/api/config", "localhost", ui1_token(&srv), NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}"));
+  ui1_send_ex(&srv, "OPTIONS", "/ui/", "localhost", NULL, NULL, 0U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 403U, NULL));
+  femu_server_destroy(&srv);
+}
+
+#define UI1_DOCS "/ui/api/firestore/v1/projects/demo-ui/databases/(default)/documents"
+
+/* Reference `firestore_front_runs_as_owner_and_streams_commits` (the request half). */
+static FEMU_TEST_NOINLINE void test_ui_1_firestore_front(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  /* Rules that refuse every client: the front still writes and reads, as the owner. */
+  CHECK(femu_services_set_rules(&srv.services,
+                                femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match /databases/{d}/"
+                                                     "documents { match /{p=**} { allow read, write: if false; } } }"),
+                                NULL, NULL) == FEMU_CEL_OK);
+  ui1_api(&srv, "PATCH", UI1_DOCS "/users/alice", "{\"fields\":{\"name\":{\"stringValue\":\"Alice\"}}}", UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"name\":\"projects/demo-ui/databases/(default)/documents/users/alice\""));
+  char v[128];
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strncmp(v, "application/json", 16U) == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  CHECK(!ui1_header(g_ui1_resp, "access-control-allow-origin", v, sizeof(v)));
+  ui1_api(&srv, "GET", UI1_DOCS "/users/alice", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"stringValue\":\"Alice\""));
+  ui1_api(&srv, "POST", UI1_DOCS ":listCollectionIds", "{}", UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"collectionIds\":[\"users\"]"));
+  ui1_api(&srv, "GET", UI1_DOCS "/users?pageSize=10", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "users/alice"));
+  /* A GET without a body and a DELETE: the front never invents a body for them. */
+  ui1_api(&srv, "DELETE", UI1_DOCS "/users/alice", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", UI1_DOCS "/users/alice", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, NULL));
+  /* An error of the data port comes back as it is. */
+  ui1_api(&srv, "GET", UI1_DOCS "/users/missing", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 404U, "NOT_FOUND"));
+  /* The SDK's own port, with no credential, is refused by the same rules (the front's owner did not leak). */
+  ui1_api(&srv, "PATCH", UI1_DOCS "/users/bob", "{\"fields\":{}}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  char resp[4096];
+  static const char k_get[] =
+      "GET /v1/projects/demo-ui/databases/(default)/documents/users/bob HTTP/1.1\r\nHost: localhost\r\nConnection: "
+      "close\r\n\r\n";
+  ui1_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)k_get, sizeof(k_get) - 1U, resp, sizeof(resp));
+  CHECK(ui1_status(resp) == 403U);
+  femu_server_destroy(&srv);
+}
+
+/* Reference `auth_front_reaches_admin_and_emulator_routes`. */
+static FEMU_TEST_NOINLINE void test_ui_1_auth_front(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+#define UI1_ADMIN "/ui/api/auth/identitytoolkit.googleapis.com/v1/projects/demo-ui"
+  ui1_api(&srv, "POST", UI1_ADMIN "/accounts",
+          "{\"email\":\"a@example.com\",\"password\":\"hunter22\",\"displayName\":\"A\"}", UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"localId\":\""));
+  char uid[64] = {0};
+  const char *at = strstr(ui1_body(g_ui1_resp), "\"localId\":\"") + 11;
+  memcpy(uid, at, (size_t)(strchr(at, '"') - at));
+  ui1_api(&srv, "GET", UI1_ADMIN "/accounts:batchGet?maxResults=10", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"email\":\"a@example.com\""));
+  ui1_api(&srv, "POST", UI1_ADMIN "/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"a@example.com\"}",
+          UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/auth/emulator/v1/projects/demo-ui/oobCodes", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"email\":\"a@example.com\""));
+  /* The action link points at the Auth listener (the control port), not at the UI. */
+  char link[64];
+  snprintf(link, sizeof(link), "http://127.0.0.1:%u/", (unsigned)srv.bound_http_port);
+  CHECK(strstr(ui1_body(g_ui1_resp), link) != NULL);
+  /* The admin update the users page sends (claims and the disabled flag); a disabled user gets no more codes. */
+  char body[256];
+  snprintf(body, sizeof(body), "{\"localId\":\"%s\",\"customAttributes\":\"{\\\"role\\\":\\\"admin\\\"}\","
+                               "\"disableUser\":true}", uid);
+  ui1_api(&srv, "POST", UI1_ADMIN "/accounts:update", body, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", UI1_ADMIN "/accounts:batchGet?maxResults=10", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"disabled\":true"));
+  ui1_api(&srv, "POST", UI1_ADMIN "/accounts:sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"a@example.com\"}",
+          UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 400U, "USER_DISABLED"));
+  ui1_api(&srv, "GET", "/ui/api/auth/emulator/v1/projects/demo-ui/config", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "DELETE", "/ui/api/auth/emulator/v1/projects/demo-ui/accounts", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", UI1_ADMIN "/accounts:batchGet?maxResults=10", NULL, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 200U && strstr(ui1_body(g_ui1_resp), "a@example.com") == NULL);
+  /* Client routes and other prefixes are not exposed through the UI. */
+  static const char k_not_exposed[] =
+      "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : only project-scoped Identity Toolkit and emulator routes are "
+      "exposed\"}}";
+  ui1_api(&srv, "POST", "/ui/api/auth/identitytoolkit.googleapis.com/v1/accounts:signUp", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_not_exposed));
+  ui1_api(&srv, "POST", "/ui/api/auth/securetoken.googleapis.com/v1/token", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_not_exposed));
+  ui1_api(&srv, "GET", "/ui/api/auth/emulator/v1/projectsx/oobCodes", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_not_exposed));
+  /* A dot segment cannot climb from a project route to a client route. */
+  ui1_api(&srv, "POST", UI1_ADMIN "/../../accounts:signUp", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 400U, NULL));
+  /* Minting an ID token is not offered by this build. */
+  ui1_api(&srv, "POST", "/ui/api/auth/emulator/v1/projects/demo-ui/accounts:mintIdToken", "{\"localId\":\"x\"}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 501U, NULL));
+  femu_server_destroy(&srv);
+}
+
+/* Reference `storage_front_lists_uploads_downloads_and_deletes`, `buckets_are_listed_per_session_project...`. */
+static FEMU_TEST_NOINLINE void test_ui_1_storage_front(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  ui1_api(&srv, "GET", "/ui/api/storage/buckets", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U,
+               "{\"buckets\":[{\"default\":true,\"name\":\"demo-ui.appspot.com\",\"project\":\"demo-ui\"},{\"default\":false,"
+               "\"name\":\"demo-ui.firebasestorage.app\",\"project\":\"demo-ui\"}]}"));
+  ui1_api(&srv, "GET", "/ui/api/storage/buckets?project=demo-ui", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/storage/buckets?project=demo-z", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns project \\\"demo-z\\\"\"}}"));
+  /* A session's project with declared buckets. */
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions", "{\"project\":\"demo-two\",\"buckets\":[\"extra-b\"]}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/storage/buckets?project=demo-two", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U,
+               "{\"buckets\":[{\"default\":true,\"name\":\"demo-two.appspot.com\",\"project\":\"demo-two\"},{\"default\":"
+               "false,\"name\":\"demo-two.firebasestorage.app\",\"project\":\"demo-two\"},{\"default\":false,\"name\":"
+               "\"extra-b\",\"project\":\"demo-two\"}]}"));
+
+  char headers[256];
+  snprintf(headers, sizeof(headers), "%sContent-Type: text/plain\r\n", ui1_token(&srv));
+  ui1_send_ex(&srv, "POST",
+              "/ui/api/storage/upload/storage/v1/b/demo-ui.appspot.com/o?uploadType=media&name=dir%2Fhello.txt",
+              "127.0.0.1:4000", headers, "hello", 5U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"name\":\"dir/hello.txt\""));
+  ui1_api(&srv, "GET", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o?prefix=dir%2F&delimiter=%2F", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"name\":\"dir/hello.txt\""));
+  ui1_api(&srv, "GET", "/ui/api/storage/download/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt?alt=media", NULL,
+          UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "hello"));
+  char v[128];
+  CHECK(ui1_header(g_ui1_resp, "content-disposition", v, sizeof(v)) && strcmp(v, "attachment") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strncmp(v, "text/plain", 10U) == 0);
+  /* An HTML object is a download too, never a page of this origin. */
+  snprintf(headers, sizeof(headers), "%sContent-Type: text/html\r\n", ui1_token(&srv));
+  ui1_send_ex(&srv, "POST", "/ui/api/storage/upload/storage/v1/b/demo-ui.appspot.com/o?uploadType=media&name=x.html",
+              "127.0.0.1:4000", headers, "<script>1</script>", 18U, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/storage/download/storage/v1/b/demo-ui.appspot.com/o/x.html?alt=media", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  CHECK(ui1_header(g_ui1_resp, "content-disposition", v, sizeof(v)) && strcmp(v, "attachment") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  ui1_api(&srv, "DELETE", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt", NULL, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 200U || ui1_status(g_ui1_resp) == 204U);
+  ui1_api(&srv, "GET", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, NULL));
+  /* The Firebase protocol and other prefixes are not exposed. */
+  static const char k_json_only[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : only the JSON API is exposed\"}}";
+  ui1_api(&srv, "GET", "/ui/api/storage/v0/b/demo-ui.appspot.com/o", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_json_only));
+  ui1_api(&srv, "GET", "/ui/api/storage/storage/v1x/b", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_json_only));
+  ui1_api(&srv, "GET", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/%2e%2e", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 400U, NULL));
+  femu_server_destroy(&srv);
+}
+
+/* Reference `control_front_moves_the_clock_and_manages_snapshots`: the front answers what the control port answers. */
+static FEMU_TEST_NOINLINE void test_ui_1_control_front(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char direct[65536];
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "{\"seconds\":60}", UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "2026-08-29T12:01:00"));
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/snapshots", "{\"name\":\"seeded\"}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/control/v1/sessions/default/snapshots", NULL, UI1_RESP);
+  /* This build's control port answers the count of retained snapshots (not their names). */
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"retained\":1"));
+  /* The same request on the control port answers the same body. */
+  static const char k_snap[] =
+      "GET /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  ui1_exchange(&srv, srv.bound_http_port, (const uint8_t *)k_snap, sizeof(k_snap) - 1U, direct, sizeof(direct));
+  CHECK(strcmp(ui1_body(direct), ui1_body(g_ui1_resp)) == 0);
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default:awaitIdle", "{}", UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"idle\":true"));
+  ui1_api(&srv, "GET", "/ui/api/control/v1/rules", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/control/health/ready", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"status\":\"ready\"}"));
+  /* An empty body reaches a POST route as `{}` (reference `json_body`). */
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:freeze", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  /* The control port demands its token of this daemon too: the front presents it. */
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/reset", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  static const char k_not_found[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}";
+  ui1_api(&srv, "GET", "/ui/api/control/other", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_not_found));
+  ui1_api(&srv, "GET", "/ui/api/control/v1", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_not_found));
+  ui1_api(&srv, "GET", "/ui/api/control/v1/../../identitytoolkit.googleapis.com/v1/projects/demo-ui/accounts:batchGet",
+          NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 400U, NULL));
+  femu_server_destroy(&srv);
+
+  /* Under `--require-control-token` the control port demands the token of every caller: the front still works. */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  cfg.require_control_auth = true;
+  femu_ui_enable(&cfg, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  ui1_api(&srv, "GET", "/ui/api/control/v1/sessions/default/snapshots", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}]"));
+  ui1_api(&srv, "GET", "/ui/api/auth/emulator/v1/projects/demo-ui/oobCodes", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  femu_server_destroy(&srv);
+}
+
+/* Reference `database_is_explicitly_unavailable_when_not_wired`, `pubsub_front_reports_unavailable_when_unconfigured`,
+   the remote config, functions, hosting and App Check answers of a runtime without them. */
+static FEMU_TEST_NOINLINE void test_ui_1_unwired(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  ui1_api(&srv, "GET", "/ui/api/database/instances?session=default&project=demo-ui", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 503U, "{\"error\":{\"code\":503,\"message\":\"Realtime Database is not enabled\"}}"));
+  ui1_api(&srv, "GET", "/ui/api/pubsub/v1/projects/demo-ui/topics", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 503U,
+               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : Pub/Sub is not running (include pubsub in --only)\"}}"));
+  ui1_api(&srv, "GET", "/ui/api/remoteconfig/v1/projects/demo-ui/remoteConfig", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 503U,
+               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : Remote Config template store is not attached\"}}"));
+  ui1_api(&srv, "GET", "/ui/api/functions", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"configured\":false,\"deadLetters\":[],\"functions\":[],\"history\":[]}"));
+  static const char k_no_runtime[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no functions runtime is configured\"}}";
+  /* Reference `sse::functions_logs`: the runtime check answers before the stream starts. */
+  ui1_api(&srv, "GET", "/ui/api/functions/logs", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_no_runtime));
+  ui1_api(&srv, "POST", "/ui/api/functions/hello:invoke", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_no_runtime));
+  ui1_api(&srv, "POST", "/ui/api/functions/hello:enqueue", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_no_runtime));
+  ui1_api(&srv, "GET", "/ui/api/functions/alerts", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  ui1_api(&srv, "POST", "/ui/api/functions/alerts", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_no_runtime));
+  ui1_api(&srv, "GET", "/ui/api/hosting", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"served\":false}"));
+  ui1_api(&srv, "POST", "/ui/api/hosting", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/appcheck/config?project=demo-ui", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"apps\":[],\"enabled\":false,\"kid\":null,\"modes\":[]}"));
+  char v[64];
+  CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-store") == 0);
+  ui1_api(&srv, "POST", "/ui/api/appcheck/config", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, NULL));
+  ui1_api(&srv, "GET", "/ui/api/appcheck/projects/demo-ui/apps/1:1:web:1/debugTokens", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U,
+               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime "
+               "(appCheck.enabled)\"}}"));
+  ui1_api(&srv, "GET", "/ui/api/appcheck/other", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U,
+               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : only the configuration summary and the debug-token "
+               "routes are exposed\"}}"));
+  ui1_api(&srv, "GET", "/ui/api/nothing", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  femu_server_destroy(&srv);
+
+  /* With App Check served, the debug-token routes reach the control port's management routes with the token. */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  cfg.appcheck_config_json =
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"appId\":\"1:123:web:abc\",\"projectId\":\"demo-ui\","
+      "\"projectNumber\":\"123\"}]}}";
+  femu_ui_enable(&cfg, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  ui1_api(&srv, "GET", "/ui/api/appcheck/projects/demo-ui/apps/1:123:web:abc/debugTokens", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-store") == 0);
+  ui1_api(&srv, "GET", "/ui/api/appcheck/config", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"enabled\":true"));
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"modes\":[{\"mode\":\"off\",\"service\":\"auth\"},{\"mode\":\"off\",\"service\":"
+                                  "\"firestore\"},{\"mode\":\"off\",\"service\":\"storage\"}]"));
+  ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"appCheckEnabled\":true"));
+  femu_server_destroy(&srv);
+}
+
+/* A forwarded path cannot leave its prefix: `.`, `..` and their percent-encoded spellings are refused. */
+static FEMU_TEST_NOINLINE void test_ui_1_forward_path(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static const char k_dot[] =
+      "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : the path holds a dot segment\"}}";
+  static const char *const k_targets[] = {
+      "/ui/api/firestore/v1/../../emulator/v1/projects/demo-ui/oobCodes",
+      "/ui/api/firestore/v1/%2e%2e/%2E%2E/emulator/v1/projects/demo-ui/oobCodes",
+      "/ui/api/firestore/v1/projects/demo-ui/databases/(default)/documents/./a/b",
+      "/ui/api/auth/emulator/v1/projects/demo-ui/..%2f..%2fx",
+      "/ui/api/storage/storage/v1/b/x/o/a%2f..%2fb",
+      "/ui/api/control/v1/sessions/..",
+      "/ui/api/control/v1/%2e"};
+  for (size_t i = 0U; i < sizeof(k_targets) / sizeof(k_targets[0]); i++) {
+    ui1_api(&srv, "GET", k_targets[i], NULL, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 400U, k_dot));
+  }
+  femu_server_destroy(&srv);
+}
+
+/* Reference `json_body`: an empty body is `{}`, a malformed one 400, one over 256 KiB 413 (Storage takes more). */
+static FEMU_TEST_NOINLINE void test_ui_1_bodies(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  ui1_api(&srv, "PATCH", UI1_DOCS "/a/b", "{\"fields\":", UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "nope", UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
+  static char big[FEMU_UI_MAX_JSON_BODY_BYTES + 64U];
+  memset(big, ' ', sizeof(big) - 1U);
+  big[0] = '{';
+  big[sizeof(big) - 2U] = '}';
+  big[sizeof(big) - 1U] = '\0';
+  ui1_api(&srv, "PATCH", UI1_DOCS "/a/b", big, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 413U, "{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}"));
+  /* Exactly the bound is accepted. */
+  big[FEMU_UI_MAX_JSON_BODY_BYTES - 1U] = '}';
+  big[FEMU_UI_MAX_JSON_BODY_BYTES] = '\0';
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:freeze", big, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  /* Storage takes an object larger than a JSON body. */
+  static char obj[300U * 1024U];
+  memset(obj, 'x', sizeof(obj));
+  char headers[256];
+  snprintf(headers, sizeof(headers), "%sContent-Type: application/octet-stream\r\n", ui1_token(&srv));
+  ui1_send_ex(&srv, "POST", "/ui/api/storage/upload/storage/v1/b/demo-ui.appspot.com/o?uploadType=media&name=big.bin",
+              "127.0.0.1:4000", headers, obj, sizeof(obj), UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"size\":\"307200\""));
+  size_t got = 0U;
+  ui1_api(&srv, "GET", "/ui/api/storage/download/storage/v1/b/demo-ui.appspot.com/o/big.bin?alt=media", NULL, UI1_RESP);
+  got = strlen(ui1_body(g_ui1_resp));
+  CHECK(ui1_status(g_ui1_resp) == 200U && got == sizeof(obj));
+  femu_server_destroy(&srv);
+}
+
+/* Reads from `fd` (pumping the server) until `needle` is in `buf` past `len`, the spins run out or the peer closes. */
+static size_t ui1_read_until(femu_server_t *srv, int fd, char *buf, size_t cap, size_t len, const char *needle) {
+  for (int spin = 0; spin < 4000; spin++) {
+    buf[len] = '\0';
+    if (strstr(buf, needle) != NULL) break;
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, buf + len, cap - 1U - len);
+    if (r > 0) len += (size_t)r;
+    if (r == 0) break;
+  }
+  buf[len] = '\0';
+  return len;
+}
+
+/* The Firestore watch stream (reference `firestore_watch`): `ready`, then `resync` after a write (this build does not
+   list the changes), `reset` and the end after a reset; streams are bounded. */
+static FEMU_TEST_NOINLINE void test_ui_1_firestore_watch(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char buf[16384];
+  char req[512];
+  int n = snprintf(req, sizeof(req),
+                   "GET /ui/api/firestore/watch?project=demo-ui&database=(default) HTTP/1.1\r\nHost: localhost\r\n%s"
+                   "Accept: text/event-stream\r\n\r\n",
+                   ui1_token(&srv));
+  int fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  m7_send_all(&srv, fd, req, (size_t)n);
+  size_t len = ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+  CHECK(strstr(buf, "HTTP/1.1 200 ") == buf && strstr(buf, "text/event-stream") != NULL);
+  CHECK(strstr(buf, "event: ready\ndata: {\"database\":\"(default)\",\"project\":\"demo-ui\"}\n\n") != NULL);
+  char v[64];
+  CHECK(ui1_header(buf, "cache-control", v, sizeof(v)) && strcmp(v, "no-cache") == 0);
+  ui1_api(&srv, "PATCH", UI1_DOCS "/users/alice", "{\"fields\":{}}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  len = ui1_read_until(&srv, fd, buf, sizeof(buf), len, "event: resync\n");
+  CHECK(strstr(buf, "event: resync\ndata: {}\n\n") != NULL);
+  /* No write, no event. */
+  size_t before = len;
+  for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
+  ssize_t r = read(fd, buf + len, sizeof(buf) - 1U - len);
+  CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && len == before);
+  /* A reset ends the stream with `reset`. */
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/reset", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+  len = ui1_read_until(&srv, fd, buf, sizeof(buf), len, "event: reset\n");
+  CHECK(strstr(buf, "event: reset\ndata: {}\n\n") != NULL);
+  close(fd);
+  /* The watch takes only GET. */
+  ui1_api(&srv, "POST", "/ui/api/firestore/watch", "{}", UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 405U, "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  /* Without a project the default one is watched. */
+  n = snprintf(req, sizeof(req), "GET /ui/api/firestore/watch HTTP/1.1\r\nHost: localhost\r\n%s\r\n", ui1_token(&srv));
+  fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  m7_send_all(&srv, fd, req, (size_t)n);
+  buf[0] = '\0';
+  ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+  CHECK(strstr(buf, "data: {\"database\":null,\"project\":\"demo-ui\"}\n\n") != NULL);
+  close(fd);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
+  femu_server_destroy(&srv);
+}
+
+/* Starts `femu_cli up` (with `--ui-port <ui_port>` unless NULL) until it is ready, ends it by closing its stdin
+   (`--owner-stdin`), and tells whether it named the UI's address on stderr. */
+static bool ui1_cli_names_ui(const char *ui_port) {
+  char dir[] = "/tmp/femu-ui1-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char ready[128], err_path[128];
+  static char errout[65536];
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+  snprintf(err_path, sizeof(err_path), "%s/stderr.txt", dir);
+  int in[2];
+  CHECK(pipe(in) == 0);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    int o = open("/dev/null", O_WRONLY), e = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(127);
+    close(in[1]);
+    if (ui_port != NULL) {
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+            "--ui-port", ui_port, "--ready-file", ready, "--owner-stdin", (char *)NULL);
+    } else {
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+            "--ready-file", ready, "--owner-stdin", (char *)NULL);
+    }
+    _exit(127);
+  }
+  close(in[0]);
+  bool up = false;
+  for (int spin = 0; spin < 2000 && !up; spin++) {
+    int wstatus = 0;
+    if (waitpid(pid, &wstatus, WNOHANG) == pid) break;
+    up = access(ready, F_OK) == 0;
+    if (!up) usleep(5000);
+  }
+  CHECK(up);
+  close(in[1]);
+  int wstatus = 0;
+  CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+  s3_read_file(err_path, errout, sizeof(errout));
+  (void)unlink(err_path);
+  (void)unlink(ready);
+  (void)rmdir(dir);
+  const char *line = strstr(errout, "Emulator UI: http://127.0.0.1:");
+  return line != NULL && strtoul(line + 30, NULL, 10) > 0UL;
+}
+
+/* `femu_cli up --ui-port`: a port, `auto`, or 0 (off); anything else is a usage error. */
+static FEMU_TEST_NOINLINE void test_ui_1_cli(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  femu_ui_enable(&cfg, 4123U);
+  CHECK(cfg.product_ports[FEMU_UI_PRODUCT_SLOT].enabled && cfg.product_ports[FEMU_UI_PRODUCT_SLOT].port == 4123U);
+  CHECK(cfg.product_ports[FEMU_UI_PRODUCT_SLOT].ready_env == NULL);
+  CHECK(FEMU_UI_PRODUCT_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS);
+  /* A server without the UI reports no port. */
+  femu_server_t srv;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(femu_ui_bound_port(&srv) == 0U);
+  femu_server_destroy(&srv);
+  static const char *const k_bad[] = {"x", "-1", "65536", "", "4000x", "auto1"};
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "./build/femu_cli up --ui-port '%s' --http-port 0 --firestore-port 0 >/dev/null 2>&1",
+             k_bad[i]);
+    int rc = system(cmd);
+    CHECK(WIFEXITED(rc) && WEXITSTATUS(rc) == 2);
+  }
+  /* `auto` opens the UI and names its address; 0 and no flag keep it off (the default). */
+  CHECK(ui1_cli_names_ui("auto"));
+  CHECK(!ui1_cli_names_ui("0"));
+  CHECK(!ui1_cli_names_ui(NULL));
+}

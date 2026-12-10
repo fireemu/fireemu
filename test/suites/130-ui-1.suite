@@ -1,0 +1,16 @@
+# UI-1: Emulator UIのサーバ側（埋め込み資産、ブラウザ方針、データ・制御ポートへの転送）（test/test_ui_1.inc）。
+test_ui_1_asset_resolve
+test_ui_1_pure_checks
+test_ui_1_root_redirect
+test_ui_1_index_page
+test_ui_1_static_assets
+test_ui_1_guard
+test_ui_1_firestore_front
+test_ui_1_auth_front
+test_ui_1_storage_front
+test_ui_1_control_front
+test_ui_1_unwired
+test_ui_1_forward_path
+test_ui_1_bodies
+test_ui_1_firestore_watch
+test_ui_1_cli

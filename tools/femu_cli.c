@@ -24,6 +24,7 @@
 #include "femu_server.h"
 #include "femu_services.h"
 #include "femu_slice.h"
+#include "femu_ui.h"
 #include "femu_wire.h"
 
 static uint64_t monotonic_ns(void) {
@@ -1363,6 +1364,22 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
+    } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
+      /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); off by default. */
+      uint16_t ui_port = 0U;
+      if (strcmp(argv[i + 1], "auto") == 0) {
+        femu_ui_enable(&cfg, 0U);
+      } else if (!parse_product_port_flag(argv[i + 1], &ui_port)) {
+        fprintf(stderr, "femu_cli up: --ui-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      } else if (ui_port != 0U) {
+        femu_ui_enable(&cfg, ui_port);
+      } else {
+        memset(&cfg.product_ports[FEMU_UI_PRODUCT_SLOT], 0, sizeof(cfg.product_ports[FEMU_UI_PRODUCT_SLOT]));
+      }
+      ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
@@ -1458,6 +1475,9 @@ static int cmd_up(int argc, char **argv) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 2;
+  }
+  if (femu_ui_bound_port(&srv) != 0U) {
+    fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
   int rc = femu_server_run(&srv);
   femu_server_destroy(&srv);
