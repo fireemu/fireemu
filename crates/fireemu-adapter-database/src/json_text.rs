@@ -393,7 +393,7 @@ pub fn java_double(value: f64) -> String {
 }
 
 /// The shortest digits that read back to `magnitude` (finite and above zero), the nearest of
-/// them and the even one of two as near, as serde_json's writer (Ryu) finds them; and the
+/// them and the even one of two as near, as `serde_json`'s writer (Ryu) finds them; and the
 /// decimal exponent of the first digit. Rust's `{:e}` takes the upper of two as near
 /// (`1.0000000000000003E15` for 1000000000000000.25, where Java writes `...02E15`).
 fn shortest_digits(magnitude: f64) -> (String, i32) {
