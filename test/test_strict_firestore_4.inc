@@ -2852,7 +2852,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_filters(v
 }
 
 /* Reference `query.rs` `canonical_filter_cmp`: disjuncts sort by kind, then path (by segments, so `a.c` comes before
- * `b`), operator (in `FieldOp` declaration order: `==` before `<` before `<=`) and value, and `index.rs` lists the
+ * `b`, and a quoted segment ends at its closing backtick), operator (in `FieldOp` declaration order: `==` before `<` before `<=`) and value, and `index.rs` lists the
  * scans and the missing indexes in that order however the query is written. `Value` equality of arrays looks at every
  * element and no further. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_order(void) {
@@ -2870,6 +2870,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_order(voi
        " | index tasks C a:asc,b:asc,__name__:asc | index tasks C a:asc,c:asc,__name__:asc"},
       {"tasks C|or(and(isnull:a,eq:b),and(eq:a,eq:c))", "tasks C|or(and(eq:a,eq:c),and(isnull:a,eq:b))",
        " | index tasks C a:asc,c:asc,__name__:asc | index tasks C a:asc,b:asc,__name__:asc"},
+      {"tasks C|or(and(eq:`a b`.`c d`,eq:x),and(eq:`a b`.c,eq:y))", "tasks C|or(and(eq:`a b`.c,eq:y),and(eq:`a b`.`c d`,eq:x))",
+       " | index tasks C `a b`.c:asc,y:asc,__name__:asc | index tasks C `a b`.`c d`:asc,x:asc,__name__:asc"},
       {"tasks C|or(and(eq:b,gt:c),and(eq:a.c,gt:c))", "tasks C|or(and(eq:a.c,gt:c),and(eq:b,gt:c))",
        " | index tasks C a.c:asc,c:asc,__name__:asc | index tasks C b:asc,c:asc,__name__:asc"},
   };
