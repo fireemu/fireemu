@@ -212,7 +212,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
     const uint16_t refused = 401U;
     if (!strict && signing) {
       /* The retired key's token does not verify; the emulator profile's Storage reads it as no user, so the rules
-         refuse it with 403 (the reference answers 401 here). */
+         refuse it with 403. The reference answers 401: it keeps the signer through a
+         reset and a restore and refuses the token by its session epoch. This build retires the key instead, so the token
+         does not decode and is read as anonymous, hence 403. Carrying the epoch in signed tokens would match the reference
+         (handover). */
       CHECK(st == 403U && !w1_storage_has(&x, "eyJ"));
       CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 403U);
     } else if (!strict && restore) {
@@ -651,7 +654,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
     }
     uint16_t want = admit ? 200U : storage ? 401U : strict ? 403U : 401U;
     /* The emulator profile's Storage reads a token whose key was retired as no user, and its rules refuse that with
-       403 (the reference answers 401). */
+       403. The reference answers 401: it keeps the signer through a
+       reset and a restore and refuses the token by its session epoch. This build retires the key instead, so the token
+       does not decode and is read as anonymous, hence 403. Carrying the epoch in signed tokens would match the reference
+       (handover). */
     bool retired = !strict && signing && epoch != 0 && storage && !(tenant_scope && tenant_state != 1);
     if (retired) {
       want = 403U;
