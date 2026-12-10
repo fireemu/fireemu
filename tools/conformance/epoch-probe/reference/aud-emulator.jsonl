@@ -1,0 +1,6 @@
+{"case": "own", "storage": [200, null], "storage_meta": [200, null], "firestore": 200}
+{"case": "foreign", "storage": [200, null], "storage_meta": [200, null], "firestore": 401}
+{"case": "foreign-no-sub", "storage": [401, "invalid ID token: malformed token"], "storage_meta": [401, "invalid ID token: malformed token"], "firestore": 401}
+{"case": "foreign-tenant", "storage": [401, "invalid ID token: tenant claims require a registered project"], "storage_meta": [401, "invalid ID token: tenant claims require a registered project"], "firestore": 401}
+{"case": "own-other-user", "storage": [403, "Permission denied. No READ permission."], "storage_meta": [403, "Permission denied. No READ permission."], "firestore": 403}
+{"case": "empty-aud", "storage": [401, "invalid ID token: malformed token"], "storage_meta": [401, "invalid ID token: malformed token"], "firestore": 401}

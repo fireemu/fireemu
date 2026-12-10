@@ -9,7 +9,8 @@
    generation), the second it was issued in and the store's session epoch. The project's store honours a token when
      - it has issued a legacy token since it was last emptied (`legacy/issued`),
      - the token names no tenant,
-     - the token names the store's epoch (a reset and a wipe start another),
+     - (no session epoch: the project's store has none, reference store.rs 7009-7021, and `verify_legacy_token`
+       977-982 compares one only when the store has it; a reset and a wipe empty the store and keep the key),
      - the account exists, is enabled, and its `validSince` is not after the token's `iat`.
    The tenant's store honours none.
 
@@ -17,13 +18,14 @@
    not order a token against an account made after it.
 
    NoStaleAcceptance: whatever the store honours was issued by the project, not before the account's `validSince`,
-   and for the account as it is now (the same generation) - or for a local ID deleted and made again within the
-   second the token was issued in, which `validSince` (whole seconds) cannot tell apart. That last case is the
-   reference's too and is not closed here: only an administrator or a trusted custom-token signer chooses a local ID.
+   and for the account as it is now (the same generation) - or for a local ID deleted and made again no later than
+   the second the token was issued in (within that second, or after a reset or a wipe set the virtual clock back),
+   which `validSince` (whole seconds) cannot tell apart. That case is the reference's too (no epoch tells the store's
+   lives apart) and is not closed here: only an administrator or a trusted custom-token signer chooses a local ID.
 
    The constants switch one check off each, to show that the invariant needs it:
-     CheckEpoch = FALSE       a token of an account a wipe or a reset removed is honoured for the account made again
-                              after the clock was set back;
+     CheckEpoch = TRUE        the earlier design (8e47e68), which wrote a session epoch into the token and refused
+                              one of an earlier store; the reference does not, so the model's design is FALSE;
      CheckTenant = FALSE      a tenant's token is honoured for the project's account of the same local ID;
      CheckValidSince = FALSE  a token issued before a password change is honoured after it. *)
 EXTENDS Naturals, FiniteSets
@@ -128,8 +130,9 @@ TenantTokensRefused == \A h \in honoured : h.tok.scope = "project"
 \* A token issued before the account's current `validSince` is not honoured.
 RevokedTokensRefused == \A h \in honoured : h.validSince <= h.tok.iat
 
-\* A token of an earlier account under the local ID is not honoured, except one made again in the token's second.
-EarlierAccountsRefused == \A h \in honoured : h.tok.scope = "project" => (h.tok.gen = h.gen \/ h.created = h.tok.iat)
+\* A token of an earlier account under the local ID is not honoured, except for one made again no later than the
+\* token's second.
+EarlierAccountsRefused == \A h \in honoured : h.tok.scope = "project" => (h.tok.gen = h.gen \/ h.created <= h.tok.iat)
 
 NoStaleAcceptance == TenantTokensRefused /\ RevokedTokensRefused /\ EarlierAccountsRefused
 =============================================================================

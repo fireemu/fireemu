@@ -1,16 +1,19 @@
 # The legacy Identity Toolkit token under the strict profile (reference jwt.rs legacy_token_payload 914,
 # verify_legacy_token 956; identity_toolkit.rs verify_session_accepting_with_leeway 1497, LegacyTokens 1467).
-# test_strict_auth_5_legacy_token_pict runs every row: the request succeeds only for a token as issued on a route that
-# honours it, and whatever the answer, the other account of the fixture is as it was.
+# test_strict_auth_5_legacy_token_pict runs every row: the request succeeds only for a token as issued (or as issued
+# before a reset or a restore, or with an epoch claim added) on a route that honours it, and whatever the answer, the
+# other account of the fixture is as it was.
 #
 # Token: issued (as answered), other_account (as answered, beside another account's localId), cut (the claims segment
 # shortened), unsigned_copy (its claims under alg none, naming the other account), expired (exp + 300 s reached), early
 # (the clock before iat), deleted, disabled, revoked (the password replaced a second later), tenant (issued in a tenant
-# for the same localId), reset and restored (issued before), audience / no_epoch / issuer (claims replaced).
+# for the same localId), reset and restored (issued before; the holder there again), audience / issuer (claims
+# replaced), epoch_claim (a `fireemu_session_epoch` claim added, which the project, having no lifecycle epoch, does not
+# read: store.rs 7009-7021).
 Route: lookup, update, delete, cookie, callable
-Token: issued, other_account, cut, unsigned_copy, expired, early, deleted, disabled, revoked, tenant, reset, restored, audience, no_epoch, issuer
+Token: issued, other_account, cut, unsigned_copy, expired, early, deleted, disabled, revoked, tenant, reset, restored, audience, epoch_claim, issuer
 Signing: unsigned, signed
 
 # A signature covers the claims, so these exist only without one; an unsigned copy is a forgery only under signing.
-IF [Token] IN {"audience", "no_epoch", "issuer"} THEN [Signing] = "unsigned";
+IF [Token] IN {"audience", "epoch_claim", "issuer"} THEN [Signing] = "unsigned";
 IF [Token] = "unsigned_copy" THEN [Signing] = "signed";

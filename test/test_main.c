@@ -14635,8 +14635,15 @@ static uint16_t al_req(al_ctx_t *c, bool admin, const char *method, const char *
                          femu_slice_from_cstr(body), c->xh, &c->xhc, &c->body);
 }
 
+/* Searches the body's own bytes: the body is not NUL-terminated, and reading past it finds whatever an earlier
+ * answer left in the arena. */
 static bool al_has(const al_ctx_t *c, const char *needle) {
-  return c->body.len > 0U && strstr((const char *)c->body.ptr, needle) != NULL;
+  size_t n = strlen(needle);
+  if (n == 0U || c->body.len < n) return c->body.len > 0U && n == 0U;
+  for (size_t i = 0U; i + n <= c->body.len; i++) {
+    if (memcmp(c->body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
 }
 
 /* The claims text (the decoded second segment) of a token. */
@@ -25257,6 +25264,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_4.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
+#include "test_strict_auth_6.inc"
 #include "test_strict_storage_7.inc"
 #include "test_s7C.inc"
 #include "test_s7A.inc"
@@ -25432,6 +25440,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_RTDB_4(X) \
   FEMU_TEST_SUITES_WIRING_1(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
+  FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_7(X) \
   FEMU_TEST_SUITES_S7C(X) \
   FEMU_TEST_SUITES_S7A(X) \

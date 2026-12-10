@@ -110,18 +110,24 @@ schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
 # リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
 schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
-# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。期を見ない設計はリセット・復元より前のIDトークンを通す。
+# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。
 schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
-schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
 # 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
 schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
-# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。期・テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る。
+# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る（期は参照と同じく持たない）。
 schedule_tlc LegacyTokenLifecycle "$TLC_WORKERS_LIGHT"
-schedule_tlc_violation LegacyTokenLifecycle no_epoch EarlierAccountsRefused
 schedule_tlc_violation LegacyTokenLifecycle no_tenant TenantTokensRefused
 schedule_tlc_violation LegacyTokenLifecycle no_valid_since RevokedTokensRefused
+# リセット・復元の前に発行したIDトークンの判定が参照実装と両方向で一致すること（native/services/femu_auth.c、femu_bearer.c、femu_auth_tenant.c）。期を書いて比べる設計は参照が受理するトークンを拒否し、Storageがアカウントを読まない設計は参照が拒否するトークンを受理する。
+schedule_tlc TokenEpochAgreement "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TokenEpochAgreement epoch NoStricterThanRef
+schedule_tlc_violation TokenEpochAgreement loose NoLooserThanRef
+# strictのimportで1つのメールアドレスを複数のアカウントが持つときの索引（native/services/femu_auth.c の auth_email_owners）。持ち主の集合・作成順・lookupの持ち主・パスワードのサインイン先・EMAIL_EXISTSの判定が参照実装の2つの索引と一致する。それまでの持ち主を記録しない変種は持ち主を1人失い、いまの持ち主の鍵だけで判定する変種はEMAIL_EXISTSを返し損ねる。
+schedule_tlc EmailOwners "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation EmailOwners no_previous OwnersAgree
+schedule_tlc_violation EmailOwners active_only TakenAgrees
 # Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate

@@ -4506,8 +4506,8 @@ static bool se_adopt_claims(se_ctx_t *c, const femu_json_val_t *token_claims) {
  *      profile;
  *   2. another project's audience is a plain 403 under strict;
  *   3. a token that names a tenant is judged against that tenant, which must exist now (`unknown tenant`);
- *   4. the claims (issuer, audience, the tenant's or the project's session epoch, expiry with no allowance, the
- *      times) and the account of that store (known, not disabled; revoked refresh tokens are honoured);
+ *   4. the claims (issuer, audience, expiry with no allowance, the times; no session epoch, as the project's store has
+ *      no lifecycle epoch, store.rs 7009-7021) and the account of that store (known, not disabled; revoked refresh tokens are honoured);
  *   5. failing 4, an unsigned session that allows unsigned ID tokens still takes the SDK's mock token, in its exact
  *      shape only, for this project and a subject.
  * Any other refusal is 401 with the reference's reason. The token is never written to the answer.

@@ -1164,17 +1164,6 @@ static bool issue_user_tokens(const femu_services_t *svc,
       (void)femu_sbuf_puts(&pb, ",\"tenant\":");
       (void)femu_sbuf_put_json_str(&pb, tenant);
     }
-    /* Strict: the session epoch the token was issued in (`IdTokenClaims`, `firebase.fireemu_session_epoch`). A reset
-     * or a restore starts another, and the token is refused from then on. The emulator profile's tokens keep their
-     * shape and carry none. Neither does a signed token: its claims are production's, and a reset or a restore
-     * retires the key that signed it instead (`femu_services_reset_all`, `femu_services_restore`). */
-    if (strict && !svc->profile.id_token_signing_session_rsa) {
-      char session_epoch[65];
-      auth_session_epoch_text(svc, session_epoch);
-      (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
-      (void)femu_sbuf_put(&pb, session_epoch, 64U);
-      (void)femu_sbuf_put_byte(&pb, '"');
-    }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
   char tbuf[96];
@@ -2255,8 +2244,6 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
   if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
-  /* The epoch it was issued in is still the session's (`WrongSessionEpoch`): no reset or restore since. */
-  if (!auth_session_epoch_holds(svc, &claims)) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2311,8 +2298,8 @@ static bool auth_claim_i64(const femu_json_val_t *claims, const char *name, int6
  *    restore undo with the store; the emulator profile never issues one;
  *  - a tenant honours none, and the project none that names a tenant (the reference checks the store's tenant only;
  *    a tenant's token for a local ID the project also has would otherwise be the project account's);
- *  - unsigned, it names the session epoch at the top level as an ID token does under `firebase`; signed, a reset or a
- *    restore retires the key. */
+ *  - it names no session epoch, as an ID token names none: the project's store has no lifecycle epoch (store.rs
+ *    7009-7021, `legacy_token_payload` 1828-1839 writes `lifecycle_epoch_claim()`, which is then `None`). */
 #define FEMU_AUTH_LEGACY_TOKEN_ISSUER "https://identitytoolkit.google.com/"
 #define FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS 1209600LL
 static const char kAuthLegacyIssuedKey[] = "legacy/issued";
@@ -2365,13 +2352,6 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
     (void)femu_sbuf_puts(&pb, ",\"tenant\":");
     (void)femu_sbuf_put_json_str(&pb, tenant);
   }
-  if (!svc->profile.id_token_signing_session_rsa) {
-    char session_epoch[65];
-    auth_session_epoch_text(svc, session_epoch);
-    (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
-    (void)femu_sbuf_put(&pb, session_epoch, 64U);
-    (void)femu_sbuf_put_byte(&pb, '"');
-  }
   (void)femu_sbuf_put_byte(&pb, '}');
   femu_slice_t payload;
   return femu_sbuf_finish_arena(&pb, &payload) && auth_encode_session_jwt(svc, false, payload, arena, out_token);
@@ -2384,7 +2364,7 @@ static bool auth_claims_are_legacy(const femu_json_val_t *claims) {
 }
 
 /* The account a legacy token names (`verify_legacy_token`): this session's signature mode, the legacy issuer in a
- * store that issued one, no tenant on either side, the session epoch, this project's audience, not 300 seconds past
+ * store that issued one, no tenant on either side, this project's audience, not 300 seconds past
  * a whole-number `exp`, a whole-number `iat` not in the future, an existing (USER_NOT_FOUND), enabled (USER_DISABLED)
  * account whose `validSince` the `iat` is not before (TOKEN_EXPIRED). Anything else is INVALID_ID_TOKEN. */
 static bool auth_verify_legacy_token(const femu_services_t *svc,
@@ -2400,12 +2380,6 @@ static bool auth_verify_legacy_token(const femu_services_t *svc,
   if (svc->profile.kind != FEMU_PROFILE_STRICT || !auth_decode_session_jwt(svc, tok, arena, &claims)) return false;
   if (!auth_claims_are_legacy(&claims) || !femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthLegacyIssuedKey), &issued)) return false;
   if (auth_tenant_current().len > 0U || femu_json_object_get(&claims, femu_slice_from_cstr("tenant")) != NULL) return false;
-  if (!svc->profile.id_token_signing_session_rsa) {
-    char want[65];
-    auth_session_epoch_text(svc, want);
-    femu_slice_t got = auth_json_str_member(&claims, "fireemu_session_epoch");
-    if (got.ptr == NULL || !femu_ct_slice_eq(got, femu_slice_from_bytes((const uint8_t *)want, 64U))) return false;
-  }
   femu_slice_t aud = auth_json_str_member(&claims, "aud");
   if (aud.ptr == NULL || !femu_slice_eq(aud, project)) return false;
   int64_t exp_at = 0, iat = 0;
@@ -2482,7 +2456,6 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
   if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
-  if (!auth_session_epoch_holds(svc, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
   if (!auth_claim_i64(&claims, "exp", &exp_at) || now_secs >= exp_at) return false;
@@ -3429,6 +3402,200 @@ static bool auth_index_names(const femu_cow_btree_t *tree, femu_slice_t key, fem
   return key.ptr != NULL && femu_btree_get(tree, key, out_uid);
 }
 
+/* --- An Address with Several Owners (strict import) ---
+ *
+ * The reference keeps every owner of an address (`local_ids_for_email`, store.rs 2009-2051) beside the one an email
+ * lookup reaches (`local_id_for_email`). Production's import takes an address another account holds
+ * (`allow_shared_email`, identity_toolkit.rs 12904); nothing else does. `email/<addr>` stays the owner a lookup
+ * reaches; an import that shares an address records the owner `email/<addr>` named until then and the imported
+ * account under `emailown/<addr>\0<uid>`, valued with the order they were recorded in (`emailown#seq`). A record is
+ * never removed: it counts only while its account exists and holds the address, so a deletion or an address change
+ * needs no bookkeeping. verification/tla/EmailOwners.tla checks this against the reference's two indexes. */
+
+static const char kAuthEmailOwnerSeq[] = "emailown#seq";
+
+/* `emailown/<lowercase addr>\0` followed by `uid` (an empty `uid` gives the prefix of the address's records). */
+static femu_slice_t auth_email_owner_key(femu_arena_t *arena, femu_slice_t email, femu_slice_t uid) {
+  femu_slice_t ek = auth_email_key(arena, email);
+  if (ek.ptr == NULL) return ek;
+  size_t len = 9U + (ek.len - 6U) + 1U + uid.len;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, len);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, "emailown/", 9U);
+  if (ek.len > 6U) memcpy(buf + 9U, ek.ptr + 6U, ek.len - 6U);
+  buf[9U + ek.len - 6U] = 0U;
+  if (uid.len > 0U) memcpy(buf + 10U + ek.len - 6U, uid.ptr, uid.len);
+  return femu_slice_from_bytes(buf, len);
+}
+
+/* Records `uid` as an owner of `email` in `tree`. A record already there keeps its order unless `latest`: the
+ * imported account is the newest holder even when an earlier account of its uid left a record behind. */
+static bool auth_email_record_owner(femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t email, femu_slice_t uid,
+                                    bool latest) {
+  femu_slice_t key = auth_email_owner_key(arena, email, uid);
+  if (key.ptr == NULL) return false;
+  femu_slice_t existing;
+  if (!latest && femu_btree_get(tree, key, &existing)) return true;
+  uint64_t seq = 1U;
+  femu_slice_t stored;
+  if (femu_btree_get(tree, femu_slice_from_cstr(kAuthEmailOwnerSeq), &stored) && stored.len == 20U) {
+    seq = 0U;
+    for (size_t i = 0U; i < 20U; i++) seq = seq * 10U + (uint64_t)(stored.ptr[i] - '0');
+  }
+  char *text = (char *)femu_arena_alloc(arena, 2U * 21U);
+  if (text == NULL) return false;
+  snprintf(text, 21U, "%020" PRIu64, (uint64_t)seq);
+  snprintf(text + 21U, 21U, "%020" PRIu64, (uint64_t)(seq + 1U));
+  return femu_btree_upsert(tree, key, femu_slice_from_bytes((const uint8_t *)text, 20U), NULL) == FEMU_STORE_OK &&
+         femu_btree_upsert(tree, femu_slice_from_cstr(kAuthEmailOwnerSeq), femu_slice_from_bytes((const uint8_t *)text + 21U, 20U),
+                           NULL) == FEMU_STORE_OK;
+}
+
+typedef struct {
+  femu_slice_t uid;
+  femu_slice_t order; /* the record's 20 digits; empty for the lookup's owner without a record (sorted last) */
+  bool has_password;
+} auth_email_owner_t;
+
+typedef struct {
+  femu_arena_t *arena;
+  femu_slice_t *uids;
+  femu_slice_t *orders;
+  size_t count, cap;
+  size_t prefix_len;
+  bool oom;
+} auth_email_scan_t;
+
+static bool auth_email_scan_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  auth_email_scan_t *s = (auth_email_scan_t *)ctx;
+  if (s->count == s->cap) {
+    size_t cap = s->cap == 0U ? 4U : s->cap * 2U;
+    femu_slice_t *uids = (femu_slice_t *)femu_arena_alloc(s->arena, cap * sizeof(femu_slice_t));
+    femu_slice_t *orders = (femu_slice_t *)femu_arena_alloc(s->arena, cap * sizeof(femu_slice_t));
+    if (uids == NULL || orders == NULL) {
+      s->oom = true;
+      return false;
+    }
+    if (s->count > 0U) {
+      memcpy(uids, s->uids, s->count * sizeof(femu_slice_t));
+      memcpy(orders, s->orders, s->count * sizeof(femu_slice_t));
+    }
+    s->uids = uids;
+    s->orders = orders;
+    s->cap = cap;
+  }
+  s->uids[s->count] = femu_svc_arena_dup(s->arena, femu_slice_from_bytes(key.ptr + s->prefix_len, key.len - s->prefix_len));
+  s->orders[s->count] = femu_svc_arena_dup(s->arena, val);
+  if (s->uids[s->count].ptr == NULL || s->orders[s->count].ptr == NULL) {
+    s->oom = true;
+    return false;
+  }
+  s->count++;
+  return true;
+}
+
+static int auth_email_owner_cmp(const void *a, const void *b) {
+  const auth_email_owner_t *x = (const auth_email_owner_t *)a, *y = (const auth_email_owner_t *)b;
+  if (x->order.len == 0U || y->order.len == 0U) return (x->order.len == 0U) - (y->order.len == 0U);
+  return memcmp(x->order.ptr, y->order.ptr, 20U);
+}
+
+/* Whether the account `uid` of `tree` exists and holds `email` (`*out_found`); `false` when out of memory. */
+static bool auth_email_held_by(const femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t email, femu_slice_t uid,
+                               bool *out_found, auth_user_rec_t *out_rec) {
+  *out_found = false;
+  bool exists = false;
+  if (!load_user_by_uid(tree, uid, arena, &exists, out_rec, NULL)) return false;
+  if (!exists || out_rec->email.len == 0U) return true;
+  femu_slice_t a = auth_email_key(arena, email), b = auth_email_key(arena, out_rec->email);
+  if (a.ptr == NULL || b.ptr == NULL) return false;
+  *out_found = femu_slice_eq(a, b);
+  return true;
+}
+
+/* Every account of `tree` that holds `email`, in the order the reference creates them (`users_by_email`): the
+ * recorded owners in their order, then the lookup's owner when no record names it. `false` when out of memory. */
+static bool auth_email_owners(const femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t email, auth_email_owner_t **out,
+                              size_t *out_count) {
+  *out = NULL;
+  *out_count = 0U;
+  femu_slice_t lo = auth_email_owner_key(arena, email, femu_slice_from_bytes(NULL, 0U));
+  if (lo.ptr == NULL) return false;
+  uint8_t *hi_buf = (uint8_t *)femu_arena_alloc(arena, lo.len);
+  if (hi_buf == NULL) return false;
+  memcpy(hi_buf, lo.ptr, lo.len);
+  hi_buf[lo.len - 1U] = 1U; /* the byte after the separator */
+  auth_email_scan_t s;
+  memset(&s, 0, sizeof(s));
+  s.arena = arena;
+  s.prefix_len = lo.len;
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, lo};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(hi_buf, lo.len)};
+  (void)femu_btree_range_scan(tree, from, to, false, 0U, 0U, auth_email_scan_cb, &s);
+  if (s.oom) return false;
+  auth_email_owner_t *owners = (auth_email_owner_t *)femu_arena_alloc(arena, (s.count + 1U) * sizeof(auth_email_owner_t));
+  if (owners == NULL) return false;
+  size_t n = 0U;
+  bool active_recorded = false;
+  femu_slice_t active;
+  bool has_active = auth_index_names(tree, auth_email_key(arena, email), &active);
+  if (has_active) active = femu_svc_arena_dup(arena, active);
+  for (size_t i = 0U; i < s.count; i++) {
+    bool held = false;
+    auth_user_rec_t rec;
+    if (!auth_email_held_by(tree, arena, email, s.uids[i], &held, &rec)) return false;
+    if (!held) continue;
+    if (has_active && femu_slice_eq(active, s.uids[i])) active_recorded = true;
+    owners[n++] = (auth_email_owner_t){s.uids[i], s.orders[i], rec.password_hash.len > 0U};
+  }
+  if (has_active && !active_recorded) {
+    bool held = false;
+    auth_user_rec_t rec;
+    if (!auth_email_held_by(tree, arena, email, active, &held, &rec)) return false;
+    if (held) owners[n++] = (auth_email_owner_t){active, femu_slice_from_bytes(NULL, 0U), rec.password_hash.len > 0U};
+  }
+  qsort(owners, n, sizeof(auth_email_owner_t), auth_email_owner_cmp);
+  *out = owners;
+  *out_count = n;
+  return true;
+}
+
+/* Whether `email` belongs to an account of `tree` other than `self` (empty: any), as `email_owned_by_other`
+ * (store.rs 2009) judges it over every owner. Out of memory answers `true`: the caller refuses. */
+static bool auth_email_taken(const femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t email, femu_slice_t self) {
+  femu_slice_t active;
+  if (auth_index_names(tree, auth_email_key(arena, email), &active) && !femu_slice_eq(active, self)) return true;
+  auth_email_owner_t *owners = NULL;
+  size_t count = 0U;
+  if (!auth_email_owners(tree, arena, email, &owners, &count)) return true;
+  for (size_t i = 0U; i < count; i++) {
+    if (!femu_slice_eq(owners[i].uid, self)) return true;
+  }
+  return false;
+}
+
+/* The account a password sign-in with `email` reaches (`password_owner_by_email`, store.rs 5299): none without the
+ * lookup's owner; else the earliest owner with a password, else the lookup's owner. `false` when out of memory. */
+static bool auth_email_password_owner(const femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t email, bool *out_found,
+                                      femu_slice_t *out_uid) {
+  *out_found = false;
+  femu_slice_t active;
+  if (!auth_index_names(tree, auth_email_key(arena, email), &active)) return true;
+  *out_found = true;
+  *out_uid = femu_svc_arena_dup(arena, active);
+  if (out_uid->ptr == NULL) return false;
+  auth_email_owner_t *owners = NULL;
+  size_t count = 0U;
+  if (!auth_email_owners(tree, arena, email, &owners, &count)) return false;
+  for (size_t i = 0U; i < count; i++) {
+    if (owners[i].has_password) {
+      *out_uid = owners[i].uid;
+      break;
+    }
+  }
+  return true;
+}
+
 /* --- JSON Helpers Shared with the Other Auth Files (`femu_auth_internal.h`) --- */
 
 const femu_json_val_t *auth_json_path2(const femu_json_val_t *obj, const char *outer, const char *inner) {
@@ -3583,18 +3750,6 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
     femu_btree_destroy(&empty_auth);
     return false;
   }
-  /* The project's wipe starts another session epoch (`clear`, store.rs 2246-2248): an unsigned strict token issued
-   * before it names the old one. A tenant's wipe, which runs in the tenant's store, records nothing: its epoch is
-   * read from the project's side as well (`auth_session_epoch_text`), where the tenant's store is not at hand. */
-  if (auth_tenant_current().len == 0U) {
-    char count[24];
-    int n = snprintf(count, sizeof(count), "%" PRIu64, (uint64_t)(auth_project_wipe_count(&svc->auth_store) + 1ULL));
-    femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)count, (size_t)n));
-    if (text.ptr == NULL || femu_btree_upsert(&empty_auth, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), text, NULL) != FEMU_STORE_OK) {
-      femu_btree_destroy(&empty_auth);
-      return false;
-    }
-  }
   femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
   return true;
 }
@@ -3695,8 +3850,7 @@ static bool auth_admin_create(femu_services_t *svc,
     }
     rec.uid = want.uid;
   }
-  femu_slice_t owner;
-  if (want.email.len > 0U && auth_index_names(&svc->auth_store, auth_email_key(arena, want.email), &owner)) {
+  if (want.email.len > 0U && auth_email_taken(&svc->auth_store, arena, want.email, femu_slice_from_bytes(NULL, 0U))) {
     return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
   }
   char password_hex[65];
@@ -4263,17 +4417,19 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   return NULL;
 }
 
-/* Why a row that parsed is still not imported, or NULL: its address, number or federated identity belongs to
- * another account, or its uid exists and the request does not overwrite. */
+/* Why a row that parsed is still not imported, or NULL: its address (unless `shares_email`: production's import
+ * takes an address another account holds, `allow_shared_email`), number or federated identity belongs to another
+ * account, or its uid exists and the request does not overwrite. */
 static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
                                            const auth_user_rec_t *rec,
                                            bool exists,
                                            bool allow_overwrite,
+                                           bool shares_email,
                                            femu_arena_t *arena,
                                            char *why,
                                            size_t why_cap) {
   femu_slice_t owner;
-  if (rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
+  if (!shares_email && rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
       !femu_slice_eq(owner, rec->uid)) {
     snprintf(why, why_cap, "((Auth Emulator does not support importing duplicate email: %.*s))",
              (int)(rec->email.len > 320U ? 320U : rec->email.len), (const char *)rec->email.ptr);
@@ -4364,7 +4520,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     if (refusal == NULL) {
       oom = !load_user_by_uid(&staged, rec.uid, arena, &exists, &previous, NULL);
       if (oom) break;
-      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, arena, why, sizeof(why));
+      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, strict, arena, why, sizeof(why));
     }
     if (refusal != NULL) {
       oom = refusal[0] == '\0';
@@ -4383,7 +4539,18 @@ static bool auth_admin_batch_create(femu_services_t *svc,
       rec.tokens_revoked = rec.has_valid_since && rec.has_created_at &&
                            rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
     }
-    oom =(exists && !auth_staged_remove_user(&staged, &previous, arena)) || !auth_staged_put_user(&staged, &rec, arena);
+    oom = exists && !auth_staged_remove_user(&staged, &previous, arena);
+    /* An address another account holds: both are its owners from now on, the imported one the lookup's
+     * (`add_email_owner`, store.rs 2016-2023). */
+    if (!oom && strict && rec.email.len > 0U && auth_email_taken(&staged, arena, rec.email, rec.uid)) {
+      femu_slice_t active;
+      if (auth_index_names(&staged, auth_email_key(arena, rec.email), &active)) {
+        active = femu_svc_arena_dup(arena, active);
+        oom = active.ptr == NULL || !auth_email_record_owner(&staged, arena, rec.email, active, false);
+      }
+      oom = oom || !auth_email_record_owner(&staged, arena, rec.email, rec.uid, true);
+    }
+    oom = oom || !auth_staged_put_user(&staged, &rec, arena);
   }
   femu_slice_t error_rows;
   bool has_errors = errors.len > 0U;
@@ -7947,8 +8114,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (new_ek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      femu_slice_t ex_uid;
-      if (femu_btree_get(&svc->auth_store, new_ek, &ex_uid) && !femu_slice_eq(ex_uid, up_uid)) {
+      if (auth_email_taken(&svc->auth_store, arena, email, up_uid)) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       femu_slice_t old_email = urec.email;
@@ -8009,8 +8175,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (ek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      femu_slice_t ex_uid;
-      if (femu_btree_get(&svc->auth_store, ek, &ex_uid)) {
+      if (auth_email_taken(&svc->auth_store, arena, email, femu_slice_from_bytes(NULL, 0U))) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -8090,7 +8255,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (femu_btree_get(&svc->auth_store, uk, &ex_u2)) {
         return auth_reply_invalid(arena, "DUPLICATE_LOCAL_ID", out_status, out_reason, out_content_type, out_body);
       }
-      if (email.len > 0U && femu_btree_get(&svc->auth_store, ek, &ex_u2)) {
+      if (email.len > 0U && auth_email_taken(&svc->auth_store, arena, email, femu_slice_from_bytes(NULL, 0U))) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -8181,11 +8346,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const char *unknown_email = private_answers ? "INVALID_LOGIN_CREDENTIALS" : "EMAIL_NOT_FOUND";
     char got_hex[65];
     auth_hash_password_hex(svc, jpw->u.str_val, got_hex);
-    femu_slice_t uid_ref;
-    if (!femu_btree_get(&svc->auth_store, auth_email_key(arena, jem->u.str_val), &uid_ref)) {
+    /* The address's owner a password sign-in reaches (`password_owner_by_email`, store.rs 5299): of several, the
+     * earliest with a password. */
+    bool owned = false;
+    femu_slice_t uid;
+    if (!auth_email_password_owner(&svc->auth_store, arena, jem->u.str_val, &owned, &uid)) return auth_reply_oom(arena, AUTH_OUT);
+    if (!owned) {
       return auth_reply_invalid(arena, unknown_email, out_status, out_reason, out_content_type, out_body);
     }
-    femu_slice_t uid = femu_svc_arena_dup(arena, uid_ref);
     bool found = false;
     auth_user_rec_t urec;
     if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, &urec, NULL)) {
@@ -8439,6 +8607,38 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       for (size_t i = 0U; i < jems->u.array_val.count; i++) {
         if (jems->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
         femu_slice_t uid_r, uj;
+        if (strict_lookup) {
+          /* Every owner of the address, in creation order (`users_by_email`, store.rs 5282). */
+          auth_email_owner_t *owners = NULL;
+          size_t owner_count = 0U;
+          if (!auth_email_owners(&svc->auth_store, arena, jems->u.array_val.items[i].u.str_val, &owners, &owner_count)) {
+            femu_sbuf_free(&rb);
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (seen_count + owner_count > seen_cap) {
+            /* Room to remember every owner, so that one named twice is still reported once. */
+            size_t cap = seen_count + owner_count + seen_cap;
+            const uint8_t **grown = (const uint8_t **)femu_arena_alloc(arena, cap * sizeof(const uint8_t *));
+            if (grown == NULL) {
+              femu_sbuf_free(&rb);
+              return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+            }
+            if (seen_count > 0U) memcpy(grown, seen, seen_count * sizeof(const uint8_t *));
+            seen = grown;
+            seen_cap = cap;
+          }
+          for (size_t k = 0U; k < owner_count; k++) {
+            if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, owners[k].uid), &uj)) continue;
+            if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
+            bool written = false;
+            if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+              femu_sbuf_free(&rb);
+              return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+            }
+            if (written) em++;
+          }
+          continue;
+        }
         if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
           if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
@@ -8809,12 +9009,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     bool claim_email = false;
     if (target_u.email.len == 0U && a_email.len > 0U) {
-      femu_slice_t ex_em_uid;
       femu_slice_t cek = auth_email_key(arena, a_email);
       if (cek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+      /* Only an address no other account holds: an address several accounts share after a strict import is not
+       * given to another one by a link (`link_federated`, store.rs 4462-4500, sets no address). */
+      if (!auth_email_taken(&svc->auth_store, arena, a_email, target_u.uid)) {
         target_u.email = a_email;
         target_u.email_verified = a_ev;
         claim_email = true;
@@ -8943,7 +9144,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       if (target_u.email.len > 0U && !email_recycled) {
         femu_slice_t ek_chk = auth_email_key(arena, target_u.email);
-        if (ek_chk.ptr != NULL && femu_btree_get(&svc->auth_store, ek_chk, &ex_chk)) {
+        if (ek_chk.ptr != NULL && auth_email_taken(&svc->auth_store, arena, target_u.email, femu_slice_from_bytes(NULL, 0U))) {
           return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
       }
@@ -8994,12 +9195,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         auth_assign_emulator_valid_since(&live_u, now);
       } else {
         if (live_u.email.len == 0U && a_email.len > 0U) {
-          femu_slice_t ex_em_uid;
           femu_slice_t cek = auth_email_key(arena, a_email);
           if (cek.ptr == NULL) {
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
-          if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+          /* As before the hooks: only an address no other account holds. */
+          if (!auth_email_taken(&svc->auth_store, arena, a_email, live_u.uid)) {
             live_u.email = a_email;
             live_u.email_verified = a_ev;
             claim_email = true;
@@ -9308,9 +9509,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (ur.disabled) {
         return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
       }
-      femu_slice_t ex_u;
-      if (femu_btree_get(&svc->auth_store, auth_email_key(arena, new_email), &ex_u) &&
-          !femu_slice_eq(ex_u, target_uid)) {
+      if (auth_email_taken(&svc->auth_store, arena, new_email, target_uid)) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       orig_email = ur.email;
@@ -10142,12 +10341,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       femu_slice_t old_email = urec.email;
       if (o_kind == 4U && jnem != NULL && jnem->kind == FEMU_JSON_STRING && jnem->u.str_val.len > 0U) {
-        femu_slice_t ex_u;
         femu_slice_t nek = auth_email_key(arena, jnem->u.str_val);
         if (nek.ptr == NULL) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
+        if (auth_email_taken(&svc->auth_store, arena, jnem->u.str_val, uid)) {
           return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
         }
         urec.email = auth_stored_email(svc, arena, jnem->u.str_val);
@@ -10330,12 +10528,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           !auth_email_storable(jnew_em->u.str_val)) {
         return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
-      femu_slice_t ex_u;
       femu_slice_t nek = auth_email_key(arena, jnew_em->u.str_val);
       if (nek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      if (femu_btree_get(&svc->auth_store, nek, &ex_u) && !femu_slice_eq(ex_u, uid)) {
+      if (auth_email_taken(&svc->auth_store, arena, jnew_em->u.str_val, uid)) {
         return auth_reply_invalid(arena, "EMAIL_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
       if (!ascii_case_eq(old_email, jnew_em->u.str_val)) {

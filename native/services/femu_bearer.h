@@ -24,7 +24,6 @@ typedef enum {
   FEMU_BEARER_EXPIRED,
   FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project or tenant */
   FEMU_BEARER_USER_DISABLED,
-  FEMU_BEARER_SESSION_EPOCH, /* the token names another session epoch (before a reset or a restore), or none */
   FEMU_BEARER_TENANT_PROJECT, /* Cloud Storage: a tenant's token whose audience is another project */
   FEMU_BEARER_NO_STORE        /* Cloud Storage: the bucket's project has no Auth store here (`actual` names it) */
 } femu_bearer_verdict_t;
@@ -68,8 +67,8 @@ femu_bearer_verdict_t femu_bearer_decode_unsigned(femu_slice_t token, femu_arena
 bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena);
 
 /* The claims of a decoded token (`validate_token_claims`): issuer, audience, tenant
- * (`femu_auth_view_tenant_claim_admitted`, which also judges a tenant's session epoch), the project's session epoch
- * for a token of no tenant, expiry, issue and sign-in times, subject. */
+ * (`femu_auth_view_tenant_claim_admitted`), expiry, issue and sign-in times, subject. No session epoch: the project's
+ * store has no lifecycle epoch (store.rs 7009-7021), so `validate_token_claims` (jwt.rs 1418-1430) compares none. */
 femu_bearer_verdict_t femu_bearer_check_claims(const femu_services_t *svc,
                                                const femu_bearer_policy_t *policy,
                                                femu_arena_t *arena,
@@ -100,11 +99,10 @@ femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *sv
  * token). */
 femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io);
 
-/* Whether an unsigned strict session refuses `claims` for their tenant or their session epoch (jwt.rs
- * `validate_token_claims`, `WrongTenant` and `WrongSessionEpoch`): a project token must carry the epoch the session
- * is in, which a reset and a restore replace; a tenant's token must name a tenant that exists or was deleted in this
- * run, and that tenant's epoch. Always `false` for the emulator profile and for a session that signs (its key is
- * retired instead). */
+/* Whether an unsigned strict session refuses `claims` for their tenant (jwt.rs `validate_token_claims`,
+ * `WrongTenant`): a tenant's token must name a tenant that exists or was deleted in this run. The project's store
+ * has no lifecycle epoch (store.rs 7009-7021), so no session epoch is judged. Always `false` for the emulator profile
+ * and for a session that signs (its tokens are verified in full instead). */
 bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
 
 /* The reference's text for a refusal (`JwtError`'s `Display`), in the arena; a value the token carried is quoted only
