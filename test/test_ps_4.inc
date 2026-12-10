@@ -34,7 +34,8 @@
   X(test_ps_4_next_deadline)           \
   X(test_ps_4_alloc_failure)           \
   X(test_ps_4_delivery_pict)           \
-  X(test_ps_4_ps3_leftovers)
+  X(test_ps_4_ps3_leftovers)          \
+  X(test_ps_4_mutation_gaps)
 
 /* --- Shared helpers --- */
 
@@ -3751,4 +3752,200 @@ static FEMU_TEST_NOINLINE void test_ps_4_ps3_leftovers(void) {
     femu_ps_error_reset(&err);
     ps2_end();
   }
+}
+
+/* --- Survivors of the first mutation run over femu_ps_clock.c, femu_ps_delivery.c and femu_ps_publish.c --- */
+
+static void ps4_enqueue_at(ps4_sub_t *sub, const char *id, int64_t publish_nanos) {
+  femu_ps_message_t m = ps4_message("x");
+  femu_ps_stored_t *stored = femu_ps_stored_new(&m, ps2_s(id), publish_nanos);
+  CHECK(stored != NULL);
+  PS3_OK(femu_ps_sub_enqueue(sub->state, &sub->config, stored, ps4_at(100), &err));
+  femu_ps_stored_release(stored);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_4_mutation_gaps(void) {
+  /* Backoff: a 1 ns maximum is a positive bound, and a backoff one below the maximum still doubles up to it. */
+  CHECK(femu_ps_retry_backoff(1, 1, 1U) == 1 && femu_ps_retry_backoff(1, 1, 5U) == 1);
+  CHECK(femu_ps_retry_backoff(3, 4, 1U) == 3 && femu_ps_retry_backoff(3, 4, 2U) == 4);
+
+  /* The delivery clock remembers a wall reading one nanosecond on, so an equal reading after it adds nothing. */
+  femu_ps_delivery_clock_t clock;
+  femu_ps_delivery_clock_init(&clock, 0, 100U, true);
+  CHECK(femu_ps_delivery_clock_observe(&clock, 0, 101U, true) == 1);
+  CHECK(femu_ps_delivery_clock_observe(&clock, 0, 101U, true) == 1);
+  CHECK(femu_ps_delivery_clock_offset(&clock) == 1);
+  /* An offset of exactly 2^63 reads as the largest offset, never as a negative one. */
+  femu_ps_delivery_clock_init(&clock, INT64_MIN, 0U, true);
+  CHECK(femu_ps_delivery_clock_observe(&clock, INT64_MIN, 9223372036854775808ULL, true) == 0);
+  CHECK(femu_ps_delivery_clock_offset(&clock) == INT64_MAX);
+
+  /* Attribute keys where one is a prefix of the other are stored in key byte order whatever order they came in.
+     The byte after the short key in the stored block sorts above the long key's next byte, so a comparison that
+     read past the short key would invert the order. */
+  static const char *const kOrders[3][3] = {{"ab", "a", NULL}, {"a", "ab", NULL}, {"b", "ab", "a"}};
+  static const char *const kValues[3] = {"1", "z", "2"};
+  for (size_t o = 0U; o < 3U; o++) {
+    femu_ps_attr_t attrs[3];
+    size_t n = kOrders[o][2] == NULL ? 2U : 3U;
+    for (size_t i = 0U; i < n; i++) attrs[i] = (femu_ps_attr_t){ps2_s(kOrders[o][i]), ps2_s(kValues[i])};
+    if (o == 0U) attrs[1].value = ps2_s("z");
+    femu_ps_message_t m = ps4_message("d");
+    m.attrs = attrs;
+    m.attr_count = n;
+    femu_ps_stored_t *stored = femu_ps_stored_new(&m, ps2_s("m1"), 0);
+    CHECK(stored != NULL && stored->message.attr_count == n);
+    CHECK(ps2_slice_is(stored->message.attrs[0].key, "a") && ps2_slice_is(stored->message.attrs[1].key, "ab"));
+    if (n == 3U) CHECK(ps2_slice_is(stored->message.attrs[2].key, "b"));
+    if (o == 0U) CHECK(ps2_slice_is(stored->message.attrs[0].value, "z"));
+    femu_ps_stored_release(stored);
+  }
+
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  PS3_OK(ps3_create_topic(reg, PS3_T, &err));
+  PS3_OK(ps3_create_sub(reg, PS3_S, PS3_T, &err));
+  PS3_OK(ps3_create_sub(reg, PS4_S1, PS3_T, &err));
+
+  /* Chosen message ids: "m" twice, with "ma" between them in byte order. The ids share one buffer, so reading past a
+     one-byte id sees "z" after the first and "a" after the second. */
+  {
+    static const char kBuffer[] = "mzma";
+    femu_slice_t ids[3] = {femu_slice_from_bytes((const uint8_t *)kBuffer, 1U),
+                           femu_slice_from_bytes((const uint8_t *)kBuffer + 2, 2U),
+                           femu_slice_from_bytes((const uint8_t *)kBuffer + 2, 1U)};
+    femu_ps_message_t ms[3] = {ps4_message("1"), ps4_message("2"), ps4_message("3")};
+    femu_ps_error_t e;
+    femu_ps_error_init(&e);
+    CHECK(!femu_ps_publish_with_message_ids(reg, ps2_s(PS3_T), ms, ids, 3U, ps4_s(100), NULL, &e));
+    CHECK(ps3_err_is(&e, FEMU_PS_INVALID_ARGUMENT,
+                     "a message identifier must be non-empty and unique within one publication"));
+    femu_ps_error_reset(&e);
+    /* Without the second "m" they are distinct. */
+    PS3_OK(femu_ps_publish_with_message_ids(reg, ps2_s(PS3_T), ms, ids, 2U, ps4_s(100), NULL, &err));
+    CHECK(ps4_entries(reg, PS3_S) == 2U);
+  }
+
+  /* The earliest deadline over subscriptions one nanosecond apart, the later one first in registry order. */
+  {
+    femu_ps_pull_result_t a = ps4_pull(reg, PS3_S, 10U, femu_ps_times_logical(ps4_s(100) + 1));
+    femu_ps_pull_result_t b = ps4_pull(reg, PS4_S1, 10U, femu_ps_times_logical(ps4_s(100)));
+    CHECK(a.received_count == 2U && b.received_count == 2U);
+    int64_t later = 0;
+    int64_t sooner = 0;
+    CHECK(femu_ps_sub_next_pull_deadline(ps4_ref(reg, PS3_S).state, ps4_ref(reg, PS3_S).config, ps4_at(100), &later));
+    CHECK(femu_ps_sub_next_pull_deadline(ps4_ref(reg, PS4_S1).state, ps4_ref(reg, PS4_S1).config, ps4_at(100),
+                                         &sooner));
+    CHECK(later == sooner + 1);
+    int64_t earliest = 0;
+    CHECK(femu_ps_next_deadline(reg, ps4_at(100), &earliest) && earliest == sooner);
+
+    /* Both ids of one frame get the new deadline, the last one too; the same for one deadline over several ids. */
+    femu_slice_t *ids = malloc(2U * sizeof(femu_slice_t));
+    CHECK(ids != NULL);
+    ids[0] = femu_slice_from_bytes((const uint8_t *)a.received[0].ack_id, a.received[0].ack_id_len);
+    ids[1] = femu_slice_from_bytes((const uint8_t *)a.received[1].ack_id, a.received[1].ack_id_len);
+    uint32_t *seconds = malloc(2U * sizeof(uint32_t));
+    CHECK(seconds != NULL);
+    seconds[0] = 60U;
+    seconds[1] = 60U;
+    PS3_OK(femu_ps_modify_ack_deadlines(reg, ps2_s(PS3_S), ids, seconds, 2U, ps4_at(100), &err));
+    femu_slice_t *other = malloc(2U * sizeof(femu_slice_t));
+    CHECK(other != NULL);
+    other[0] = femu_slice_from_bytes((const uint8_t *)b.received[0].ack_id, b.received[0].ack_id_len);
+    other[1] = femu_slice_from_bytes((const uint8_t *)b.received[1].ack_id, b.received[1].ack_id_len);
+    PS3_OK(femu_ps_modify_ack_deadline(reg, ps2_s(PS4_S1), other, 2U, 60U, ps4_at(100), &err));
+    femu_ps_expire_all(reg, ps4_at(130));
+    size_t kept = 2U;
+    PS3_OK(femu_ps_retain_outstanding_ack_ids(reg, ps2_s(PS3_S), ids, &kept, ps4_at(130), &err));
+    CHECK(kept == 2U);
+    kept = 2U;
+    PS3_OK(femu_ps_retain_outstanding_ack_ids(reg, ps2_s(PS4_S1), other, &kept, ps4_at(130), &err));
+    CHECK(kept == 2U);
+    free(ids);
+    free(seconds);
+    free(other);
+    femu_ps_pull_result_free(&a);
+    femu_ps_pull_result_free(&b);
+  }
+
+  /* A negative push minimum reads as zero. */
+  femu_ps_set_push_minimum_redelivery_interval(reg, -1);
+  CHECK(femu_ps_push_minimum_redelivery_interval(reg) == 0);
+
+  /* A missing subscription is named in the error only when every byte is printable ASCII ('!' to '~'). */
+  static const struct {
+    const char *name;
+    const char *message;
+  } kMissing[] = {
+      {"projects/p/subscriptions/!x~", "subscription projects/p/subscriptions/!x~ not found"},
+      {"projects/p/subscriptions/a b", "subscription not found"},
+      {"projects/p/subscriptions/a\x7f", "subscription not found"},
+      {"projects/p/subscriptions/a\x1f", "subscription not found"},
+      {"projects/p/subscriptions/a\x80", "subscription not found"},
+  };
+  for (size_t i = 0U; i < sizeof(kMissing) / sizeof(kMissing[0]); i++) {
+    femu_ps_error_t e;
+    femu_ps_error_init(&e);
+    CHECK(!femu_ps_expire_lapsed(reg, ps2_s(kMissing[i].name), ps4_at(100), &e));
+    CHECK(ps3_err_is(&e, FEMU_PS_NOT_FOUND, kMissing[i].message));
+    femu_ps_error_reset(&e);
+  }
+  femu_ps_registry_free(reg);
+
+  /* The ack-id index grows while leases are outstanding: the earlier leases stay findable. */
+  ps4_sub_t sub;
+  ps4_sub_init(&sub);
+  for (int i = 1; i <= 12; i++) {
+    char id[8];
+    snprintf(id, sizeof(id), "m%d", i);
+    ps4_enqueue(&sub, id, "x", 100);
+  }
+  ps4_pull_expect(&sub, 1U, ps4_at(100), "m1", NULL);
+  ps4_pull_expect(&sub, 11U, ps4_at(100), "m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12", NULL);
+  CHECK(femu_ps_sub_is_outstanding(sub.state, ps2_s("ack-1")));
+  CHECK(ps4_ack1(&sub, "ack-1") == 1U && ps4_ack1(&sub, "ack-1") == 0U);
+  for (int i = 2; i <= 12; i++) {
+    char ack[16];
+    snprintf(ack, sizeof(ack), "ack-%d", i);
+    CHECK(ps4_ack1(&sub, ack) == 1U);
+  }
+  CHECK(femu_ps_sub_outstanding_count(sub.state) == 0U);
+  ps4_sub_free(&sub);
+
+  /* Reclaiming acknowledged entries at the byte bound moves the outstanding ones: each is found once. */
+  ps4_sub_init(&sub);
+  ps4_enqueue(&sub, "m1", "x", 100);
+  ps4_enqueue(&sub, "m2", "x", 100);
+  ps4_enqueue(&sub, "m3", "x", 100);
+  ps4_pull_expect(&sub, 3U, ps4_at(100), "m1,m2,m3", NULL);
+  CHECK(ps4_ack1(&sub, "ack-1") == 1U);
+  femu_ps_sub_debug_set_retained_bytes(sub.state, FEMU_PS_MAX_RETAINED_BYTES_PER_SUB);
+  ps4_enqueue(&sub, "m4", "x", 100);
+  CHECK(femu_ps_sub_entry_count(sub.state) == 3U && femu_ps_sub_outstanding_count(sub.state) == 2U);
+  CHECK(ps4_ack1(&sub, "ack-3") == 1U && ps4_ack1(&sub, "ack-3") == 0U);
+  CHECK(ps4_ack1(&sub, "ack-2") == 1U && ps4_ack1(&sub, "ack-2") == 0U);
+  CHECK(femu_ps_sub_outstanding_count(sub.state) == 0U);
+  ps4_pull_expect(&sub, 10U, ps4_at(100), "m4", NULL);
+  CHECK(ps4_ack1(&sub, "ack-4") == 1U && femu_ps_sub_outstanding_count(sub.state) == 0U);
+  ps4_sub_free(&sub);
+
+  /* The oldest unacknowledged publish time and the earliest available instant, with the later entry one
+     nanosecond earlier than the one before it. */
+  ps4_sub_init(&sub);
+  ps4_enqueue_at(&sub, "m1", ps4_s(100));
+  ps4_enqueue_at(&sub, "m2", ps4_s(100) - 1);
+  int64_t oldest = 0;
+  CHECK(femu_ps_sub_oldest_unacked_publish_time(sub.state, &oldest) && oldest == ps4_s(100) - 1);
+  ps4_pull_expect(&sub, 2U, ps4_at(100), "m1,m2", NULL);
+  /* Deadlines one nanosecond apart, the later one first in the log: the shortcut and the full scan agree. */
+  ps4_modify(&sub, "ack-1", 10U, femu_ps_times_logical(ps4_s(100) + 1));
+  ps4_modify(&sub, "ack-2", 10U, ps4_at(100));
+  CHECK(ps4_next_deadline(&sub, ps4_at(100)) == ps4_s(110));
+  /* Nacked one nanosecond apart, the later one first: the earliest available instant is the second's. */
+  ps4_modify(&sub, "ack-1", 0U, femu_ps_times_logical(ps4_s(200) + 1));
+  ps4_modify(&sub, "ack-2", 0U, ps4_at(200));
+  int64_t available = 0;
+  CHECK(femu_ps_sub_next_available_at(sub.state, &sub.config, &available) && available == ps4_s(200));
+  ps4_sub_free(&sub);
 }

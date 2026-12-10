@@ -23,3 +23,4 @@ test_ps_4_next_deadline
 test_ps_4_alloc_failure
 test_ps_4_delivery_pict
 test_ps_4_ps3_leftovers
+test_ps_4_mutation_gaps
