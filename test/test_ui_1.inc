@@ -49,7 +49,8 @@
   X(test_ui_1_all_slots)          \
   X(test_ui_1_destroy_held)       \
   X(test_ui_1_guard_names)        \
-  X(test_ui_1_asset_edges)
+  X(test_ui_1_asset_edges)        \
+  X(test_ui_1_more_edges)
 
 /* --- A daemon with the UI port --- */
 
@@ -2019,7 +2020,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_large_upload(void) {
     if (peer < 0) {
       peer = accept(lfd, NULL, NULL);
       if (peer >= 0) CHECK(fcntl(peer, F_SETFL, fcntl(peer, F_GETFL, 0) | O_NONBLOCK) == 0);
-    } else if (!answered) {
+    } else if (!answered && spin > 3000L) { /* read late, so the front meets a full socket buffer */
       char b[65536];
       ssize_t r = read(peer, b, sizeof(b));
       if (r > 0) {
@@ -2312,4 +2313,73 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_edges(void) {
   static const char k_want[] = "x<script nonce=\"n\">window.__FIREEMU__ = \\u003c;</script></head>";
   CHECK(out.len == sizeof(k_want) - 1U && memcmp(out.ptr, k_want, out.len) == 0);
   femu_arena_destroy(&arena);
+}
+
+/* The rest of the edges: the Storage address in the configuration, the debug spelling of a space and of the last
+   control character, the header table's bound, and every held request expiring at once. */
+static FEMU_TEST_NOINLINE void test_ui_1_more_edges(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  uint16_t data_port = srv.bound_firestore_port;
+  srv.bound_http_port = fake;
+  /* Without a Storage port of its own, Storage answers on the data port. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, "junk");
+  char want[160];
+  snprintf(want, sizeof(want), "\"storageAddr\":\"127.0.0.1:%u\"", (unsigned)data_port);
+  CHECK(ui1_has(g_ui1_resp, 200U, want));
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets?project=a%20b%1F", NULL, NULL, "junk");
+  CHECK(ui1_is(g_ui1_resp, 404U,
+               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns project \\\"a b\\\\u{1f}\\\"\"}}"));
+  close(lfd);
+
+  /* 32 headers of the port travel; the 33rd and later do not. */
+  lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  static char answer[4096];
+  size_t at = (size_t)snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\n");
+  for (int i = 0; i < 33; i++) at += (size_t)snprintf(answer + at, sizeof(answer) - at, "X-H%02d: %d\r\n", i, i);
+  snprintf(answer + at, sizeof(answer) - at, "Content-Length: 0\r\n\r\n");
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL, answer);
+  char v[16];
+  CHECK(ui1_status(g_ui1_resp) == 200U);
+  CHECK(ui1_header(g_ui1_resp, "x-h00", v, sizeof(v)) && ui1_header(g_ui1_resp, "x-h31", v, sizeof(v)) &&
+        strcmp(v, "31") == 0);
+  CHECK(!ui1_header(g_ui1_resp, "x-h32", v, sizeof(v)));
+  close(lfd);
+  femu_server_destroy(&srv);
+
+  /* Every slot held when the holds run out: each page gets its 504. */
+  g_ui1_now = 1000U;
+  femu_product_port_set_clock(ui1_clock);
+  ui1_start(&srv);
+  lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  enum { N = (int)FEMU_UI_MAX_FORWARDS };
+  int pages[N], peers[N];
+  char req[512];
+  int n = snprintf(req, sizeof(req), "GET %s/users/a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n", UI1_DOCS,
+                   ui1_token(&srv));
+  for (int i = 0; i < N; i++) {
+    pages[i] = m7_connect_loopback(femu_ui_bound_port(&srv));
+    m7_send_all(&srv, pages[i], req, (size_t)n);
+  }
+  int accepted = 0;
+  for (int spin = 0; spin < 4000 && accepted < N; spin++) {
+    (void)femu_server_step(&srv, 1);
+    int p = accept(lfd, NULL, NULL);
+    if (p >= 0) peers[accepted++] = p;
+  }
+  CHECK(accepted == N);
+  g_ui1_now += 300000U;
+  for (int i = 0; i < N; i++) {
+    ui1_read_answer(&srv, pages[i]);
+    CHECK(strncmp(g_ui1_resp, "HTTP/1.1 504 ", 13U) == 0);
+    close(pages[i]);
+  }
+  for (int i = 0; i < accepted; i++) close(peers[i]);
+  close(lfd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
 }

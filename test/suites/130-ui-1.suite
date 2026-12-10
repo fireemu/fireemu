@@ -37,3 +37,4 @@ test_ui_1_all_slots
 test_ui_1_destroy_held
 test_ui_1_guard_names
 test_ui_1_asset_edges
+test_ui_1_more_edges
