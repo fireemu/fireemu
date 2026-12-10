@@ -22,8 +22,11 @@ typedef enum {
   FEMU_BEARER_AUDIENCE,
   FEMU_BEARER_TENANT, /* `firebase.tenant` names no tenant of this project */
   FEMU_BEARER_EXPIRED,
-  FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project */
-  FEMU_BEARER_USER_DISABLED
+  FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project or tenant */
+  FEMU_BEARER_USER_DISABLED,
+  FEMU_BEARER_SESSION_EPOCH, /* the token names another session epoch (before a reset or a restore), or none */
+  FEMU_BEARER_TENANT_PROJECT, /* Cloud Storage: a tenant's token whose audience is another project */
+  FEMU_BEARER_NO_STORE        /* Cloud Storage: the bucket's project has no Auth store here (`actual` names it) */
 } femu_bearer_verdict_t;
 
 /* What the request's surface expects of the claims. */
@@ -42,6 +45,7 @@ typedef struct {
   femu_json_val_t claims; /* an object, in the arena */
   femu_slice_t actual;    /* the refused `alg`, `iss`, `aud` or tenant, for the surface's message (may be empty) */
   femu_slice_t expected;  /* the issuer or audience that was expected */
+  bool tenant_named;      /* `actual` is a tenant the token named as a string (possibly the empty one) */
 } femu_bearer_result_t;
 
 /* Whether the session signs its tokens: then only a token it signed names a caller, on every surface. */
@@ -54,8 +58,18 @@ femu_bearer_verdict_t femu_bearer_decode(const femu_services_t *svc,
                                          femu_arena_t *arena,
                                          femu_bearer_result_t *out);
 
-/* The claims of a decoded token: issuer, audience, tenant (`femu_auth_token_tenant_admitted`), expiry, issue and
- * sign-in times, subject. */
+/* `femu_bearer_decode` for a session that does not sign (`decode_token` without a signer): `alg` is `none` and the
+ * signature segment is empty. Any other algorithm is `FEMU_BEARER_ALGORITHM`. */
+femu_bearer_verdict_t femu_bearer_decode_unsigned(femu_slice_t token, femu_arena_t *arena, femu_bearer_result_t *out);
+
+/* Whether `token` has the exact shape of the SDK's mock token (`is_sdk_mock_token`): three segments, a header that
+ * decodes to exactly `{"alg":"none","type":"JWT"}`, and an empty signature. The token this build issues unsigned
+ * carries `typ` and is not that shape. */
+bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena);
+
+/* The claims of a decoded token (`validate_token_claims`): issuer, audience, tenant
+ * (`femu_auth_view_tenant_claim_admitted`, which also judges a tenant's session epoch), the project's session epoch
+ * for a token of no tenant, expiry, issue and sign-in times, subject. */
 femu_bearer_verdict_t femu_bearer_check_claims(const femu_services_t *svc,
                                                const femu_bearer_policy_t *policy,
                                                femu_arena_t *arena,
@@ -68,17 +82,30 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
                                          femu_arena_t *arena,
                                          femu_bearer_result_t *out);
 
+/* Which Auth store Cloud Storage judges a decoded token against (`storage.rs` `principal_or_message`, the routing
+ * before the claims are read): a token that names a tenant (any string, the empty one included) must name one that
+ * exists now, or it is `FEMU_BEARER_TENANT` (`unknown tenant`); a deleted tenant's token is refused here, where
+ * Firestore still honours it. With `foreign_audience` (the emulator profile only; strict answered 403 before) a
+ * tenant's token is `FEMU_BEARER_TENANT_PROJECT`. Without `own_project` the bucket belongs to another session's
+ * project, whose tenants this build does not keep: every tenant is unknown there. */
+femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
+                                                       bool foreign_audience,
+                                                       bool own_project,
+                                                       femu_arena_t *arena,
+                                                       femu_bearer_result_t *io);
+
 /* The account of a token whose claims stood (reference `verify_id_token_account`, which Cloud Storage runs and
- * Firestore does not): the subject must be an account of the project, and not a disabled one. Revoked refresh tokens
- * do not refuse it (Storage honours such a token). A token of a tenant is not judged here: the tenant's accounts are
- * reachable only inside an Auth request. */
+ * Firestore does not): the subject must be an account of the store the token is judged against (the project's, or
+ * the tenant's it names), and not a disabled one. Revoked refresh tokens do not refuse it (Storage honours such a
+ * token). */
 femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io);
 
-/* Whether an unsigned strict session refuses `claims` for their session epoch (jwt.rs `validate_token_claims`,
- * `WrongSessionEpoch`): a project token must carry the epoch the session is in, which a reset and a restore replace.
- * Always `false` for the emulator profile, for a session that signs (its key is retired instead) and for a token of
- * a tenant (the tenant's epoch is Auth's to judge). */
-bool femu_bearer_unsigned_epoch_refused(const femu_services_t *svc, const femu_json_val_t *claims);
+/* Whether an unsigned strict session refuses `claims` for their tenant or their session epoch (jwt.rs
+ * `validate_token_claims`, `WrongTenant` and `WrongSessionEpoch`): a project token must carry the epoch the session
+ * is in, which a reset and a restore replace; a tenant's token must name a tenant that exists or was deleted in this
+ * run, and that tenant's epoch. Always `false` for the emulator profile and for a session that signs (its key is
+ * retired instead). */
+bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
 
 /* The reference's text for a refusal (`JwtError`'s `Display`), in the arena; a value the token carried is quoted only
  * when it is plain printable ASCII, and a refusal without one is `malformed token`. Never contains the token. */
