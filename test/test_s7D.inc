@@ -33,7 +33,11 @@
   X(test_s7d_idt_foreign_project) \
   X(test_s7d_idt_emulator_profile) \
   X(test_s7d_idt_near_misses) \
-  X(test_s7d_idt_unknown_tenant)
+  X(test_s7d_idt_unknown_tenant) \
+  X(test_s7d_ver_declared_empty_bucket) \
+  X(test_s7d_ver_session_registry_near_misses) \
+  X(test_s7d_ver_emulator_ignores_filters) \
+  X(test_s7d_ver_filtered_listing_model)
 
 #define S7D_BUCKET "demo-app.appspot.com"
 
@@ -358,6 +362,36 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     }
     s2_close(&s);
   }
+}
+
+/* `form_post` (storage_object_cap.rs:430): `POST /<bucket>` with a `multipart/form-data` body of a `key` field and a
+ * `file` part. */
+static uint16_t s7d_form_post(s2_env_t *s, const char *key, const char *file) {
+  char body[512];
+  snprintf(body, sizeof(body),
+           "--fireemu-form\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n%s\r\n"
+           "--fireemu-form\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+           "%s\r\n--fireemu-form--\r\n",
+           key, file);
+  return s5_req(s, "POST", "/" S7D_BUCKET, S5_HDRS({"content-type", "multipart/form-data; boundary=fireemu-form"}), body);
+}
+
+/* GAP of `the_post_form_upload_admits_the_limit_and_refuses_one_byte_more` (storage_object_cap.rs:459), emulator
+ * profile: with a limit of 3 bytes the reference takes a form with no signed policy as the official emulator does and
+ * answers 204 for `abc` (stored, 3 bytes) and 413 for `abcd` (not stored). This build has no `POST /<bucket>` form
+ * route: the request falls through the XML-style routing, which this build serves under strict only, so it does not
+ * store the object (`femu_storage_serve_http1` route table, native/services/femu_storage.c:8125-8145, has no form
+ * branch). Not registered. */
+static FEMU_TEST_NOINLINE void test_s7d_gap_cap_form_post(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7d_gap_cap_form_post(void) {
+  s2_env_t s;
+  s5_open(&s, false, SS_ALLOW_ALL);
+  /* This build reads no `storage.maxObjectBytes` (the cap note above), so the 413 is part of the gap too. */
+  CHECK(s7d_form_post(&s, "form-ok.txt", "abc") == 204U);
+  CHECK(s7d_stored_size(&s, "form-ok.txt", 3U));
+  CHECK(s7d_form_post(&s, "form-over.txt", "abcd") == 413U);
+  CHECK(s7_absent(&s, S7D_BUCKET, "form-over.txt"));
+  s2_close(&s);
 }
 
 /* GAP of `the_xml_style_put_admits_the_limit_and_refuses_one_byte_more` (storage_object_cap.rs:404), the admit half:
@@ -1597,5 +1631,275 @@ static FEMU_TEST_NOINLINE void test_s7d_idt_unknown_tenant(void) {
     CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", tenant_mock)) == 401U);
     CHECK(sp_body_has(&(sp_world_t){.body = g_s2.body}, "unknown tenant"));
     s2_close(&s);
+  }
+}
+
+/* --- storage_versioning.rs --- */
+
+/* `storage.buckets` is this build's way to declare a bucket that holds nothing yet: the strict profile reads it
+ * (`se_bucket_exists`, native/services/femu_storage.c:4738-4767). The reference test declares `secondary-bucket` through
+ * the storage targets of `firebase.json`, which this build does not read (the comment above `se_bucket_exists`), in both
+ * profiles; the emulator profile has no way to declare a bucket here (`se_bucket_exists` consults the lists under strict
+ * only), so only the strict half is ported. */
+
+/* Ports `an_empty_bucket_named_in_firebase_json_exists_so_versioning_can_be_enabled_first`
+ * (storage_versioning.rs:847), strict profile, the declaration being `storage.buckets` instead of a `firebase.json`
+ * target: the declared empty bucket exists, an undeclared one does not, versioning can be enabled first, and two uploads
+ * of one name keep both generations. */
+static FEMU_TEST_NOINLINE void test_s7d_ver_declared_empty_bucket(void) {
+  s2_env_t s;
+  s3_open_profile(&s, true);
+  s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, "secondary-bucket");
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/secondary-bucket", "") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/undeclared-bucket", "") == 404U);
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/secondary-bucket", "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_at(s3_body(&s), "versioning.enabled") != NULL && s3_at(s3_body(&s), "versioning.enabled")->kind == FEMU_JSON_BOOL);
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/secondary-bucket/o?uploadType=media&name=a.txt", "one") == 200U);
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/secondary-bucket/o?uploadType=media&name=a.txt", "two") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/secondary-bucket/o?versions=true", "") == 200U);
+  const femu_json_val_t *items = s3_at(s3_body(&s), "items");
+  CHECK(items != NULL && items->kind == FEMU_JSON_ARRAY && items->u.array_val.count == 2U);
+  s2_close(&s);
+}
+
+/* The project a session registry's bucket belongs to, for `storage_bucket_project` (the server's own wiring,
+ * native/io/femu_server.c:774). */
+static const char *s7d_registry_owner(const void *ctx, femu_slice_t bucket) {
+  return femu_sessions_project_of_bucket((const femu_session_registry_t *)ctx, bucket);
+}
+
+/* A registry of `demo-app` with the session `other-project` declaring the bucket `other-secondary`, as the reference
+ * test registers it (`Tenancy::register`, storage_versioning.rs:894-897). */
+static femu_session_registry_t *s7d_registry(void) {
+  femu_session_registry_t *reg = femu_sessions_create("demo-app", false);
+  CHECK(reg != NULL);
+  const femu_slice_t buckets[1] = {femu_slice_from_cstr("other-secondary")};
+  const bool is_string[1] = {true};
+  femu_session_request_t rq;
+  memset(&rq, 0, sizeof(rq));
+  rq.has_project = true;
+  rq.project = femu_slice_from_cstr("other-project");
+  rq.buckets = buckets;
+  rq.bucket_is_string = is_string;
+  rq.bucket_count = 1U;
+  char message[256];
+  CHECK(femu_sessions_add(reg, &rq, message, sizeof(message)) == 200U);
+  return reg;
+}
+
+static void s7d_registry_open(s2_env_t *s, bool strict, femu_session_registry_t *reg) {
+  s3_open_profile(s, strict);
+  s->e.svc.storage_bucket_project = s7d_registry_owner;
+  s->e.svc.storage_bucket_project_ctx = reg;
+}
+
+/* Ports the near misses of `an_empty_bucket_a_registered_session_project_declared_exists` (storage_versioning.rs:892):
+ * with the session registry wired in, an undeclared bucket is still 404 and the default project's own default bucket
+ * still exists. Strict only: the emulator profile answers every bucket read with the official stub
+ * (`test_strict_storage3_versioned_overwrite` pins its 501 for the bucket PATCH), so a bucket's existence is not
+ * observable there. The declared and the default buckets of the other project are `test_s7d_gap_ver_session_buckets`. */
+static FEMU_TEST_NOINLINE void test_s7d_ver_session_registry_near_misses(void) {
+  for (int strict = 1; strict >= 1; strict--) {
+    femu_session_registry_t *reg = s7d_registry();
+    s2_env_t s;
+    s7d_registry_open(&s, strict != 0, reg);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/undeclared-bucket", "") == 404U);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/" S7D_BUCKET, "") == 200U);
+    s2_close(&s);
+    femu_sessions_destroy(reg);
+  }
+}
+
+/* GAP of `an_empty_bucket_a_registered_session_project_declared_exists` (storage_versioning.rs:892-921), strict profile:
+ * a session project's declared bucket exists though empty (`other-secondary` 200), and so do that project's default
+ * buckets `other-project.appspot.com` and `other-project.firebasestorage.app` (the reference's `bucket_exists` consults
+ * the tenancy). This build answers 404 for each: `se_bucket_exists` (native/services/femu_storage.c:4743-4767) reads only
+ * the request project's default buckets, `storage.buckets` and `storage.publicBuckets` (strict), a configuration and the
+ * objects the store holds; the session registry is consulted for the project that judges a token
+ * (`storage_bucket_project`) and nowhere for existence. Not registered. */
+static FEMU_TEST_NOINLINE void test_s7d_gap_ver_session_buckets(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7d_gap_ver_session_buckets(void) {
+  for (int strict = 1; strict >= 1; strict--) {
+    femu_session_registry_t *reg = s7d_registry();
+    s2_env_t s;
+    s7d_registry_open(&s, strict != 0, reg);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/other-secondary", "") == 200U);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/other-project.appspot.com", "") == 200U);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/other-project.firebasestorage.app", "") == 200U);
+    s2_close(&s);
+    femu_sessions_destroy(reg);
+  }
+}
+
+/* `upload_twice` (storage_versioning.rs:923) over `pool`: two generations of every name in `names`, the first with data
+ * "1" and the second with "22"; `gens[i][round]` receives the generation. `names` are plain object names. */
+static void s7d_upload_rounds(s2_env_t *s, const char *const *names, size_t count, const uint8_t *depth, uint64_t gens[][3]) {
+  for (unsigned round = 0U; round < 3U; round++) {
+    for (size_t i = 0U; i < count; i++) {
+      if (depth[i] > round) {
+        char data[4];
+        snprintf(data, sizeof(data), "%u", round);
+        gens[i][round] = s3_upload(s, s7d_enc(s, names[i]), data);
+      }
+    }
+  }
+}
+
+static const char *const k_s7d_vpool[] = {"a.txt", "ab.txt", "b.txt", "dir/c.txt", "dir/d.txt", "dir/sub/e.txt", "dir2/f.txt", "z.txt"};
+#define S7D_POOL 8U
+
+/* Ports `the_emulator_profile_ignores_the_filters_of_a_versions_listing` (storage_versioning.rs:1036), the half this
+ * build can show: in the emulator profile `startOffset`, `endOffset` and `matchGlob` change nothing in a `versions=true`
+ * listing (here of six names with one generation each, because this profile cannot switch versioning on, see
+ * `test_s7d_gap_ver_emulator_versioning`). */
+static FEMU_TEST_NOINLINE void test_s7d_ver_emulator_ignores_filters(void) {
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  static const char *const k_names[6] = {"a.txt", "ab.txt", "b.txt", "dir%2Fc.txt", "dir%2Fd.txt", "z.txt"};
+  for (size_t i = 0U; i < 6U; i++) (void)s3_upload(&s, k_names[i], "1");
+  CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U);
+  char all[512];
+  snprintf(all, sizeof(all), "%s", s3_names(&s, "items"));
+  CHECK(strcmp(all, "a.txt,ab.txt,b.txt,dir/c.txt,dir/d.txt,z.txt") == 0);
+  static const char *const k_extra[] = {
+      "&startOffset=b.txt",
+      "&endOffset=dir%2Fd.txt",
+      "&matchGlob=dir%2F*",
+      "&matchGlob=dir%2F*&startOffset=zz&endOffset=zzz",
+  };
+  for (size_t i = 0U; i < sizeof(k_extra) / sizeof(k_extra[0]); i++) {
+    char target[256];
+    snprintf(target, sizeof(target), S3_B "/o?versions=true%s", k_extra[i]);
+    CHECK(s3_call(&s, "GET", target, "") == 200U);
+    CHECK(s3_names_are(&s, "items", all));
+  }
+  s2_close(&s);
+}
+
+/* GAP of the same test: the reference's emulator profile switches versioning on (`PATCH /storage/v1/b/<bucket>`
+ * `{"versioning":{"enabled":true}}` is 200, storage_versioning.rs:114-124, 1038) and then lists BOTH generations of the
+ * six names whatever the filters. This build's emulator profile answers that PATCH 501 `Not Implemented`
+ * (`se_gcs_bucket`, native/services/femu_storage.c:7274-7331, behind the official-emulator stub the profile keeps; pinned
+ * by `test_strict_storage3_versioned_overwrite`), so no object has a second generation there. Not registered. */
+static FEMU_TEST_NOINLINE void test_s7d_gap_ver_emulator_versioning(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7d_gap_ver_emulator_versioning(void) {
+  s2_env_t s;
+  uint64_t gens[6][2];
+  s3_open_profile(&s, false);
+  s3_set_versioning(&s, true);
+  s3_upload_twice(&s, gens);
+  char want[1024];
+  snprintf(want, sizeof(want), "%s", s3_expected(gens, 0x3FU));
+  CHECK(s3_walk_is(&s, "versions=true&startOffset=b.txt", want));
+  CHECK(s3_walk_is(&s, "versions=true&matchGlob=dir%2F*", want));
+  s2_close(&s);
+}
+
+/* The glob matchers of the reference property (storage_versioning.rs:1121), written independently of the
+ * implementation: `*` stops at `/`, `**` does not. */
+static bool s7d_glob_star(const char *n) { return strchr(n, '/') == NULL; }
+static bool s7d_glob_all(const char *n) { (void)n; return true; }
+static bool s7d_glob_a_star(const char *n) { return n[0] == 'a' && strchr(n, '/') == NULL; }
+static bool s7d_glob_dir_star(const char *n) { return strncmp(n, "dir/", 4U) == 0 && strchr(n + 4, '/') == NULL; }
+static bool s7d_glob_dir_all(const char *n) { return strncmp(n, "dir/", 4U) == 0; }
+static bool s7d_glob_txt(const char *n) {
+  size_t len = strlen(n);
+  return len > 4U && strcmp(n + len - 4U, ".txt") == 0 && strchr(n, '/') == NULL;
+}
+
+static const struct {
+  const char *pattern;
+  bool (*matches)(const char *);
+} k_s7d_globs[6] = {{"%2A", s7d_glob_star},     {"%2A%2A", s7d_glob_all},         {"a%2A", s7d_glob_a_star},
+                    {"dir%2F%2A", s7d_glob_dir_star}, {"dir%2F%2A%2A", s7d_glob_dir_all}, {"%2A.txt", s7d_glob_txt}};
+
+/* One case of the property: how many generations each pool name has (0: absent), the filters (indexes into the pool and
+ * the globs, or -1), whether the listing folds at `/`, and the page size. */
+typedef struct {
+  uint8_t depth[S7D_POOL];
+  int start, end, glob;
+  bool folded;
+  int page;
+} s7d_ver_case_t;
+
+/* Case `k` of the sweep: a fixed mixing of `k` stands in for the reference's random draws (every pool name, generation
+ * count 0 to 3, optional offsets and glob, folded or not, pages of 1 to 5). */
+static s7d_ver_case_t s7d_ver_case(unsigned k) {
+  s7d_ver_case_t c;
+  uint32_t h = (uint32_t)(k + 1U) * 2654435761U;
+  for (size_t i = 0U; i < S7D_POOL; i++) {
+    h = h * 1664525U + 1013904223U;
+    c.depth[i] = (uint8_t)((h >> 24) % 4U);
+  }
+  h = h * 1664525U + 1013904223U;
+  c.start = (h >> 24) % 3U == 0U ? -1 : (int)((h >> 8) % S7D_POOL);
+  h = h * 1664525U + 1013904223U;
+  c.end = (h >> 24) % 3U == 0U ? -1 : (int)((h >> 8) % S7D_POOL);
+  h = h * 1664525U + 1013904223U;
+  c.glob = (h >> 24) % 3U == 0U ? -1 : (int)((h >> 8) % 6U);
+  h = h * 1664525U + 1013904223U;
+  c.folded = ((h >> 16) & 1U) != 0U;
+  c.page = 1 + (int)((h >> 20) % 5U);
+  return c;
+}
+
+/* The reference's model (`reference`, storage_versioning.rs:1198): the walk text `items|prefixes` of the generations of
+ * the names that pass the filters (`filtered`), folded at the delimiter when asked. */
+static const char *s7d_ver_model(const s7d_ver_case_t *c, uint64_t gens[][3], bool filtered) {
+  static char out[4096];
+  char prefixes[512] = "";
+  char last_prefix[64] = "";
+  size_t at = 0U, pat = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < S7D_POOL; i++) {
+    const char *name = k_s7d_vpool[i];
+    if (c->depth[i] == 0U) continue;
+    bool passes = !filtered || ((c->start < 0 || strcmp(name, k_s7d_vpool[c->start]) >= 0) &&
+                                (c->end < 0 || strcmp(name, k_s7d_vpool[c->end]) < 0) &&
+                                (c->glob < 0 || k_s7d_globs[c->glob].matches(name)));
+    if (!passes) continue;
+    const char *slash = strchr(name, '/');
+    if (c->folded && slash != NULL) {
+      char prefix[64];
+      snprintf(prefix, sizeof(prefix), "%.*s", (int)(slash - name) + 1, name);
+      if (strcmp(prefix, last_prefix) != 0) {
+        pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%s", pat > 0U ? "," : "", prefix);
+        snprintf(last_prefix, sizeof(last_prefix), "%s", prefix);
+      }
+      continue;
+    }
+    for (unsigned g = 0U; g < c->depth[i]; g++) {
+      at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][g]);
+    }
+  }
+  if (pat > 0U) snprintf(out + at, sizeof(out) - at, "|%s", prefixes);
+  return out;
+}
+
+/* Ports the property `a_filtered_versions_listing_equals_the_reference_whatever_the_page_size`
+ * (storage_versioning.rs:1111-1233, proptest of 48 cases) as a fixed sweep of 48 cases: the strict versions listing
+ * equals the generations of the names that pass the offsets and the glob, in name then generation order, folded at the
+ * delimiter, however the pages are cut. The sweep draws its depths 0 to 3 and the pages 1 to 5 from a fixed mixing of
+ * the case number. The property is strict-only in the reference too (storage_versioning.rs:1124 `Verified`). */
+static FEMU_TEST_NOINLINE void test_s7d_ver_filtered_listing_model(void) {
+  for (unsigned k = 0U; k < 48U; k++) {
+    s7d_ver_case_t c = s7d_ver_case(k);
+    for (int strict = 1; strict >= 1; strict--) {
+      s2_env_t s;
+      uint64_t gens[S7D_POOL][3];
+      s3_open_profile(&s, strict != 0);
+      s3_set_versioning(&s, true);
+      s7d_upload_rounds(&s, k_s7d_vpool, S7D_POOL, c.depth, gens);
+      char query[512];
+      size_t at = (size_t)snprintf(query, sizeof(query), "versions=true&maxResults=%d", c.page);
+      if (c.start >= 0) at += (size_t)snprintf(query + at, sizeof(query) - at, "&startOffset=%s", s7d_enc(&s, k_s7d_vpool[c.start]));
+      if (c.end >= 0) at += (size_t)snprintf(query + at, sizeof(query) - at, "&endOffset=%s", s7d_enc(&s, k_s7d_vpool[c.end]));
+      if (c.glob >= 0) at += (size_t)snprintf(query + at, sizeof(query) - at, "&matchGlob=%s", k_s7d_globs[c.glob].pattern);
+      if (c.folded) (void)snprintf(query + at, sizeof(query) - at, "&delimiter=%%2F");
+      char want[4096];
+      snprintf(want, sizeof(want), "%s", s7d_ver_model(&c, gens, strict != 0));
+      CHECK(s3_walk_is(&s, query, want));
+      s2_close(&s);
+    }
   }
 }
