@@ -349,6 +349,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email(void) {
   CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,third,") == 0);
   CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 400U && uid == NULL);
   CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Accounts, "{\"localId\":\"fifth\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
+  /* A holder naming the address again while the last holder remains is refused too. */
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Update, "{\"localId\":\"first\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
   /* Moving a holder away: it no longer answers; the last one leaving frees the address. */
   CHECK(sac_owner_post(&e, kA6Update, "{\"localId\":\"third\",\"email\":\"moved@example.com\"}") == 200U);
   CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,") == 0);
@@ -365,6 +367,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email(void) {
   CHECK(a6_import(&e, NULL, "second", "shared@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
   CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "sixth,second,") == 0);
   CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 200U && strcmp(uid, "sixth") == 0);
+  /* The earliest holder has no password: the sign-in reaches the earliest one that has. A one-letter uid is a holder
+     like any other, and an address of many holders reports each of them in order. */
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"nopw\",\"email\":\"many@example.com\"}") == 200U);
+  CHECK(a6_import(&e, NULL, "k", "many@example.com", "password111") == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_import(&e, NULL, "m3", "many@example.com", "password333") == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_import(&e, NULL, "m4", "many@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_import(&e, NULL, "m5", "many@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_import(&e, NULL, "m6", "many@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(strcmp(a6_owners(&e, NULL, "many@example.com"), "nopw,k,m3,m4,m5,m6,") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "many@example.com", "password111", &uid) == 200U && strcmp(uid, "k") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "many@example.com", "password333", &uid) == 400U && uid == NULL);
   sac_close(&e);
 
   /* The emulator profile: the import is refused, and only the first holder answers. */
