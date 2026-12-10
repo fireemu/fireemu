@@ -224,9 +224,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_document_usage(void) {
    * "v" 2, the integer 8; the stored document 20 + 32 + (1 + 1) + 8. */
   CHECK(sf6_usage(&a, "-", "c/d", sf6_one(&a, "v", sf4_int(1)), &u) == NULL);
   CHECK(u.entries == 2U && u.total_bytes == 124U && u.maximum_entry_bytes == 62U && u.charged_bytes == 124U + 62U);
-  /* A nested document is charged its parent's name too (c/d: 20). */
+  /* A nested document is charged its parent's name too (c/d/e/f: 24, c/d: 20). */
   CHECK(sf6_usage(&a, "-", "c/d/e/f", sf6_one(&a, "v", sf4_int(1)), &u) == NULL);
-  CHECK(u.entries == 2U && u.maximum_entry_bytes == 36U + 20U + 2U + 8U + 32U);
+  CHECK(u.entries == 2U && u.maximum_entry_bytes == 24U + 20U + 2U + 8U + 32U);
   /* An array: its value both ways (24 bytes), and two entries per distinct element (1 and 1.0 are one element). */
   {
     femu_value_t items[4] = {sf4_int(0), sf4_int(1), sf4_int(1), sf4_int(0)};
@@ -292,9 +292,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_document_usage(void) {
     ref.kind = FEMU_VAL_REFERENCE;
     ref.u.slice_val = own;
     CHECK(sf6_text_is(sf6_usage(&a, "-", rel, sf6_one(&a, "_sharedOwner", ref), NULL), FEMU_FS_ENTRY_TOO_LARGE_TEXT));
-    /* The same bytes as a string are truncated and accepted. */
-    femu_value_t s = sf6_str(&a, 'q', own.len);
-    CHECK(sf6_usage(&a, "-", rel, sf6_one(&a, "_sharedOwner", s), NULL) == NULL);
+    /* Under c/d the reference is charged whole (its name: 3,006), the same bytes as a string only 1,500. */
+    femu_fs_index_usage_t ru;
+    CHECK(sf6_usage(&a, "-", "c/d", sf6_one(&a, "_sharedOwner", ref), &ru) == NULL);
+    CHECK(ru.maximum_entry_bytes == 20U + 13U + 3006U + 32U);
+    CHECK(sf6_usage(&a, "-", "c/d", sf6_one(&a, "_sharedOwner", sf6_str(&a, 'q', own.len)), &ru) == NULL);
+    CHECK(ru.maximum_entry_bytes == 20U + 13U + 1500U + 32U);
   }
 
   /* delete_transactions_refuse_from_each_route_s_deterministic_minimum (1,000-byte name). */
@@ -332,7 +335,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_overrides_and_composites(
   CHECK(u.entries == 2U);
   /* A collection-group mode: name + field + value + 48, without the parent. */
   CHECK(sf6_usage(&a, "override c v G:asc", "p/1/c/d", one, &u) == NULL);
-  CHECK(u.entries == 1U && u.total_bytes == 38U + 2U + 8U + 48U);
+  CHECK(u.entries == 1U && u.total_bytes == 24U + 2U + 8U + 48U);
   /* The collection-group limit is 5,999 (a 4,432-byte name, "s" and a truncated string: 5,999), and the same
    * document in collection scope is refused at 5,530. */
   char *n4432 = sf6_name_of(&a, 4432U);
@@ -389,21 +392,21 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_overrides_and_composites(
   CHECK(u.entries == 7U && u.total_bytes == 6U * 63U + (21U + 8U + 32U));
   /* A collection-group composite has no parent charge and no limit. */
   CHECK(sf6_usage(&a, kCatalog, "p/1/g3/d", ab, &u) == NULL);
-  CHECK(u.entries == 7U && u.total_bytes == 6U * (63U + 20U) + (41U + 8U + 8U + 32U));
+  CHECK(u.entries == 7U && u.total_bytes == 6U * (25U + 20U + 2U + 8U + 32U) + (25U + 8U + 8U + 32U));
   /* A composite in collection scope is refused over 6,499: two 1,500-byte values under a long name. */
   {
     const char *k2[2] = {"a", "b"};
     femu_value_t big[2] = {sf6_str(&a, 'x', 2000U), sf6_str(&a, 'y', 2000U)};
     static const char kWide[] = "default k -;composite k C a:asc,b:asc";
-    /* name_of(3417) is charged 3,434, its parent ("k/<id>") 1,723 or so; see the arithmetic in the check below. */
-    char *n = sf6_name_of(&a, 2400U);
+    /* name_of(2289) is charged 2,306 and its parent (k/<1,142 bytes>) 1,161: 2,306 + 1,161 + 3,000 + 32 = 6,499.
+     * name_of(2290) is charged 6,501. */
     femu_value_t f = sf6_map(&a, 2U, k2, big);
-    CHECK(sf6_usage(&a, kWide, n, f, &u) == NULL);
-    uint64_t entry = u.maximum_entry_bytes;
-    CHECK(u.entries == 1U && entry <= 6499U);
-    /* Grow the name by the slack plus one: the entry grows by at least as much (name and parent both grow). */
-    char *m = sf6_name_of(&a, 2400U + (size_t)(6499U - entry) + 1U);
-    CHECK(sf6_text_is(sf6_usage(&a, kWide, m, f, NULL), FEMU_FS_ENTRY_TOO_LARGE_TEXT));
+    CHECK(sf6_usage(&a, kWide, sf6_name_of(&a, 2289U), f, &u) == NULL);
+    CHECK(u.entries == 1U && u.maximum_entry_bytes == 6499U);
+    CHECK(sf6_text_is(sf6_usage(&a, kWide, sf6_name_of(&a, 2290U), f, NULL), FEMU_FS_ENTRY_TOO_LARGE_TEXT));
+    /* In collection-group scope the same entry has no limit (and no parent charge). */
+    CHECK(sf6_usage(&a, "default k -;composite k G a:asc,b:asc", sf6_name_of(&a, 2290U), f, &u) == NULL);
+    CHECK(u.maximum_entry_bytes == 2307U + 3032U);
   }
   femu_arena_destroy(&a);
 }
@@ -685,7 +688,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_commit_sum(void) {
   }
   /* A verify and a transform are charged as the document they leave. */
   {
-    char body[4096];
+    char body[8192];
     (void)snprintf(body, sizeof(body),
                    "{\"writes\":[{\"verify\":\"" FSC_NAME "/%s\"},{\"transform\":{\"document\":\"" FSC_NAME
                    "/%s\",\"fieldTransforms\":[{\"fieldPath\":\"n\",\"increment\":{\"integerValue\":\"1\"}}]}}]}",
@@ -741,7 +744,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_delete_routes(void) {
         char body[2200];
         (void)snprintf(body, sizeof(body),
                        "{\"writes\":[{\"delete\":\"" FSC_NAME "/%s\",\"currentDocument\":{\"exists\":false}}]}", n1);
-        CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 400U);
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 409U);
         CHECK(!fsc_has(rb, FEMU_FS_TRANSACTION_TOO_BIG_TEXT));
         /* Deleting what does not exist is never charged. */
         CHECK(sf6_rest_delete(&c, n0, &rb) == 200U);

@@ -2447,19 +2447,269 @@ bool femu_fs_index_dnf(const femu_structured_query_t *query, femu_arena_t *arena
 
 /* --- Index accounting (reference `index_usage.rs`) --- */
 
+/* One document being charged. */
+typedef struct {
+  const fsi_set_t *set;
+  femu_slice_t collection;  /* the document's collection id: its single-field overrides and composites */
+  uint64_t name_bytes;      /* `document_name_size` of the document */
+  uint64_t parent_bytes;    /* of its parent document; 0 at the root */
+  femu_arena_t *arena;
+  femu_fs_index_usage_t usage;
+  femu_fs_charge_t verdict; /* the first refusal */
+  bool oom;
+} fsu_ctx_t;
+
+/* `IndexUsage::add` for `count` entries of the size `index_entry_size` gives; `false` once refused. */
+static bool fsu_add(fsu_ctx_t *u, femu_fs_entry_scope_t scope, uint64_t field_bytes, uint64_t value_bytes, uint64_t count) {
+  uint64_t bytes = femu_fs_entry_bytes(scope, u->name_bytes, u->parent_bytes, field_bytes, value_bytes);
+  u->verdict = femu_fs_usage_add(&u->usage, bytes, count, femu_fs_entry_limit(scope));
+  return u->verdict == FEMU_FS_CHARGE_OK;
+}
+
+/* `indexed_value_size`. */
+static uint64_t fsu_indexed(const femu_value_t *v) {
+  return femu_fs_indexed_value_bytes(femu_fs_field_value_size(v), v->kind == FEMU_VAL_REFERENCE);
+}
+
+/* `string_size` of the canonical path of `segs` (`FieldPath::canonical`): each segment plain when
+ * `[A-Za-z_][A-Za-z0-9_]*`, else in backticks with a backslash before each backtick and backslash; a dot between two
+ * segments; one more byte for the string. */
+static uint64_t fsu_canonical_bytes(const femu_slice_t *segs, size_t n) {
+  uint64_t total = n;
+  for (size_t s = 0U; s < n; s++) {
+    femu_slice_t seg = segs[s];
+    bool simple = seg.len > 0U;
+    uint64_t escapes = 0U;
+    for (size_t i = 0U; i < seg.len; i++) {
+      uint8_t ch = seg.ptr[i];
+      bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+      if (!alpha && !(i > 0U && ch >= '0' && ch <= '9')) simple = false;
+      if (ch == '`' || ch == '\\') escapes++;
+    }
+    total += (uint64_t)seg.len + (simple ? 0U : 2U + escapes);
+  }
+  return total;
+}
+
+typedef struct {
+  femu_slice_t key;
+  const femu_value_t *value;
+} fsu_item_t;
+
+static int fsu_item_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(((const fsu_item_t *)a)->key, ((const fsu_item_t *)b)->key);
+}
+
+/* The distinct elements of the array `arr` in the canonical value order (`BTreeSet<IndexValue>`: 1 and 1.0 are one
+ * element). NULL with `u->oom` when the arena ran out. */
+static fsu_item_t *fsu_distinct(fsu_ctx_t *u, const femu_value_t *arr, size_t *out_n) {
+  size_t n = arr->u.array_val.count;
+  *out_n = 0U;
+  fsu_item_t *items = (fsu_item_t *)femu_arena_alloc(u->arena, (n > 0U ? n : 1U) * sizeof(fsu_item_t));
+  if (items == NULL) {
+    u->oom = true;
+    return NULL;
+  }
+  for (size_t i = 0U; i < n; i++) {
+    items[i].value = &arr->u.array_val.items[i];
+    if (femu_encode_order_key(items[i].value, u->arena, &items[i].key) != FEMU_CODEC_OK) {
+      u->oom = true; /* only an exhausted arena refuses a value the store holds */
+      return NULL;
+    }
+  }
+  if (n > 1U) qsort(items, n, sizeof(fsu_item_t), fsu_item_cmp);
+  size_t m = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (m > 0U && femu_slice_eq(items[m - 1U].key, items[i].key)) continue;
+    items[m++] = items[i];
+  }
+  *out_n = m;
+  return items;
+}
+
+static int fsu_entry_cmp(const void *a, const void *b) {
+  return femu_slice_cmp((*(const femu_map_entry_t *const *)a)->key, (*(const femu_map_entry_t *const *)b)->key);
+}
+
+/* `IndexSet::automatic_usage`: each field of `map` in name order (the reference's `BTreeMap`), at the path
+ * `segs[0..depth)` and its name, under the modes `single_field_modes` gives it; a map's own fields after it. */
+static bool fsu_automatic(fsu_ctx_t *u, const femu_value_t *map, femu_slice_t *segs, size_t depth) {
+  size_t n = map->u.map_val.count;
+  if (n == 0U) return true;
+  const femu_map_entry_t **order = (const femu_map_entry_t **)femu_arena_alloc(u->arena, n * sizeof(*order));
+  if (order == NULL) {
+    u->oom = true;
+    return false;
+  }
+  for (size_t i = 0U; i < n; i++) order[i] = &map->u.map_val.entries[i];
+  if (n > 1U) qsort(order, n, sizeof(*order), fsu_entry_cmp);
+  for (size_t i = 0U; i < n; i++) {
+    const femu_value_t *value = order[i]->value;
+    segs[depth] = order[i]->key;
+    fsi_path_t field = {"", depth + 1U, segs};
+    fsi_modes_t modes = fsi_single_field_modes(u->set, u->collection, &field);
+    uint64_t field_bytes = fsu_canonical_bytes(segs, depth + 1U);
+    for (size_t m = 0U; m < modes.n; m++) {
+      femu_fs_entry_scope_t scope =
+          modes.m[m].group ? FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION_GROUP : FEMU_FS_ENTRY_SINGLE_FIELD_COLLECTION;
+      if (modes.m[m].mode != FEMU_FS_INDEX_CONTAINS) {
+        if (!fsu_add(u, scope, field_bytes, fsu_indexed(value), 1U)) return false;
+        continue;
+      }
+      if (value->kind != FEMU_VAL_ARRAY) continue;
+      size_t k = 0U;
+      fsu_item_t *items = fsu_distinct(u, value, &k);
+      if (items == NULL) return false;
+      for (size_t e = 0U; e < k; e++) {
+        /* Automatic membership indexes have both document-name directions: two entries per element. */
+        if (!fsu_add(u, scope, field_bytes, fsu_indexed(items[e].value), 2U)) return false;
+      }
+    }
+    /* The decoders refuse values nested deeper than `FEMU_MAX_NESTING_DEPTH`, so `segs` has room. */
+    if (value->kind == FEMU_VAL_MAP && depth + 1U < FEMU_MAX_NESTING_DEPTH + 1U &&
+        !fsu_automatic(u, value, segs, depth + 1U)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* `get_field`: the value at `path` in `fields`, or NULL. */
+static const femu_value_t *fsu_get_field(const femu_value_t *fields, const fsi_path_t *path) {
+  const femu_value_t *at = fields;
+  for (size_t s = 0U; s < path->nseg; s++) {
+    if (at->kind != FEMU_VAL_MAP) return NULL;
+    const femu_value_t *next = NULL;
+    for (size_t i = 0U; i < at->u.map_val.count && next == NULL; i++) {
+      if (femu_slice_eq(at->u.map_val.entries[i].key, path->segs[s])) next = at->u.map_val.entries[i].value;
+    }
+    if (next == NULL) return NULL;
+    at = next;
+  }
+  return at;
+}
+
+/* `composite_usage`: one entry of the composite `ix` (of the document's group), or one per distinct element of its
+ * array-contains field; none when a field is missing or that field is not an array. `__name__` is already in the
+ * document-name charge. */
+static bool fsu_composite(fsu_ctx_t *u, const fsi_index_t *ix, const femu_value_t *fields) {
+  uint64_t values = 0U;
+  bool any = false;
+  const femu_value_t *array = NULL;
+  for (size_t i = 0U; i < ix->n; i++) {
+    if (fsi_is_name(ix->f[i].path)) continue;
+    const femu_value_t *v = fsu_get_field(fields, ix->f[i].path);
+    if (v == NULL) return true;
+    any = true;
+    if (ix->f[i].mode == FEMU_FS_INDEX_CONTAINS) {
+      if (v->kind != FEMU_VAL_ARRAY) return true;
+      array = v;
+    } else {
+      values = femu_fs_charge_add(values, fsu_indexed(v));
+    }
+  }
+  if (!any) return true;
+  femu_fs_entry_scope_t scope = ix->cg ? FEMU_FS_ENTRY_COMPOSITE_COLLECTION_GROUP : FEMU_FS_ENTRY_COMPOSITE_COLLECTION;
+  if (array == NULL) return fsu_add(u, scope, 0U, values, 1U);
+  size_t k = 0U;
+  fsu_item_t *items = fsu_distinct(u, array, &k);
+  if (items == NULL) return false;
+  for (size_t e = 0U; e < k; e++) {
+    if (!fsu_add(u, scope, 0U, femu_fs_charge_add(values, fsu_indexed(items[e].value)), 1U)) return false;
+  }
+  return true;
+}
+
+/* `IndexSet::index_usage_of` (enforcing): the name guard, the automatic entries, then the composites of the
+ * document's group in catalog order. `false` with `u->verdict` (or `u->oom`) on the first refusal. */
+static bool fsu_charge(fsu_ctx_t *u, const femu_fs_index_set_t *src, femu_slice_t doc_name, const femu_value_t *fields,
+                       femu_slice_t *out_relative) {
+  femu_doc_path_view_t vw;
+  *out_relative = femu_slice_from_bytes(NULL, 0U);
+  if (femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK || fields == NULL ||
+      fields->kind != FEMU_VAL_MAP) {
+    return true; /* the callers charge only valid documents */
+  }
+  *out_relative = vw.relative_path;
+  u->name_bytes = femu_fs_document_name_size(doc_name);
+  if (u->name_bytes > FEMU_FS_DOCUMENT_NAME_ENTRY_BYTES) {
+    u->verdict = FEMU_FS_CHARGE_ENTRY_TOO_LARGE;
+    return false;
+  }
+  /* The relative name ends `<collection>/<id>`; the parent document is what precedes them. */
+  femu_slice_t rel = vw.relative_path;
+  size_t id_at = rel.len;
+  while (rel.ptr[id_at - 1U] != '/') id_at--;
+  size_t coll_at = id_at - 1U;
+  while (coll_at > 0U && rel.ptr[coll_at - 1U] != '/') coll_at--;
+  u->collection = femu_slice_from_bytes(rel.ptr + coll_at, id_at - 1U - coll_at);
+  u->parent_bytes = coll_at > 0U ? u->name_bytes - (uint64_t)(rel.len - coll_at) - 1U : 0U;
+  fsi_ctx_t c = {u->arena, false, false};
+  fsi_set_t set;
+  if (!fsi_read_set(&c, src, &set)) {
+    u->oom = true;
+    return false;
+  }
+  u->set = &set;
+  femu_slice_t segs[FEMU_MAX_NESTING_DEPTH + 1U];
+  if (!fsu_automatic(u, fields, segs, 0U)) return false;
+  for (size_t i = 0U; i < set.ncomp; i++) {
+    if (femu_slice_eq(set.comp[i]->group, u->collection) && !fsu_composite(u, set.comp[i], fields)) return false;
+  }
+  return true;
+}
+
+static const char *fsu_text(const fsu_ctx_t *u, femu_slice_t relative) {
+  switch (u->verdict) {
+    case FEMU_FS_CHARGE_TOO_MANY_ENTRIES: {
+      size_t cap = relative.len + 48U;
+      char *text = (char *)femu_arena_alloc(u->arena, cap);
+      if (text != NULL) {
+        (void)snprintf(text, cap, "too many index entries for entity /%.*s", (int)relative.len,
+                       (const char *)relative.ptr);
+      }
+      return text;
+    }
+    case FEMU_FS_CHARGE_ENTRY_TOO_LARGE:
+      return FEMU_FS_ENTRY_TOO_LARGE_TEXT;
+    case FEMU_FS_CHARGE_TRANSACTION_TOO_BIG:
+      return FEMU_FS_TRANSACTION_TOO_BIG_TEXT;
+    case FEMU_FS_CHARGE_OK:
+      break;
+  }
+  return NULL;
+}
+
+/* The stored bytes of the document (`document_size_bytes`): its name, 32, and its fields. */
+static uint64_t fsu_stored_bytes(femu_slice_t doc_name, const femu_value_t *fields) {
+  return femu_fs_charge_add(femu_fs_charge_add(femu_fs_document_name_size(doc_name), 32U),
+                            femu_fs_field_value_size(fields));
+}
+
+/* The refusal text of `u`, or NULL; an arena too small for the text is reported as exhausted. */
+static const char *fsu_answer(fsu_ctx_t *u, femu_slice_t relative, bool *out_oom) {
+  *out_oom = u->oom;
+  if (u->oom) return NULL;
+  const char *text = fsu_text(u, relative);
+  if (text == NULL && u->verdict != FEMU_FS_CHARGE_OK) *out_oom = true;
+  return text;
+}
+
 const char *femu_fs_document_index_usage(const femu_fs_index_set_t *set,
                                          femu_slice_t doc_name,
                                          const femu_value_t *fields,
                                          femu_arena_t *arena,
                                          femu_fs_index_usage_t *out,
                                          bool *out_oom) {
-  (void)set;
-  (void)doc_name;
-  (void)fields;
-  (void)arena;
-  memset(out, 0, sizeof(*out));
-  *out_oom = false;
-  return NULL;
+  fsu_ctx_t u;
+  memset(&u, 0, sizeof(u));
+  u.arena = arena;
+  femu_slice_t relative;
+  if (fsu_charge(&u, set, doc_name, fields, &relative)) {
+    u.verdict = femu_fs_usage_finish(&u.usage, fsu_stored_bytes(doc_name, fields));
+  }
+  *out = u.usage;
+  return fsu_answer(&u, relative, out_oom);
 }
 
 const char *femu_fs_delete_transaction_refusal(const femu_fs_index_set_t *set,
@@ -2468,11 +2718,15 @@ const char *femu_fs_delete_transaction_refusal(const femu_fs_index_set_t *set,
                                                femu_fs_write_route_t route,
                                                femu_arena_t *arena,
                                                bool *out_oom) {
-  (void)set;
-  (void)doc_name;
-  (void)fields;
-  (void)route;
-  (void)arena;
   *out_oom = false;
-  return NULL;
+  if (femu_fs_delete_threshold(route) == 0U) return NULL;
+  fsu_ctx_t u;
+  memset(&u, 0, sizeof(u));
+  u.arena = arena;
+  femu_slice_t relative;
+  if (fsu_charge(&u, set, doc_name, fields, &relative)) {
+    uint64_t create = femu_fs_charge_add(u.usage.total_bytes, fsu_stored_bytes(doc_name, fields));
+    u.verdict = femu_fs_delete_charge(route, create);
+  }
+  return fsu_answer(&u, relative, out_oom);
 }

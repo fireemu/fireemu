@@ -476,6 +476,11 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
  * a path it refuses. The result lives in `arena`. */
 bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *arena, femu_slice_t *out);
 
+/* The storage-size formula (reference `size.rs`): a document name's charge (`document_name_size`, a reference
+ * value's too) and a value's (`field_value_size`). */
+uint64_t femu_fs_document_name_size(femu_slice_t name);
+uint64_t femu_fs_field_value_size(const femu_value_t *value);
+
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,
                                     femu_csprng_fn_t rng_fn);
