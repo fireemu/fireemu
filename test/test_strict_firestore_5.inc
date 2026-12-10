@@ -17,7 +17,8 @@
   X(test_strict_firestore_5_database_rules_selection) \
   X(test_strict_firestore_5_database_rules_bounds) \
   X(test_strict_firestore_5_database_rules_route) \
-  X(test_strict_firestore_5_database_rules_forgotten_on_delete)
+  X(test_strict_firestore_5_database_rules_forgotten_on_delete) \
+  X(test_strict_firestore_5_database_rules_pict)
 
 /* --- The sampler: `partition.rs` key_hash, is_sample, partition_cursors --- */
 
@@ -1054,4 +1055,102 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_forgotten_
   CHECK(sf2_admin(&c, "DELETE", "/v1/projects/p2/databases/kept", NULL, "owner", NULL, &rb) == 404U);
   CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("kept")) != NULL);
   sf_close(&c);
+}
+
+/* Every row of the pairwise table `verification/pict/firestore-database-rules.tsv`: the verdict is the requested
+ * database's own rules' (reference `rules.rs` `rules_for_database`), never another database's. */
+static int sf5_pick(const char *value, const char *const *names, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(value, names[i]) == 0) return (int)i;
+  }
+  CHECK(false);
+  return 0;
+}
+
+static const char *sf5_rules_source(const char *rules) {
+  if (strcmp(rules, "open") == 0) return SF5_OPEN;
+  if (strcmp(rules, "closed") == 0) return SF5_CLOSED;
+  if (strcmp(rules, "signed_in") == 0) return SF5_SIGNED_IN;
+  return "";
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_pict(void) {
+  static const char *const kProfiles[] = {"strict", "emulator"};
+  static const char *const kDatabases[] = {"default", "declared", "declared_bare", "runtime", "unruled"};
+  static const char *const kRules[] = {"-", "none", "open", "closed", "signed_in"};
+  static const char *const kPrincipals[] = {"anonymous", "signed_in", "owner"};
+  static const char *const kSurfaces[] = {"get", "patch", "query", "commit", "batchGet", "grpc_get", "grpc_query", "listen"};
+  FILE *fp = fopen("verification/pict/firestore-database-rules.tsv", "r");
+  CHECK(fp != NULL);
+  if (fp == NULL) return;
+  char line[256];
+  char *cols[8];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U, allowed = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    CHECK(split_tsv_cols(line, cols, 8U) == 6U);
+    bool strict = sf5_pick(cols[0], kProfiles, 2U) == 0;
+    int database = sf5_pick(cols[1], kDatabases, 5U);
+    (void)sf5_pick(cols[2], kRules, 5U);
+    (void)sf5_pick(cols[3], kRules, 5U);
+    int principal = sf5_pick(cols[4], kPrincipals, 3U);
+    sf5_op_t surface = (sf5_op_t)sf5_pick(cols[5], kSurfaces, 8U);
+    rows++;
+
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    const char *db = database == 0 ? "(default)" : "target";
+    if (database != 0) CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr(db)));
+    /* Another database whose rules are open: it must never decide `target`. */
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("bystander")));
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("bystander"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(sf5_rules_source(cols[2])), NULL, NULL) == FEMU_CEL_OK);
+    const char *own = sf5_rules_source(cols[3]);
+    switch (database) {
+      case 1:
+        CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr(db), femu_slice_from_cstr(own), NULL, NULL) ==
+              FEMU_CEL_OK);
+        break;
+      case 2:
+        CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr(db), femu_slice_from_cstr(""), NULL, NULL) ==
+              FEMU_CEL_OK);
+        break;
+      case 3:
+        CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr(db), femu_slice_from_cstr(own), NULL, NULL) ==
+              FEMU_CEL_OK);
+        break;
+      default:
+        break;
+    }
+    sf5_seed(&c, db);
+
+    /* The rules that should decide: (default)'s, the database's own, none, or (emulator only) the default ones. */
+    const char *deciding = cols[3];
+    if (database == 0) deciding = cols[2];
+    if (database == 2) deciding = "none";
+    if (database == 4) deciding = strict ? "none" : cols[2];
+    bool want;
+    if (principal == 2) {
+      want = true;
+    } else if (strcmp(deciding, "none") == 0) {
+      want = !strict;
+    } else if (strcmp(deciding, "signed_in") == 0) {
+      want = principal == 1;
+    } else {
+      want = strcmp(deciding, "open") == 0;
+    }
+    const char *bearer = principal == 0 ? NULL : principal == 1 ? sf_user(&c, "alice") : "owner";
+    bool got = sf5_allowed(&c, db, surface, bearer);
+    if (got != want) {
+      fprintf(stderr, "  row %zu: %s %s default=%s own=%s %s %s: want %s\n", rows, cols[0], cols[1], cols[2], cols[3], cols[4],
+              cols[5], want ? "allowed" : "denied");
+    }
+    CHECK(got == want);
+    if (got) allowed++;
+    sf_close(&c);
+  }
+  fclose(fp);
+  CHECK(rows >= 40U && allowed > 0U && allowed < rows);
 }
