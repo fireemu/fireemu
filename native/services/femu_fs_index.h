@@ -7,6 +7,7 @@
 
 #include "femu_arena.h"
 #include "femu_firestore_admin.h"
+#include "femu_fs_index_charge.h"
 #include "femu_services.h"
 
 /* Production's composite index rules for Firestore Standard queries (reference
@@ -113,5 +114,34 @@ typedef struct {
 /* The DNF of `query` (one empty disjunct when it has no filter), in the planner's order: the plan's `scans` follow it.
  * `false` when the arena is exhausted or the query does not plan. */
 bool femu_fs_index_dnf(const femu_structured_query_t *query, femu_arena_t *arena, femu_fs_disjunct_t **out, size_t *count);
+
+/* --- Index accounting (reference `index_usage.rs`), applied by the strict profile only --- */
+
+/* `IndexSet::document_index_usage`: charges every automatic single-field entry (`set`'s overrides, else ascending,
+ * descending and array-contains in collection scope) and every entry of the composites of the document's collection
+ * group, for the valid document `doc_name` holding `fields` (a map). NULL when production accepts it, with `*out`
+ * filled (`charged_bytes` is the create charge: the entries plus the stored bytes); otherwise production's refusal
+ * text, in `arena` ("Index entry is too large.", "too many index entries for entity /<relative name>",
+ * "Transaction too big. Decrease transaction size."). `*out_oom` is set when the arena ran out (the text is then
+ * NULL). The catalog never holds a composite the reference refuses as invalid (`fsa_shape_refusal` refuses it under
+ * every profile), so that refusal is not repeated here. */
+const char *femu_fs_document_index_usage(const femu_fs_index_set_t *set,
+                                         femu_slice_t doc_name,
+                                         const femu_value_t *fields,
+                                         femu_arena_t *arena,
+                                         femu_fs_index_usage_t *out,
+                                         bool *out_oom);
+
+/* `IndexSet::delete_transaction_check`: production's refusal of deleting the stored document `doc_name` holding
+ * `fields` over `route`, or NULL. */
+const char *femu_fs_delete_transaction_refusal(const femu_fs_index_set_t *set,
+                                               femu_slice_t doc_name,
+                                               const femu_value_t *fields,
+                                               femu_fs_write_route_t route,
+                                               femu_arena_t *arena,
+                                               bool *out_oom);
+
+#define FEMU_FS_TRANSACTION_TOO_BIG_TEXT "Transaction too big. Decrease transaction size."
+#define FEMU_FS_ENTRY_TOO_LARGE_TEXT "Index entry is too large."
 
 #endif

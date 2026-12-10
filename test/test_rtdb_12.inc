@@ -828,6 +828,13 @@ static void test_rtdb_12_regex_guard(void) {
   rt12_expect(rt12_read_rule("'x'.matches(/^[\\ud7ff-\\u017f]$/i)"), "ok");
   rt12_expect(rt12_read_rule("'x'.matches(/^[z-a]?b$/i)"), "ok");
   CHECK(strcmp(rt12_admit("^[\\ud7ff-\\u017f]([a-`].\\ud7ff{3}){1957}$", true), "") == 0);
+  /* The six literals of rtdb-12b that 4c73a47 answered with the bound (the reference loads them). */
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^0?\\ud7ff*\\\\D(\\\\(){3,}|\\uffff([b-\\\\]][^`-Z~]{1}\\\\\\\\){1}\\\\W\\\\n{2,2498}$/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^\\u0130*((\\\\\\\\{0}[^\\ue000]?|[\\ud7ff-\\u017f])([a-`].\\ud7ff{3}){1957}A-{2494})?/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^(([\\\\\\\\\\uffff-A]*|\\\\d.*\\u4e2d?{3}[\\uff41-\\ud7ff{-`]|\\u0000{3} +{0}+)*()(@0|_*[^!-_\\\\\\\\]+*?[@@]|a!+)*?[^ -\\u017f]*|.(.*)*|[^aa-`]+{1}?b?{1}\\\\/9{2506})*\\ud7ff*??.{1}9/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^\\\\.[c]*.?[\\\\d]|[^\\ufffe]{0,2}\\uffff9?[\\u017f-{]{4990}|\\ufffe\\\\D??*\\\\D*$/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^[{]{2147483647,2}*{1}K\\ue000|(\\uff41*|.?|()?.{1,}.){1}|((.+)\\u4e2d.)?[^\\u007f][c-Z\\u4e2d]?{132}/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^([\\ud7ff-\\ue000]+[\\u0000K\\ufffe-~][^\\\\^a]{3}\\\\W)|\\u0130?+{2,}\\ufffe*{2,3}9{2}.{1}?|~?(\\\\n[\\u00e9\\u0130\\\\w]{2,21}[\\ud83d\\ude00\\ufffe]|.)\\\\W{8,}{1}+(9{29}?[b-`\\ud83d\\ude00]\\\\(?z{1203}{1,2})/i)\"}}", "ok");
 
   /* This implementation's bounds (the strict side: the reference admits these, slowly): refused with a text that
      names the bound and not the pattern. */
