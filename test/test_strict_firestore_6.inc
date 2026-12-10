@@ -14,7 +14,8 @@
   X(test_strict_firestore_6_overrides_and_composites) \
   X(test_strict_firestore_6_write_refusals) \
   X(test_strict_firestore_6_commit_sum) \
-  X(test_strict_firestore_6_delete_routes)
+  X(test_strict_firestore_6_delete_routes) \
+  X(test_strict_firestore_6_index_charge_pict)
 
 /* --- The arithmetic: `index_usage.rs` unit tests, `tests/size.rs` --- */
 
@@ -753,4 +754,149 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_delete_routes(void) {
     }
   }
   femu_arena_destroy(&a);
+}
+
+/* Every row of the pairwise table `verification/pict/firestore-index-charge.tsv`: a prepared document written or
+ * deleted through one surface is refused with production's text under strict only, and a refused change leaves the
+ * store as it was. */
+static int sf6_pick(const char *value, const char *const *names, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(value, names[i]) == 0) return (int)i;
+  }
+  CHECK(false);
+  return 0;
+}
+
+enum { SF6_COMMIT, SF6_BATCH_WRITE, SF6_PATCH, SF6_CREATE, SF6_REST_DELETE };
+enum { SF6_FITS, SF6_ENTRY, SF6_ENTRIES, SF6_BUDGET, SF6_NAME, SF6_SUM, SF6_DEL_MIN, SF6_DEL_BELOW };
+
+/* Sets `w` (one write) through `surface`; the status, with the body in `rb`. */
+static uint16_t sf6_write_through(sf_ctx_t *c, int surface, const sf6_write_t *w, femu_slice_t *rb) {
+  if (surface == SF6_COMMIT || surface == SF6_BATCH_WRITE) {
+    return sf6_commit(c, surface == SF6_COMMIT ? ":commit" : ":batchWrite", w, 1U, rb);
+  }
+  sf6_buf_t body = {NULL, 0U, 0U};
+  sf6_put(&body, "{\"fields\":{\"");
+  sf6_put(&body, w->field);
+  sf6_put(&body, "\":");
+  if (w->value != NULL) {
+    sf6_put(&body, w->value);
+  } else {
+    sf6_put_ints(&body, w->ints);
+  }
+  sf6_put(&body, "}}");
+  sf6_buf_t path = {NULL, 0U, 0U};
+  sf6_put(&path, FSC_DOCS "/");
+  sf6_put(&path, w->relative);
+  char query[2000] = "";
+  if (surface == SF6_CREATE) {
+    char *slash = strrchr(path.p, '/');
+    (void)snprintf(query, sizeof(query), "documentId=%s", slash + 1);
+    *slash = '\0';
+  }
+  uint16_t st = fsc_req(&c->svc, &c->arena, c->now, surface == SF6_CREATE ? "POST" : "PATCH", path.p, query, "owner",
+                        body.p, rb);
+  free(path.p);
+  free(body.p);
+  return st;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_6_index_charge_pict(void) {
+  static const char *const kProfiles[] = {"strict", "emulator"};
+  static const char *const kSurfaces[] = {"commit", "batch_write", "patch", "create", "rest_delete"};
+  static const char *const kCharges[] = {"fits",     "entry_too_large", "too_many_entries", "create_budget",
+                                         "name_guard", "commit_sum",    "delete_minimum",   "delete_below"};
+  FILE *fp = fopen("verification/pict/firestore-index-charge.tsv", "r");
+  CHECK(fp != NULL);
+  if (fp == NULL) return;
+  femu_arena_t names;
+  CHECK(femu_arena_init(&names, 65536U));
+  char string_json[1600];
+  {
+    size_t w = (size_t)snprintf(string_json, sizeof(string_json), "{\"stringValue\":\"");
+    memset(string_json + w, 'x', 1500U);
+    (void)snprintf(string_json + w + 1500U, sizeof(string_json) - w - 1500U, "\"}");
+  }
+  char line[256];
+  char *cols[4];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U, refusals = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    CHECK(split_tsv_cols(line, cols, 4U) == 3U);
+    bool strict = sf6_pick(cols[0], kProfiles, 2U) == 0;
+    int surface = sf6_pick(cols[1], kSurfaces, 5U);
+    int charge = sf6_pick(cols[2], kCharges, 8U);
+    rows++;
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    uint16_t st = 0U;
+    const char *text = NULL;
+    const char *watched = NULL; /* the document whose presence tells the outcome */
+    bool deletes = charge == SF6_DEL_MIN || charge == SF6_DEL_BELOW;
+    bool refused = false;
+    if (deletes) {
+      /* REST DELETE and BatchWrite refuse from 12,113 under a 1,000-byte name, Commit from 12,112. */
+      size_t minimum = surface == SF6_COMMIT ? 12112U : 12113U;
+      watched = sf6_root_name(&names, "del", 998U, 1U);
+      CHECK(sf6_set(&c, watched, "a", NULL, charge == SF6_DEL_MIN ? minimum : minimum - 1U) == 200U);
+      refused = strict && charge == SF6_DEL_MIN;
+      text = FEMU_FS_TRANSACTION_TOO_BIG_TEXT;
+      if (surface == SF6_REST_DELETE) {
+        st = sf6_rest_delete(&c, watched, &rb);
+      } else {
+        sf6_write_t w = {watched, NULL, NULL, 0U};
+        st = sf6_commit(&c, surface == SF6_COMMIT ? ":commit" : ":batchWrite", &w, 1U, &rb);
+      }
+    } else if (charge == SF6_SUM) {
+      /* 0.60 + 0.60 of the budget: one commit is refused, a batch write applies each alone. */
+      sf6_write_t w[2] = {{sf6_root_name(&names, "s0", 1400U, 599U), "a", NULL, 4310U},
+                          {sf6_root_name(&names, "s1", 1400U, 599U), "a", NULL, 4310U}};
+      watched = w[1].relative;
+      refused = strict && surface == SF6_COMMIT;
+      text = FEMU_FS_TRANSACTION_TOO_BIG_TEXT;
+      st = sf6_commit(&c, surface == SF6_COMMIT ? ":commit" : ":batchWrite", w, 2U, &rb);
+    } else {
+      sf6_write_t w = {"c/d", "a", NULL, 10U};
+      switch (charge) {
+        case SF6_ENTRY:
+          w = (sf6_write_t){sf6_name_of(&names, 2642U), "s", string_json, 0U};
+          text = FEMU_FS_ENTRY_TOO_LARGE_TEXT;
+          break;
+        case SF6_ENTRIES:
+          w = (sf6_write_t){"ie/arr", "a", NULL, 20000U};
+          text = "too many index entries for entity /ie/arr";
+          break;
+        case SF6_BUDGET:
+          w = (sf6_write_t){sf6_root_name(&names, "", 1400U, 599U), "a", NULL, 7185U};
+          text = FEMU_FS_TRANSACTION_TOO_BIG_TEXT;
+          break;
+        case SF6_NAME:
+          w = (sf6_write_t){sf6_name_of(&names, 4628U), "v", "{\"integerValue\":\"1\"}", 0U};
+          text = FEMU_FS_ENTRY_TOO_LARGE_TEXT;
+          break;
+        default:
+          break;
+      }
+      watched = w.relative;
+      refused = strict && charge != SF6_FITS;
+      st = sf6_write_through(&c, surface, &w, &rb);
+    }
+    if (refused) refusals++;
+    if (!refused) {
+      CHECK(st == 200U);
+      if (surface == SF6_BATCH_WRITE) CHECK(!fsc_has(rb, "\"code\": 3") && !fsc_has(rb, "\"code\":3"));
+    } else if (surface == SF6_BATCH_WRITE) {
+      CHECK(st == 200U && (fsc_has(rb, "\"code\": 3") || fsc_has(rb, "\"code\":3")) && fsc_has(rb, text));
+    } else {
+      CHECK(st == 400U && fsc_has(rb, "INVALID_ARGUMENT") && fsc_has(rb, text));
+    }
+    /* A refused delete keeps the document; a refused write leaves none. */
+    CHECK(sf6_exists(&c, watched) == (deletes ? refused : !refused));
+    sf_close(&c);
+  }
+  (void)fclose(fp);
+  femu_arena_destroy(&names);
+  CHECK(rows == 29U && refusals > 0U);
 }
