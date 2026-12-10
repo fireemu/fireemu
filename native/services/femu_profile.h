@@ -145,6 +145,11 @@ typedef struct {
    * Not derived from the profile; the configuration sets it. */
   bool refuse_unknown_projects;
 
+  /* `storage.maxStoredBytes` (reference `RuntimeConfig::storage_max_stored_bytes`): the object data the Storage store
+   * may retain, across every bucket; `0` bounds nothing (the key is unset; the configuration refuses `0`). The same
+   * in both profiles. Not derived from the profile; the configuration sets it. */
+  uint64_t storage_max_stored_bytes;
+
   /* Auth settings of the configuration (reference `RuntimeConfig`). The arrays belong to the `femu_config_t` that
    * read them (or to a test) and outlive the services that copy this structure. */
   const femu_profile_project_number_t *auth_project_numbers; /* `daemon.authProjectNumbers` */

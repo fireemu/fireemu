@@ -54,6 +54,7 @@ SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
+SERVICES_SRCS += native/services/femu_storage_quota.c
 SERVICES_SRCS += native/services/femu_bearer.c
 SERVICES_SRCS += native/services/femu_auth_view.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
