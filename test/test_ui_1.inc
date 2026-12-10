@@ -34,7 +34,11 @@
   X(test_ui_1_relay_bad_answers)  \
   X(test_ui_1_relay_control)      \
   X(test_ui_1_sessions_view)      \
-  X(test_ui_1_query_values)
+  X(test_ui_1_query_values)        \
+  X(test_ui_1_hold_expiry)        \
+  X(test_ui_1_page_closes)        \
+  X(test_ui_1_watch_slots)        \
+  X(test_ui_1_answer_bound)
 
 /* --- A daemon with the UI port --- */
 
@@ -1615,5 +1619,212 @@ static FEMU_TEST_NOINLINE void test_ui_1_query_values(void) {
   (void)ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
   CHECK(strstr(buf, "data: {\"database\":\"\",\"project\":\"\"}\n\n") != NULL);
   close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* --- Time, size and slots --- */
+
+static uint64_t g_ui1_now = 1000U;
+static uint64_t ui1_clock(void) { return g_ui1_now; }
+
+/* Sends a request for `target` to the UI and steps until the fake port has the whole forwarded request; returns the
+   page's connection and stores the fake port's end in `*peer`. */
+static int ui1_held(femu_server_t *srv, int lfd, const char *target, int *peer) {
+  char req[512];
+  int n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n", target,
+                   ui1_token(srv));
+  int fd = m7_connect_loopback(femu_ui_bound_port(srv));
+  m7_send_all(srv, fd, req, (size_t)n);
+  *peer = -1;
+  size_t seen = 0U;
+  g_ui1_seen[0] = '\0';
+  for (int spin = 0; spin < 4000; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (*peer < 0) {
+      *peer = accept(lfd, NULL, NULL);
+      if (*peer >= 0) CHECK(fcntl(*peer, F_SETFL, fcntl(*peer, F_GETFL, 0) | O_NONBLOCK) == 0);
+      continue;
+    }
+    ssize_t r = read(*peer, g_ui1_seen + seen, sizeof(g_ui1_seen) - 1U - seen);
+    if (r > 0) seen += (size_t)r;
+    g_ui1_seen[seen] = '\0';
+    if (ui1_request_whole(g_ui1_seen, seen)) break;
+  }
+  CHECK(*peer >= 0 && ui1_request_whole(g_ui1_seen, seen));
+  return fd;
+}
+
+/* Whether the fake port's end sees the UI close its side within the spins. */
+static bool ui1_peer_closed(femu_server_t *srv, int peer) {
+  char b[256];
+  for (int spin = 0; spin < 4000; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(peer, b, sizeof(b));
+    if (r == 0) return true;
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return true;
+  }
+  return false;
+}
+
+/* Reads what the UI answered on `fd` until it closes or the spins run out. */
+static void ui1_read_answer(femu_server_t *srv, int fd) {
+  size_t got = 0U;
+  for (int spin = 0; spin < 4000; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, g_ui1_resp + got, sizeof(g_ui1_resp) - 1U - got);
+    if (r > 0) got += (size_t)r;
+    if (r == 0) break;
+  }
+  g_ui1_resp[got] = '\0';
+}
+
+/* A request the destination port never answers ends with 504 when the hold (300 s) runs out, not a moment before, and
+   the forwarded connection is closed. */
+static FEMU_TEST_NOINLINE void test_ui_1_hold_expiry(void) {
+  g_ui1_now = 1000U;
+  femu_product_port_set_clock(ui1_clock);
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  int peer = -1;
+  int fd = ui1_held(&srv, lfd, UI1_DOCS "/users/a", &peer);
+  g_ui1_now += 299999U;
+  for (int i = 0; i < 50; i++) (void)femu_server_step(&srv, 1);
+  char b[64];
+  ssize_t r = read(fd, b, sizeof(b));
+  CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  r = read(peer, b, sizeof(b));
+  CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  g_ui1_now += 1U;
+  ui1_read_answer(&srv, fd);
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 504 Gateway Timeout\r\n", 30U) == 0);
+  CHECK(strcmp(ui1_body(g_ui1_resp),
+               "{\"error\":{\"code\":504,\"message\":\"DEADLINE_EXCEEDED : the request did not complete in time\"}}") == 0);
+  CHECK(ui1_peer_closed(&srv, peer));
+  close(peer);
+  close(fd);
+  close(lfd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+/* The page going away mid-request closes the forwarded connection and frees its slot: more requests than the slots,
+   one after another, each reach the destination. */
+static FEMU_TEST_NOINLINE void test_ui_1_page_closes(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  for (size_t i = 0U; i < FEMU_UI_MAX_FORWARDS + 6U; i++) {
+    int peer = -1;
+    int fd = ui1_held(&srv, lfd, UI1_DOCS "/users/a", &peer);
+    close(fd);
+    CHECK(ui1_peer_closed(&srv, peer));
+    close(peer);
+  }
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Event streams: a closed stream frees its slot (more streams than the slots, one after another, each get `ready`);
+   the heartbeat comes 15 s after the stream's first tick and every 15 s after, not before. */
+static FEMU_TEST_NOINLINE void test_ui_1_watch_slots(void) {
+  g_ui1_now = 1000U;
+  femu_product_port_set_clock(ui1_clock);
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char buf[16384];
+  char req[256];
+  int n = snprintf(req, sizeof(req), "GET /ui/api/firestore/watch HTTP/1.1\r\nHost: localhost\r\n%s\r\n", ui1_token(&srv));
+  for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS + 6U; i++) {
+    int fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+    m7_send_all(&srv, fd, req, (size_t)n);
+    (void)ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+    CHECK(strstr(buf, "event: ready\ndata: {\"database\":null,\"project\":\"demo-ui\"}\n\n") != NULL);
+    close(fd);
+    for (int s = 0; s < 20; s++) (void)femu_server_step(&srv, 1);
+  }
+  int fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  m7_send_all(&srv, fd, req, (size_t)n);
+  size_t len = ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+  for (int s = 0; s < 20; s++) (void)femu_server_step(&srv, 1);
+  g_ui1_now += 14999U;
+  for (int s = 0; s < 20; s++) (void)femu_server_step(&srv, 1);
+  ssize_t r = read(fd, buf + len, sizeof(buf) - 1U - len);
+  CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  g_ui1_now += 1U;
+  len = ui1_read_until(&srv, fd, buf, sizeof(buf), len, ": keep-alive\n\n");
+  CHECK(strstr(buf, ": keep-alive\n\n") != NULL);
+  /* The next one, 15 s later: read into a fresh buffer (the stream's chunk framing sits between the two). */
+  g_ui1_now += 14999U;
+  for (int s = 0; s < 20; s++) (void)femu_server_step(&srv, 1);
+  r = read(fd, buf, sizeof(buf) - 1U);
+  CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  g_ui1_now += 1U;
+  (void)ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, ": keep-alive\n\n");
+  CHECK(strstr(buf, ": keep-alive\n\n") != NULL);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+/* An answer larger than the relay bound (32 MiB and 8 KiB of head room) is a 502, not relayed; one at the bound,
+   counted to the byte with its head, passes. */
+static void ui1_big_answer(femu_server_t *srv, int lfd, size_t total) {
+  int peer = -1;
+  int fd = ui1_held(srv, lfd, "/ui/api/storage/storage/v1/b/x/o", &peer);
+  char head[128];
+  /* The head's length depends on the digits of the body's length: both lengths here have 8. */
+  size_t body_len = total - 45U;
+  int hn = snprintf(head, sizeof(head), "HTTP/1.1 200 OK\r\nContent-Length: %08zu\r\n\r\n", body_len);
+  CHECK(hn == 45);
+  static char chunk[65536];
+  memset(chunk, 'a', sizeof(chunk));
+  size_t off = 0U, got = 0U;
+  bool closed_peer = false;
+  for (long spin = 0; spin < 400000L; spin++) {
+    (void)femu_server_step(srv, 0);
+    if (off < total) {
+      ssize_t w;
+      if (off < (size_t)hn) {
+        w = write(peer, head + off, (size_t)hn - off);
+      } else {
+        size_t left = total - off;
+        w = write(peer, chunk, left < sizeof(chunk) ? left : sizeof(chunk));
+      }
+      if (w > 0) off += (size_t)w;
+    } else if (!closed_peer) {
+      shutdown(peer, SHUT_WR);
+      closed_peer = true;
+    }
+    char b[65536];
+    ssize_t r = read(fd, b, sizeof(b));
+    if (r > 0) {
+      size_t keep = got < 400U ? (400U - got < (size_t)r ? 400U - got : (size_t)r) : 0U;
+      memcpy(g_ui1_resp + got, b, keep);
+      got += (size_t)r;
+    }
+    if (r == 0) break;
+  }
+  g_ui1_resp[got < 400U ? got : 400U] = '\0';
+  close(peer);
+  close(fd);
+}
+
+static FEMU_TEST_NOINLINE void test_ui_1_answer_bound(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  ui1_big_answer(&srv, lfd, (size_t)FEMU_UI_MAX_ANSWER_BYTES + 8192U + 1U);
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 502 ", 13U) == 0);
+  CHECK(strstr(g_ui1_resp, "BAD_GATEWAY : the answer is too large to relay") != NULL);
+  ui1_big_answer(&srv, lfd, (size_t)FEMU_UI_MAX_ANSWER_BYTES + 8192U);
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+  close(lfd);
   femu_server_destroy(&srv);
 }

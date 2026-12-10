@@ -907,14 +907,12 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     f->sent = true;
     (void)femu_event_loop_mod(&srv->loop, f->fd, FEMU_EV_READ, f);
   }
+  /* The most bytes an answer may have; the buffer holds one more, so a longer answer is seen as such. */
+  const size_t limit = (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM;
   for (;;) {
-    if (f->in_len + 65536U > f->in_cap) {
-      if (f->in_cap >= (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM) {
-        fwd_fail(srv, f, "BAD_GATEWAY : the answer is too large to relay");
-        return;
-      }
+    if (f->in_len == f->in_cap) {
       size_t cap = f->in_cap == 0U ? 65536U : f->in_cap * 2U;
-      if (cap > (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM) cap = (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM;
+      if (cap > limit + 1U) cap = limit + 1U;
       uint8_t *p = (uint8_t *)realloc(f->in, cap);
       if (p == NULL) {
         fwd_fail(srv, f, "BAD_GATEWAY : out of memory");
@@ -923,14 +921,13 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
       f->in = p;
       f->in_cap = cap;
     }
-    size_t room = f->in_cap - f->in_len;
-    if (room == 0U) {
-      fwd_fail(srv, f, "BAD_GATEWAY : the answer is too large to relay");
-      return;
-    }
-    ssize_t r = recv(f->fd, f->in + f->in_len, room, 0);
+    ssize_t r = recv(f->fd, f->in + f->in_len, f->in_cap - f->in_len, 0);
     if (r > 0) {
       f->in_len += (size_t)r;
+      if (f->in_len > limit) {
+        fwd_fail(srv, f, "BAD_GATEWAY : the answer is too large to relay");
+        return;
+      }
       continue;
     }
     if (r == 0) {
@@ -1487,6 +1484,10 @@ static void ui_on_close(femu_server_t *srv, void *vctx, femu_conn_ref_t conn, vo
     if (ctx->watch[i].active && conn_eq(ctx->watch[i].conn, conn)) ctx->watch[i].active = false;
   }
 }
+
+/* An answer at the bound, its head grown by the headers the front adds, still fits what the server queues. */
+_Static_assert((size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM + 4096U <= (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U,
+               "the relay bound must stay under the server's write bound");
 
 const femu_product_ops_t femu_ui_ops = {
     .name = "ui",

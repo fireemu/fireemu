@@ -46,8 +46,10 @@
 /* Forwarded requests and event streams open at once (reference `sse::MAX_STREAMS` for the streams). */
 #define FEMU_UI_MAX_FORWARDS 64U
 #define FEMU_UI_MAX_STREAMS 64U
-/* The largest answer a front relays (a Storage download of the largest object, with room for its head). */
-#define FEMU_UI_MAX_ANSWER_BYTES (32U * 1024U * 1024U)
+/* The largest answer body a front relays: a Storage download of the largest object (16 MiB) with room to spare, kept
+ * under what the server queues on one connection (`FEMU_MAX_STORAGE_OBJ_BYTES` + 256 KiB, femu_server.c), so an
+ * answer the front accepts always fits the page's connection with the front's own head. */
+#define FEMU_UI_MAX_ANSWER_BYTES (16U * 1024U * 1024U + 196608U)
 /* The longest project or database name a query parameter may carry (longer ones name none). */
 #define FEMU_UI_PROJECT_MAX 255U
 /* The sessions the configuration lists (the control registry's own bound, `FEMU_SESSIONS_MAX`). */

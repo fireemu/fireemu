@@ -22,3 +22,7 @@ test_ui_1_relay_bad_answers
 test_ui_1_relay_control
 test_ui_1_sessions_view
 test_ui_1_query_values
+test_ui_1_hold_expiry
+test_ui_1_page_closes
+test_ui_1_watch_slots
+test_ui_1_answer_bound
