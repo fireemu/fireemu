@@ -22,3 +22,4 @@ test_strict_auth_5_oidc_provider_configs
 test_strict_auth_5_session_project
 test_strict_auth_5_import_hash_pict
 test_strict_auth_5_query_edges
+test_strict_auth_5_default_idp_configs

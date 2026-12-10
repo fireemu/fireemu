@@ -65,6 +65,42 @@ bool femu_auth_config_route(femu_services_t *svc,
                             const char **out_content_type,
                             femu_slice_t *out_body);
 
+/* Shared by the provider configuration collections (`femu_auth_providers.c`, `femu_auth_default_idps.c`). */
+typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT } auth_idp_collection_t;
+/* `{"error":{"code":<c>,"message":<m>,"status":<s>}}` (404 NOT_FOUND, 409 ALREADY_EXISTS, else INVALID_ARGUMENT). */
+bool auth_idp_reply_v2(femu_arena_t *arena,
+                       uint16_t code,
+                       const char *message,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body);
+/* `"name":"projects/{number or ID}/[tenants/{t}/]<collection>/{id}"`. */
+void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id);
+/* `pageSize`: a whole number (else 20), within 1 to 1000. */
+size_t auth_idp_page_size(const femu_qparams_t *qp);
+/* Whether a member is one this build keeps: at most 4096 bytes, no control character. */
+bool auth_idp_text_ok(femu_slice_t s);
+/* `defaultSupportedIdpConfigs` (`femu_auth_default_idps.c`): the route's project and ID are parsed by
+ * `femu_auth_providers_route`, which has checked the owner's credential. */
+bool auth_default_idp_handle(femu_services_t *svc,
+                             const femu_http1_req_t *req,
+                             femu_slice_t project,
+                             bool has_id,
+                             femu_slice_t id,
+                             const femu_qparams_t *qp,
+                             femu_arena_t *arena,
+                             uint16_t *out_status,
+                             const char **out_reason,
+                             const char **out_content_type,
+                             femu_slice_t *out_body);
+/* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
+bool auth_default_idp_reply_supported(femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body);
+
 /* The table as `femu_auth_dispatch_http1` walks it, in order (`NULL` past the end). */
 size_t femu_auth_extra_route_count(void);
 femu_auth_route_fn_t femu_auth_extra_route_at(size_t index);

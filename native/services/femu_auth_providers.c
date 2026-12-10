@@ -5,7 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* OIDC provider configurations of Identity Platform (Admin v2), under the strict profile (reference
+/* OIDC provider configurations of Identity Platform (Admin v2), under the strict profile; the route also hands the
+ * `defaultSupportedIdpConfigs` collection to `femu_auth_default_idps.c` (reference
  * identity_toolkit.rs `provider_config_management` 7783-7960, `strict_oidc_create_refusal` 8040-8110,
  * `valid_provider_id` 8288, `parse_oidc` 8359, `patch_oidc` 8527, `oidc_json` 8692, and production's reading of the
  * answers, `management_answer` 3277-3380):
@@ -57,13 +58,13 @@ static bool idp_is(femu_slice_t s, const char *text) {
 }
 
 /* `{"error":{"code":<c>,"message":<m>,"status":<s>}}`: production's v2 refusal (`v2_error` 4330). */
-static bool idp_reply_v2(femu_arena_t *arena,
-                         uint16_t code,
-                         const char *message,
-                         uint16_t *out_status,
-                         const char **out_reason,
-                         const char **out_content_type,
-                         femu_slice_t *out_body) {
+bool auth_idp_reply_v2(femu_arena_t *arena,
+                       uint16_t code,
+                       const char *message,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body) {
   const char *status = code == 404U ? "NOT_FOUND" : code == 409U ? "ALREADY_EXISTS" : "INVALID_ARGUMENT";
   const char *reason = code == 404U ? "Not Found" : code == 409U ? "Conflict" : "Bad Request";
   femu_sbuf_t b;
@@ -87,17 +88,28 @@ static bool idp_reply_invalid(femu_arena_t *arena,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
-  return idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
 }
 
-/* The route's parts: the project, the configuration's ID when the path names one. */
-static bool idp_route(const femu_rest_path_t *rp, femu_slice_t *out_project, femu_slice_t *out_id, bool *out_has_id) {
+/* The route's parts: the collection, the project, the configuration's ID when the path names one. The `admin/`
+ * prefix of the Admin SDK's paths is the same route (`admin_path` of the reference). */
+static bool idp_route(const femu_rest_path_t *rp,
+                      auth_idp_collection_t *out_collection,
+                      femu_slice_t *out_project,
+                      femu_slice_t *out_id,
+                      bool *out_has_id) {
   const femu_slice_t *s = rp->segments;
   size_t n = rp->segment_count;
   if (rp->custom_method.len > 0U) return false;
   size_t a = n > 0U && idp_is(s[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+  if (a < n && idp_is(s[a], "admin")) a++;
   if (n != a + 4U && n != a + 5U) return false;
-  if (!idp_is(s[a], "v2") || !idp_is(s[a + 1U], "projects") || s[a + 2U].len == 0U || !idp_is(s[a + 3U], "oauthIdpConfigs")) {
+  if (!idp_is(s[a], "v2") || !idp_is(s[a + 1U], "projects") || s[a + 2U].len == 0U) return false;
+  if (idp_is(s[a + 3U], "oauthIdpConfigs")) {
+    *out_collection = AUTH_IDP_OIDC;
+  } else if (idp_is(s[a + 3U], "defaultSupportedIdpConfigs")) {
+    *out_collection = AUTH_IDP_DEFAULT;
+  } else {
     return false;
   }
   *out_project = s[a + 2U];
@@ -139,8 +151,7 @@ static bool idp_valid_url(femu_slice_t url, bool https_only) {
   return true;
 }
 
-/* A member this build keeps: bounded and free of control characters. */
-static bool idp_text_ok(femu_slice_t s) {
+bool auth_idp_text_ok(femu_slice_t s) {
   if (s.len > AUTH_IDP_MAX_TEXT) return false;
   for (size_t i = 0U; i < s.len; i++) {
     if (s.ptr[i] < 0x20U || s.ptr[i] == 0x7FU) return false;
@@ -154,7 +165,7 @@ static bool idp_optional_string(const femu_json_val_t *body, const char *name, b
   *out_has = false;
   *out = femu_slice_from_bytes(NULL, 0U);
   if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
-  if (v->kind != FEMU_JSON_STRING || !idp_text_ok(v->u.str_val)) return false;
+  if (v->kind != FEMU_JSON_STRING || !auth_idp_text_ok(v->u.str_val)) return false;
   *out_has = true;
   *out = v->u.str_val;
   return true;
@@ -163,7 +174,7 @@ static bool idp_optional_string(const femu_json_val_t *body, const char *name, b
 /* `required_string` (8301-8307): a string that is not empty. */
 static bool idp_required_string(const femu_json_val_t *body, const char *name, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(body, femu_slice_from_cstr(name));
-  if (v == NULL || v->kind != FEMU_JSON_STRING || v->u.str_val.len == 0U || !idp_text_ok(v->u.str_val)) return false;
+  if (v == NULL || v->kind != FEMU_JSON_STRING || v->u.str_val.len == 0U || !auth_idp_text_ok(v->u.str_val)) return false;
   *out = v->u.str_val;
   return true;
 }
@@ -263,9 +274,9 @@ static femu_slice_t idp_key(femu_arena_t *arena, femu_slice_t id) {
   return femu_slice_from_bytes(k, p + id.len);
 }
 
-/* The configuration's resource name: `projects/{number or ID}/[tenants/{t}/]oauthIdpConfigs/{id}` (the project by
+/* The configuration's resource name: `projects/{number or ID}/[tenants/{t}/]<collection>/{id}` (the project by
  * number where `daemon.authProjectNumbers` gives one, as `management_answer` renames it). */
-static void idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, femu_slice_t id) {
+void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id) {
   char number[24];
   femu_slice_t shown = project;
   for (size_t i = 0U; i < svc->profile.auth_project_number_count; i++) {
@@ -281,7 +292,7 @@ static void idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_
   size_t n = 0U;
   const femu_slice_t parts[6] = {femu_slice_from_cstr("projects/"), shown,
                                  femu_slice_from_cstr(tenant.len > 0U ? "/tenants/" : ""), tenant,
-                                 femu_slice_from_cstr("/oauthIdpConfigs/"), id};
+                                 femu_slice_from_cstr(collection == AUTH_IDP_OIDC ? "/oauthIdpConfigs/" : "/defaultSupportedIdpConfigs/"), id};
   for (size_t i = 0U; i < 6U; i++) {
     size_t take = parts[i].len <= sizeof(text) - n ? parts[i].len : sizeof(text) - n;
     if (take > 0U) memcpy(text + n, parts[i].ptr, take);
@@ -294,7 +305,7 @@ static void idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_
 /* `oidc_json` as production answers it: a false `enabled` and the false response types left out. */
 static void idp_put_config(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, const idp_oidc_t *c) {
   (void)femu_sbuf_put_byte(b, '{');
-  idp_put_name(svc, b, project, c->id);
+  auth_idp_put_name(svc, b, project, AUTH_IDP_OIDC, c->id);
   if (c->enabled) (void)femu_sbuf_puts(b, ",\"enabled\":true");
   (void)femu_sbuf_puts(b, ",\"clientId\":");
   (void)femu_sbuf_put_json_str(b, c->client_id);
@@ -402,8 +413,8 @@ static bool idp_list_all(const femu_services_t *svc, femu_arena_t *arena, idp_li
   return true;
 }
 
-/* `pageSize` as the reference reads it: a whole number (else the default of 20), within 1 to 1000. */
-static size_t idp_page_size(const femu_qparams_t *qp) {
+/* `pageSize` as the reference reads it (`paged_provider_list`). */
+size_t auth_idp_page_size(const femu_qparams_t *qp) {
   femu_slice_t v;
   if (!femu_svc_get_qparam(qp, "pageSize", &v) || v.len == 0U || v.len > 19U) return AUTH_IDP_PAGE_DEFAULT;
   uint64_t n = 0U;
@@ -445,7 +456,7 @@ static bool idp_list(const femu_services_t *svc,
     }
     start = at + 1U;
   }
-  size_t page = idp_page_size(qp);
+  size_t page = auth_idp_page_size(qp);
   size_t remaining = l.count - start;
   size_t shown = remaining > page ? page : remaining;
   femu_sbuf_t b;
@@ -530,7 +541,7 @@ static bool idp_create(femu_services_t *svc,
   bool object = femu_json_parse(req->body, arena, &body) == FEMU_JSON_OK && body.kind == FEMU_JSON_OBJECT;
   femu_slice_t id;
   if (!femu_svc_get_qparam(qp, "oauthIdpConfigId", &id) || !idp_valid_id(id)) {
-    return idp_reply_v2(arena, 400U, kInvalidConfigId, AUTH_OUT);
+    return auth_idp_reply_v2(arena, 400U, kInvalidConfigId, AUTH_OUT);
   }
   if (!object) return idp_reply_invalid(arena, AUTH_OUT);
   idp_oidc_t c;
@@ -545,15 +556,15 @@ static bool idp_create(femu_services_t *svc,
     (void)femu_sbuf_put_byte(&b, '\0');
     femu_slice_t message;
     if (!femu_sbuf_finish_arena(&b, &message)) return auth_reply_oom(arena, AUTH_OUT);
-    return idp_reply_v2(arena, 409U, (const char *)message.ptr, AUTH_OUT);
+    return auth_idp_reply_v2(arena, 409U, (const char *)message.ptr, AUTH_OUT);
   }
   const femu_json_val_t *jclient = femu_json_object_get(&body, femu_slice_from_cstr("clientId"));
   if (jclient == NULL || jclient->kind != FEMU_JSON_STRING || jclient->u.str_val.len == 0U) {
-    return idp_reply_v2(arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
+    return auth_idp_reply_v2(arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
   }
   const femu_json_val_t *jissuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
   if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !idp_valid_url(jissuer->u.str_val, true)) {
-    return idp_reply_v2(arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
+    return auth_idp_reply_v2(arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
   }
   const femu_json_val_t *jtypes = femu_json_object_get(&body, femu_slice_from_cstr("responseType"));
   const femu_json_val_t *jid = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("idToken")) : NULL;
@@ -561,7 +572,7 @@ static bool idp_create(femu_services_t *svc,
   bool wants_id = jid != NULL && jid->kind == FEMU_JSON_BOOL && jid->u.bool_val;
   bool wants_code = jcode != NULL && jcode->kind == FEMU_JSON_BOOL && jcode->u.bool_val;
   if (wants_id && wants_code) {
-    return idp_reply_v2(arena, 400U,
+    return auth_idp_reply_v2(arena, 400U,
                         "INVALID_CONFIG : response_type should have exactly one of 'idToken' and 'code' being true. Setting both "
                         "types to be true ('{code: true, idToken: true}') is not yet supported.",
                         AUTH_OUT);
@@ -569,7 +580,7 @@ static bool idp_create(femu_services_t *svc,
   if (wants_code) {
     const femu_json_val_t *jsecret = femu_json_object_get(&body, femu_slice_from_cstr("clientSecret"));
     if (jsecret == NULL || jsecret->kind != FEMU_JSON_STRING || jsecret->u.str_val.len == 0U) {
-      return idp_reply_v2(arena, 400U, "INVALID_CONFIG : client_secret cannot be empty for code flow.", AUTH_OUT);
+      return auth_idp_reply_v2(arena, 400U, "INVALID_CONFIG : client_secret cannot be empty for code flow.", AUTH_OUT);
     }
   }
   /* `parse_oidc` (8359-8370). */
@@ -584,7 +595,7 @@ static bool idp_create(femu_services_t *svc,
   }
   idp_list_t l;
   if (!idp_list_all(svc, arena, &l)) return auth_reply_oom(arena, AUTH_OUT);
-  if (l.count >= AUTH_IDP_MAX_CONFIGS) return idp_reply_v2(arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
+  if (l.count >= AUTH_IDP_MAX_CONFIGS) return auth_idp_reply_v2(arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
   uint64_t next = idp_next_seq(svc);
   if (!idp_store(svc, &c, next, true, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
@@ -635,6 +646,15 @@ static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t
   return idp_valid_config(c);
 }
 
+/* `[identitytoolkit.googleapis.com/]admin/v2/defaultSupportedIdps` (`SUPPORTED_IDPS_PATH`). */
+static bool idp_supported_list_route(const femu_rest_path_t *rp) {
+  const femu_slice_t *s = rp->segments;
+  size_t n = rp->segment_count;
+  size_t a = n > 0U && idp_is(s[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+  return rp->custom_method.len == 0U && n == a + 3U && idp_is(s[a], "admin") && idp_is(s[a + 1U], "v2") &&
+         idp_is(s[a + 2U], "defaultSupportedIdps");
+}
+
 bool femu_auth_providers_route(femu_services_t *svc,
                                const femu_http1_req_t *req,
                                const femu_rest_path_t *rp,
@@ -652,11 +672,18 @@ bool femu_auth_providers_route(femu_services_t *svc,
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return false;
   femu_slice_t project, id;
   bool has_id = false;
-  if (!idp_route(rp, &project, &id, &has_id)) return false;
+  auth_idp_collection_t collection = AUTH_IDP_OIDC;
+  if (idp_supported_list_route(rp)) {
+    if (!idp_is(req->method, "GET")) return false;
+    if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
+    return auth_default_idp_reply_supported(arena, AUTH_OUT);
+  }
+  if (!idp_route(rp, &collection, &project, &id, &has_id)) return false;
   bool post = idp_is(req->method, "POST"), get = idp_is(req->method, "GET"), patch = idp_is(req->method, "PATCH"),
        del = idp_is(req->method, "DELETE");
   if (has_id ? !(get || patch || del) : !(post || get)) return false;
   if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
+  if (collection == AUTH_IDP_DEFAULT) return auth_default_idp_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
   if (!has_id) {
     return post ? idp_create(svc, project, req, qp, arena, AUTH_OUT) : idp_list(svc, project, qp, arena, AUTH_OUT);
   }
@@ -666,7 +693,7 @@ bool femu_auth_providers_route(femu_services_t *svc,
   uint64_t seq = 0U;
   if (!idp_load(svc, id, arena, &found, &seq, &c)) return auth_reply_oom(arena, AUTH_OUT);
   /* Missing from the addressed scope (`management_answer`: a 404 is CONFIGURATION_NOT_FOUND). */
-  if (!found) return idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+  if (!found) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (get) return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
   if (del) {
     femu_slice_t key = idp_key(arena, id);
