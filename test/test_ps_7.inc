@@ -23,8 +23,10 @@
   X(test_ps_7_project_boundary)   \
   X(test_ps_7_grpc_project_boundary) \
   X(test_ps_7_auth_pict)          \
+  X(test_ps_7_grpc_bounds)        \
   X(test_ps_7_port)               \
   X(test_ps_7_grpc_port)          \
+  X(test_ps_7_grpc_port_timing)   \
   X(test_ps_7_admission)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
@@ -274,7 +276,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_oracle(void) {
   }
   if (failures != 0U) fprintf(stderr, "ps7 grpc oracle: %zu of %zu cases differ\n", failures, total);
   CHECK(failures == 0U);
-  CHECK(total == 303U);
+  CHECK(total == 311U);
   femu_arena_destroy(&arena);
   free(text);
 }
@@ -566,6 +568,143 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_project_boundary(void) {
     CHECK(rlen > 0U && memmem(resp, rlen, "other-app", 9U) == NULL && memmem(resp, rlen, topics[0], 31U) != NULL);
     femu_ps_service_destroy(&svc);
   }
+}
+
+/* A request message of exactly `total` bytes (at least 2^21 + 5): field 1 holding `total - 5` bytes of `fill`. */
+static uint8_t *ps7_sized_request(size_t total, char fill) {
+  uint8_t *buf = (uint8_t *)malloc(total);
+  CHECK(buf != NULL);
+  if (buf == NULL) return NULL;
+  size_t len = total - 5U;
+  buf[0] = 0x0aU;
+  buf[1] = (uint8_t)(0x80U | (len & 0x7fU));
+  buf[2] = (uint8_t)(0x80U | ((len >> 7U) & 0x7fU));
+  buf[3] = (uint8_t)(0x80U | ((len >> 14U) & 0x7fU));
+  buf[4] = (uint8_t)(len >> 21U);
+  memset(buf + 5, fill, len);
+  return buf;
+}
+
+/* The status and message of one call with no credential. */
+static uint32_t ps7_grpc_status(femu_ps_service_t *svc, const char *method, const uint8_t *msg, size_t len,
+                                char *message, size_t cap) {
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  CHECK(femu_ps_grpc_unary(svc, femu_slice_from_cstr(method), &none, 0U, false, femu_slice_from_bytes(msg, len),
+                           ps7_reading(), &reply));
+  size_t n = reply.message.len < cap - 1U ? reply.message.len : cap - 1U;
+  if (n > 0U) memcpy(message, reply.message.ptr, n);
+  message[n] = '\0';
+  uint32_t status = reply.status;
+  femu_ps_grpc_reply_free(&reply);
+  return status;
+}
+
+/* One Pull (return_immediately, up to two messages) of demo-app's `sub` after `count` messages of `sizes` bytes were
+ * published to `topic`, on a fresh emulator service. Returns the status; `*len` is the response's length. */
+static uint32_t ps7_big_pull(const size_t *sizes, size_t count, size_t *len, char *message, size_t cap) {
+  femu_ps_service_t svc;
+  ps7_service(&svc, false, NULL);
+  static uint8_t msg[256];
+  size_t n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/big");
+  CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/CreateTopic", msg, n, NULL, 0U, NULL) == 0U);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/big-sub");
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/big");
+  CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/CreateSubscription", msg, n, NULL, 0U, NULL) == 0U);
+  for (size_t i = 0U; i < count; i++) {
+    /* PublishRequest{topic, messages: [{data}]}: the data field is 1 + 4 + size bytes, its message 1 + 4 more. */
+    size_t data = sizes[i];
+    size_t inner = 1U + 4U + data;
+    uint8_t *req = (uint8_t *)malloc(64U + inner);
+    CHECK(req != NULL);
+    if (req == NULL) break;
+    size_t r = 0U;
+    ps7_pb_bytes(req, &r, 0x0aU, "projects/demo-app/topics/big");
+    req[r++] = 0x12U;
+    for (int k = 0; k < 4; k++) req[r++] = (uint8_t)(((inner >> (7U * (unsigned)k)) & 0x7fU) | (k < 3 ? 0x80U : 0U));
+    req[r++] = 0x0aU;
+    for (int k = 0; k < 4; k++) req[r++] = (uint8_t)(((data >> (7U * (unsigned)k)) & 0x7fU) | (k < 3 ? 0x80U : 0U));
+    memset(req + r, 'd', data);
+    r += data;
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/Publish", req, r, NULL, 0U, NULL) == 0U);
+    free(req);
+  }
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/big-sub");
+  msg[n++] = 0x10U;
+  msg[n++] = 0x01U;
+  msg[n++] = 0x18U;
+  msg[n++] = 0x02U;
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  CHECK(femu_ps_grpc_unary(&svc, femu_slice_from_cstr("/google.pubsub.v1.Subscriber/Pull"), &none, 0U, false,
+                           femu_slice_from_bytes(msg, n), ps7_reading(), &reply));
+  *len = reply.response.len;
+  size_t m = reply.message.len < cap - 1U ? reply.message.len : cap - 1U;
+  if (m > 0U) memcpy(message, reply.message.ptr, m);
+  message[m] = '\0';
+  uint32_t status = reply.status;
+  femu_ps_grpc_reply_free(&reply);
+  femu_ps_service_destroy(&svc);
+  return status;
+}
+
+/* The 10 MiB bounds (tonic's codec, decode.rs:188 and encode.rs:189), allowed exactly at the bound and refused one
+ * byte past it: a request is decoded at 10485760 bytes (the strict Publisher at 10485761, lib.rs:2127) and refused
+ * with OUT_OF_RANGE one byte more; a response (here a Pull's, whose size the test sets by the second message's data)
+ * is sent at 10485760 bytes and refused one byte more, the whole call failing. */
+static FEMU_TEST_NOINLINE void test_ps_7_grpc_bounds(void) {
+  enum { MAX = 10485760 };
+  char message[256];
+  struct {
+    bool strict;
+    const char *method;
+    size_t limit;
+  } const k_cases[] = {
+      {false, "/google.pubsub.v1.Publisher/GetTopic", MAX},
+      {false, "/google.pubsub.v1.Subscriber/GetSubscription", MAX},
+      {true, "/google.pubsub.v1.Publisher/GetTopic", MAX + 1},
+      {true, "/google.pubsub.v1.Subscriber/GetSubscription", MAX},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, k_cases[i].strict, NULL);
+    uint8_t *at = ps7_sized_request(k_cases[i].limit, 'a');
+    uint8_t *past = ps7_sized_request(k_cases[i].limit + 1U, 'a');
+    if (at != NULL && past != NULL) {
+      /* Decoded: the over-long name is refused by the handler, not the codec. */
+      CHECK(ps7_grpc_status(&svc, k_cases[i].method, at, k_cases[i].limit, message, sizeof(message)) == 3U);
+      CHECK(ps7_grpc_status(&svc, k_cases[i].method, past, k_cases[i].limit + 1U, message, sizeof(message)) == 11U);
+      char want[160];
+      snprintf(want, sizeof(want),
+               "Error, decoded message length too large: found %zu bytes, the limit is: %zu bytes",
+               k_cases[i].limit + 1U, k_cases[i].limit);
+      CHECK(strcmp(message, want) == 0);
+    }
+    free(at);
+    free(past);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* The response bound, found by measuring one Pull and growing the second message by what is missing. */
+  size_t sizes[2] = {5000000U, 5000000U};
+  size_t len = 0U;
+  CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 0U);
+  CHECK(len > 10000000U && len < (size_t)MAX);
+  sizes[1] += (size_t)MAX - len;
+  CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 0U);
+  CHECK(len == (size_t)MAX);
+  sizes[1] += 1U;
+  CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 11U);
+  CHECK(len == 0U);
+  CHECK(strcmp(message, "Error, encoded message length too large: found 10485761 bytes, the limit is: 10485760 bytes") ==
+        0);
+  /* One message alone is well inside. */
+  CHECK(ps7_big_pull(sizes, 1U, &len, message, sizeof(message)) == 0U);
 }
 
 /* --- PICT (verification/pict/pubsub-auth.pict) --- */
@@ -919,8 +1058,22 @@ static void ps7_pb_bytes(uint8_t *out, size_t *n, uint8_t tag, const char *value
  * the message, ending the stream. */
 static void ps7_grpc_send(femu_server_t *srv, int fd, uint32_t sid, const char *path, const char *auth,
                           const uint8_t *msg, size_t len) {
-  static uint8_t out[1024];
-  size_t op = si_h2_call(out, sid, path, true, "application/grpc", auth, msg == NULL);
+  static uint8_t out[4096];
+  /* HEADERS: POST, http, :path, content-type and authorization (literal, indexed names), long values allowed. */
+  uint8_t hb[2048];
+  size_t hn = 0U;
+  hb[hn++] = 0x83U;
+  hb[hn++] = 0x86U;
+  hn += ms_hp_lit(hb + hn, 4U, (const uint8_t *)path, strlen(path));
+  hn += ms_hp_lit(hb + hn, 31U, (const uint8_t *)"application/grpc", 16U);
+  if (auth != NULL) {
+    CHECK(strlen(auth) < 1100U);
+    hn += ms_hp_lit(hb + hn, 23U, (const uint8_t *)auth, strlen(auth));
+  }
+  femu_h2_write_frame_header(out, (uint32_t)hn, FEMU_H2_FRAME_HEADERS,
+                             (uint8_t)(FEMU_H2_FLAG_END_HEADERS | (msg == NULL ? FEMU_H2_FLAG_END_STREAM : 0U)), sid);
+  memcpy(out + 9U, hb, hn);
+  size_t op = 9U + hn;
   if (msg != NULL) {
     CHECK(op + 14U + len <= sizeof(out));
     femu_h2_write_frame_header(out + op, (uint32_t)(5U + len), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
@@ -1056,6 +1209,116 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port(void) {
   ps7_grpc_send(&srv, fd, 23U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
   fws_pump(&srv, fd, &rx, 23U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 23U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+/* A Pull, up to `max` messages, of demo-app's orders-sub. */
+static size_t ps7_pull_msg(uint8_t *out, uint8_t max) {
+  size_t n = 0U;
+  ps7_pb_bytes(out, &n, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  out[n++] = 0x18U;
+  out[n++] = max;
+  return n;
+}
+
+/* The timing of waiting gRPC Pulls at their bounds (lib.rs `pull_unary`): a message published while a Pull waits is
+ * delivered by the poll 25 ms after the last one, not at 24 ms; two Pulls reaching their 20 s deadline on the same
+ * tick both end on that tick, and not at 19 999 ms. The credential at its bounds: a one-byte `authorization` is a
+ * (wrong) credential, not a missing one; the server keeps up to 1023 bytes of it (that one is checked and refused as
+ * wrong) and refuses 1024 with INVALID_ARGUMENT "Header too long" (femu_server.c; the reference reads any length). */
+static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = true;
+  settings.local_bearer_token = "tok";
+  settings.seed = PS7_SEED;
+  femu_server_t srv;
+  ps7_port_start(&srv, &settings);
+  static fws_rx_t rx;
+  memset(&rx, 0, sizeof(rx));
+  int fd = m7_connect_loopback(srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  uint8_t preface[64];
+  size_t pn = si_h2_preface(preface);
+  m7_send_all(&srv, fd, (const char *)preface, pn);
+  uint8_t msg[256];
+  size_t n = 0U;
+  int status = -1;
+  size_t count = 0U, first = 0U;
+  const char *auth = "Bearer tok";
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 1U, "/google.pubsub.v1.Publisher/CreateTopic", auth, msg, n);
+  fws_pump(&srv, fd, &rx, 1U, 0U, 2000);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 3U, "/google.pubsub.v1.Subscriber/CreateSubscription", auth, msg, n);
+  fws_pump(&srv, fd, &rx, 3U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 3U, &status, &count, NULL) && status == 0);
+
+  /* The poll cadence. */
+  uint8_t pull[96];
+  size_t pull_len = ps7_pull_msg(pull, 1U);
+  ps7_grpc_send(&srv, fd, 5U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  ps7_spin(&srv, fd, &rx);
+  uint8_t publish[128];
+  size_t publish_len = 0U;
+  ps7_pb_bytes(publish, &publish_len, 0x0aU, "projects/demo-app/topics/orders");
+  publish[publish_len++] = 0x12U;
+  publish[publish_len++] = 0x03U;
+  ps7_pb_bytes(publish, &publish_len, 0x0aU, "x");
+  ps7_grpc_send(&srv, fd, 7U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+  fws_pump(&srv, fd, &rx, 7U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 7U, &status, &count, NULL) && status == 0);
+  g_ps7_now += 24U;
+  ps7_spin(&srv, fd, &rx);
+  CHECK(!ps7_grpc_ended(&rx, 5U, &status, &count, NULL));
+  g_ps7_now += 1U;
+  fws_pump(&srv, fd, &rx, 5U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 5U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
+
+  /* Two Pulls with one deadline. */
+  ps7_grpc_send(&srv, fd, 9U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  ps7_grpc_send(&srv, fd, 11U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  ps7_spin(&srv, fd, &rx);
+  g_ps7_now += 19999U;
+  ps7_spin(&srv, fd, &rx);
+  CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL));
+  CHECK(!ps7_grpc_ended(&rx, 11U, &status, &count, NULL));
+  g_ps7_now += 1U;
+  /* One turn of the reactor: both answers come from the same tick. */
+  (void)femu_server_step(&srv, 1);
+  for (int i = 0; i < 50; i++) {
+    ssize_t r = read(fd, rx.raw + rx.len, sizeof(rx.raw) - rx.len);
+    if (r > 0) rx.len += (size_t)r;
+  }
+  CHECK(ps7_grpc_ended(&rx, 9U, &status, &count, &first) && status == 0 && count == 1U && first == 0U);
+  CHECK(ps7_grpc_ended(&rx, 11U, &status, &count, &first) && status == 0 && count == 1U && first == 0U);
+
+  /* Credentials at their bounds. */
+  ps7_grpc_send(&srv, fd, 13U, "/google.pubsub.v1.Subscriber/Pull", "x", pull, pull_len);
+  fws_pump(&srv, fd, &rx, 13U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 13U, &status, &count, NULL) && status == 16);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 15U, "/google.pubsub.v1.Publisher/GetTopic", "x", msg, n);
+  fws_pump(&srv, fd, &rx, 15U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 15U, &status, &count, NULL) && status == 16);
+  static char long_auth[1100];
+  memcpy(long_auth, "Bearer ", 7U);
+  memset(long_auth + 7, 'a', 1016U);
+  long_auth[1023] = '\0';
+  ps7_grpc_send(&srv, fd, 17U, "/google.pubsub.v1.Subscriber/Pull", long_auth, pull, pull_len);
+  fws_pump(&srv, fd, &rx, 17U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 17U, &status, &count, NULL) && status == 16);
+  long_auth[1023] = 'a';
+  long_auth[1024] = '\0';
+  ps7_grpc_send(&srv, fd, 19U, "/google.pubsub.v1.Subscriber/Pull", long_auth, pull, pull_len);
+  fws_pump(&srv, fd, &rx, 19U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 19U, &status, &count, NULL) && status == 3);
   close(fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);

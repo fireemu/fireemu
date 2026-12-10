@@ -46,7 +46,20 @@ typedef struct {
   femu_arena_t arena;
   femu_ps_grpc_reply_t *reply;
   femu_ps_pb_msg_t *response; /* set by a handler that succeeds */
+  bool encoded;               /* the handler already wrote `reply->response` (Pull, whose response borrows) */
 } call_t;
+
+/* tonic's "Error, {en,de}coded message length too large" (codec/decode.rs:188, encode.rs:189), OUT_OF_RANGE. */
+static void too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit) {
+  reply->status = FEMU_PS_GRPC_OUT_OF_RANGE;
+  femu_ps_buf_str(&reply->message, "Error, ");
+  femu_ps_buf_str(&reply->message, which);
+  femu_ps_buf_str(&reply->message, " message length too large: found ");
+  femu_ps_buf_u64(&reply->message, found);
+  femu_ps_buf_str(&reply->message, " bytes, the limit is: ");
+  femu_ps_buf_u64(&reply->message, limit);
+  femu_ps_buf_str(&reply->message, " bytes");
+}
 
 static bool fail_text(call_t *c, uint32_t status, const char *message) {
   c->reply->status = status;
@@ -74,6 +87,23 @@ static bool fail_core(call_t *c, femu_ps_error_t *err) {
   femu_ps_pb_wire_error_message(err, &c->reply->message);
   femu_ps_error_reset(err);
   return false;
+}
+
+/* Encodes a successful response into `reply->response`, or refuses one past the 10 MiB bound the way tonic's encoder
+ * does (the whole call fails; nothing is sent). */
+static bool encode_response(call_t *c, femu_ps_pb_msg_t *response) {
+  femu_ps_pb_normalize(response);
+  uint64_t size = femu_ps_pb_encoded_len(response);
+  if (size > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
+    too_large(c->reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+    return false;
+  }
+  if (!femu_ps_pb_encode(response, &c->reply->response) || c->reply->response.failed) {
+    femu_ps_buf_free(&c->reply->response);
+    femu_ps_buf_init(&c->reply->response);
+    return fail_oom(c);
+  }
+  return true;
 }
 
 static femu_ps_pb_msg_t *new_msg(call_t *c, const femu_ps_pb_desc_t *desc) {
@@ -287,8 +317,9 @@ static bool publish(call_t *c, femu_ps_pb_msg_t *request) {
       return fail_core(c, &err);
     }
   }
-  femu_ps_message_t *messages = (femu_ps_message_t *)femu_arena_calloc(&c->arena, (size_t)count + 1U,
-                                                                       sizeof(femu_ps_message_t));
+  /* Exactly `count` slots (one when there are none), on the heap so an overrun is visible to ASan. */
+  femu_ps_message_t *messages =
+      (femu_ps_message_t *)calloc(count > 0U ? (size_t)count : 1U, sizeof(femu_ps_message_t));
   if (messages == NULL) return fail_oom(c);
   for (uint32_t i = 0U; i < count; i++) {
     const femu_ps_pb_msg_t *m = femu_ps_pb_item_sub(request, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, i);
@@ -296,12 +327,15 @@ static bool publish(call_t *c, femu_ps_pb_msg_t *request) {
     messages[i].ordering_key = femu_ps_pb_str(m, FEMU_PS_PB_PUBSUB_MESSAGE__ORDERING_KEY);
     if (!femu_ps_pb_map_attrs(&c->arena, m, FEMU_PS_PB_PUBSUB_MESSAGE__ATTRIBUTES, &messages[i].attrs,
                               &messages[i].attr_count)) {
+      free(messages);
       return fail_oom(c);
     }
   }
   femu_ps_published_t published;
   femu_ps_published_init(&published);
-  if (!femu_ps_service_publish(c->svc, topic, messages, count, c->at, &published, &err)) {
+  bool accepted = femu_ps_service_publish(c->svc, topic, messages, count, c->at, &published, &err);
+  free(messages);
+  if (!accepted) {
     femu_ps_published_free(&published);
     return fail_core(c, &err);
   }
@@ -548,17 +582,17 @@ static bool pull(call_t *c, femu_ps_pb_msg_t *request) {
   }
   femu_ps_pb_msg_t *response =
       ok ? femu_ps_pb_pull_response_new(&c->arena, received, result.received_count, report, c->strict) : NULL;
-  /* The response borrows the stored messages: encode it before the result lets them go. */
-  ok = response != NULL;
-  if (ok) {
-    femu_ps_pb_normalize(response);
-    uint64_t size = femu_ps_pb_encoded_len(response);
-    if (size <= FEMU_PS_GRPC_MAX_MESSAGE_BYTES) ok = femu_ps_pb_encode(response, &c->reply->response);
+  if (response == NULL) {
+    femu_ps_pull_result_free(&result);
+    return fail_oom(c);
   }
+  /* The response borrows the stored messages: encode it before the result lets them go. */
+  bool encoded = encode_response(c, response);
   c->reply->may_wait = c->strict && !req.return_immediately && result.received_count == 0U;
   femu_ps_pull_result_free(&result);
-  if (!ok || c->reply->response.failed) return fail_oom(c);
-  c->response = response; /* already encoded; marks success */
+  if (!encoded) return false;
+  c->response = response;
+  c->encoded = true;
   return true;
 }
 
@@ -738,18 +772,6 @@ static const method_t *find_method(femu_slice_t path) {
   return NULL;
 }
 
-/* tonic's "Error, {en,de}coded message length too large" (codec/decode.rs:188, encode.rs:188), OUT_OF_RANGE. */
-static void too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit) {
-  reply->status = FEMU_PS_GRPC_OUT_OF_RANGE;
-  femu_ps_buf_str(&reply->message, "Error, ");
-  femu_ps_buf_str(&reply->message, which);
-  femu_ps_buf_str(&reply->message, " message length too large: found ");
-  femu_ps_buf_u64(&reply->message, found);
-  femu_ps_buf_str(&reply->message, " bytes, the limit is: ");
-  femu_ps_buf_u64(&reply->message, limit);
-  femu_ps_buf_str(&reply->message, " bytes");
-}
-
 bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_slice_t *authorization,
                         size_t authorization_count, bool api_key, femu_slice_t request, femu_ps_reading_t at,
                         femu_ps_grpc_reply_t *reply) {
@@ -797,17 +819,7 @@ bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_sl
     reply->status = perr.status == FEMU_PS_PB_ERR_DECODE ? FEMU_PS_GRPC_INTERNAL : FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
     femu_ps_pb_error_format(&perr, &reply->message);
   } else if (method->handler(&c, decoded)) {
-    if (reply->response.len == 0U && method->handler != pull) {
-      femu_ps_pb_normalize(c.response);
-      uint64_t size = femu_ps_pb_encoded_len(c.response);
-      if (size > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
-        too_large(reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
-      } else if (!femu_ps_pb_encode(c.response, &reply->response) || reply->response.failed) {
-        femu_ps_buf_free(&reply->response);
-        femu_ps_buf_init(&reply->response);
-        fail_oom(&c);
-      }
-    }
+    if (!c.encoded) (void)encode_response(&c, c.response);
   } else if (reply->status == FEMU_PS_GRPC_OK) {
     fail_oom(&c);
   }

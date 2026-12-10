@@ -41,7 +41,7 @@ typedef struct {
 struct grpc_pull {
   ps_port_t *port;
   femu_grpc_stream_ref_t ref;
-  char authorization[1024];
+  uint8_t *authorization; /* a copy, as long as the server's (it keeps at most 1023 bytes) */
   size_t authorization_len;
   uint8_t *request;
   size_t request_len;
@@ -278,26 +278,41 @@ static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t au
   return true;
 }
 
+/* A heap copy of `s` (one byte for an empty one, so the pointer is real); NULL when allocation fails. */
+static uint8_t *copy_bytes(femu_slice_t s) {
+  uint8_t *copy = (uint8_t *)malloc(s.len > 0U ? s.len : 1U);
+  if (copy != NULL && s.len > 0U) memcpy(copy, s.ptr, s.len);
+  return copy;
+}
+
+static void grpc_pull_free(grpc_pull_t *pull) {
+  free(pull->authorization);
+  free(pull->request);
+  free(pull);
+}
+
 static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
                            uint32_t *status, const char **message) {
   ps_port_t *port = port_of(srv);
   grpc_pull_t *pull = port != NULL ? (grpc_pull_t *)calloc(1U, sizeof(grpc_pull_t)) : NULL;
-  if (pull == NULL || auth_hdr.len >= sizeof(pull->authorization)) {
+  if (pull != NULL) pull->authorization = copy_bytes(auth_hdr);
+  if (pull == NULL || pull->authorization == NULL) {
     free(pull);
     *status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
     *message = "out of memory";
     return false;
   }
+  pull->authorization_len = auth_hdr.len;
   /* authentication.rs runs before the request is read. */
   switch (femu_ps_authenticate(&port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false,
                                femu_slice_from_bytes(NULL, 0U))) {
     case FEMU_PS_AUTH_MISSING:
-      free(pull);
+      grpc_pull_free(pull);
       *status = FEMU_PS_GRPC_PERMISSION_DENIED;
       *message = FEMU_PS_MISSING_CREDENTIAL_MESSAGE;
       return false;
     case FEMU_PS_AUTH_INVALID:
-      free(pull);
+      grpc_pull_free(pull);
       *status = FEMU_PS_GRPC_UNAUTHENTICATED;
       *message = FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
       return false;
@@ -306,8 +321,6 @@ static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_
   }
   pull->port = port;
   pull->ref = ref;
-  if (auth_hdr.len > 0U) memcpy(pull->authorization, auth_hdr.ptr, auth_hdr.len);
-  pull->authorization_len = auth_hdr.len;
   *state = pull;
   return true;
 }
@@ -318,9 +331,8 @@ static void grpc_pull_message(femu_server_t *srv, femu_grpc_stream_ref_t ref, vo
   (void)ref;
   grpc_pull_t *pull = (grpc_pull_t *)state;
   if (pull->has_request) return;
-  pull->request = (uint8_t *)malloc(pb_msg.len > 0U ? pb_msg.len : 1U);
+  pull->request = copy_bytes(pb_msg);
   if (pull->request == NULL) return;
-  if (pb_msg.len > 0U) memcpy(pull->request, pb_msg.ptr, pb_msg.len);
   pull->request_len = pb_msg.len;
   pull->has_request = true;
 }
@@ -390,8 +402,7 @@ static void grpc_pull_end(femu_server_t *srv, void *state, bool cancelled) {
   (void)cancelled;
   grpc_pull_t *pull = (grpc_pull_t *)state;
   grpc_pull_unlist(pull);
-  free(pull->request);
-  free(pull);
+  grpc_pull_free(pull);
 }
 
 /* Polls the waiting Pulls every 25 ms; at 20 s the last (empty) answer goes out. A run may end the stream, which
