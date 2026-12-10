@@ -26,6 +26,7 @@
   X(test_strict_storage7_quota_memory)       \
   X(test_strict_storage7_quota_data_port)    \
   X(test_strict_storage7_denied_session_chunk) \
+  X(test_strict_storage7_cancelled_query)      \
   X(test_strict_storage7_quota_matrix)
 
 #include "femu_storage_quota.h"
@@ -681,6 +682,30 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_denied_session_chunk(void) {
     CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "finalize"}), "") ==
           403U);
     CHECK(s2_header_is("x-goog-upload-status", "final"));
+    s2_close(&s);
+  }
+}
+
+/* A status query after a cancel. The emulator profile answers the bytes the session held before the cancel, as the
+   official emulator does (firebase-tools 15.28.2 `upload.js` `cancelResumableUpload` only sets the status and keeps
+   `upload.size`, which `apis/firebase.js` answers as `X-Goog-Upload-Size-Received`). The reference answers 0 there
+   (`cancel_upload` empties `received`, store.rs 4065-4066): a known difference, kept on the official emulator's side.
+   Strict answers only the status (recorded, lean-v5), as the reference does. */
+static FEMU_TEST_NOINLINE void test_strict_storage7_cancelled_query(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_fb_start(&s, "c.bin", "{}") == 200U);
+    const char *session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_fb_as(&s, false, session, "upload", "0", "abc") == 200U);
+    CHECK(s5_fb_as(&s, false, session, "cancel", NULL, "") == 200U);
+    CHECK(s5_fb_as(&s, false, session, "query", NULL, "") == 200U);
+    CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
+    if (strict != 0) {
+      CHECK(s2_header("x-goog-upload-size-received") == NULL);
+    } else {
+      CHECK(s2_header_is("x-goog-upload-size-received", "3"));
+    }
     s2_close(&s);
   }
 }
