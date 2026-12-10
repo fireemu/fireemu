@@ -1,0 +1,115 @@
+#ifndef FEMU_SESSION_SCOPE_H
+#define FEMU_SESSION_SCOPE_H
+
+/* What a named session of the control API owns, and the transitions that act on it alone (reference
+ * `fireemu/src/sessions.rs` `create`/`reset_scope`/`remove` 170-331, `fireemu-adapter-http/src/control.rs`
+ * `session_route` 1892-2060, `reset_session` 2063-2100, `snapshot_route` 2870-3060).
+ *
+ * A session registered for project p (not the daemon's) owns:
+ *   - its Auth store: the keys `pj/<p>/` of the Auth tree (`femu_auth_project.c`), its tenants included;
+ *   - its Firestore documents: the keys `projects/<p>/` of the Firestore tree;
+ *   - its Cloud Storage objects: the keys `obj/`, `ver/` and `bkt/` of the buckets the registry gives to p.
+ * A reset of the session wipes those and nothing else; its snapshots hold views of the three trees and a restore
+ * puts back those ranges only; deleting the session wipes them and drops its snapshots. The daemon's reset and
+ * restore keep every named session's ranges as they are (the reference's `Scope::AllExcept`).
+ *
+ * The lifecycle epoch (reference store.rs `AuthLifecycleEpoch` 1290-1311, `register_session` 7803-7880, `clear`
+ * 2222-2248, `restore_into` 6409-6413): every registration, reset and restore of a named session draws the next value
+ * of one daemon-wide serial (the registry's), and the ID tokens issued in that project and its tenants name an epoch
+ * derived from it (`firebase.fireemu_session_epoch`). A verification for that project takes only the current one
+ * (jwt.rs `validate_token_claims` 1418-1430, `WrongSessionEpoch`). The daemon's project has no epoch and judges none.
+ * The epoch is an HMAC under the process's secret, so a restart moves it as well, and it tells nothing of the secret.
+ *
+ * The server runs one request at a time; none of these functions is reentrant. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_json.h"
+#include "femu_services.h"
+
+typedef struct femu_session_registry femu_session_registry_t;
+
+#define FEMU_SESSION_SNAPSHOTS_MAX 16U                    /* reference `MAX_SNAPSHOTS_PER_SESSION` */
+#define FEMU_SESSION_SNAPSHOT_BYTES_MAX (1ULL << 30)      /* reference `MAX_SNAPSHOT_BYTES_PER_SESSION` */
+#define FEMU_SESSION_SNAPSHOT_NAME_MAX 64U                /* `[A-Za-z0-9._-]`, 1 to 64 */
+#define FEMU_SESSION_EPOCH_HEX 64U                        /* the claim's length */
+
+typedef struct femu_session_snap femu_session_snap_t;
+
+/* A session's snapshots, sorted by name. Owned by the registry's row. */
+typedef struct {
+  femu_session_snap_t *items[FEMU_SESSION_SNAPSHOTS_MAX];
+  size_t count;
+} femu_session_snapshots_t;
+
+/* Releases every snapshot. */
+void femu_session_snapshots_clear(femu_session_snapshots_t *snaps);
+
+/* --- The lifecycle epoch --- */
+
+/* The epoch the ID tokens of `project` (and of its tenant `tenant`, empty for the project) carry: `true` and 64
+ * lowercase hex digits plus a NUL in `out` when `project` is a registered session other than the daemon's. */
+bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, char out[FEMU_SESSION_EPOCH_HEX + 1U]);
+
+/* Whether `claims` (a token's payload) carry the epoch a verification for `project` expects: the daemon's project
+ * expects none and judges none; a registered session's project expects exactly its current one for the tenant the
+ * claims name (`firebase.tenant`); any other project expects none, and a token that names one is refused (it was
+ * issued by a session that is gone). */
+bool femu_session_epoch_admits(const femu_services_t *svc, femu_slice_t project, const femu_json_val_t *claims);
+
+/* --- The project's Auth store, for a verification outside Auth (`store_for`) --- */
+
+typedef struct {
+  bool active;
+  femu_cow_btree_t daemon_store;
+} femu_session_store_scope_t;
+
+/* Installs the Auth store of `project` in `svc->auth_store` when it is a registered session other than the daemon's
+ * (`scope->active`); otherwise leaves the daemon's. Only for reading: `femu_session_store_leave` discards whatever
+ * was written. `false` when out of memory (nothing installed). */
+bool femu_session_store_enter(femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_session_store_scope_t *scope);
+void femu_session_store_leave(femu_services_t *svc, femu_session_store_scope_t *scope);
+
+/* Whether `project` is a registered session other than the daemon's. */
+bool femu_session_is_named(const femu_services_t *svc, femu_slice_t project);
+
+/* --- The transitions of one named session (the control routes call these) ---
+ * Each answers an HTTP status: 200, 404 (no such session or snapshot), 400 (a name that is no snapshot name, or the
+ * daemon's session, whose routes are the server's), 429 (the budget), 500 (out of memory: nothing changed). */
+
+/* `POST /v1/sessions/{s}/reset`: wipes what the session owns and moves its epoch on. Its snapshots stay. */
+uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session);
+
+/* `POST /v1/sessions/{s}/snapshots`: captures the session's state as `name`, replacing one of that name.
+ * `clock` (an RFC 3339 text, at most 63 bytes) is what the snapshot answers with. `*out_replaced`, `*out_retained`
+ * say what happened. */
+uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
+                                    const char *clock, bool *out_replaced, size_t *out_retained);
+
+/* `POST /v1/sessions/{s}/snapshots/{name}:restore`: puts the session's state back as it was, and moves its epoch on.
+ * `*out_clock` is the snapshot's clock text (owned by the registry). */
+uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
+                                    const char **out_clock);
+
+/* `DELETE /v1/sessions/{s}/snapshots/{name}`. */
+uint16_t femu_session_scope_drop(femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name, size_t *out_retained);
+
+/* `DELETE /v1/sessions/{s}`: wipes what the session owns, then deregisters it (its snapshots and its serial go). */
+uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session);
+
+/* The snapshots a session holds (`NULL`: no such named session). */
+const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_registry_t *reg, femu_slice_t session);
+/* The name and clock of a snapshot. */
+femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap);
+const char *femu_session_snap_clock(const femu_session_snap_t *snap);
+
+/* --- The daemon's reset and restore keep the named sessions ---
+ * After the daemon replaced its trees (a reset or a restore of its own snapshot), puts every named session's ranges
+ * back from views of the trees as they were before (`NULL`: that tree was not replaced). `false` when out of memory:
+ * the trees are then as the daemon's transition left them. */
+bool femu_session_scope_keep_named(femu_services_t *svc, const femu_cow_btree_t *auth_before, const femu_cow_btree_t *storage_before,
+                                   const femu_cow_btree_t *firestore_before);
+
+#endif

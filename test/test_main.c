@@ -25265,6 +25265,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
+#include "test_strict_auth_7.inc"
 #include "test_strict_storage_7.inc"
 #include "test_s7C.inc"
 #include "test_s7A.inc"
@@ -25441,6 +25442,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_WIRING_1(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
+  FEMU_TEST_SUITES_STRICT_AUTH_7(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_7(X) \
   FEMU_TEST_SUITES_S7C(X) \
   FEMU_TEST_SUITES_S7A(X) \
