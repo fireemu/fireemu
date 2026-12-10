@@ -115,6 +115,7 @@ RTDB_SRCS += native/rtdb/femu_rtdb_rules_file.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_parse.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_check.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rules_regex.c
+RTDB_SRCS += native/rtdb/femu_rtdb_rules_eval.c
 RTDB_SRCS += native/rtdb/femu_rtdb_json.c
 RTDB_SRCS += native/rtdb/femu_rtdb_body.c
 RTDB_SRCS += native/rtdb/femu_rtdb_namespace.c

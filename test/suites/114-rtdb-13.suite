@@ -1,0 +1,16 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+test_rtdb_13_kernels
+test_rtdb_13_number_text
+test_rtdb_13_case
+test_rtdb_13_recorded_reads
+test_rtdb_13_recorded_writes
+test_rtdb_13_cascade
+test_rtdb_13_validate
+test_rtdb_13_priority_paths
+test_rtdb_13_index_on
+test_rtdb_13_identity
+test_rtdb_13_query_members
+test_rtdb_13_string_bounds
+test_rtdb_13_work_bounds
+test_rtdb_13_hostile
+test_rtdb_13_oom

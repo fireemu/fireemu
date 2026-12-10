@@ -25265,6 +25265,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_3.inc"
 #include "test_rtdb_12b.inc"
 #include "test_rtdb_12.inc"
+#include "test_rtdb_13.inc"
 #include "test_infra_s3.inc"
 #include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
@@ -25462,7 +25463,8 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X) \
   FEMU_TEST_SUITES_UI_1(X) \
   FEMU_TEST_SUITES_RTDB_12(X) \
-  FEMU_TEST_SUITES_RTDB_12B(X)
+  FEMU_TEST_SUITES_RTDB_12B(X) \
+  FEMU_TEST_SUITES_RTDB_13(X)
 
 typedef struct {
   const char *name;

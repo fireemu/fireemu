@@ -1,0 +1,1202 @@
+/* Realtime Database unit 13: the read and write decisions of loaded rules.
+   test/test_main.c includes this file (after test_rtdb_12.inc, whose table reader it shares); each suite here is
+   listed in FEMU_TEST_SUITES_RTDB_13 and in test/suites/114-rtdb-13.suite.
+
+   The expected decisions are the official emulator's (test/data/rtdb/rules-eval-records.tsv, written by
+   verification/rtdb-rules/gen_eval_records.py from the reference's fixtures) and the reference's tests
+   (fireemu-core-database/tests/rules.rs). */
+
+#include "femu_rtdb_json.h"
+#include "femu_rtdb_rules_eval.h"
+
+#define FEMU_TEST_SUITES_RTDB_13(X)          \
+  X(test_rtdb_13_kernels)                    \
+  X(test_rtdb_13_number_text)                \
+  X(test_rtdb_13_case)                       \
+  X(test_rtdb_13_recorded_reads)             \
+  X(test_rtdb_13_recorded_writes)            \
+  X(test_rtdb_13_cascade)                    \
+  X(test_rtdb_13_validate)                   \
+  X(test_rtdb_13_priority_paths)             \
+  X(test_rtdb_13_index_on)                   \
+  X(test_rtdb_13_identity)                   \
+  X(test_rtdb_13_query_members)              \
+  X(test_rtdb_13_string_bounds)              \
+  X(test_rtdb_13_work_bounds)                \
+  X(test_rtdb_13_hostile)                    \
+  X(test_rtdb_13_oom)
+
+/* --- Helpers --- */
+
+static femu_arena_t rt13_arena;
+static bool rt13_arena_ready;
+
+static femu_arena_t *rt13_heap(void) {
+  if (!rt13_arena_ready) {
+    CHECK(femu_arena_init(&rt13_arena, 1U << 16));
+    rt13_arena_ready = true;
+  }
+  return &rt13_arena;
+}
+
+static const femu_rtdb_json_t *rt13_json(const char *text) {
+  femu_rtdb_json_read_t read;
+  CHECK(femu_rtdb_json_read((const uint8_t *)text, strlen(text), NULL, rt13_heap(), &read) == FEMU_RTDB_JSON_READ_OK);
+  return read.json;
+}
+
+static femu_rtdb_path_t rt13_path(const char *text) {
+  femu_rtdb_path_t path;
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  CHECK(femu_rtdb_path_parse((const uint8_t *)text, strlen(text), &limits, &path) == FEMU_RTDB_OK);
+  return path;
+}
+
+/* A tree holding `json` at its root. */
+static femu_rtdb_tree_t *rt13_tree(const char *json) {
+  femu_rtdb_tree_t *tree = (femu_rtdb_tree_t *)malloc(sizeof(*tree));
+  CHECK(tree != NULL);
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  CHECK(femu_rtdb_tree_init(tree, &limits));
+  femu_rtdb_path_t root;
+  femu_rtdb_path_root(&root);
+  femu_rtdb_sv_context_t sv = {1700000000000};
+  CHECK(femu_rtdb_tree_set(tree, &root, rt13_json(json), sv, NULL) == FEMU_RTDB_OK);
+  return tree;
+}
+
+static void rt13_tree_free(femu_rtdb_tree_t *tree) {
+  femu_rtdb_tree_destroy(tree);
+  free(tree);
+}
+
+/* The data the expression corpora were recorded against (tests/rules.rs `seed`). */
+static femu_rtdb_tree_t *rt13_seed(void) {
+  return rt13_tree("{\"t\": {\"s\": \"Hello\", \"n\": 5, \"d\": 2.5, \"b\": true, \"z\": 0, \"o\": {\"k\": \"v\", \"m\": 1},"
+                   " \"arr\": {\"0\": \"a\", \"1\": \"b\"}, \".priority\": 7}, \"u\": \"u1\"}");
+}
+
+/* `auth` as the official emulator showed it for the corpus token (tests/rules.rs `auth`). */
+static const femu_rtdb_json_t *rt13_auth(void) {
+  static const femu_rtdb_json_t *auth;
+  if (auth == NULL) {
+    auth = rt13_json("{\"uid\": \"u1\", \"provider\": \"anonymous\", \"email\": \"A@b.co\", \"admin\": true, \"n\": 3,"
+                     " \"roles\": [\"x\"], \"token\": {\"sub\": \"u1\", \"uid\": \"u1\", \"iat\": 1, \"exp\": 9999999999,"
+                     " \"email\": \"A@b.co\", \"admin\": true, \"n\": 3, \"roles\": [\"x\"]}}");
+  }
+  return auth;
+}
+
+/* `expr` as JSON.stringify writes it, into a new string. */
+static char *rt13_stringify(const char *expr) {
+  size_t len = strlen(expr);
+  char *out = (char *)malloc(len * 6U + 3U);
+  CHECK(out != NULL);
+  size_t n = 0U;
+  out[n++] = '"';
+  for (size_t i = 0U; i < len; i++) {
+    unsigned char c = (unsigned char)expr[i];
+    if (c == '"' || c == '\\') {
+      out[n++] = '\\';
+      out[n++] = (char)c;
+    } else if (c == '\n') {
+      out[n++] = '\\';
+      out[n++] = 'n';
+    } else if (c < 0x20U) {
+      n += (size_t)snprintf(out + n, 7U, "\\u%04x", c);
+    } else {
+      out[n++] = (char)c;
+    }
+  }
+  out[n++] = '"';
+  out[n] = '\0';
+  return out;
+}
+
+/* Loads a rules file that must load. */
+static femu_rtdb_rules_t *rt13_load(const char *text) {
+  femu_rtdb_rules_t *rules = femu_rtdb_rules_load((const uint8_t *)text, strlen(text));
+  CHECK(rules != NULL && rules->status == FEMU_RTDB_OK);
+  if (!rules->ok) fprintf(stderr, "rtdb-13: refused %.300s: %s\n", text, rules->error->message);
+  CHECK(rules->ok);
+  return rules;
+}
+
+/* `{"rules":{"t":{<kind>:<expr>}}}` (kind `.read` or `.write`; both when NULL). */
+static femu_rtdb_rules_t *rt13_rule_at_t(const char *kind, const char *expr) {
+  char *quoted = rt13_stringify(expr);
+  size_t cap = strlen(quoted) * 2U + 64U;
+  char *text = (char *)malloc(cap);
+  CHECK(text != NULL);
+  if (kind == NULL) {
+    snprintf(text, cap, "{\"rules\":{\"t\":{\".read\":%s,\".write\":%s}}}", quoted, quoted);
+  } else {
+    snprintf(text, cap, "{\"rules\":{\"t\":{\"%s\":%s}}}", kind, quoted);
+  }
+  femu_rtdb_rules_t *rules = rt13_load(text);
+  free(text);
+  free(quoted);
+  return rules;
+}
+
+static femu_rtdb_requester_t rt13_who(const femu_rtdb_json_t *auth, int64_t now) {
+  femu_rtdb_requester_t who = {auth, now, true};
+  return who;
+}
+
+/* Whether user u1 may read `/t` of `tree` with `expr` as its `.read` rule. */
+static bool rt13_reads_in(const femu_rtdb_tree_t *tree, const char *expr) {
+  femu_rtdb_rules_t *rules = rt13_rule_at_t(".read", expr);
+  femu_rtdb_path_t t = rt13_path("/t");
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 123);
+  bool allowed = femu_rtdb_rules_can_read(rules, tree, &t, NULL, FEMU_RTDB_READ_GET, &who);
+  femu_rtdb_rules_free(rules);
+  return allowed;
+}
+
+static bool rt13_reads(const char *expr) {
+  femu_rtdb_tree_t *tree = rt13_seed();
+  bool allowed = rt13_reads_in(tree, expr);
+  rt13_tree_free(tree);
+  return allowed;
+}
+
+/* `count` copies of `unit` between `head` and `tail`, joined by `glue`. */
+static char *rt13_repeat(const char *head, const char *unit, const char *glue, size_t count, const char *tail) {
+  size_t cap = strlen(head) + (strlen(unit) + strlen(glue)) * count + strlen(tail) + 1U;
+  char *text = (char *)malloc(cap);
+  CHECK(text != NULL);
+  size_t n = 0U;
+  n += (size_t)snprintf(text + n, cap - n, "%s", head);
+  for (size_t i = 0U; i < count; i++) {
+    n += (size_t)snprintf(text + n, cap - n, "%s%s", i > 0U ? glue : "", unit);
+  }
+  snprintf(text + n, cap - n, "%s", tail);
+  return text;
+}
+
+/* --- Kernels --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_kernels(void) {
+  /* The work bound: exactly the bound fits, one unit more does not (eval.rs:1514). */
+  uint64_t bound = FEMU_RTDB_RULES_MAX_WORK;
+  CHECK(bound == 1073741824U);
+  CHECK(femu_rtdb_rules_charge_fits(0U, bound));
+  CHECK(!femu_rtdb_rules_charge_fits(0U, bound + 1U));
+  CHECK(femu_rtdb_rules_charge_fits(bound - 3U, 3U));
+  CHECK(femu_rtdb_rules_charge_fits(bound, 0U));
+  CHECK(!femu_rtdb_rules_charge_fits(bound, 1U));
+  CHECK(!femu_rtdb_rules_charge_fits(bound + 1U, 0U));
+  CHECK(!femu_rtdb_rules_charge_fits(5U, UINT64_MAX));
+  CHECK(FEMU_RTDB_RULES_MAX_STRING_UNITS == 67108864U);
+
+  /* `Integer.parseInt` (eval.rs:561). */
+  int32_t v = 0;
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"12", 2U, &v) && v == 12);
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"+7", 2U, &v) && v == 7);
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"-0", 2U, &v) && v == 0);
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"2147483647", 10U, &v) && v == 2147483647);
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"2147483648", 10U, &v));
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"-2147483648", 11U, &v) && v == INT32_MIN);
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"-2147483649", 11U, &v));
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"", 0U, &v));
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"-", 1U, &v));
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"1a", 2U, &v));
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)" 1", 2U, &v));
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"99999999999999999999999", 23U, &v));
+  /* Arabic-Indic three, fullwidth one and nine (Character.digit), not a mathematical digit beyond the BMP. */
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"\xd9\xa3", 2U, &v) && v == 3);
+  CHECK(femu_rtdb_rules_java_int((const uint8_t *)"\xef\xbc\x91\xef\xbc\x99", 6U, &v) && v == 19);
+  CHECK(!femu_rtdb_rules_java_int((const uint8_t *)"\xf0\x9d\x9f\x8f", 4U, &v));
+}
+
+/* --- `number_text` --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_number_text(void) {
+  struct {
+    double n;
+    const char *text;
+  } cases[] = {
+      {0.0, "0"},
+      {-0.0, "0"},
+      {5.0, "5"},
+      {-3.0, "-3"},
+      {2.5, "2.5"},
+      {0.001, "0.001"},
+      {0.0001, "1.0E-4"},
+      {1.5e-7, "1.5E-7"},
+      {1234567.5, "1234567.5"},
+      {12345678.5, "1.23456785E7"},
+      {1e7, "10000000"},
+      {1e21, "1.0E21"},
+      {9223372036854775807.0, "9223372036854775807"},
+      {-9223372036854775808.0, "-9223372036854775808"},
+      {1.8446744073709552e19, "1.8446744073709552E19"},
+      {-1e300, "-1.0E300"},
+      {0.1, "0.1"},
+      {1.0 / 3.0, "0.3333333333333333"},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char out[32];
+    size_t n = femu_rtdb_rules_number_text(cases[i].n, out);
+    if (n != strlen(cases[i].text) || strcmp(out, cases[i].text) != 0) {
+      fprintf(stderr, "number_text(%.17g): %s, want %s\n", cases[i].n, out, cases[i].text);
+      CHECK(!"number_text");
+    }
+  }
+  char out[32];
+  CHECK(femu_rtdb_rules_number_text(NAN, out) == 3U && strcmp(out, "NaN") == 0);
+  CHECK(femu_rtdb_rules_number_text(INFINITY, out) == 8U && strcmp(out, "Infinity") == 0);
+  CHECK(femu_rtdb_rules_number_text(-INFINITY, out) == 9U && strcmp(out, "-Infinity") == 0);
+  /* Through a rule: a number joined to a string. */
+  CHECK(rt13_reads("'' + 1 == '1'"));
+  CHECK(rt13_reads("'' + 2.5 == '2.5'"));
+  CHECK(rt13_reads("'' + (0 / 0) == 'NaN'"));
+  CHECK(rt13_reads("'x' + data.child('d').val() == 'x2.5'"));
+}
+
+/* --- Java's case changes (eval.rs:588-670, rules/mod.rs:763-871) --- */
+
+static bool rt13_case_is(const char *text, bool lower, const char *want) {
+  uint8_t *out = NULL;
+  size_t len = 0U;
+  bool ok = femu_rtdb_rules_java_case((const uint8_t *)text, strlen(text), lower, FEMU_RTDB_RULES_MAX_STRING_UNITS,
+                                      &out, &len);
+  bool same = ok && want != NULL && len == strlen(want) && (len == 0U || memcmp(out, want, len) == 0);
+  free(out);
+  return want == NULL ? !ok : same;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_case(void) {
+  CHECK(rt13_case_is("", true, ""));
+  CHECK(rt13_case_is("AbC", true, "abc"));
+  CHECK(rt13_case_is("AbC", false, "ABC"));
+  CHECK(rt13_case_is("\xc3\x9f", false, "SS"));                     /* ß */
+  CHECK(rt13_case_is("\xc4\xb0", true, "i\xcc\x87"));               /* İ */
+  CHECK(rt13_case_is("\xef\xac\x83", false, "FFI"));                /* ﬃ */
+  CHECK(rt13_case_is("\xf0\x90\x90\x80", true, "\xf0\x90\x90\xa8")); /* Deseret */
+  /* `Σ` between plain neighbours (mod.rs:810-823). */
+  CHECK(rt13_case_is("\xce\xa3", true, "\xcf\x83"));
+  CHECK(rt13_case_is("\xce\x91\xce\xa3", true, "\xce\xb1\xcf\x82"));
+  CHECK(rt13_case_is("\xce\x91\xce\xa3\xce\x91", true, "\xce\xb1\xcf\x83\xce\xb1"));
+  CHECK(rt13_case_is("\xce\x91\xce\xa3 \xce\x91", true, "\xce\xb1\xcf\x82 \xce\xb1"));
+  CHECK(rt13_case_is("a \xce\xa3", true, "a \xcf\x83"));
+  CHECK(rt13_case_is("\xce\xa3\xce\xa3", true, "\xcf\x83\xcf\x82"));
+  CHECK(rt13_case_is("\xd0\x96\xce\xa3", true, "\xd0\xb6\xcf\x82"));
+  /* and the others: an error in a lowercase, not in an uppercase (mod.rs:825-842). */
+  const char *refused[] = {"\xce\x91:\xce\xa3", "\xce\x91\xce\xa3.", "\xce\x91\xcc\x81\xce\xa3", "1\xce\xa3",
+                           "\xce\x91\xce\xa3\xcd\x85"};
+  for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++) {
+    CHECK(rt13_case_is(refused[i], true, NULL));
+    uint8_t *out = NULL;
+    size_t len = 0U;
+    CHECK(femu_rtdb_rules_java_case((const uint8_t *)refused[i], strlen(refused[i]), false,
+                                    FEMU_RTDB_RULES_MAX_STRING_UNITS, &out, &len));
+    free(out);
+  }
+  /* Garay (U+10D50) maps differently in Java 21 and newer Unicode: an error both ways. */
+  CHECK(rt13_case_is("\xf0\x90\xb5\x90", true, NULL));
+  CHECK(rt13_case_is("\xf0\x90\xb5\x90", false, NULL));
+  CHECK(rt13_case_is("a\xc6\x9b", false, NULL)); /* U+019B */
+  CHECK(rt13_case_is("\xc6\x9a", false, "\xc8\xbd")); /* U+019A, just below it */
+  /* The room: exactly the result fits, one byte less does not (eval.rs:1539). */
+  uint8_t *out = NULL;
+  size_t len = 0U;
+  CHECK(femu_rtdb_rules_java_case((const uint8_t *)"abc", 3U, true, 3U, &out, &len) && len == 3U);
+  free(out);
+  CHECK(!femu_rtdb_rules_java_case((const uint8_t *)"abc", 3U, true, 2U, &out, &len));
+  CHECK(femu_rtdb_rules_java_case((const uint8_t *)"\xc3\x9f", 2U, false, 2U, &out, &len) && len == 2U);
+  free(out);
+  CHECK(!femu_rtdb_rules_java_case((const uint8_t *)"\xc3\x9f", 2U, false, 1U, &out, &len));
+  /* Every BMP code unit with a mapping, against the fixture (rules/mod.rs:764). */
+  FILE *fp = rt1_open_corpus("java21-chars.txt");
+  char *line = NULL;
+  size_t cap = 0U;
+  size_t checked = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    bool lower = strncmp(line, "lower_map ", 10U) == 0;
+    if (!lower && strncmp(line, "upper_map ", 10U) != 0) continue;
+    char *save = NULL;
+    for (char *tok = strtok_r(line + 10, " \n", &save); tok != NULL; tok = strtok_r(NULL, " \n", &save)) {
+      unsigned from = 0U;
+      CHECK(sscanf(tok, "%X>", &from) == 1);
+      if (from >= 0xD800U && from <= 0xDFFFU) continue;
+      uint16_t units[4];
+      size_t nu = 0U;
+      for (char *p = strchr(tok, '>') + 1; *p != '\0'; p++) {
+        unsigned u = 0U;
+        CHECK(sscanf(p, "%X", &u) == 1 && nu < 4U);
+        units[nu++] = (uint16_t)u;
+        while (*p != ',' && *p != '\0') p++;
+        if (*p == '\0') break;
+      }
+      char in[8], want[16];
+      size_t in_len = 0U, want_len = 0U;
+      uint32_t cps[1] = {from};
+      for (size_t k = 0U; k < 1U; k++) {
+        uint32_t c = cps[k];
+        if (c < 0x80U) {
+          in[in_len++] = (char)c;
+        } else if (c < 0x800U) {
+          in[in_len++] = (char)(0xC0U | (c >> 6));
+          in[in_len++] = (char)(0x80U | (c & 0x3FU));
+        } else if (c < 0x10000U) {
+          in[in_len++] = (char)(0xE0U | (c >> 12));
+          in[in_len++] = (char)(0x80U | ((c >> 6) & 0x3FU));
+          in[in_len++] = (char)(0x80U | (c & 0x3FU));
+        } else {
+          in[in_len++] = (char)(0xF0U | (c >> 18));
+          in[in_len++] = (char)(0x80U | ((c >> 12) & 0x3FU));
+          in[in_len++] = (char)(0x80U | ((c >> 6) & 0x3FU));
+          in[in_len++] = (char)(0x80U | (c & 0x3FU));
+        }
+      }
+      in[in_len] = '\0';
+      for (size_t k = 0U; k < nu; k++) {
+        uint32_t c = units[k];
+        if (c >= 0xD800U && c <= 0xDBFFU && k + 1U < nu) {
+          c = 0x10000U + ((c - 0xD800U) << 10) + ((uint32_t)units[k + 1U] - 0xDC00U);
+          k++;
+        }
+        if (c < 0x80U) {
+          want[want_len++] = (char)c;
+        } else if (c < 0x800U) {
+          want[want_len++] = (char)(0xC0U | (c >> 6));
+          want[want_len++] = (char)(0x80U | (c & 0x3FU));
+        } else if (c < 0x10000U) {
+          want[want_len++] = (char)(0xE0U | (c >> 12));
+          want[want_len++] = (char)(0x80U | ((c >> 6) & 0x3FU));
+          want[want_len++] = (char)(0x80U | (c & 0x3FU));
+        } else {
+          want[want_len++] = (char)(0xF0U | (c >> 18));
+          want[want_len++] = (char)(0x80U | ((c >> 12) & 0x3FU));
+          want[want_len++] = (char)(0x80U | ((c >> 6) & 0x3FU));
+          want[want_len++] = (char)(0x80U | (c & 0x3FU));
+        }
+      }
+      want[want_len] = '\0';
+      uint8_t *got = NULL;
+      size_t got_len = 0U;
+      if (femu_rtdb_rules_java_case((const uint8_t *)in, in_len, lower, FEMU_RTDB_RULES_MAX_STRING_UNITS, &got,
+                                    &got_len)) {
+        CHECK(got_len == want_len && memcmp(got, want, want_len) == 0);
+        free(got);
+        checked++;
+      }
+    }
+  }
+  free(line);
+  fclose(fp);
+  CHECK(checked > 2700U);
+  /* Through rules. */
+  CHECK(rt13_reads("data.child('s').val().toUpperCase() == 'HELLO'"));
+  CHECK(rt13_reads("'\\uD83DAb'.toLowerCase() == '\\uD83Dab'"));
+  CHECK(rt13_reads("'\\uD83D\\u03A3'.toLowerCase() == '\\uD83D\\u03C3'"));
+}
+
+/* --- The recorded decisions --- */
+
+/* The query a row's REST parameters ask for, in `*q` (`*has` false for none); false when the REST layer refuses it
+   before the rules (an order without its index), as tests/rules.rs `query` skips it. */
+static bool rt13_query(char *params, const char *index_on, femu_rtdb_query_t *q, femu_rtdb_path_t *child, bool *has) {
+  *has = false;
+  if (params[0] == '\0') return true;
+  *has = true;
+  femu_rtdb_query_init(q, FEMU_RTDB_ORDER_PRIORITY, NULL);
+  char *save = NULL;
+  for (char *pair = strtok_r(params, "&", &save); pair != NULL; pair = strtok_r(NULL, "&", &save)) {
+    char *eq = strchr(pair, '=');
+    CHECK(eq != NULL);
+    *eq = '\0';
+    char value[512];
+    size_t n = 0U;
+    for (const char *p = eq + 1; *p != '\0' && n + 1U < sizeof(value); p++) {
+      if (strncmp(p, "%22", 3U) == 0) {
+        value[n++] = '"';
+        p += 2;
+      } else if (strncmp(p, "%24", 3U) == 0) {
+        value[n++] = '$';
+        p += 2;
+      } else if (strncmp(p, "%2F", 3U) == 0) {
+        value[n++] = '/';
+        p += 2;
+      } else {
+        value[n++] = *p;
+      }
+    }
+    value[n] = '\0';
+    if (strcmp(pair, "orderBy") == 0) {
+      char order[512];
+      size_t on = 0U;
+      for (const char *p = value; *p != '\0'; p++) {
+        if (*p != '"') order[on++] = *p;
+      }
+      order[on] = '\0';
+      bool indexed = false;
+      const char *at = index_on;
+      while (*at != '\0') {
+        const char *end = strchr(at, '\n');
+        size_t len = end != NULL ? (size_t)(end - at) : strlen(at);
+        if (len == on && memcmp(at, order, on) == 0) indexed = true;
+        at += len + (end != NULL ? 1U : 0U);
+      }
+      if (strcmp(order, "$key") == 0) {
+        femu_rtdb_query_init(q, FEMU_RTDB_ORDER_KEY, NULL);
+      } else if (strcmp(order, "$priority") == 0) {
+        femu_rtdb_query_init(q, FEMU_RTDB_ORDER_PRIORITY, NULL);
+      } else if (strcmp(order, "$value") == 0) {
+        bool value_indexed = false;
+        at = index_on;
+        while (*at != '\0') {
+          const char *end = strchr(at, '\n');
+          size_t len = end != NULL ? (size_t)(end - at) : strlen(at);
+          if (len == 6U && memcmp(at, ".value", 6U) == 0) value_indexed = true;
+          at += len + (end != NULL ? 1U : 0U);
+        }
+        if (!value_indexed) return false;
+        femu_rtdb_query_init(q, FEMU_RTDB_ORDER_VALUE, NULL);
+      } else {
+        if (!indexed) return false;
+        *child = rt13_path(order);
+        femu_rtdb_query_init(q, FEMU_RTDB_ORDER_CHILD, child);
+      }
+      continue;
+    }
+    if (strcmp(pair, "limitToFirst") == 0) {
+      femu_rtdb_query_limit_to_first(q, (uint32_t)atoi(value));
+      continue;
+    }
+    if (strcmp(pair, "limitToLast") == 0) {
+      femu_rtdb_query_limit_to_last(q, (uint32_t)atoi(value));
+      continue;
+    }
+    const femu_rtdb_json_t *bound = rt13_json(value);
+    if (strcmp(pair, "equalTo") == 0) {
+      femu_rtdb_query_equal_to(q, bound, NULL, 0U);
+    } else if (strcmp(pair, "startAt") == 0) {
+      femu_rtdb_query_start_at(q, bound, NULL, 0U);
+    } else if (strcmp(pair, "startAfter") == 0) {
+      femu_rtdb_query_start_after(q, bound, NULL, 0U);
+    } else if (strcmp(pair, "endAt") == 0) {
+      femu_rtdb_query_end_at(q, bound, NULL, 0U);
+    } else if (strcmp(pair, "endBefore") == 0) {
+      femu_rtdb_query_end_before(q, bound, NULL, 0U);
+    } else {
+      fprintf(stderr, "rtdb-13: query parameter %s\n", pair);
+      CHECK(!"query parameter");
+    }
+  }
+  return true;
+}
+
+/* Splits a table line into `cols` (at most `max`); the count. */
+static size_t rt13_split(char *line, char **cols, size_t max) {
+  size_t len = strlen(line);
+  if (len > 0U && line[len - 1U] == '\n') line[len - 1U] = '\0';
+  size_t n = 0U;
+  char *p = line;
+  cols[n++] = p;
+  while (n < max && (p = strchr(p, '\t')) != NULL) {
+    *p++ = '\0';
+    cols[n++] = p;
+  }
+  return n;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_recorded_reads(void) {
+  femu_rtdb_tree_t *tree = rt13_seed();
+  FILE *fp = rt1_open_corpus("rules-eval-records.tsv");
+  char *line = NULL;
+  size_t cap = 0U;
+  size_t rows = 0U, compared = 0U, skipped = 0U, pending = 0U, allowed_total = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    if (strncmp(line, "read\t", 5U) != 0) continue;
+    char *cols[8];
+    CHECK(rt13_split(line, cols, 8U) == 8U);
+    const char *mark = cols[3];
+    size_t rules_len = rt12_unescape(cols[4]);
+    rt12_unescape(cols[6]);
+    bool expected = strcmp(cols[7], "1") == 0;
+    femu_rtdb_rules_t *rules = femu_rtdb_rules_load((const uint8_t *)cols[4], rules_len);
+    CHECK(rules != NULL && rules->status == FEMU_RTDB_OK && rules->ok);
+    femu_rtdb_query_t query;
+    femu_rtdb_path_t child;
+    bool has_query = false;
+    rows++;
+    if (!rt13_query(cols[5], cols[6], &query, &child, &has_query)) {
+      skipped++;
+      femu_rtdb_rules_free(rules);
+      continue;
+    }
+    femu_rtdb_path_t t = rt13_path("/t");
+    femu_rtdb_requester_t who = rt13_who(rt13_auth(), 1792464733000);
+    bool allowed = femu_rtdb_rules_can_read(rules, tree, &t, has_query ? &query : NULL, FEMU_RTDB_READ_GET, &who);
+    femu_rtdb_rules_free(rules);
+    if (allowed) allowed_total++;
+    if (mark[0] == '\0') {
+      compared++;
+      if (allowed != expected) {
+        fprintf(stderr, "rtdb-13 %s/%s %.300s %s: read %d, expected %d\n", cols[1], cols[2], cols[4], cols[5],
+                allowed, expected);
+        CHECK(!"recorded read");
+      }
+      continue;
+    }
+    /* `matches` and `denies`: never allowed where the record denies; a denial where it allows waits for the
+       matcher (slice 3). */
+    CHECK(strcmp(mark, "matches") == 0 || strcmp(mark, "denies") == 0);
+    if (allowed && !expected) {
+      fprintf(stderr, "rtdb-13 %s/%s %.300s: allowed where the record denies\n", cols[1], cols[2], cols[4]);
+      CHECK(!"allowed where denied");
+    }
+    if (allowed != expected) pending++;
+  }
+  free(line);
+  fclose(fp);
+  rt13_tree_free(tree);
+  fprintf(stderr, "rtdb-13 recorded reads: %zu rows, %zu compared, %zu skipped (no index), %zu pending the matcher\n",
+          rows, compared, skipped, pending);
+  CHECK(rows == 11544U);
+  CHECK(compared > 6000U && allowed_total > 2500U);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_recorded_writes(void) {
+  const femu_rtdb_json_t *token = rt13_json(
+      "{\"uid\": \"u1\", \"provider\": \"anonymous\", \"token\": {\"sub\": \"u1\", \"uid\": \"u1\", \"iat\": 1,"
+      " \"exp\": 9999999999, \"admin\": true}}");
+  FILE *fp = rt1_open_corpus("rules-eval-records.tsv");
+  char *line = NULL;
+  size_t cap = 0U;
+  size_t writes = 0U, allowed_total = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    if (strncmp(line, "write\t", 6U) != 0) continue;
+    char *cols[10];
+    CHECK(rt13_split(line, cols, 10U) == 10U);
+    size_t rules_len = rt12_unescape(cols[4]);
+    rt12_unescape(cols[7]);
+    femu_rtdb_rules_t *rules = femu_rtdb_rules_load((const uint8_t *)cols[4], rules_len);
+    CHECK(rules != NULL && rules->ok);
+    femu_rtdb_tree_t *tree = rt13_tree("{\"t\": {\"x\": {\"name\": \"a\", \"n\": 1}, \"y\": 5}, \"u\": \"u1\"}");
+    femu_rtdb_tree_t before;
+    femu_rtdb_tree_save_scope(tree, &before);
+    femu_rtdb_path_t path = rt13_path(cols[6]);
+    femu_rtdb_sv_context_t sv = {1700000000000};
+    femu_rtdb_path_t written[16];
+    size_t count = 0U;
+    const femu_rtdb_json_t *body = rt13_json(cols[7]);
+    if (strcmp(cols[5], "PATCH") == 0) {
+      CHECK(body->kind == FEMU_RTDB_JSON_OBJECT && body->count <= 16U);
+      femu_rtdb_update_entry_t entries[16];
+      for (size_t i = 0U; i < body->count; i++) {
+        entries[i].path = body->members[i].key;
+        entries[i].path_len = body->members[i].key_len;
+        entries[i].value = body->members[i].value;
+        femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+        CHECK(femu_rtdb_path_join_parse(&path, entries[i].path, entries[i].path_len, &limits, &written[i]) ==
+              FEMU_RTDB_OK);
+      }
+      count = body->count;
+      CHECK(femu_rtdb_tree_update(tree, &path, entries, count, sv) == FEMU_RTDB_OK);
+    } else {
+      const femu_rtdb_json_t *value = strcmp(cols[5], "DELETE") == 0 ? rt13_json("null") : body;
+      CHECK(femu_rtdb_tree_set(tree, &path, value, sv, NULL) == FEMU_RTDB_OK);
+      written[0] = path;
+      count = 1U;
+    }
+    femu_rtdb_requester_t who = rt13_who(strcmp(cols[8], "1") == 0 ? token : NULL, 1792464733000);
+    bool allowed = femu_rtdb_rules_can_write(rules, &before, tree, written, count, &who);
+    bool expected = strcmp(cols[9], "1") == 0;
+    if (allowed != expected) {
+      fprintf(stderr, "rtdb-13 write %s: %s %s %s: %d, expected %d\n", cols[2], cols[4], cols[5], cols[6], allowed,
+              expected);
+      CHECK(!"recorded write");
+    }
+    if (allowed) allowed_total++;
+    writes++;
+    femu_rtdb_tree_destroy(&before);
+    rt13_tree_free(tree);
+    femu_rtdb_rules_free(rules);
+  }
+  free(line);
+  fclose(fp);
+  CHECK(writes == 34U && allowed_total > 5U && allowed_total < 30U);
+}
+
+/* --- The cascades (tests/rules.rs:388-505) --- */
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_cascade(void) {
+  femu_rtdb_rules_t *rules = rt13_load(
+      "{\"rules\":{\"users\":{\"$uid\":{\".read\":\"auth.uid == $uid\"}},"
+      "\"open\":{\".read\":true,\"inner\":{\".read\":false}}}}");
+  femu_rtdb_tree_t *tree = rt13_tree("{\"users\": {\"u1\": 1, \"u2\": 2}}");
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 0);
+  struct {
+    const char *path;
+    bool allowed;
+  } reads[] = {{"/users/u1", true}, {"/users/u1/deeper", true}, {"/users/u2", false}, {"/users", false},
+               {"/open/inner", true}, {"/open/inner/x/y", true}, {"/", false}, {"/other", false}};
+  for (size_t i = 0U; i < sizeof(reads) / sizeof(reads[0]); i++) {
+    femu_rtdb_path_t path = rt13_path(reads[i].path);
+    CHECK(femu_rtdb_rules_can_read(rules, tree, &path, NULL, FEMU_RTDB_READ_GET, &who) == reads[i].allowed);
+  }
+  /* No user: `auth.uid` is the empty object, which is no key. */
+  femu_rtdb_requester_t anonymous = rt13_who(NULL, 0);
+  femu_rtdb_path_t u1 = rt13_path("/users/u1");
+  CHECK(!femu_rtdb_rules_can_read(rules, tree, &u1, NULL, FEMU_RTDB_READ_GET, &anonymous));
+  /* No tree at all: the rules still decide. */
+  femu_rtdb_path_t open = rt13_path("/open");
+  CHECK(femu_rtdb_rules_can_read(rules, NULL, &open, NULL, FEMU_RTDB_READ_GET, &anonymous));
+  /* A rule at the root allows everything below, and nothing allows writes here. */
+  femu_rtdb_rules_free(rules);
+  rules = rt13_load("{\"rules\":{\".read\":\"auth != null\",\"a\":{\".read\":false,\".write\":\"auth != null\"}}}");
+  femu_rtdb_path_t deep = rt13_path("/a/b/c");
+  CHECK(femu_rtdb_rules_can_read(rules, tree, &deep, NULL, FEMU_RTDB_READ_GET, &who));
+  CHECK(!femu_rtdb_rules_can_read(rules, tree, &deep, NULL, FEMU_RTDB_READ_GET, &anonymous));
+  CHECK(femu_rtdb_rules_can_write(rules, tree, tree, &deep, 1U, &who));
+  CHECK(!femu_rtdb_rules_can_write(rules, tree, tree, &deep, 1U, &anonymous));
+  femu_rtdb_path_t root = rt13_path("/");
+  CHECK(!femu_rtdb_rules_can_write(rules, tree, tree, &root, 1U, &who));
+  /* An update needs `.write` at every location it writes (the same request's every path). */
+  femu_rtdb_path_t two[2] = {rt13_path("/a/x"), rt13_path("/b")};
+  CHECK(!femu_rtdb_rules_can_write(rules, tree, tree, two, 2U, &who));
+  CHECK(femu_rtdb_rules_can_write(rules, tree, tree, two, 1U, &who));
+  CHECK(femu_rtdb_rules_can_write(rules, tree, tree, two, 0U, &who));
+  femu_rtdb_rules_free(rules);
+  /* A rule's error denies even negated, and a later rule below may still allow. */
+  rules = rt13_load("{\"rules\":{\".read\":\"!(data.val() < 1)\",\"a\":{\".read\":true}}}");
+  CHECK(!femu_rtdb_rules_can_read(rules, tree, &root, NULL, FEMU_RTDB_READ_GET, &who));
+  femu_rtdb_path_t a = rt13_path("/a");
+  CHECK(femu_rtdb_rules_can_read(rules, tree, &a, NULL, FEMU_RTDB_READ_GET, &who));
+  femu_rtdb_rules_free(rules);
+  /* An exact key wins over the wildcard, which binds the key otherwise; nested wildcards bind each level. */
+  rules = rt13_load(
+      "{\"rules\":{\"$a\":{\".read\":\"$a == 'w'\",\"x\":{\".read\":false},"
+      "\"$b\":{\".read\":\"$a + '/' + $b == 'v/q'\"}}}}");
+  const char *allowed[] = {"/w", "/w/x", "/v/q", "/v/q/r"};
+  const char *denied[] = {"/v", "/v/x", "/v/r", "/q/v"};
+  for (size_t i = 0U; i < 4U; i++) {
+    femu_rtdb_path_t p = rt13_path(allowed[i]);
+    CHECK(femu_rtdb_rules_can_read(rules, tree, &p, NULL, FEMU_RTDB_READ_GET, &who));
+    p = rt13_path(denied[i]);
+    CHECK(!femu_rtdb_rules_can_read(rules, tree, &p, NULL, FEMU_RTDB_READ_GET, &who));
+  }
+  femu_rtdb_rules_free(rules);
+  rt13_tree_free(tree);
+}
+
+/* A write of `body` (JSON) by `method` at `path` against `*tree`, adopted when allowed. */
+static bool rt13_write(const femu_rtdb_rules_t *rules, femu_rtdb_tree_t *tree, const char *method, const char *path_text,
+                       const char *body_text, const femu_rtdb_requester_t *who) {
+  femu_rtdb_tree_t before;
+  femu_rtdb_tree_save_scope(tree, &before);
+  femu_rtdb_path_t path = rt13_path(path_text);
+  femu_rtdb_sv_context_t sv = {1700000000000};
+  const femu_rtdb_json_t *body = rt13_json(body_text);
+  femu_rtdb_path_t written[8];
+  size_t count = 0U;
+  if (strcmp(method, "PATCH") == 0) {
+    femu_rtdb_update_entry_t entries[8];
+    CHECK(body->count <= 8U);
+    for (size_t i = 0U; i < body->count; i++) {
+      entries[i].path = body->members[i].key;
+      entries[i].path_len = body->members[i].key_len;
+      entries[i].value = body->members[i].value;
+      femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+      CHECK(femu_rtdb_path_join_parse(&path, entries[i].path, entries[i].path_len, &limits, &written[i]) ==
+            FEMU_RTDB_OK);
+    }
+    count = body->count;
+    CHECK(femu_rtdb_tree_update(tree, &path, entries, count, sv) == FEMU_RTDB_OK);
+  } else {
+    CHECK(femu_rtdb_tree_set(tree, &path, body, sv, NULL) == FEMU_RTDB_OK);
+    written[0] = path;
+    count = 1U;
+  }
+  bool allowed = femu_rtdb_rules_can_write(rules, &before, tree, written, count, who);
+  if (allowed) {
+    femu_rtdb_tree_destroy(&before);
+  } else {
+    femu_rtdb_tree_restore_scope(tree, &before);
+  }
+  return allowed;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_validate(void) {
+  /* The rules of the recorded probe validate-1.txt (tests/rules.rs:428). */
+  femu_rtdb_rules_t *rules = rt13_load(
+      "{\"rules\":{\".write\":true,\"users\":{\"$uid\":{\".validate\":\"newData.hasChildren(['name'])\","
+      "\"age\":{\".validate\":\"newData.isNumber()\"}}},\"leaf\":{\".validate\":\"newData.val() < 5\"}}}");
+  femu_rtdb_tree_t *tree = rt13_tree("{}");
+  femu_rtdb_requester_t who = rt13_who(NULL, 0);
+  CHECK(!rt13_write(rules, tree, "PUT", "/users/u1/age", "1", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/users/u2", "{\"name\": \"a\"}", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/users/u2/age", "2", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/users/u2/age", "\"x\"", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/users/u2/name", "null", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/leaf", "3", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/leaf", "9", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/", "{\"leaf\": 9}", &who));
+  CHECK(!rt13_write(rules, tree, "PATCH", "/users/u3", "{\"age\": 1}", &who));
+  CHECK(!rt13_write(rules, tree, "PATCH", "/users/u2", "{\"name\": null}", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/users/u4", "{\"name\": 1, \"extra\": {\"deep\": 1}}", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/users/u5", "{\"name\": 1, \"age\": \"x\"}", &who));
+  /* A deletion leaves nothing to validate below; the parent left non-null still is validated. */
+  CHECK(rt13_write(rules, tree, "PUT", "/users/u4/extra", "null", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/leaf", "null", &who));
+  femu_rtdb_path_t root;
+  femu_rtdb_path_root(&root);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  const femu_rtdb_json_t *json = NULL;
+  CHECK(femu_rtdb_tree_get_json(tree, &root, FEMU_RTDB_FORMAT_PLAIN, &arena, &json) == FEMU_RTDB_OK);
+  femu_rtdb_text_t text;
+  memset(&text, 0, sizeof(text));
+  CHECK(femu_rtdb_json_render(json, FEMU_RTDB_JSON_COMPACT, &text));
+  const char *want = "{\"users\":{\"u2\":{\"age\":2,\"name\":\"a\"},\"u4\":{\"name\":1}}}";
+  CHECK(text.len == strlen(want) && memcmp(text.bytes, want, text.len) == 0);
+  femu_rtdb_text_free(&text);
+  femu_arena_destroy(&arena);
+  femu_rtdb_rules_free(rules);
+  /* `.validate` does not cascade: a true one above does not excuse a false one below, and `.write` is needed too. */
+  rules = rt13_load(
+      "{\"rules\":{\".validate\":true,\"a\":{\".write\":true,\"b\":{\".validate\":false}},"
+      "\"c\":{\".validate\":true}}}");
+  CHECK(!rt13_write(rules, tree, "PUT", "/a/b", "1", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/a", "{\"b\": 1}", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/a", "{\"x\": 1}", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/c", "1", &who));
+  /* `data` and `newData` read the tree before and after; `root` the tree before. */
+  femu_rtdb_rules_free(rules);
+  rules = rt13_load(
+      "{\"rules\":{\"n\":{\".write\":\"!data.exists() || newData.val() == data.val() + 1\","
+      "\".validate\":\"root.child('n').val() != newData.val()\"}}}");
+  CHECK(rt13_write(rules, tree, "PUT", "/n", "4", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/n", "6", &who));
+  CHECK(rt13_write(rules, tree, "PUT", "/n", "5", &who));
+  CHECK(!rt13_write(rules, tree, "PUT", "/n", "5", &who));
+  femu_rtdb_rules_free(rules);
+  rt13_tree_free(tree);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_priority_paths(void) {
+  /* A read of `<path>/.priority` is a read of a child of `<path>`; a write of it is a write of `<path>`
+     (rules/mod.rs:289-350). */
+  femu_rtdb_rules_t *rules = rt13_load(
+      "{\"rules\":{\"a\":{\"$c\":{\".read\":\"$c == '.priority'\",\".write\":true}},"
+      "\"b\":{\".write\":true,\"$c\":{\".write\":false}}}}");
+  femu_rtdb_tree_t *tree = rt13_tree("{\"a\": {\".priority\": 3, \"x\": 1}, \"b\": {\"y\": 1}}");
+  femu_rtdb_requester_t who = rt13_who(NULL, 0);
+  femu_rtdb_path_t p = rt13_path("/a/.priority");
+  CHECK(femu_rtdb_rules_can_read(rules, tree, &p, NULL, FEMU_RTDB_READ_GET, &who));
+  p = rt13_path("/a/x");
+  CHECK(!femu_rtdb_rules_can_read(rules, tree, &p, NULL, FEMU_RTDB_READ_GET, &who));
+  p = rt13_path("/a/.priority");
+  CHECK(!femu_rtdb_rules_can_write(rules, tree, tree, &p, 1U, &who));
+  p = rt13_path("/b/.priority");
+  CHECK(femu_rtdb_rules_can_write(rules, tree, tree, &p, 1U, &who));
+  femu_rtdb_rules_free(rules);
+  /* `data.child('.priority')` is the priority as a leaf; `getPriority()` keeps an integer written to the
+     `.priority` path a Long (equal to its number, no number to `+`). */
+  CHECK(rt13_reads("data.child('.priority').val() == 7"));
+  CHECK(rt13_reads("data.child('.priority').isNumber()"));
+  CHECK(rt13_reads("data.child('.priority').exists()"));
+  CHECK(rt13_reads("!data.child('.priority/x').exists()"));
+  CHECK(rt13_reads("data.getPriority() == 7"));
+  CHECK(rt13_reads("data.child('.priority').getPriority() == null"));
+  CHECK(!rt13_reads("data.child('a#b').getPriority() == null"));
+  femu_rtdb_tree_t *longs = rt13_tree("{\"t\": {\"s\": 1}}");
+  femu_rtdb_path_t pp = rt13_path("/t/.priority");
+  femu_rtdb_sv_context_t sv = {0};
+  CHECK(femu_rtdb_tree_set(longs, &pp, rt13_json("7"), sv, NULL) == FEMU_RTDB_OK);
+  CHECK(rt13_reads_in(longs, "data.getPriority() == 7"));
+  CHECK(!rt13_reads_in(longs, "data.getPriority() + 1 == 8"));
+  CHECK(!rt13_reads_in(longs, "!(data.getPriority() + 1 == 8)"));
+  CHECK(rt13_reads_in(longs, "data.getPriority() == data.getPriority()"));
+  rt13_tree_free(longs);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_index_on(void) {
+  femu_rtdb_rules_t *rules = rt13_load(
+      "{\"rules\":{\"q\":{\".indexOn\":\"n\"},\"$w\":{\"r\":{\".indexOn\":[\"a\",\"b/c\"]}}}}");
+  size_t count = 9U;
+  femu_rtdb_path_t p = rt13_path("/q");
+  const femu_rtdb_rules_name_t *names = femu_rtdb_rules_index_on(rules, &p, &count);
+  CHECK(count == 1U && names[0].len == 1U && names[0].text[0] == 'n');
+  p = rt13_path("/r");
+  names = femu_rtdb_rules_index_on(rules, &p, &count);
+  CHECK(count == 0U);
+  p = rt13_path("/x/r");
+  names = femu_rtdb_rules_index_on(rules, &p, &count);
+  CHECK(count == 2U && names[1].len == 3U && memcmp(names[1].text, "b/c", 3U) == 0);
+  p = rt13_path("/q/r");
+  names = femu_rtdb_rules_index_on(rules, &p, &count);
+  CHECK(count == 0U);
+  p = rt13_path("/x/r/s");
+  names = femu_rtdb_rules_index_on(rules, &p, &count);
+  CHECK(count == 0U && names == NULL);
+  femu_rtdb_rules_free(rules);
+}
+
+/* Identity of objects (tests/rules.rs:1585-1826). */
+static FEMU_TEST_NOINLINE void test_rtdb_13_identity(void) {
+  CHECK(rt13_reads("auth != null && auth.uid == 'u1' && auth == auth"));
+  CHECK(!rt13_reads("auth != null && !(auth == auth)"));
+  CHECK(rt13_reads("(true ? query : 'a') == (true ? query : 'a')"));
+  CHECK(!rt13_reads("(true ? query : 'a') != (true ? query : 'a')"));
+  CHECK(!rt13_reads("(true ? query : 'a') == (true ? data : 'a')"));
+  CHECK(rt13_reads("(true ? data : 'a') == (true ? root.child('t') : 'a')"));
+  CHECK(!rt13_reads("(true ? data.val() : 'a') == (true ? data.val() : 'a')"));
+  CHECK(!rt13_reads("(true ? auth.token : 'a') == (true ? auth.token : 'a')"));
+  CHECK(rt13_reads("(true ? http : null) == (true ? http : null)"));
+  CHECK(!rt13_reads("(true ? http : null) != (true ? http : null)"));
+  /* Two snapshots: one version, one location. */
+  femu_rtdb_tree_t *before = rt13_seed();
+  femu_rtdb_tree_t *after = rt13_seed();
+  femu_rtdb_path_t k = rt13_path("/t/o/k");
+  femu_rtdb_sv_context_t sv = {0};
+  CHECK(femu_rtdb_tree_set(after, &k, rt13_json("\"w\""), sv, NULL) == FEMU_RTDB_OK);
+  struct {
+    const char *left;
+    const char *right;
+    bool equal;
+  } pairs[] = {
+      {"data", "root.child('t')", true},
+      {"data", "newData", false},
+      {"newData.parent()", "newData.child('o').parent().parent()", true},
+      {"root.child('t').child('o')", "data.child('o')", true},
+      {"data.child('o/k')", "data.child('o').child('k')", true},
+      {"data.child('o')", "data.child('k')", false},
+      {"newData.child('o')", "newData.child('o')", true},
+  };
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 0);
+  femu_rtdb_path_t t = rt13_path("/t/o/k");
+  for (size_t i = 0U; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+    for (int op = 0; op < 2; op++) {
+      char text[512];
+      snprintf(text, sizeof(text), "(auth != null ? %s : 'a') %s (auth != null ? %s : 'a')", pairs[i].left,
+               op == 0 ? "==" : "!=", pairs[i].right);
+      femu_rtdb_rules_t *rules = rt13_rule_at_t(".write", text);
+      bool allowed = femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who);
+      femu_rtdb_rules_free(rules);
+      CHECK(allowed == (op == 0 ? pairs[i].equal : !pairs[i].equal));
+    }
+  }
+  /* The parent of the root is an error, negated or not. */
+  femu_rtdb_rules_t *rules = rt13_rule_at_t(".write", "!(root.parent() == null)");
+  CHECK(!femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who));
+  femu_rtdb_rules_free(rules);
+  rt13_tree_free(before);
+  rt13_tree_free(after);
+}
+
+static bool rt13_reads_query(const char *expr, const femu_rtdb_query_t *query, femu_rtdb_read_kind_t kind) {
+  femu_rtdb_tree_t *tree = rt13_seed();
+  femu_rtdb_rules_t *rules = rt13_rule_at_t(".read", expr);
+  femu_rtdb_path_t t = rt13_path("/t");
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 0);
+  bool allowed = femu_rtdb_rules_can_read(rules, tree, &t, query, kind, &who);
+  femu_rtdb_rules_free(rules);
+  rt13_tree_free(tree);
+  return allowed;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_query_members(void) {
+  /* A read without a query: ordered by key for a REST GET, by priority for a stream, not at all in a check
+     (eval.rs:735-762). */
+  CHECK(rt13_reads_query("query.orderByKey == true", NULL, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("query.orderByKey == true", NULL, FEMU_RTDB_READ_STREAM));
+  CHECK(rt13_reads_query("query.orderByPriority == true", NULL, FEMU_RTDB_READ_STREAM));
+  CHECK(rt13_reads_query("query.orderBy == null", NULL, FEMU_RTDB_READ_CHECK));
+  CHECK(!rt13_reads_query("query.orderBy == null", NULL, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.orderBy == OrderByKey", NULL, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.orderBy == OrderByPriority", NULL, FEMU_RTDB_READ_STREAM));
+  CHECK(rt13_reads_query("query.limitToFirst == null && query.startAt == null", NULL, FEMU_RTDB_READ_GET));
+  /* With a query. */
+  femu_rtdb_query_t q;
+  femu_rtdb_path_t child = rt13_path("a/b");
+  femu_rtdb_query_init(&q, FEMU_RTDB_ORDER_CHILD, &child);
+  femu_rtdb_query_equal_to(&q, rt13_json("2"), NULL, 0U);
+  femu_rtdb_query_limit_to_last(&q, 3U);
+  CHECK(rt13_reads_query("query.orderByChild == 'a/b' && query.orderBy == '/a//b/'", &q, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.isOrderByChild('a/b') && !query.isOrderByChild('a')", &q, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.equalTo == 2 && query.startAt == 2 && query.endAt == 2", &q, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.endBefore == null && query.limitToLast == 3", &q, FEMU_RTDB_READ_GET));
+  /* An integer bound is a Long: equal to its number, no number to `+` or `<`. */
+  CHECK(!rt13_reads_query("query.equalTo + 1 == 3", &q, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("!(query.equalTo < 3)", &q, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("query.orderByKey || query.orderByValue || query.orderByPriority", &q, FEMU_RTDB_READ_GET));
+  femu_rtdb_query_init(&q, FEMU_RTDB_ORDER_KEY, NULL);
+  femu_rtdb_query_start_after(&q, rt13_json("\"a\""), NULL, 0U);
+  femu_rtdb_query_end_before(&q, rt13_json("\"m\""), NULL, 0U);
+  CHECK(rt13_reads_query("query.startAt == 'a' && query.endBefore == 'm' && query.endAt == null", &q,
+                         FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("query.orderByKey && query.orderBy == OrderByKey && query.equalTo == null", &q,
+                         FEMU_RTDB_READ_GET));
+  femu_rtdb_query_init(&q, FEMU_RTDB_ORDER_PRIORITY, NULL);
+  CHECK(rt13_reads_query("query.isOrderByChild('.priority')", &q, FEMU_RTDB_READ_GET));
+  /* A path argument that names no valid path is an error, negated or not (tests/rules.rs:1724). */
+  char *ok32 = rt13_repeat("query.isOrderByChild('", "a", "/", 32U, "')");
+  char *bad33 = rt13_repeat("!query.isOrderByChild('", "a", "/", 33U, "')");
+  CHECK(!rt13_reads_query(ok32, NULL, FEMU_RTDB_READ_GET));
+  char *negated32 = rt13_repeat("!query.isOrderByChild('", "a", "/", 32U, "')");
+  CHECK(rt13_reads_query(negated32, NULL, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query(bad33, NULL, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("!query.isOrderByChild('.info')", NULL, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("!query.isOrderByChild('.info/child')", NULL, FEMU_RTDB_READ_GET));
+  CHECK(!rt13_reads_query("!query.isOrderByChild('//')", NULL, FEMU_RTDB_READ_GET));
+  CHECK(rt13_reads_query("!query.isOrderByChild('normal')", NULL, FEMU_RTDB_READ_GET));
+  free(ok32);
+  free(bad33);
+  free(negated32);
+  /* `http.encodeURL`: Java's URLEncoder with `%20` for a space; a lone surrogate as `?`. */
+  CHECK(rt13_reads("http.encodeURL('a b+') == 'a%20b%2B'"));
+  CHECK(rt13_reads("http.encodeURL('\\uD83D') == '%3F'"));
+  CHECK(rt13_reads("http.encodeURL('.-*_~\\u00e9') == '.-*_%7E%C3%A9'"));
+}
+
+/* Lengths of built strings (tests/rules.rs:1831-1972). */
+static FEMU_TEST_NOINLINE void test_rtdb_13_string_bounds(void) {
+  CHECK(rt13_reads("'\\ud83d\\ude00'.replace('', 'x').length == 5"));
+  CHECK(!rt13_reads("!('\\ud83d\\ude00'.replace('', 'x').length == 5)"));
+  CHECK(rt13_reads("'\\uD83D\\uDE00'.replace('', 'y').length == 5"));
+  CHECK(rt13_reads("'\\ud83d\\ude00'.replace('', 'x') == 'x\\uD83Dx\\uDE00x'"));
+  CHECK(rt13_reads("'\\ud83d\\ude00a'.replace('', '').length == 3"));
+  CHECK(rt13_reads("'abc'.replace('b', 'xy') == 'axyc' && 'aaa'.replace('aa', 'b') == 'ba'"));
+  const char *bases[] = {"'\\uD83D'", "'a'"};
+  for (size_t b = 0U; b < 2U; b++) {
+    char *seven = rt13_repeat(bases[b], ".replace('', '0123456789')", "", 7U, ".length == 38974341");
+    CHECK(rt13_reads(seven));
+    free(seven);
+    for (size_t n = 8U; n <= 9U; n++) {
+      char *chain = rt13_repeat(bases[b], ".replace('', '0123456789')", "", n, ".length == 0");
+      CHECK(!rt13_reads(chain));
+      char *negated = rt13_repeat("!(", "", "", 0U, "");
+      size_t cap = strlen(chain) + 8U;
+      negated = (char *)realloc(negated, cap);
+      snprintf(negated, cap, "!(%s)", chain);
+      CHECK(!rt13_reads(negated));
+      free(negated);
+      free(chain);
+    }
+    char *six = rt13_repeat(bases[b], ".replace('', '0123456789')", "", 6U, "");
+    char *seven2 = rt13_repeat(bases[b], ".replace('', '0123456789')", "", 7U, "");
+    size_t cap = strlen(seven2) * 2U + 64U;
+    char *text = (char *)malloc(cap);
+    CHECK(text != NULL);
+    snprintf(text, cap, "(%s + %s).length == 7086242", six, six);
+    CHECK(rt13_reads(text));
+    snprintf(text, cap, "!((%s + %s).length == 0)", seven2, seven2);
+    CHECK(!rt13_reads(text));
+    free(text);
+    free(six);
+    free(seven2);
+  }
+  /* A target that is not empty grows as fast. */
+  char hundred[160];
+  snprintf(hundred, sizeof(hundred), ".replace('a', '%s')", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  const char *starts[] = {"'a'", "'a\\uD83D'"};
+  for (size_t s = 0U; s < 2U; s++) {
+    char *three = rt13_repeat(starts[s], hundred, "", 3U, ".length >= 1000000");
+    CHECK(rt13_reads(three));
+    char *four = rt13_repeat(starts[s], hundred, "", 4U, ".length == 0");
+    CHECK(!rt13_reads(four));
+    free(three);
+    free(four);
+  }
+  /* A case change measured before it allocates (tests/rules.rs:1945). */
+  char *units = rt13_repeat("'\\uD83D'", ".replace('', '\\uFB03')", "", 24U, "");
+  size_t cap = strlen(units) + 64U;
+  char *text = (char *)malloc(cap);
+  CHECK(text != NULL);
+  snprintf(text, cap, "%s.length == 33554431", units);
+  CHECK(rt13_reads(text));
+  snprintf(text, cap, "%s.toUpperCase().length > 67108864", units);
+  CHECK(!rt13_reads(text));
+  snprintf(text, cap, "!(%s.toUpperCase().length > 67108864)", units);
+  CHECK(!rt13_reads(text));
+  free(text);
+  free(units);
+  char *greek = rt13_repeat("'\xce\x90'", ".replace('', '\xce\x90')", "", 23U, "");
+  cap = strlen(greek) + 64U;
+  text = (char *)malloc(cap);
+  CHECK(text != NULL);
+  snprintf(text, cap, "%s.length == 16777215", greek);
+  CHECK(rt13_reads(text));
+  snprintf(text, cap, "%s.toUpperCase().length > 0", greek);
+  CHECK(!rt13_reads(text));
+  snprintf(text, cap, "!(%s.toUpperCase().length > 0)", greek);
+  CHECK(!rt13_reads(text));
+  free(text);
+  free(greek);
+  CHECK(rt13_reads("'\\uD83D'.replace('', '\\uFB03').toUpperCase().length == 7"));
+}
+
+/* Big strings in the data (`len` bytes of `c`) for the work tests. */
+static femu_rtdb_tree_t *rt13_tree_with_string(const char *key, size_t len, char c, const char *key2, const char *s2) {
+  size_t cap = len + (s2 != NULL ? strlen(s2) : 0U) + 128U;
+  char *json = (char *)malloc(cap);
+  CHECK(json != NULL);
+  size_t n = (size_t)snprintf(json, cap, "{\"t\": {\"%s\": \"", key);
+  memset(json + n, c, len);
+  n += len;
+  if (key2 != NULL) {
+    n += (size_t)snprintf(json + n, cap - n, "\", \"%s\": \"%s\"}}", key2, s2);
+  } else {
+    n += (size_t)snprintf(json + n, cap - n, "\"}}");
+  }
+  femu_rtdb_tree_t *tree = rt13_tree(json);
+  free(json);
+  return tree;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_work_bounds(void) {
+  /* Joining a long stored string again and again stops (tests/rules.rs:1978). */
+  femu_rtdb_tree_t *tree = rt13_tree_with_string("h", 8U * 1024U * 1024U, 'a', NULL, NULL);
+  char *join = rt13_repeat("(root.child('t').child('h').val()", " + ''", "", 10U, ").length > 0");
+  CHECK(rt13_reads_in(tree, join));
+  free(join);
+  join = rt13_repeat("(root.child('t').child('h').val()", " + ''", "", 200U, ").length > 0");
+  CHECK(!rt13_reads_in(tree, join));
+  free(join);
+  join = rt13_repeat("!((root.child('t').child('h').val()", " + ''", "", 200U, ").length > 0)");
+  CHECK(!rt13_reads_in(tree, join));
+  free(join);
+  rt13_tree_free(tree);
+  /* The bound is sized: thirteen to fifty searches of 10 MiB fit, fifty-two do not (tests/rules.rs:2024). */
+  tree = rt13_tree_with_string("h", 10U * 1024U * 1024U, 'a', NULL, NULL);
+  const char *search = "root.child('t').child('h').val().contains('a')";
+  char *rule = rt13_repeat("", search, " && ", 50U, "");
+  CHECK(rt13_reads_in(tree, rule));
+  free(rule);
+  rule = rt13_repeat("", search, " && ", 52U, "");
+  CHECK(!rt13_reads_in(tree, rule));
+  free(rule);
+  rule = rt13_repeat("!(", search, " && ", 120U, ")");
+  CHECK(!rt13_reads_in(tree, rule));
+  free(rule);
+  rt13_tree_free(tree);
+  /* A search is linear: 1 MiB of `a` and an almost matching needle of 512 KiB answer false, not an error. */
+  char *needle = (char *)malloc(512U * 1024U + 2U);
+  CHECK(needle != NULL);
+  memset(needle, 'a', 512U * 1024U);
+  needle[512U * 1024U] = 'b';
+  needle[512U * 1024U + 1U] = '\0';
+  tree = rt13_tree_with_string("h", 1024U * 1024U, 'a', "n", needle);
+  free(needle);
+  CHECK(!rt13_reads_in(tree, "(root.child('t').child('h').val() + '\\uD83D').contains(root.child('t').child('n').val())"));
+  CHECK(rt13_reads_in(tree, "!((root.child('t').child('h').val() + '\\uD83D').contains(root.child('t').child('n').val()))"));
+  CHECK(!rt13_reads_in(tree, "root.child('t').child('h').val().contains(root.child('t').child('n').val())"));
+  CHECK(rt13_reads_in(tree, "!root.child('t').child('h').val().contains(root.child('t').child('n').val())"));
+  rt13_tree_free(tree);
+  /* A long path string built into a location once, and a rule that does it again and again (tests/rules.rs:2046). */
+  char *path = rt13_repeat("", "a", "/", 50000U, "/");
+  size_t cap = strlen(path) + 32U;
+  char *json = (char *)malloc(cap);
+  CHECK(json != NULL);
+  snprintf(json, cap, "{\"t\": {\"p\": \"%s\"}}", path);
+  tree = rt13_tree(json);
+  free(json);
+  free(path);
+  CHECK(rt13_reads_in(tree, "!root.child(root.child('t').child('p').val()).exists()"));
+  CHECK(rt13_reads_in(tree, "!root.hasChild(root.child('t').child('p').val())"));
+  CHECK(rt13_reads_in(tree, "!root.child(root.child('t').child('p').val()).hasChildren()"));
+  char *many = rt13_repeat("", "!root.hasChild(root.child('t').child('p').val())", " && ", 12000U, "");
+  CHECK(!rt13_reads_in(tree, many));
+  free(many);
+  rt13_tree_free(tree);
+  /* Copies of the claims are charged (tests/rules.rs:2077). */
+  char *blob = (char *)malloc(1024U * 1024U + 128U);
+  CHECK(blob != NULL);
+  int n = snprintf(blob, 128U, "{\"uid\": \"u1\", \"token\": {\"blob\": \"");
+  memset(blob + n, 'x', 1024U * 1024U);
+  snprintf(blob + n + 1024U * 1024U, 64U, "\"}}");
+  femu_rtdb_requester_t who = rt13_who(rt13_json(blob), 0);
+  free(blob);
+  tree = rt13_tree("{\"t\": {\"s\": 1}}");
+  femu_rtdb_path_t t = rt13_path("/t");
+  struct {
+    const char *unit;
+    size_t times;
+    bool allowed;
+  } claims[] = {{"auth != null", 10U, true},       {"auth != null", 500U, true},       {"auth != null", 2000U, false},
+                {"auth.token != null", 10U, true}, {"auth.token != null", 2000U, false}};
+  for (size_t i = 0U; i < sizeof(claims) / sizeof(claims[0]); i++) {
+    char *text = rt13_repeat("", claims[i].unit, " && ", claims[i].times, "");
+    femu_rtdb_rules_t *rules = rt13_rule_at_t(".read", text);
+    CHECK(femu_rtdb_rules_can_read(rules, tree, &t, NULL, FEMU_RTDB_READ_GET, &who) == claims[i].allowed);
+    femu_rtdb_rules_free(rules);
+    free(text);
+  }
+  rt13_tree_free(tree);
+  /* The high-water mark (tests/rules.rs:2203). */
+  femu_rtdb_rules_debug_reset_work_high_water();
+  CHECK(femu_rtdb_rules_debug_work_high_water() == 0U);
+  CHECK(rt13_reads("data.child('s').val().contains('ell')"));
+  uint64_t large = femu_rtdb_rules_debug_work_high_water();
+  CHECK(large >= 5U);
+  CHECK(rt13_reads("data.child('n').val() == 5"));
+  CHECK(femu_rtdb_rules_debug_work_high_water() == large);
+  femu_rtdb_rules_debug_reset_work_high_water();
+  CHECK(rt13_reads("data.child('s').val().length == 5"));
+  uint64_t small = femu_rtdb_rules_debug_work_high_water();
+  CHECK(small > 0U && small < large + 100U);
+}
+
+/* NUL, control characters and long text in values and keys decide as any other character; nothing passes a rule
+   because of them. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_hostile(void) {
+  femu_rtdb_tree_t *tree = rt13_tree("{\"t\": {\"s\": \"a\\u0000b\\u0001\", \"k\": \"x\\u0000\"}}");
+  CHECK(rt13_reads_in(tree, "data.child('s').val().length == 4"));
+  CHECK(rt13_reads_in(tree, "data.child('s').val() == 'a\\u0000b\\u0001'"));
+  CHECK(!rt13_reads_in(tree, "data.child('s').val() == 'a'"));
+  CHECK(rt13_reads_in(tree, "data.child('s').val().contains('\\u0000b')"));
+  CHECK(rt13_reads_in(tree, "data.child('s').val().beginsWith('a\\u0000') && data.child('s').val().endsWith('\\u0001')"));
+  CHECK(rt13_reads_in(tree, "data.child('s').val() > 'a'"));
+  /* A key with a NUL or a control character names nothing. */
+  CHECK(rt13_reads_in(tree, "!data.child('s\\u0000').exists()"));
+  CHECK(rt13_reads_in(tree, "!data.child(data.child('k').val()).exists()"));
+  CHECK(rt13_reads_in(tree, "!data.hasChild('\\u0001')"));
+  CHECK(!rt13_reads_in(tree, "data.child('s\\u0000').getPriority() == null"));
+  rt13_tree_free(tree);
+  /* The wildcard binds the key as it is. */
+  femu_rtdb_rules_t *rules = rt13_load("{\"rules\":{\"$k\":{\".read\":\"$k.length == 3 && $k.contains('\\u00e9')\"}}}");
+  femu_rtdb_requester_t who = rt13_who(NULL, 0);
+  femu_rtdb_path_t p = rt13_path("/a\xc3\xa9");
+  CHECK(femu_rtdb_rules_can_read(rules, NULL, &p, NULL, FEMU_RTDB_READ_GET, &who));
+  p = rt13_path("/abc");
+  CHECK(!femu_rtdb_rules_can_read(rules, NULL, &p, NULL, FEMU_RTDB_READ_GET, &who));
+  femu_rtdb_rules_free(rules);
+  /* `auth` members with odd names read as absent, never as present. */
+  femu_rtdb_requester_t user = rt13_who(rt13_json("{\"uid\": \"u\\u0000\", \"a\\u0000\": true, \"l\": [1, 2]}"), 0);
+  rules = rt13_load("{\"rules\":{\".read\":\"auth.uid == 'u\\\\u0000' && auth['a\\\\u0000'] == true && auth['a'] == null"
+                    " && auth.l[1] == 2 && auth.l['1'] == 2 && auth.l[2] == null && auth.l['+1'] == 2 && auth.l.length == null\"}}");
+  femu_rtdb_path_t root;
+  femu_rtdb_path_root(&root);
+  CHECK(femu_rtdb_rules_can_read(rules, NULL, &root, NULL, FEMU_RTDB_READ_GET, &user));
+  CHECK(!femu_rtdb_rules_can_read(rules, NULL, &root, NULL, FEMU_RTDB_READ_GET, &who));
+  femu_rtdb_rules_free(rules);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_oom(void) {
+  /* Memory running out while a rule runs makes it false, negated or not: never an allow. */
+  femu_rtdb_tree_t *tree = rt13_seed();
+  const char *exprs[] = {"data.child('s').val().toUpperCase() == 'HELLO'", "!(data.child('s').val() + 'x' == 'y')",
+                         "auth.token.roles[0] == 'x'", "'a\\uD83D'.replace('a', 'bb').length == 3"};
+  femu_rtdb_path_t t = rt13_path("/t");
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 0);
+  for (size_t e = 0U; e < sizeof(exprs) / sizeof(exprs[0]); e++) {
+    femu_rtdb_rules_t *rules = rt13_rule_at_t(".read", exprs[e]);
+    CHECK(femu_rtdb_rules_can_read(rules, tree, &t, NULL, FEMU_RTDB_READ_GET, &who));
+    bool reached_end = false;
+    for (size_t n = 1U; n < 64U && !reached_end; n++) {
+      femu_rtdb_rules_eval_debug_fail_at(n);
+      bool allowed = femu_rtdb_rules_can_read(rules, tree, &t, NULL, FEMU_RTDB_READ_GET, &who);
+      femu_rtdb_rules_eval_debug_fail_at(0U);
+      /* Once the failure lies past the last allocation, the answer is the true one again. */
+      if (allowed) reached_end = true;
+    }
+    CHECK(reached_end);
+    femu_rtdb_rules_free(rules);
+  }
+  rt13_tree_free(tree);
+}
