@@ -2,6 +2,7 @@
 
 #include "femu_auth_view.h"
 #include "femu_services_internal.h"
+#include "femu_session_scope.h"
 
 /* See `femu_bearer.h`. The private half of the session key is read here only through
  * `femu_rsa2048_public_modulus`; nothing in this file logs, formats or answers a token or key material. Auth's state
@@ -197,6 +198,8 @@ femu_bearer_verdict_t femu_bearer_check_claims(const femu_services_t *svc,
     if (tenant != NULL) io->actual = tenant->u.str_val;
     return bearer_refuse(io, FEMU_BEARER_TENANT);
   }
+  /* A named session's current lifecycle epoch, after the tenant and before the expiry (jwt.rs 1418-1430). */
+  if (!femu_session_epoch_admits(svc, policy->project, claims)) return bearer_refuse(io, FEMU_BEARER_SESSION_EPOCH);
   femu_bearer_verdict_t expiry = bearer_check_expiry(claims, policy);
   if (expiry != FEMU_BEARER_OK) return bearer_refuse(io, expiry);
   if (policy->strict_times && !bearer_past_time(claims, "iat", policy->now_secs)) {
@@ -221,14 +224,14 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
 
 femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
                                                        bool foreign_audience,
-                                                       bool own_project,
+                                                       bool owner_has_store,
                                                        femu_arena_t *arena,
                                                        femu_bearer_result_t *io) {
   if (!io->decoded) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
   const femu_json_val_t *tenant = bearer_tenant_claim(&io->claims);
   if (tenant == NULL) return FEMU_BEARER_OK;
   if (foreign_audience) return bearer_refuse(io, FEMU_BEARER_TENANT_PROJECT);
-  if (!own_project || femu_auth_view_tenant(svc, tenant->u.str_val, arena) != FEMU_AUTH_VIEW_TENANT_LIVE) {
+  if (!owner_has_store || femu_auth_view_tenant(svc, tenant->u.str_val, arena) != FEMU_AUTH_VIEW_TENANT_LIVE) {
     io->actual = tenant->u.str_val;
     io->tenant_named = true;
     return bearer_refuse(io, FEMU_BEARER_TENANT);
@@ -252,10 +255,11 @@ femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu
   }
 }
 
-bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena) {
+bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, femu_slice_t project, const femu_json_val_t *claims,
+                                         femu_arena_t *arena) {
   if (svc->profile.kind != FEMU_PROFILE_STRICT || femu_bearer_session_signs(svc)) return false;
   if (claims == NULL || claims->kind != FEMU_JSON_OBJECT) return false;
-  return !femu_auth_view_tenant_claim_admitted(svc, claims, arena);
+  return !femu_auth_view_tenant_claim_admitted(svc, claims, arena) || !femu_session_epoch_admits(svc, project, claims);
 }
 
 /* Whether a value the token carried may be quoted in a message: short, printable ASCII, no quote or backslash. */
@@ -313,6 +317,8 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
       if (bearer_plain(result->actual)) return bearer_join(arena, "no Auth store for project \"", result->actual, "\"", none, "");
       break;
     case FEMU_BEARER_EXPIRED: return femu_slice_from_cstr("token expired");
+    /* The reference quotes both epochs; the current one is left out, as no answer needs to carry it. */
+    case FEMU_BEARER_SESSION_EPOCH: return femu_slice_from_cstr("fireemu session epoch does not match the session's");
     case FEMU_BEARER_UNKNOWN_USER: return femu_slice_from_cstr("token subject is not a known user");
     case FEMU_BEARER_USER_DISABLED: return femu_slice_from_cstr("user is disabled");
     case FEMU_BEARER_OK:

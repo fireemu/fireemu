@@ -8,6 +8,7 @@
 #include "femu_clock.h"
 #include "femu_json.h"
 #include "femu_services.h"
+#include "femu_session_scope.h"
 
 /* --- The registry --- */
 
@@ -18,6 +19,10 @@ typedef struct {
   size_t bucket_count;
   char **api_keys;
   size_t api_key_count;
+  /* The lifecycle serial of a named session (0 for the default one): drawn from the registry's counter when the
+   * session is registered and at each reset and restore (`femu_session_scope.h`). */
+  uint64_t serial;
+  femu_session_snapshots_t snapshots;
 } session_t;
 
 struct femu_session_registry {
@@ -25,6 +30,7 @@ struct femu_session_registry {
   bool require_demo_prefix;
   session_t rows[FEMU_SESSIONS_MAX]; /* sorted by name, as the reference's `BTreeMap` */
   size_t count;
+  uint64_t last_serial; /* daemon-wide (reference `next_lifecycle_serial`): a value is never drawn twice */
 };
 
 static const char k_default_session[] = "default";
@@ -42,6 +48,7 @@ static void free_strings(char **items, size_t count) {
 static void session_release(session_t *s) {
   free_strings(s->buckets, s->bucket_count);
   free_strings(s->api_keys, s->api_key_count);
+  femu_session_snapshots_clear(&s->snapshots);
   memset(s, 0, sizeof(*s));
 }
 
@@ -85,6 +92,40 @@ static const session_t *find_project(const femu_session_registry_t *reg, femu_sl
 const char *femu_sessions_project(const femu_session_registry_t *reg, femu_slice_t name) {
   const session_t *s = find_session(reg, name);
   return s != NULL ? s->project : NULL;
+}
+
+const char *femu_sessions_default_project(const femu_session_registry_t *reg) {
+  return reg->default_project;
+}
+
+const char *femu_sessions_project_at(const femu_session_registry_t *reg, size_t i) {
+  return i < reg->count ? reg->rows[i].project : NULL;
+}
+
+/* The row of a named session (not the default one) by its name. */
+static session_t *find_named(femu_session_registry_t *reg, femu_slice_t name) {
+  session_t *s = (session_t *)find_session(reg, name);
+  return s != NULL && strcmp(s->project, reg->default_project) != 0 ? s : NULL;
+}
+
+bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial) {
+  if (femu_slice_eq(project, femu_slice_from_cstr(reg->default_project))) return false;
+  const session_t *s = find_project(reg, project);
+  if (s == NULL) return false;
+  *out_serial = s->serial;
+  return true;
+}
+
+bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name) {
+  session_t *s = find_named(reg, name);
+  if (s == NULL) return false;
+  s->serial = ++reg->last_serial;
+  return true;
+}
+
+femu_session_snapshots_t *femu_sessions_snapshots(femu_session_registry_t *reg, femu_slice_t name) {
+  session_t *s = find_named(reg, name);
+  return s != NULL ? &s->snapshots : NULL;
 }
 
 bool femu_sessions_has_project(const femu_session_registry_t *reg, femu_slice_t project) {
@@ -306,6 +347,7 @@ uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_requ
     session_release(&row);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }
+  row.serial = ++reg->last_serial;
   size_t at = 0U;
   while (at < reg->count && strcmp(reg->rows[at].name, row.name) < 0) at++;
   memmove(&reg->rows[at + 1U], &reg->rows[at], (reg->count - at) * sizeof(reg->rows[0]));
@@ -577,6 +619,173 @@ static bool reply_no_session(femu_server_t *srv, femu_server_route_reply_t *repl
   return route_error(srv, reply, 404U, message);
 }
 
+/* --- The routes of a named session (reference control.rs `session_route` 1892-2060, `reset_session` 2063-2100,
+ * `snapshot_route` 2870-3060). Its snapshots are its own: a name the daemon's session or another session holds is
+ * not found here. --- */
+
+/* The parts a snapshot names (the reference's list, whatever this build holds of them). */
+static const char kSnapshotParts[] =
+    "[\"firestore\",\"firestore field config\",\"storage\",\"database\",\"auth\",\"faults\",\"text indexes\",\"pubsub\"]";
+#define SNAPSHOT_PART_COUNT 8U
+
+static const char kSnapshotNameRequired[] = "INVALID_ARGUMENT : name ([A-Za-z0-9._-], at most 64 characters) is required";
+
+static bool reply_json(femu_server_t *srv, femu_server_route_reply_t *reply, uint16_t status, const char *text) {
+  out_t o;
+  (void)out_init(&o, &srv->scratch_arena, strlen(text) + 1U);
+  out_puts(&o, text);
+  return route_reply(reply, status, &o);
+}
+
+/* `NOT_FOUND : no snapshot "<name>"`; the name is repeated only when it is one (path text otherwise). */
+static bool reply_no_snapshot(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t name) {
+  if (!femu_session_snap_name_ok(name)) return route_error(srv, reply, 404U, "NOT_FOUND");
+  char message[96U + FEMU_SESSION_SNAPSHOT_NAME_MAX];
+  (void)snprintf(message, sizeof(message), "NOT_FOUND : no snapshot \"%.*s\"", (int)name.len, (const char *)name.ptr);
+  return route_error(srv, reply, 404U, message);
+}
+
+static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
+                                femu_slice_t session, const char *project) {
+  uint16_t st = femu_session_scope_reset(&srv->services, reg, session);
+  if (st != 200U) return route_error(srv, reply, st, st == 404U ? "NOT_FOUND" : "INTERNAL");
+  char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
+  (void)snprintf(body, sizeof(body), "{\"project\":\"%s\",\"reset\":true,\"scope\":\"project\",\"session\":\"%.*s\"}", project,
+                 (int)session.len, (const char *)session.ptr);
+  return reply_json(srv, reply, 200U, body);
+}
+
+static bool reply_snapshot_list(femu_server_t *srv, femu_server_route_reply_t *reply, const femu_session_snapshots_t *snaps,
+                                femu_slice_t session) {
+  uint64_t retained_bytes = femu_session_snapshots_bytes(snaps);
+  uint64_t remaining_bytes = retained_bytes < FEMU_SESSION_SNAPSHOT_BYTES_MAX ? FEMU_SESSION_SNAPSHOT_BYTES_MAX - retained_bytes : 0U;
+  out_t o;
+  (void)out_init(&o, &srv->scratch_arena, 512U + snaps->count * (192U + FEMU_SESSION_SNAPSHOT_NAME_MAX));
+  char head[384];
+  (void)snprintf(head, sizeof(head),
+                 "{\"byteLimit\":%llu,\"limit\":%u,\"remaining\":%u,\"remainingBytes\":%llu,\"retained\":%u,\"retainedBytes\":%llu,"
+                 "\"session\":\"%.*s\",\"snapshots\":[",
+                 (unsigned long long)FEMU_SESSION_SNAPSHOT_BYTES_MAX, (unsigned)FEMU_SESSION_SNAPSHOTS_MAX,
+                 (unsigned)(FEMU_SESSION_SNAPSHOTS_MAX - snaps->count), (unsigned long long)remaining_bytes, (unsigned)snaps->count,
+                 (unsigned long long)retained_bytes, (int)session.len, (const char *)session.ptr);
+  out_puts(&o, head);
+  for (size_t i = 0U; i < snaps->count; i++) {
+    const femu_session_snap_t *snap = snaps->items[i];
+    femu_slice_t name = femu_session_snap_name(snap);
+    char item[192U + FEMU_SESSION_SNAPSHOT_NAME_MAX];
+    (void)snprintf(item, sizeof(item), "%s{\"bytes\":%llu,\"clock\":\"%s\",\"name\":\"%.*s\",\"parts\":%u}", i == 0U ? "" : ",",
+                   (unsigned long long)femu_session_snap_bytes(snap), femu_session_snap_clock(snap), (int)name.len,
+                   (const char *)name.ptr, SNAPSHOT_PART_COUNT);
+    out_puts(&o, item);
+  }
+  out_puts(&o, "]}");
+  return route_reply(reply, 200U, &o);
+}
+
+/* Refuses what the session's budget refuses (`snapshot_budget_refusal`). */
+static bool reply_snapshot_budget(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session, size_t retained) {
+  char message[256U + FEMU_SESSION_ID_MAX];
+  (void)snprintf(message, sizeof(message),
+                 "RESOURCE_EXHAUSTED : session \"%.*s\" already retains %u snapshots (the per-session budget); delete one or capture "
+                 "over a name it already holds",
+                 (int)session.len, (const char *)session.ptr, (unsigned)retained);
+  return route_error(srv, reply, 429U, message);
+}
+
+static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
+                                   femu_session_registry_t *reg, femu_slice_t session, femu_i128_t now) {
+  femu_json_val_t body;
+  const femu_json_val_t *name = NULL;
+  if (femu_json_parse(req->body, &srv->scratch_arena, &body) == FEMU_JSON_OK && body.kind == FEMU_JSON_OBJECT) {
+    name = femu_json_object_get(&body, femu_slice_from_cstr("name"));
+  }
+  if (name == NULL || name->kind != FEMU_JSON_STRING || !femu_session_snap_name_ok(name->u.str_val)) {
+    return route_error(srv, reply, 400U, kSnapshotNameRequired);
+  }
+  char clock[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(now, false, clock, NULL) != FEMU_CLOCK_OK) memcpy(clock, "out-of-range", 13U);
+  bool replaced = false;
+  size_t retained = 0U;
+  uint16_t st = femu_session_scope_capture(&srv->services, reg, session, name->u.str_val, clock, &replaced, &retained);
+  const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
+  if (st == 429U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
+  if (st != 200U || snaps == NULL) return route_error(srv, reply, st == 200U ? 500U : st, st == 400U ? kSnapshotNameRequired : "INTERNAL");
+  uint64_t bytes = 0U;
+  for (size_t i = 0U; i < snaps->count; i++) {
+    if (femu_slice_eq(femu_session_snap_name(snaps->items[i]), name->u.str_val)) bytes = femu_session_snap_bytes(snaps->items[i]);
+  }
+  char text[640U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
+  (void)snprintf(text, sizeof(text),
+                 "{\"byteLimit\":%llu,\"bytes\":%llu,\"clock\":\"%s\",\"limit\":%u,\"name\":\"%.*s\",\"parts\":%s,\"replaced\":%s,"
+                 "\"retained\":%u,\"retainedBytes\":%llu,\"session\":\"%.*s\"}",
+                 (unsigned long long)FEMU_SESSION_SNAPSHOT_BYTES_MAX, (unsigned long long)bytes, clock, (unsigned)FEMU_SESSION_SNAPSHOTS_MAX,
+                 (int)name->u.str_val.len, (const char *)name->u.str_val.ptr, kSnapshotParts, replaced ? "true" : "false",
+                 (unsigned)retained, (unsigned long long)femu_session_snapshots_bytes(snaps), (int)session.len,
+                 (const char *)session.ptr);
+  return reply_json(srv, reply, 200U, text);
+}
+
+static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
+                                   femu_slice_t session, femu_slice_t name) {
+  const char *clock = NULL;
+  uint16_t st = femu_session_snap_name_ok(name) ? femu_session_scope_restore(&srv->services, reg, session, name, &clock) : 404U;
+  if (st == 404U) return reply_no_snapshot(srv, reply, name);
+  if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
+  (void)snprintf(text, sizeof(text), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"%.*s\"}", clock,
+                 (int)name.len, (const char *)name.ptr, (int)session.len, (const char *)session.ptr);
+  return reply_json(srv, reply, 200U, text);
+}
+
+static bool reply_snapshot_drop(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
+                                femu_slice_t session, femu_slice_t name) {
+  size_t retained = 0U;
+  uint16_t st = femu_session_snap_name_ok(name) ? femu_session_scope_drop(reg, session, name, &retained) : 404U;
+  if (st == 404U) return reply_no_snapshot(srv, reply, name);
+  if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
+  char text[384U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
+  (void)snprintf(text, sizeof(text),
+                 "{\"byteLimit\":%llu,\"deleted\":true,\"limit\":%u,\"name\":\"%.*s\",\"retained\":%u,\"retainedBytes\":%llu,"
+                 "\"session\":\"%.*s\"}",
+                 (unsigned long long)FEMU_SESSION_SNAPSHOT_BYTES_MAX, (unsigned)FEMU_SESSION_SNAPSHOTS_MAX, (int)name.len,
+                 (const char *)name.ptr, (unsigned)retained,
+                 (unsigned long long)(snaps != NULL ? femu_session_snapshots_bytes(snaps) : 0U), (int)session.len,
+                 (const char *)session.ptr);
+  return reply_json(srv, reply, 200U, text);
+}
+
+/* `action` is what follows the session's name in the path (`/reset`, `/snapshots`, `/snapshots/{name}[:restore]`). */
+static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
+                                femu_session_registry_t *reg, femu_slice_t session, const char *project, femu_slice_t action,
+                                femu_i128_t now) {
+  femu_slice_t m = req->method;
+  if (slice_is(action, "/reset")) {
+    if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+    return reply_session_reset(srv, reply, reg, session, project);
+  }
+  if (slice_is(action, "/snapshots")) {
+    if (slice_is(m, "GET")) return reply_snapshot_list(srv, reply, femu_session_scope_snapshots(reg, session), session);
+    if (slice_is(m, "POST")) return reply_snapshot_capture(srv, req, reply, reg, session, now);
+    return route_error(srv, reply, 404U, "NOT_FOUND");
+  }
+  static const char kItem[] = "/snapshots/";
+  size_t n = sizeof(kItem) - 1U;
+  if (action.len > n && memcmp(action.ptr, kItem, n) == 0) {
+    femu_slice_t name = femu_slice_from_bytes(action.ptr + n, action.len - n);
+    static const char kRestore[] = ":restore";
+    size_t r = sizeof(kRestore) - 1U;
+    if (name.len > r && memcmp(name.ptr + name.len - r, kRestore, r) == 0) {
+      if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+      return reply_snapshot_restore(srv, reply, reg, session, femu_slice_from_bytes(name.ptr, name.len - r));
+    }
+    if (slice_is(m, "DELETE")) return reply_snapshot_drop(srv, reply, reg, session, name);
+    return route_error(srv, reply, 404U, "NOT_FOUND");
+  }
+  /* Custom verbs (`:awaitIdle`) and the other routes of a session are served for the default session only. */
+  return route_error(srv, reply, 404U, "NOT_FOUND : femu_cli serves this route for the default session only");
+}
+
 static bool path_ends_with(femu_slice_t path, const char *suffix) {
   size_t n = strlen(suffix);
   return path.len >= n && memcmp(path.ptr + path.len - n, suffix, n) == 0;
@@ -631,18 +840,21 @@ bool femu_control_sessions_route(femu_server_t *srv,
   const char *project = femu_sessions_project(reg, session);
   if (project == NULL) return reply_no_session(srv, reply, session);
   if (action_len > 0U) {
-    if (slice_is(session, k_default_session)) return false; /* the server's own routes */
-    return route_error(srv, reply, 404U, "NOT_FOUND : femu_cli serves this route for the default session only");
+    if (strcmp(project, reg->default_project) == 0) return false; /* the server's own routes */
+    return named_session_route(srv, req, reply, reg, session, project,
+                               femu_slice_from_bytes(rest.ptr + name_len, rest.len - name_len), now);
   }
   if (slice_is(m, "GET")) return reply_session_clock(srv, reply, session, reg, now);
   if (slice_is(m, "DELETE")) {
     char body[96U + 2U * (FEMU_SESSION_ID_MAX + 1U)];
     char project_copy[FEMU_SESSION_ID_MAX + 1U];
     memcpy(project_copy, project, strlen(project) + 1U);
-    uint16_t status = femu_sessions_remove(reg, session);
-    if (status == 400U) {
+    if (strcmp(project, reg->default_project) == 0) {
       return route_error(srv, reply, 400U, "INVALID_ARGUMENT : the default session cannot be deleted; reset it");
     }
+    /* What the session owns goes with it (sessions.rs `remove`). */
+    uint16_t status = femu_session_scope_remove(&srv->services, reg, session);
+    if (status != 200U) return route_error(srv, reply, status, "INTERNAL");
     out_t o;
     (void)out_init(&o, &srv->scratch_arena, sizeof(body));
     (void)snprintf(body, sizeof(body), "{\"deleted\":true,\"project\":\"%s\",\"session\":\"%.*s\"}", project_copy,

@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_pwhash.h"
+#include "femu_session_scope.h"
 
 #include <math.h>
 #include <time.h>
@@ -1145,8 +1146,16 @@ static bool issue_user_tokens(const femu_services_t *svc,
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   if (strict) auth_put_strict_profile_claims(&pb, u, sign_in_provider);
   femu_slice_t tenant = auth_tenant_current();
-  if (sign_in_provider.len > 0U || strict || tenant.len > 0U) {
+  /* A named session's tokens carry its lifecycle epoch first in `firebase` (claims.rs `write_firebase` 408-413). */
+  char session_epoch[FEMU_SESSION_EPOCH_HEX + 1U];
+  bool has_epoch = femu_session_epoch(svc, project_id, tenant, session_epoch);
+  if (sign_in_provider.len > 0U || strict || tenant.len > 0U || has_epoch) {
     (void)femu_sbuf_puts(&pb, ",\"firebase\":{");
+    if (has_epoch) {
+      (void)femu_sbuf_puts(&pb, "\"fireemu_session_epoch\":\"");
+      (void)femu_sbuf_puts(&pb, session_epoch);
+      (void)femu_sbuf_puts(&pb, "\",");
+    }
     if (strict) {
       auth_put_identities_claim(&pb, u);
       (void)femu_sbuf_put_byte(&pb, ',');
@@ -2244,6 +2253,8 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
   if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
+  /* A named session's current epoch, after the tenant and before the expiry (jwt.rs 1418-1430). */
+  if (!femu_session_epoch_admits(svc, project, &claims)) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2298,7 +2309,8 @@ static bool auth_claim_i64(const femu_json_val_t *claims, const char *name, int6
  *    restore undo with the store; the emulator profile never issues one;
  *  - a tenant honours none, and the project none that names a tenant (the reference checks the store's tenant only;
  *    a tenant's token for a local ID the project also has would otherwise be the project account's);
- *  - it names no session epoch, as an ID token names none: the project's store has no lifecycle epoch (store.rs
+ *  - it names the lifecycle epoch of a named session's project (`fireemu_session_epoch`, a claim of its own;
+ *    `femu_session_scope.h`), and none for the daemon's project, whose store has no lifecycle epoch (store.rs
  *    7009-7021, `legacy_token_payload` 1828-1839 writes `lifecycle_epoch_claim()`, which is then `None`). */
 #define FEMU_AUTH_LEGACY_TOKEN_ISSUER "https://identitytoolkit.google.com/"
 #define FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS 1209600LL
@@ -2352,6 +2364,13 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
     (void)femu_sbuf_puts(&pb, ",\"tenant\":");
     (void)femu_sbuf_put_json_str(&pb, tenant);
   }
+  /* A named session's lifecycle epoch, as a claim of its own (jwt.rs `legacy_token_payload` 944-949). */
+  char epoch[FEMU_SESSION_EPOCH_HEX + 1U];
+  if (femu_session_epoch(svc, project, tenant, epoch)) {
+    (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
+    (void)femu_sbuf_puts(&pb, epoch);
+    (void)femu_sbuf_put_byte(&pb, '"');
+  }
   (void)femu_sbuf_put_byte(&pb, '}');
   femu_slice_t payload;
   return femu_sbuf_finish_arena(&pb, &payload) && auth_encode_session_jwt(svc, false, payload, arena, out_token);
@@ -2380,6 +2399,11 @@ static bool auth_verify_legacy_token(const femu_services_t *svc,
   if (svc->profile.kind != FEMU_PROFILE_STRICT || !auth_decode_session_jwt(svc, tok, arena, &claims)) return false;
   if (!auth_claims_are_legacy(&claims) || !femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthLegacyIssuedKey), &issued)) return false;
   if (auth_tenant_current().len > 0U || femu_json_object_get(&claims, femu_slice_from_cstr("tenant")) != NULL) return false;
+  /* A named session's current epoch, before the audience (`verify_legacy_token` 977-982). */
+  if (!femu_session_epoch_value_admits(svc, project, femu_slice_from_bytes(NULL, 0U),
+                                       femu_json_object_get(&claims, femu_slice_from_cstr("fireemu_session_epoch")))) {
+    return false;
+  }
   femu_slice_t aud = auth_json_str_member(&claims, "aud");
   if (aud.ptr == NULL || !femu_slice_eq(aud, project)) return false;
   int64_t exp_at = 0, iat = 0;
@@ -2456,6 +2480,7 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
   if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
+  if (!femu_session_epoch_admits(svc, project, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
   if (!auth_claim_i64(&claims, "exp", &exp_at) || now_secs >= exp_at) return false;

@@ -450,7 +450,9 @@ bool auth_project_enter(femu_services_t *svc,
                         femu_arena_t *arena,
                         auth_project_scope_t *scope);
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
-/* Whether a registered session declared API key `key`. */
+/* The store of the registered project `project` (its keys `pj/<project>/`, or the daemon's configuration before its
+ * first request), built into `*out` from `svc->auth_store`. `false` when out of memory (`*out` is then empty). */
+bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out);/* Whether a registered session declared API key `key`. */
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);

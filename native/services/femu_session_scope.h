@@ -59,6 +59,10 @@ bool femu_session_epoch(const femu_services_t *svc, femu_slice_t project, femu_s
  * issued by a session that is gone). */
 bool femu_session_epoch_admits(const femu_services_t *svc, femu_slice_t project, const femu_json_val_t *claims);
 
+/* The same judgement of an epoch claim already taken out (`NULL`: the token names none), for tenant `tenant`: the
+ * legacy token carries it as a claim of its own. */
+bool femu_session_epoch_value_admits(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, const femu_json_val_t *epoch);
+
 /* --- The project's Auth store, for a verification outside Auth (`store_for`) --- */
 
 typedef struct {
@@ -101,15 +105,28 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
 
 /* The snapshots a session holds (`NULL`: no such named session). */
 const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_registry_t *reg, femu_slice_t session);
-/* The name and clock of a snapshot. */
+/* The name, clock and size (the session's keys and values it holds, in bytes) of a snapshot. */
 femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap);
 const char *femu_session_snap_clock(const femu_session_snap_t *snap);
+uint64_t femu_session_snap_bytes(const femu_session_snap_t *snap);
+/* The size of every snapshot of a session. */
+uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps);
+/* Whether `name` is a snapshot name: 1 to 64 of `[A-Za-z0-9._-]`. */
+bool femu_session_snap_name_ok(femu_slice_t name);
 
 /* --- The daemon's reset and restore keep the named sessions ---
- * After the daemon replaced its trees (a reset or a restore of its own snapshot), puts every named session's ranges
- * back from views of the trees as they were before (`NULL`: that tree was not replaced). `false` when out of memory:
- * the trees are then as the daemon's transition left them. */
-bool femu_session_scope_keep_named(femu_services_t *svc, const femu_cow_btree_t *auth_before, const femu_cow_btree_t *storage_before,
-                                   const femu_cow_btree_t *firestore_before);
+ * The daemon stages each tree that replaces its own (a reset or a restore of its snapshot) and, before publishing it,
+ * makes every named session's part of it the live tree's (`Scope::AllExcept`). */
+
+typedef enum { FEMU_SESSION_TREE_AUTH = 0, FEMU_SESSION_TREE_STORAGE = 1, FEMU_SESSION_TREE_FIRESTORE = 2 } femu_session_tree_t;
+
+/* Removes from `next` what a named session owns, and copies in what it owns in `live`. `false` when out of memory
+ * (`next` is then partly written: the caller drops it). Nothing to do without named sessions. */
+bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live,
+                                    femu_cow_btree_t *next);
+
+/* The tree `live` becomes at a restore of its checkpoint `*checkpoint`, or at a reset (`NULL`: empty), as a separate
+ * tree; `live` is left as it was. `false`: no such checkpoint. */
+bool femu_session_scope_stage_tree(femu_cow_btree_t *live, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next);
 
 #endif

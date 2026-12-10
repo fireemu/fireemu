@@ -6,13 +6,17 @@
  *   GET    /v1/sessions            the sessions, by name                              (`handle_with` 1070)
  *   POST   /v1/sessions            `{"project", "name"?, "buckets"?, "apiKeys"?}`     (`create_session` 1652)
  *   GET    /v1/sessions/{name}     the session's clock (every session shares it)      (`clock_route` 3880)
- *   DELETE /v1/sessions/{name}     deregisters a session; never the default one       (`session_route` 1907)
+ *   DELETE /v1/sessions/{name}     wipes what a session owns and deregisters it; never the default one
+ *                                                                                     (`session_route` 1907)
+ *   POST   /v1/sessions/{name}/reset, GET|POST /v1/sessions/{name}/snapshots, POST .../snapshots/{s}:restore,
+ *   DELETE .../snapshots/{s}       a named session's own reset and snapshots (`femu_session_scope.h`); the default
+ *                                  session's are the server's routes
  *   DELETE /v1/rules               unloads the Firestore ruleset                      (`handle_with` 1131)
  *
  * A session is another project served by the same daemon, with the buckets and the API keys that belong to it
- * (reference `fireemu-core-session/src/tenancy.rs`). This build keeps the registry and answers as the reference
- * does; the products do not consult it yet (see `femu_sessions_project_of_api_key`), and creating or deleting a
- * session does not wipe the project's data.
+ * (reference `fireemu-core-session/src/tenancy.rs`). Auth serves a named session's project from its own store
+ * (`femu_auth_project.c`), Firestore and Cloud Storage verify its tokens against that store, and its tokens carry
+ * its lifecycle epoch (`femu_session_scope.h`), whose serial the registry keeps.
  *
  * The routes run from the control port's table (`femu_server.h`), so the server's admission checks (Host, a foreign
  * `Origin`, the control token where the daemon requires it or the caller is a browser) have already passed. */
@@ -22,6 +26,7 @@
 #include <stdint.h>
 
 #include "femu_server.h"
+#include "femu_session_scope.h"
 #include "femu_slice.h"
 
 /* Bounds this build adds (the reference has none): a hostile caller cannot grow the registry without limit. */
@@ -63,6 +68,16 @@ uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_requ
 uint16_t femu_sessions_remove(femu_session_registry_t *reg, femu_slice_t name);
 
 size_t femu_sessions_count(const femu_session_registry_t *reg);
+/* The daemon's own project (the default session's). */
+const char *femu_sessions_default_project(const femu_session_registry_t *reg);
+/* The project of the `i`-th session in name order (`NULL` past the end). */
+const char *femu_sessions_project_at(const femu_session_registry_t *reg, size_t i);
+/* The lifecycle serial of the named session (not the default one) serving `project`; `false`: none serves it. */
+bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial);
+/* Draws the next daemon-wide serial for the named session `name`; `false`: no such named session. */
+bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name);
+/* The snapshots of the named session `name` (`NULL`: no such named session). Released with the session. */
+femu_session_snapshots_t *femu_sessions_snapshots(femu_session_registry_t *reg, femu_slice_t name);
 /* The project of session `name` (`NULL`: no such session). */
 const char *femu_sessions_project(const femu_session_registry_t *reg, femu_slice_t name);
 /* The registered project an API key was declared for (`NULL`: none; the default project's keys are the

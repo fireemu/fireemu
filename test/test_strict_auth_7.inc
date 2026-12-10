@@ -73,8 +73,13 @@ static void a7_seed(a7_env_t *a, const char *project) {
   CHECK(w1_storage(&a->x, "POST", bucket, "name=f.txt", "Bearer owner", "x") == 200U);
 }
 
+static void a7_delete_u1(a7_env_t *a, const char *project, const char *tenant);
+
+/* Every project starts without an account: the daemon's u1 of `w1_open_with` is deleted, and each test makes the
+   accounts it reads. */
 static void a7_open(a7_env_t *a, bool strict, bool signing, bool third) {
   w1_open_with(&a->x, strict, signing);
+  a7_delete_u1(a, "p1", NULL);
   a->reg = femu_sessions_create("p1", false);
   CHECK(a->reg != NULL);
   a7_register(a->reg, A7_P, "second-key");
@@ -230,6 +235,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_epoch_claim(void) {
     const char *again = a7_sign_in(&a, A7_P, NULL);
     CHECK(again != NULL && strcmp(a7_epoch(&a, again), epoch) == 0);
     /* The daemon's project: no epoch. */
+    CHECK(a7_create_u1(&a, "p1", NULL) == 200U);
     const char *home = a7_sign_in(&a, "p1", NULL);
     CHECK(home != NULL && strcmp(a7_epoch(&a, home), "") == 0);
     /* A tenant of the session: an epoch of its own. */
@@ -263,13 +269,17 @@ typedef struct {
   bool recreate;
 } a7_row_t;
 
-/* What the reference answered a token of before the transition (tools/conformance/epoch-probe/reference). */
+/* What the reference answered a token of before the transition (tools/conformance/epoch-probe/reference), except the
+   emulator profile's tenant gone by a reset: the reference makes a named tenant again on the way
+   (`emulator_creates_named_tenant`), so its lookup is USER_NOT_FOUND and the unsigned session's Storage reads a mock
+   token; this build keeps the reading it has for the daemon's own tenants (test_strict_auth_6.inc `a6_expected`):
+   INVALID_ID_TOKEN, and 401. */
 static a7_answer_t a7_expected_after(const a7_row_t *r) {
   a7_answer_t want;
   bool tenant_gone = r->tenant && r->op != 1;
-  want.lookup = tenant_gone ? (r->strict ? "INVALID_TENANT_ID" : "USER_NOT_FOUND") : "INVALID_ID_TOKEN";
+  want.lookup = tenant_gone && r->strict ? "INVALID_TENANT_ID" : "INVALID_ID_TOKEN";
   want.firestore = r->strict ? 403U : (r->signing ? 401U : 200U);
-  want.storage = (r->signing || r->strict) ? 401U : 200U;
+  want.storage = (r->signing || r->strict || tenant_gone) ? 401U : 200U;
   return want;
 }
 
@@ -447,8 +457,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_recreated_session(void) {
     /* No session: the key is unknown, and the token reads nothing. */
     CHECK(sac_req(&a.x.e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", A7_KEY, NULL, sat_token_body(&a.x.e, tok, NULL)) == 400U &&
           !sac_has(&a.x.e, "u1@example.com"));
-    CHECK(sac_req(&a.x.e, "POST", A7_IDTK "/accounts:lookup", "", NULL, sat_token_body(&a.x.e, tok, NULL)) == 400U &&
-          !sac_has(&a.x.e, "u1@example.com"));
+    /* The project's path without its key: refused (403 under strict, which asks for a credential there). */
+    uint16_t gone_st = sac_req(&a.x.e, "POST", A7_IDTK "/accounts:lookup", "", NULL, sat_token_body(&a.x.e, tok, NULL));
+    CHECK((gone_st == 400U || gone_st == 403U) && !sac_has(&a.x.e, "u1@example.com"));
     if (strict || signing) {
       CHECK(w1_storage(&a.x, "GET", A7_OBJECT, "", w1_authz(&a.x, "Firebase", tok), "") != 200U);
       CHECK(w1_firestore(&a.x, A7_DOC, w1_authz(&a.x, "Bearer", tok)) != 200U);

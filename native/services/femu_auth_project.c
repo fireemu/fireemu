@@ -84,6 +84,26 @@ static femu_slice_t pj_selected(const femu_services_t *svc, const femu_rest_path
   return project;
 }
 
+bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out) {
+  femu_btree_init(out);
+  femu_slice_t lo, hi;
+  if (!pj_range(arena, project, &lo, &hi)) return false;
+  pj_copy_t copy = {arena, out, lo.len, false, 0U};
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, lo};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, hi};
+  (void)femu_btree_range_scan(&svc->auth_store, from, to, false, 0U, 0U, pj_copy_cb, &copy);
+  /* A project's first request starts from the daemon's configuration. */
+  for (size_t i = 0U; !copy.failed && copy.count == 0U && i < auth_config_store_key_count(); i++) {
+    femu_slice_t k = femu_slice_from_cstr(auth_config_store_key_at(i)), v;
+    if (femu_btree_get(&svc->auth_store, k, &v)) {
+      femu_slice_t dup = femu_svc_arena_dup(arena, v);
+      copy.failed = (dup.ptr == NULL && v.len > 0U) || femu_btree_upsert(out, k, dup, NULL) != FEMU_STORE_OK;
+    }
+  }
+  if (copy.failed) femu_btree_destroy(out);
+  return !copy.failed;
+}
+
 bool auth_project_enter(femu_services_t *svc,
                         const femu_rest_path_t *rp,
                         const femu_qparams_t *qp,
@@ -93,26 +113,8 @@ bool auth_project_enter(femu_services_t *svc,
   memset(scope, 0, sizeof(*scope));
   femu_slice_t project = pj_selected(svc, rp, qp, default_project_id);
   if (project.ptr == NULL) return true;
-  femu_slice_t lo, hi;
-  if (!pj_range(arena, project, &lo, &hi)) return false;
   femu_cow_btree_t tree;
-  femu_btree_init(&tree);
-  pj_copy_t copy = {arena, &tree, lo.len, false, 0U};
-  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, lo};
-  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, hi};
-  (void)femu_btree_range_scan(&svc->auth_store, from, to, false, 0U, 0U, pj_copy_cb, &copy);
-  /* A project's first request starts from the daemon's configuration. */
-  for (size_t i = 0U; !copy.failed && copy.count == 0U && i < auth_config_store_key_count(); i++) {
-    femu_slice_t k = femu_slice_from_cstr(auth_config_store_key_at(i)), v;
-    if (femu_btree_get(&svc->auth_store, k, &v)) {
-      femu_slice_t dup = femu_svc_arena_dup(arena, v);
-      copy.failed = (dup.ptr == NULL && v.len > 0U) || femu_btree_upsert(&tree, k, dup, NULL) != FEMU_STORE_OK;
-    }
-  }
-  if (copy.failed) {
-    femu_btree_destroy(&tree);
-    return false;
-  }
+  if (!auth_project_build_store(svc, project, arena, &tree)) return false;
   scope->daemon_store = svc->auth_store;
   svc->auth_store = tree;
   scope->installed_version = svc->auth_store.commit_version;
