@@ -230,6 +230,11 @@ typedef struct {
   bool fatal_error;
   char project_id[64];
   char control_token[65];
+  /* The per-run Storage capability (reference `daemon.rs` `storage_admin_capability`): 32 hex digits drawn from the
+   * operating system at startup, installed in App Check, wiped at shutdown. It is written to exactly one place, the
+   * ready file's `STORAGE_EMULATOR_HOST`, and only while `storage_capability_published`. Never log or answer it. */
+  char storage_capability[33];
+  bool storage_capability_published;
 
   femu_ready_file_t ready_file;
   femu_vclock_t clock;

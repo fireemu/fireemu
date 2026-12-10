@@ -347,8 +347,17 @@ femu_rtdb_err_t femu_rtdb_rules_check(femu_rtdb_rules_rule_t *rule, const femu_r
  * construction would pass this file's own bounds on memory and steps is refused with
  * FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, the strict side. `*oom` is set (and NULL answered) when memory ran out. */
 const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case, bool *oom);
-#define FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT \
-  "Illegal regular expression, could not decide whether it determinizes efficiently"
+/* Starts the count of steps that all the literals of one rules file share (femu_rtdb_rules_load calls it, on the
+ * thread that then parses the file). */
+void femu_rtdb_rules_regex_begin_load(void);
+/* Test hook: the most steps one load, and the most states and edges one graph, has needed since the process
+ * started (what the bounds of femu_rtdb_rules_regex.c are measured against). */
+void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]);
+/* Test hook: lowers the bound on the steps of one load to `steps` (0 restores it). Set it before a load starts. */
+void femu_rtdb_rules_regex_debug_max_work(uint64_t steps);
+#define FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT                                                                  \
+  "Illegal regular expression, could not decide whether it determinizes efficiently (too complex: more than " \
+  "250000 automaton states, 1000000 transitions or 100000000 steps)"
 
 /* Allocation through the test hook (shared by the three files). */
 void *femu_rtdb_rules_alloc(size_t size);

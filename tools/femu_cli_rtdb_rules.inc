@@ -1,6 +1,7 @@
 /* `femu_cli diff-rtdb`, the rules lines (RTDB-12): tools/femu_cli_rtdb.inc includes this file.
 
      !<rules text, hex>   -> `ok`, `oom`, or `err <the 400's text, hex> <the load error as line:column: message, hex>`
+     !?                   -> `peaks <steps> <states> <edges>`: the most any regular expression has needed so far
 
    The answers are compared with the reference's `rules_file::compile` and `rules_file::diagnostics`
    (tools/diff-oracle/src/rtdb_rules.rs). */
@@ -8,6 +9,13 @@
 #include "femu_rtdb_rules.h"
 
 static int rtdb_rules_line(const char *hex) {
+  if (strcmp(hex, "?") == 0) {
+    uint64_t peaks[3];
+    femu_rtdb_rules_regex_debug_peaks(peaks);
+    printf("peaks\t%llu\t%llu\t%llu\n", (unsigned long long)peaks[0], (unsigned long long)peaks[1],
+           (unsigned long long)peaks[2]);
+    return 0;
+  }
   size_t hex_len = strlen(hex);
   uint8_t *text = (uint8_t *)malloc(hex_len / 2U + 1U);
   size_t len = 0U;

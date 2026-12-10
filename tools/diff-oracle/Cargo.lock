@@ -171,6 +171,7 @@ dependencies = [
 name = "femu-diff-oracle"
 version = "0.1.0"
 dependencies = [
+ "fireemu-adapter-database",
  "fireemu-adapter-functions",
  "fireemu-core-auth",
  "fireemu-core-database",
@@ -188,6 +189,23 @@ dependencies = [
  "prost",
  "prost-types",
  "serde_json",
+]
+
+[[package]]
+name = "fireemu-adapter-database"
+version = "0.79.2"
+dependencies = [
+ "bytes",
+ "fireemu-adapter-support",
+ "fireemu-core-database",
+ "fireemu-core-session",
+ "fireemu-core-types",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]

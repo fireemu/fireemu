@@ -63,7 +63,8 @@ static inline bool rt12b_scalars(const uint8_t *text, size_t len, uint32_t *out,
   return true;
 }
 
-/* The product's answer for the literal `pattern` (UTF-8), read without regard to case when `ignore_case`. */
+/* The product's answer for the literal `pattern` (UTF-8), read without regard to case when `ignore_case`, as the only
+ * literal of a load (femu_rtdb_rules_regex_begin_load starts the shared count of steps afresh). */
 static inline rt12b_answer_t rt12b_admit(const uint8_t *pattern, size_t len, bool ignore_case) {
   uint32_t *scalars = (uint32_t *)malloc((len + 1U) * sizeof(*scalars));
   if (scalars == NULL) return RT12B_OOM;
@@ -71,6 +72,7 @@ static inline rt12b_answer_t rt12b_admit(const uint8_t *pattern, size_t len, boo
   rt12b_answer_t answer = RT12B_ENCODING;
   if (rt12b_scalars(pattern, len, scalars, &count)) {
     bool oom = false;
+    femu_rtdb_rules_regex_begin_load();
     const char *text = femu_rtdb_rules_regex_admit(scalars, count, ignore_case, &oom);
     if (oom) {
       answer = RT12B_OOM;

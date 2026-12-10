@@ -173,6 +173,13 @@ verify_kernel "femu_ps_pb_wire" "native/pubsub/femu_ps_pb_wire.c" \
 verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
   femu_ps_pb_time_from_nanos femu_ps_pb_duration_is_canonical femu_ps_pb_strict_ack_deadline_ok
 
+# 15c. femu_ps_registry.{h,c} + femu_ps_pb_delivery.{h,c}: page size and window, duration order and bounds, policy counters, base64 alphabets, stream lease and deadline ranges (12 kernels)
+verify_kernel "femu_ps_registry" "native/pubsub/femu_ps_registry.c" \
+  femu_ps_page_size_ok femu_ps_page_limit femu_ps_page_end femu_ps_duration_cmp femu_ps_retention_in_bounds femu_ps_backoff_in_bounds \
+  femu_ps_policy_next_incarnation femu_ps_policy_next_revision femu_ps_base64_char
+verify_kernel "femu_ps_pb_delivery" "native/pubsub/femu_ps_pb_delivery.c" \
+  femu_ps_pb_stream_lease_seconds femu_ps_pb_ack_deadline_admitted femu_ps_pb_base64url_value
+
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
@@ -189,7 +196,15 @@ verify_kernel "femu_rtdb_hash" "native/rtdb/femu_rtdb_hash.c" \
   femu_rtdb_hash_hex_char femu_rtdb_hash_b64_char
 verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
   femu_rtdb_rank_cmp femu_rtdb_order_then femu_rtdb_bound_key_tie femu_rtdb_bound_admits
-# 18. Realtime Database regular-expression admission: femu_rtdb_regex_admission (3 kernels)
+# 17. Realtime Database JSON: the layout of Java's Double.toString (2 kernels)
+verify_kernel "femu_rtdb_json" "native/rtdb/femu_rtdb_json.c" \
+  femu_rtdb_java_double_is_plain femu_rtdb_java_double_length
+
+# 18. Realtime Database rules reader: UTF-16 widths, columns, escapes (4 kernels)
+verify_kernel "femu_rtdb_rules_file" "native/rtdb/femu_rtdb_rules_file.c" \
+  femu_rtdb_rules_utf16_len femu_rtdb_rules_column_advance femu_rtdb_rules_surrogate_pair femu_rtdb_rules_hex_value
+
+# 19. Realtime Database regular-expression admission, the second implementation the tests hold the product against: femu_rtdb_regex_admission (3 kernels)
 verify_kernel "femu_rtdb_regex_admission" "test/rtdb12b/femu_rtdb_regex_admission.c" \
   femu_rtdb_regex_guard_exceeded femu_rtdb_regex_count_push femu_rtdb_regex_adjacent
 

@@ -901,11 +901,20 @@ static FEMU_TEST_NOINLINE void test_rtdb_12b_oom(void) {
 
 /* --- O13: test/data/rtdb/regex-admission.golden: a literal and the reference's answer per row --- */
 
+/* The bounds of the golden rows (see test_rtdb_12b_golden). */
+#define RX_GOLDEN_PRODUCT_STEPS 4000000U
+#define RX_GOLDEN_SECOND_WORK (1ULL << 22)
+
 static FEMU_TEST_NOINLINE void test_rtdb_12b_golden(void) {
   FILE *fp = rt1_open_corpus("regex-admission.golden");
   static char line[1 << 16];
   static uint8_t pattern[1 << 15];
-  size_t rows = 0U, kinds[4] = {0U, 0U, 0U, 0U}, ci_rows = 0U;
+  size_t rows = 0U, kinds[4] = {0U, 0U, 0U, 0U}, ci_rows = 0U, product_limited[2] = {0U, 0U}, second_limited = 0U;
+  /* Both implementations under lowered bounds, so that the few rows that take seconds at the full bounds (the
+     differential oracle asks those at the full bounds) stop early: a lowered bound can only turn an answer into
+     the bound's refusal, which this test counts and never takes for an admission. */
+  femu_rtdb_rules_regex_debug_max_work(RX_GOLDEN_PRODUCT_STEPS);
+  const femu_rtdb_regex_admission_limits_t second_bounds = {RX_GOLDEN_SECOND_WORK, FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES};
   while (fgets(line, sizeof(line), fp) != NULL) {
     size_t len = strlen(line);
     while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
@@ -932,18 +941,36 @@ static FEMU_TEST_NOINLINE void test_rtdb_12b_golden(void) {
       CHECK(strcmp(cols[2], "grammar") == 0);
       want = FEMU_RTDB_REGEX_REFUSED_GRAMMAR;
     }
+    /* The product: the reference's answer, or a bound of its own (a refusal; listed and counted). It never admits
+       what the reference refuses. */
+    rt12b_answer_t product = rt12b_admit(pattern, plen, ci);
+    if (product == RT12B_LIMIT) {
+      product_limited[want == FEMU_RTDB_REGEX_ADMITTED ? 0 : 1]++;
+      fprintf(stderr, "rtdb-12b golden row %zu: the product stops at its own bound (the reference: %s)\n", rows, cols[2]);
+    } else if (strcmp(rt12b_name(product), cols[2]) != 0) {
+      fprintf(stderr, "rtdb-12b golden row %zu: /%.*s/%s: the reference answers %s, the product %s\n", rows, (int)plen,
+              (const char *)pattern, ci ? "i" : "", cols[2], rt12b_name(product));
+      CHECK(!"golden (product)");
+    }
+    /* The second implementation: the same, or a bound of its own. */
     femu_rtdb_regex_admission_t out;
-    CHECK(femu_rtdb_regex_admission_check(pattern, plen, ci, NULL, &out) == FEMU_RTDB_OK);
-    if (out.kind != want) {
-      fprintf(stderr, "rtdb-12b golden row %zu: /%.*s/%s: want %s, got kind %d\n", rows, (int)plen, (const char *)pattern,
-              ci ? "i" : "", cols[2], (int)out.kind);
-      CHECK(!"golden");
+    CHECK(femu_rtdb_regex_admission_check(pattern, plen, ci, &second_bounds, &out) == FEMU_RTDB_OK);
+    if (out.kind == FEMU_RTDB_REGEX_REFUSED_LIMIT) {
+      second_limited++;
+    } else if (out.kind != want) {
+      fprintf(stderr, "rtdb-12b golden row %zu: /%.*s/%s: want %s, the second implementation answers kind %d\n", rows,
+              (int)plen, (const char *)pattern, ci ? "i" : "", cols[2], (int)out.kind);
+      CHECK(!"golden (second implementation)");
     }
     rows++;
     kinds[(size_t)want - (size_t)FEMU_RTDB_REGEX_ADMITTED]++;
     if (ci) ci_rows++;
   }
   fclose(fp);
+  femu_rtdb_rules_regex_debug_max_work(0U);
+  fprintf(stderr, "rtdb-12b golden: %zu rows; the product stopped at its own bound on %zu the reference admits and %zu it "
+          "refuses; the second implementation on %zu (in the tables of the other suites, the product stopped at its own bound "
+          "on %zu literals)\n", rows, product_limited[0], product_limited[1], second_limited, rx_product_limited);
   CHECK(rows >= 3000U && ci_rows >= 500U);
   CHECK(kinds[0] >= 1000U && kinds[1] >= 100U && kinds[2] >= 5U && kinds[3] >= 20U);
   CHECK(rx_failures == 0U);
