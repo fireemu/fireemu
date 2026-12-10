@@ -18,6 +18,7 @@
   X(test_ui_1_index_page)         \
   X(test_ui_1_static_assets)      \
   X(test_ui_1_guard)              \
+  X(test_ui_1_guard_unit)         \
   X(test_ui_1_firestore_front)    \
   X(test_ui_1_auth_front)         \
   X(test_ui_1_storage_front)      \
@@ -548,7 +549,89 @@ static FEMU_TEST_NOINLINE void test_ui_1_guard(void) {
   CHECK(ui1_is(g_ui1_resp, 403U, "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}"));
   ui1_send_ex(&srv, "OPTIONS", "/ui/", "localhost", NULL, NULL, 0U, UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 403U, NULL));
+  /* Two Host headers (reference `server.rs` 87-91): refused before the guard, with the short message. */
+  ui1_send_ex(&srv, "GET", "/ui/", NULL, "Host: localhost\r\nHost: localhost\r\n", NULL, 0U, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, "window.__FIREEMU__") == NULL);
   femu_server_destroy(&srv);
+}
+
+/* The guard alone (reference `guard` and `server.rs` `respond` 72-91), on requests built here: the checks the port
+   layer also makes (a foreign or repeated Origin) still hold when the guard is the only line. */
+static femu_http1_req_t g_ui1_req_parsed;
+static const char *ui1_guard(const char *method, const char *path, const char *query, const char *const *headers,
+                             size_t header_count, uint16_t *status) {
+  femu_http1_req_t *r = &g_ui1_req_parsed;
+  memset(r, 0, sizeof(*r));
+  r->method = femu_slice_from_cstr(method);
+  r->path_raw = femu_slice_from_cstr(path);
+  r->query_raw = femu_slice_from_cstr(query);
+  r->http_minor = 1U;
+  for (size_t i = 0U; i < header_count; i++) {
+    const char *colon = strchr(headers[i], ':');
+    r->headers[i].name = femu_slice_from_bytes((const uint8_t *)headers[i], (size_t)(colon - headers[i]));
+    r->headers[i].value = femu_slice_from_cstr(colon + 2);
+  }
+  r->header_count = header_count;
+  *status = 0U;
+  return femu_ui_guard(femu_slice_from_cstr("0123456789abcdef"), r, status);
+}
+
+static FEMU_TEST_NOINLINE void test_ui_1_guard_unit(void) {
+  static const char k_host_long[] = "FORBIDDEN_HOST : the UI answers only to localhost / 127.0.0.1 / [::1]";
+  static const char k_token[] =
+      "CONTROL_TOKEN_REQUIRED : requests to the UI API need Authorization: Bearer <control token>";
+  uint16_t st = 0U;
+  const char *h_ok[] = {"Host: localhost", "Authorization: Bearer 0123456789abcdef"};
+  CHECK(ui1_guard("GET", "/ui/api/config", "", h_ok, 2U, &st) == NULL && st == 0U);
+  CHECK(ui1_guard("GET", "/ui/", "", h_ok, 1U, &st) == NULL);
+  /* The bearer value is trimmed (reference `str::trim`); another scheme, case or value is not the token. */
+  const char *h_trim[] = {"Host: localhost", "Authorization: Bearer  0123456789abcdef "};
+  CHECK(ui1_guard("GET", "/ui/api/config", "", h_trim, 2U, &st) == NULL);
+  static const char *const k_bad_auth[] = {"Authorization: bearer 0123456789abcdef", "Authorization: Bearer 0123456789abcdeF",
+                                           "Authorization: Bearer 0123456789abcde", "Authorization: Bearer ",
+                                           "Authorization: Basic 0123456789abcdef", "Authorization: Bearer 0123456789abcdef0"};
+  for (size_t i = 0U; i < sizeof(k_bad_auth) / sizeof(k_bad_auth[0]); i++) {
+    const char *h[] = {"Host: localhost", k_bad_auth[i]};
+    const char *m = ui1_guard("GET", "/ui/api/config", "", h, 2U, &st);
+    CHECK(m != NULL && strcmp(m, k_token) == 0 && st == 403U);
+  }
+  /* `/ui/api` itself is an API path; `/ui/apix` is not. */
+  CHECK(ui1_guard("GET", "/ui/api", "", h_ok, 1U, &st) != NULL && st == 403U);
+  CHECK(ui1_guard("GET", "/ui/apix", "", h_ok, 1U, &st) == NULL);
+  /* A token in the query is not read. */
+  CHECK(ui1_guard("GET", "/ui/api/config", "token=0123456789abcdef", h_ok, 1U, &st) != NULL && st == 403U);
+  /* Origin: a loopback one passes, a foreign one, `null` or two of them do not, on any path. */
+  const char *h_lo[] = {"Host: localhost", "Origin: http://localhost:4000", "Authorization: Bearer 0123456789abcdef"};
+  CHECK(ui1_guard("GET", "/ui/api/config", "", h_lo, 3U, &st) == NULL);
+  static const char *const k_bad_origin[] = {"Origin: https://evil.example", "Origin: null"};
+  for (size_t i = 0U; i < 2U; i++) {
+    const char *h[] = {"Host: localhost", k_bad_origin[i], "Authorization: Bearer 0123456789abcdef"};
+    const char *m = ui1_guard("GET", "/ui/", "", h, 3U, &st);
+    CHECK(m != NULL && strcmp(m, "FORBIDDEN_ORIGIN") == 0 && st == 403U);
+  }
+  const char *h_two_origins[] = {"Host: localhost", "Origin: http://localhost", "Origin: http://localhost"};
+  CHECK(ui1_guard("GET", "/ui/", "", h_two_origins, 3U, &st) != NULL && st == 403U);
+  /* The Origin is judged before the Host (reference order). */
+  const char *h_both_bad[] = {"Host: evil.example", "Origin: https://evil.example"};
+  CHECK(strcmp(ui1_guard("GET", "/ui/", "", h_both_bad, 2U, &st), "FORBIDDEN_ORIGIN") == 0);
+  /* OPTIONS: refused before anything else. */
+  CHECK(strcmp(ui1_guard("OPTIONS", "/ui/", "", h_both_bad, 2U, &st), "FORBIDDEN_ORIGIN") == 0 && st == 403U);
+  /* Host: missing, foreign, two of them. */
+  const char *h_none[] = {"Authorization: Bearer 0123456789abcdef"};
+  CHECK(strcmp(ui1_guard("GET", "/ui/", "", h_none, 1U, &st), k_host_long) == 0 && st == 403U);
+  const char *h_foreign[] = {"Host: foo.localhost"};
+  CHECK(strcmp(ui1_guard("GET", "/ui/", "", h_foreign, 1U, &st), k_host_long) == 0 && st == 403U);
+  const char *h_two_hosts[] = {"Host: localhost", "Host: localhost"};
+  CHECK(strcmp(ui1_guard("GET", "/ui/", "", h_two_hosts, 2U, &st), "FORBIDDEN_HOST") == 0 && st == 403U);
+  /* Control characters in the path or the query: 400, after the Host. */
+  static const char k_ctl[] = "INVALID_ARGUMENT : control characters in the request target";
+  CHECK(strcmp(ui1_guard("GET", "/ui/a\x7f", "", h_ok, 1U, &st), k_ctl) == 0 && st == 400U);
+  CHECK(strcmp(ui1_guard("GET", "/ui/", "a=\x1f", h_ok, 1U, &st), k_ctl) == 0 && st == 400U);
+  CHECK(strcmp(ui1_guard("GET", "/ui/a\x01", "", h_foreign, 1U, &st), k_host_long) == 0);
+  /* An empty expected token admits nobody. */
+  femu_http1_req_t *r = &g_ui1_req_parsed;
+  CHECK(ui1_guard("GET", "/ui/api/config", "", h_ok, 2U, &st) == NULL);
+  CHECK(femu_ui_guard(femu_slice_from_cstr(""), r, &st) != NULL && st == 403U);
 }
 
 #define UI1_DOCS "/ui/api/firestore/v1/projects/demo-ui/databases/(default)/documents"

@@ -5,6 +5,7 @@ test_ui_1_root_redirect
 test_ui_1_index_page
 test_ui_1_static_assets
 test_ui_1_guard
+test_ui_1_guard_unit
 test_ui_1_firestore_front
 test_ui_1_auth_front
 test_ui_1_storage_front

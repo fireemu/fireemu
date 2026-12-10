@@ -1297,11 +1297,19 @@ static void watch_tick(femu_server_t *srv, ui_watch_t *w, uint64_t now_ms) {
 
 /* --- The router --- */
 
-/* The browser policy (reference `guard`): NULL admits the request, otherwise the refusal's status and message. */
-static const char *guard(const femu_server_t *srv, const femu_http1_req_t *req, uint16_t *status) {
+const char *femu_ui_guard(femu_slice_t token, const femu_http1_req_t *req, uint16_t *status) {
+  *status = 403U;
+  /* Same-origin pages never preflight; a foreign page gets nothing useful. */
+  if (method_is(req, "OPTIONS")) return "FORBIDDEN_ORIGIN";
+  /* A page on another site, on any path (the port layer refuses these first; this holds without it). */
+  femu_slice_t origin;
+  size_t origins = req_header(req, "origin", &origin);
+  if (origins > 1U || (origins == 1U && !femu_origin_is_loopback(origin))) return "FORBIDDEN_ORIGIN";
   femu_slice_t host = femu_slice_from_bytes(NULL, 0U);
-  if (req_header(req, "host", &host) != 1U || !femu_ui_host_is_local(host)) {
-    *status = 403U;
+  size_t hosts = req_header(req, "host", &host);
+  if (hosts > 1U) return "FORBIDDEN_HOST";
+  /* A request without a Host is not one a browser on this machine sent to this port. */
+  if (hosts == 0U || !femu_ui_host_is_local(host)) {
     return "FORBIDDEN_HOST : the UI answers only to localhost / 127.0.0.1 / [::1]";
   }
   if (femu_ui_has_control_chars(req->path_raw) || femu_ui_has_control_chars(req->query_raw)) {
@@ -1309,13 +1317,8 @@ static const char *guard(const femu_server_t *srv, const femu_http1_req_t *req, 
     return "INVALID_ARGUMENT : control characters in the request target";
   }
   if (!starts_with(req->path_raw, "/ui/api/") && !femu_slice_eq(req->path_raw, femu_slice_from_cstr("/ui/api"))) {
+    *status = 0U;
     return NULL;
-  }
-  femu_slice_t origin;
-  size_t origins = req_header(req, "origin", &origin);
-  if (origins > 1U || (origins == 1U && !femu_origin_is_loopback(origin))) {
-    *status = 403U;
-    return "FORBIDDEN_ORIGIN";
   }
   /* Every API request presents the token in the header, with or without an `Origin`: browsers omit `Origin` on
    * navigations and sub-resource loads. A query parameter is never read (it would land in histories and logs). */
@@ -1327,17 +1330,15 @@ static const char *guard(const femu_server_t *srv, const femu_http1_req_t *req, 
     while (presented.len > 0U && (presented.ptr[presented.len - 1U] == ' ' || presented.ptr[presented.len - 1U] == '\t')) {
       presented.len--;
     }
-    size_t want = strlen(srv->control_token);
-    if (want > 0U && presented.len == want) {
+    /* Compared in time independent of where the first difference is. */
+    if (token.len > 0U && presented.len == token.len) {
       uint8_t diff = 0U;
-      for (size_t i = 0U; i < want; i++) diff |= (uint8_t)(presented.ptr[i] ^ (uint8_t)srv->control_token[i]);
+      for (size_t i = 0U; i < token.len; i++) diff |= (uint8_t)(presented.ptr[i] ^ token.ptr[i]);
       ok = diff == 0U;
     }
   }
-  if (!ok) {
-    *status = 403U;
-    return "CONTROL_TOKEN_REQUIRED : requests to the UI API need Authorization: Bearer <control token>";
-  }
+  if (!ok) return "CONTROL_TOKEN_REQUIRED : requests to the UI API need Authorization: Bearer <control token>";
+  *status = 0U;
   return NULL;
 }
 
@@ -1395,12 +1396,8 @@ static femu_product_verdict_t ui_on_request(femu_server_t *srv, void *vctx, femu
                                             const femu_http1_req_t *req) {
   ui_ctx_t *ctx = (ui_ctx_t *)vctx;
   if (ctx == NULL) return answered_error(srv, conn, req, 500U, "INTERNAL");
-  if (method_is(req, "OPTIONS")) {
-    /* Same-origin pages never preflight; a foreign page gets nothing useful. */
-    return answered_error(srv, conn, req, 403U, "FORBIDDEN_ORIGIN");
-  }
   uint16_t status = 0U;
-  const char *refusal = guard(srv, req, &status);
+  const char *refusal = femu_ui_guard(femu_slice_from_cstr(srv->control_token), req, &status);
   if (refusal != NULL) return answered_error(srv, conn, req, status, refusal);
   femu_slice_t path = req->path_raw;
   bool get_or_head = method_is(req, "GET") || method_is(req, "HEAD");

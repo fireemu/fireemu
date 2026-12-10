@@ -191,5 +191,8 @@ for fn in proof_functions_outbox_stage_add_first proof_functions_outbox_stage_ad
   harness verification/cbmc/verify_functions.c "$fn" 0 "$TWO_PHASE_CPP" "$TWO_PHASE_ARGS"
 done
 
+# The Emulator UI's static-file path rules (native/ui).
+harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

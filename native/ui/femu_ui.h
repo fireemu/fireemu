@@ -71,5 +71,10 @@ bool femu_ui_host_is_local(femu_slice_t host);
  * decoded path is split on `/`, is `.` or `..`. A forwarded path therefore cannot climb out of the prefix it was
  * admitted under (`firestore/v1/../../emulator/...`, `%2e%2e`). */
 bool femu_ui_forward_path_ok(femu_slice_t path);
+/* The browser policy in the reference's order (`server.rs` `respond` 72-91, then `guard`): a preflight, a foreign or
+ * repeated `Origin`, a repeated `Host`, a missing or non-loopback `Host`, control characters in the target, then for
+ * `/ui/api` a `Authorization: Bearer` equal to `token` (an empty `token` admits nobody). NULL admits the request;
+ * otherwise the refusal's message, with its status in `*status`. */
+const char *femu_ui_guard(femu_slice_t token, const femu_http1_req_t *req, uint16_t *status);
 
 #endif
