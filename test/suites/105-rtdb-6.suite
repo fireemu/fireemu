@@ -1,0 +1,10 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_rtdb_6_reference_trace
+test_rtdb_6_patch_trace
+test_rtdb_6_write_order
+test_rtdb_6_atomicity
+test_rtdb_6_access
+test_rtdb_6_namespaces
+test_rtdb_6_input_limits
+test_rtdb_6_out_of_memory

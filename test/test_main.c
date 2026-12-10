@@ -25264,6 +25264,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_infra_s3.inc"
 #include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
+#include "test_rtdb_6.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
@@ -25444,6 +25445,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_INFRA_S3(X) \
   FEMU_TEST_SUITES_RTDB_4(X) \
   FEMU_TEST_SUITES_RTDB_5(X) \
+  FEMU_TEST_SUITES_RTDB_6(X) \
   FEMU_TEST_SUITES_WIRING_1(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \

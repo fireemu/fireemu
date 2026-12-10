@@ -105,6 +105,7 @@ RTDB_SRCS += native/rtdb/femu_rtdb_hash.c
 RTDB_SRCS += native/rtdb/femu_rtdb_query.c
 RTDB_SRCS += native/rtdb/femu_rtdb_json.c
 RTDB_SRCS += native/rtdb/femu_rtdb_body.c
+RTDB_SRCS += native/rtdb/femu_rtdb_update.c
 RTDB_SRCS += native/rtdb/femu_rtdb_namespace.c
 RTDB_SRCS += native/rtdb/femu_rtdb_request.c
 RTDB_SRCS += native/rtdb/femu_rtdb_rest.c
