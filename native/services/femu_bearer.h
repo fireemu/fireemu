@@ -24,9 +24,9 @@ typedef enum {
   FEMU_BEARER_EXPIRED,
   FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project or tenant */
   FEMU_BEARER_USER_DISABLED,
-  FEMU_BEARER_SESSION_EPOCH, /* the token names another session epoch (before a reset or a restore), or none */
   FEMU_BEARER_TENANT_PROJECT, /* Cloud Storage: a tenant's token whose audience is another project */
-  FEMU_BEARER_NO_STORE        /* Cloud Storage: the bucket's project has no Auth store here (`actual` names it) */
+  FEMU_BEARER_NO_STORE,       /* Cloud Storage: the bucket's project has no Auth store here (`actual` names it) */
+  FEMU_BEARER_SESSION_EPOCH   /* not the current lifecycle epoch of a named session (`WrongSessionEpoch`) */
 } femu_bearer_verdict_t;
 
 /* What the request's surface expects of the claims. */
@@ -68,8 +68,10 @@ femu_bearer_verdict_t femu_bearer_decode_unsigned(femu_slice_t token, femu_arena
 bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena);
 
 /* The claims of a decoded token (`validate_token_claims`): issuer, audience, tenant
- * (`femu_auth_view_tenant_claim_admitted`, which also judges a tenant's session epoch), the project's session epoch
- * for a token of no tenant, expiry, issue and sign-in times, subject. */
+ * (`femu_auth_view_tenant_claim_admitted`), a named session's lifecycle epoch (`femu_session_epoch_admits`; the
+ * daemon's project has none, store.rs 7009-7021), expiry, issue and sign-in times, subject. The tenant and the
+ * account are read from `svc->auth_store`, which must be the store of `policy->project`
+ * (`femu_session_store_enter`). */
 femu_bearer_verdict_t femu_bearer_check_claims(const femu_services_t *svc,
                                                const femu_bearer_policy_t *policy,
                                                femu_arena_t *arena,
@@ -86,11 +88,12 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
  * before the claims are read): a token that names a tenant (any string, the empty one included) must name one that
  * exists now, or it is `FEMU_BEARER_TENANT` (`unknown tenant`); a deleted tenant's token is refused here, where
  * Firestore still honours it. With `foreign_audience` (the emulator profile only; strict answered 403 before) a
- * tenant's token is `FEMU_BEARER_TENANT_PROJECT`. Without `own_project` the bucket belongs to another session's
- * project, whose tenants this build does not keep: every tenant is unknown there. */
+ * tenant's token is `FEMU_BEARER_TENANT_PROJECT`. The tenants are read from `svc->auth_store`, which must be the
+ * store of the bucket's project (`femu_session_store_enter`). Without `owner_has_store` the bucket's project is
+ * neither the daemon's nor a named session's (`store_for` finds none): every tenant is unknown there. */
 femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
                                                        bool foreign_audience,
-                                                       bool own_project,
+                                                       bool owner_has_store,
                                                        femu_arena_t *arena,
                                                        femu_bearer_result_t *io);
 
@@ -100,12 +103,13 @@ femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *sv
  * token). */
 femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io);
 
-/* Whether an unsigned strict session refuses `claims` for their tenant or their session epoch (jwt.rs
- * `validate_token_claims`, `WrongTenant` and `WrongSessionEpoch`): a project token must carry the epoch the session
- * is in, which a reset and a restore replace; a tenant's token must name a tenant that exists or was deleted in this
- * run, and that tenant's epoch. Always `false` for the emulator profile and for a session that signs (its key is
- * retired instead). */
-bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
+/* Whether an unsigned strict session refuses `claims` of a token for `project` (jwt.rs `validate_token_claims`): a
+ * tenant's token must name a tenant that exists or was deleted in this run (`WrongTenant`, read from
+ * `svc->auth_store`, the store of `project`), and a named session's token its current epoch (`WrongSessionEpoch`;
+ * the daemon's project has none). Always `false` for the emulator profile and for a session that signs (its tokens
+ * are verified in full instead). */
+bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, femu_slice_t project, const femu_json_val_t *claims,
+                                         femu_arena_t *arena);
 
 /* The reference's text for a refusal (`JwtError`'s `Display`), in the arena; a value the token carried is quoted only
  * when it is plain printable ASCII, and a refusal without one is `malformed token`. Never contains the token. */

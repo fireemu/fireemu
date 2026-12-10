@@ -1,0 +1,11 @@
+# What an ID token issued before a reset or a restore answers afterwards (lookup, Firestore, Cloud Storage), as the
+# differential probe tools/conformance/epoch-probe asks the reference daemon and this build. The project's store has
+# no lifecycle epoch and the session key is process state (reference store.rs 7009-7021, 6403-6405); a named session's
+# project has one (store.rs 7186, 7238), which this build does not have (no named sessions).
+# test_strict_auth_6_probe_pict runs the default and default_tenant rows and counts the session rows; the probe runs
+# them all. The seed rows are the default project and a registered (named-session) project, signed, after a reset.
+Profile: strict, emulator
+Signing: signed, unsigned
+Scope: default, default_tenant, session, session_tenant
+Op: reset, restore
+Account: recreate, gone

@@ -1058,16 +1058,16 @@ static void ps7_pb_bytes(uint8_t *out, size_t *n, uint8_t tag, const char *value
  * the message, ending the stream. */
 static void ps7_grpc_send(femu_server_t *srv, int fd, uint32_t sid, const char *path, const char *auth,
                           const uint8_t *msg, size_t len) {
-  static uint8_t out[4096];
+  static uint8_t out[16384];
   /* HEADERS: POST, http, :path, content-type and authorization (literal, indexed names), long values allowed. */
-  uint8_t hb[2048];
+  static uint8_t hb[12288];
   size_t hn = 0U;
   hb[hn++] = 0x83U;
   hb[hn++] = 0x86U;
   hn += ms_hp_lit(hb + hn, 4U, (const uint8_t *)path, strlen(path));
   hn += ms_hp_lit(hb + hn, 31U, (const uint8_t *)"application/grpc", 16U);
   if (auth != NULL) {
-    CHECK(strlen(auth) < 1100U);
+    CHECK(strlen(auth) < 9000U);
     hn += ms_hp_lit(hb + hn, 23U, (const uint8_t *)auth, strlen(auth));
   }
   femu_h2_write_frame_header(out, (uint32_t)hn, FEMU_H2_FRAME_HEADERS,
@@ -1226,8 +1226,9 @@ static size_t ps7_pull_msg(uint8_t *out, uint8_t max) {
 /* The timing of waiting gRPC Pulls at their bounds (lib.rs `pull_unary`): a message published while a Pull waits is
  * delivered by the poll 25 ms after the last one, not at 24 ms; two Pulls reaching their 20 s deadline on the same
  * tick both end on that tick, and not at 19 999 ms. The credential at its bounds: a one-byte `authorization` is a
- * (wrong) credential, not a missing one; the server keeps up to 1023 bytes of it (that one is checked and refused as
- * wrong) and refuses 1024 with INVALID_ARGUMENT "Header too long" (femu_server.c; the reference reads any length). */
+ * (wrong) credential, not a missing one; the server keeps up to 8191 bytes of it (`auth_hdr[8192]` holds a
+ * terminator; that one is checked and refused as wrong) and refuses 8192 with INVALID_ARGUMENT "Header too long"
+ * (femu_server.c; the reference reads any length). */
 static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   g_ps7_now = 5000U;
   femu_product_port_set_clock(ps7_clock);
@@ -1307,15 +1308,15 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   ps7_grpc_send(&srv, fd, 15U, "/google.pubsub.v1.Publisher/GetTopic", "x", msg, n);
   fws_pump(&srv, fd, &rx, 15U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 15U, &status, &count, NULL) && status == 16);
-  static char long_auth[1100];
+  static char long_auth[8200];
   memcpy(long_auth, "Bearer ", 7U);
-  memset(long_auth + 7, 'a', 1016U);
-  long_auth[1023] = '\0';
+  memset(long_auth + 7, 'a', 8184U);
+  long_auth[8191] = '\0';
   ps7_grpc_send(&srv, fd, 17U, "/google.pubsub.v1.Subscriber/Pull", long_auth, pull, pull_len);
   fws_pump(&srv, fd, &rx, 17U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 17U, &status, &count, NULL) && status == 16);
-  long_auth[1023] = 'a';
-  long_auth[1024] = '\0';
+  long_auth[8191] = 'a';
+  long_auth[8192] = '\0';
   ps7_grpc_send(&srv, fd, 19U, "/google.pubsub.v1.Subscriber/Pull", long_auth, pull, pull_len);
   fws_pump(&srv, fd, &rx, 19U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 19U, &status, &count, NULL) && status == 3);

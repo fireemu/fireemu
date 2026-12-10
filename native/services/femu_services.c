@@ -9,6 +9,7 @@
 #include "femu_fs_index.h"
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
+#include "femu_session_scope.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -546,14 +547,25 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   /* As for a reset: a restore neither rewinds the tenant sequence nor forgets a deletion. The store that replaces
    * the project's is built first, history included, so a restore that cannot write it changes nothing. */
   bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
-  femu_cow_btree_t auth_next;
+  femu_cow_btree_t auth_next, storage_next;
   if (!femu_auth_tenant_stage_replacement(svc, &name, &auth_next)) return FEMU_STORE_ERR_OOM;
+  /* The named sessions of the control API keep what they own now (`Scope::AllExcept`), staged with the rest. */
+  if (!femu_session_scope_stage_tree(&svc->storage_store, &name, &storage_next)) {
+    femu_btree_destroy(&auth_next);
+    return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
+  }
+  /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */
+  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
+    femu_btree_destroy(&auth_next);
+    femu_btree_destroy(&storage_next);
+    return FEMU_STORE_ERR_OOM;
+  }
   (void)femu_btree_restore(&svc->auth_store, name);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
-  svc->auth_session_epoch++; /* ID tokens issued before a restore stop verifying (store.rs `restore_into`) */
-  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
-  femu_auth_retire_session_key(svc);
+  /* The session key is process state and stays (store.rs `restore_into` 6403-6405); the project's store has no
+   * lifecycle epoch to move on (store.rs 7009-7021, 6413 maps `None` to `None`). */
   (void)femu_btree_restore(&svc->storage_store, name);
+  femu_btree_adopt_fork(&svc->storage_store, &storage_next);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
   if (svc->next_oob_seq < svc->snap_oob_seq[slot]) {
@@ -599,8 +611,16 @@ bool femu_services_reset_all(femu_services_t *svc) {
    * The store that replaces the project's is built first, history included: a reset that cannot write it changes
    * nothing and says so. */
   bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
-  femu_cow_btree_t auth_next;
+  femu_cow_btree_t auth_next, storage_next;
   if (!femu_auth_tenant_stage_replacement(svc, NULL, &auth_next)) return false;
+  /* The named sessions of the control API keep what they own (`Scope::AllExcept`), staged with the rest. */
+  femu_btree_init(&storage_next);
+  /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */
+  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
+    femu_btree_destroy(&auth_next);
+    femu_btree_destroy(&storage_next);
+    return false;
+  }
   /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
   femu_fs_admin_reset(svc->fs_admin);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -621,10 +641,9 @@ bool femu_services_reset_all(femu_services_t *svc) {
   }
   (void)femu_btree_reset_state(&svc->auth_store);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
-  svc->auth_session_epoch++; /* ID tokens issued before a reset stop verifying (store.rs `clear`) */
-  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
-  femu_auth_retire_session_key(svc);
+  /* The session key stays, and the project's store has no lifecycle epoch to move on (store.rs `clear` 2246-2248). */
   (void)femu_btree_reset_state(&svc->storage_store);
+  femu_btree_adopt_fork(&svc->storage_store, &storage_next);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;
   svc->next_storage_gen = 1ULL;
@@ -6061,7 +6080,16 @@ static bool auth_session_token_caller(const femu_services_t *svc,
   femu_bearer_policy_t policy = {audience, femu_services_i128_to_ts(now).seconds, expiry_leeway_secs,
                                  svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED};
   femu_bearer_result_t verified;
+  /* The token is judged against the store of the project it is for (`store_for`): a named session's own. The store
+   * is swapped in for the verification only and put back before returning. */
+  femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
+  femu_session_store_scope_t store;
+  if (!femu_session_store_enter(scoped, audience, arena, &store)) {
+    *out_verdict = FEMU_BEARER_MALFORMED;
+    return false;
+  }
   *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, &verified);
+  femu_session_store_leave(scoped, &store);
   if (*out_verdict != FEMU_BEARER_OK) return false;
   if (auth_from_session_claims(&verified.claims, arena, out_auth)) return true;
   *out_verdict = FEMU_BEARER_MALFORMED;
@@ -6219,10 +6247,15 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at = 0, issued_at = 0, auth_time = 0;
   bool expired = false;
-  /* A project token of an earlier session epoch (before a reset or a restore) is not this session's
-   * (`WrongSessionEpoch`, judged before the expiry), and a tenant's token must name a tenant the project made (one
-   * that exists, or was deleted in this run) and that tenant's epoch (`WrongTenant`). */
-  if (verified && femu_bearer_unsigned_claims_refused(svc, claims, arena)) verified = false;
+  /* A tenant's token must name a tenant the project made (one that exists, or that left in this run), and a named
+   * session's token its current epoch, judged before the expiry (`WrongTenant`, `WrongSessionEpoch`) against the
+   * project's own store (`store_for`). */
+  if (verified) {
+    femu_session_store_scope_t store;
+    if (!femu_session_store_enter(svc, project, arena, &store)) return false;
+    if (femu_bearer_unsigned_claims_refused(svc, project, claims, arena)) verified = false;
+    femu_session_store_leave(svc, &store);
+  }
   if (verified) {
     if (!fs_claim_i64(claims, "exp", &exp_at)) {
       verified = false;
@@ -11929,12 +11962,12 @@ static femu_svc_err_t fs_admin_refusal(femu_services_t *svc, femu_slice_t proj, 
 
 /* Whether a data-plane request may reach the database `db` of project `proj` (reference `local.rs` `open_database`
  * and `admin_refusal`): with `projects.unknownProjects` `refuse` under the strict profile only the daemon's project
- * exists (`Permission denied on resource project {p}.`); then the Admin catalog's refusals (`fs_admin_refusal`);
- * without implicit database creation (strict) a database nothing created is production's NOT_FOUND; an id that cannot
- * be a database names none under either profile. */
+ * and the projects of its named sessions exist (`Permission denied on resource project {p}.`); then the Admin
+ * catalog's refusals (`fs_admin_refusal`); without implicit database creation (strict) a database nothing created is
+ * production's NOT_FOUND; an id that cannot be a database names none under either profile. */
 static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena) {
   if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.refuse_unknown_projects && svc->project_id.len > 0U &&
-      !femu_slice_eq(proj, svc->project_id)) {
+      !femu_slice_eq(proj, svc->project_id) && !femu_session_is_named(svc, proj)) {
     return fs_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED,
                    fs_fmt(arena, "Permission denied on resource project %.*s.", (int)proj.len, (const char *)proj.ptr));
   }

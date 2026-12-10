@@ -104,7 +104,9 @@ typedef struct {
   size_t path_len;
   char content_type[128];
   size_t content_type_len;
-  char auth_hdr[1024];
+  /* gRPC's default metadata size (8 KiB): an RS256 session token with its `fireemu_session_epoch` claim is longer
+   * than 1 KiB, and production takes it (conformance R18 `auth-fs-cross/foreign-project`). */
+  char auth_hdr[8192];
   size_t auth_hdr_len;
 
   uint8_t *hdr_buf;

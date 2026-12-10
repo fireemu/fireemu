@@ -28,7 +28,7 @@ lookup	other_account	signed
 cookie	other_account	unsigned
 cookie	audience	unsigned
 cookie	unsigned_copy	signed
-callable	no_epoch	unsigned
+callable	epoch_claim	unsigned
 lookup	early	unsigned
 lookup	cut	unsigned
 delete	audience	unsigned
@@ -50,7 +50,7 @@ cookie	cut	signed
 cookie	reset	signed
 callable	cut	unsigned
 lookup	restored	unsigned
-cookie	no_epoch	unsigned
+cookie	epoch_claim	unsigned
 cookie	tenant	signed
 delete	tenant	signed
 update	deleted	unsigned
@@ -59,7 +59,7 @@ update	restored	unsigned
 delete	issuer	unsigned
 callable	audience	unsigned
 update	cut	unsigned
-lookup	no_epoch	unsigned
+lookup	epoch_claim	unsigned
 lookup	issuer	unsigned
 callable	restored	unsigned
 callable	other_account	signed
@@ -71,11 +71,11 @@ delete	early	signed
 callable	tenant	unsigned
 cookie	expired	signed
 delete	disabled	unsigned
-delete	no_epoch	unsigned
+delete	epoch_claim	unsigned
 cookie	disabled	unsigned
 lookup	deleted	unsigned
 cookie	issuer	unsigned
 lookup	audience	unsigned
 cookie	restored	signed
-update	no_epoch	unsigned
+update	epoch_claim	unsigned
 update	unsigned_copy	signed

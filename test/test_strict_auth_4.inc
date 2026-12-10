@@ -159,113 +159,95 @@ static void sa4_admin_create(sac_env_t *e, const char *tenant, const char *uid, 
   CHECK(sac_owner_post(e, tenant != NULL ? sat_path(e, kSa3Project, tenant, "accounts") : "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", body) == 200U);
 }
 
-/* A strict ID token names the session epoch it was issued in (jwt.rs `validate_token_claims`, `WrongSessionEpoch`;
-   store.rs `clear` and `restore_into` start another): after a reset or a restore it is refused although its account
-   is there again, by Identity Toolkit, by the callable verifier and for Firestore's tenant check. The epochs of the
-   project, of a tenant and of another tenant differ. The emulator profile's tokens carry no epoch. */
+/* The project's store has no lifecycle epoch in the reference daemon (store.rs 7009-7021 gives the default project
+   none; a tenant has one only when its parent does, 8285-8311), so a token names none (claims.rs 348, 411 write the
+   claim only for `Some`), and `validate_token_claims` (jwt.rs 1418-1430) compares only `Some(expected)`: a token that
+   carries the claim anyway is judged by its other claims. A reset or a restore therefore does not refuse a token of
+   before by itself: its account decides (`verify_id_token_account`, jwt.rs 1220-1264), as the reference answered
+   (`fireemu exec` probe of 2026-12-10, tools/conformance/epoch-probe). What stays refused: another project's
+   audience, a tenant this project never made, a disabled or deleted account, and a tenant's token in another
+   tenant's scope. */
 static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch(void) {
-  sac_env_t e;
-  sat_open(&e, SAC_STRICT);
-  const char *a = sat_create(&e, kSa4Tenant);
-  const char *b = sat_create(&e, kSa4Tenant);
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *tok = sa2_member(&e, "idToken");
-  const char *a_tok = sa3_victim(&e, a, "victim", "v@example.com", NULL);
-  const char *b_tok = sa3_victim(&e, b, "victim", "v@example.com", NULL);
-  const char *epoch = sa4_token_epoch(&e, tok);
-  const char *a_epoch = sa4_token_epoch(&e, a_tok);
-  const char *b_epoch = sa4_token_epoch(&e, b_tok);
-  CHECK(epoch != NULL && a_epoch != NULL && b_epoch != NULL);
-  CHECK(strlen(epoch) == 64U && strspn(epoch, "0123456789abcdef") == 64U);
-  CHECK(strcmp(epoch, a_epoch) != 0 && strcmp(epoch, b_epoch) != 0 && strcmp(a_epoch, b_epoch) != 0);
-  /* The same session issues the same epoch again. */
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  CHECK(strcmp(sa4_token_epoch(&e, sa2_member(&e, "idToken")), epoch) == 0);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U && sa4_callable(&e, tok));
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)) == 200U && sa4_admitted(&e, a_tok));
+  static const char kZeroEpoch[] = "0000000000000000000000000000000000000000000000000000000000000000";
+  for (int emulator = 0; emulator < 2; emulator++) {
+    sac_env_t e;
+    sat_open(&e, emulator ? SAC_EMULATOR : SAC_STRICT);
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *b = sat_create(&e, kSa4Tenant);
+    sa4_admin_create(&e, NULL, "victim", "v@example.com");
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+    const char *tok = sa2_member(&e, "idToken");
+    const char *a_tok = sa3_victim(&e, a, "only-a", "a@example.com", NULL);
+    (void)sa3_victim(&e, b, "only-b", "b@example.com", NULL);
+    CHECK(sa4_token_epoch(&e, tok) == NULL && sa4_token_epoch(&e, a_tok) == NULL);
+    CHECK(strstr(sa2_jwt(&e.arena, tok).claims, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, a_tok).claims, "fireemu") == NULL);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U && sa4_callable(&e, tok));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)) == 200U && sa4_admitted(&e, a_tok));
 
-  /* A token without the epoch, with another tenant's, or with one that differs in its last or first digit. */
-  char changed[65];
-  const char *forged[4];
-  forged[0] = sa4_retoken(&e, tok, ",\"fireemu_session_epoch\":\"", ",\"other\":\"");
-  forged[1] = sa4_retoken(&e, tok, epoch, a_epoch);
-  memcpy(changed, epoch, 65U);
-  changed[63] = changed[63] == '0' ? '1' : '0';
-  forged[2] = sa4_retoken(&e, tok, epoch, changed);
-  memcpy(changed, epoch, 65U);
-  changed[0] = changed[0] == '0' ? '1' : '0';
-  forged[3] = sa4_retoken(&e, tok, epoch, changed);
-  for (size_t i = 0U; i < 4U; i++) {
-    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, forged[i], NULL)), "INVALID_ID_TOKEN"));
-    CHECK(!sa4_callable(&e, forged[i]));
+    /* A claim named like an epoch, of any value or kind, is not read. */
+    static const char *const k_claims[] = {"\"fireemu_session_epoch\":\"%s\",\"sign_in_provider\":", "\"fireemu_session_epoch\":7,\"sign_in_provider\":%s"};
+    for (size_t i = 0U; i < sizeof(k_claims) / sizeof(k_claims[0]); i++) {
+      char with[160];
+      snprintf(with, sizeof(with), k_claims[i], i == 0U ? kZeroEpoch : "");
+      const char *named = sa4_retoken(&e, tok, "\"sign_in_provider\":", with);
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, named, NULL)) == 200U && sa4_callable(&e, named));
+      const char *a_named = sa4_retoken(&e, a_tok, "\"sign_in_provider\":", with);
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_named, NULL)) == 200U && sa4_admitted(&e, a_named));
+    }
+    /* Refusals the epoch never carried, before and after a reset or a restore: another project's audience, a tenant
+       never made, a tenant's account named in another tenant's scope. */
+    const char *other_aud = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, other_aud, NULL)) == 400U && !sac_has(&e, "localId"));
+    CHECK(!sa4_callable(&e, other_aud));
+    char tenant_claim[128], ghost_claim[128], b_claim[128];
+    snprintf(tenant_claim, sizeof(tenant_claim), "\"tenant\":\"%s\"", a);
+    snprintf(ghost_claim, sizeof(ghost_claim), "\"tenant\":\"%s\"", "ghost-tenant-1");
+    snprintf(b_claim, sizeof(b_claim), "\"tenant\":\"%s\"", b);
+    const char *ghost = sa4_retoken(&e, a_tok, tenant_claim, ghost_claim);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, ghost, NULL)) == 400U && !sac_has(&e, "localId") && !sa4_admitted(&e, ghost));
+    const char *crossed = sa4_retoken(&e, a_tok, tenant_claim, b_claim);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, crossed, NULL)) == 400U && !sac_has(&e, "localId"));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, b)) == 400U && !sac_has(&e, "localId"));
+    CHECK(!sa4_callable(&e, a_tok));
+
+    /* A restore: the checkpoint's accounts, so the tokens of before stand. */
+    CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U && sa4_callable(&e, tok));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)) == 200U && sa4_admitted(&e, a_tok));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, other_aud, NULL)) == 400U && !sa4_callable(&e, other_aud));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, ghost, NULL)) == 400U && !sa4_admitted(&e, ghost));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, crossed, NULL)) == 400U);
+
+    /* The account disabled, then deleted: refused, and enabled again it stands. */
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", "{\"localId\":\"victim\",\"disableUser\":true}") == 200U);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 400U && !sac_has(&e, "localId") && !sa4_callable(&e, tok));
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", "{\"localId\":\"victim\",\"disableUser\":false}") == 200U);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U);
+
+    /* A reset: the account is gone, so its token names nobody; made again under the same ID, the token is that
+       account's (the reference answers 200 there too). The tenant is gone: lookup refuses its token, and Firestore
+       reads it against the project (rules.rs 960-1016). */
+    CHECK(femu_services_reset_all(&e.svc));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)), "USER_NOT_FOUND"));
+    CHECK(!sa4_callable(&e, tok));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)) == 400U && !sac_has(&e, "localId"));
+    CHECK(sa4_admitted(&e, a_tok) && !sa4_admitted(&e, ghost));
+    sa4_admin_create(&e, NULL, "victim", "v@example.com");
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U && sa4_callable(&e, tok));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, other_aud, NULL)) == 400U && !sa4_callable(&e, other_aud));
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"victim\"}") == 200U);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)), "USER_NOT_FOUND"));
+    CHECK(!sa4_callable(&e, tok));
+    sac_close(&e);
   }
-  /* The same token re-encoded unchanged is taken (the refusals above are the epoch's, not the re-encoding's). */
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, sa4_retoken(&e, tok, epoch, epoch), NULL)) == 200U);
-  /* An epoch that is no string, or of another length. */
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, sa4_retoken(&e, tok, "\"fireemu_session_epoch\":\"", "\"fireemu_session_epoch\":7,\"x\":\""), NULL)), "INVALID_ID_TOKEN"));
-  snprintf(changed, sizeof(changed), "%.63s", epoch);
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, sa4_retoken(&e, tok, epoch, changed), NULL)), "INVALID_ID_TOKEN"));
-  /* A tenant's token with the project's epoch, or without one, does not stand for Firestore. */
-  CHECK(!sa4_admitted(&e, sa4_retoken(&e, a_tok, a_epoch, epoch)));
-  CHECK(!sa4_admitted(&e, sa4_retoken(&e, a_tok, a_epoch, b_epoch)));
-  CHECK(!sa4_admitted(&e, sa4_retoken(&e, a_tok, ",\"fireemu_session_epoch\":\"", ",\"other\":\"")));
-
-  /* A restore: the account is the checkpoint's, the epoch is not. */
-  CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U);
-  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(!sa4_callable(&e, tok) && !sa4_admitted(&e, a_tok));
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *tok2 = sa2_member(&e, "idToken");
-  const char *epoch2 = sa4_token_epoch(&e, tok2);
-  CHECK(epoch2 != NULL && strcmp(epoch2, epoch) != 0);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok2, NULL)) == 200U && sa4_callable(&e, tok2));
-
-  /* A reset, and the same account made again: neither earlier token is the new account's. */
-  CHECK(femu_services_reset_all(&e.svc));
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok2, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(!sa4_callable(&e, tok) && !sa4_callable(&e, tok2));
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *tok3 = sa2_member(&e, "idToken");
-  CHECK(strcmp(sa4_token_epoch(&e, tok3), epoch) != 0 && strcmp(sa4_token_epoch(&e, tok3), epoch2) != 0);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok3, NULL)) == 200U);
-  char first_epoch[65];
-  snprintf(first_epoch, sizeof(first_epoch), "%s", epoch);
-  sac_close(&e);
-
-  /* Another session's epoch for the same counters differs (it is keyed on the session's secret). */
-  sat_open(&e, SAC_STRICT);
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  CHECK(strlen(first_epoch) == 64U && strcmp(sa4_token_epoch(&e, sa2_member(&e, "idToken")), first_epoch) != 0);
-  sac_close(&e);
-
-  /* The emulator profile: no epoch in the token, and a token made elsewhere without one is taken as before; one that
-     names an epoch must name this session's. */
-  sat_open(&e, SAC_EMULATOR);
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *plain = sa2_member(&e, "idToken");
-  CHECK(sa4_token_epoch(&e, plain) == NULL);
-  CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, plain, NULL)) == 200U);
-  const char *named = sa4_retoken(&e, plain, "\"sign_in_provider\":", "\"fireemu_session_epoch\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"sign_in_provider\":");
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, named, NULL)), "INVALID_ID_TOKEN"));
-  sac_close(&e);
 }
 
 /* S2 of the review: a tenant deleted after a checkpoint comes back with the checkpoint's accounts when the checkpoint
-   is restored (the reference's `restore_tenants_snapshot`, store.rs 8513-8598: "A captured tenant deleted since is
-   published again under a fresh lifecycle epoch"; snapshots.rs 2337, "a tenant deleted later comes back with its
-   users"). The ID tokens it issued before the restore are refused (the fresh epoch); the refresh token the checkpoint
-   held is redeemed again (store.rs 10473, "a same-namespace snapshot intentionally restores its captured refresh
-   credential") and gives an ID token of the new epoch. */
+   is restored (the reference's `restore_tenants_snapshot`, store.rs 8513-8598; snapshots.rs 2337, "a tenant deleted
+   later comes back with its users"). The tenant has no lifecycle epoch, as its project has none (store.rs 8285-8311),
+   so the ID tokens it issued before stand again when their account is there; the refresh token the checkpoint held is
+   redeemed again (store.rs 10473, "a same-namespace snapshot intentionally restores its captured refresh credential"). */
 static FEMU_TEST_NOINLINE void test_strict_auth_4_restore_revives_tenant(void) {
   for (int exact = 0; exact < 2; exact++) {
     sac_env_t e;
@@ -289,18 +271,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_restore_revives_tenant(void) {
     CHECK(sac_owner(&e, "GET", sat_path(&e, kSa4TenantsV2, kept, ""), "", "") == 200U);
     CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, kept, "accounts:lookup"), "{\"localId\":[\"victim\",\"later\"]}") == 200U);
     CHECK(sac_has(&e, "v@example.com") && !sac_has(&e, "later@example.com"));
-    /* Neither ID token from before the restore is taken, with or without the tenant named, nor for Firestore. */
+    /* Both ID tokens of the account the checkpoint held stand again, with or without the tenant named, and for
+       Firestore; the later account's would not, as it is not there. */
     const char *stale[2] = {before_tok, after_tok};
     for (size_t i = 0U; i < 2U; i++) {
-      CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, stale[i], NULL)), "INVALID_ID_TOKEN"));
-      CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, stale[i], kept)), "INVALID_ID_TOKEN"));
-      CHECK(sac_client(&e, "update", sat_token_body(&e, stale[i], NULL)) == 400U);
-      CHECK(!sa4_admitted(&e, stale[i]));
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, stale[i], NULL)) == 200U);
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, stale[i], kept)) == 200U);
+      CHECK(sa4_admitted(&e, stale[i]) && sa4_token_epoch(&e, stale[i]) == NULL);
     }
-    /* The refresh token the checkpoint held renews into the new epoch. */
+    /* The refresh token the checkpoint held renews. */
     CHECK(sa2_token(&e, sa2_refresh_body(&e, held_rt)) == 200U);
     const char *renewed = sa2_member(&e, "id_token");
-    CHECK(strcmp(sa4_token_epoch(&e, renewed), sa4_token_epoch(&e, before_tok)) != 0);
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, renewed, NULL)) == 200U && sa4_admitted(&e, renewed));
     /* Deleted again, it is a deleted tenant again. */
     sa4_delete_tenant(&e, kept);
@@ -319,102 +300,89 @@ static void sa4_kid(sac_env_t *e, const char *tok, char out[17]) {
   out[16] = '\0';
 }
 
-/* A session that signs its tokens (`auth.idTokenSigning: session-rsa`) writes production's claims and nothing more:
-   no `fireemu_session_epoch` (the reference's `exec` sessions omit it too, claims.rs 347; the strict comparisons
-   AUTH-CREDENTIAL and AUTH-TENANT-BLOCKING compare every claim), and its `kid` is the key's (signing.rs `RsaSigner`).
-   What ends with a reset or a restore is the key: the next request draws another, so a token from before either no
-   longer verifies, exactly as under the unsigned strict profile. */
+/* A session that signs its tokens (`auth.idTokenSigning: session-rsa`) writes production's claims and nothing more
+   (claims.rs 348, 411: no `fireemu_session_epoch` for a store without one; AUTH-CREDENTIAL and AUTH-TENANT-BLOCKING
+   compare every claim), and its `kid` is the key's (signing.rs `RsaSigner`). The key is process state: a reset or a
+   restore keeps it and its kid (store.rs `restore_into` 6403-6405; observed by the `fireemu exec` probe), so a token
+   of before still verifies, and its account decides. */
 static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch_signed(void) {
-  sac_env_t e;
-  sat_open(&e, SAC_EXACT);
-  e.svc.profile.id_token_signing_session_rsa = true;
-  const char *a = sat_create(&e, kSa4Tenant);
-  const char *b = sat_create(&e, kSa4Tenant);
-  const char *rt_p = NULL, *rt_a = NULL;
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *tok_p = sa2_member(&e, "idToken");
-  rt_p = sa2_member(&e, "refreshToken");
-  const char *tok_a = sa3_victim(&e, a, "victim", "v@example.com", &rt_a);
-  const char *tok_b = sa3_victim(&e, b, "victim", "v@example.com", NULL);
-  /* Production's claims only, RS256, and the key's 16-digit kid in every scope. */
-  CHECK(strstr(sa2_jwt(&e.arena, tok_p).claims, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_a).claims, "fireemu") == NULL);
-  CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "\"alg\":\"RS256\"") != NULL);
-  CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_p).header, "epoch") == NULL);
-  char kid_p[17], kid_a[17], kid_b[17], kid_next[17];
-  sa4_kid(&e, tok_p, kid_p);
-  sa4_kid(&e, tok_a, kid_a);
-  sa4_kid(&e, tok_b, kid_b);
-  CHECK(strcmp(kid_p, kid_a) == 0 && strcmp(kid_p, kid_b) == 0 && strcmp(kid_p, e.svc.auth_session_kid) == 0);
-  CHECK(strspn(kid_p, "0123456789abcdef") == 16U);
-  /* Another token of the same scope carries the same kid. */
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", a)) == 200U);
-  sa4_kid(&e, sa2_member(&e, "idToken"), kid_next);
-  CHECK(strcmp(kid_next, kid_a) == 0);
-  /* Each is taken in its own scope; the callable verifier takes the project's (never a tenant's). */
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U && !sa4_callable(&e, tok_a));
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_b, b)) == 200U);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, b)) == 400U);
-  /* A changed header no longer verifies (the signature covers it). */
-  {
-    const char *dot = strchr(tok_p, '.');
-    char header[160];
-    snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"%s\"}", kid_a);
-    femu_slice_t b64;
-    CHECK(femu_base64url_encode(femu_slice_from_cstr(header), &e.arena, &b64) == FEMU_CRYPTO_OK);
-    char *swapped = (char *)femu_arena_alloc(&e.arena, b64.len + strlen(dot) + 1U);
-    CHECK(swapped != NULL);
-    memcpy(swapped, b64.ptr, b64.len);
-    memcpy(swapped + b64.len, dot, strlen(dot) + 1U);
-    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, swapped, NULL)), "INVALID_ID_TOKEN"));
+  for (int emulator = 0; emulator < 2; emulator++) {
+    sac_env_t e;
+    sat_open(&e, emulator ? SAC_EMULATOR : SAC_EXACT);
+    e.svc.profile.id_token_signing_session_rsa = true;
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *b = sat_create(&e, kSa4Tenant);
+    const char *rt_p = NULL, *rt_a = NULL;
+    sa4_admin_create(&e, NULL, "victim", "v@example.com");
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+    const char *tok_p = sa2_member(&e, "idToken");
+    rt_p = sa2_member(&e, "refreshToken");
+    const char *tok_a = sa3_victim(&e, a, "victim", "v@example.com", &rt_a);
+    const char *tok_b = sa3_victim(&e, b, "victim", "v@example.com", NULL);
+    /* Production's claims only, RS256, and the key's 16-digit kid in every scope. */
+    CHECK(strstr(sa2_jwt(&e.arena, tok_p).claims, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_a).claims, "fireemu") == NULL);
+    CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "\"alg\":\"RS256\"") != NULL);
+    CHECK(strstr(sa2_jwt(&e.arena, tok_p).header, "fireemu") == NULL && strstr(sa2_jwt(&e.arena, tok_p).header, "epoch") == NULL);
+    char kid_p[17], kid_a[17], kid_b[17], kid_next[17];
+    sa4_kid(&e, tok_p, kid_p);
+    sa4_kid(&e, tok_a, kid_a);
+    sa4_kid(&e, tok_b, kid_b);
+    CHECK(strcmp(kid_p, kid_a) == 0 && strcmp(kid_p, kid_b) == 0 && strcmp(kid_p, e.svc.auth_session_kid) == 0);
+    CHECK(strspn(kid_p, "0123456789abcdef") == 16U);
+    /* Each is taken in its own scope; the callable verifier takes the project's (never a tenant's). */
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U && !sa4_callable(&e, tok_a));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_b, b)) == 200U);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, b)) == 400U && !sac_has(&e, "localId"));
+    /* A changed header no longer verifies (the signature covers it), nor do changed claims, an epoch added among
+       them included: with a signer there is no unsigned path (`mock_fallback`). */
+    {
+      const char *dot = strchr(tok_p, '.');
+      char header[160];
+      snprintf(header, sizeof(header), "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"%s\"}", kid_a);
+      femu_slice_t b64;
+      CHECK(femu_base64url_encode(femu_slice_from_cstr(header), &e.arena, &b64) == FEMU_CRYPTO_OK);
+      char *swapped = (char *)femu_arena_alloc(&e.arena, b64.len + strlen(dot) + 1U);
+      CHECK(swapped != NULL);
+      memcpy(swapped, b64.ptr, b64.len);
+      memcpy(swapped + b64.len, dot, strlen(dot) + 1U);
+      CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, swapped, NULL)), "INVALID_ID_TOKEN"));
+      const char *unsigned_copy = sa4_retoken(&e, tok_p, "\"sign_in_provider\":", "\"fireemu_session_epoch\":\"x\",\"sign_in_provider\":");
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, unsigned_copy, NULL)) == 400U && !sac_has(&e, "localId"));
+      CHECK(!sa4_callable(&e, unsigned_copy));
+    }
+    /* A restore of this very state: the same accounts, the same key, so the tokens of before stand and the refresh
+       tokens the checkpoint held renew under the same kid. */
+    CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, b)) == 400U && !sac_has(&e, "localId"));
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_p)) == 200U);
+    const char *tok_p2 = sa2_member(&e, "id_token");
+    sa4_kid(&e, tok_p2, kid_next);
+    CHECK(strcmp(kid_next, kid_p) == 0);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)) == 200U && sa4_callable(&e, tok_p2));
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_a)) == 200U);
+    const char *tok_a2 = sa2_member(&e, "id_token");
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, a)) == 200U);
+    /* A deleted tenant's token is no token of the project or of another tenant. */
+    sa4_delete_tenant(&e, a);
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, NULL)) == 400U && !sac_has(&e, "localId"));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, b)) == 400U && !sac_has(&e, "localId"));
+    /* A reset keeps the key: the account gone, the token names nobody; made again, the token is that account's. */
+    CHECK(femu_services_reset_all(&e.svc));
+    CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)), "USER_NOT_FOUND"));
+    CHECK(!sa4_callable(&e, tok_p2));
+    sa4_admin_create(&e, NULL, "victim", "v@example.com");
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)) == 200U && sa4_callable(&e, tok_p2));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
+    sa4_kid(&e, sa2_member(&e, "idToken"), kid_next);
+    CHECK(strcmp(kid_next, kid_p) == 0);
+    sac_close(&e);
   }
-  /* A restore of this very state: the accounts are the same, the tokens from before it are refused, the refresh
-     tokens the checkpoint held renew, and the new tokens carry another kid. */
-  CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U);
-  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 400U && !sac_has(&e, "localId"));
-  CHECK(!sa4_callable(&e, tok_p) && !sa4_callable(&e, tok_a));
-  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_p)) == 200U);
-  const char *tok_p2 = sa2_member(&e, "id_token");
-  sa4_kid(&e, tok_p2, kid_next);
-  CHECK(strcmp(kid_next, kid_p) != 0 && strcmp(kid_next, e.svc.auth_session_kid) == 0);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)) == 200U && sa4_callable(&e, tok_p2));
-  CHECK(sa2_token(&e, sa2_refresh_body(&e, rt_a)) == 200U);
-  const char *tok_a2 = sa2_member(&e, "id_token");
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, a)) == 200U);
-  /* A deleted tenant's token is no token of the project or of another tenant. */
-  sa4_delete_tenant(&e, a);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, NULL)) == 400U && !sac_has(&e, "localId"));
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a2, b)) == 400U && !sac_has(&e, "localId"));
-  /* A reset, and the same account made again: the earlier token is not the new account's. */
-  CHECK(femu_services_reset_all(&e.svc));
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p2, NULL)), "INVALID_ID_TOKEN"));
-  CHECK(!sa4_callable(&e, tok_p2));
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, sa2_member(&e, "idToken"), NULL)) == 200U);
-  sac_close(&e);
-
-  /* The emulator profile's signing session retires its key at a reset too (daemon.rs 2420, jwt.rs
-     `validate_token_claims` `WrongSessionEpoch`; with a signer `mock_fallback` offers no unsigned path): the next
-     token names another kid, and the token of before is refused. */
-  sat_open(&e, SAC_EMULATOR);
-  e.svc.profile.id_token_signing_session_rsa = true;
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  const char *emulator_before = sa2_member(&e, "idToken");
-  sa4_kid(&e, emulator_before, kid_p);
-  CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
-  CHECK(femu_services_reset_all(&e.svc));
-  sa4_admin_create(&e, NULL, "victim", "v@example.com");
-  CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  sa4_kid(&e, sa2_member(&e, "idToken"), kid_a);
-  CHECK(strcmp(kid_a, kid_p) != 0 && strcmp(kid_a, e.svc.auth_session_kid) == 0);
-  CHECK(sac_client(&e, "lookup", sat_token_body(&e, emulator_before, NULL)) == 400U && !sac_has(&e, "localId"));
-  sac_close(&e);
 }
 
 /* --- S3: The Work of One Request --- */

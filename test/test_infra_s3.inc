@@ -983,8 +983,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/two", auth, "{}", resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  /* A deeper route of a session other than the default one is not served by this build. */
-  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two/reset", auth, NULL, resp, sizeof(resp)), 404U,
+  /* A session other than the default one has its own reset (test_strict_auth_7.inc); its other routes are not served
+     by this build. */
+  s3_ctl(&srv, "POST", "/v1/sessions/two/reset", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"reset\":true,\"scope\":\"project\",\"session\":\"two\"}") != NULL);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two/clock:advance", auth, "{}", resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : femu_cli serves this route for the default session only\"}}"));
   /* A custom verb belongs to the session it names. */
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 404U,

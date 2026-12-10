@@ -1,5 +1,5 @@
 /* Cloud Storage under the strict profile, sixth part: the ID tokens of a tenant as Cloud Storage and Firestore judge
-   them (the tenant must exist, its account must exist and be enabled, and the token must be of the session epoch),
+   them (the tenant must exist, its account must exist and be enabled, and nothing ties it to a session epoch),
    the unsigned tokens of a strict session that does not sign, and the startup's entropy. test/test_main.c includes
    this file after test_wiring_1.inc, whose `w1_*` helpers it uses (with the `sac_*`, `sat_*` and `sa2_*` helpers of
    the Auth files); each suite here is listed in FEMU_TEST_SUITES_STRICT_STORAGE_6 and in
@@ -55,7 +55,7 @@ static void s6_tenant_update(w1_env_t *x, const char *tenant, const char *method
 }
 
 /* A token of `u1` whose claims name `tenant` (NULL: no claim), made outside Auth: signed with the session key while
-   the session signs, and otherwise unsigned, in the shape this build issues but without a session epoch. */
+   the session signs, and otherwise unsigned, in the shape this build issues. */
 static const char *s6_forged(w1_env_t *x, bool signing, const char *tenant) {
   w1_spec_t s = w1_good();
   s.tenant = tenant;
@@ -184,12 +184,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_lifecycle(void) {
   }
 }
 
-/* A reset removes every tenant, and a restore brings back the tenants of the checkpoint under another session epoch
-   (a signing session retires its key instead, in either profile): under strict a tenant's token of before either
-   names nobody afterwards, on Storage or on Firestore, even when the restore brought its tenant and its account back.
-   A signing session's token of before no longer verifies in the emulator profile either. The emulator profile's
-   unsigned token reads no epoch: after a reset the tenant is unknown and its token refused on Storage, and after a
-   restore the token of a tenant that is there again stands, as before. */
+/* A reset removes every tenant, and a restore brings back the tenants of the checkpoint. The project's store has no
+   lifecycle epoch in the reference daemon (store.rs 7009-7021; a tenant has one only when its parent does, 8285-8311)
+   and the session key is process state (6403-6405), so a tenant's token names no epoch and its `kid` stays: after a
+   restore that brought the tenant and its account back the token of before stands on Storage and Firestore in every
+   configuration, as the reference answered (`fireemu exec` probe of 2026-12-10, tools/conformance/epoch-probe). After
+   a reset its tenant is gone: Storage refuses it with 401 (an unknown tenant), and Firestore, which checks the token
+   of a tenant that is not live against the project (rules.rs 960-1016), takes it. */
 static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
   for (int cfg = 0; cfg < 8; cfg++) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
@@ -209,39 +210,25 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
 
     uint16_t st = s6_read(&x, "Firebase", before);
-    const uint16_t refused = 401U;
-    if (!strict && signing) {
-      /* The retired key's token does not verify; the emulator profile's Storage reads it as no user, so the rules
-         refuse it with 403. The reference answers 401: it keeps the signer through a
-         reset and a restore and refuses the token by its session epoch. This build retires the key instead, so the token
-         does not decode and is read as anonymous, hence 403. Carrying the epoch in signed tokens would match the reference
-         (handover). */
-      CHECK(st == 403U && !w1_storage_has(&x, "eyJ"));
-      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 403U);
-    } else if (!strict && restore) {
-      /* The tenant and its account are there again, and the emulator profile's unsigned token is a mock token that
-         reads no epoch. */
-      CHECK(st == 200U);
-    } else {
-      if (st != refused) fprintf(stderr, "s6 reset/restore cfg %d: %u\n", cfg, st);
-      CHECK(st == refused && !w1_storage_has(&x, "eyJ"));
-      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == refused);
-    }
-    CHECK(s6_doc(&x, before) == (strict ? 403U : signing ? 401U : 200U));
-
     if (restore) {
-      /* The restored tenant's account signs in again, and that token stands. */
+      if (st != 200U) fprintf(stderr, "s6 restore cfg %d: %u\n", cfg, st);
+      CHECK(st == 200U);
+      /* The restored tenant's account signs in again, and that token stands too. */
       CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "a@example.com", a)) == 200U);
       const char *after = sa2_member(&x.e, "idToken");
-      CHECK((strcmp(after, before) != 0) == (strict || signing));
       CHECK(s6_read(&x, "Firebase", after) == 200U && s6_doc(&x, after) == 200U);
     } else {
-      /* A tenant made after the reset has another ID, and does not revive the token. */
+      if (st != 401U) fprintf(stderr, "s6 reset cfg %d: %u\n", cfg, st);
+      CHECK(st == 401U && !w1_storage_has(&x, "eyJ"));
+      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 401U);
+      /* A tenant made after the reset has another ID, and does not revive the token on Storage. */
       const char *fresh = w1_tenant(&x, "s6-tenant-a");
       CHECK(strcmp(fresh, a) != 0);
       (void)s6_tenant_account(&x, fresh, "a@example.com");
-      CHECK(s6_read(&x, "Firebase", before) == (!strict && signing ? 403U : refused));
+      CHECK(s6_read(&x, "Firebase", before) == 401U);
     }
+    /* Firestore checks the token of a tenant that is not live against the project (rules.rs 960-1016). */
+    CHECK(s6_doc(&x, before) == 200U);
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
     w1_close(&x);
   }
@@ -256,7 +243,7 @@ static const char *s6_unsigned(w1_env_t *x, const char *header, const char *clai
 #define S6_MOCK_HEADER "{\"alg\":\"none\",\"type\":\"JWT\"}"
 
 /* A strict session that does not sign (`decode_token` without a signer, then every check of
-   `verify_for_project`): the token Auth issued is judged in full (issuer, audience, session epoch, expiry, times,
+   `verify_for_project`): the token Auth issued is judged in full (issuer, audience, expiry, times,
    account), exactly as a signed one is. Only while unsigned ID tokens are allowed (not production-exact) is the SDK's
    mock token taken as well, and only in its exact shape (`is_sdk_mock_token`): an unsigned token of any other shape
    that fails a check is refused, where it used to be taken as a mock token (a token of before a reset or a restore,
@@ -272,12 +259,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
     CHECK(strstr(sa2_jwt(&x.e.arena, issued).header, "\"alg\":\"none\"") != NULL);
     CHECK(s6_read(&x, "Firebase", issued) == 200U && s6_read(&x, "Bearer", issued) == 200U && s6_doc(&x, issued) == 200U);
 
-    /* Made outside the session, in the shape the session issues: no epoch. */
+    /* Made outside the session, in the shape the session issues: an unsigned session has nothing but the claims to
+       judge, and the project's store names no session epoch (store.rs 7009-7021), so it stands as the session's own
+       token does. Its claims are judged one by one below. */
     const char *forged = s6_forged(&x, false, NULL);
-    CHECK(s6_read(&x, "Firebase", forged) == 401U);
-    CHECK(w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match") && !w1_storage_has(&x, "eyJ"));
-    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", forged), "") == 401U);
-    CHECK(s6_doc(&x, forged) == 403U);
+    CHECK(s6_read(&x, "Firebase", forged) == 200U && s6_doc(&x, forged) == 200U);
 
     /* The SDK's mock token: taken while unsigned ID tokens are allowed, for this project and a subject only. */
     char claims[512];
@@ -306,14 +292,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
     CHECK(s6_read(&x, "Bearer", "not-a-token") == 401U);
     CHECK(s6_read(&x, "Firebase", "not-a-token") == 403U); /* Anonymous: the rules deny */
 
-    /* The claims of an issued-shape token with the session's epoch are still judged one by one. The epoch is read
-       from the issued token; nothing prints it. */
-    sa2_jwt_t jwt = sa2_jwt(&x.e.arena, issued);
-    const char *epoch_at = strstr(jwt.claims, "\"fireemu_session_epoch\":\"");
-    CHECK(epoch_at != NULL);
-    char epoch[65];
-    memcpy(epoch, epoch_at + strlen("\"fireemu_session_epoch\":\""), 64U);
-    epoch[64] = '\0';
+    /* The claims of an issued-shape token are judged one by one. */
+    CHECK(strstr(sa2_jwt(&x.e.arena, issued).claims, "fireemu_session_epoch") == NULL);
     typedef struct {
       const char *iss, *aud, *sub;
       int64_t iat, auth_time, exp;
@@ -336,12 +316,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
     for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
       snprintf(claims, sizeof(claims),
                "{\"iss\":\"https://securetoken.google.com/%s\",\"aud\":\"%s\",\"auth_time\":%lld,\"sub\":%s,\"iat\":%lld,"
-               "\"exp\":%lld,\"firebase\":{\"fireemu_session_epoch\":\"%s\"}}",
-               rows[i].iss, rows[i].aud, (long long)rows[i].auth_time, rows[i].sub, (long long)rows[i].iat, (long long)rows[i].exp, epoch);
+               "\"exp\":%lld,\"firebase\":{}}",
+               rows[i].iss, rows[i].aud, (long long)rows[i].auth_time, rows[i].sub, (long long)rows[i].iat, (long long)rows[i].exp);
       uint16_t st = s6_read(&x, "Firebase", s6_unsigned(&x, S6_ISSUED_HEADER, claims));
       if (st != rows[i].want || !w1_storage_has(&x, rows[i].why)) fprintf(stderr, "s6 unsigned row %zu (exact %d): %u\n", i, exact, st);
       CHECK(st == rows[i].want && w1_storage_has(&x, rows[i].why));
-      CHECK(!w1_storage_has(&x, epoch));
+      CHECK(!w1_storage_has(&x, "eyJ"));
     }
 
     /* The account: disabled, then deleted. Firestore does not read it. */
@@ -411,14 +391,6 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_capability_entropy(void) {
   femu_server_destroy(&srv);
 }
 
-/* The `fireemu_session_epoch` member of an issued token's claims (64 hex digits), copied into `out`. */
-static void s6_epoch_of(w1_env_t *x, const char *token, char out[65]) {
-  const char *at = strstr(sa2_jwt(&x->e.arena, token).claims, "\"fireemu_session_epoch\":\"");
-  CHECK(at != NULL);
-  memcpy(out, at + strlen("\"fireemu_session_epoch\":\""), 64U);
-  out[64] = '\0';
-}
-
 /* Claims of `u1` for p1, fresh, with `firebase` as given (NULL: no member). */
 static const char *s6_claims(w1_env_t *x, const char *firebase) {
   char *out = (char *)femu_arena_alloc(&x->e.arena, 1024U);
@@ -441,78 +413,44 @@ static const char *s6_token(w1_env_t *x, bool signing, const char *claims) {
 /* The `firebase` claim's shapes. A token names a tenant only with a string `firebase.tenant` (reference: Storage
    `principal_or_message` and Firestore `rules.rs` read it with `as_str`, and `validate_token_claims` compares
    `as_str` with the store's tenant): a `firebase` that is missing, not an object, or an object whose `tenant` is no
-   string, is a project token, judged against the project's accounts and session epoch. A string names that tenant,
-   the empty one included (no tenant on Storage). Under an unsigned strict session the project's epoch, or the named
-   tenant's, must be the one the token carries. */
+   string, is a project token, judged against the project's accounts. A string names that tenant, the empty one
+   included (no tenant on Storage). A `fireemu_session_epoch` claim is not read: the project's store, and so each of
+   its tenants, has no lifecycle epoch (store.rs 7009-7021; `validate_token_claims` 1418-1430 compares only
+   `Some(expected)`). A tenant this project never made stays refused, with or without the claim. */
 static FEMU_TEST_NOINLINE void test_strict_storage6_firebase_claim_shapes(void) {
   static const char *const k_project_shapes[] = {NULL, "\"yes\"", "[]", "7", "null", "{}", "{\"tenant\":7}",
                                                  "{\"tenant\":null}", "{\"tenant\":{}}", "{\"tenant\":true}",
-                                                 "{\"tenant\":[\"a\"]}"};
+                                                 "{\"tenant\":[\"a\"]}",
+                                                 "{\"fireemu_session_epoch\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+                                                 "{\"tenant\":null,\"fireemu_session_epoch\":7}"};
   for (int cfg = 0; cfg < 3; cfg++) {
     bool strict = cfg != 1, signing = cfg != 2;
     w1_env_t x;
     w1_open_with(&x, strict, signing);
     const char *a = w1_tenant(&x, "s6-tenant-a");
     const char *tok_a = s6_tenant_account(&x, a, "a@example.com");
-    char project_epoch[65] = "", tenant_epoch[65] = "";
-    if (!signing) {
-      CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
-      s6_epoch_of(&x, sa2_member(&x.e, "idToken"), project_epoch);
-      s6_epoch_of(&x, tok_a, tenant_epoch);
-      CHECK(strcmp(project_epoch, tenant_epoch) != 0);
-    }
+    CHECK(strstr(sa2_jwt(&x.e.arena, tok_a).claims, "fireemu_session_epoch") == NULL);
     for (size_t i = 0U; i < sizeof(k_project_shapes) / sizeof(k_project_shapes[0]); i++) {
-      const char *shape = k_project_shapes[i];
-      const char *tok = s6_token(&x, signing, s6_claims(&x, shape));
+      const char *tok = s6_token(&x, signing, s6_claims(&x, k_project_shapes[i]));
       uint16_t st = s6_read(&x, "Firebase", tok), doc = s6_doc(&x, tok);
-      if (signing) {
-        if (st != 200U || doc != 200U) fprintf(stderr, "s6 shape %zu cfg %d: storage %u firestore %u\n", i, cfg, st, doc);
-        CHECK(st == 200U && doc == 200U);
-      } else {
-        /* No epoch: not this session's. */
-        CHECK(st == 401U && w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match") && doc == 403U);
-      }
+      if (st != 200U || doc != 200U) fprintf(stderr, "s6 shape %zu cfg %d: storage %u firestore %u\n", i, cfg, st, doc);
+      CHECK(st == 200U && doc == 200U);
     }
-    if (!signing) {
-      /* A tenant claim that is no string, with the project's epoch: a project token of this session. */
-      static const char *const k_with_epoch[] = {"{\"tenant\":7,\"fireemu_session_epoch\":\"%s\"}",
-                                                 "{\"tenant\":null,\"fireemu_session_epoch\":\"%s\"}",
-                                                 "{\"fireemu_session_epoch\":\"%s\"}"};
-      for (size_t i = 0U; i < sizeof(k_with_epoch) / sizeof(k_with_epoch[0]); i++) {
-        char fb[256];
-        snprintf(fb, sizeof(fb), k_with_epoch[i], project_epoch);
-        const char *tok = s6_token(&x, false, s6_claims(&x, fb));
-        CHECK(s6_read(&x, "Firebase", tok) == 200U && s6_doc(&x, tok) == 200U);
-      }
-      /* The project's epoch does not stand for the tenant's, nor the tenant's for the project's; a tenant token
-         without one is not this session's. Its own epoch it is. */
+    /* The tenant's token with any epoch claim, or none, is the tenant's. */
+    static const char *const k_tenant_shapes[] = {"{\"tenant\":\"%s\"}", "{\"tenant\":\"%s\",\"fireemu_session_epoch\":\"x\"}"};
+    for (size_t i = 0U; i < sizeof(k_tenant_shapes) / sizeof(k_tenant_shapes[0]); i++) {
       char fb[256];
-      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\",\"fireemu_session_epoch\":\"%s\"}", a, project_epoch);
-      const char *wrong = s6_token(&x, false, s6_claims(&x, fb));
-      CHECK(s6_read(&x, "Firebase", wrong) == 401U && w1_storage_has(&x, "invalid ID token: ") && !w1_storage_has(&x, project_epoch));
-      CHECK(s6_doc(&x, wrong) == 403U);
-      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\"}", a);
-      const char *missing = s6_token(&x, false, s6_claims(&x, fb));
-      CHECK(s6_read(&x, "Firebase", missing) == 401U && s6_doc(&x, missing) == 403U);
-      snprintf(fb, sizeof(fb), "{\"fireemu_session_epoch\":\"%s\"}", tenant_epoch);
-      const char *crossed = s6_token(&x, false, s6_claims(&x, fb));
-      CHECK(s6_read(&x, "Firebase", crossed) == 401U && s6_doc(&x, crossed) == 403U);
-      snprintf(fb, sizeof(fb), "{\"tenant\":\"%s\",\"fireemu_session_epoch\":\"%s\"}", a, tenant_epoch);
-      const char *right = s6_token(&x, false, s6_claims(&x, fb));
-      CHECK(s6_read(&x, "Firebase", right) == 200U && s6_doc(&x, right) == 200U);
-    } else {
-      /* A signed token carries no epoch; one that does must carry the session's, whatever its tenant claim
-         (`validate_token_claims`: the store's epoch is compared when the token has the claim). The empty tenant is
-         none to Firestore, which then reads the project's epoch. */
-      static const char *const k_bogus[] = {"{\"fireemu_session_epoch\":\"%s\"}", "{\"tenant\":\"\",\"fireemu_session_epoch\":\"%s\"}",
-                                            "{\"tenant\":7,\"fireemu_session_epoch\":\"%s\"}"};
-      for (size_t i = 0U; i < sizeof(k_bogus) / sizeof(k_bogus[0]); i++) {
-        char fb[256];
-        snprintf(fb, sizeof(fb), k_bogus[i], "0000000000000000000000000000000000000000000000000000000000000000");
-        const char *tok = s6_token(&x, true, s6_claims(&x, fb));
-        CHECK(s6_doc(&x, tok) == (strict ? 403U : 401U));
-        CHECK(s6_read(&x, "Firebase", tok) == 401U);
-      }
+      snprintf(fb, sizeof(fb), k_tenant_shapes[i], a);
+      const char *tok = s6_token(&x, signing, s6_claims(&x, fb));
+      CHECK(s6_read(&x, "Firebase", tok) == 200U && s6_doc(&x, tok) == 200U);
+    }
+    /* A tenant never made: refused on both, the claim or not. */
+    static const char *const k_ghost[] = {"{\"tenant\":\"ghost-tenant-1\"}",
+                                          "{\"tenant\":\"ghost-tenant-1\",\"fireemu_session_epoch\":\"x\"}"};
+    for (size_t i = 0U; i < sizeof(k_ghost) / sizeof(k_ghost[0]); i++) {
+      const char *tok = s6_token(&x, signing, s6_claims(&x, k_ghost[i]));
+      CHECK(s6_read(&x, "Firebase", tok) == 401U && w1_storage_has(&x, "invalid ID token: ") && !w1_storage_has(&x, "eyJ"));
+      CHECK(s6_doc(&x, tok) == (strict ? 403U : 401U));
     }
     /* The tenant's own token, as issued, in every configuration. */
     CHECK(s6_read(&x, "Firebase", tok_a) == 200U && s6_doc(&x, tok_a) == 200U);
@@ -579,18 +517,16 @@ static void s6_set_account(w1_env_t *x, const char *tenant, int state) {
 }
 
 /* Every row of verification/pict/tenant-token-state.tsv: an ID token Auth issued to `u1` of the project or of a
-   tenant (for a tenant that is unknown in the current epoch, one made outside Auth), presented after the state the
-   row names was reached. What the reference answers:
+   tenant (for a tenant never made, one made outside Auth), presented after the state the row names was reached. The
+   project's store has no lifecycle epoch and the session key stays (store.rs 7009-7021, 6403-6405), so the state
+   before a reset or a restore does not matter by itself. What the reference answers:
    - Cloud Storage (`principal_or_message`): a tenant's token needs its tenant to exist now; then the emulator
-     profile's unsigned session takes any unsigned token as a mock token (`mock_fallback`); otherwise the token must
-     be of the current epoch and its account, in its own store, active. A refusal is 401.
-   - Firestore (`rules.rs`): the emulator profile's unsigned session takes it as a mock token; otherwise a tenant's
-     token needs a tenant that exists or was deleted in this run, and the current epoch. The account is not read.
-     A refusal is 403 under strict and 401 in the emulator profile.
-   The one row kind this build does not answer as the reference does is the emulator profile's signing session
-   after a reset or a restore: its key is kept there (`femu_auth_retire_session_key`, Auth's file), so a token of
-   before still verifies where the reference's epoch check refuses it. Those rows are checked against what this build
-   does and counted; see the ledger's handover. */
+     profile's unsigned session takes any unsigned token as a mock token (`mock_fallback`); otherwise its account, in
+     its own store, must be active. A refusal is 401.
+   - Firestore (`rules.rs` 960-1016): the emulator profile's unsigned session takes it as a mock token; otherwise a
+     tenant's token that is not live is checked against the project. The account is not read. A refusal is 403
+     under strict and 401 in the emulator profile. A tenant this project never made is the one row kind this build
+     refuses where the reference reads it against the project (kept refused; see the ledger). */
 static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
   static const char *const k_profile[] = {"strict", "emulator"};
   static const char *const k_product[] = {"storage", "firestore"};
@@ -604,7 +540,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
   char line[256];
   char *cols[9];
   CHECK(fgets(line, sizeof(line), fp) != NULL);
-  size_t rows = 0U, admitted = 0U, retired_rows = 0U;
+  size_t rows = 0U, admitted = 0U;
   while (fgets(line, sizeof(line), fp) != NULL) {
     if (line[0] == '\n' || line[0] == '\0') continue;
     CHECK(split_tsv_cols(line, cols, 9U) == 7U);
@@ -647,22 +583,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
     if (storage) {
       if (tenant_scope && tenant_state != 1) admit = false;
       else if (!strict && !signing) admit = true;
-      else admit = epoch == 0 && account == 0;
+      else admit = account == 0;
     } else {
       if (!strict && !signing) admit = true;
-      else admit = epoch == 0 && !(tenant_scope && tenant_state == 3);
+      else admit = !(tenant_scope && tenant_state == 3 && epoch == 0);
     }
     uint16_t want = admit ? 200U : storage ? 401U : strict ? 403U : 401U;
-    /* The emulator profile's Storage reads a token whose key was retired as no user, and its rules refuse that with
-       403. The reference answers 401: it keeps the signer through a
-       reset and a restore and refuses the token by its session epoch. This build retires the key instead, so the token
-       does not decode and is read as anonymous, hence 403. Carrying the epoch in signed tokens would match the reference
-       (handover). */
-    bool retired = !strict && signing && epoch != 0 && storage && !(tenant_scope && tenant_state != 1);
-    if (retired) {
-      want = 403U;
-      retired_rows++;
-    }
     uint16_t got = storage ? s6_read(&x, "Firebase", token) : s6_doc(&x, token);
     if (got != want) {
       fprintf(stderr, "s6 matrix row %zu (%s %s %s %s %s %s %s): want %u, got %u\n", rows, cols[0], cols[1], cols[2], cols[3],
@@ -675,7 +601,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
     w1_close(&x);
   }
   fclose(fp);
-  CHECK(rows == 35U && admitted == 13U && retired_rows == 1U);
+
+  CHECK(rows == 35U && admitted == 22U);
 }
 
 /* Writes `key` = `val` into the project's Auth store directly (what no route would write). */

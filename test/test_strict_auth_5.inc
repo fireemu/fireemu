@@ -828,8 +828,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_issue(void) {
       CHECK(sa5_claims_have(&e, tok, "\"email\":\"lg1@example.com\"") && sa5_claims_have(&e, tok, "\"verified\":true"));
       CHECK(!sa5_claims_have(&e, tok, "\"sub\"") && !sa5_claims_have(&e, tok, "auth_time") && !sa5_claims_have(&e, tok, "firebase") &&
             !sa5_claims_have(&e, tok, "extra_claims") && !sa5_claims_have(&e, tok, "tenant") && !sa5_claims_have(&e, tok, "email_verified"));
-      /* Unsigned, it names the session epoch as an ID token does; signed, the key stands for it. */
-      CHECK(sa5_claims_have(&e, tok, "\"fireemu_session_epoch\":\"") == (signing == 0));
+      /* No session epoch, signed or not: the project's store has none (store.rs 7009-7021, `legacy_token_payload`
+         1828-1839 writes `lifecycle_epoch_claim()`, then `None`). */
+      CHECK(!sa5_claims_have(&e, tok, "fireemu_session_epoch"));
     }
     CHECK(sa5_claims_have(&e, sa5_legacy_sign_in(&e, "lg2@example.com"), "\"verified\":false"));
     /* A sign-in, and no token issuance: `lastLoginAt` moves and `lastRefreshAt` does not. */
@@ -917,14 +918,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_edges(void) {
   sac_open(&e, SAC_STRICT);
   sa2_at(&e, SA5_LEGACY_T0, 0U);
   CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\"}")));
-  /* Before the store issued one, a token in the right shape with the right epoch is still not honoured
-     (`legacy_tokens_issued`). */
+  /* Before the store issued one, a token in the right shape is still not honoured (`legacy_tokens_issued`). */
   CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
-  const char *epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
-  CHECK(epoch != NULL);
+  CHECK(sa4_token_epoch(&e, sa2_member(&e, "idToken")) == NULL);
   const char *early = sa2_make_jwt(&e.arena, "{\"alg\":\"none\"}",
                                    sa5_fmt(&e, "{\"iss\":\"%s\",\"aud\":\"p1\",\"iat\":1700006000,\"exp\":1701215600,\"user_id\":\"lg1\","
-                                               "\"sign_in_provider\":\"password\",\"fireemu_session_epoch\":\"%s\"}", kSa5LegacyIssuer, epoch), NULL);
+                                               "\"sign_in_provider\":\"password\"}", kSa5LegacyIssuer), NULL);
   CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)), "INVALID_ID_TOKEN"));
   const char *tok = sa5_legacy_sign_in(&e, "lg1@example.com");
   CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)) == 200U);
@@ -973,7 +972,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_edges(void) {
 typedef enum { LR_LOOKUP, LR_UPDATE, LR_DELETE, LR_COOKIE, LR_CALLABLE } sa5_legacy_route_t;
 typedef enum {
   LT_ISSUED, LT_OTHER_ACCOUNT, LT_CUT, LT_UNSIGNED_COPY, LT_EXPIRED, LT_EARLY, LT_DELETED, LT_DISABLED, LT_REVOKED,
-  LT_TENANT, LT_RESET, LT_RESTORED, LT_AUDIENCE, LT_NO_EPOCH, LT_ISSUER
+  LT_TENANT, LT_RESET, LT_RESTORED, LT_AUDIENCE, LT_EPOCH_CLAIM, LT_ISSUER
 } sa5_legacy_token_t;
 typedef struct {
   sa5_legacy_route_t route;
@@ -1043,21 +1042,25 @@ static bool sa5_legacy_row(const sa5_legacy_row_t *row) {
       } else {
         CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
       }
-      /* The new epoch has issued a legacy token of its own. */
+      /* The store after it has issued a legacy token of its own. */
       CHECK(strlen(sa5_legacy_sign_in(&e, "h@example.com")) > 0U);
       break;
     case LT_AUDIENCE:
       tok = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
       break;
-    case LT_NO_EPOCH:
-      tok = sa4_retoken(&e, tok, "\"fireemu_session_epoch\"", "\"fireemu_session_epoc_\"");
+    case LT_EPOCH_CLAIM:
+      tok = sa4_retoken(&e, tok, "\"sign_in_provider\":", "\"fireemu_session_epoch\":\"x\",\"sign_in_provider\":");
       break;
     case LT_ISSUER:
       tok = sa4_retoken(&e, tok, kSa5LegacyIssuer, "https://identitytoolkit.google.com");
       break;
   }
   bool honoured = row->route == LR_LOOKUP || row->route == LR_UPDATE || row->route == LR_DELETE;
-  bool allowed = honoured && (row->token == LT_ISSUED || row->token == LT_OTHER_ACCOUNT);
+  /* A reset or a restore does not end a legacy token by itself, nor does a session epoch claim it carries: the
+     project's store has no lifecycle epoch (store.rs 7009-7021; `verify_legacy_token` 977-982 compares only
+     `Some`), so the holder, there again, decides. */
+  bool allowed = honoured && (row->token == LT_ISSUED || row->token == LT_OTHER_ACCOUNT || row->token == LT_RESET ||
+                              row->token == LT_RESTORED || row->token == LT_EPOCH_CLAIM);
   const char *beside = row->token == LT_OTHER_ACCOUNT ? ",\"localId\":\"lg-victim\"" : "";
   bool ok = true;
   uint16_t st = 0U;
@@ -1134,7 +1137,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
     {LR_COOKIE, LT_OTHER_ACCOUNT, false},
     {LR_COOKIE, LT_AUDIENCE, false},
     {LR_COOKIE, LT_UNSIGNED_COPY, true},
-    {LR_CALLABLE, LT_NO_EPOCH, false},
+    {LR_CALLABLE, LT_EPOCH_CLAIM, false},
     {LR_LOOKUP, LT_EARLY, false},
     {LR_LOOKUP, LT_CUT, false},
     {LR_DELETE, LT_AUDIENCE, false},
@@ -1156,7 +1159,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
     {LR_COOKIE, LT_RESET, true},
     {LR_CALLABLE, LT_CUT, false},
     {LR_LOOKUP, LT_RESTORED, false},
-    {LR_COOKIE, LT_NO_EPOCH, false},
+    {LR_COOKIE, LT_EPOCH_CLAIM, false},
     {LR_COOKIE, LT_TENANT, true},
     {LR_DELETE, LT_TENANT, true},
     {LR_UPDATE, LT_DELETED, false},
@@ -1165,7 +1168,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
     {LR_DELETE, LT_ISSUER, false},
     {LR_CALLABLE, LT_AUDIENCE, false},
     {LR_UPDATE, LT_CUT, false},
-    {LR_LOOKUP, LT_NO_EPOCH, false},
+    {LR_LOOKUP, LT_EPOCH_CLAIM, false},
     {LR_LOOKUP, LT_ISSUER, false},
     {LR_CALLABLE, LT_RESTORED, false},
     {LR_CALLABLE, LT_OTHER_ACCOUNT, true},
@@ -1177,13 +1180,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
     {LR_CALLABLE, LT_TENANT, false},
     {LR_COOKIE, LT_EXPIRED, true},
     {LR_DELETE, LT_DISABLED, false},
-    {LR_DELETE, LT_NO_EPOCH, false},
+    {LR_DELETE, LT_EPOCH_CLAIM, false},
     {LR_COOKIE, LT_DISABLED, false},
     {LR_LOOKUP, LT_DELETED, false},
     {LR_COOKIE, LT_ISSUER, false},
     {LR_LOOKUP, LT_AUDIENCE, false},
     {LR_COOKIE, LT_RESTORED, true},
-    {LR_UPDATE, LT_NO_EPOCH, false},
+    {LR_UPDATE, LT_EPOCH_CLAIM, false},
     {LR_UPDATE, LT_UNSIGNED_COPY, true},
   };
   for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_legacy_row(&kRows[i]));
@@ -1291,8 +1294,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_cookie_duration(void) 
     CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
     CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"301\"}", tok)) == 200U);
     CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1700007301"));
-    /* Unsigned, the cookie names the session epoch of the ID token it was made from. */
-    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), sa5_fmt(&e, "\"fireemu_session_epoch\":\"%s\"", sa4_token_epoch(&e, tok))));
+    /* The cookie names no session epoch, as the ID token it was made from names none. */
+    CHECK(!sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "fireemu_session_epoch") && sa4_token_epoch(&e, tok) == NULL);
     sac_close(&e);
   }
   /* The emulator profile: zero and text that is no number are two weeks, a fraction is cut. */
@@ -1351,10 +1354,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
   }
 }
 
-/* The project's account wipe starts another session epoch under strict (store.rs `clear` 2223-2249:
-   `lifecycle_epoch = epoch.next()`): a token issued before it is not the token of an account made again under the
-   same local ID, whether an ID token or a legacy token. The project's tenants are other stores and keep theirs. The
-   emulator profile's tokens carry no epoch and are taken as the official emulator takes them. */
+/* The project's account wipe empties its accounts and nothing more: the project's store has no lifecycle epoch
+   (store.rs 7009-7021; `clear` 2235-2250 moves one only when there is one), so a token issued before it names the
+   account made again under the same local ID, whether an ID token or a legacy token, in either profile, and names
+   nobody while that account is not there. The project's tenants are other stores and keep their accounts. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_wipe_starts_epoch(void) {
   static const char kWipe[] = "/emulator/v1/projects/p1/accounts";
   static const char kAccount[] = "{\"localId\":\"wp1\",\"email\":\"wp1@example.com\",\"password\":\"password123\"}";
@@ -1369,40 +1372,34 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_wipe_starts_epoch(void) {
     CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
     CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
     const char *secure = sa2_member(&e, "idToken");
-    const char *before = strict ? sa4_token_epoch(&e, secure) : NULL;
+    CHECK(sa4_token_epoch(&e, secure) == NULL);
     const char *legacy = strict ? sa5_legacy_sign_in(&e, "wp1@example.com") : secure;
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)) == 200U);
 
     for (int wipe = 0; wipe < 2; wipe++) {
       CHECK(sac_req(&e, "DELETE", kWipe, "", NULL, "") == 200U);
+      CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)), "USER_NOT_FOUND"));
+      CHECK(!sac_has(&e, "wp1@example.com"));
       CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
-      uint16_t st = sac_client(&e, "lookup", sat_token_body(&e, secure, NULL));
-      if (strict) CHECK(sa2_refused_with(&e, st, "INVALID_ID_TOKEN"));
-      else CHECK(st == 200U);
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)) == 200U && sac_has(&e, "\"localId\":\"wp1\""));
       if (strict) {
-        /* The store honours legacy tokens again once it issues one; the earlier one stays refused. */
+        /* The store honours legacy tokens again once it issues one, the earlier one included. */
         const char *again = sa5_legacy_sign_in(&e, "wp1@example.com");
-        CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, legacy, NULL)), "INVALID_ID_TOKEN"));
         CHECK(sac_client(&e, "lookup", sat_token_body(&e, again, NULL)) == 200U);
-        CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
-        const char *fresh = sa2_member(&e, "idToken");
-        const char *after = sa4_token_epoch(&e, fresh);
-        /* Each wipe is another epoch, never an earlier one. */
-        CHECK(after != NULL && strcmp(after, before) != 0 && strcmp(after, sa4_token_epoch(&e, secure)) != 0);
-        CHECK(sac_client(&e, "lookup", sat_token_body(&e, fresh, NULL)) == 200U);
-        before = after;
+        CHECK(sac_client(&e, "lookup", sat_token_body(&e, legacy, NULL)) == 200U);
+        /* Another audience stays refused. */
+        const char *foreign = sa4_retoken(&e, legacy, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+        CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, foreign, NULL)), "INVALID_ID_TOKEN"));
       }
-      /* The tenant's session is the tenant's. */
+      /* The tenant's session is the tenant's, and names no project account. */
       CHECK(sac_client(&e, "lookup", sat_token_body(&e, tenant_token, tenant)) == 200U && sac_has(&e, "wpt@example.com"));
+      CHECK(!sac_has(&e, "\"wp1@example.com\""));
     }
-    /* A reset after wipes is another epoch still. */
-    if (strict) {
-      CHECK(femu_services_reset_all(&e.svc));
-      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
-      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
-      const char *reset_epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
-      CHECK(reset_epoch != NULL && strcmp(reset_epoch, before) != 0 && strcmp(reset_epoch, sa4_token_epoch(&e, secure)) != 0);
-    }
+    /* A reset after wipes: the account gone, then made again. */
+    CHECK(femu_services_reset_all(&e.svc));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)), "USER_NOT_FOUND"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)) == 200U);
     sac_close(&e);
   }
 }
@@ -2616,11 +2613,12 @@ static uint16_t sa5_storage_read(sac_env_t *e, const char *token) {
   return st;
 }
 
-/* A signing session (`auth.idTokenSigning: session-rsa`) retires its key at a reset and at a restore in either
-   profile, so a token signed before stops verifying on Firestore and Storage, as the reference refuses it (daemon.rs
-   2420 gives every store its lifecycle epoch; jwt.rs `validate_token_claims` 1429 `WrongSessionEpoch`, and with a
-   signer `mock_fallback` 1117-1149 offers no unsigned path). The account signs in again and its new token stands.
-   An emulator session that does not sign keeps the official emulator's unsigned tokens as before. */
+/* A reset or a restore in either profile, signing or not: the session key is process state (store.rs `restore_into`
+   6403-6405) and the project's store has no lifecycle epoch (7009-7021), so a token of before stands on Firestore
+   and Storage while its account is there again, as the reference answered (`fireemu exec` probe of 2026-12-10,
+   tools/conformance/epoch-probe). With the account gone Storage refuses it (`principal_or_message` reads the
+   account), except the emulator profile's unsigned session, which reads a mock token; Firestore does not read the
+   account. Another project's audience stays refused throughout. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
   for (int cfg = 0; cfg < 8; cfg++) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
@@ -2674,13 +2672,28 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
     }
     uint16_t doc = sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", before), "");
     uint16_t obj = sa5_storage_read(&e, before);
-    if (signing || strict) {
-      if (doc == 200U || obj == 200U) fprintf(stderr, "session key cfg %d: doc %u object %u\n", cfg, doc, obj);
-      CHECK(doc != 200U && obj != 200U);
-    } else {
-      /* The emulator's unsigned token is a mock token, as the official emulator reads it. */
-      CHECK(doc == 200U && obj == 200U);
+    if (doc != 200U || obj != 200U) fprintf(stderr, "session key cfg %d: doc %u object %u\n", cfg, doc, obj);
+    CHECK(doc == 200U && obj == 200U);
+    /* Another project's audience in an unsigned session (a signing session's copy would carry no valid signature).
+       Strict: 403 on both, as production answers a foreign audience. The emulator profile's Storage admits it as a
+       mock token of that audience, as the reference does (storage.rs 2753-2760, measured with
+       tools/conformance/epoch-probe/aud-run.sh, reference/aud-emulator.jsonl); its Firestore refuses it with 401. */
+    if (!signing) {
+      sa2_jwt_t jwt = sa2_jwt(&e.arena, before);
+      const char *at = strstr(jwt.claims, "\"aud\":\"p1\"");
+      CHECK(at != NULL);
+      const char *foreign = sa2_make_jwt(&e.arena, jwt.header,
+                                         sa5_fmt(&e, "%.*s\"aud\":\"p2\"%s", (int)(at - jwt.claims), jwt.claims, at + strlen("\"aud\":\"p1\"")), NULL);
+      CHECK(sa5_storage_read(&e, foreign) == (strict ? 403U : 200U));
+      CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", foreign), "") ==
+            (strict ? 403U : 401U));
     }
+    /* The account deleted: Storage refuses the token (the emulator profile's unsigned session reads a mock token);
+       Firestore does not read the account. */
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"sk1\"}") == 200U);
+    CHECK(sa5_storage_read(&e, before) == (!strict && !signing ? 200U : 401U));
+    CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", before), "") == 200U);
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U);
     /* A new sign-in's token stands. */
     CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
     const char *after = sa2_member(&e, "idToken");

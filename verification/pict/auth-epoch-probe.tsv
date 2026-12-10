@@ -1,0 +1,11 @@
+Profile	Signing	Scope	Op	Account
+strict	signed	default	reset	recreate
+emulator	signed	default	reset	gone
+strict	signed	session	reset	recreate
+emulator	signed	session	reset	gone
+emulator	unsigned	session	restore	recreate
+strict	signed	default_tenant	restore	gone
+strict	unsigned	default	restore	gone
+emulator	unsigned	session_tenant	reset	gone
+strict	signed	session_tenant	restore	recreate
+emulator	unsigned	default_tenant	reset	recreate

@@ -149,9 +149,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_restore_keeps_tenant_history(v
   CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, gone_rt)), "TENANT_DELETED"));
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, late_tok, NULL)) == 400U);
   CHECK(sa2_token(&e, sa2_refresh_body(&e, late_rt)) == 400U);
-  /* The revived tenant is the checkpoint's incarnation: the refresh token the checkpoint held works again. Its ID
-     token does not: a restore starts another session epoch (test_strict_auth_4_restore_revives_tenant). */
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, kept_tok, NULL)), "INVALID_ID_TOKEN"));
+  /* The revived tenant is the checkpoint's incarnation: the refresh token the checkpoint held works again, and so
+     does its ID token, as the tenant names no lifecycle epoch (test_strict_auth_4_restore_revives_tenant). */
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, kept_tok, NULL)) == 200U);
   CHECK(sa2_token(&e, sa2_refresh_body(&e, kept_rt)) == 200U);
   sac_close(&e);
 }
@@ -884,11 +884,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_upsert(void) {
                        "{\"users\":[{\"localId\":\"i6\",\"email\":\"i6a@example.com\"},{\"localId\":\"i6\",\"email\":\"i6b@example.com\"}]}") == 200U);
   CHECK(sac_body_is(&e, kSa3Imported));
   CHECK(sac_is(&e, sa3_lookup(&e, "\"i6\""), 200U, "\"email\":\"i6b@example.com\"") && !sac_has(&e, "i6a@example.com"));
-  /* A replacement that is refused leaves the existing account as it was. (The refusal itself is this emulator's:
-     production imports an address another account holds; see the ledger's open differences.) */
-  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i6b@example.com\"}]}"), 200U,
+  /* A replacement that is refused leaves the existing account as it was. */
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"not-an-address\"}]}"), 200U,
                "\"error\":[{\"index\":0,\"message\":"));
   CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"displayName\":\"Third\""));
+  /* A replacement onto an address another account holds is imported, as production imports it (`allow_shared_email`,
+     identity_toolkit.rs 12904): both hold the address (test_strict_auth_6_shared_email). */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i6b@example.com\"}]}") == 200U);
+  CHECK(sac_body_is(&e, kSa3Imported));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa3Lookup, "{\"email\":[\"i6b@example.com\"]}"), 200U, "\"localId\":\"i6\"") &&
+        sac_has(&e, "\"localId\":\"i1\""));
   /* Production takes more than 1000 rows. */
   const char *bulk_body = sa3_bulk_body(&e);
   CHECK(sac_owner_post(&e, kSa3BatchCreate, bulk_body) == 200U && sac_body_is(&e, kSa3Imported));
