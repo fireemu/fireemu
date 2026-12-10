@@ -30,7 +30,8 @@
   X(test_strict_auth_5_session_project) \
   X(test_strict_auth_5_import_hash_pict) \
   X(test_strict_auth_5_query_edges) \
-  X(test_strict_auth_5_default_idp_configs)
+  X(test_strict_auth_5_default_idp_configs) \
+  X(test_strict_auth_5_link_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2315,5 +2316,40 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
   bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct, e.c.xh,
                                                &e.c.xhc, &e.c.body);
   CHECK(!answered || st != 200U);
+  sac_close(&e);
+}
+
+/* The edges the mutation of the predecessor's update and lookup lines left open (`update` 11896-11945,
+   `federated_identifiers` 11014, `sign_in_with_phone_number` 15017): an account holds 16 identities and a 17th is
+   refused without a write; an identity linked to an account that has no other one is found by `federatedUserId`;
+   two `federatedUserId` items of two accounts list both; an empty `idToken` on a phone sign-in is no token. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_link_edges(void) {
+  static const char kNumbers[] = "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550111\":\"123456\"}}}}";
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"bare\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "bare", "{\"providerId\":\"github.com\",\"rawId\":\"gh-bare\"}"))));
+  CHECK(sa5_federated_lookup_finds(&e, "github.com", "gh-bare", "bare"));
+  /* Sixteen identities, then a refusal that writes nothing. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"many\"}")));
+  for (int i = 0; i < 16; i++) {
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", sa5_fmt(&e, "{\"providerId\":\"oidc.p%02d\",\"rawId\":\"r%02d\"}", i, i)))));
+  }
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p15", "r15", "many"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", "{\"providerId\":\"oidc.p16\",\"rawId\":\"r16\"}")),
+                         "INVALID_ARGUMENT : too many linked identities"));
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p16", "r16", NULL));
+  /* Restating one of the sixteen is a replacement, not a seventeenth. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", "{\"providerId\":\"oidc.p03\",\"rawId\":\"r03b\"}"))));
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p03", "r03b", "many") && sa5_federated_lookup_finds(&e, "oidc.p03", "r03", NULL));
+  /* Two items naming two accounts. */
+  uint16_t st = sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":[{\"providerId\":\"github.com\",\"rawId\":\"gh-bare\"},"
+                                                "{\"providerId\":\"oidc.p00\",\"rawId\":\"r00\"}]}");
+  CHECK(sac_is(&e, st, 200U, "\"localId\":\"bare\"") && sac_has(&e, "},{\"localId\":\"many\""));
+  /* An empty `idToken` is no token: the code signs in. */
+  CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kNumbers) == 200U);
+  const char *session = sa5_phone_session(&e, "+16505550111");
+  CHECK(sa5_ok(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"\"}", session))));
+  CHECK(sac_has(&e, "\"phoneNumber\":\"+16505550111\"") && sac_has(&e, "\"idToken\":\"ey"));
   sac_close(&e);
 }
