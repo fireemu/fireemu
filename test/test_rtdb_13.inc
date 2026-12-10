@@ -8,6 +8,7 @@
 
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_rules_eval.h"
+#include "femu_rtdb_rules_store.h"
 
 #define FEMU_TEST_SUITES_RTDB_13(X)          \
   X(test_rtdb_13_kernels)                    \
@@ -31,7 +32,9 @@
   X(test_rtdb_13_rest_namespaces)            \
   X(test_rtdb_13_rest_verified_auth)         \
   X(test_rtdb_13_rest_oom)                    \
-  X(test_rtdb_13_pict_decisions)
+  X(test_rtdb_13_pict_decisions)                \
+  X(test_rtdb_13_store_unit)                    \
+  X(test_rtdb_13_rest_index_names)
 
 /* --- Helpers --- */
 
@@ -1612,4 +1615,146 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_pict_decisions(void) {
   fclose(fp);
   CHECK(rows == 62U);
   CHECK(failed == 0U);
+}
+
+/* --- The rules store and `auth` (femu_rtdb_rules_store.c) --- */
+
+/* The text a body is kept as: `String::from_utf8_lossy`, each maximal malformed part one U+FFFD. */
+static bool rt13_kept_as(femu_rtdb_rules_store_t *store, const char *in, const char *want) {
+  char body[256], expect[256];
+  snprintf(body, sizeof(body), "{\"rules\":{\".read\":\"'%s' != 'x'\"}}", in);
+  snprintf(expect, sizeof(expect), "{\"rules\":{\".read\":\"'%s' != 'x'\"}}", want);
+  char *detail = NULL;
+  size_t detail_len = 0U;
+  if (femu_rtdb_rules_store_set(store, femu_slice_from_cstr("n"), (const uint8_t *)body, strlen(body), &detail,
+                                &detail_len) != FEMU_RTDB_RULES_SET_OK) {
+    free(detail);
+    return false;
+  }
+  femu_slice_t text = {NULL, 0U};
+  if (femu_rtdb_rules_store_get(store, femu_slice_from_cstr("n"), &text) == NULL) return false;
+  bool same = text.len == strlen(expect) && memcmp(text.ptr, expect, text.len) == 0;
+  if (!same) fprintf(stderr, "rtdb-13 lossy: %.*s, expected %s\n", (int)text.len, (const char *)text.ptr, expect);
+  return same;
+}
+
+static bool rt13_member_is(const femu_rtdb_json_t *object, size_t index, const char *key) {
+  return index < object->count && object->members[index].key_len == strlen(key) &&
+         memcmp(object->members[index].key, key, strlen(key)) == 0;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_store_unit(void) {
+  femu_rtdb_rules_store_t *store = femu_rtdb_rules_store_create();
+  CHECK(store != NULL);
+  /* Each class of lead byte, at and around its bounds (Rust's `Utf8Error::error_len`). */
+#define FFFD "\xef\xbf\xbd"
+  CHECK(rt13_kept_as(store, "\x7f", "\x7f"));
+  CHECK(rt13_kept_as(store, "\x80", FFFD));
+  CHECK(rt13_kept_as(store, "\xc1\xbf", FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xc2\x80", "\xc2\x80"));
+  CHECK(rt13_kept_as(store, "\xdf\xbf", "\xdf\xbf"));
+  CHECK(rt13_kept_as(store, "\xc2\x7f", FFFD "\x7f"));
+  CHECK(rt13_kept_as(store, "\xc2\xc0", FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xe0\x9f\x80", FFFD FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xe0\xa0\x80", "\xe0\xa0\x80"));
+  CHECK(rt13_kept_as(store, "\xe1\x80\x80", "\xe1\x80\x80"));
+  CHECK(rt13_kept_as(store, "\xed\x9f\xbf", "\xed\x9f\xbf"));
+  CHECK(rt13_kept_as(store, "\xed\xa0\x80", FFFD FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xef\xbf\xbf", "\xef\xbf\xbf"));
+  CHECK(rt13_kept_as(store, "\xef\xbf", FFFD));
+  CHECK(rt13_kept_as(store, "\xef\xbf\x7f", FFFD "\x7f"));
+  CHECK(rt13_kept_as(store, "\xef\xbf\xc0", FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xef\x7f", FFFD "\x7f"));
+  CHECK(rt13_kept_as(store, "\xf0\x8f\xbf\xbf", FFFD FFFD FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xf0\x90\x80\x80", "\xf0\x90\x80\x80"));
+  CHECK(rt13_kept_as(store, "\xf1\x80\x80\x80", "\xf1\x80\x80\x80"));
+  CHECK(rt13_kept_as(store, "\xf4\x8f\xbf\xbf", "\xf4\x8f\xbf\xbf"));
+  CHECK(rt13_kept_as(store, "\xf4\x90\x80\x80", FFFD FFFD FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xf0\x90\x80", FFFD));
+  CHECK(rt13_kept_as(store, "\xf0\x90", FFFD));
+  CHECK(rt13_kept_as(store, "\xf5\x80", FFFD FFFD));
+  CHECK(rt13_kept_as(store, "\xe0\x80", FFFD FFFD));
+#undef FFFD
+  /* The same text keeps what is loaded; another text of the same length replaces it. */
+  char *detail = NULL;
+  size_t detail_len = 0U;
+  static const char k_a[] = "{\"rules\":{\".read\":true }}";
+  static const char k_c[] = "{\"rules\":{\".read\": true}}";
+  CHECK(sizeof(k_a) == sizeof(k_c));
+  CHECK(femu_rtdb_rules_store_set(store, femu_slice_from_cstr("s"), (const uint8_t *)k_a, strlen(k_a), &detail,
+                                  &detail_len) == FEMU_RTDB_RULES_SET_OK);
+  const femu_rtdb_rules_t *first = femu_rtdb_rules_store_get(store, femu_slice_from_cstr("s"), NULL);
+  CHECK(femu_rtdb_rules_store_set(store, femu_slice_from_cstr("s"), (const uint8_t *)k_a, strlen(k_a), &detail,
+                                  &detail_len) == FEMU_RTDB_RULES_SET_OK);
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr("s"), NULL) == first);
+  CHECK(femu_rtdb_rules_store_set(store, femu_slice_from_cstr("s"), (const uint8_t *)k_c, strlen(k_c), &detail,
+                                  &detail_len) == FEMU_RTDB_RULES_SET_OK);
+  femu_slice_t text = {NULL, 0U};
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr("s"), &text) != NULL);
+  CHECK(text.len == strlen(k_c) && memcmp(text.ptr, k_c, text.len) == 0);
+  /* Namespaces are kept apart, the empty name included; an unknown one has nothing loaded. */
+  CHECK(femu_rtdb_rules_store_set(store, femu_slice_from_cstr(""), (const uint8_t *)k_a, strlen(k_a), &detail,
+                                  &detail_len) == FEMU_RTDB_RULES_SET_OK);
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr(""), &text) != NULL && text.len == strlen(k_a));
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr("s"), &text) != NULL && text.len == strlen(k_c) &&
+        memcmp(text.ptr, k_c, text.len) == 0);
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr("t"), &text) == NULL);
+  CHECK(femu_rtdb_rules_store_get(NULL, femu_slice_from_cstr("s"), &text) == NULL);
+  /* A refusal keeps what was loaded. */
+  CHECK(femu_rtdb_rules_store_set(store, femu_slice_from_cstr("s"), (const uint8_t *)"{", 1U, &detail, &detail_len) ==
+        FEMU_RTDB_RULES_SET_REFUSED);
+  CHECK(detail != NULL && detail_len > 0U);
+  free(detail);
+  CHECK(femu_rtdb_rules_store_get(store, femu_slice_from_cstr("s"), &text) != NULL && text.len == strlen(k_c));
+  femu_rtdb_rules_store_destroy(store);
+  femu_rtdb_rules_store_destroy(NULL);
+
+  /* The reserved claims, exactly. */
+  static const char *const k_reserved[] = {"sub", "uid", "iat", "exp", "nbf", "aud", "iss", "jti", "auth_time", "firebase"};
+  for (size_t i = 0U; i < 10U; i++) CHECK(femu_rtdb_claim_is_reserved((const uint8_t *)k_reserved[i], strlen(k_reserved[i])));
+  static const char *const k_free[] = {"", "su", "subs", "auth_tim", "firebase_", "admin", "Sub", "firebas"};
+  for (size_t i = 0U; i < 8U; i++) CHECK(!femu_rtdb_claim_is_reserved((const uint8_t *)k_free[i], strlen(k_free[i])));
+
+  /* `auth`: token, provider, every claim that is not reserved (the last one included), uid from `sub`, in key order. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  const femu_rtdb_json_t *auth = NULL;
+  bool oom = true;
+  static const char k_claims[] = "{\"sub\":\"u1\",\"iat\":1,\"exp\":2,\"aud\":\"p\",\"iss\":\"i\",\"jti\":\"j\",\"nbf\":0,"
+                                 "\"auth_time\":1,\"uid\":\"u2\",\"firebase\":{\"sign_in_provider\":\"password\"},"
+                                 "\"zeta\":1,\"admin\":true}";
+  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom) && !oom);
+  CHECK(auth != NULL && auth->kind == FEMU_RTDB_JSON_OBJECT && auth->count == 5U);
+  CHECK(rt13_member_is(auth, 0U, "admin") && rt13_member_is(auth, 1U, "provider") && rt13_member_is(auth, 2U, "token") &&
+        rt13_member_is(auth, 3U, "uid") && rt13_member_is(auth, 4U, "zeta"));
+  const femu_rtdb_json_t *uid = femu_rtdb_json_member(auth, "uid");
+  CHECK(uid != NULL && uid->kind == FEMU_RTDB_JSON_STRING && uid->text_len == 2U && memcmp(uid->text, "u1", 2U) == 0);
+  const femu_rtdb_json_t *provider = femu_rtdb_json_member(auth, "provider");
+  CHECK(provider != NULL && provider->text_len == 8U && memcmp(provider->text, "password", 8U) == 0);
+  /* No provider claimed: anonymous. */
+  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u3\",\"iat\":1}"), true, &arena, &auth, &oom) && !oom);
+  provider = femu_rtdb_json_member(auth, "provider");
+  CHECK(auth->count == 3U && provider != NULL && provider->text_len == 9U && memcmp(provider->text, "anonymous", 9U) == 0);
+  /* Not claims: no user, and no memory error. */
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("[1]"), true, &arena, &auth, &oom) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":1,\"iat\":1}"), true, &arena, &auth, &oom) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\"}"), true, &arena, &auth, &oom) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\",\"iat\":\"1\"}"), false, &arena, &auth, &oom) &&
+        !oom);
+  femu_arena_destroy(&arena);
+  /* Memory running out while the claims are read is told apart. */
+  CHECK(femu_arena_init_bounded(&arena, 64U, 64U));
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom) && oom);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_index_names(void) {
+  /* An index of another name, even of the same length, does not serve a query. */
+  femu_rtdb_db_t *db = rt13_rest_db(false, false, "{\"rules\":{\".read\":true,\"i\":{\".indexOn\":[\"g\",\"hh\"]}}}");
+  CHECK(rt5_do(db, "GET", "/i.json?orderBy=%22g%22", NULL, NULL) == 200U);
+  CHECK(rt5_do(db, "GET", "/i.json?orderBy=%22hh%22", NULL, NULL) == 200U);
+  CHECK(rt5_do(db, "GET", "/i.json?orderBy=%22h%22", NULL, NULL) == 400U);
+  CHECK(rt5_do(db, "GET", "/i.json?orderBy=%22gg%22", NULL, NULL) == 400U);
+  CHECK(rt5_do(db, "GET", "/i.json?orderBy=%22x%22", NULL, NULL) == 400U);
+  rt5_end(db);
 }

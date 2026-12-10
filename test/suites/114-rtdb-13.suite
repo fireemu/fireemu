@@ -21,3 +21,5 @@ test_rtdb_13_rest_namespaces
 test_rtdb_13_rest_verified_auth
 test_rtdb_13_rest_oom
 test_rtdb_13_pict_decisions
+test_rtdb_13_store_unit
+test_rtdb_13_rest_index_names
