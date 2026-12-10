@@ -15,7 +15,8 @@
   X(test_s7b_gap_no_rules_notice_limit) \
   X(test_s7b_gap_no_rules_notice_once_per_bucket) \
   X(test_s7b_gap_firebase_delete_length) \
-  X(test_s7b_gap_emulator_json_delete_length)
+  X(test_s7b_gap_emulator_json_delete_length) \
+  X(test_s7b_gap_emulator_parent_list)
 #else
 #define S7B_GAP_SUITES(X)
 #endif
@@ -46,6 +47,12 @@
   X(test_s7b_strict_header_sets_by_kind_of_read) \
   X(test_s7b_strict_partial_answers_checksums) \
   X(test_s7b_delete_content_lengths_on_the_wire) \
+  X(test_s7b_rules_list_prefixes) \
+  X(test_s7b_rules_list_concrete_marker_names) \
+  X(test_s7b_rules_list_unknown_attachment) \
+  X(test_s7b_rules_list_firestore_budget) \
+  X(test_s7b_rules_list_proof_independent_of_names) \
+  X(test_s7b_rules_denial_answer) \
   S7B_GAP_SUITES(X)
 
 #define S7B_BUCKET "demo-app.appspot.com"
@@ -1570,6 +1577,335 @@ static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_json_delete_length(void) {
   CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
   CHECK(strstr(head, "content-length: 0") != NULL);
   femu_server_destroy(&d.srv);
+}
+
+/* --- Storage Rules list proofs (the `w1_` environment with an unsigned session: project p1, bucket p1.appspot.com) --- */
+
+#define S7B_WB "p1.appspot.com"
+
+/* A Firebase-dialect environment in the given profile whose Storage Rules are `rules`. The session does not sign, so an
+   issued ID token is an unsigned one, as the reference's `encode_unsigned` tokens are. The account `u1` exists. */
+static void s7b_rules_env(w1_env_t *x, bool strict, const char *rules) {
+  w1_open_with(x, strict, false);
+  CHECK(femu_services_set_storage_rules(&x->e.svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+}
+
+/* `method target` (query after `?`) with the whole `Authorization` value `authz` (NULL: anonymous). */
+static uint16_t s7b_ws(w1_env_t *x, const char *method, const char *target, const char *authz, const char *body) {
+  const char *q = strchr(target, '?');
+  char path[512];
+  snprintf(path, sizeof(path), "%.*s", q != NULL ? (int)(q - target) : (int)strlen(target), target);
+  return w1_storage(x, method, path, q != NULL ? q + 1 : "", authz, body);
+}
+
+/* `text` with every `/` as `%2F`. */
+static const char *s7b_slashes(const char *text) {
+  static char out[8][512];
+  static unsigned next;
+  char *buf = out[next++ % 8U];
+  size_t at = 0U;
+  for (const char *p = text; *p != '\0' && at + 4U < 512U; p++) {
+    if (*p == '/') {
+      memcpy(buf + at, "%2F", 3U);
+      at += 3U;
+    } else {
+      buf[at++] = *p;
+    }
+  }
+  buf[at] = '\0';
+  return buf;
+}
+
+/* A Firebase-dialect media upload of `path` (a name with slashes) with `authz`. */
+static uint16_t s7b_wupload(w1_env_t *x, const char *path, const char *authz) {
+  char target[512];
+  snprintf(target, sizeof(target), "/v0/b/" S7B_WB "/o?name=%s&uploadType=media", s7b_slashes(path));
+  return s7b_ws(x, "POST", target, authz, "hello");
+}
+
+/* A Firebase list of `prefix` with `delimiter` (NULL: none). */
+static uint16_t s7b_wlist(w1_env_t *x, const char *prefix, const char *delimiter, const char *authz) {
+  char target[512];
+  snprintf(target, sizeof(target), "/v0/b/" S7B_WB "/o?prefix=%s", s7b_slashes(prefix));
+  if (delimiter != NULL) snprintf(target + strlen(target), sizeof(target) - strlen(target), "&delimiter=%s", s7b_slashes(delimiter));
+  return s7b_ws(x, "GET", target, authz, "");
+}
+
+/* The issued ID token of `u1` as `Firebase <token>`. */
+static const char *s7b_user_authz(w1_env_t *x) {
+  CHECK(sac_client(&x->e, "signInWithPassword", sat_password_body(&x->e, "u1@example.com", NULL)) == 200U);
+  return w1_authz(x, "Firebase", sa2_member(&x->e, "idToken"));
+}
+
+static bool s7b_w1_body_has_member(const w1_env_t *x, const char *name) {
+  char needle[64];
+  snprintf(needle, sizeof(needle), "\"%s\"", name);
+  return w1_storage_has(x, needle);
+}
+
+/* Ports `storage_rules_list_prefixes_match_production` (storage.rs:11160): which list requests the rules `allow list`
+   admits for a member, an outsider and nobody, under three shapes of the parent rule (none, the request folder, the
+   recursive capture), a prefix with and without a delimiter, in both profiles. `u1` stands in for the team, so the path
+   match is isolated from Firestore lookups. */
+static FEMU_TEST_NOINLINE void test_s7b_rules_list_prefixes(void) {
+  static const char *const k_variants[] = {"single", "parent", "recursive"};
+  static const char k_template[] =
+      "\nrules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    function member(team) {\n      return "
+      "request.auth != null && request.auth.uid == team;\n    }\n    match /teams/{team}/requests/{id}/{attachment} {\n      "
+      "allow get, create: if member(team) && attachment == 'allowed.txt';\n      allow list: if member(team);\n    }\n    %s\n  "
+      "}\n}\n";
+  for (size_t v = 0U; v < 3U; v++) {
+    for (int strict = 1; strict >= 0; strict--) {
+      char rules[1024];
+      snprintf(rules, sizeof(rules), k_template,
+               v == 1U   ? "match /teams/{team}/requests/{id} { allow list: if member(team); }"
+               : v == 2U ? "match /teams/{team}/requests/{id}/{attachment=**} { allow list: if member(team); }"
+                         : "");
+      w1_env_t x;
+      s7b_rules_env(&x, strict != 0, rules);
+      const char *authorization = s7b_user_authz(&x);
+      const char *outsider = w1_authz(&x, "Firebase", sat_sign_up(&x.e, "outsider@example.com", NULL, NULL));
+      const char *folder = "teams/u1/requests/request-a";
+      char allowed[96], blocked[96];
+      snprintf(allowed, sizeof(allowed), "%s/allowed.txt", folder);
+      snprintf(blocked, sizeof(blocked), "%s/blocked.txt", folder);
+      CHECK(s7b_wupload(&x, allowed, authorization) == 200U);
+      CHECK(s7b_wupload(&x, blocked, authorization) == 403U);
+      CHECK(s7b_wupload(&x, blocked, "Bearer owner") == 200U);
+      for (int which = 0; which < 2; which++) {
+        char url[256];
+        snprintf(url, sizeof(url), "/v0/b/" S7B_WB "/o/%s", s7b_slashes(which == 0 ? allowed : blocked));
+        char media[300];
+        snprintf(media, sizeof(media), "%s?alt=media", url);
+        CHECK(s7b_ws(&x, "GET", media, authorization, "") == (which == 0 ? 200U : 403U));
+        CHECK(s7b_ws(&x, "DELETE", url, authorization, "") == 403U);
+      }
+      /* The strict outcomes are observed production results. A listing with the delimiter `/` is answered the same way in
+         the emulator profile (STORAGE-RULES-S9); without a delimiter the emulator profile preserves its old target. */
+      for (int with_delimiter = 1; with_delimiter >= 0; with_delimiter--) {
+        const char *delimiter = with_delimiter != 0 ? "/" : NULL;
+        uint16_t own = with_delimiter != 0 || (v != 0U && (strict == 0 || v == 2U)) ? 200U : 403U;
+        uint16_t ancestor = with_delimiter != 0 && v != 0U ? 200U : 403U;
+        char own_prefix[96], empty_prefix[96], ancestors[96], other_team[96];
+        snprintf(own_prefix, sizeof(own_prefix), "%s/", folder);
+        snprintf(empty_prefix, sizeof(empty_prefix), "teams/u1/requests/empty-request/");
+        snprintf(ancestors, sizeof(ancestors), "teams/u1/requests/");
+        snprintf(other_team, sizeof(other_team), "teams/another-team/requests/request-a/");
+        const struct {
+          const char *prefix, *authz;
+          uint16_t want;
+        } k_rows[] = {{own_prefix, authorization, own},      {empty_prefix, authorization, own},
+                      {own_prefix, outsider, 403U},          {own_prefix, NULL, 403U},
+                      {other_team, authorization, 403U},     {ancestors, authorization, ancestor},
+                      {"", authorization, 403U}};
+        for (size_t r = 0U; r < sizeof(k_rows) / sizeof(k_rows[0]); r++) {
+          /* The emulator profile, parent rule, no delimiter, a request folder of the member: `test_s7b_gap_emulator_parent_list`. */
+          if (v == 1U && strict == 0 && with_delimiter == 0 && r <= 1U) continue;
+          uint16_t got = s7b_wlist(&x, k_rows[r].prefix, delimiter, k_rows[r].authz);
+          if (got != k_rows[r].want) {
+            fprintf(stderr, "variant=%s strict=%d delimiter=%d prefix=%s authenticated=%d: want %u, got %u\n", k_variants[v], strict,
+                    with_delimiter, k_rows[r].prefix, k_rows[r].authz != NULL, k_rows[r].want, got);
+          }
+          CHECK(got == k_rows[r].want);
+          if (k_rows[r].want == 403U) {
+            CHECK(!s7b_w1_body_has_member(&x, "items") && !s7b_w1_body_has_member(&x, "prefixes"));
+          } else if (k_rows[r].prefix == own_prefix) {
+            CHECK(w1_storage_has(&x, allowed) && w1_storage_has(&x, blocked));
+          }
+        }
+      }
+      w1_close(&x);
+    }
+  }
+}
+
+/* GAP of `storage_rules_list_prefixes_match_production` (storage.rs:11160, :11268-11278 `own_status`). Request: as the
+   member `u1`, `GET /v0/b/p1.appspot.com/o?prefix=teams/u1/requests/request-a/` (and `.../empty-request/`) with no
+   delimiter, emulator profile, rules with the parent rule `match /teams/{team}/requests/{id} { allow list: if member(team); }`.
+   Reference: 200 ("without a delimiter the emulator profile preserves its old target": `variant != "single" && (!strict ||
+   variant == "recursive")`). C: 403. The decision is `se_authorize` (native/services/femu_storage.c:4996-4999): it proves a list
+   with the abstract tail `fireemu-list-prefix` (no delimiter) the same way in both profiles; the emulator profile's older
+   target (a list admitted by the parent rule alone) is not kept. */
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_parent_list(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_parent_list(void) {
+  w1_env_t x;
+  s7b_rules_env(&x, false,
+                "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    function member(team) {\n      return "
+                "request.auth != null && request.auth.uid == team;\n    }\n    match /teams/{team}/requests/{id}/{attachment} {\n      "
+                "allow get, create: if member(team) && attachment == 'allowed.txt';\n      allow list: if member(team);\n    }\n    "
+                "match /teams/{team}/requests/{id} { allow list: if member(team); }\n  }\n}\n");
+  const char *authorization = s7b_user_authz(&x);
+  CHECK(s7b_wlist(&x, "teams/u1/requests/request-a/", NULL, authorization) == 200U);
+  CHECK(s7b_wlist(&x, "teams/u1/requests/empty-request/", NULL, authorization) == 200U);
+  w1_close(&x);
+}
+
+/* Ports `storage_list_preserves_concrete_marker_names` (storage.rs:11360): a rule that names a concrete marker (`fireemu-
+   placeholder`, `fireemu-any-prefix`) as a real folder name still proves access for that name only; the query-proof markers
+   do not collide with it. Strict, anonymous. */
+static FEMU_TEST_NOINLINE void test_s7b_rules_list_concrete_marker_names(void) {
+  static const char *const k_owners[] = {"fireemu-placeholder", "fireemu-any-prefix"};
+  for (size_t o = 0U; o < 2U; o++) {
+    const char *owner = k_owners[o];
+    char rules[1024], prefix[160];
+    snprintf(rules, sizeof(rules),
+             "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/{known=**}/boundary/{rest} { allow list: if "
+             "known == /files/%s; } }",
+             owner);
+    w1_env_t x;
+    s7b_rules_env(&x, true, rules);
+    for (int d = 1; d >= 0; d--) {
+      snprintf(prefix, sizeof(prefix), "files/%s/boundary/", owner);
+      CHECK(s7b_wlist(&x, prefix, d != 0 ? "/" : NULL, NULL) == (d != 0 ? 200U : 403U));
+      CHECK(s7b_wlist(&x, "files/outsider/boundary/", d != 0 ? "/" : NULL, NULL) == 403U);
+    }
+    w1_close(&x);
+    char patterns[3][384];
+    snprintf(patterns[0], sizeof(patterns[0]), "/files/{owner}/{rest=**} { allow list: if owner == '%s'; }", owner);
+    snprintf(patterns[1], sizeof(patterns[1]), "/files/%s/{rest=**} { allow list: if true; }", owner);
+    snprintf(patterns[2], sizeof(patterns[2]), "/files/{owner} { match /{rest=**} { allow list: if owner == '%s'; } }", owner);
+    for (size_t p = 0U; p < 3U; p++) {
+      snprintf(rules, sizeof(rules), "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match %s } }", patterns[p]);
+      s7b_rules_env(&x, true, rules);
+      for (int d = 1; d >= 0; d--) {
+        snprintf(prefix, sizeof(prefix), "files/%s/", owner);
+        CHECK(s7b_wlist(&x, prefix, d != 0 ? "/" : NULL, NULL) == 200U);
+        CHECK(s7b_wlist(&x, "files/outsider/", d != 0 ? "/" : NULL, NULL) == 403U);
+      }
+      w1_close(&x);
+    }
+  }
+}
+
+/* Ports `storage_list_unknown_attachment_cannot_prove_access` (storage.rs:11395): a list rule whose condition depends on
+   the unknown last segment proves nothing (403) whatever the bucket holds, unless the condition is true regardless
+   (`|| true`); no delimiter, an empty one or `.` never proves it; a rule for the literal object `files/allowed.txt` does not
+   admit listing `files/`. */
+static FEMU_TEST_NOINLINE void test_s7b_rules_list_unknown_attachment(void) {
+  static const struct {
+    const char *condition;
+    uint16_t want;
+  } k_conditions[] = {{"attachment == 'allowed.txt'", 403U},
+                      {"attachment != 'secret.txt'", 403U},
+                      {"attachment == 'fireemu-placeholder'", 403U},
+                      {"attachment.matches('.*')", 403U},
+                      {"attachment == 'allowed.txt' || true", 200U}};
+  for (size_t c = 0U; c < 5U; c++) {
+    char rules[512];
+    snprintf(rules, sizeof(rules),
+             "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/files/{attachment} { allow list: if %s; } }",
+             k_conditions[c].condition);
+    w1_env_t x;
+    s7b_rules_env(&x, true, rules);
+    for (int populated = 0; populated < 2; populated++) {
+      if (populated != 0) CHECK(s7b_wupload(&x, "files/allowed.txt", "Bearer owner") == 200U);
+      if (s7b_wlist(&x, "files/", "/", NULL) != k_conditions[c].want) {
+        fprintf(stderr, "%s populated=%d\n", k_conditions[c].condition, populated);
+      }
+      CHECK(s7b_wlist(&x, "files/", "/", NULL) == k_conditions[c].want);
+      static const char *const k_delimiters[] = {NULL, "", "."};
+      for (size_t d = 0U; d < 3U; d++) CHECK(s7b_wlist(&x, "files/", k_delimiters[d], NULL) == 403U);
+    }
+    w1_close(&x);
+  }
+  w1_env_t x;
+  s7b_rules_env(&x, true,
+                "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/files/allowed.txt { allow list: if true; } }");
+  CHECK(s7b_wupload(&x, "files/allowed.txt", "Bearer owner") == 200U);
+  CHECK(s7b_wlist(&x, "files/", "/", NULL) == 403U);
+  w1_close(&x);
+}
+
+/* Ports `storage_list_uses_one_firestore_budget_and_one_denial` (storage.rs:11431), the answers: a list rule that reads
+   Firestore flags is judged once (`a && a` reads one document and admits; `a && b && c` is over the Storage rules' read
+   budget and is refused 403). The reference counts reads through a `CountingFlags` document access and counts denials
+   through the denial log; this build has neither hook (grep `denial_log|CountingFlags` over native/ and test/ finds
+   nothing), so those counts are `not applicable`. */
+static FEMU_TEST_NOINLINE void test_s7b_rules_list_firestore_budget(void) {
+  static const struct {
+    const char *flags[3];
+    size_t count;
+    uint16_t want;
+  } k_cases[] = {{{"a", "a", NULL}, 2U, 200U}, {{"a", "b", "c"}, 3U, 403U}};
+  for (size_t c = 0U; c < 2U; c++) {
+    char condition[512] = "";
+    for (size_t i = 0U; i < k_cases[c].count; i++) {
+      snprintf(condition + strlen(condition), sizeof(condition) - strlen(condition),
+               "%sfirestore.exists(/databases/(default)/documents/flags/%s)", i > 0U ? " && " : "", k_cases[c].flags[i]);
+    }
+    char rules[1024];
+    snprintf(rules, sizeof(rules),
+             "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/gated/{attachment} { allow list: if %s; } }",
+             condition);
+    w1_env_t x;
+    s7b_rules_env(&x, true, rules);
+    static const char *const k_docs[] = {"a", "b", "c"};
+    for (size_t d = 0U; d < 3U; d++) {
+      char path[160];
+      snprintf(path, sizeof(path), "/v1/projects/p1/databases/(default)/documents/flags/%s", k_docs[d]);
+      CHECK(sac_req(&x.e, "PATCH", path, "", "Bearer owner", "{\"fields\":{\"open\":{\"booleanValue\":true}}}") == 200U);
+    }
+    CHECK(s7b_wlist(&x, "gated/", "/", NULL) == k_cases[c].want);
+    w1_close(&x);
+  }
+}
+
+/* Ports `storage_list_proof_is_independent_of_names_and_population` (storage.rs:11479, a proptest of 32 cases): whatever the
+   parent and request names, with or without objects in the bucket, a recursive or single-segment capture, the member's list
+   with a delimiter is admitted, without one only the recursive capture admits it, another team's, the placeholder names'
+   and an anonymous list are refused, and the owner lists freely. Deterministic names stand in for the drawn ones. */
+static FEMU_TEST_NOINLINE void test_s7b_rules_list_proof_independent_of_names(void) {
+  static const struct {
+    const char *parent, *request_id;
+  } k_names[] = {{"a", "r"}, {"zz9", "request1"}, {"parent", "x0y1z2"}, {"p1234567", "q"}};
+  for (size_t n = 0U; n < 4U; n++) {
+    for (int populated = 0; populated < 2; populated++) {
+      for (int recursive = 0; recursive < 2; recursive++) {
+        char rules[768];
+        snprintf(rules, sizeof(rules),
+                 "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/%s/{team}/requests/{id}/%s { allow list: if "
+                 "request.auth != null && request.auth.uid == team; } }",
+                 k_names[n].parent, recursive != 0 ? "{attachment=**}" : "{attachment}");
+        w1_env_t x;
+        s7b_rules_env(&x, true, rules);
+        const char *authorization = s7b_user_authz(&x);
+        char prefix[160], object[200];
+        snprintf(prefix, sizeof(prefix), "%s/u1/requests/%s/", k_names[n].parent, k_names[n].request_id);
+        if (populated != 0) {
+          snprintf(object, sizeof(object), "%sallowed.txt", prefix);
+          CHECK(s7b_wupload(&x, object, "Bearer owner") == 200U);
+          snprintf(object, sizeof(object), "%snested/secret.txt", prefix);
+          CHECK(s7b_wupload(&x, object, "Bearer owner") == 200U);
+        }
+        CHECK(s7b_wlist(&x, prefix, "/", authorization) == 200U);
+        CHECK(s7b_wlist(&x, prefix, NULL, authorization) == (recursive != 0 ? 200U : 403U));
+        static const char *const k_teams[] = {"other", "fireemu-placeholder", "fireemu-any-prefix"};
+        for (size_t t = 0U; t < 3U; t++) {
+          snprintf(object, sizeof(object), "%s/%s/requests/%s/", k_names[n].parent, k_teams[t], k_names[n].request_id);
+          CHECK(s7b_wlist(&x, object, "/", authorization) == 403U);
+        }
+        CHECK(s7b_wlist(&x, prefix, "/", NULL) == 403U);
+        CHECK(s7b_wlist(&x, prefix, NULL, "Bearer owner") == 200U);
+        w1_close(&x);
+      }
+    }
+  }
+}
+
+/* Ports the answer half of `a_storage_rules_denial_reaches_the_denial_log` (storage.rs:11125): an anonymous multipart upload
+   under rules that need `request.auth != null` is the same 403 with and without a denial log. The log itself
+   (`StorageDenialLog`, `RulesDenial` with service, method, path, location, uid, reason and the evaluated conditions) is
+   `not applicable`: this build has no denial log (grep `denial_log|RulesDenial|rules_denial` over native/ finds nothing). */
+static FEMU_TEST_NOINLINE void test_s7b_rules_denial_answer(void) {
+  s2_env_t s;
+  s5_open(&s, true,
+          "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /{name} {\n      allow write: if "
+          "request.auth != null;\n    }\n  }\n}\n");
+  CHECK(s7b_anon_multipart(&s, "first.txt") == 403U);
+  CHECK(s2_body_is(kSsDeniedBody));
+  CHECK(s7b_anon_multipart(&s, "second.txt") == 403U);
+  CHECK(s2_body_is(kSsDeniedBody));
+  s2_close(&s);
 }
 
 /* @@END@@ */
