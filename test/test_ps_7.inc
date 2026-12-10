@@ -6,6 +6,8 @@
    test/data/pubsub/rest-oracle.json holds the reference's answers to fixed request sequences (recorded by
    tools/pubsub-rest-oracle/record.py on a frozen clock), replayed here byte for byte. */
 
+#include "femu_product_registry.h"
+#include "femu_ps_port.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ps_service.h"
@@ -17,6 +19,7 @@
   X(test_ps_7_body_bounds)        \
   X(test_ps_7_query_decoding)     \
   X(test_ps_7_project_boundary)   \
+  X(test_ps_7_port)               \
   X(test_ps_7_admission)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
@@ -372,6 +375,140 @@ static FEMU_TEST_NOINLINE void test_ps_7_project_boundary(void) {
     femu_ps_rest_reply_free(&reply);
     femu_ps_service_destroy(&svc);
   }
+}
+
+/* --- The port --- */
+
+static uint64_t g_ps7_now;
+static uint64_t ps7_clock(void) { return g_ps7_now; }
+
+static void ps7_port_start(femu_server_t *srv, const femu_ps_settings_t *settings) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-test";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(PS7_CLOCK_SECONDS, 0U);
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled = true;
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].port = 0U;
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].ops = &femu_ps_product_ops;
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].settings = settings;
+  CHECK(femu_server_init(srv, &cfg));
+  CHECK(srv->bound_product_port[FEMU_PRODUCT_PUBSUB] != 0U);
+  CHECK(femu_ps_port_service(srv) != NULL);
+}
+
+static int ps7_connect(femu_server_t *srv) {
+  int fd = m7_connect_loopback(srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  for (int i = 0; i < 5; i++) (void)femu_server_step(srv, 1);
+  return fd;
+}
+
+/* One request with a JSON body; reads until the answer's body has arrived (`needle`). */
+static size_t ps7_http(femu_server_t *srv, int fd, const char *method, const char *path, const char *body,
+                       uint8_t *buf, size_t cap, const char *needle) {
+  char req[1024];
+  int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s", method,
+                   path, strlen(body), body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  m7_send_all(srv, fd, req, (size_t)n);
+  if (needle == NULL) return 0U;
+  bool closed = false;
+  return si_read_until(srv, fd, buf, cap, 0U, needle, &closed);
+}
+
+/* The settings reach the service; a strict unary Pull without `returnImmediately` waits: it is answered once a
+ * message arrives (polled every 25 ms), with the last empty answer after 20 s, and a client that leaves stops it
+ * (lib.rs `pull_unary`). The emulator profile answers at once. */
+static FEMU_TEST_NOINLINE void test_ps_7_port(void) {
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = true;
+  settings.seed = PS7_SEED;
+  femu_server_t srv;
+  ps7_port_start(&srv, &settings);
+  CHECK(femu_ps_port_service(&srv)->strict);
+  static uint8_t buf[8192];
+  int fd = ps7_connect(&srv);
+  size_t n = ps7_http(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", "{}", buf, sizeof(buf), "}\n");
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && n > 0U);
+  CHECK(strstr((const char *)buf, "application/json; charset=UTF-8") != NULL);
+  ps7_http(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/orders-sub",
+           "{\"topic\":\"projects/demo-app/topics/orders\"}", buf, sizeof(buf), "}\n");
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL);
+
+  /* A waiting Pull: nothing comes back while the subscription is empty. */
+  int waiter = ps7_connect(&srv);
+  ps7_http(&srv, waiter, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{\"maxMessages\":1}", NULL, 0U,
+           NULL);
+  bool closed = false;
+  for (int i = 0; i < 4; i++) {
+    g_ps7_now += 25U;
+    CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U && !closed);
+  }
+  ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", "{\"messages\":[{\"data\":\"eA==\"}]}", buf,
+           sizeof(buf), "}\n");
+  CHECK(strstr((const char *)buf, "messageIds") != NULL);
+  g_ps7_now += 25U;
+  n = si_read_until(&srv, waiter, buf, sizeof(buf), 0U, "}\n}\n", &closed);
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && strstr((const char *)buf, "\"data\": \"eA==\"") != NULL);
+
+  /* Nothing arrives: the last empty answer after 20 s, not before. */
+  ps7_http(&srv, waiter, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{\"maxMessages\":1}", NULL, 0U,
+           NULL);
+  CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U && !closed);
+  g_ps7_now += 19990U;
+  CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U && !closed);
+  g_ps7_now += 10U;
+  n = si_read_until(&srv, waiter, buf, sizeof(buf), 0U, "\r\n\r\n{}\n", &closed);
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && !closed);
+
+  /* `returnImmediately` answers at once. */
+  ps7_http(&srv, waiter, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+           "{\"maxMessages\":1,\"returnImmediately\":true}", buf, sizeof(buf), "\r\n\r\n{}\n");
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL);
+
+  /* A waiting Pull whose subscription is deleted ends with the error. */
+  ps7_http(&srv, waiter, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{\"maxMessages\":1}", NULL, 0U,
+           NULL);
+  CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U);
+  ps7_http(&srv, fd, "DELETE", "/v1/projects/demo-app/subscriptions/orders-sub", "", buf, sizeof(buf), "}\n");
+  g_ps7_now += 25U;
+  si_read_until(&srv, waiter, buf, sizeof(buf), 0U, "}\n}\n", &closed);
+  CHECK(strstr((const char *)buf, "HTTP/1.1 404") != NULL && strstr((const char *)buf, "NOT_FOUND") != NULL);
+
+  /* A client that leaves while waiting: the held Pull is dropped, and a message published later stays available. */
+  ps7_http(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/orders-sub",
+           "{\"topic\":\"projects/demo-app/topics/orders\"}", buf, sizeof(buf), "}\n");
+  ps7_http(&srv, waiter, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{\"maxMessages\":1}", NULL, 0U,
+           NULL);
+  CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U);
+  close(waiter);
+  for (int i = 0; i < 10; i++) (void)femu_server_step(&srv, 1);
+  ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", "{\"messages\":[{\"data\":\"eQ==\"}]}", buf,
+           sizeof(buf), "}\n");
+  g_ps7_now += 100U;
+  for (int i = 0; i < 10; i++) (void)femu_server_step(&srv, 1);
+  ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull",
+           "{\"maxMessages\":1,\"returnImmediately\":true}", buf, sizeof(buf), "}\n}\n");
+  CHECK(strstr((const char *)buf, "\"data\": \"eQ==\"") != NULL);
+  close(fd);
+  femu_server_destroy(&srv);
+
+  /* Without settings the port takes the server's profile (emulator here), and a Pull answers at once. */
+  ps7_port_start(&srv, NULL);
+  CHECK(!femu_ps_port_service(&srv)->strict);
+  fd = ps7_connect(&srv);
+  ps7_http(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", "{}", buf, sizeof(buf), "\"}");
+  ps7_http(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/orders-sub",
+           "{\"topic\":\"projects/demo-app/topics/orders\"}", buf, sizeof(buf), "\"ACTIVE\"");
+  n = ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{}", buf, sizeof(buf),
+               "\r\n\r\n{}");
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && n > 0U);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
 }
 
 /* admission.rs: the strict bounds and their messages. */

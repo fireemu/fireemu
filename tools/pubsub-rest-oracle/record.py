@@ -2,6 +2,7 @@
 """Records the reference's answers to the Pub/Sub REST cases into test/data/pubsub/rest-oracle.json.
 
 usage: python3 tools/pubsub-rest-oracle/record.py [<reference fireemu binary>]
+       python3 tools/pubsub-rest-oracle/record.py --compare build/femu_cli
 
 The default binary is ~/work/firebase-emulator/target/debug/fireemu. Every set runs on a fresh server with a frozen
 clock at 2026-01-02T03:04:05Z and the default seed, so the answers (message ids, ack ids, etags) are deterministic.
@@ -28,7 +29,35 @@ SETS = [
 ]
 
 
+def compare(femu_cli):
+    """Runs the recorded sets against `femu_cli up` over HTTP and prints the cases whose answers differ."""
+    work = tempfile.mkdtemp()
+    recorded = json.load(open(os.path.join(ROOT, "test", "data", "pubsub", "rest-oracle.json")))
+    differ = 0
+    for entry in recorded:
+        config = {"schemaVersion": 1, "profile": "strict" if entry["strict"] else "emulator",
+                  "daemon": {"clockStart": CLOCK}}
+        if entry["token"] is not None:
+            config["pubsub"] = {"authentication": {"localBearerToken": entry["token"]}}
+        config_path = os.path.join(work, entry["set"] + ".config.json")
+        json.dump(config, open(config_path, "w"))
+        cases_path = os.path.join(work, entry["set"] + ".cases.json")
+        json.dump([{"name": c["name"], "method": c["method"], "path": c["path"], "headers": c["headers"],
+                    "body": c["body"]} for c in entry["cases"]], open(cases_path, "w"))
+        result_path = os.path.join(work, entry["set"] + ".out.json")
+        subprocess.run([sys.executable, os.path.join(HERE, "oracle.py"), "femu", femu_cli, config_path, cases_path,
+                        result_path], check=True)
+        for want, got in zip(entry["cases"], json.load(open(result_path))):
+            if (want["status"], want["type"], want["answer"]) != (got["status"], got["type"], got["body"]):
+                differ += 1
+                print(entry["set"], want["name"], want["status"], got["status"])
+    print(differ, "cases differ")
+    return 1 if differ else 0
+
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--compare":
+        sys.exit(compare(os.path.abspath(sys.argv[2])))
     work = tempfile.mkdtemp()
     subprocess.run([sys.executable, os.path.join(HERE, "cases.py")], cwd=work, check=True)
     out = []

@@ -25,6 +25,9 @@
 #include "femu_ps_snapshot.h"
 #include "femu_ps_pb_wire.h"
 
+/* The broker seed of a daemon with the default `daemon.seed` (42): daemon.rs:396 draws it as `seed ^ 0x5053_5542`. */
+#define FEMU_PS_DEFAULT_SEED (42ULL ^ 0x50535542ULL)
+
 /* What the configuration says about Pub/Sub (`configured_pubsub_handle`, daemon.rs). The strings are copied. */
 typedef struct {
   bool strict;                      /* `PagingPolicy::Strict` */

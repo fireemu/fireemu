@@ -63,8 +63,7 @@ def main():
         cmd = [binary, "up", "--config", config, "--only", "pubsub", "--pubsub-port", str(port), "--ui-port", "0",
                "--hub-port", "0", "--logging-port", "0", "--log-verbosity", "quiet"]
     else:
-        cmd = [binary, "up", "--config", config, "--only", "pubsub", "--pubsub-port", str(port), "--ui-port", "0",
-               "--hub-port", "0", "--logging-port", "0"]
+        cmd = [binary, "up", "--config", config, "--only", "pubsub", "--pubsub-port", str(port)]
     proc = subprocess.Popen(cmd, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             stderr=open(os.path.join(work, "stderr.txt"), "w"))
     try:

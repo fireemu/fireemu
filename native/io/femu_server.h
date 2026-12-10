@@ -47,6 +47,9 @@ typedef struct {
   /* The `ready.json` `environment` variable that carries the port's `127.0.0.1:<port>` (`NULL` = none). Only
    * `[A-Z0-9_]` names are written. */
   const char *ready_env;
+  /* The product's own settings, handed to its `create` as `srv->product_settings[i]` (`NULL` = its defaults). The
+   * caller keeps them alive while the server runs. */
+  const void *settings;
 } femu_server_product_port_t;
 
 typedef struct {
@@ -261,6 +264,8 @@ typedef struct {
   uint16_t bound_product_port[FEMU_SERVER_MAX_PRODUCT_PORTS]; /* `0` while that product port is not open */
   const struct femu_product_ops *product_ops[FEMU_SERVER_MAX_PRODUCT_PORTS];
   void *product_ctx[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
+  const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
   /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
   struct femu_session_registry *sessions;

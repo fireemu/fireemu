@@ -3785,6 +3785,7 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
     if (!pp->enabled) continue;
     srv->product_ops[i] = pp->ops;
+    srv->product_settings[i] = pp->settings;
     if (pp->ops->create != NULL) {
       srv->product_ctx[i] = pp->ops->create(srv);
       if (srv->product_ctx[i] == NULL) return false;
