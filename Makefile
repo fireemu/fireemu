@@ -93,6 +93,14 @@ PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter_diff.c
 PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter.c
 PUBSUB_SRCS += native/pubsub/femu_ps_snapshot.c
 PUBSUB_SRCS += native/pubsub/femu_ps_snapshot_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_rest_json.c
+PUBSUB_SRCS += native/pubsub/femu_ps_service.c
+PUBSUB_SRCS += native/pubsub/femu_ps_rest.c
+PUBSUB_SRCS += native/pubsub/femu_ps_grpc.c
+PUBSUB_SRCS += native/pubsub/femu_ps_stream.c
+PUBSUB_SRCS += native/pubsub/femu_ps_push.c
+PUBSUB_SRCS += native/pubsub/femu_ps_pusher.c
+PUBSUB_SRCS += native/pubsub/femu_ps_port.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -202,6 +210,7 @@ FUZZ_TARGETS += rtdb_regex
 FUZZ_TARGETS += ps_registry
 FUZZ_TARGETS += ps_delivery
 FUZZ_TARGETS += rtdb_json
+FUZZ_TARGETS += ps_net
 FUZZ_TARGETS += rtdb_rest
 FUZZ_TARGETS += ui_path
 FUZZ_TARGETS += rtdb_rules

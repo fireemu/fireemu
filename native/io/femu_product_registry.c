@@ -1,5 +1,7 @@
 #include "femu_product_registry.h"
 
+#include "femu_ps_port.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -57,7 +59,7 @@ static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
                                &femu_rtdb_product_ops, &femu_product_unimplemented_database_ops},
 
     [FEMU_PRODUCT_PUBSUB] = {"pubsub", FEMU_PRODUCT_PORT_PUBSUB_DEFAULT, "PUBSUB_EMULATOR_HOST",
-                             &femu_product_unimplemented_pubsub_ops, &femu_product_unimplemented_pubsub_ops},
+                             &femu_ps_product_ops, &femu_product_unimplemented_pubsub_ops},
 };
 
 static const product_row_t *row_of(femu_product_id_t id) {

@@ -686,8 +686,10 @@ static FEMU_TEST_NOINLINE void test_infra_s3_placeholder_ports(void) {
   femu_server_t srv;
   femu_server_config_t cfg;
   s3_config(&cfg, true, true);
-  /* The Realtime Database has its own ops now (RTDB-5); the placeholder is still what a product without ops gets. */
+  /* The Realtime Database (RTDB-5) and Pub/Sub (PS-7) have their own ops now; the placeholders are still what a
+   * product without ops gets, and they are the ones checked here. */
   cfg.product_ports[FEMU_PRODUCT_DATABASE].ops = &femu_product_unimplemented_database_ops;
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].ops = &femu_product_unimplemented_pubsub_ops;
   CHECK(femu_server_init(&srv, &cfg));
   uint16_t db = srv.bound_product_port[FEMU_PRODUCT_DATABASE], ps = srv.bound_product_port[FEMU_PRODUCT_PUBSUB];
   CHECK(db != 0U && ps != 0U && db != ps && db != srv.bound_http_port && ps != srv.bound_firestore_port);
@@ -2087,10 +2089,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
                                 "--database-port", "0", "--pubsub-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_both, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] != 0U && ports[1] != 0U && ports[0] != ports[1]);
-  /* The Realtime Database serves REST (RTDB-5): `GET /` lacks `.json`. Pub/Sub is still the placeholder. */
-  CHECK(strncmp(status[0], "HTTP/1.1 400 Bad Request\r\n", 26U) == 0 && strncmp(status[1], "HTTP/1.1 501 Not Implemented\r\n", 30U) == 0);
+  /* The Realtime Database serves REST (RTDB-5): `GET /` lacks `.json` (400). Pub/Sub is served since PS-7: `/` is
+   * outside its REST surface (404). Neither placeholder note is printed. */
+  CHECK(strncmp(status[0], "HTTP/1.1 400 Bad Request\r\n", 26U) == 0 && strncmp(status[1], "HTTP/1.1 404 Not Found\r\n", 24U) == 0);
   CHECK(ci_run_cli(k_both, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) != NULL);
+  CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) == NULL);
   /* One flag. */
   const char *const k_db[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
                               "--database-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
@@ -2099,7 +2102,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   const char *const k_ps[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
                               "--pubsub-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_ps, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) != NULL);
+  CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) == NULL);
 
   /* `--only` decides: a product it leaves out does not start even with its flag. */
   const char *const k_only_ps[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
@@ -2157,7 +2160,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   const char *const k_only_default[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port",
                                         "0", "--only", "pubsub", "--pubsub-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_only_default, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(errout, k_ps_note) != NULL && strstr(errout, k_db_note) == NULL);
+  CHECK(strstr(errout, k_ps_note) == NULL && strstr(errout, k_db_note) == NULL);
 
   /* `firebase.json`'s `emulators.pubsub` starts Pub/Sub; the flag's port wins over the file's. */
   fp = fopen(fbj, "wb");
@@ -2189,7 +2192,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   const char *const k_secret[] = {"femu_cli", "up", "--config", badconf, "--http-port", "0", "--firestore-port", "0",
                                   "--functions-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_secret, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(out, "s3-cli-secret") == NULL && strstr(errout, "s3-cli-secret") == NULL && strstr(errout, k_ps_note) != NULL);
+  CHECK(strstr(out, "s3-cli-secret") == NULL && strstr(errout, "s3-cli-secret") == NULL && strstr(errout, k_ps_note) == NULL);
 
   (void)unlink(ready);
   (void)unlink(conf);

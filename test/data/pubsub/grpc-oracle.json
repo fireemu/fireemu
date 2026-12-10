@@ -1,0 +1,2890 @@
+[
+ {
+  "set": "main-emulator",
+  "strict": false,
+  "token": null,
+  "cases": [
+   {
+    "name": "createTopic",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161"
+   },
+   {
+    "name": "createTopicDup",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=orders).",
+    "response": null
+   },
+   {
+    "name": "createTopicShort",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1b70726f6a656374732f64656d6f2d6170702f746f706963732f6162",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects/demo-app/topics/ab). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicBadProject",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1470726f6a656374732f2f746f706963732f616263",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects//topics/abc). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicEmpty",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "",
+    "code": 3,
+    "details": "Invalid resource name given (name=). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicGoog",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2370726f6a656374732f64656d6f2d6170702f746f706963732f676f6f672d746f706963",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects/demo-app/topics/goog-topic). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicOptions",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c"
+   },
+   {
+    "name": "createTopicRetentionShort",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f73686f72742d7265744202083c",
+    "code": 3,
+    "details": "The value for message retention duration is out of bounds. You passed 1m in the request, but the value must be between 10m and 744h.",
+    "response": null
+   },
+   {
+    "name": "createTopicBadLabel",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b6579120176",
+    "code": 0,
+    "details": "",
+    "response": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b6579120176"
+   },
+   {
+    "name": "createTopicSchema",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2570726f6a656374732f64656d6f2d6170702f746f706963732f736368656d612d746f706963321d0a1b70726f6a656374732f64656d6f2d6170702f736368656d61732f73",
+    "code": 12,
+    "details": "topic.schema_settings is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "createTopicPzs",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f7069633801",
+    "code": 0,
+    "details": "",
+    "response": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "createDeadLetterTopic",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164",
+    "code": 0,
+    "details": "",
+    "response": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164"
+   },
+   {
+    "name": "getTopic",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161"
+   },
+   {
+    "name": "getTopicOptions",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f61726368697665",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c"
+   },
+   {
+    "name": "getTopicMissing",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "getTopicBadName",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a0d746f706963732f6f7264657273",
+    "code": 3,
+    "details": "Invalid resource name given (name=topics/orders). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "updateTopicLabels",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a2c0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d12016212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120162"
+   },
+   {
+    "name": "updateTopicRetention",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a260a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273420308a038121c0a1a6d6573736167655f726574656e74696f6e5f6475726174696f6e",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicInTransit",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a2f0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0c0a0875732d65617374311001122b0a296d6573736167655f73746f726167655f706f6c6963792e656e666f7263655f696e5f7472616e736974",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201621a021001"
+   },
+   {
+    "name": "updateTopicRegions",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a3b0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a180a0875732d65617374310a0c6575726f70652d776573743112340a326d6573736167655f73746f726167655f706f6c6963792e616c6c6f7765645f70657273697374656e63655f726567696f6e73",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201621a1a0a0875732d65617374310a0c6575726f70652d77657374311001"
+   },
+   {
+    "name": "updateTopicNoMask",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicNoTopic",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "12080a066c6162656c73",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicBadPath",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312060a046e616d65",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicMissing",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e6712080a066c6162656c73",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "listTopics",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a770a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a310a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b65791201760a480a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201621a1a0a0875732d65617374310a0c6575726f70652d776573743110010a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "listTopicsPage",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701002",
+    "code": 0,
+    "details": "",
+    "response": "0a770a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164122170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564"
+   },
+   {
+    "name": "listTopicsBadToken",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701a086e6f6e73656e7365",
+    "code": 0,
+    "details": "",
+    "response": "0a770a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a310a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b65791201760a480a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201621a1a0a0875732d65617374310a0c6575726f70652d776573743110010a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "listTopicsNegative",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d61707010ffffffffffffffffff01",
+    "code": 0,
+    "details": "",
+    "response": "0a770a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a310a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b65791201760a480a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201621a1a0a0875732d65617374310a0c6575726f70652d776573743110010a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "listTopicsBadProject",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a0864656d6f2d617070",
+    "code": 3,
+    "details": "project must be projects/{project}",
+    "response": null
+   },
+   {
+    "name": "listTopicsOther",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1270726f6a656374732f6f746865722d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "createSub",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328144a060a0161120131",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328144a060a0161120131"
+   },
+   {
+    "name": "createSubDup",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=orders-sub).",
+    "response": null
+   },
+   {
+    "name": "createSubMissingTopic",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6c6f73742d737562122070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSubNoTopic",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2c70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6e6f2d746f7069632d737562",
+    "code": 3,
+    "details": "Invalid resource name given (name=). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createSubShortAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2970726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f73686f72742d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732805",
+    "code": 0,
+    "details": "",
+    "response": "0a2970726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f73686f72742d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732805"
+   },
+   {
+    "name": "createSubLongAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6c6f6e672d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328d904",
+    "code": 3,
+    "details": "ackDeadlineSeconds must be 1..=600",
+    "response": null
+   },
+   {
+    "name": "createSubNegativeAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6e65672d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328fdffffffffffffffff01",
+    "code": 3,
+    "details": "ackDeadlineSeconds must be positive",
+    "response": null
+   },
+   {
+    "name": "createSubFilter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736215617474726962757465732e6b696e64203d20227822",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6215617474726962757465732e6b696e64203d20227822"
+   },
+   {
+    "name": "createSubBadFilter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6261642d66696c746572121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736211617474726962757465732e6b696e64203d",
+    "code": 3,
+    "details": "expected a quoted string",
+    "response": null
+   },
+   {
+    "name": "createSubDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c"
+   },
+   {
+    "name": "createSubDeadLetterLow",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d6c6f77121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561641002",
+    "code": 3,
+    "details": "The value for max_delivery_attempts is too small. You passed 2 in the request, but the minimum value is 5.",
+    "response": null
+   },
+   {
+    "name": "createSubPush",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322340a17687474703a2f2f3132372e302e302e313a392f7075736812190a0e782d676f6f672d76657273696f6e120776316265746131",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322340a17687474703a2f2f3132372e302e302e313a392f7075736812190a0e782d676f6f672d76657273696f6e120776316265746131280a"
+   },
+   {
+    "name": "createSubPushPlain",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368280a"
+   },
+   {
+    "name": "getSubPushPlain",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368280a"
+   },
+   {
+    "name": "createSubPushBad",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d626164121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322140a126674703a2f2f6578616d706c652e636f6d2f",
+    "code": 3,
+    "details": "Invalid push endpoint given (endpoint=ftp://example.com/). Refer to https://cloud.google.com/pubsub/subscriber%23create for more information.",
+    "response": null
+   },
+   {
+    "name": "createSubRetention",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572733801420308b0095a060a040880a305",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a3801420308b0095a060a040880a305"
+   },
+   {
+    "name": "createSubOrdering",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572735001",
+    "code": 0,
+    "details": "",
+    "response": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a5001"
+   },
+   {
+    "name": "createSubExactlyOnce",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f65786163746c79121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273800101",
+    "code": 12,
+    "details": "subscription.enable_exactly_once_delivery is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "createSubBigQuery",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f62712d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572739201070a05702e642e74",
+    "code": 12,
+    "details": "subscription.bigquery_config is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "getSub",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328144a060a0161120131"
+   },
+   {
+    "name": "getSubDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c"
+   },
+   {
+    "name": "getSubPush",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322340a17687474703a2f2f3132372e302e302e313a392f7075736812190a0e782d676f6f672d76657273696f6e120776316265746131280a"
+   },
+   {
+    "name": "getSubMissing",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "getSubBadName",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a0a6f72646572732d737562",
+    "code": 3,
+    "details": "Invalid resource name given (name=orders-sub). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "updateSubLabels",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a340a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375624a060a016212013212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328144a060a0162120132"
+   },
+   {
+    "name": "updateSubAck",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2e0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562281e12160a1461636b5f646561646c696e655f7365636f6e6473",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273281e4a060a0162120132"
+   },
+   {
+    "name": "updateSubAckZero",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212160a1461636b5f646561646c696e655f7365636f6e6473",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a4a060a0162120132"
+   },
+   {
+    "name": "updateSubNoMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "update_mask is required",
+    "response": null
+   },
+   {
+    "name": "updateSubEmptyMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621200",
+    "code": 3,
+    "details": "Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.",
+    "response": null
+   },
+   {
+    "name": "updateSubNoSub",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "12080a066c6162656c73",
+    "code": 3,
+    "details": "update requires a subscription",
+    "response": null
+   },
+   {
+    "name": "updateSubBadPath",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212070a05746f706963",
+    "code": 3,
+    "details": "Invalid update_mask provided in the UpdateSubscriptionRequest: the 'topic' field in the Subscription is not mutable.",
+    "response": null
+   },
+   {
+    "name": "updateSubMissing",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a290a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6712080a066c6162656c73",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "updateSubPush",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d7375622200120d0a0b707573685f636f6e666967",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a"
+   },
+   {
+    "name": "listSubs",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a780a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c0a640a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6215617474726962757465732e6b696e64203d202278220a4e0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a50010a570a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a4a060a01621201320a6b0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368280a0a4d0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a0a5c0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a3801420308b0095a060a040880a3050a4e0a2970726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f73686f72742d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732805"
+   },
+   {
+    "name": "listSubsPage",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701003",
+    "code": 0,
+    "details": "",
+    "response": "0a780a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c0a640a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a6215617474726962757465732e6b696e64203d202278220a4e0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273280a5001122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562"
+   },
+   {
+    "name": "listSubsBadProject",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a0c70726f6a656374732f612f62",
+    "code": 3,
+    "details": "project must be projects/{project}",
+    "response": null
+   },
+   {
+    "name": "listTopicSubs",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d7375620a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c74657265640a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f7264657265640a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375620a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d7375620a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e65640a2970726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f73686f72742d61636b"
+   },
+   {
+    "name": "listTopicSubsMissing",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "listTopicSubsBadName",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a0178",
+    "code": 3,
+    "details": "Invalid resource name given (name=x). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "publish",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312140a07ebceb9e9ce9ce912090a046b696e6412017812090a07efbe9fef6e9ceb",
+    "code": 0,
+    "details": "",
+    "response": "0a1132323235363138303333393838373439390a113232323532333630363739373734393938"
+   },
+   {
+    "name": "publishMissing",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e6712030a01ef",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "publishBadName",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a017412030a01ef",
+    "code": 3,
+    "details": "Invalid resource name given (name=t). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "publishNone",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "publishEmptyMessage",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731200",
+    "code": 3,
+    "details": "One or more messages in the publish request is empty. Each message must contain either non-empty data, or at least one attribute.",
+    "response": null
+   },
+   {
+    "name": "publishOrdered",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312080a03e9fdf52a016b12080a03e9fdf62a016b",
+    "code": 0,
+    "details": "",
+    "response": "0a1132323235383534313031393636323439370a113232323534373231333539353439393936"
+   },
+   {
+    "name": "publishIdIgnored",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312140a03ebdeb81a09636c69656e742d696422020805",
+    "code": 0,
+    "details": "",
+    "response": "0a113232323530393031363939343337343935"
+   },
+   {
+    "name": "publishGoogAttr",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312110a01eb120c0a07676f6f676b6579120176",
+    "code": 3,
+    "details": "The request contains an attribute key that is not valid (key=googkey). Attribute keys must be non-empty and must not begin with 'goog' (case-insensitive).",
+    "response": null
+   },
+   {
+    "name": "pull",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756210011802",
+    "code": 0,
+    "details": "",
+    "response": "0a470a1461636b2d33643263633330326463356165333461122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca060a3c0a1461636b2d6161653539386266333436356161636612240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca06"
+   },
+   {
+    "name": "pullRest",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0a3b0a1461636b2d3264643738653434653736656231373612230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b0a3b0a1461636b2d6238396133653739626462363537366412230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b0a380a1461636b2d6639303166393233663864316331383312200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca06"
+   },
+   {
+    "name": "pullZero",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "pullMissing",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6710011801",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "pullBadName",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a017310011801",
+    "code": 3,
+    "details": "Invalid resource name given (name=s). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics%23resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "pullPush",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d73756210011801",
+    "code": 0,
+    "details": "",
+    "response": "0a470a1461636b2d35336338323533303738626434303463122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca06"
+   },
+   {
+    "name": "pullTooMany",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562100118e907",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "pullDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0a490a1461636b2d31396261373963373030633465383939122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca0618010a3e0a1461636b2d3639666266323233346439366535623112240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca0618010a3d0a1461636b2d6165616164633734343763623438303712230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b18010a3d0a1461636b2d6134396237623334613237313832393612230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b18010a3a0a1461636b2d6130363739636438616438323363323212200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca061801"
+   },
+   {
+    "name": "pullFiltered",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c74657265641001180a",
+    "code": 0,
+    "details": "",
+    "response": "0a470a1461636b2d38313635633939646231323166376163122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca06"
+   },
+   {
+    "name": "modack",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562183c221461636b2d33643263633330326463356165333461221461636b2d61616535393862663334363561616366",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modackLong",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756218d904221461636b2d33643263633330326463356165333461221461636b2d61616535393862663334363561616366",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modackNegative",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756218ffffffffffffffffff01221461636b2d33643263633330326463356165333461221461636b2d61616535393862663334363561616366",
+    "code": 3,
+    "details": "ackDeadlineSeconds must be non-negative",
+    "response": null
+   },
+   {
+    "name": "modackNone",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562180a",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modackMissing",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67180a221461636b2d33643263633330326463356165333461221461636b2d61616535393862663334363561616366",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "ack",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121461636b2d33643263633330326463356165333461121461636b2d61616535393862663334363561616366",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackAgain",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121461636b2d33643263633330326463356165333461121461636b2d61616535393862663334363561616366",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackNone",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackGarbage",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120d6e6f742d616e2d61636b2d6964",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackMissing",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67121461636b2d32646437386534346537366562313736121461636b2d62383961336537396264623635373664121461636b2d66393031663932336638643163313833",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "ackRest",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121461636b2d32646437386534346537366562313736121461636b2d62383961336537396264623635373664121461636b2d66393031663932336638643163313833",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPush",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212160a14687474703a2f2f6c6f63616c686f73743a392f70",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPushBack",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPushMissing",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a060a0173120131",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "createSnapshotDup",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=snap).",
+    "response": null
+   },
+   {
+    "name": "createSnapshotGoog",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2570726f6a656374732f64656d6f2d6170702f736e617073686f74732f676f6f672d736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "snapshot id must not start with the reserved prefix 'goog'",
+    "response": null
+   },
+   {
+    "name": "createSnapshotNoSub",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617032122770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSnapshotBadName",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a05736e617033122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "snapshot name must be projects/{p}/snapshots/{s}",
+    "response": null
+   },
+   {
+    "name": "getSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/GetSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "getSnapshotMissing",
+    "path": "/google.pubsub.v1.Subscriber/GetSnapshot",
+    "authorization": [],
+    "sent": "0a2370726f6a656374732f64656d6f2d6170702f736e617073686f74732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "listSnapshots",
+    "path": "/google.pubsub.v1.Subscriber/ListSnapshots",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a530a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "listTopicSnapshots",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSnapshots",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170"
+   },
+   {
+    "name": "listTopicSnapshotsMissing",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSnapshots",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "updateSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a2a0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617022060a017312013212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120132"
+   },
+   {
+    "name": "updateSnapshotBadMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617012070a05746f706963",
+    "code": 3,
+    "details": "only the labels field can be updated",
+    "response": null
+   },
+   {
+    "name": "updateSnapshotNoMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 3,
+    "details": "update requires a non-empty update mask",
+    "response": null
+   },
+   {
+    "name": "updateSnapshotNone",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "",
+    "code": 3,
+    "details": "update requires a snapshot",
+    "response": null
+   },
+   {
+    "name": "seekTime",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120608f8eadcca06",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "pullAfterSeek",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0a470a1461636b2d35376135396533643532303436613761122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca060a3c0a1461636b2d3966646639646531313665376537303312240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca060a3b0a1461636b2d3333336638336130383466623233613512230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b0a3b0a1461636b2d6537663734643934653062663465313212230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b0a380a1461636b2d3531376633386135396461646465613612200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca06"
+   },
+   {
+    "name": "seekSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "seekSnapshotMissing",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a2370726f6a656374732f64656d6f2d6170702f736e617073686f74732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "seekNone",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "seek requires a time or a snapshot",
+    "response": null
+   },
+   {
+    "name": "seekMissingSub",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6712020801",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "deleteSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteSnapshotAgain",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 5,
+    "details": "Resource not found (resource=snap).",
+    "response": null
+   },
+   {
+    "name": "detach",
+    "path": "/google.pubsub.v1.Publisher/DetachSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 12,
+    "details": "DetachSubscription is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "deleteSub",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteSubAgain",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564",
+    "code": 5,
+    "details": "Resource not found (resource=filtered).",
+    "response": null
+   },
+   {
+    "name": "deleteTopic",
+    "path": "/google.pubsub.v1.Publisher/DeleteTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteTopicAgain",
+    "path": "/google.pubsub.v1.Publisher/DeleteTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 5,
+    "details": "Resource not found (resource=orders).",
+    "response": null
+   },
+   {
+    "name": "getSubDetached",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120f5f64656c657465642d746f7069635f280a4a060a0162120132"
+   },
+   {
+    "name": "listTopicsAfter",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a770a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a310a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b65791201760a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "truncated",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "notUtf8",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a02fffe",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: invalid string value: data is not UTF-8 encoded",
+    "response": null
+   },
+   {
+    "name": "nestedNotUtf8",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1870726f6a656374732f64656d6f2d6170702f746f706963732f781a020aff",
+    "code": 13,
+    "details": "failed to decode Protobuf message: invalid wire type value: 7",
+    "response": null
+   },
+   {
+    "name": "wrongWireType",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0d01020304",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetSubscriptionRequest.subscription: invalid wire type: ThirtyTwoBit (expected LengthDelimited)",
+    "response": null
+   },
+   {
+    "name": "unknownField",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f617263686976659a0601ff",
+    "code": 13,
+    "details": "failed to decode Protobuf message: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "unknownMethod",
+    "path": "/google.pubsub.v1.Publisher/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   },
+   {
+    "name": "unknownSubscriberMethod",
+    "path": "/google.pubsub.v1.Subscriber/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   }
+  ]
+ },
+ {
+  "set": "main-strict",
+  "strict": true,
+  "token": null,
+  "cases": [
+   {
+    "name": "createTopic",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161"
+   },
+   {
+    "name": "createTopicDup",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=orders).",
+    "response": null
+   },
+   {
+    "name": "createTopicShort",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1b70726f6a656374732f64656d6f2d6170702f746f706963732f6162",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects/demo-app/topics/ab). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicBadProject",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1470726f6a656374732f2f746f706963732f616263",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects//topics/abc). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicEmpty",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "",
+    "code": 3,
+    "details": "Invalid resource name given (name=). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicGoog",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2370726f6a656374732f64656d6f2d6170702f746f706963732f676f6f672d746f706963",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects/demo-app/topics/goog-topic). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createTopicOptions",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f617263686976651a160a0875732d65617374310a0875732d656173743110012a3670726f6a656374732f64656d6f2d6170702f6c6f636174696f6e732f75732f6b657952696e67732f722f63727970746f4b6579732f6b420308901c",
+    "code": 12,
+    "details": "topic.kms_key_name is refused by the strict profile: production checks the key against Cloud KMS and the Pub/Sub service agent's access to it; Fireemu has no Cloud KMS inventory, and production's answer is not recorded. Leave the field out, or select profile = \"emulator\", which stores it as given and returns it from get and list",
+    "response": null
+   },
+   {
+    "name": "createTopicRetentionShort",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f73686f72742d7265744202083c",
+    "code": 3,
+    "details": "The value for message retention duration is out of bounds. You passed 1m in the request, but the value must be between 10m and 744h.",
+    "response": null
+   },
+   {
+    "name": "createTopicBadLabel",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f6c6162656c6c6564120c0a07426164204b6579120176",
+    "code": 3,
+    "details": "You have passed an invalid argument to the service (argument=Invalid labels: Invalid field \"labels\"; key \"Bad Key\" does not conform to regular expression \"[\\p{Ll}\\p{Lo}][\\p{Ll}\\p{Lo}\\p{N}_-]{0,62}\"; first character \"B\" is not a non-uppercased letter (Unicode character class Ll or Lo)).",
+    "response": null
+   },
+   {
+    "name": "createTopicSchema",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2570726f6a656374732f64656d6f2d6170702f746f706963732f736368656d612d746f706963321d0a1b70726f6a656374732f64656d6f2d6170702f736368656d61732f73",
+    "code": 12,
+    "details": "topic.schema_settings is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "createTopicPzs",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f7069633801",
+    "code": 0,
+    "details": "",
+    "response": "0a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "createDeadLetterTopic",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164",
+    "code": 0,
+    "details": "",
+    "response": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164"
+   },
+   {
+    "name": "getTopic",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120161"
+   },
+   {
+    "name": "getTopicOptions",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f61726368697665",
+    "code": 5,
+    "details": "Resource not found (resource=archive).",
+    "response": null
+   },
+   {
+    "name": "getTopicMissing",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "getTopicBadName",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a0d746f706963732f6f7264657273",
+    "code": 3,
+    "details": "Invalid resource name given (name=topics/orders). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "updateTopicLabels",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a2c0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d12016212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120162"
+   },
+   {
+    "name": "updateTopicRetention",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a260a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273420308a038121c0a1a6d6573736167655f726574656e74696f6e5f6475726174696f6e",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicInTransit",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a2f0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0c0a0875732d65617374311001122b0a296d6573736167655f73746f726167655f706f6c6963792e656e666f7263655f696e5f7472616e736974",
+    "code": 12,
+    "details": "topic.message_storage_policy is not supported by the strict profile: production checks every allowed_persistence_regions entry against Google Cloud's list of Pub/Sub regions and answers INVALID_ARGUMENT for one it does not know, and Fireemu has no cited copy of that list to check against, so it cannot give production's answer. Leave message_storage_policy out, or select the emulator profile (profile = \"emulator\"), which stores the policy as given and returns it from get, list and update, as the official emulator does",
+    "response": null
+   },
+   {
+    "name": "updateTopicRegions",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a3b0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a180a0875732d65617374310a0c6575726f70652d776573743112340a326d6573736167655f73746f726167655f706f6c6963792e616c6c6f7765645f70657273697374656e63655f726567696f6e73",
+    "code": 12,
+    "details": "topic.message_storage_policy is not supported by the strict profile: production checks every allowed_persistence_regions entry against Google Cloud's list of Pub/Sub regions and answers INVALID_ARGUMENT for one it does not know, and Fireemu has no cited copy of that list to check against, so it cannot give production's answer. Leave message_storage_policy out, or select the emulator profile (profile = \"emulator\"), which stores the policy as given and returns it from get, list and update, as the official emulator does",
+    "response": null
+   },
+   {
+    "name": "updateTopicNoMask",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicNoTopic",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "12080a066c6162656c73",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicBadPath",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312060a046e616d65",
+    "code": 12,
+    "details": "UpdateTopic is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "updateTopicMissing",
+    "path": "/google.pubsub.v1.Publisher/UpdateTopic",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e6712080a066c6162656c73",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "listTopics",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a2c0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d1201620a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "listTopicsPage",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701002",
+    "code": 0,
+    "details": "",
+    "response": "0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a2c0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312090a047465616d120162121a4f434c4831737a7351627247305a6e4f776a646f7a6458704977"
+   },
+   {
+    "name": "listTopicsBadToken",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701a086e6f6e73656e7365",
+    "code": 3,
+    "details": "Invalid page token given (token=nonsense).",
+    "response": null
+   },
+   {
+    "name": "listTopicsNegative",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d61707010ffffffffffffffffff01",
+    "code": 3,
+    "details": "The value for page_size is out of bounds. You passed -1 in the request, but the value must be between 0 and 1000.",
+    "response": null
+   },
+   {
+    "name": "listTopicsBadProject",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a0864656d6f2d617070",
+    "code": 3,
+    "details": "project must be projects/{project}",
+    "response": null
+   },
+   {
+    "name": "listTopicsOther",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1270726f6a656374732f6f746865722d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "createSub",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328144a060a0161120131",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200281442040880f5244a060a01611201315a070a050880bda301980101"
+   },
+   {
+    "name": "createSubDup",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=orders-sub).",
+    "response": null
+   },
+   {
+    "name": "createSubMissingTopic",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6c6f73742d737562122070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSubNoTopic",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2c70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6e6f2d746f7069632d737562",
+    "code": 3,
+    "details": "Invalid resource name given (name=). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createSubShortAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2970726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f73686f72742d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732805",
+    "code": 3,
+    "details": "Invalid ack deadline given (ack_deadline=5). The ack deadline must be between 10 and 600 seconds.",
+    "response": null
+   },
+   {
+    "name": "createSubLongAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6c6f6e672d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328d904",
+    "code": 3,
+    "details": "Invalid ack deadline given (ack_deadline=601). The ack deadline must be between 10 and 600 seconds.",
+    "response": null
+   },
+   {
+    "name": "createSubNegativeAck",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6e65672d61636b121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727328fdffffffffffffffff01",
+    "code": 3,
+    "details": "ackDeadlineSeconds must be positive",
+    "response": null
+   },
+   {
+    "name": "createSubFilter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736215617474726962757465732e6b696e64203d20227822",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016215617474726962757465732e6b696e64203d20227822980101"
+   },
+   {
+    "name": "createSubBadFilter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6261642d66696c746572121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736211617474726962757465732e6b696e64203d",
+    "code": 3,
+    "details": "expected a quoted string",
+    "response": null
+   },
+   {
+    "name": "createSubDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c980101"
+   },
+   {
+    "name": "createSubDeadLetterLow",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d6c6f77121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572736a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561641002",
+    "code": 3,
+    "details": "The value for max_delivery_attempts is too small. You passed 2 in the request, but the minimum value is 5.",
+    "response": null
+   },
+   {
+    "name": "createSubPush",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322340a17687474703a2f2f3132372e302e302e313a392f7075736812190a0e782d676f6f672d76657273696f6e120776316265746131",
+    "code": 3,
+    "details": "Invalid push endpoint version given in push config (version=v1beta1).",
+    "response": null
+   },
+   {
+    "name": "createSubPushPlain",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322300a1868747470733a2f2f6578616d706c652e636f6d2f7075736812140a0e782d676f6f672d76657273696f6e12027631280a42040880f5245a070a050880bda301980101"
+   },
+   {
+    "name": "getSubPushPlain",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368280a42040880f5245a070a050880bda301980101"
+   },
+   {
+    "name": "createSubPushBad",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d626164121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727322140a126674703a2f2f6578616d706c652e636f6d2f",
+    "code": 3,
+    "details": "Invalid push endpoint given (endpoint=ftp://example.com/). Refer to https://cloud.google.com/pubsub/subscriber#create for more information.",
+    "response": null
+   },
+   {
+    "name": "createSubRetention",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572733801420308b0095a060a040880a305",
+    "code": 0,
+    "details": "",
+    "response": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a3801420308b0095a060a040880a305980101"
+   },
+   {
+    "name": "createSubOrdering",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572735001",
+    "code": 0,
+    "details": "",
+    "response": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f52450015a070a050880bda301980101"
+   },
+   {
+    "name": "createSubExactlyOnce",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f65786163746c79121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273800101",
+    "code": 12,
+    "details": "subscription.enable_exactly_once_delivery is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "createSubBigQuery",
+    "path": "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f62712d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572739201070a05702e642e74",
+    "code": 12,
+    "details": "subscription.bigquery_config is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "getSub",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200281442040880f5244a060a01611201315a070a050880bda301980101"
+   },
+   {
+    "name": "getSubDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c980101"
+   },
+   {
+    "name": "getSubPush",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d737562",
+    "code": 5,
+    "details": "Resource not found (resource=push-sub).",
+    "response": null
+   },
+   {
+    "name": "getSubMissing",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "getSubBadName",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a0a6f72646572732d737562",
+    "code": 3,
+    "details": "Invalid resource name given (name=orders-sub). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "updateSubLabels",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a340a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375624a060a016212013212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221612140a0e782d676f6f672d76657273696f6e12027631281442040880f5244a060a01621201325a070a050880bda301980101"
+   },
+   {
+    "name": "updateSubAck",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2e0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562281e12160a1461636b5f646561646c696e655f7365636f6e6473",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221612140a0e782d676f6f672d76657273696f6e12027631281e42040880f5244a060a01621201325a070a050880bda301980101"
+   },
+   {
+    "name": "updateSubAckZero",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212160a1461636b5f646561646c696e655f7365636f6e6473",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221612140a0e782d676f6f672d76657273696f6e12027631280a42040880f5244a060a01621201325a070a050880bda301980101"
+   },
+   {
+    "name": "updateSubNoMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "update_mask is required",
+    "response": null
+   },
+   {
+    "name": "updateSubEmptyMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621200",
+    "code": 3,
+    "details": "Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.",
+    "response": null
+   },
+   {
+    "name": "updateSubNoSub",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "12080a066c6162656c73",
+    "code": 3,
+    "details": "update requires a subscription",
+    "response": null
+   },
+   {
+    "name": "updateSubBadPath",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212070a05746f706963",
+    "code": 3,
+    "details": "Invalid update_mask provided in the UpdateSubscriptionRequest: the 'topic' field in the Subscription is not mutable.",
+    "response": null
+   },
+   {
+    "name": "updateSubMissing",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a290a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6712080a066c6162656c73",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "updateSubPush",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "authorization": [],
+    "sent": "0a2c0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d7375622200120d0a0b707573685f636f6e666967",
+    "code": 5,
+    "details": "Resource not found (resource=push-sub).",
+    "response": null
+   },
+   {
+    "name": "listSubs",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a8c010a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c9801010a780a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016215617474726962757465732e6b696e64203d202278229801010a620a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f52450015a070a050880bda3019801010a6b0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5244a060a01621201325a070a050880bda3019801010a7d0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273221a0a1868747470733a2f2f6578616d706c652e636f6d2f70757368280a42040880f5245a070a050880bda3019801010a610a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a3801420308b0095a060a040880a305980101"
+   },
+   {
+    "name": "listSubsPage",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d6170701003",
+    "code": 0,
+    "details": "",
+    "response": "0a8c010a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d737562121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016a210a1d70726f6a656374732f64656d6f2d6170702f746f706963732f64656164100572080a02080a1202083c9801010a780a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f5245a070a050880bda3016215617474726962757465732e6b696e64203d202278229801010a620a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f726465726564121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572732200280a42040880f52450015a070a050880bda301980101121a4f4473656731647357716272755941634c4635576e6448503751"
+   },
+   {
+    "name": "listSubsBadProject",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a0c70726f6a656374732f612f62",
+    "code": 3,
+    "details": "project must be projects/{project}",
+    "response": null
+   },
+   {
+    "name": "listTopicSubs",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d7375620a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c74657265640a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f7264657265640a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375620a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d706c61696e0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f72657461696e6564"
+   },
+   {
+    "name": "listTopicSubsMissing",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "listTopicSubsBadName",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "authorization": [],
+    "sent": "0a0178",
+    "code": 3,
+    "details": "Invalid resource name given (name=x). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "publish",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312140a07ebceb9e9ce9ce912090a046b696e6412017812090a07efbe9fef6e9ceb",
+    "code": 0,
+    "details": "",
+    "response": "0a1132323235363138303333393838373439390a113232323532333630363739373734393938"
+   },
+   {
+    "name": "publishMissing",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e6712030a01ef",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "publishBadName",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a017412030a01ef",
+    "code": 3,
+    "details": "Invalid resource name given (name=t). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "publishNone",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 3,
+    "details": "The value for message_count is too small. You passed 0 in the request, but the minimum value is 1.",
+    "response": null
+   },
+   {
+    "name": "publishEmptyMessage",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731200",
+    "code": 3,
+    "details": "One or more messages in the publish request is empty. Each message must contain either non-empty data, or at least one attribute.",
+    "response": null
+   },
+   {
+    "name": "publishOrdered",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312080a03e9fdf52a016b12080a03e9fdf62a016b",
+    "code": 0,
+    "details": "",
+    "response": "0a1132323235383534313031393636323439370a113232323534373231333539353439393936"
+   },
+   {
+    "name": "publishIdIgnored",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312140a03ebdeb81a09636c69656e742d696422020805",
+    "code": 0,
+    "details": "",
+    "response": "0a113232323530393031363939343337343935"
+   },
+   {
+    "name": "publishGoogAttr",
+    "path": "/google.pubsub.v1.Publisher/Publish",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f726465727312110a01eb120c0a07676f6f676b6579120176",
+    "code": 3,
+    "details": "The request contains an attribute key that is not valid (key=googkey). Attribute keys must be non-empty and must not begin with 'goog' (case-insensitive).",
+    "response": null
+   },
+   {
+    "name": "pull",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756210011802",
+    "code": 0,
+    "details": "",
+    "response": "0af8010ac40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f72122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca060aed010ac40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e12240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca06"
+   },
+   {
+    "name": "pullRest",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0aec010ac4014c64654f524f647573585a324869354771366976754957774c51334873706d436832626b2d5a59525f5252327353666458687862572d546975676c33755a43747231594233547967716c53654470387031596b3452696c3966584764384272354e754f4a61777347794172466a55495f5a7742324645635a413834326835766d746f79596a7237756863576b483931584679693248323974376f6963466f7643586773345848556247544270654f4950505a3434615f626b61526a72396571454259766a12230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b0aec010ac401754a6f2d6562323256323174306b325166715f444868434874637071475a5a61796b794b7952684b717772474b6e49425077447439746d436a4b504f65716e4239537a4273476a534c4364477532716f4469446453385f4d46707565526b6b7a4c535f7176643442704b785175747234797174357a416f7a62663634334d33344268664e55745f794d32695a662d763972757550637a55584c7558495a4132786872374e336136795f44325079596e6c506968726f65306f4373342d386f59696b4c783712230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b0ae9010ac4012d514835495f6a5277594f445f394f37326b51793031466237765938555543355563387a666d486d4f7163424858527a55664b3031494d4d3436387170307879734a6a63626e45616c2d77684d514f5373684e4e50466b4441306e725069385477774a306c6e7271565745525a6f48456e4f4f764c35477731456e42634678567753444c494c4541616b724438595478536a5a717748436a4d7a7652724c5a363454536b35784b4262456f5a427077335331414e67514d466c4f5761475866763057416712200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca06"
+   },
+   {
+    "name": "pullZero",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001",
+    "code": 3,
+    "details": "You have passed an invalid argument to the service (argument=max_messages).",
+    "response": null
+   },
+   {
+    "name": "pullMissing",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6710011801",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "pullBadName",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a017310011801",
+    "code": 3,
+    "details": "Invalid resource name given (name=s). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "pullPush",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f707573682d73756210011801",
+    "code": 5,
+    "details": "Resource not found (resource=push-sub).",
+    "response": null
+   },
+   {
+    "name": "pullTooMany",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562100118e907",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "pullDeadLetter",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2670726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f646c2d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0afa010ac4015538676c4d4869395145784d5f47473434735a46745f7645365a4936495552586d4a6f4e634b6e72327137646a74384f54574b76464a433078506e516e6d78454d4c2d73494e3376354b784e4d5531794c30716e32396a6141745571425a3347444148476c554a6f496757372d5961676d704f7277566a6c366b634a6662786348624e67586132516359725153614f6e7341394b3976434551335639576355366a54547142345f596871325933353272696d755f564d77474a7561696d77434c655f386e122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca0618010aef010ac4014762703578774445364a6d5a725964376c566a536a724675536c2d397a6e6c35366735594e6a506b424e57426176616b774665787147634e4461714568415a3453464866736e704730586730775a435643675431735841703432376c5467466a32564167566a583274547a7855795674485879573779707876774754636d496e5156644a3979436c627a596e3847723035425567796f68714d4f666138504475394d5133344b7157314d63774c4877515253416a38526c5877435856425a65794d56574512240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca0618010aee010ac40161667679493032573562477874383852305353777273452d6673396f52344338712d373558784e4f4679634b3654666e4568626c6a6f4d614379674449595852425a6e77766e35496d33356d5777484b45677a704a58324e316b7862667846623855706f5048474b3178794241784839795056764b6d7552486d697a324848567974534974504c6b4f784444353278325937436a59385769482d76655f72726f706c366d76374b6579464d3969456b792d78457a7954464e69452d52656657535151577712230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b18010aee010ac401727172636445664c53416348374c6c446f65373742675a5479434c4e706855722d6d41694d736b463151776b5379705279614e794339524754784a766c2d375f447a644a4e7775513971673754313234414f5a595f7441325f5f532d5773553452784565626746416e4c5247627163516252543676546f66785156706b37502d3548615641696c52724a57557579684d447762495463384d706d4b724a74632d2d3072367a614230655969514d32434b486a546e716f63575f68336873373436686d674712230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b18010aeb010ac401704a74374e4b4a786770615765564a75727761534867787834765357757358347933526d5a6d5779374b79444b414c5a59506f63655a514969554e5f785677693672625575716978557332426846364347714161746870446166504b626b6d39316f543151772d6f3961784d544933474e6767716267734c675648464a49706551785739696f41497775665539653464483152366b43714e4f2d384942334e625159483539376f794f3842615276614e616742724c78614446544476573963696a456f7312200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca061801"
+   },
+   {
+    "name": "pullFiltered",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c74657265641001180a",
+    "code": 0,
+    "details": "",
+    "response": "0af8010ac4016f476563324b324350434969424a7752625f75725941675a47476c704f7a364c4e3332326b31354d3731706b3052463569343367666e6a48656d515f453750623557354c586563785f784a796d2d363931443862374b536b56704f30386e615f59766b37504d39567a4e4a494a48646279596e52486663435561542d326f6d6f704f79754b6d745f507541344f68303658344b566153565670416848683936457370354a794853744f70726b6f636e74464a78554c614c2d323038767075356369434c57122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca06"
+   },
+   {
+    "name": "modack",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562183c22c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7222c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modackLong",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756218d90422c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7222c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 3,
+    "details": "Invalid ack deadline given (ack_deadline=601). The ack deadline must be between 0 and 600 seconds.",
+    "response": null
+   },
+   {
+    "name": "modackNegative",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756218ffffffffffffffffff0122c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7222c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 3,
+    "details": "Invalid ack deadline given (ack_deadline=-1). The ack deadline must be between 0 and 600 seconds.",
+    "response": null
+   },
+   {
+    "name": "modackNone",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562180a",
+    "code": 3,
+    "details": "You have not specified an ack ID in the request.",
+    "response": null
+   },
+   {
+    "name": "modackMissing",
+    "path": "/google.pubsub.v1.Subscriber/ModifyAckDeadline",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67180a22c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7222c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "ack",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7212c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackAgain",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212c40150537a44417478613430704b75762d6679414238785a58495a6139306463676b66456355614e4e336337633752325139665a615752714a34563436325f6f51336c4e6f30427a4d694a58327165496444595a5938574873566b55424a6d535478436b6459736d69754733665639517164314d636e737277343831397a345256462d3372626270316b534e6a6968544451316d2d696856546832314b546c415472616e30674e734545485334374541342d3666634759387041754d474958546e3546664f7212c40171755759767a526c71735f504b514c65466e637149514c44513158337943654a745767434a43647743576c673154735235582d5a73685f50636a44767a6c596f664b466154552d51524e6d56714843653947395a6d6a4a724d615f79737459366a39536c3837625a545a4e435f69786e563372494833555835524f48356d2d626f4f69455167574e527978664d6856756a3139776d72796174526a764a6d56505661335836315439654f78796271375255747a3071455f54525942574b6d38646776694e",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "ackNone",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "You have not specified an ack ID in the request.",
+    "response": null
+   },
+   {
+    "name": "ackGarbage",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120d6e6f742d616e2d61636b2d6964",
+    "code": 3,
+    "details": "You have passed an invalid ack ID to the service (ack_id=not-an-ack-id).",
+    "response": null
+   },
+   {
+    "name": "ackMissing",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6712c4014c64654f524f647573585a324869354771366976754957774c51334873706d436832626b2d5a59525f5252327353666458687862572d546975676c33755a43747231594233547967716c53654470387031596b3452696c3966584764384272354e754f4a61777347794172466a55495f5a7742324645635a413834326835766d746f79596a7237756863576b483931584679693248323974376f6963466f7643586773345848556247544270654f4950505a3434615f626b61526a72396571454259766a12c401754a6f2d6562323256323174306b325166715f444868434874637071475a5a61796b794b7952684b717772474b6e49425077447439746d436a4b504f65716e4239537a4273476a534c4364477532716f4469446453385f4d46707565526b6b7a4c535f7176643442704b785175747234797174357a416f7a62663634334d33344268664e55745f794d32695a662d763972757550637a55584c7558495a4132786872374e336136795f44325079596e6c506968726f65306f4373342d386f59696b4c783712c4012d514835495f6a5277594f445f394f37326b51793031466237765938555543355563387a666d486d4f7163424858527a55664b3031494d4d3436387170307879734a6a63626e45616c2d77684d514f5373684e4e50466b4441306e725069385477774a306c6e7271565745525a6f48456e4f4f764c35477731456e42634678567753444c494c4541616b724438595478536a5a717748436a4d7a7652724c5a363454536b35784b4262456f5a427077335331414e67514d466c4f57614758667630574167",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "ackRest",
+    "path": "/google.pubsub.v1.Subscriber/Acknowledge",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212c4014c64654f524f647573585a324869354771366976754957774c51334873706d436832626b2d5a59525f5252327353666458687862572d546975676c33755a43747231594233547967716c53654470387031596b3452696c3966584764384272354e754f4a61777347794172466a55495f5a7742324645635a413834326835766d746f79596a7237756863576b483931584679693248323974376f6963466f7643586773345848556247544270654f4950505a3434615f626b61526a72396571454259766a12c401754a6f2d6562323256323174306b325166715f444868434874637071475a5a61796b794b7952684b717772474b6e49425077447439746d436a4b504f65716e4239537a4273476a534c4364477532716f4469446453385f4d46707565526b6b7a4c535f7176643442704b785175747234797174357a416f7a62663634334d33344268664e55745f794d32695a662d763972757550637a55584c7558495a4132786872374e336136795f44325079596e6c506968726f65306f4373342d386f59696b4c783712c4012d514835495f6a5277594f445f394f37326b51793031466237765938555543355563387a666d486d4f7163424858527a55664b3031494d4d3436387170307879734a6a63626e45616c2d77684d514f5373684e4e50466b4441306e725069385477774a306c6e7271565745525a6f48456e4f4f764c35477731456e42634678567753444c494c4541616b724438595478536a5a717748436a4d7a7652724c5a363454536b35784b4262456f5a427077335331414e67514d466c4f57614758667630574167",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPush",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d73756212160a14687474703a2f2f6c6f63616c686f73743a392f70",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPushBack",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "modifyPushMissing",
+    "path": "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a060a0173120131",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "createSnapshotDup",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 6,
+    "details": "Resource already exists in the project (resource=snap).",
+    "response": null
+   },
+   {
+    "name": "createSnapshotGoog",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2570726f6a656374732f64656d6f2d6170702f736e617073686f74732f676f6f672d736e6170122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "Invalid resource name given (name=projects/demo-app/snapshots/goog-snap). Refer to https://cloud.google.com/pubsub/docs/pubsub-basics#resource_names for more information.",
+    "response": null
+   },
+   {
+    "name": "createSnapshotNoSub",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617032122770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "createSnapshotBadName",
+    "path": "/google.pubsub.v1.Subscriber/CreateSnapshot",
+    "authorization": [],
+    "sent": "0a05736e617033122a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "snapshot name must be projects/{p}/snapshots/{s}",
+    "response": null
+   },
+   {
+    "name": "getSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/GetSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "getSnapshotMissing",
+    "path": "/google.pubsub.v1.Subscriber/GetSnapshot",
+    "authorization": [],
+    "sent": "0a2370726f6a656374732f64656d6f2d6170702f736e617073686f74732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "listSnapshots",
+    "path": "/google.pubsub.v1.Subscriber/ListSnapshots",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a530a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120131"
+   },
+   {
+    "name": "listTopicSnapshots",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSnapshots",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170"
+   },
+   {
+    "name": "listTopicSnapshotsMissing",
+    "path": "/google.pubsub.v1.Publisher/ListTopicSnapshots",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f746f706963732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "updateSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a2a0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617022060a017312013212080a066c6162656c73",
+    "code": 0,
+    "details": "",
+    "response": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170121f70726f6a656374732f64656d6f2d6170702f746f706963732f6f72646572731a0608a5e081cb0622060a0173120132"
+   },
+   {
+    "name": "updateSnapshotBadMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e617012070a05746f706963",
+    "code": 3,
+    "details": "only the labels field can be updated",
+    "response": null
+   },
+   {
+    "name": "updateSnapshotNoMask",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "0a220a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 3,
+    "details": "update requires a non-empty update mask",
+    "response": null
+   },
+   {
+    "name": "updateSnapshotNone",
+    "path": "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "authorization": [],
+    "sent": "",
+    "code": 3,
+    "details": "update requires a snapshot",
+    "response": null
+   },
+   {
+    "name": "seekTime",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120608f8eadcca06",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "pullAfterSeek",
+    "path": "/google.pubsub.v1.Subscriber/Pull",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621001180a",
+    "code": 0,
+    "details": "",
+    "response": "0af8010ac4016757584a6e624568393679736b785030506c4d2d34536b464e6e656a6d472d684e542d4f7a324c5971506778315a55494d5f54493844317463327a64596b474b2d655165545f6631485066526f766f5838522d544b325f6a4a4c76677544617637473630325a373957564e704f466c46417971414e5f564161666a435473344b3865677157394d47466d35396b42517976664e6e4f446e6638527058517a316845616464596c474e736c307635727646514e595550537870564b702d446e766471543734122f0a07ebceb9e9ce9ce912090a046b696e641201781a113232323536313830333339383837343939220608a5ebdcca060aed010ac4015636576550564945616e7036714958744d4b637267662d6f515675526849654b395a4c56495475386b43686d5663362d376b6342675a3343637471773243595947715641545a737661546e305a486d71394d636d77504b6f714c7961736f62454f6c5569774a414a54444f5f6c5335704d545a6f484458744d6861624b766261706d68783751363133785f645078574530456b4171747165727867376d5569764e4748653331525642376179725466434f74796b5676705377724e772d6d363966354f5012240a07efbe9fef6e9ceb1a113232323532333630363739373734393938220608a5ebdcca060aec010ac4016e392d643452626e35774d447367764b394e797276446462644566664448434c6a77497953674d6767635a6c6f6539774f5459356f3048466d706b7364385670586831506e5277574e5f385837516930564d6855664839767531366e3870676751302d73353152797a4135335a68743166373666485539393158326a74756330705a785149396e45357a30424f503348544f626a3235346d6f4d69386f425a70312d69767766526164516f5f6169516742357936736f4e49544a5330676536417432433612230a03e9fdf51a113232323538353431303139363632343937220608a5ebdcca062a016b0aec010ac4014d7a2d446f4954374936576c4f336861375253737a4a73575a71482d507543456231756f6238396a35655a37595678466336362d6167443547763547345f526e7a4a34326e644c444870304c795135475656545f4c37745738314a44386142323563626664303236793337624b776d54586f77504571386b5431687639594d5575317a6a46704e6359505241424832674a6e4c533151796c326368796454384c793879704d5f5847336c6e375532777334352d43354358425077537453656e774779326f12230a03e9fdf61a113232323534373231333539353439393936220608a5ebdcca062a016b0ae9010ac401355f644e6c4f435f5468495334476c3471394b667145393530494b36736d336a705f4a33416f6e725f50793138415f3771434f765744526c4f566737566539467150594f3235343563367450416438333263304b394e626559764767364a4b635568334f565174382d426f50524c2d77476743436457654e6b445570665a6f4f6463327771456a5263635a306d4634475738544a39326a4e3459342d6a3149396a775234516e6c664b344b57325f325041496177447049614c6962726a3971557a30496512200a03ebdeb81a113232323530393031363939343337343935220608a5ebdcca06"
+   },
+   {
+    "name": "seekSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "seekSnapshotMissing",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d7375621a2370726f6a656374732f64656d6f2d6170702f736e617073686f74732f6d697373696e67",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "seekNone",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 3,
+    "details": "No target was specified in the SeekRequest. Must specify either a time or a snapshot.",
+    "response": null
+   },
+   {
+    "name": "seekMissingSub",
+    "path": "/google.pubsub.v1.Subscriber/Seek",
+    "authorization": [],
+    "sent": "0a2770726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6d697373696e6712020801",
+    "code": 5,
+    "details": "Resource not found (resource=missing).",
+    "response": null
+   },
+   {
+    "name": "deleteSnapshot",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteSnapshotAgain",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSnapshot",
+    "authorization": [],
+    "sent": "0a2070726f6a656374732f64656d6f2d6170702f736e617073686f74732f736e6170",
+    "code": 5,
+    "details": "Resource not found (resource=snap).",
+    "response": null
+   },
+   {
+    "name": "detach",
+    "path": "/google.pubsub.v1.Publisher/DetachSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 12,
+    "details": "DetachSubscription is not supported by the Pub/Sub emulator",
+    "response": null
+   },
+   {
+    "name": "deleteSub",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteSubAgain",
+    "path": "/google.pubsub.v1.Subscriber/DeleteSubscription",
+    "authorization": [],
+    "sent": "0a2870726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f66696c7465726564",
+    "code": 5,
+    "details": "Resource not found (resource=filtered).",
+    "response": null
+   },
+   {
+    "name": "deleteTopic",
+    "path": "/google.pubsub.v1.Publisher/DeleteTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "deleteTopicAgain",
+    "path": "/google.pubsub.v1.Publisher/DeleteTopic",
+    "authorization": [],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6f7264657273",
+    "code": 5,
+    "details": "Resource not found (resource=orders).",
+    "response": null
+   },
+   {
+    "name": "getSubDetached",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562",
+    "code": 0,
+    "details": "",
+    "response": "0a2a70726f6a656374732f64656d6f2d6170702f737562736372697074696f6e732f6f72646572732d737562120f5f64656c657465642d746f7069635f2200280a42040880f5244a060a01621201325a070a050880bda301980101"
+   },
+   {
+    "name": "listTopicsAfter",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a1f0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f646561640a240a2270726f6a656374732f64656d6f2d6170702f746f706963732f707a732d746f706963"
+   },
+   {
+    "name": "truncated",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "notUtf8",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a02fffe",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: invalid string value: data is not UTF-8 encoded",
+    "response": null
+   },
+   {
+    "name": "nestedNotUtf8",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [],
+    "sent": "0a1870726f6a656374732f64656d6f2d6170702f746f706963732f781a020aff",
+    "code": 13,
+    "details": "failed to decode Protobuf message: invalid wire type value: 7",
+    "response": null
+   },
+   {
+    "name": "wrongWireType",
+    "path": "/google.pubsub.v1.Subscriber/GetSubscription",
+    "authorization": [],
+    "sent": "0d01020304",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetSubscriptionRequest.subscription: invalid wire type: ThirtyTwoBit (expected LengthDelimited)",
+    "response": null
+   },
+   {
+    "name": "unknownField",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a1d70726f6a656374732f64656d6f2d6170702f746f706963732f617263686976659a0601ff",
+    "code": 13,
+    "details": "failed to decode Protobuf message: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "unknownMethod",
+    "path": "/google.pubsub.v1.Publisher/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   },
+   {
+    "name": "unknownSubscriberMethod",
+    "path": "/google.pubsub.v1.Subscriber/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   }
+  ]
+ },
+ {
+  "set": "auth-strict-token",
+  "strict": true,
+  "token": "s3cret-token",
+  "cases": [
+   {
+    "name": "none",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 7,
+    "details": "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.",
+    "response": null
+   },
+   {
+    "name": "right",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "wrong",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer nope"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "lower",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "bare",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "rightCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564"
+   },
+   {
+    "name": "wrongCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f696e747275646572",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "noneSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 7,
+    "details": "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.",
+    "response": null
+   },
+   {
+    "name": "wrongSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "noneBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a05616263",
+    "code": 7,
+    "details": "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.",
+    "response": null
+   },
+   {
+    "name": "rightBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "noneUnknown",
+    "path": "/google.pubsub.v1.Publisher/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 7,
+    "details": "Method doesn't allow unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to call this API.",
+    "response": null
+   },
+   {
+    "name": "listAfter",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564"
+   }
+  ]
+ },
+ {
+  "set": "auth-emulator-token",
+  "strict": false,
+  "token": "s3cret-token",
+  "cases": [
+   {
+    "name": "none",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "right",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "wrong",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer nope"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "lower",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "bare",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "rightCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564",
+    "code": 0,
+    "details": "",
+    "response": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564"
+   },
+   {
+    "name": "wrongCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f696e747275646572",
+    "code": 0,
+    "details": "",
+    "response": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f696e747275646572"
+   },
+   {
+    "name": "noneSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "wrongSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "noneBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "rightBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "noneUnknown",
+    "path": "/google.pubsub.v1.Publisher/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   },
+   {
+    "name": "listAfter",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": "0a210a1f70726f6a656374732f64656d6f2d6170702f746f706963732f6175746865640a230a2170726f6a656374732f64656d6f2d6170702f746f706963732f696e747275646572"
+   }
+  ]
+ },
+ {
+  "set": "auth-strict",
+  "strict": true,
+  "token": null,
+  "cases": [
+   {
+    "name": "none",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "right",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "wrong",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer nope"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "lower",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "bare",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "rightCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1f70726f6a656374732f64656d6f2d6170702f746f706963732f617574686564",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "wrongCreate",
+    "path": "/google.pubsub.v1.Publisher/CreateTopic",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a2170726f6a656374732f64656d6f2d6170702f746f706963732f696e747275646572",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "noneSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 0,
+    "details": "",
+    "response": ""
+   },
+   {
+    "name": "wrongSubscriber",
+    "path": "/google.pubsub.v1.Subscriber/ListSubscriptions",
+    "authorization": [
+     "Bearer x"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "noneBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [],
+    "sent": "0a05616263",
+    "code": 13,
+    "details": "failed to decode Protobuf message: GetTopicRequest.topic: buffer underflow",
+    "response": null
+   },
+   {
+    "name": "rightBadBytes",
+    "path": "/google.pubsub.v1.Publisher/GetTopic",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a05616263",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   },
+   {
+    "name": "noneUnknown",
+    "path": "/google.pubsub.v1.Publisher/Nope",
+    "authorization": [],
+    "sent": "",
+    "code": 12,
+    "details": "",
+    "response": null
+   },
+   {
+    "name": "listAfter",
+    "path": "/google.pubsub.v1.Publisher/ListTopics",
+    "authorization": [
+     "Bearer s3cret-token"
+    ],
+    "sent": "0a1170726f6a656374732f64656d6f2d617070",
+    "code": 16,
+    "details": "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.",
+    "response": null
+   }
+  ]
+ }
+]

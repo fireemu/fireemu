@@ -1,0 +1,13 @@
+Profile	Status	Informational	Framing	Arrival
+strict	200	0	length	whole
+emulator	200	0	length	whole
+strict	203	0	length	whole
+emulator	203	0	length	whole
+strict	204	0	close	bytewise
+strict	102	0	close	whole
+emulator	102	8	length	bytewise
+strict	200	8	chunked	bytewise
+strict	200	9	length	whole
+strict	500	1	close	bytewise
+emulator	304	1	length	whole
+emulator	078	0	length	whole

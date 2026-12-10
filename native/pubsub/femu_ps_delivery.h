@@ -359,6 +359,10 @@ bool femu_ps_sub_debug_scan_next_deadline(const femu_ps_sub_state_t *state, cons
                                           femu_ps_times_t times, int64_t *at);
 /* A fingerprint of the whole log (entry states, stamps, attempts, ack ids, message ids) for all-or-nothing checks. */
 void femu_ps_sub_debug_fingerprint(const femu_ps_sub_state_t *state, femu_ps_buf_t *out);
+/* While on, a freed delivery state is kept (one at most) and handed to the next `femu_ps_sub_state_new`, as an
+ * allocator that reuses the last freed block would: a re-created subscription gets the deleted one's address (ABA).
+ * Turning it off frees the one kept. */
+void femu_ps_sub_debug_recycle(bool on);
 #endif
 
 #endif

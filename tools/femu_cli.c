@@ -20,6 +20,7 @@
 #include "femu_order_key.h"
 #include "femu_profile.h"
 #include "femu_ps_diff.h"
+#include "femu_ps_service.h"
 #include "femu_re2.h"
 #include "femu_server.h"
 #include "femu_services.h"
@@ -1074,6 +1075,9 @@ typedef struct {
   bool has_firebase_json;
   char firebase_json_path[FEMU_FIREBASE_JSON_MAX_PATH];
   femu_firebase_json_t firebase_json;
+  /* Pub/Sub's settings (`femu_ps_port.h`), with its own copy of `pubsub.projectNumbers`. */
+  femu_ps_settings_t pubsub;
+  femu_ps_project_number_t *pubsub_numbers;
 } up_owned_t;
 
 static void up_owned_free(up_owned_t *o) {
@@ -1081,6 +1085,7 @@ static void up_owned_free(up_owned_t *o) {
   free(o->firestore_rules);
   free(o->storage_rules);
   free(o->appcheck_config);
+  free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
 }
 
@@ -1464,6 +1469,36 @@ static int cmd_up(int argc, char **argv) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
     }
     femu_product_ports_apply(&cfg, &selection, requests);
+    if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
+      /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
+       * numbers and the push redelivery floor. */
+      femu_ps_settings_t *ps = &owned.pubsub;
+      memset(ps, 0, sizeof(*ps));
+      ps->strict = cfg.profile != NULL && cfg.profile->kind == FEMU_PROFILE_STRICT;
+      ps->dead_letter_grants_required = cfg.profile != NULL && cfg.profile->pubsub_dead_letter_iam;
+      ps->seed = FEMU_PS_DEFAULT_SEED;
+      if (owned.has_config) {
+        ps->local_bearer_token = owned.config.pubsub_local_bearer_token;
+        ps->push_minimum_redelivery_nanos = owned.config.pubsub_push_minimum_redelivery_interval_millis * 1000000LL;
+        size_t count = owned.config.pubsub_project_number_count;
+        if (count > 0U) {
+          owned.pubsub_numbers = (femu_ps_project_number_t *)calloc(count, sizeof(femu_ps_project_number_t));
+          if (owned.pubsub_numbers == NULL) {
+            fprintf(stderr, "femu_cli up: out of memory\n");
+            free(appcheck_config);
+            up_owned_free(&owned);
+            return 1;
+          }
+          for (size_t i = 0U; i < count; i++) {
+            owned.pubsub_numbers[i].project = owned.config.pubsub_project_numbers[i].project;
+            owned.pubsub_numbers[i].number = owned.config.pubsub_project_numbers[i].number;
+          }
+          ps->project_numbers = owned.pubsub_numbers;
+          ps->project_number_count = count;
+        }
+      }
+      cfg.product_ports[FEMU_PRODUCT_PUBSUB].settings = ps;
+    }
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       if (cfg.product_ports[id].enabled && femu_product_is_placeholder((femu_product_id_t)id)) {
         fprintf(stderr, "note: femu_cli opens the %s port but does not implement the product yet (every request is "

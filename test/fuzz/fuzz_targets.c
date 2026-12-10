@@ -1573,6 +1573,245 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_PS_NET)
+#include "femu_ps_grpc.h"
+#include "femu_ps_rest.h"
+#include "femu_ps_rest_json.h"
+#include "femu_ps_service.h"
+#include "femu_ps_push.h"
+#include "femu_ps_stream.h"
+#include "femu_ps_pb_wire.h"
+#include "generated/femu_ps_pb_schema.h"
+/* Pub/Sub as served over the network (native/pubsub/femu_ps_rest.c, femu_ps_grpc.c): one service, then a sequence of
+ * requests read from the input. The first byte picks the profile and whether a bearer token is configured. Each
+ * record is [kind][selector][length hi][length lo][payload]: kind bit 0 picks gRPC or REST, bits 1-2 the credential
+ * (none, the right token, a wrong one, an API key), bits 3-7 advance the clock; the selector picks the method and
+ * path (two projects, so cross-project names come up); the payload is the request body or the protobuf message.
+ * Invariants: a gRPC reply carries a response only with status OK and a message only without it; a wait is offered
+ * only by a strict Pull; in the strict profile a missing credential (with a token configured) and a wrong one are
+ * always refused, before the request is read. A
+ * REST reply has a status in 200..599, and a JSON reply is JSON (`femu_ps_serde_json_check`). */
+static const char *const kPsnGrpc[] = {
+    "/google.pubsub.v1.Publisher/CreateTopic",         "/google.pubsub.v1.Publisher/UpdateTopic",
+    "/google.pubsub.v1.Publisher/Publish",             "/google.pubsub.v1.Publisher/GetTopic",
+    "/google.pubsub.v1.Publisher/ListTopics",          "/google.pubsub.v1.Publisher/ListTopicSubscriptions",
+    "/google.pubsub.v1.Publisher/ListTopicSnapshots",  "/google.pubsub.v1.Publisher/DeleteTopic",
+    "/google.pubsub.v1.Publisher/DetachSubscription",  "/google.pubsub.v1.Subscriber/CreateSubscription",
+    "/google.pubsub.v1.Subscriber/GetSubscription",    "/google.pubsub.v1.Subscriber/UpdateSubscription",
+    "/google.pubsub.v1.Subscriber/ListSubscriptions",  "/google.pubsub.v1.Subscriber/DeleteSubscription",
+    "/google.pubsub.v1.Subscriber/ModifyAckDeadline",  "/google.pubsub.v1.Subscriber/Acknowledge",
+    "/google.pubsub.v1.Subscriber/Pull",               "/google.pubsub.v1.Subscriber/ModifyPushConfig",
+    "/google.pubsub.v1.Subscriber/GetSnapshot",        "/google.pubsub.v1.Subscriber/ListSnapshots",
+    "/google.pubsub.v1.Subscriber/CreateSnapshot",     "/google.pubsub.v1.Subscriber/UpdateSnapshot",
+    "/google.pubsub.v1.Subscriber/DeleteSnapshot",     "/google.pubsub.v1.Subscriber/Seek",
+    "/google.pubsub.v1.Subscriber/StreamingPull",      "/google.pubsub.v1.Publisher/Nope"};
+static const char *const kPsnMethods[] = {"GET", "PUT", "POST", "PATCH", "DELETE"};
+static const char *const kPsnPaths[] = {"/v1/projects/demo-app/topics/t-0",
+                                        "/v1/projects/demo-app/topics/t-0:publish",
+                                        "/v1/projects/demo-app/topics",
+                                        "/v1/projects/demo-app/topics/t-0/subscriptions",
+                                        "/v1/projects/demo-app/subscriptions/s-0",
+                                        "/v1/projects/demo-app/subscriptions/s-0:pull",
+                                        "/v1/projects/demo-app/subscriptions/s-0:acknowledge",
+                                        "/v1/projects/demo-app/subscriptions/s-0:modifyAckDeadline",
+                                        "/v1/projects/demo-app/subscriptions/s-0:seek",
+                                        "/v1/projects/demo-app/subscriptions",
+                                        "/v1/projects/demo-app/snapshots/n-0",
+                                        "/v1/projects/other-app/topics/t-0:publish",
+                                        "/v1/projects/other-app/subscriptions/s-0:pull",
+                                        "/v1/projects/demo-app/subscriptions/s-0:modifyPushConfig"};
+
+static femu_slice_t psn_s(const char *text) { return femu_slice_from_bytes((const uint8_t *)text, strlen(text)); }
+
+/* Whether a reply that ends a stream is well formed: a status message only with a failure, never a response. */
+static void psn_check_end(const femu_ps_grpc_reply_t *reply) {
+  FUZZ_REQUIRE(reply->response.len == 0U);
+  if (reply->status == FEMU_PS_GRPC_OK) FUZZ_REQUIRE(reply->message.len == 0U);
+}
+
+/* One StreamingPull step on `*slot` (a stream is made when there is none and dropped once it ends): the payload as
+ * the next request, then (selector bit 6) a half-close, then a delivery with the budget empty or (bit 7) full. A
+ * delivered response is OK, decodes as a StreamingPullResponse, holds 1..100 messages and fits tonic's bound. */
+static void psn_stream_step(femu_ps_service_t *svc, femu_ps_stream_t **slot, uint8_t selector, femu_slice_t payload,
+                            femu_ps_reading_t at) {
+  if (*slot == NULL) *slot = femu_ps_stream_new(svc);
+  if (*slot == NULL) return;
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  bool open = femu_ps_stream_receive(*slot, payload, at, &reply);
+  if (open) {
+    FUZZ_REQUIRE(reply.status == FEMU_PS_GRPC_OK && reply.message.len == 0U);
+    if ((selector & 0x40U) != 0U) {
+      open = femu_ps_stream_half_close(*slot, &reply);
+      FUZZ_REQUIRE(!open || (svc->strict && reply.status == FEMU_PS_GRPC_OK));
+    }
+  }
+  if (open) {
+    size_t queued = (selector & 0x80U) != 0U ? FEMU_PS_STREAM_OUTPUT_BUDGET : 0U;
+    open = femu_ps_stream_deliver(*slot, queued, at, &reply);
+    if (open && reply.response.len > 0U) {
+      FUZZ_REQUIRE(reply.status == FEMU_PS_GRPC_OK && reply.message.len == 0U);
+      FUZZ_REQUIRE(reply.response.len <= FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+      femu_arena_t arena;
+      if (femu_arena_init(&arena, 4096U)) {
+        femu_ps_pb_error_t perr;
+        femu_ps_pb_msg_t *decoded = femu_ps_pb_decode(&arena, FEMU_PS_PB_DESC_STREAMING_PULL_RESPONSE,
+                                                      (const uint8_t *)reply.response.ptr, reply.response.len, &perr);
+        FUZZ_REQUIRE(decoded != NULL || perr.status != FEMU_PS_PB_ERR_DECODE);
+        if (decoded != NULL) {
+          uint32_t count = femu_ps_pb_count(decoded, FEMU_PS_PB_STREAMING_PULL_RESPONSE__RECEIVED_MESSAGES);
+          FUZZ_REQUIRE(count >= 1U && count <= FEMU_PS_STREAM_BATCH_MAX);
+        }
+        femu_arena_destroy(&arena);
+      }
+    }
+  }
+  if (!open) {
+    psn_check_end(&reply);
+    femu_ps_stream_free(*slot);
+    *slot = NULL;
+  }
+  femu_ps_grpc_reply_free(&reply);
+}
+
+/* Push (femu_ps_push.h) on untrusted bytes: the endpoint rule only lets loopback http through, the response reader
+ * ends with a status or a reason and never reads past what it is given, and the body escapes every control byte so
+ * the endpoint sees one JSON document. */
+static void psn_push_step(uint8_t selector, femu_slice_t payload) {
+  femu_ps_push_endpoint_t endpoint;
+  const char *why = NULL;
+  if (femu_ps_push_endpoint_parse(payload, &endpoint, &why)) {
+    FUZZ_REQUIRE(femu_slice_eq(endpoint.host, psn_s("127.0.0.1")) || femu_slice_eq(endpoint.host, psn_s("localhost")) ||
+                 femu_slice_eq(endpoint.host, psn_s("::1")));
+    FUZZ_REQUIRE(endpoint.path.len >= 1U && endpoint.path.ptr[0] == '/');
+    for (size_t i = 0U; i < endpoint.path.len; i++) {
+      uint8_t c = endpoint.path.ptr[i];
+      FUZZ_REQUIRE(c != '\r' && c != '\n' && c != ' ' && c != '\t' && c != '#');
+    }
+    femu_ps_buf_t request;
+    femu_ps_buf_init(&request);
+    femu_ps_push_request(&request, &endpoint, psn_s("{}"));
+    if (!request.failed) {
+      /* The request line and four headers, then the blank line: nothing in the endpoint adds a header. */
+      size_t lines = 0U;
+      for (size_t i = 0U; i + 1U < request.len; i++) lines += (request.ptr[i] == '\r' && request.ptr[i + 1U] == '\n');
+      FUZZ_REQUIRE(lines == 6U && request.len >= 2U && memcmp(request.ptr + request.len - 2U, "{}", 2U) == 0);
+    }
+    femu_ps_buf_free(&request);
+  } else {
+    FUZZ_REQUIRE(why != NULL);
+  }
+  uint16_t status = 0U;
+  why = NULL;
+  switch (femu_ps_push_response_read(payload.ptr, payload.len, (selector & 1U) != 0U, &status, &why)) {
+    case FEMU_PS_PUSH_RESPONSE_DONE: FUZZ_REQUIRE(status <= 999U); break; /* three digits, "078" included */
+    case FEMU_PS_PUSH_RESPONSE_ERROR: FUZZ_REQUIRE(why != NULL); break;
+    case FEMU_PS_PUSH_RESPONSE_MORE: FUZZ_REQUIRE((selector & 1U) == 0U); break;
+  }
+  femu_ps_attr_t attr = {payload, payload};
+  femu_ps_stored_t stored;
+  memset(&stored, 0, sizeof(stored));
+  stored.message_id = psn_s("1");
+  stored.publish_nanos = (int64_t)selector * 1000000007LL;
+  stored.message.data = payload;
+  stored.message.attrs = &attr;
+  stored.message.attr_count = 1U;
+  stored.message.ordering_key = payload;
+  femu_ps_buf_t body;
+  femu_ps_buf_init(&body);
+  femu_ps_push_body(&body, psn_s("projects/p/subscriptions/s"), &stored, selector, (selector & 2U) != 0U);
+  if (!body.failed) {
+    for (size_t i = 0U; i < body.len; i++) FUZZ_REQUIRE((uint8_t)body.ptr[i] >= 0x20U && (uint8_t)body.ptr[i] != 0x7fU);
+  }
+  femu_ps_buf_free(&body);
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 1U) return 0;
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = (data[0] & 1U) != 0U;
+  settings.local_bearer_token = (data[0] & 2U) != 0U ? "tok" : NULL;
+  settings.dead_letter_grants_required = (data[0] & 4U) != 0U;
+  settings.seed = FEMU_PS_DEFAULT_SEED;
+  femu_ps_reading_t at = {1767323045000000000LL, 1000000000ULL, (data[0] & 8U) != 0U};
+  femu_ps_service_t svc;
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  if (!femu_ps_service_init(&svc, &settings, at, &err)) {
+    femu_ps_error_reset(&err);
+    return 0;
+  }
+  static const char *const kAuth[] = {NULL, "Bearer tok", "Bearer nope", NULL};
+  femu_ps_stream_t *streams[2] = {NULL, NULL};
+  size_t pos = 1U;
+  for (int steps = 0; steps < 64 && size - pos >= 4U; steps++) {
+    uint8_t kind = data[pos], selector = data[pos + 1U];
+    size_t len = ((size_t)data[pos + 2U] << 8U) | data[pos + 3U];
+    pos += 4U;
+    if (len > size - pos) len = size - pos;
+    femu_slice_t payload = femu_slice_from_bytes(data + pos, len);
+    pos += len;
+    at.logical += (int64_t)(kind >> 3U) * 250000000LL;
+    at.wall_nanos += (uint64_t)(kind >> 3U) * 250000000ULL;
+    size_t credential = (size_t)((kind >> 1U) & 3U);
+    bool api_key = credential == 3U;
+    bool none = kAuth[credential] == NULL && !api_key;
+    if ((kind & 1U) != 0U && selector >= 252U) {
+      psn_push_step(selector, payload); /* 252..255 are methods 18..21, which other selectors reach as well */
+    } else if ((kind & 1U) != 0U && selector % 26U == 24U) {
+      psn_stream_step(&svc, &streams[(selector >> 5U) & 1U], selector, payload, at);
+    } else if ((kind & 1U) != 0U) {
+      femu_slice_t auth = kAuth[credential] != NULL ? psn_s(kAuth[credential]) : psn_s("");
+      femu_ps_grpc_reply_t reply;
+      femu_ps_grpc_reply_init(&reply);
+      FUZZ_REQUIRE(femu_ps_grpc_unary(&svc, psn_s(kPsnGrpc[selector % 26U]), &auth, auth.len > 0U ? 1U : 0U,
+                                      api_key, payload, at, &reply));
+      FUZZ_REQUIRE(reply.status == FEMU_PS_GRPC_OK ? reply.message.len == 0U : reply.response.len == 0U);
+      FUZZ_REQUIRE(!reply.may_wait || (settings.strict && selector % 26U == 16U));
+      /* Only the strict profile enforces the token (authentication.rs); a wrong one is refused there with or
+       * without a configured token. */
+      if (settings.strict && settings.local_bearer_token != NULL && none) {
+        FUZZ_REQUIRE(reply.status == FEMU_PS_GRPC_PERMISSION_DENIED);
+      }
+      if (settings.strict && credential == 2U) FUZZ_REQUIRE(reply.status == FEMU_PS_GRPC_UNAUTHENTICATED);
+      femu_ps_grpc_reply_free(&reply);
+    } else {
+      femu_http_header_t headers[2];
+      size_t header_count = 0U;
+      if (kAuth[credential] != NULL) {
+        headers[header_count].name = psn_s("authorization");
+        headers[header_count++].value = psn_s(kAuth[credential]);
+      }
+      femu_ps_rest_request_t request;
+      memset(&request, 0, sizeof(request));
+      request.method = psn_s(kPsnMethods[selector % 5U]);
+      request.path = psn_s(kPsnPaths[(selector / 5U) % 14U]);
+      request.query = api_key ? psn_s("key=k") : psn_s("");
+      request.headers = headers;
+      request.header_count = header_count;
+      request.body = payload;
+      femu_ps_rest_reply_t reply;
+      femu_ps_rest_reply_init(&reply);
+      femu_ps_rest_handle(&svc, &request, at, &reply);
+      FUZZ_REQUIRE(reply.status >= 200U && reply.status <= 599U);
+      FUZZ_REQUIRE(!reply.may_wait || settings.strict);
+      if (reply.content_type != NULL && strstr(reply.content_type, "json") != NULL && reply.body.len > 0U) {
+        femu_ps_buf_t checked;
+        femu_ps_buf_init(&checked);
+        FUZZ_REQUIRE(femu_ps_serde_json_check(femu_slice_from_bytes((const uint8_t *)reply.body.ptr, reply.body.len),
+                                              &checked));
+        femu_ps_buf_free(&checked);
+      }
+      femu_ps_rest_reply_free(&reply);
+    }
+  }
+  femu_ps_stream_free(streams[0]);
+  femu_ps_stream_free(streams[1]);
+  femu_ps_service_destroy(&svc);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_RTDB_REST)
 #include "femu_rtdb_rest.h"
 
