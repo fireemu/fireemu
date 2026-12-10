@@ -1502,7 +1502,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_rtdb_response_free(&response);
   char *after = rtdb_rest_snapshot(db, &after_len);
   if (status != 200U && status != 204U) {
-    FUZZ_REQUIRE(after_len == before_len && memcmp(before, after, before_len) == 0);
+    FUZZ_REQUIRE(after_len == before_len && (before_len == 0U || memcmp(before, after, before_len) == 0));
   }
   free(before);
   free(after);

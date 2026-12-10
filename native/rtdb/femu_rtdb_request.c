@@ -80,9 +80,9 @@ static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, cons
   size_t before_len = strlen(before), after_len = strlen(after);
   uint8_t *text = (uint8_t *)femu_arena_alloc(arena, before_len + middle.len + after_len + 1U);
   if (text == NULL) return refuse_oom(refusal);
-  memcpy(text, before, before_len);
+  if (before_len > 0U) memcpy(text, before, before_len);
   if (middle.len > 0U) memcpy(text + before_len, middle.ptr, middle.len);
-  memcpy(text + before_len + middle.len, after, after_len);
+  if (after_len > 0U) memcpy(text + before_len + middle.len, after, after_len);
   refusal->status = 400U;
   refusal->plain = false;
   refusal->message = femu_slice_from_bytes(text, before_len + middle.len + after_len);
@@ -672,7 +672,7 @@ bool femu_rtdb_required_index(const femu_rtdb_query_t *query, char *out, size_t 
   if (query->order != FEMU_RTDB_ORDER_CHILD) return false;
   size_t len = femu_rtdb_path_byte_len(&query->child);
   if (cap <= len) return false;
-  memcpy(out, query->child.text, len);
+  if (len > 0U) memcpy(out, query->child.text, len);
   out[len] = '\0';
   return true;
 }
@@ -813,7 +813,7 @@ static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
     char stack[64];
     char *copy = len < sizeof(stack) ? stack : (char *)malloc(len + 1U);
     if (copy == NULL) return false;
-    memcpy(copy, text, len);
+    if (len > 0U) memcpy(copy, text, len);
     copy[len] = '\0';
     magnitude = strtod(copy, NULL);
     if (copy != stack) free(copy);

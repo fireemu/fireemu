@@ -107,7 +107,7 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   femu_slice_t name = femu_slice_from_cstr(options->default_namespace);
   /* The default is used as it is, so it must already be a name the router would answer. */
   if (!femu_rtdb_namespace_route(true, name, false, name, name, checked, sizeof(checked), &checked_len) ||
-      checked_len != name.len || memcmp(checked, name.ptr, name.len) != 0) {
+      checked_len != name.len || (name.len > 0U && memcmp(checked, name.ptr, name.len) != 0)) {
     return NULL;
   }
   femu_rtdb_db_t *db = (femu_rtdb_db_t *)rest_malloc(sizeof(*db));
@@ -230,8 +230,9 @@ static bool index_declared(const femu_rtdb_db_t *db, femu_slice_t ns, const femu
   size_t spec_len = strlen(spec);
   for (size_t i = 0U; i < db->index_count; i++) {
     const rest_index_t *index = &db->indexes[i];
-    if (index->ns_len == ns.len && memcmp(index->ns, ns.ptr, ns.len) == 0 && femu_rtdb_path_equal(&index->path, path) &&
-        index->spec_len == spec_len && memcmp(index->spec, spec, spec_len) == 0) {
+    if (index->ns_len == ns.len && (ns.len == 0U || memcmp(index->ns, ns.ptr, ns.len) == 0) &&
+        femu_rtdb_path_equal(&index->path, path) && index->spec_len == spec_len &&
+        (spec_len == 0U || memcmp(index->spec, spec, spec_len) == 0)) {
       return true;
     }
   }
@@ -510,7 +511,7 @@ static void etag_headers(femu_rtdb_response_t *response, const char *etag) {
   if (etag != response->etag) {
     size_t len = strlen(etag);
     if (len >= sizeof(response->etag)) len = sizeof(response->etag) - 1U;
-    memcpy(response->etag, etag, len);
+    if (len > 0U) memcpy(response->etag, etag, len);
     response->etag[len] = '\0';
   }
   add_header(response, "Access-Control-Expose-Headers", "ETag");
@@ -888,7 +889,7 @@ static bool child_keys(rest_call_t *call, const femu_rtdb_tree_t *tree, size_t e
   while (n < total && femu_rtdb_tree_next_child(tree, &call->path, after, after_len, key, sizeof(key), &key_len)) {
     uint8_t *copy = (uint8_t *)femu_arena_alloc(call->arena, key_len + 1U);
     if (copy == NULL) return false;
-    memcpy(copy, key, key_len);
+    if (key_len > 0U) memcpy(copy, key, key_len);
     keys[n] = femu_slice_from_bytes(copy, key_len);
     after = copy;
     after_len = key_len;
