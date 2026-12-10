@@ -16,8 +16,8 @@
  *
  * - `firestore`, an object or an array of named-database entries (`database`, `rules`, `indexes` or `index`, and the
  *   deploy hooks `predeploy` / `postdeploy`, accepted and ignored). Every entry's database is declared; the
- *   `(default)` entry's rules and index file stand for the daemon's; a named entry's index file is kept for that
- *   database. A named entry's rules are reported through `note` (this build holds one Firestore ruleset).
+ *   `(default)` entry's rules and index file stand for the daemon's; a named entry's rules and index file are kept
+ *   for that database (`femu_cli up` loads them: `femu_services_declare_database_rules`).
  * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
  *   `"default"`, else the first one).
  * - `emulators.database` and `emulators.pubsub` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):

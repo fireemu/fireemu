@@ -1622,6 +1622,8 @@ static bool fsa_delete_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t
   memmove(&c->a->dbs[at], &c->a->dbs[at + 1U], (c->a->db_count - at - 1U) * sizeof(fsa_db_t));
   c->a->db_count--;
   fsa_drop_indexes(c->a, project, database);
+  /* A database created again under the id starts without the rules set for this one (reference `admin/rest.rs` 899). */
+  femu_services_forget_database_rules(c->svc, database);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
   (void)fsa_database_json(&b, &tomb, c->now, true, true);

@@ -331,6 +331,19 @@ typedef struct {
 
 #define FEMU_FS_MAX_DECLARED_DATABASES 16U
 #define FEMU_FS_DATABASE_ID_MAX 64U
+/* The named databases that can hold a ruleset of their own (declared ones and ones loaded at run time). */
+#define FEMU_FS_MAX_DATABASE_RULESETS 32U
+
+/* A named database's own Security Rules (reference adapter-grpc `rules.rs`: `database_rules`, the ones `firebase.json`
+ * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */
+typedef struct {
+  uint8_t database_len;
+  char database[FEMU_FS_DATABASE_ID_MAX];
+  bool declared;                 /* From the configuration: kept when the database is deleted */
+  femu_cel_ruleset_t *rules; /* NULL: the database has no ruleset (requests are judged as without one) */
+  char *source;
+  size_t source_len;
+} femu_fs_database_ruleset_t;
 
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
@@ -390,6 +403,9 @@ typedef struct {
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   char *active_rules_source;
   size_t active_rules_source_len;
+  /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
+  size_t fs_db_ruleset_count;
+  femu_fs_database_ruleset_t fs_db_rulesets[FEMU_FS_MAX_DATABASE_RULESETS];
   /* Storage's own ruleset (`PUT /v1/storage/rules`, `PUT /internal/setRules`). While none is loaded,
    * Storage requests are decided by `active_rules`. */
   femu_cel_ruleset_t *storage_rules;
@@ -485,6 +501,35 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
                                        uint32_t *out_line,
                                        uint32_t *out_col);
 
+/* The Firestore ruleset that decides a client request to `database` (reference adapter-grpc `rules.rs`
+ * `rules_for_database`): the one `firebase.json` declared for it, `active_rules` for `(default)`, the one loaded at
+ * run time for it, else, for a database with none of its own, `active_rules` under the emulator profile and none under
+ * the strict profile (production governs a database only by its own release). NULL: the database has no ruleset. */
+const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t *svc, femu_slice_t database);
+
+/* Declares the ruleset `firebase.json` gives the named database `database` (reference `daemon.rs` 2441): an empty
+ * source declares it without rules. A declared ruleset is kept when the database is deleted. `(default)` is
+ * `femu_services_set_rules`'s. */
+femu_cel_err_t femu_services_declare_database_rules(femu_services_t *svc,
+                                                    femu_slice_t database,
+                                                    femu_slice_t rules_source,
+                                                    uint32_t *out_line,
+                                                    uint32_t *out_col);
+
+/* Replaces the ruleset of `database` (reference `rules.rs` `replace_database_source`, the route
+ * `PUT /emulator/v1/projects/{p}/databases/{d}:securityRules`): `(default)`'s, a declared database's, or the first
+ * one a database without rules gets. A source that does not compile, a database id production would not create, or a
+ * full table (FEMU_CEL_ERR_OOM) leaves what was in force. */
+femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
+                                                femu_slice_t database,
+                                                femu_slice_t rules_source,
+                                                uint32_t *out_line,
+                                                uint32_t *out_col);
+
+/* Drops the ruleset loaded at run time for `database`, as deleting the database does (reference `rules.rs`
+ * `forget_database_rules`); `(default)` and declared databases are not touched. */
+void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t database);
+
 /* Replaces Storage's own ruleset; an empty source unloads it. A source that does not compile leaves
  * the loaded ruleset in force. */
 femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
@@ -532,6 +577,17 @@ bool femu_services_handle_put_rules(femu_services_t *svc,
                                     const char **out_reason,
                                     const char **out_content_type,
                                     femu_slice_t *out_body);
+
+/* The same body loaded as `database`'s ruleset (`PUT /emulator/v1/projects/{p}/databases/{d}:securityRules`,
+ * reference `rest/mod.rs` 1025-1041 and `rules.rs` `replace_database_source`). */
+bool femu_services_handle_put_database_rules(femu_services_t *svc,
+                                             femu_slice_t database,
+                                             femu_slice_t body,
+                                             femu_arena_t *arena,
+                                             uint16_t *out_status,
+                                             const char **out_reason,
+                                             const char **out_content_type,
+                                             femu_slice_t *out_body);
 
 /* --- Firestore JSON & Protobuf Value / Document Codecs --- */
 

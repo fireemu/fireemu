@@ -4,7 +4,8 @@
    (the corpora under test/data/firestore are copies of the reference's `tests/fixtures/lean-firestore-partition-*.corpus`),
    and checks that REST `:partitionQuery` and gRPC `PartitionQuery` (`service.rs` partition_query, both calling
    `local.rs` partition_query) answer the same input with the same cursors and refusals.
-   test/test_main.c includes this file after test_mut_firestore.inc (it uses the `mf_` helpers); each suite here is
+   The second part covers each named database's own Security Rules (`rules.rs` rules_for_database).
+   test/test_main.c includes this file after test_mut_firestore.inc (it uses the `mf_` and `sf_` helpers); each suite here is
    listed in FEMU_TEST_SUITES_STRICT_FIRESTORE_5 and in test/suites/48-strict-firestore-5.suite. */
 
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
@@ -12,7 +13,11 @@
   X(test_strict_firestore_5_partition_query_corpus) \
   X(test_strict_firestore_5_partition_request_corpus) \
   X(test_strict_firestore_5_partition_grpc_matches_rest) \
-  X(test_strict_firestore_5_partition_grpc_refusals)
+  X(test_strict_firestore_5_partition_grpc_refusals) \
+  X(test_strict_firestore_5_database_rules_selection) \
+  X(test_strict_firestore_5_database_rules_bounds) \
+  X(test_strict_firestore_5_database_rules_route) \
+  X(test_strict_firestore_5_database_rules_forgotten_on_delete)
 
 /* --- The sampler: `partition.rs` key_hash, is_sample, partition_cursors --- */
 
@@ -657,4 +662,396 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_partition_grpc_refusals(v
                 "{" MF_GROUP_QUERY ",\"partitionCount\":\"2\"}", &e.rb) == 403U);
   CHECK(mf_partition(&e, "{" MF_GROUP_QUERY ",\"partitionCount\":\"2\"}") == 200U);
   mf_env_destroy(&e);
+}
+
+/* --- Each database's own Security Rules (reference adapter-grpc `rules.rs` `rules_for_database`,
+ * `replace_database_source`, `forget_database_rules`; `tests/rules_runtime_databases.rs`; `daemon.rs` 2441) --- */
+
+#define SF5_OPEN \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read, write: if true; } }"
+#define SF5_CLOSED \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read, write: if false; } }"
+#define SF5_SIGNED_IN                                                                                \
+  "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} { allow read, " \
+  "write: if request.auth != null; } }"
+
+/* The end-user operations of the matrix: every surface that asks a database's rules. */
+typedef enum {
+  SF5_OP_GET,
+  SF5_OP_PATCH,
+  SF5_OP_QUERY,
+  SF5_OP_COMMIT,
+  SF5_OP_BATCH_GET,
+  SF5_OP_GRPC_GET,
+  SF5_OP_GRPC_QUERY,
+  SF5_OP_LISTEN,
+  SF5_OP_COUNT
+} sf5_op_t;
+
+static const char *const kSf5OpNames[SF5_OP_COUNT] = {"get",      "patch",    "query",      "commit",
+                                                      "batchGet", "grpc-get", "grpc-query", "listen"};
+
+/* Writes `items/a` into `db` as the owner (the owner is never judged). */
+static void sf5_seed(sf_ctx_t *c, const char *db) {
+  char path[256];
+  femu_slice_t rb;
+  (void)snprintf(path, sizeof(path), "/v1/projects/p1/databases/%s/documents/items/a", db);
+  CHECK(fsc_req(&c->svc, &c->arena, c->now, "PATCH", path, "", "owner", "{\"fields\":{\"n\":{\"stringValue\":\"x\"}}}",
+                &rb) == 200U);
+}
+
+/* Whether `op` on `items/a` of `db` is allowed for `bearer` (NULL: no credential; otherwise a token, `owner` for the
+ * owner). A refusal must be the rules' denial, never another error. */
+static bool sf5_allowed(sf_ctx_t *c, const char *db, sf5_op_t op, const char *bearer) {
+  char docs[160], path[256], body[512], name[256], authz[1200];
+  (void)snprintf(docs, sizeof(docs), "/v1/projects/p1/databases/%s/documents", db);
+  (void)snprintf(name, sizeof(name), "projects/p1/databases/%s/documents/items/a", db);
+  (void)snprintf(authz, sizeof(authz), "%s%s", bearer != NULL ? "Bearer " : "", bearer != NULL ? bearer : "");
+  femu_slice_t rb = femu_slice_from_bytes(NULL, 0U);
+  uint16_t st = 0U;
+  switch (op) {
+    case SF5_OP_GET:
+      (void)snprintf(path, sizeof(path), "%s/items/a", docs);
+      st = fsc_req(&c->svc, &c->arena, c->now, "GET", path, "", bearer, NULL, &rb);
+      break;
+    case SF5_OP_PATCH:
+      (void)snprintf(path, sizeof(path), "%s/items/a", docs);
+      st = fsc_req(&c->svc, &c->arena, c->now, "PATCH", path, "", bearer, "{\"fields\":{\"n\":{\"stringValue\":\"x\"}}}",
+                   &rb);
+      break;
+    case SF5_OP_QUERY:
+      (void)snprintf(path, sizeof(path), "%s:runQuery", docs);
+      st = fsc_req(&c->svc, &c->arena, c->now, "POST", path, "", bearer,
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]}}", &rb);
+      break;
+    case SF5_OP_COMMIT:
+      (void)snprintf(path, sizeof(path), "%s:commit", docs);
+      (void)snprintf(body, sizeof(body), "{\"writes\":[{\"update\":{\"name\":\"%s\",\"fields\":{}}}]}", name);
+      st = fsc_req(&c->svc, &c->arena, c->now, "POST", path, "", bearer, body, &rb);
+      break;
+    case SF5_OP_BATCH_GET:
+      (void)snprintf(path, sizeof(path), "%s:batchGet", docs);
+      (void)snprintf(body, sizeof(body), "{\"documents\":[\"%s\"]}", name);
+      st = fsc_req(&c->svc, &c->arena, c->now, "POST", path, "", bearer, body, &rb);
+      break;
+    case SF5_OP_GRPC_GET: {
+      const char *msg = NULL;
+      uint32_t g = sf_grpc_get(c, authz, name, &msg);
+      CHECK(g == 0U || g == 7U);
+      return g == 0U;
+    }
+    case SF5_OP_GRPC_QUERY: {
+      uint8_t pb[512];
+      char parent[160];
+      (void)snprintf(parent, sizeof(parent), "projects/p1/databases/%s/documents", db);
+      size_t n = fsc_pb_str(pb, 0U, 1U, parent);
+      static const uint8_t kSq[] = {0x12U, 0x07U, 0x12U, 0x05U, 'i', 't', 'e', 'm', 's'}; /* from { "items" } */
+      n = fsc_pb_bytes(pb, n, 2U, kSq, sizeof(kSq));
+      const char *msg = NULL;
+      uint32_t g = sf_grpc(c, "RunQuery", authz, pb, n, &msg);
+      CHECK(g == 0U || g == 7U);
+      return g == 0U;
+    }
+    case SF5_OP_LISTEN: {
+      uint8_t req[512];
+      char database[128];
+      (void)snprintf(database, sizeof(database), "projects/p1/databases/%s", db);
+      size_t rn = sf_listen_request_in(req, database, name);
+      femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c->svc);
+      CHECK(ls != NULL);
+      if (ls == NULL) return false;
+      uint32_t g = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0U;
+      const char *msg = NULL;
+      CHECK(femu_services_listen_stream_step(&c->svc, ls, femu_slice_from_cstr(authz), femu_slice_from_bytes(req, rn), c->now,
+                                             &c->arena, &g, &msg, &framed, &flen));
+      bool denied = sf_bytes_have(framed, flen, "Missing or insufficient permissions.");
+      bool seen = sf_bytes_have(framed, flen, name);
+      free(framed);
+      femu_services_listen_stream_destroy(ls);
+      CHECK(g == 0U && denied != seen);
+      return seen;
+    }
+    case SF5_OP_COUNT:
+      break;
+  }
+  CHECK(st == 200U || st == 403U);
+  if (st == 403U) CHECK(fsc_has(rb, "Missing or insufficient permissions."));
+  return st == 200U;
+}
+
+/* Every operation of the matrix agrees with `want` on `db`. */
+static void sf5_expect(sf_ctx_t *c, const char *db, const char *bearer, bool want) {
+  for (int op = 0; op < SF5_OP_COUNT; op++) {
+    bool got = sf5_allowed(c, db, (sf5_op_t)op, bearer);
+    if (got != want) {
+      fprintf(stderr, "  %s on %s (%s): want %s\n", kSf5OpNames[op], db, bearer == NULL ? "anonymous" : "credential",
+              want ? "allowed" : "denied");
+    }
+    CHECK(got == want);
+  }
+}
+
+/* `rules_runtime_databases.rs`, case by case, over every surface. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_selection(void) {
+  /* strict_refuses_a_database_that_has_no_rules_of_its_own / the_emulator_profile_keeps_the_default_rules_for_every_database */
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("other")));
+    sf5_seed(&c, "(default)");
+    sf5_seed(&c, "other");
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(SF5_OPEN), NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "(default)", NULL, true);
+    sf5_expect(&c, "other", NULL, strict == 0); /* the (default) rules do not govern another database under strict */
+    sf5_expect(&c, "other", "owner", true);     /* the owner credential is not governed by rules */
+    /* Under the emulator profile the fallback is the (default) rules, both ways. */
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(SF5_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "other", NULL, false);
+    sf_close(&c);
+  }
+
+  /* a_database_declared_with_its_own_rules_keeps_them: each declared database is decided by its own ruleset, whatever
+   * the (default) one says, in both directions and under both profiles. A declared database without rules has no
+   * ruleset: strict refuses, the emulator profile allows (it does not fall back to the default rules). */
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    static const char *const kDbs[] = {"staging", "open-db", "bare"};
+    for (size_t i = 0U; i < 3U; i++) CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr(kDbs[i])));
+    CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr("staging"), femu_slice_from_cstr(SF5_CLOSED),
+                                               NULL, NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr("open-db"), femu_slice_from_cstr(SF5_OPEN),
+                                               NULL, NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr("bare"), femu_slice_from_cstr(""), NULL,
+                                               NULL) == FEMU_CEL_OK);
+    sf5_seed(&c, "(default)");
+    for (size_t i = 0U; i < 3U; i++) sf5_seed(&c, kDbs[i]);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(SF5_OPEN), NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, false);
+    sf5_expect(&c, "open-db", NULL, true);
+    sf5_expect(&c, "(default)", NULL, true);
+    sf5_expect(&c, "bare", NULL, strict == 0);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(SF5_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, false);
+    sf5_expect(&c, "open-db", NULL, true);
+    sf5_expect(&c, "(default)", NULL, false);
+    sf5_expect(&c, "bare", NULL, strict == 0);
+    /* No ruleset at all for (default) leaves the declared ones as they were. */
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, false);
+    sf5_expect(&c, "open-db", NULL, true);
+    sf5_expect(&c, "(default)", NULL, strict == 0);
+    /* A signed-in rule tells the principals apart within one database. */
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("staging"), femu_slice_from_cstr(SF5_SIGNED_IN),
+                                           NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, false);
+    sf5_expect(&c, "staging", sf_user(&c, "alice"), true);
+    sf5_expect(&c, "open-db", sf_user(&c, "alice"), true);
+    sf_close(&c);
+  }
+
+  /* rules_set_for_a_database_apply_to_it_alone, rules_set_for_a_declared_database_replace_its_own,
+   * rules_set_for_the_default_database_replace_the_default_rules */
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    static const char *const kDbs[] = {"other", "third", "staging"};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr(kDbs[i])));
+      sf5_seed(&c, kDbs[i]);
+    }
+    sf5_seed(&c, "(default)");
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(SF5_OPEN), NULL, NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("other"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "other", NULL, true);
+    sf5_expect(&c, "third", NULL, false); /* another database still has none */
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("other"), femu_slice_from_cstr(SF5_CLOSED), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "other", NULL, false);
+    sf5_expect(&c, "(default)", NULL, true); /* (default) is untouched */
+    CHECK(femu_services_declare_database_rules(&c.svc, femu_slice_from_cstr("staging"), femu_slice_from_cstr(SF5_CLOSED),
+                                               NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, false);
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("staging"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "staging", NULL, true);
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(SF5_CLOSED),
+                                           NULL, NULL) == FEMU_CEL_OK);
+    sf5_expect(&c, "(default)", NULL, false);
+    sf5_expect(&c, "staging", NULL, true);
+    CHECK(c.svc.active_rules != NULL && c.svc.active_rules_source != NULL &&
+          strcmp(c.svc.active_rules_source, SF5_CLOSED) == 0);
+
+    /* a_source_that_does_not_compile_leaves_the_previous_rules_in_force */
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("other"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    uint32_t line = 0U, col = 0U;
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("other"),
+                                           femu_slice_from_cstr("service cloud.firestore {"), &line, &col) != FEMU_CEL_OK);
+    CHECK(line > 0U);
+    sf5_expect(&c, "other", NULL, true);
+    /* A failed first load does not give the database rules either. */
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("third"), femu_slice_from_cstr("not rules"), NULL,
+                                           NULL) != FEMU_CEL_OK);
+    sf5_expect(&c, "third", NULL, false);
+
+    /* a_deleted_database_gives_up_the_rules_set_for_it: forgetting never touches the default rules or a declared
+     * database. */
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("other"));
+    sf5_expect(&c, "other", NULL, false);
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("(default)"));
+    sf5_expect(&c, "(default)", NULL, true);
+    femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("staging"));
+    sf5_expect(&c, "staging", NULL, true);
+    /* A database id that is not a database's is refused, and nothing is loaded for it. */
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("Bad_Id"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) != FEMU_CEL_OK);
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("ot\x01her"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                           NULL) != FEMU_CEL_OK);
+    sf_close(&c);
+  }
+
+  /* a_runtime_database_takes_the_lone_surrogate_meaning_of_the_profile: production denies `"é🔥x"[1] == "\ud83d"`,
+   * the official emulator allows it. */
+  static const char kLoneEscape[] =
+      "service cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if "
+      "\"\xC3\xA9\xF0\x9F\x94\xA5x\"[1] == \"\\ud83d\"; } } }";
+  for (int production = 0; production <= 1; production++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    c.svc.profile.lone_surrogates = production ? FEMU_LONE_SURROGATES_PRODUCTION : FEMU_LONE_SURROGATES_OFFICIAL;
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("other")));
+    sf5_seed(&c, "other");
+    sf5_seed(&c, "(default)");
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("other"), femu_slice_from_cstr(kLoneEscape), NULL,
+                                           NULL) == FEMU_CEL_OK);
+    CHECK(sf5_allowed(&c, "other", SF5_OP_GET, NULL) == (production == 0));
+    CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(kLoneEscape),
+                                           NULL, NULL) == FEMU_CEL_OK);
+    CHECK(sf5_allowed(&c, "(default)", SF5_OP_GET, NULL) == (production == 0));
+    sf_close(&c);
+  }
+}
+
+/* The table of rulesets is bounded; one more database than it holds is refused, not silently governed by another
+ * database's rules. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_bounds(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  size_t loaded = 0U;
+  for (size_t i = 0U; i < FEMU_FS_MAX_DATABASE_RULESETS + 2U; i++) {
+    char id[16];
+    (void)snprintf(id, sizeof(id), "db-%zu", i);
+    femu_cel_err_t e =
+        femu_services_set_database_rules(&c.svc, femu_slice_from_cstr(id), femu_slice_from_cstr(SF5_OPEN), NULL, NULL);
+    if (e == FEMU_CEL_OK) loaded++;
+    CHECK((e == FEMU_CEL_OK) == (i < FEMU_FS_MAX_DATABASE_RULESETS));
+  }
+  CHECK(loaded == FEMU_FS_MAX_DATABASE_RULESETS);
+  /* Replacing a held one still works when the table is full; forgetting one frees its place. */
+  CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("db-0"), femu_slice_from_cstr(SF5_CLOSED), NULL,
+                                         NULL) == FEMU_CEL_OK);
+  femu_services_forget_database_rules(&c.svc, femu_slice_from_cstr("db-1"));
+  char last[16];
+  (void)snprintf(last, sizeof(last), "db-%u", (unsigned)FEMU_FS_MAX_DATABASE_RULESETS);
+  CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr(last), femu_slice_from_cstr(SF5_OPEN), NULL, NULL) ==
+        FEMU_CEL_OK);
+  CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("db-0")));
+  CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("db-1")));
+  CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr(last)));
+  sf5_seed(&c, "db-0");
+  sf5_seed(&c, "db-1");
+  sf5_seed(&c, last);
+  sf5_expect(&c, "db-0", NULL, false);
+  sf5_expect(&c, "db-1", NULL, false);
+  sf5_expect(&c, last, NULL, true);
+  sf_close(&c);
+}
+
+/* `PUT /emulator/v1/projects/{p}/databases/{d}:securityRules` loads `{d}`'s own rules (reference `rest/mod.rs`
+ * 1025-1041); the `{p}` form and `(default)` load the default rules; neither leaks into the other database. */
+static uint16_t sf5_http(femu_server_t *srv, const char *method, const char *path, const char *bearer, const char *body) {
+  static char req[8192];
+  static uint8_t resp[16384];
+  char authz[256] = "";
+  if (bearer != NULL) (void)snprintf(authz, sizeof(authz), "Authorization: Bearer %s\r\n", bearer);
+  size_t blen = body != NULL ? strlen(body) : 0U;
+  int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                   method, path, authz, blen, body != NULL ? body : "");
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t rlen = loopback_exchange(srv, srv->bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp) - 1U);
+  resp[rlen] = '\0';
+  unsigned code = 0U;
+  if (sscanf((const char *)resp, "HTTP/1.1 %u", &code) != 1) return 0U;
+  return (uint16_t)code;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_route(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-dbr";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const char *tok = srv.control_token;
+  static const char kOpen[] =
+      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { "
+      "match /databases/{db}/documents/{p=**} { allow read, write: if true; } }\"}]}}";
+  static const char kClosed[] =
+      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { "
+      "match /databases/{db}/documents/{p=**} { allow read, write: if false; } }\"}]}}";
+  static const char kDoc[] = "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}";
+  const char *other = "/v1/projects/demo-dbr/databases/other/documents/items/a";
+  const char *dflt = "/v1/projects/demo-dbr/databases/(default)/documents/items/a";
+
+  /* The named database's rules alone close it; the default database stays open. */
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr:securityRules", tok, kOpen) == 200U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", tok, kClosed) == 200U);
+  CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 403U);
+  CHECK(sf5_http(&srv, "PATCH", dflt, NULL, kDoc) == 200U);
+  /* The other way round: closing (default) leaves the named database's own (open) rules in force. */
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", tok, kOpen) == 200U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/(default):securityRules", tok, kClosed) == 200U);
+  CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
+  CHECK(sf5_http(&srv, "PATCH", dflt, NULL, kDoc) == 403U);
+  /* A source that does not compile is refused and leaves the database's rules as they were. */
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", tok,
+                 "{\"rules\":{\"files\":[{\"content\":\"service cloud.firestore {\"}]}}") == 400U);
+  CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
+  /* An id production would not create, and a load without the control token, are refused. */
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/Bad_Id:securityRules", tok, kOpen) == 400U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", NULL, kClosed) == 401U);
+  CHECK(sf5_http(&srv, "PATCH", other, NULL, kDoc) == 200U);
+  femu_server_destroy(&srv);
+}
+
+/* Deleting a database through the Admin API forgets the rules loaded for it at run time (reference `admin/rest.rs` 899,
+ * `rules.rs` `forget_database_rules`); another database's rules are untouched. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_forgotten_on_delete(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  femu_slice_t rb;
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=gone", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=kept", "owner", SF2_NATIVE, &rb) == 200U);
+  CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("gone"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                         NULL) == FEMU_CEL_OK);
+  CHECK(femu_services_set_database_rules(&c.svc, femu_slice_from_cstr("kept"), femu_slice_from_cstr(SF5_OPEN), NULL,
+                                         NULL) == FEMU_CEL_OK);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("gone")) != NULL);
+  CHECK(sf2_admin(&c, "DELETE", SF2_DBS "/gone", NULL, "owner", NULL, &rb) == 200U);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("gone")) == NULL);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("kept")) != NULL);
+  sf5_seed(&c, "kept");
+  sf5_expect(&c, "kept", NULL, true);
+  /* A refused delete (another project's id) forgets nothing. */
+  CHECK(sf2_admin(&c, "DELETE", "/v1/projects/p2/databases/kept", NULL, "owner", NULL, &rb) == 404U);
+  CHECK(femu_services_firestore_ruleset(&c.svc, femu_slice_from_cstr("kept")) != NULL);
+  sf_close(&c);
 }
