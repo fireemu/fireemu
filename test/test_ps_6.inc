@@ -1000,9 +1000,9 @@ static void test_ps_6_clear(void) {
 #define PS6_KEEPER "projects/p/subscriptions/keeper"
 
 /* A registry where the snapshot `PS6_SNAP` of `PS6_KEEPER` (filter kind=keep) holds "a1" (published at 100 s,
- * unacknowledged), and `PS6_RPL` (created after "a1") holds "x" (kind=drop, published at `x_seconds`), which the
- * keeper never saw. The snapshot is taken at 500 s, after "x" although `x_seconds` may be later (times are explicit). */
-static femu_ps_registry_t *ps6_two_logs(int64_t x_seconds) {
+ * unacknowledged), and `PS6_RPL` (created after "a1") holds "x" (kind=drop, published at `x_nanos`), which the
+ * keeper never saw. The snapshot is taken at 500 s, after "x" although `x_nanos` may be later (times are explicit). */
+static femu_ps_registry_t *ps6_two_logs(int64_t x_nanos) {
   femu_ps_registry_t *reg = femu_ps_registry_new();
   CHECK(reg != NULL);
   PS3_OK(ps3_create_topic(reg, PS6_T, &err));
@@ -1011,7 +1011,11 @@ static femu_ps_registry_t *ps6_two_logs(int64_t x_seconds) {
   PS3_OK(femu_ps_registry_create_subscription(reg, &keeper, &err));
   ps6_publish(reg, PS6_T, "a1", "keep", 100);
   PS3_OK(ps3_create_sub(reg, PS6_RPL, PS6_T, &err));
-  ps6_publish(reg, PS6_T, "x", "drop", x_seconds);
+  femu_ps_message_t x = ps4_message("x");
+  femu_ps_attr_t drop = {ps2_s("kind"), ps2_s("drop")};
+  x.attrs = &drop;
+  x.attr_count = 1U;
+  PS3_OK(femu_ps_publish(reg, ps2_s(PS6_T), &x, 1U, x_nanos, NULL, &err));
   PS3_OK(ps6_snapshot(reg, PS6_SNAP, PS6_KEEPER, 500, &err));
   return reg;
 }
@@ -1038,11 +1042,37 @@ static unsigned long long ps6_log_bytes(femu_ps_registry_t *reg, const char *sub
 static void test_ps_6_seek_order_and_bounds(void) {
   /* subscription.rs:1271-1286,1332-1345: the restored messages go before the first entry the snapshot does not hold
    * that was published at or after its creation, and such entries replay; older ones are acknowledged. */
-  static const int64_t kTimes[3] = {600, 500, 499};
-  static const char *const kExpected[3] = {"a1,x", "a1,x", "a1"};
-  for (size_t v = 0U; v < 3U; v++) {
+  static const int64_t kTimes[4] = {600 * PS6_SEC, 500 * PS6_SEC, 500 * PS6_SEC - 1, 499 * PS6_SEC};
+  static const char *const kExpected[4] = {"a1,x", "a1,x", "a1", "a1"};
+  for (size_t v = 0U; v < 4U; v++) {
     femu_ps_registry_t *reg = ps6_two_logs(kTimes[v]);
     PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(700), &err));
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    /* The log order: "a1" goes before "x" exactly when "x" replays. */
+    femu_ps_sub_ref_t ref;
+    CHECK(femu_ps_registry_sub_ref(reg, ps2_s(PS6_RPL), &ref));
+    femu_ps_buf_t fp;
+    femu_ps_buf_init(&fp);
+    femu_ps_sub_debug_fingerprint(ref.state, &fp);
+    char text[256];
+    size_t n = fp.len < sizeof(text) - 1U ? fp.len : sizeof(text) - 1U;
+    if (n > 0U) memcpy(text, fp.ptr, n);
+    text[n] = '\0';
+    femu_ps_buf_free(&fp);
+    /* Each entry is "<id>:<state>:...|"; the first entry follows the header's "|". */
+    const char *first = strchr(text, '|');
+    const char *second = first != NULL ? strchr(first + 1, '|') : NULL;
+    CHECK(first != NULL && second != NULL);
+    femu_ps_snapshot_t view;
+    const femu_ps_snap_capture_t *capture = NULL;
+    PS3_OK(femu_ps_registry_snapshot_capture(reg, ps2_s(PS6_SNAP), 700 * PS6_SEC, &view, &capture, &err));
+    femu_slice_t a1 = capture->messages[0]->message_id;
+    if (first != NULL && second != NULL) {
+      bool a1_first = (size_t)(second - first - 1) > a1.len && memcmp(first + 1, a1.ptr, a1.len) == 0 &&
+                      first[1 + a1.len] == ':';
+      CHECK(a1_first == (strcmp(kExpected[v], "a1,x") == 0));
+    }
+#endif
     CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(700), kExpected[v]));
     femu_ps_registry_free(reg);
   }
@@ -1050,7 +1080,7 @@ static void test_ps_6_seek_order_and_bounds(void) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   /* subscription.rs:1300-1328: a log at its byte bound makes room by dropping its acknowledged entries, and the
    * retained bytes are counted again from what is left. */
-  femu_ps_registry_t *reg = ps6_two_logs(200);
+  femu_ps_registry_t *reg = ps6_two_logs(200 * PS6_SEC);
   femu_ps_snapshot_t view;
   const femu_ps_snap_capture_t *capture = NULL;
   PS3_OK(femu_ps_registry_snapshot_capture(reg, ps2_s(PS6_SNAP), 500 * PS6_SEC, &view, &capture, &err));
@@ -1069,7 +1099,7 @@ static void test_ps_6_seek_order_and_bounds(void) {
   femu_ps_registry_free(reg);
 
   /* Without an acknowledged entry nothing makes room: refused, and the log is unchanged. */
-  reg = ps6_two_logs(200);
+  reg = ps6_two_logs(200 * PS6_SEC);
   x = ps6_pull(reg, PS6_RPL, 10U, ps6_at(510));
   CHECK(x.received_count == 1U);
   CHECK(femu_ps_registry_sub_ref(reg, ps2_s(PS6_RPL), &ref));
