@@ -165,5 +165,10 @@ schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted
 schedule_tlc_violation PubsubSeek commit_ignores_snapshots CapturesLater
 schedule_tlc_violation PubsubSeek commit_by_id NoStaleEffect
 schedule_tlc_violation PubsubSeek release_shared_always RetainedExact
+# 名前付きセッションのAuthストアと期（native/services/femu_session_scope.c、femu_auth_project.c）: 別セッションのストアで検証しない、reset・restore・削除の前の期のトークンを受理しない。約76万状態。
+schedule_tlc SessionAuthStores "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SessionAuthStores fallback NoCrossSession
+schedule_tlc_violation SessionAuthStores no_bump_restore NoStaleEpoch
+schedule_tlc_violation SessionAuthStores serial_reuse NoStaleEpoch
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
