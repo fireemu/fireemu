@@ -416,6 +416,11 @@ typedef struct {
    * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one
    * past the table says the suppression line was written). */
   void (*on_storage_note)(void *ctx, femu_slice_t line);
+  /* The project a bucket belongs to (reference `StorageState::project_of_bucket`: the server's session registry,
+   * `femu_sessions_project_of_bucket`). Cloud Storage judges a token against that project. NULL: every bucket is
+   * `project_id`'s. */
+  const char *(*storage_bucket_project)(const void *ctx, femu_slice_t bucket);
+  const void *storage_bucket_project_ctx;
   void *storage_note_ctx;
   size_t storage_noted_count;
   char storage_noted[FEMU_STORAGE_MAX_NOTED_BUCKETS][FEMU_STORAGE_NOTED_BUCKET_CAP];

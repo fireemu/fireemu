@@ -57,6 +57,7 @@ SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
 SERVICES_SRCS += native/services/femu_bearer.c
+SERVICES_SRCS += native/services/femu_auth_view.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 # Pub/Sub (native/pubsub): one file per line.
@@ -76,6 +77,10 @@ PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
 PUBSUB_SRCS += native/pubsub/femu_ps_registry.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_delivery.c
 PUBSUB_SRCS += native/pubsub/femu_ps_registry_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_clock.c
+PUBSUB_SRCS += native/pubsub/femu_ps_delivery.c
+PUBSUB_SRCS += native/pubsub/femu_ps_publish.c
+PUBSUB_SRCS += native/pubsub/femu_ps_delivery_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -170,6 +175,7 @@ FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
 FUZZ_TARGETS += ps_registry
+FUZZ_TARGETS += ps_delivery
 FUZZ_TARGETS += rtdb_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
