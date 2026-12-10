@@ -2464,6 +2464,8 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_bounds(void) {
              kSpace[i], kSpace[i], kSpace[i], kSpace[i]);
     ps7_push_read(answer, false, DONE, 200U, NULL);
   }
+  /* A carriage return before the line's CRLF is whitespace too (U+000D). */
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\r\nok\r\n0\r\n\r\n", false, DONE, 200U, NULL);
   /* Characters next to them are not whitespace. */
   static const char *const kNotSpace[] = {"\x08", "\x0e", "\x1f", "\xc2\x84", "\xc2\x86", "\xc2\xa1", "\xe1\x9a\x81",
                                           "\xe1\x9b\x80", "\xe2\x80\x8b", "\xe2\x80\xa7", "\xe2\x80\xaa", "\xe2\x80\xb0",
