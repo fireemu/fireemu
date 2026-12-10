@@ -134,6 +134,7 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_ps_delivery.h"
 #include "femu_ps_label.h"
 #include "femu_ps_name.h"
 
@@ -158,15 +159,19 @@ static bool alloc_allowed(void) {
 static bool alloc_allowed(void) { return true; }
 #endif
 
-static void *ps_alloc(size_t size) {
+void *femu_ps_alloc(size_t size) {
   if (!alloc_allowed()) return NULL;
   return malloc(size > 0U ? size : 1U);
 }
 
-static void *ps_realloc(void *ptr, size_t size) {
+void *femu_ps_realloc(void *ptr, size_t size) {
   if (!alloc_allowed()) return NULL;
   return realloc(ptr, size > 0U ? size : 1U);
 }
+
+static void *ps_alloc(size_t size) { return femu_ps_alloc(size); }
+
+static void *ps_realloc(void *ptr, size_t size) { return femu_ps_realloc(ptr, size); }
 
 static bool fail_oom(femu_ps_error_t *err) {
   femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
@@ -714,6 +719,7 @@ typedef struct {
    * deleted. `view.config.topic` is the membership key while attached. */
   bool attached;
   bool function_owned;
+  femu_ps_sub_state_t *delivery; /* the message log and leases (femu_ps_delivery.c); lives as long as the entry */
 } sub_entry_t;
 
 typedef struct {
@@ -752,6 +758,7 @@ struct femu_ps_registry {
   uint64_t snapshot_counter;
   bool has_next_snapshot_expiry; /* may be earlier than every live snapshot after a deletion */
   int64_t next_snapshot_expiry;
+  femu_ps_broker_t broker; /* the message counter and the ack id stream (femu_ps_delivery.h) */
 };
 
 static bool vec_reserve(vec_t *v, size_t extra) {
@@ -1027,7 +1034,10 @@ bool femu_ps_registry_paginate(femu_ps_registry_t *reg, femu_slice_t context, co
 
 femu_ps_registry_t *femu_ps_registry_new(void) {
   femu_ps_registry_t *reg = ps_alloc(sizeof(*reg));
-  if (reg != NULL) memset(reg, 0, sizeof(*reg));
+  if (reg != NULL) {
+    memset(reg, 0, sizeof(*reg));
+    femu_ps_broker_init(&reg->broker, 0U);
+  }
   return reg;
 }
 
@@ -1038,6 +1048,7 @@ static void topic_free(topic_entry_t *t) {
 }
 
 static void sub_free(sub_entry_t *s) {
+  femu_ps_sub_state_free(s->delivery);
   policy_free(&s->policy);
   free(s->block);
   free(s);
@@ -1059,12 +1070,14 @@ void femu_ps_registry_clear(femu_ps_registry_t *reg) {
   reg->issued.count = 0U;
   reg->snapshot_counter = 0U;
   reg->has_next_snapshot_expiry = false;
+  femu_ps_broker_reset(&reg->broker);
   /* Topic and policy incarnations stay monotonic across a reset (state.rs:696). */
 }
 
 void femu_ps_registry_free(femu_ps_registry_t *reg) {
   if (reg == NULL) return;
   femu_ps_registry_clear(reg);
+  femu_ps_broker_free(&reg->broker);
   free(reg->topics.items);
   free(reg->subs.items);
   free(reg->snapshots.items);
@@ -1276,11 +1289,15 @@ bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps
   sub_source_t source = {&stored, filter.node_count != 0U ? &filter : NULL};
   sub_entry_t *entry = ps_alloc(sizeof(*entry));
   void *block = entry != NULL ? blob_build(copy_subscription, &source, &entry->view) : NULL;
-  if (block == NULL || !vec_reserve(&reg->subs, 1U)) {
+  femu_ps_sub_state_t *delivery = block != NULL ? femu_ps_sub_state_new() : NULL;
+  if (delivery == NULL || !vec_reserve(&reg->subs, 1U)) {
+    femu_ps_sub_state_free(delivery);
     free(block);
     free(entry);
     return fail_oom(err);
   }
+  femu_ps_sub_set_push_minimum(delivery, reg->broker.push_minimum_nanos);
+  entry->delivery = delivery;
   entry->block = block;
   entry->project =
       femu_slice_from_bytes(entry->view.config.name.ptr + (name.project.ptr - config->name.ptr), name.project.len);
@@ -1450,6 +1467,31 @@ bool femu_ps_registry_is_function_subscription(const femu_ps_registry_t *reg, fe
 }
 
 size_t femu_ps_registry_subscription_count(const femu_ps_registry_t *reg) { return reg->subs.count; }
+
+/* --- The hooks of the delivery state --- */
+
+static void sub_ref(const sub_entry_t *entry, femu_ps_sub_ref_t *out) {
+  out->config = &entry->view.config;
+  out->filter = entry->view.filter;
+  out->state = entry->delivery;
+  out->attached = entry->attached;
+  out->function_owned = entry->function_owned;
+}
+
+bool femu_ps_registry_sub_ref(const femu_ps_registry_t *reg, femu_slice_t name, femu_ps_sub_ref_t *out) {
+  const sub_entry_t *entry = find_sub(reg, name);
+  if (entry == NULL) return false;
+  sub_ref(entry, out);
+  return true;
+}
+
+void femu_ps_registry_sub_ref_at(const femu_ps_registry_t *reg, size_t index, femu_ps_sub_ref_t *out) {
+  sub_ref(reg->subs.items[index], out);
+}
+
+struct femu_ps_broker *femu_ps_registry_broker(const femu_ps_registry_t *reg) {
+  return &((femu_ps_registry_t *)reg)->broker;
+}
 
 /* --- Snapshots (state.rs:1616-2002) --- */
 
@@ -1677,6 +1719,10 @@ bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t
 }
 
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg) { return reg->snapshots.count; }
+
+void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nanos) {
+  remove_expired_snapshots(reg, now_nanos);
+}
 
 /* --- Project reset (state.rs:699-762) --- */
 

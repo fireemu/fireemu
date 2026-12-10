@@ -69,18 +69,18 @@ const MEMBERS: &[&str] = &[
     "group:g@example.com",
 ];
 
-fn result_line<T>(result: Result<T, PubSubError>, ok: impl FnOnce(T) -> String) -> String {
+pub(super) fn result_line<T>(result: Result<T, PubSubError>, ok: impl FnOnce(T) -> String) -> String {
     match result {
         Ok(value) => ok(value),
         Err(e) => format!("ERR\t{}\t{}", e.code().as_str(), hex(e.message().as_bytes())),
     }
 }
 
-fn plain<T>(result: Result<T, PubSubError>) -> String {
+pub(super) fn plain<T>(result: Result<T, PubSubError>) -> String {
     result_line(result, |_| "OK".to_owned())
 }
 
-fn duration(text: &str) -> LogicalDuration {
+pub(super) fn duration(text: &str) -> LogicalDuration {
     let (seconds, nanos) = text.split_once('.').unwrap_or((text, "0"));
     let seconds: i128 = seconds.parse().unwrap();
     let nanos: i128 = nanos.parse().unwrap();
@@ -116,7 +116,7 @@ fn show_config(c: &SubscriptionConfig) -> String {
     )
 }
 
-fn show_policy(p: ResourcePolicy) -> String {
+pub(super) fn show_policy(p: ResourcePolicy) -> String {
     let bindings = p
         .bindings
         .iter()

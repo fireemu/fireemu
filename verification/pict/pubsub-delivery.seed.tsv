@@ -1,0 +1,17 @@
+Delivery	Retry	PushMinimum	DeadLetter	Ordering	Retention	Clocks	Operation
+pull	none	zero	none	off	none	same	ack
+pull	none	zero	none	off	none	same	nack
+pull	none	zero	none	off	none	same	expire
+pull	none	zero	none	off	none	same	extend
+pull	none	zero	none	off	none	same	stale_ack
+pull	none	zero	none	off	none	same	foreign_ack
+pull	none	zero	none	off	none	ahead	expire
+pull	policy	zero	none	off	none	same	nack
+pull	none	zero	five	off	none	same	nack
+pull	none	zero	none	off	window	same	expire
+pull	none	zero	none	on	window	same	nack
+push	none	three	none	off	none	ahead	nack
+push	none	zero	none	off	none	same	expire
+push	policy	three	five	on	window	ahead	expire
+pull	none	three	none	off	none	same	nack
+pull	zero	zero	none	off	none	same	nack

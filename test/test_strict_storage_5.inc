@@ -362,8 +362,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_late_cancel(void) {
                          {"x-goog-upload-offset", "0"}),
                  "hello") == 403U);
     CHECK(s2_header_is("x-goog-upload-status", "final"));
-    /* A repeated finalize replays the refusal. A chunk into the refused session is the bare 400 under strict
-     * (`append_upload_owned`: `UploadFinalized`); the emulator profile replays the refusal there too. */
+    /* A repeated finalize replays the refusal. A chunk into the refused session is the bare 400 in both profiles
+     * (`append_upload_owned`: `UploadFinalized`; the official emulator's `continueResumableUpload` too). */
     CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "finalize"}), "") ==
           403U);
     CHECK(s2_header_is("x-goog-upload-status", "final"));
@@ -371,13 +371,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_late_cancel(void) {
     for (size_t i = 0U; i < 2U; i++) {
       CHECK(s5_req(&s, "POST", denied,
                    S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", k_chunks[i]}, {"x-goog-upload-offset", "5"}),
-                   "more") == (strict != 0 ? 400U : 403U));
-      if (strict != 0) {
-        CHECK(s2_body_is("Bad Request"));
-        CHECK(s2_header("x-goog-upload-status") == NULL);
-      } else {
-        CHECK(s2_header_is("x-goog-upload-status", "final"));
-      }
+                   "more") == 400U);
+      CHECK(s2_body_is("Bad Request"));
+      CHECK(s2_header("x-goog-upload-status") == NULL);
     }
     for (int again = 0; again < 2; again++) {
       CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "cancel"}), "") ==
@@ -1311,6 +1307,7 @@ static uint16_t s5_session_command(s2_env_t *s, bool json, int phase, const char
 }
 
 static uint16_t s5_session_expected(bool strict, bool json, int phase, int command) {
+  (void)strict; /* Both profiles answer every cell alike. */
   if (phase == S5_MISSING) return 404U;
   if (json) {
     if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return 499U;
@@ -1325,9 +1322,9 @@ static uint16_t s5_session_expected(bool strict, bool json, int phase, int comma
   if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return command == S5_CANCEL ? 200U : 400U;
   if (command == S5_CANCEL) return 400U;
   if (phase == S5_FINAL) return command == S5_FINALIZE ? 200U : 400U;
-  /* Refused by the rules: the finalize replays the refusal; a chunk is the bare 400 under strict. */
+  /* Refused by the rules: the finalize replays the refusal; a chunk is the bare 400 in both profiles. */
   if (command == S5_FINALIZE) return 403U;
-  return strict ? 400U : 403U;
+  return 400U;
 }
 
 static FEMU_TEST_NOINLINE void test_strict_storage5_session_matrix(void) {

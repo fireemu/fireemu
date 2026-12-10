@@ -1,0 +1,11 @@
+# storage.maxStoredBytes (native/services/femu_storage_quota.c, femu_storage.c se_stored_bytes_admit): one write
+# that grows the store by a known amount, with the bound set just past, exactly at or one byte short of the total it
+# would reach, or a write that adds nothing to a store already over its bound. Only `over` is refused (402).
+# test/test_strict_storage_7.inc test_strict_storage7_quota_matrix runs every row.
+op:      fb_upload, json_media, json_multipart, fb_resumable, json_resumable, copy, rewrite, replace
+size:    under, exact, over, zero
+profile: strict, emulator
+bucket:  same, other
+
+# A replacement writes over the object it replaces, in its bucket.
+IF [op] = "replace" THEN [bucket] = "same";

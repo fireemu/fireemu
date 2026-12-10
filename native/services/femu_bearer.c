@@ -1,9 +1,11 @@
 #include "femu_bearer.h"
 
-#include "femu_auth_internal.h"
+#include "femu_auth_view.h"
+#include "femu_services_internal.h"
 
 /* See `femu_bearer.h`. The private half of the session key is read here only through
- * `femu_rsa2048_public_modulus`; nothing in this file logs, formats or answers a token or key material. */
+ * `femu_rsa2048_public_modulus`; nothing in this file logs, formats or answers a token or key material. Auth's state
+ * (tenants, accounts, the session epoch) is read through `femu_auth_view.h` alone. */
 
 /* A token longer than this names nobody (Cloud Storage's existing bound on a credential). */
 #define FEMU_BEARER_MAX_TOKEN_BYTES 8192U
@@ -32,50 +34,98 @@ static femu_bearer_verdict_t bearer_refuse(femu_bearer_result_t *out, femu_beare
   return verdict;
 }
 
-femu_bearer_verdict_t femu_bearer_decode(const femu_services_t *svc,
-                                         femu_slice_t token,
-                                         femu_arena_t *arena,
-                                         femu_bearer_result_t *out) {
-  memset(out, 0, sizeof(*out));
-  if (token.len > FEMU_BEARER_MAX_TOKEN_BYTES) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+/* The three segments of a token and its header's `alg`. */
+typedef struct {
+  femu_slice_t header_b64;
+  femu_slice_t payload_b64;
+  femu_slice_t signature_b64;
+  femu_slice_t signing_input; /* the first two segments and the dot between them */
+  femu_json_val_t header;
+  femu_slice_t alg;
+} bearer_parts_t;
+
+/* Splits `token` and reads its header (`decode_token` up to the algorithm): exactly three segments, a header that is
+ * base64url of a JSON object, and a string `alg`. */
+static bool bearer_split(femu_slice_t token, femu_arena_t *arena, bearer_parts_t *out) {
+  if (token.len > FEMU_BEARER_MAX_TOKEN_BYTES) return false;
   size_t dot[2] = {0U, 0U}, dots = 0U;
   for (size_t i = 0U; i < token.len; i++) {
     if (token.ptr[i] != '.') continue;
     if (dots < 2U) dot[dots] = i;
     dots++;
   }
-  if (dots != 2U) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
-  femu_json_val_t header;
-  if (!bearer_json_segment(femu_slice_from_bytes(token.ptr, dot[0]), arena, &header)) {
-    return bearer_refuse(out, FEMU_BEARER_MALFORMED);
-  }
-  const femu_json_val_t *alg = bearer_string(&header, "alg");
-  if (alg == NULL) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
-  if (!femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("RS256"))) {
-    out->actual = alg->u.str_val;
+  if (dots != 2U) return false;
+  out->header_b64 = femu_slice_from_bytes(token.ptr, dot[0]);
+  out->payload_b64 = femu_slice_from_bytes(token.ptr + dot[0] + 1U, dot[1] - dot[0] - 1U);
+  out->signature_b64 = femu_slice_from_bytes(token.ptr + dot[1] + 1U, token.len - dot[1] - 1U);
+  out->signing_input = femu_slice_from_bytes(token.ptr, dot[1]);
+  if (!bearer_json_segment(out->header_b64, arena, &out->header)) return false;
+  const femu_json_val_t *alg = bearer_string(&out->header, "alg");
+  if (alg == NULL) return false;
+  out->alg = alg->u.str_val;
+  return true;
+}
+
+/* The payload: a JSON object, or the token is malformed. */
+static femu_bearer_verdict_t bearer_take_payload(const bearer_parts_t *parts, femu_arena_t *arena, femu_bearer_result_t *out) {
+  if (!bearer_json_segment(parts->payload_b64, arena, &out->claims)) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+  out->decoded = true;
+  return FEMU_BEARER_OK;
+}
+
+femu_bearer_verdict_t femu_bearer_decode(const femu_services_t *svc,
+                                         femu_slice_t token,
+                                         femu_arena_t *arena,
+                                         femu_bearer_result_t *out) {
+  memset(out, 0, sizeof(*out));
+  bearer_parts_t parts;
+  if (!bearer_split(token, arena, &parts)) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+  if (!femu_slice_eq(parts.alg, femu_slice_from_cstr("RS256"))) {
+    out->actual = parts.alg;
     return bearer_refuse(out, FEMU_BEARER_ALGORITHM);
   }
-  const femu_json_val_t *kid = bearer_string(&header, "kid");
+  const femu_json_val_t *kid = bearer_string(&parts.header, "kid");
   if (!svc->auth_session_key_ready || kid == NULL ||
       !femu_slice_eq(kid->u.str_val, femu_slice_from_cstr(svc->auth_session_kid))) {
     return bearer_refuse(out, FEMU_BEARER_KEY_ID);
   }
   femu_slice_t signature;
-  if (femu_base64url_decode_ex(femu_slice_from_bytes(token.ptr + dot[1] + 1U, token.len - dot[1] - 1U), false, arena,
-                               &signature) != FEMU_CRYPTO_OK) {
+  if (femu_base64url_decode_ex(parts.signature_b64, false, arena, &signature) != FEMU_CRYPTO_OK) {
     return bearer_refuse(out, FEMU_BEARER_MALFORMED);
   }
   uint8_t n_be[FEMU_RSA2048_BYTES];
   femu_rsa2048_public_modulus(&svc->auth_session_key, n_be);
-  if (signature.len == 0U ||
-      !femu_rsa2048_verify_pkcs1_sha256(n_be, femu_slice_from_bytes(token.ptr, dot[1]), signature)) {
+  if (signature.len == 0U || !femu_rsa2048_verify_pkcs1_sha256(n_be, parts.signing_input, signature)) {
     return bearer_refuse(out, FEMU_BEARER_SIGNATURE);
   }
-  if (!bearer_json_segment(femu_slice_from_bytes(token.ptr + dot[0] + 1U, dot[1] - dot[0] - 1U), arena, &out->claims)) {
-    return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+  return bearer_take_payload(&parts, arena, out);
+}
+
+femu_bearer_verdict_t femu_bearer_decode_unsigned(femu_slice_t token, femu_arena_t *arena, femu_bearer_result_t *out) {
+  memset(out, 0, sizeof(*out));
+  bearer_parts_t parts;
+  if (!bearer_split(token, arena, &parts)) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+  if (!femu_slice_eq(parts.alg, femu_slice_from_cstr("none"))) {
+    out->actual = parts.alg;
+    return bearer_refuse(out, FEMU_BEARER_ALGORITHM);
   }
-  out->decoded = true;
-  return FEMU_BEARER_OK;
+  if (parts.signature_b64.len != 0U) return bearer_refuse(out, FEMU_BEARER_MALFORMED);
+  return bearer_take_payload(&parts, arena, out);
+}
+
+bool femu_bearer_is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
+  static const char kSdkMockHeader[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
+  bearer_parts_t parts;
+  femu_slice_t raw;
+  return bearer_split(token, arena, &parts) && parts.signature_b64.len == 0U &&
+         femu_base64url_decode_ex(parts.header_b64, false, arena, &raw) == FEMU_CRYPTO_OK &&
+         femu_slice_eq(raw, femu_slice_from_cstr(kSdkMockHeader));
+}
+
+/* The `firebase.tenant` claim when it is a string (`NULL` when absent or of another kind). */
+static const femu_json_val_t *bearer_tenant_claim(const femu_json_val_t *claims) {
+  const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
+  return fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
 }
 
 /* A whole-number claim (`JsonValue::as_i64`). */
@@ -142,11 +192,14 @@ femu_bearer_verdict_t femu_bearer_check_claims(const femu_services_t *svc,
     io->expected = policy->project;
     return bearer_refuse(io, FEMU_BEARER_AUDIENCE);
   }
-  if (!femu_auth_token_tenant_admitted(svc, claims, arena)) {
-    const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
-    const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
+  const femu_json_val_t *tenant = bearer_tenant_claim(claims);
+  if (!femu_auth_view_tenant_claim_admitted(svc, claims, arena)) {
     if (tenant != NULL) io->actual = tenant->u.str_val;
     return bearer_refuse(io, FEMU_BEARER_TENANT);
+  }
+  /* A tenant's token was judged for its tenant's epoch just above; a project's names the project's. */
+  if ((tenant == NULL || tenant->u.str_val.len == 0U) && !femu_auth_view_project_epoch_holds(svc, claims)) {
+    return bearer_refuse(io, FEMU_BEARER_SESSION_EPOCH);
   }
   femu_bearer_verdict_t expiry = bearer_check_expiry(claims, policy);
   if (expiry != FEMU_BEARER_OK) return bearer_refuse(io, expiry);
@@ -170,31 +223,46 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
   return femu_bearer_check_claims(svc, policy, arena, out);
 }
 
-femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io) {
+femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
+                                                       bool foreign_audience,
+                                                       bool own_project,
+                                                       femu_arena_t *arena,
+                                                       femu_bearer_result_t *io) {
   if (!io->decoded) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
-  if (io->verdict != FEMU_BEARER_OK) return io->verdict;
-  const femu_json_val_t *fb = femu_json_object_get(&io->claims, femu_slice_from_cstr("firebase"));
-  const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
-  if (tenant != NULL && tenant->u.str_val.len > 0U) return FEMU_BEARER_OK;
-  const femu_json_val_t *sub = bearer_string(&io->claims, "sub");
-  bool found = false;
-  auth_user_rec_t account;
-  memset(&account, 0, sizeof(account));
-  if (sub == NULL || !load_user_by_uid(&svc->auth_store, sub->u.str_val, arena, &found, &account, NULL)) {
-    return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  const femu_json_val_t *tenant = bearer_tenant_claim(&io->claims);
+  if (tenant == NULL) return FEMU_BEARER_OK;
+  if (foreign_audience) return bearer_refuse(io, FEMU_BEARER_TENANT_PROJECT);
+  if (!own_project || femu_auth_view_tenant(svc, tenant->u.str_val, arena) != FEMU_AUTH_VIEW_TENANT_LIVE) {
+    io->actual = tenant->u.str_val;
+    io->tenant_named = true;
+    return bearer_refuse(io, FEMU_BEARER_TENANT);
   }
-  if (!found) return bearer_refuse(io, FEMU_BEARER_UNKNOWN_USER);
-  if (account.disabled) return bearer_refuse(io, FEMU_BEARER_USER_DISABLED);
   return FEMU_BEARER_OK;
 }
 
-bool femu_bearer_unsigned_epoch_refused(const femu_services_t *svc, const femu_json_val_t *claims) {
+femu_bearer_verdict_t femu_bearer_check_account(const femu_services_t *svc, femu_arena_t *arena, femu_bearer_result_t *io) {
+  if (!io->decoded) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  if (io->verdict != FEMU_BEARER_OK) return io->verdict;
+  const femu_json_val_t *tenant = bearer_tenant_claim(&io->claims);
+  const femu_json_val_t *sub = bearer_string(&io->claims, "sub");
+  if (sub == NULL) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  femu_slice_t of_tenant = tenant != NULL ? tenant->u.str_val : femu_slice_from_bytes(NULL, 0U);
+  switch (femu_auth_view_account(svc, of_tenant, sub->u.str_val, arena)) {
+    case FEMU_AUTH_VIEW_ACCOUNT_ACTIVE: return FEMU_BEARER_OK;
+    case FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN: return bearer_refuse(io, FEMU_BEARER_UNKNOWN_USER);
+    case FEMU_AUTH_VIEW_ACCOUNT_DISABLED: return bearer_refuse(io, FEMU_BEARER_USER_DISABLED);
+    case FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE:
+    default: return bearer_refuse(io, FEMU_BEARER_MALFORMED);
+  }
+}
+
+bool femu_bearer_unsigned_claims_refused(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena) {
   if (svc->profile.kind != FEMU_PROFILE_STRICT || femu_bearer_session_signs(svc)) return false;
   if (claims == NULL || claims->kind != FEMU_JSON_OBJECT) return false;
-  const femu_json_val_t *fb = femu_json_object_get(claims, femu_slice_from_cstr("firebase"));
-  const femu_json_val_t *tenant = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? bearer_string(fb, "tenant") : NULL;
+  const femu_json_val_t *tenant = bearer_tenant_claim(claims);
+  if (!femu_auth_view_tenant_claim_admitted(svc, claims, arena)) return true;
   if (tenant != NULL && tenant->u.str_val.len > 0U) return false;
-  return !auth_session_epoch_holds(svc, claims);
+  return !femu_auth_view_project_epoch_holds(svc, claims);
 }
 
 /* Whether a value the token carried may be quoted in a message: short, printable ASCII, no quote or backslash. */
@@ -243,8 +311,15 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
       }
       break;
     case FEMU_BEARER_TENANT:
-      if (bearer_plain(result->actual)) return bearer_join(arena, "unknown tenant \"", result->actual, "\"", none, "");
+      if (bearer_plain(result->actual) || (result->tenant_named && result->actual.len == 0U)) {
+        return bearer_join(arena, "unknown tenant \"", result->actual, "\"", none, "");
+      }
       break;
+    case FEMU_BEARER_TENANT_PROJECT: return femu_slice_from_cstr("tenant claims require a registered project");
+    case FEMU_BEARER_NO_STORE:
+      if (bearer_plain(result->actual)) return bearer_join(arena, "no Auth store for project \"", result->actual, "\"", none, "");
+      break;
+    case FEMU_BEARER_SESSION_EPOCH: return femu_slice_from_cstr("fireemu session epoch does not match");
     case FEMU_BEARER_EXPIRED: return femu_slice_from_cstr("token expired");
     case FEMU_BEARER_UNKNOWN_USER: return femu_slice_from_cstr("token subject is not a known user");
     case FEMU_BEARER_USER_DISABLED: return femu_slice_from_cstr("user is disabled");
@@ -272,7 +347,7 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
                             femu_slice_t *out_body) {
   if (!femu_bearer_is_jwks_path(req->path_raw)) return false;
   if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
-    return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", out_status, out_reason,
+    return femu_auth_view_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", out_status, out_reason,
                                      out_content_type, out_body);
   }
   *out_status = 200U;
@@ -286,7 +361,7 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
   /* The key is drawn on first use; a client may ask for it before any token exists. */
   uint8_t n_be[FEMU_RSA2048_BYTES];
   femu_slice_t n_b64;
-  if (!auth_session_key_ensure(svc)) {
+  if (!femu_auth_view_session_key_ensure(svc)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_rsa2048_public_modulus(&svc->auth_session_key, n_be);
@@ -294,10 +369,14 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   /* `serde_json` writes the members in key order; the exponent is always 65537 (`AQAB`). */
-  *out_body = bearer_join(arena, "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"",
-                          femu_slice_from_cstr(svc->auth_session_kid), "\",\"kty\":\"RSA\",\"n\":\"", n_b64,
-                          "\",\"use\":\"sig\"}]}");
-  if (out_body->len < n_b64.len) {
+  femu_sbuf_t sb;
+  femu_sbuf_init(&sb, arena, 128U + n_b64.len);
+  (void)femu_sbuf_puts(&sb, "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"");
+  (void)femu_sbuf_puts(&sb, svc->auth_session_kid);
+  (void)femu_sbuf_puts(&sb, "\",\"kty\":\"RSA\",\"n\":\"");
+  (void)femu_sbuf_put(&sb, n_b64.ptr, n_b64.len);
+  (void)femu_sbuf_puts(&sb, "\",\"use\":\"sig\"}]}");
+  if (!femu_sbuf_finish_arena(&sb, out_body)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   return true;

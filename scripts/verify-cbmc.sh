@@ -165,6 +165,16 @@ harness verification/cbmc/verify_ps_registry.c proof_ps_registry_page_window 0 "
 harness verification/cbmc/verify_ps_registry.c proof_ps_registry_base64 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
 harness verification/cbmc/verify_ps_registry.c proof_ps_registry_etag 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
 harness verification/cbmc/verify_ps_registry.c proof_ps_registry_durations_and_counters 0 "-Inative/pubsub" "--object-bits 12 --unwind 18"
+# Pub/Sub delivery: saturating time arithmetic, stamps across the two clocks, the retry backoff, the delivery clock, the scalar kernels, and the ack-id index under an arbitrary hash.
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_time_arithmetic 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_stamps 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_backoff 0 "-Inative/pubsub" "--object-bits 12 --unwind 66"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_clock 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
+# Pub/Sub dead-letter forwarding: the attempt limit and the project number check against the reference's rule (the fraction digits have a complete PAL contract).
+harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_attempt_limit 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
+harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_project_number 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める

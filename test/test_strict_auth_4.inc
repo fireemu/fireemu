@@ -398,18 +398,22 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch_signed(void) {
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, sa2_member(&e, "idToken"), NULL)) == 200U);
   sac_close(&e);
 
-  /* The emulator profile's signed tokens keep the key's own kid across a reset (unchanged). */
+  /* The emulator profile's signing session retires its key at a reset too (daemon.rs 2420, jwt.rs
+     `validate_token_claims` `WrongSessionEpoch`; with a signer `mock_fallback` offers no unsigned path): the next
+     token names another kid, and the token of before is refused. */
   sat_open(&e, SAC_EMULATOR);
   e.svc.profile.id_token_signing_session_rsa = true;
   sa4_admin_create(&e, NULL, "victim", "v@example.com");
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
-  sa4_kid(&e, sa2_member(&e, "idToken"), kid_p);
+  const char *emulator_before = sa2_member(&e, "idToken");
+  sa4_kid(&e, emulator_before, kid_p);
   CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
   CHECK(femu_services_reset_all(&e.svc));
   sa4_admin_create(&e, NULL, "victim", "v@example.com");
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "v@example.com", NULL)) == 200U);
   sa4_kid(&e, sa2_member(&e, "idToken"), kid_a);
-  CHECK(strcmp(kid_a, kid_p) == 0);
+  CHECK(strcmp(kid_a, kid_p) != 0 && strcmp(kid_a, e.svc.auth_session_kid) == 0);
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, emulator_before, NULL)) == 400U && !sac_has(&e, "localId"));
   sac_close(&e);
 }
 

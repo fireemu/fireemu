@@ -83,6 +83,9 @@ if [ "$max_load" -gt 0 ]; then
 fi
 
 tmtc=${TMTC_EXE:-tmtc}
+# tmt-ccが包む本来のコンパイラ。既定のccはLinuxではgccで、gccの警告（-Werror=array-bounds）で基準ビルドが止まる
+# （2026-12-10、Ubuntu）。ほかのビルドと同じclangに揃える。
+if [ -z "${TMT_REAL_CC:-}" ] && [ -x /usr/bin/clang ]; then export TMT_REAL_CC=/usr/bin/clang; fi
 make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
 sh scripts/check-test-suites.sh
 if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep -q -- '--sanitizer-build-cmd'; then
@@ -90,7 +93,7 @@ if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep 
   make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
   "$tmtc" analyze \
     --sanitizer-build-cmd "make -j${TMT_BUILD_JOBS:-8} build/test_main_asan build/femu_cli" \
-    --sanitizer-test-cmd "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan" \
+    --sanitizer-test-cmd "sh scripts/tmt-sanitizer-test.sh" \
     "$@"
 else
   "$tmtc" analyze "$@"

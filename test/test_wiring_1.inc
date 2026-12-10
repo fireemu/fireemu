@@ -291,6 +291,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_token_matrix(void) {
   for (int p = 0; p < 2; p++) {
     w1_open(&env[p], p == 0);
     live[p] = w1_tenant(&env[p], "w1-live");
+    /* Cloud Storage judges a tenant's token against the tenant's own accounts (`principal_or_message`). */
+    CHECK(sac_owner_post(&env[p].e, sat_path(&env[p].e, "/identitytoolkit.googleapis.com/v1/projects/p1", live[p], "accounts"),
+                         "{\"localId\":\"u1\",\"email\":\"m@example.com\",\"password\":\"password123\"}") == 200U);
     gone[p] = w1_tenant(&env[p], "w1-gone");
     w1_delete_tenant(&env[p], gone[p]);
   }
@@ -368,14 +371,15 @@ static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
 
   /* The tenant's account is its own: with the project's account of the same uid gone, the tenant's token still
-     names its caller, and a token that claims no tenant (an empty claim is none) names nobody on Storage. */
+     names its caller. An empty tenant claim is none for Firestore, but Cloud Storage looks the empty name up as a
+     tenant (`tenant_store(project, "")`) and finds none. */
   CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"u1\"}") == 200U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", tok), "") == 200U);
   w1_spec_t untenanted = w1_good();
   untenanted.tenant = "";
   CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &untenanted)) == 200U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &untenanted), "") == 401U);
-  CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
+  CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"\\\""));
 
   /* Another project: the same token, a request that names p2. */
   CHECK(w1_firestore(&x, "/v1/projects/p2/databases/(default)/documents/c/a", authz) == 403U);
@@ -392,15 +396,17 @@ static FEMU_TEST_NOINLINE void test_wiring_1_tenants_and_projects(void) {
   CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &s)) == 403U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_bearer(&x, &s), "") == 401U);
   CHECK(w1_storage_has(&x, "invalid ID token: unknown tenant \\\"other-proj-tenant-1\\\""));
-  /* A tenant claim that is not a string names no tenant of the project. */
+  /* A tenant claim that is not a string names no tenant at all (`as_str` in `rules.rs`, `storage.rs` and
+     `validate_token_claims`): the token is the project's, and the project's `u1` was deleted above, which Firestore
+     does not read and Cloud Storage does. */
   const char *odd = w1_sign(&x, w1_header(&x, W1_ALG_RS256, W1_KID_SESSION),
                             sa2_cstr(&x.e.arena, femu_slice_from_cstr("{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"p1\","
                                                                       "\"auth_time\":1700003990,\"sub\":\"u1\",\"iat\":1700003990,"
                                                                       "\"exp\":1700007590,\"firebase\":{\"tenant\":7}}")),
                             W1_SIG_SESSION);
-  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", odd)) == 403U);
+  CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", odd)) == 200U);
   CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Bearer", odd), "") == 401U);
-  CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
+  CHECK(w1_storage_has(&x, "invalid ID token: token subject is not a known user"));
 
   /* `disableAuth` closes the tenant's sign-in, not the tokens it already issued: the reference reads the setting only
      on the Auth routes (`store.rs` `disable_auth`; neither `rules.rs` nor `storage.rs` looks at it), so an unexpired
@@ -578,8 +584,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_claims(void) {
        FEMU_BEARER_ISSUER, FEMU_BEARER_ISSUER, "issuer https://securetoken.google.com/p2 != https://securetoken.google.com/p1"},
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":\"never-1\"}}", now, now, now - 99), 0,
        FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "unknown tenant \"never-1\""},
+      /* A tenant claim that is no string names no tenant (`as_str`): the project's token. */
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld,\"firebase\":{\"tenant\":[1]}}", now, now, now + 9), 0,
-       FEMU_BEARER_TENANT, FEMU_BEARER_TENANT, "malformed token"},
+       FEMU_BEARER_OK, FEMU_BEARER_OK, "malformed token"},
       {W1_CLAIMS(W1_HEAD ",\"iat\":%lld,\"auth_time\":%lld,\"exp\":%lld}", now + 5, now + 5, now - 99), 0, FEMU_BEARER_EXPIRED, FEMU_BEARER_EXPIRED, "token expired"},
   };
   for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
@@ -900,8 +907,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_sessions_keep(void) {
     s.signature = W1_SIG_EMPTY;
     s.kid = W1_KID_ABSENT;
     /* The session's own unsigned token names its account in both profiles. A forged one without the session epoch is
-       an unsigned token of the project to the emulator profile and to strict Storage (a mock token), and not this
-       session's to strict Firestore (`test_wiring_1_unsigned_epoch`). */
+       an unsigned token of the project to the emulator profile (a mock token), and not this session's under strict:
+       it is not the SDK's mock shape, so `mock_fallback` keeps the verification's refusal
+       (`test_strict_storage6_unsigned_strict`). */
     CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
     const char *issued = sa2_member(&x.e, "idToken");
     CHECK(strstr(sa2_jwt(&x.e.arena, issued).header, "\"alg\":\"none\"") != NULL);
@@ -909,11 +917,12 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_sessions_keep(void) {
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", issued), "") == 200U);
     const char *unsigned_token = w1_token(&x, &s);
     CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", unsigned_token)) == (strict ? 403U : 200U));
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", unsigned_token), "") == 200U);
-    /* An RS256 token signed by some key: refused on Firestore, no caller on Storage. */
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", unsigned_token), "") == (strict ? 401U : 200U));
+    /* An RS256 token signed by some key: refused on Firestore; on Storage no caller in the emulator profile and a 401
+       under strict (`decode_token` without a signer takes `none` alone). */
     const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}", w1_claims(&x, &s), w1_other_key());
     CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", rs)) == (strict ? 403U : 401U));
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", rs), "") == 403U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", rs), "") == (strict ? 401U : 403U));
     femu_bearer_result_t r;
     CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_cstr(rs), &x.e.arena, &r) == FEMU_BEARER_KEY_ID);
     w1_close(&x);
@@ -1541,8 +1550,8 @@ static const char *w1_sign_in_again(w1_env_t *x, bool recreate) {
 /* An unsigned strict session binds its ID tokens to the session epoch (`firebase.fireemu_session_epoch`; reference
    jwt.rs 1420-1430 `WrongSessionEpoch`): a reset and a restore start another epoch, and a project token of before
    names nobody on Firestore or Cloud Storage afterwards. A token without the claim, or with an invented one, was not
-   issued by this session. Under production-exact nothing else admits it; the non-exact strict profile still takes an
-   unsigned token on Storage as a mock token (`mock_fallback`), as before. The emulator profile is unchanged. */
+   issued by this session. Nothing else admits it with or without production-exact: `mock_fallback` takes only the
+   SDK's exact mock shape under strict, which a token this session issues is not. The emulator profile is unchanged. */
 static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
   for (int exact = 0; exact <= 1; exact++) {
     for (int restore = 0; restore <= 1; restore++) {
@@ -1569,11 +1578,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
         const char *forged = sa2_make_jwt(&x.e.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", claims, NULL);
         CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", forged)) == 403U);
         uint16_t st = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", forged), "");
-        CHECK(st == (exact ? 401U : 200U));
-        if (exact) {
-          CHECK(w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match"));
-          CHECK(!w1_storage_has(&x, "00000000") && !w1_storage_has(&x, "eyJ"));
-        }
+        CHECK(st == 401U);
+        CHECK(w1_storage_has(&x, "invalid ID token: fireemu session epoch does not match"));
+        CHECK(!w1_storage_has(&x, "00000000") && !w1_storage_has(&x, "eyJ"));
       }
 
       if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
@@ -1587,9 +1594,9 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
       CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", before)) == 403U);
       CHECK(sac_has(&x.e, "Missing or insufficient permissions."));
       uint16_t st = w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", before), "");
-      CHECK(st == (exact ? 401U : 200U));
-      if (exact) CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 401U);
-      if (exact) {
+      CHECK(st == 401U);
+      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 401U);
+      {
         /* The longest token Storage reads (8192 bytes) is judged like any other; one byte more is no token at all
            (no caller, so the rules deny). Both are unsigned tokens of `u1` without the session epoch, padded in the
            header and, by spaces, in the claims. */

@@ -16,6 +16,10 @@ use fireemu_core_pubsub::{Filter, PubSubError, PubsubMessage, SubscriptionName, 
 mod pb_wire;
 #[path = "pubsub_registry.rs"]
 mod registry;
+#[path = "pubsub_delivery.rs"]
+mod delivery;
+#[path = "pubsub_dead_letter.rs"]
+mod dead_letter;
 
 /// Deterministic generator (splitmix64), so a divergence reproduces.
 struct Rng(u64);
@@ -419,6 +423,8 @@ pub fn run_diff_pubsub(c_cli: &str) {
     let scalars = scalar_cases(&mut s);
     assert_eq!(scalars, 0x11_0000 - 0x800);
     let sequences = registry::registry_cases(&mut rng, &mut s);
+    let delivery_sequences = delivery::delivery_cases(&mut rng, &mut s);
+    let dead_letter_sequences = dead_letter::dead_letter_cases(&mut rng, &mut s);
 
     let mut child = Command::new(c_cli)
         .arg("diff-pubsub")
@@ -469,7 +475,7 @@ pub fn run_diff_pubsub(c_cli: &str) {
         .collect::<Vec<_>>()
         .join(", ");
     println!(
-        "[diff-oracle] Pub/Sub names, messages, labels, filters, Unicode tables and registry operations ({} cases: {summary}; {scalars} scalars; {sequences} registry sequences) matched `fireemu_core_pubsub` and Rust `{{:?}}` 100% (0 divergences).",
+        "[diff-oracle] Pub/Sub names, messages, labels, filters, Unicode tables, registry operations, delivery and dead-letter forwarding ({} cases: {summary}; {scalars} scalars; {sequences} registry sequences; {delivery_sequences} delivery sequences; {dead_letter_sequences} dead-letter sequences) matched `fireemu_core_pubsub` and Rust `{{:?}}` 100% (0 divergences).",
         lines.len()
     );
     pb_wire::run_diff_pubsub_pb(c_cli);

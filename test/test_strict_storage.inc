@@ -583,10 +583,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
   for (size_t i = 0U; i < sizeof(refused) / sizeof(refused[0]); i++) {
     CHECK(sp_text(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "", refused[i], NULL, NULL) == 401U);
   }
-  /* The Firebase dialect reads the same token as an end user's credential, not as this refusal. */
+  /* The Firebase dialect reads the same token as an end user's credential, not as this refusal (the reference asserts
+     only the message: an RS256 token on a session that does not sign is its own 401, `unsupported token algorithm`). */
   char firebase[1024];
   snprintf(firebase, sizeof(firebase), "Firebase %s", id_token + 7);
-  CHECK(sp_text(&e.w, "GET", "/v0/b/" SS_BUCKET "/o/a.txt", "", firebase, NULL, NULL) != 401U);
+  (void)sp_text(&e.w, "GET", "/v0/b/" SS_BUCKET "/o/a.txt", "", firebase, NULL, NULL);
   CHECK(!sp_body_has(&e.w, "Invalid Credentials"));
   ss_close(&e);
 
@@ -1885,11 +1886,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage_media_metadata(void) {
   CHECK(ss_wide_is(&r, "cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
   CHECK(ss_wide(&e.w, &r, fb, "alt=media&token=d", NULL, NULL) == 200U);
   CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0") && ss_wide_is(&r, "pragma", NULL));
-  char firebase[1024];
-  snprintf(firebase, sizeof(firebase), "Firebase %s",
-           ss_bearer_jwt(&e.arena, "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\","
-                                   "\"sub\":\"alice\",\"firebase\":{}}") + 7);
-  CHECK(ss_wide(&e.w, &r, fb, "alt=media", firebase, NULL) == 200U);
+  /* A credential of the recorded anonymous shape (a session that does not sign refuses an RS256 token outright,
+     `decode_token` without a signer, so a made-up signed token no longer reaches the read). */
+  CHECK(ss_wide(&e.w, &r, fb, "alt=media", "Firebase 0123456789abcdef0123456789abcdef", NULL) == 200U);
   CHECK(ss_wide_is(&r, "cache-control", "private, max-age=0"));
   /* The JSON API's media read has no end user: a token does not make it private. */
   CHECK(ss_wide(&e.w, &r, "/storage/v1/b/" SS_BUCKET "/o/plain.txt", "alt=media&token=d", "Bearer owner", NULL) == 200U);

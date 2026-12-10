@@ -1,0 +1,986 @@
+#include "femu_ps_delivery.h"
+
+/* --- C-with-PAL kernels --- */
+
+uint64_t femu_ps_splitmix_next_state(uint64_t state)
+  _ensures(return == state + 11400714819323198485ULL)
+{
+  return state + 11400714819323198485ULL;
+}
+
+bool femu_ps_retention_fits(uint64_t entries, uint64_t retained, uint64_t count, uint64_t bytes)
+  _ensures(return == (entries <= 100000ULL && count <= 100000ULL - entries && retained <= 1073741824ULL &&
+                      bytes <= 1073741824ULL - retained))
+{
+  if (entries > 100000ULL) {
+    return false;
+  }
+  if (count > 100000ULL - entries) {
+    return false;
+  }
+  if (retained > 1073741824ULL) {
+    return false;
+  }
+  return bytes <= 1073741824ULL - retained;
+}
+
+uint32_t femu_ps_index_capacity(uint32_t outstanding)
+  _requires(outstanding <= 100000U)
+  _ensures(return >= 8 && return <= 262144U)
+  _ensures(return >= outstanding * 2U)
+{
+  uint32_t capacity = 8U;
+  while (capacity < outstanding * 2U)
+    _invariant(outstanding <= 100000U && (capacity == 8U || capacity == 16U || capacity == 32U || capacity == 64U || capacity == 128U || capacity == 256U || capacity == 512U || capacity == 1024U || capacity == 2048U || capacity == 4096U || capacity == 8192U || capacity == 16384U || capacity == 32768U || capacity == 65536U || capacity == 131072U || capacity == 262144U))
+  {
+    capacity = capacity * 2U;
+  }
+  return capacity;
+}
+
+bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t len)
+  _requires(a._length == len && b._length == len)
+{
+  uint8_t difference = 0U;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && a._length == len && b._length == len)
+  {
+    difference = (uint8_t)(difference | (uint8_t)(a[i] ^ b[i]));
+    i = i + 1U;
+  }
+  return difference == 0U;
+}
+
+#ifndef C2PULSE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_ps_dead_letter.h"
+
+/* --- Small helpers --- */
+
+static bool fail_oom(femu_ps_error_t *err) {
+  femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  if (err != NULL) err->out_of_memory = true;
+  return false;
+}
+
+static bool slice_eq(femu_slice_t a, femu_slice_t b) {
+  return a.len == b.len && (a.len == 0U || memcmp(a.ptr, b.ptr, a.len) == 0);
+}
+
+static int64_t duration_nanos(femu_ps_duration_t d) {
+  return femu_ps_time_add(femu_ps_seconds_to_nanos(d.seconds), (int64_t)d.nanos);
+}
+
+static uint64_t fnv1a(const uint8_t *bytes, size_t len) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (size_t i = 0U; i < len; i++) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+/* --- Messages --- */
+
+static int attr_cmp(const void *a, const void *b) {
+  const femu_ps_attr_t *x = a;
+  const femu_ps_attr_t *y = b;
+  size_t n = x->key.len < y->key.len ? x->key.len : y->key.len;
+  int order = n == 0U ? 0 : memcmp(x->key.ptr, y->key.ptr, n);
+  if (order != 0) return order;
+  return x->key.len < y->key.len ? -1 : (x->key.len > y->key.len ? 1 : 0);
+}
+
+static femu_slice_t blob_put(uint8_t **cursor, femu_slice_t s) {
+  uint8_t *at = *cursor;
+  if (s.len > 0U) memcpy(at, s.ptr, s.len);
+  *cursor = at + s.len;
+  return femu_slice_from_bytes(at, s.len);
+}
+
+femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slice_t message_id,
+                                     int64_t publish_nanos) {
+  /* A validated message is at most 10 MB with at most 100 attributes; the sums cannot overflow. */
+  size_t bytes = message->data.len + message->ordering_key.len;
+  for (size_t i = 0U; i < message->attr_count; i++) bytes += message->attrs[i].key.len + message->attrs[i].value.len;
+  size_t attrs_size = message->attr_count * sizeof(femu_ps_attr_t);
+  femu_ps_stored_t *stored = femu_ps_alloc(sizeof(*stored) + attrs_size + message_id.len + bytes + 1U);
+  if (stored == NULL) return NULL;
+  femu_ps_attr_t *attrs = (femu_ps_attr_t *)(void *)(stored + 1);
+  uint8_t *cursor = (uint8_t *)(stored + 1) + attrs_size;
+  stored->refs = 1U;
+  stored->publish_nanos = publish_nanos;
+  stored->bytes = bytes;
+  stored->message_id = blob_put(&cursor, message_id);
+  stored->message.data = blob_put(&cursor, message->data);
+  stored->message.ordering_key = blob_put(&cursor, message->ordering_key);
+  for (size_t i = 0U; i < message->attr_count; i++) {
+    attrs[i].key = blob_put(&cursor, message->attrs[i].key);
+    attrs[i].value = blob_put(&cursor, message->attrs[i].value);
+  }
+  if (message->attr_count > 1U) qsort(attrs, message->attr_count, sizeof(attrs[0]), attr_cmp);
+  stored->message.attrs = message->attr_count > 0U ? attrs : NULL;
+  stored->message.attr_count = message->attr_count;
+  return stored;
+}
+
+femu_ps_stored_t *femu_ps_stored_retain(femu_ps_stored_t *stored) {
+  stored->refs++;
+  return stored;
+}
+
+void femu_ps_stored_release(femu_ps_stored_t *stored) {
+  if (stored == NULL) return;
+  stored->refs--;
+  if (stored->refs == 0U) free(stored);
+}
+
+void femu_ps_message_id(uint64_t counter, char out[FEMU_PS_MESSAGE_ID_LEN + 1U]) {
+  /* 22250000000000000 + counter * 6180339887499 mod 10^13, by doubling so that no product leaves 64 bits. */
+  const uint64_t modulus = 10000000000000ULL;
+  uint64_t multiplier = 6180339887499ULL;
+  uint64_t addend = counter % modulus;
+  uint64_t product = 0U;
+  while (multiplier != 0U) {
+    if ((multiplier & 1U) != 0U) product = (product + addend) % modulus;
+    addend = (addend * 2U) % modulus;
+    multiplier >>= 1U;
+  }
+  snprintf(out, FEMU_PS_MESSAGE_ID_LEN + 1U, "%llu", (unsigned long long)(22250000000000000ULL + product));
+}
+
+/* --- The broker-wide counters --- */
+
+#define ACK_STREAM_TAG 0x5053554241434b5fULL
+
+void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed) {
+  broker->seed = seed;
+  broker->message_counter = 0U;
+  broker->ack_rng = seed ^ ACK_STREAM_TAG;
+  broker->push_minimum_nanos = 0;
+}
+
+void femu_ps_broker_reset(femu_ps_broker_t *broker) {
+  broker->message_counter = 0U;
+  broker->ack_rng = broker->seed ^ ACK_STREAM_TAG;
+}
+
+void femu_ps_broker_next_ack_id(femu_ps_broker_t *broker, char out[FEMU_PS_ACK_ID_LEN + 1U]) {
+  /* SplitMix64 (determinism.rs:65). */
+  broker->ack_rng = femu_ps_splitmix_next_state(broker->ack_rng);
+  uint64_t z = broker->ack_rng;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z ^= z >> 31;
+  snprintf(out, FEMU_PS_ACK_ID_LEN + 1U, "ack-%016llx", (unsigned long long)z);
+}
+
+/* --- One subscription's delivery state --- */
+
+enum { ST_AVAILABLE = 0, ST_OUTSTANDING = 1, ST_ACKED = 2, ST_FORWARD_PENDING = 3 };
+
+typedef struct {
+  femu_ps_stored_t *stored;
+  femu_ps_stamp_t stamp; /* available: when it can be delivered; outstanding: the lease deadline */
+  uint32_t attempt;      /* how many times the message was handed to a subscriber */
+  uint8_t state;
+  uint8_t ack_len;
+  uint8_t ack_id[FEMU_PS_ACK_ID_LEN]; /* zero-padded; meaningful while outstanding */
+} entry_t;
+
+struct femu_ps_sub_state {
+  entry_t *entries;
+  size_t count;
+  size_t cap;
+  size_t first_unacked; /* every entry before it is acknowledged */
+  uint32_t *index;      /* open addressing over the outstanding ack ids: entry index + 1, 0 for an empty slot */
+  uint32_t index_cap;   /* a power of two, or 0 before the first lease */
+  size_t outstanding;
+  bool has_uniform; /* every outstanding lease is known to share `uniform` (may be stale when none is left) */
+  femu_ps_stamp_t uniform;
+  bool may_have_pending; /* no pending transfer exists while this is false */
+  uint64_t retained_bytes;
+  int64_t push_minimum;
+};
+
+femu_ps_sub_state_t *femu_ps_sub_state_new(void) {
+  femu_ps_sub_state_t *state = femu_ps_alloc(sizeof(*state));
+  if (state != NULL) memset(state, 0, sizeof(*state));
+  return state;
+}
+
+void femu_ps_sub_state_free(femu_ps_sub_state_t *state) {
+  if (state == NULL) return;
+  for (size_t i = 0U; i < state->count; i++) femu_ps_stored_release(state->entries[i].stored);
+  free(state->entries);
+  free(state->index);
+  free(state);
+}
+
+void femu_ps_sub_set_push_minimum(femu_ps_sub_state_t *state, int64_t nanos) { state->push_minimum = nanos; }
+
+int64_t femu_ps_sub_push_minimum(const femu_ps_sub_state_t *state) { return state->push_minimum; }
+
+static bool is_push(const femu_ps_subscription_config_t *config) { return config->push_endpoint.len != 0U; }
+
+uint8_t femu_ps_sub_lease_clock(const femu_ps_subscription_config_t *config) {
+  return is_push(config) ? FEMU_PS_CLOCK_LOGICAL : FEMU_PS_CLOCK_DELIVERY;
+}
+
+int64_t femu_ps_sub_redelivery_backoff(const femu_ps_subscription_config_t *config, uint32_t delivery_attempt,
+                                       int64_t push_minimum_nanos) {
+  if (!config->has_retry_policy) return is_push(config) ? push_minimum_nanos : 0;
+  return femu_ps_retry_backoff(duration_nanos(config->retry_minimum_backoff),
+                               duration_nanos(config->retry_maximum_backoff), delivery_attempt);
+}
+
+/* A stamp `after` from now on the subscription's lease clock. */
+static femu_ps_stamp_t lease_stamp(const femu_ps_subscription_config_t *config, femu_ps_times_t times, int64_t after) {
+  return femu_ps_stamp_after(times, femu_ps_sub_lease_clock(config), after);
+}
+
+/* --- The ack-id index --- */
+
+typedef struct {
+  uint8_t bytes[FEMU_PS_ACK_ID_LEN];
+  uint8_t len;
+} ack_key_t;
+
+/* False when `ack_id` is longer than any id the broker issues. */
+static bool ack_key(femu_slice_t ack_id, ack_key_t *out) {
+  if (ack_id.len > FEMU_PS_ACK_ID_LEN) return false;
+  memset(out->bytes, 0, sizeof(out->bytes));
+  if (ack_id.len > 0U) memcpy(out->bytes, ack_id.ptr, ack_id.len);
+  out->len = (uint8_t)ack_id.len;
+  return true;
+}
+
+/* The index is correct for any hash of the id bytes (verification/cbmc/verify_ps_delivery.c proves it with an
+ * arbitrary one); the hash only decides how long the probe runs are. */
+#ifndef FEMU_PS_ACK_HASH
+#define FEMU_PS_ACK_HASH(bytes) fnv1a((bytes), FEMU_PS_ACK_ID_LEN)
+#endif
+
+static uint32_t ack_slot(const femu_ps_sub_state_t *state, const uint8_t *bytes) {
+  return (uint32_t)(FEMU_PS_ACK_HASH(bytes) & (uint64_t)(state->index_cap - 1U));
+}
+
+/* The slot holding `key`, or `index_cap` when it names no outstanding lease. The final comparison with a stored id
+ * reads every byte of both whatever the outcome. */
+static uint32_t index_find(const femu_ps_sub_state_t *state, const ack_key_t *key) {
+  if (state->outstanding == 0U || state->index_cap == 0U) return state->index_cap;
+  uint32_t mask = state->index_cap - 1U;
+  for (uint32_t slot = ack_slot(state, key->bytes);; slot = (slot + 1U) & mask) {
+    uint32_t held = state->index[slot];
+    if (held == 0U) return state->index_cap;
+    const entry_t *entry = &state->entries[held - 1U];
+    bool same_bytes = femu_ps_ct_equal(entry->ack_id, key->bytes, FEMU_PS_ACK_ID_LEN);
+    bool same_len = entry->ack_len == key->len;
+    if (same_bytes & same_len) return slot;
+  }
+}
+
+static void index_insert(femu_ps_sub_state_t *state, uint32_t entry_index) {
+  uint32_t mask = state->index_cap - 1U;
+  uint32_t slot = ack_slot(state, state->entries[entry_index].ack_id);
+  while (state->index[slot] != 0U) slot = (slot + 1U) & mask;
+  state->index[slot] = entry_index + 1U;
+}
+
+/* Empties `slot` and moves the entries of its probe run back so that every one stays reachable. */
+static void index_remove_slot(femu_ps_sub_state_t *state, uint32_t slot) {
+  uint32_t mask = state->index_cap - 1U;
+  uint32_t hole = slot;
+  for (uint32_t next = (hole + 1U) & mask; state->index[next] != 0U; next = (next + 1U) & mask) {
+    uint32_t home = ack_slot(state, state->entries[state->index[next] - 1U].ack_id);
+    /* `next` may fill the hole unless its home lies cyclically after the hole and at or before `next`. */
+    bool stays = hole <= next ? (home > hole && home <= next) : (home > hole || home <= next);
+    if (!stays) {
+      state->index[hole] = state->index[next];
+      hole = next;
+    }
+  }
+  state->index[hole] = 0U;
+}
+
+/* Makes the index large enough for `leases` outstanding leases. Changes nothing a caller can observe. */
+static bool index_reserve(femu_ps_sub_state_t *state, size_t leases) {
+  if (leases > FEMU_PS_MAX_RETAINED_PER_SUB) leases = FEMU_PS_MAX_RETAINED_PER_SUB;
+  uint32_t wanted = femu_ps_index_capacity((uint32_t)leases);
+  if (wanted <= state->index_cap) return true;
+  uint32_t *fresh = femu_ps_alloc((size_t)wanted * sizeof(uint32_t));
+  if (fresh == NULL) return false;
+  memset(fresh, 0, (size_t)wanted * sizeof(uint32_t));
+  free(state->index);
+  state->index = fresh;
+  state->index_cap = wanted;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    if (state->entries[i].state == ST_OUTSTANDING) index_insert(state, (uint32_t)i);
+  }
+  return true;
+}
+
+/* The entry `ack_id` leases, or `count` when it names no outstanding lease of this subscription. */
+static size_t lease_find(const femu_ps_sub_state_t *state, femu_slice_t ack_id, uint32_t *slot) {
+  ack_key_t key;
+  if (!ack_key(ack_id, &key)) return state->count;
+  uint32_t found = index_find(state, &key);
+  if (found == state->index_cap) return state->count;
+  *slot = found;
+  return (size_t)state->index[found] - 1U;
+}
+
+/* Ends the lease in `slot`: the ack id is dead from here on. */
+static void lease_drop(femu_ps_sub_state_t *state, uint32_t slot) {
+  index_remove_slot(state, slot);
+  state->outstanding--;
+}
+
+bool femu_ps_sub_is_outstanding(const femu_ps_sub_state_t *state, femu_slice_t ack_id) {
+  uint32_t slot = 0U;
+  return lease_find(state, ack_id, &slot) != state->count;
+}
+
+/* --- The log --- */
+
+static void advance_first_unacked(femu_ps_sub_state_t *state) {
+  while (state->first_unacked < state->count && state->entries[state->first_unacked].state == ST_ACKED) {
+    state->first_unacked++;
+  }
+}
+
+/* `reclaim_acked_entries` and `rebuild_indexes` (subscription.rs:537-572). Never allocates: the index only shrinks. */
+static void reclaim_acked_entries(femu_ps_sub_state_t *state) {
+  size_t kept = 0U;
+  uint64_t bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state == ST_ACKED) {
+      femu_ps_stored_release(entry->stored);
+    } else {
+      bytes += entry->stored->bytes;
+      state->entries[kept++] = *entry;
+    }
+  }
+  state->count = kept;
+  state->first_unacked = 0U;
+  state->retained_bytes = bytes;
+  state->has_uniform = false;
+  state->may_have_pending = false;
+  if (state->index_cap != 0U) memset(state->index, 0, (size_t)state->index_cap * sizeof(uint32_t));
+  for (size_t i = 0U; i < kept; i++) {
+    if (state->entries[i].state == ST_OUTSTANDING) index_insert(state, (uint32_t)i);
+    if (state->entries[i].state == ST_FORWARD_PENDING) state->may_have_pending = true;
+  }
+}
+
+static bool has_acked(const femu_ps_sub_state_t *state) {
+  if (state->first_unacked > 0U) return true;
+  for (size_t i = 0U; i < state->count; i++) {
+    if (state->entries[i].state == ST_ACKED) return true;
+  }
+  return false;
+}
+
+static void fail_named(femu_ps_error_t *err, femu_slice_t name, const char *suffix) {
+  femu_ps_buf_t m;
+  femu_ps_buf_init(&m);
+  femu_ps_buf_str(&m, "subscription ");
+  femu_ps_buf_slice(&m, name);
+  femu_ps_buf_str(&m, suffix);
+  femu_ps_fail_buf(err, FEMU_PS_RESOURCE_EXHAUSTED, &m);
+}
+
+bool femu_ps_sub_ensure_enqueue_capacity(const femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                         femu_ps_stored_t *const *batch, size_t count, const femu_ps_filter_t *filter,
+                                         femu_ps_error_t *err) {
+  uint64_t more = 0U;
+  uint64_t more_bytes = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    const femu_ps_stored_t *stored = batch[i];
+    if (filter != NULL && !femu_ps_filter_matches(filter, stored->message.attrs, stored->message.attr_count)) continue;
+    more++;
+    more_bytes += stored->bytes;
+  }
+  if (femu_ps_retention_fits(state->count, state->retained_bytes, more, more_bytes)) return true;
+  uint64_t acked = 0U;
+  uint64_t acked_bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    if (state->entries[i].state != ST_ACKED) continue;
+    acked++;
+    acked_bytes += state->entries[i].stored->bytes;
+  }
+  uint64_t live_bytes = acked_bytes > state->retained_bytes ? 0U : state->retained_bytes - acked_bytes;
+  if (femu_ps_retention_fits(state->count - acked, live_bytes, more, more_bytes)) return true;
+  fail_named(err, config->name, " cannot retain the complete publish batch");
+  return false;
+}
+
+bool femu_ps_sub_reserve(femu_ps_sub_state_t *state, size_t extra, femu_ps_error_t *err) {
+  if (extra <= state->cap - state->count) return true;
+  if (extra > SIZE_MAX / sizeof(entry_t) - state->count) return fail_oom(err);
+  size_t wanted = state->count + extra;
+  size_t cap = state->cap < 8U ? 8U : state->cap;
+  while (cap < wanted) cap = cap > SIZE_MAX / (2U * sizeof(entry_t)) ? wanted : cap * 2U;
+  entry_t *grown = femu_ps_realloc(state->entries, cap * sizeof(entry_t));
+  if (grown == NULL) return fail_oom(err);
+  state->entries = grown;
+  state->cap = cap;
+  return true;
+}
+
+bool femu_ps_sub_enqueue(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                         femu_ps_stored_t *stored, femu_ps_times_t times, femu_ps_error_t *err) {
+  /* Room for the entry first: nothing below can fail for lack of memory. */
+  if (!femu_ps_sub_reserve(state, 1U, err)) return false;
+  if (!femu_ps_retention_fits(state->count, state->retained_bytes, 1U, stored->bytes) && has_acked(state)) {
+    /* A backlog of live messages cannot be dropped; the acknowledged ones can. */
+    reclaim_acked_entries(state);
+  }
+  if (state->count >= FEMU_PS_MAX_RETAINED_PER_SUB) {
+    fail_named(err, config->name, " retains the maximum of 100000 messages");
+    return false;
+  }
+  if (!femu_ps_retention_fits(state->count, state->retained_bytes, 1U, stored->bytes)) {
+    fail_named(err, config->name, " retains the maximum of 1073741824 message bytes");
+    return false;
+  }
+  entry_t *entry = &state->entries[state->count++];
+  memset(entry, 0, sizeof(*entry));
+  entry->stored = femu_ps_stored_retain(stored);
+  entry->stamp = femu_ps_stamp_now(times);
+  entry->state = ST_AVAILABLE;
+  state->retained_bytes += stored->bytes;
+  return true;
+}
+
+/* --- Queries --- */
+
+bool femu_ps_sub_has_pending(const femu_ps_sub_state_t *state, femu_ps_times_t times) {
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state == ST_OUTSTANDING) return true;
+    if (entry->state == ST_AVAILABLE && femu_ps_stamp_due(entry->stamp, times)) return true;
+  }
+  return false;
+}
+
+/* A set of ordering keys with two marks each, sized for every entry a pull can look at. */
+enum { KEY_BLOCKED = 1, KEY_EMITTED = 2 };
+
+typedef struct {
+  femu_slice_t key;
+  uint8_t marks; /* 0: an empty slot */
+} key_slot_t;
+
+typedef struct {
+  key_slot_t *slots;
+  size_t cap; /* a power of two, more than twice the keys */
+} key_set_t;
+
+static bool key_set_init(key_set_t *set, size_t keys) {
+  size_t cap = 8U;
+  while (cap < keys * 2U + 1U) cap *= 2U;
+  set->slots = femu_ps_alloc(cap * sizeof(key_slot_t));
+  set->cap = cap;
+  if (set->slots == NULL) return false;
+  memset(set->slots, 0, cap * sizeof(key_slot_t));
+  return true;
+}
+
+static key_slot_t *key_set_slot(key_set_t *set, femu_slice_t key) {
+  size_t mask = set->cap - 1U;
+  size_t slot = (size_t)fnv1a(key.ptr, key.len) & mask;
+  while (set->slots[slot].marks != 0U && !slice_eq(set->slots[slot].key, key)) slot = (slot + 1U) & mask;
+  return &set->slots[slot];
+}
+
+static bool key_set_has(key_set_t *set, femu_slice_t key, uint8_t mark) {
+  return (key_set_slot(set, key)->marks & mark) != 0U;
+}
+
+static void key_set_add(key_set_t *set, femu_slice_t key, uint8_t mark) {
+  key_slot_t *slot = key_set_slot(set, key);
+  slot->key = key;
+  slot->marks |= mark;
+}
+
+/* Whether an unacknowledged entry before `index` carries the ordering key of the entry at `index`. */
+static bool has_earlier_of_key(const femu_ps_sub_state_t *state, size_t index) {
+  femu_slice_t key = state->entries[index].stored->message.ordering_key;
+  for (size_t i = state->first_unacked; i < index; i++) {
+    if (state->entries[i].state != ST_ACKED && slice_eq(state->entries[i].stored->message.ordering_key, key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool femu_ps_sub_next_available_at(const femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                   int64_t *at) {
+  bool ordered = config->enable_message_ordering;
+  key_set_t seen = {NULL, 0U};
+  /* Without memory for the set of keys the same answer comes from comparing each entry with those before it. */
+  bool have_set = ordered && state->count > state->first_unacked && key_set_init(&seen, state->count - state->first_unacked);
+  bool found = false;
+  int64_t earliest = 0;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state == ST_ACKED) continue;
+    femu_slice_t key = entry->stored->message.ordering_key;
+    if (ordered && key.len != 0U) {
+      /* Only the first unacknowledged message of a key counts. */
+      if (have_set) {
+        if (key_set_has(&seen, key, KEY_BLOCKED)) continue;
+        key_set_add(&seen, key, KEY_BLOCKED);
+      } else if (has_earlier_of_key(state, i)) {
+        continue;
+      }
+    }
+    if (entry->state != ST_AVAILABLE) continue;
+    if (!found || entry->stamp.at < earliest) earliest = entry->stamp.at;
+    found = true;
+  }
+  free(seen.slots);
+  if (found) *at = earliest;
+  return found;
+}
+
+static bool scan_next_deadline(const femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                               femu_ps_times_t times, int64_t *at) {
+  uint8_t clock = femu_ps_sub_lease_clock(config);
+  bool found = false;
+  int64_t earliest = 0;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state != ST_AVAILABLE && entry->state != ST_OUTSTANDING) continue;
+    if (femu_ps_stamp_due(entry->stamp, times)) continue;
+    int64_t on = femu_ps_stamp_on(entry->stamp, times, clock);
+    if (!found || on < earliest) earliest = on;
+    found = true;
+  }
+  if (found) *at = earliest;
+  return found;
+}
+
+bool femu_ps_sub_next_pull_deadline(const femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                    femu_ps_times_t times, int64_t *at) {
+  /* When every unacknowledged entry is an outstanding lease there is no retry time next to their shared deadline. */
+  if (state->outstanding != 0U && state->outstanding == state->count - state->first_unacked && state->has_uniform) {
+    if (femu_ps_stamp_due(state->uniform, times)) return false;
+    *at = femu_ps_stamp_on(state->uniform, times, femu_ps_sub_lease_clock(config));
+    return true;
+  }
+  return scan_next_deadline(state, config, times, at);
+}
+
+size_t femu_ps_sub_outstanding_count(const femu_ps_sub_state_t *state) { return state->outstanding; }
+
+size_t femu_ps_sub_entry_count(const femu_ps_sub_state_t *state) { return state->count; }
+
+uint64_t femu_ps_sub_retained_bytes(const femu_ps_sub_state_t *state) { return state->retained_bytes; }
+
+size_t femu_ps_sub_pending_forward_count(const femu_ps_sub_state_t *state) {
+  if (!state->may_have_pending) return 0U;
+  size_t pending = 0U;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    if (state->entries[i].state == ST_FORWARD_PENDING) pending++;
+  }
+  return pending;
+}
+
+void femu_ps_sub_retention_accounting(const femu_ps_sub_state_t *state, size_t *unacked, uint64_t *unacked_bytes,
+                                      uint64_t *acked_bytes) {
+  size_t live = 0U;
+  uint64_t live_bytes = 0U;
+  uint64_t done_bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    uint64_t bytes = state->entries[i].stored->message.data.len;
+    if (state->entries[i].state == ST_ACKED) {
+      done_bytes += bytes;
+    } else {
+      live++;
+      live_bytes += bytes;
+    }
+  }
+  if (unacked != NULL) *unacked = live;
+  if (unacked_bytes != NULL) *unacked_bytes = live_bytes;
+  if (acked_bytes != NULL) *acked_bytes = done_bytes;
+}
+
+bool femu_ps_sub_oldest_unacked_publish_time(const femu_ps_sub_state_t *state, int64_t *publish_nanos) {
+  bool found = false;
+  int64_t oldest = 0;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    if (state->entries[i].state == ST_ACKED) continue;
+    int64_t published = state->entries[i].stored->publish_nanos;
+    if (!found || published < oldest) oldest = published;
+    found = true;
+  }
+  if (found) *publish_nanos = oldest;
+  return found;
+}
+
+/* --- Expiry --- */
+
+/* `is_retention_expired` (subscription.rs:776): only an unordered pull subscription with an explicit window drops
+ * unacknowledged messages. (PS-6 adds the exemption of entries restored by a snapshot seek.) */
+static bool retention_applies(const femu_ps_subscription_config_t *config, int64_t *window) {
+  if (config->enable_message_ordering || is_push(config) || !config->has_message_retention) return false;
+  *window = duration_nanos(config->message_retention);
+  return *window > 0;
+}
+
+static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now) {
+  int64_t window = 0;
+  return retention_applies(config, &window) && femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window);
+}
+
+/* `expire_retained_available` (subscription.rs:837). */
+static void expire_retained_available(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                      int64_t now) {
+  int64_t window = 0;
+  if (!retention_applies(config, &window)) return;
+  bool any = false;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state == ST_AVAILABLE && femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window)) {
+      entry->state = ST_ACKED;
+      any = true;
+    }
+  }
+  if (any) advance_first_unacked(state);
+}
+
+/* The end of a lease that was not acknowledged: dropped when its retention window passed, otherwise available again
+ * after the backoff of its delivery attempt. Returns whether the entry became acknowledged. */
+static bool lease_requeue(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config, entry_t *entry,
+                          femu_ps_times_t times) {
+  if (is_retention_expired(config, entry, times.logical)) {
+    entry->state = ST_ACKED;
+    return true;
+  }
+  int64_t backoff = femu_ps_sub_redelivery_backoff(config, entry->attempt, state->push_minimum);
+  entry->state = ST_AVAILABLE;
+  entry->stamp = lease_stamp(config, times, backoff);
+  return false;
+}
+
+void femu_ps_sub_expire_deadlines(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                  femu_ps_times_t times) {
+  /* While every lease shares a deadline that is still ahead, none has lapsed. */
+  if (state->outstanding != 0U && (!state->has_uniform || femu_ps_stamp_due(state->uniform, times))) {
+    bool any = false;
+    for (size_t i = state->first_unacked; i < state->count && state->outstanding != 0U; i++) {
+      entry_t *entry = &state->entries[i];
+      if (entry->state != ST_OUTSTANDING || !femu_ps_stamp_due(entry->stamp, times)) continue;
+      uint32_t slot = 0U;
+      size_t found = lease_find(state, femu_slice_from_bytes(entry->ack_id, entry->ack_len), &slot);
+      if (found != state->count) lease_drop(state, slot);
+      if (lease_requeue(state, config, entry, times)) any = true;
+    }
+    if (any) advance_first_unacked(state);
+  }
+  expire_retained_available(state, config, times.logical);
+}
+
+/* --- Pull --- */
+
+void femu_ps_pull_result_init(femu_ps_pull_result_t *result) { memset(result, 0, sizeof(*result)); }
+
+void femu_ps_pull_result_free(femu_ps_pull_result_t *result) {
+  for (size_t i = 0U; i < result->received_count; i++) femu_ps_stored_release(result->received[i].message);
+  for (size_t i = 0U; i < result->dead_letter_count; i++) femu_ps_stored_release(result->dead_lettered[i]);
+  free(result->received);
+  free(result->dead_lettered);
+  femu_ps_pull_result_init(result);
+}
+
+static bool entry_deliverable(const entry_t *entry, femu_ps_times_t times) {
+  return entry->state == ST_AVAILABLE && femu_ps_stamp_due(entry->stamp, times);
+}
+
+bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config, femu_ps_times_t times,
+                      const femu_ps_pull_options_t *options, femu_ps_pull_result_t *result, femu_ps_error_t *err) {
+  /* A transfer whose authority was revoked goes back to delivery. */
+  if (!options->forwarding_authorized && state->may_have_pending) {
+    state->may_have_pending = false;
+    for (size_t i = state->first_unacked; i < state->count; i++) {
+      if (state->entries[i].state == ST_FORWARD_PENDING) {
+        state->entries[i].state = ST_AVAILABLE;
+        state->entries[i].stamp = femu_ps_stamp_now(times);
+      }
+    }
+  }
+  expire_retained_available(state, config, times.logical);
+  size_t live = state->count - state->first_unacked;
+  if (options->max == 0U || live == 0U) return true;
+
+  int64_t lease = options->has_ack_deadline ? options->ack_deadline_nanos
+                                            : femu_ps_seconds_to_nanos((int64_t)config->ack_deadline_seconds);
+  femu_ps_stamp_t deadline = lease_stamp(config, times, lease);
+  bool has_limit = config->has_dead_letter_policy && options->forwarding_authorized;
+  uint32_t limit = config->max_delivery_attempts;
+  bool ordered = config->enable_message_ordering;
+  bool push = is_push(config);
+
+  /* Every allocation of the pull happens before its first change: the picks, the key marks, the results, the index. */
+  bool ok = false;
+  key_set_t keys = {NULL, 0U};
+  femu_ps_stored_t **candidates = NULL;
+  femu_ps_received_t *received = NULL;
+  femu_ps_stored_t **dead = NULL;
+  /* The selected entries fill `picks` from the front, the forwarded ones from the back. */
+  uint32_t *picks = femu_ps_alloc(live * sizeof(uint32_t));
+  if (picks == NULL) goto out_of_memory;
+  if (ordered && !key_set_init(&keys, live)) goto out_of_memory;
+
+  /* Strict unary Pull never mixes unkeyed and keyed messages on an ordered subscription, and returns the unkeyed
+   * ones while any is deliverable. */
+  bool unkeyed_only = false;
+  if (ordered && options->separate_unkeyed) {
+    for (size_t i = state->first_unacked; i < state->count && !unkeyed_only; i++) {
+      const entry_t *entry = &state->entries[i];
+      unkeyed_only = entry->stored->message.ordering_key.len == 0U && entry_deliverable(entry, times) &&
+                     !femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit);
+    }
+  }
+
+  size_t selected = 0U;
+  size_t forwarded = 0U;
+  for (size_t i = state->first_unacked; i < state->count && selected < options->max; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state == ST_ACKED) continue;
+    femu_slice_t key = entry->stored->message.ordering_key;
+    bool keyed = ordered && key.len != 0U;
+    /* Skipped keyed entries keep their state: no attempt, ack id or transfer. */
+    if (unkeyed_only && key.len != 0U) continue;
+    if (keyed && key_set_has(&keys, key, KEY_BLOCKED)) continue;
+    if (!entry_deliverable(entry, times)) {
+      if (keyed) key_set_add(&keys, key, KEY_BLOCKED);
+      continue;
+    }
+    /* A message that used its whole attempt budget is forwarded rather than delivered again. */
+    if (femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit)) {
+      if (keyed) {
+        bool emitted = key_set_has(&keys, key, KEY_EMITTED);
+        key_set_add(&keys, key, KEY_BLOCKED);
+        if (emitted) continue;
+      }
+      picks[live - 1U - forwarded++] = (uint32_t)i;
+      continue;
+    }
+    if (keyed) {
+      /* Push and redelivery hold the successors until the emitted predecessor is acknowledged. */
+      if (push || entry->attempt > 0U) key_set_add(&keys, key, KEY_BLOCKED);
+      key_set_add(&keys, key, KEY_EMITTED);
+    }
+    picks[selected++] = (uint32_t)i;
+  }
+
+  if (selected > 0U) {
+    candidates = femu_ps_alloc(selected * sizeof(*candidates));
+    received = femu_ps_alloc(selected * sizeof(*received));
+    if (candidates == NULL || received == NULL) goto out_of_memory;
+    if (!index_reserve(state, state->outstanding + selected)) goto out_of_memory;
+    for (size_t k = 0U; k < selected; k++) candidates[k] = state->entries[picks[k]].stored;
+    /* A refused admission is a stutter step: no lease, no ack id, no attempt, no transfer. */
+    if (options->admit != NULL && !options->admit(options->admit_ctx, candidates, selected)) {
+      ok = true;
+      goto done;
+    }
+  }
+  if (forwarded > 0U) {
+    dead = femu_ps_alloc(forwarded * sizeof(*dead));
+    if (dead == NULL) goto out_of_memory;
+  }
+
+  /* The commit: nothing below allocates. */
+  for (size_t k = 0U; k < forwarded; k++) {
+    entry_t *entry = &state->entries[picks[live - 1U - k]];
+    entry->state = ST_FORWARD_PENDING;
+    dead[k] = femu_ps_stored_retain(entry->stored);
+    state->may_have_pending = true;
+  }
+  if (selected > 0U) {
+    if (state->outstanding == 0U) {
+      state->has_uniform = true;
+      state->uniform = deadline;
+    } else if (!state->has_uniform || !femu_ps_stamp_eq(state->uniform, deadline)) {
+      state->has_uniform = false;
+    }
+  }
+  for (size_t k = 0U; k < selected; k++) {
+    entry_t *entry = &state->entries[picks[k]];
+    char ack_id[FEMU_PS_ACK_ID_LEN];
+    size_t ack_len = options->next_ack_id(options->ack_id_ctx, ack_id);
+    if (ack_len > FEMU_PS_ACK_ID_LEN) ack_len = FEMU_PS_ACK_ID_LEN;
+    memset(entry->ack_id, 0, sizeof(entry->ack_id));
+    memcpy(entry->ack_id, ack_id, ack_len);
+    entry->ack_len = (uint8_t)ack_len;
+    if (entry->attempt < UINT32_MAX) entry->attempt++;
+    entry->state = ST_OUTSTANDING;
+    entry->stamp = deadline;
+    index_insert(state, picks[k]);
+    state->outstanding++;
+    memcpy(received[k].ack_id, ack_id, ack_len);
+    received[k].ack_id[ack_len] = '\0';
+    received[k].ack_id_len = ack_len;
+    received[k].message = femu_ps_stored_retain(entry->stored);
+    received[k].delivery_attempt = entry->attempt;
+  }
+  advance_first_unacked(state);
+  result->received = received;
+  result->received_count = selected;
+  result->dead_lettered = dead;
+  result->dead_letter_count = forwarded;
+  received = NULL;
+  dead = NULL;
+  ok = true;
+  goto done;
+
+out_of_memory:
+  fail_oom(err);
+done:
+  free(picks);
+  free(keys.slots);
+  free(candidates);
+  free(received);
+  free(dead);
+  return ok;
+}
+
+/* --- Acknowledge, deadline changes, transfers --- */
+
+size_t femu_ps_sub_acknowledge(femu_ps_sub_state_t *state, const femu_slice_t *ack_ids, size_t count) {
+  size_t acked = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    uint32_t slot = 0U;
+    size_t index = lease_find(state, ack_ids[i], &slot);
+    if (index == state->count) continue;
+    lease_drop(state, slot);
+    state->entries[index].state = ST_ACKED;
+    acked++;
+  }
+  advance_first_unacked(state);
+  return acked;
+}
+
+void femu_ps_sub_modify_ack_deadline(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                     femu_slice_t ack_id, uint32_t seconds, femu_ps_times_t times) {
+  uint32_t slot = 0U;
+  size_t index = lease_find(state, ack_id, &slot);
+  if (index == state->count) return;
+  entry_t *entry = &state->entries[index];
+  if (seconds == 0U) {
+    lease_drop(state, slot);
+    if (lease_requeue(state, config, entry, times)) advance_first_unacked(state);
+    return;
+  }
+  femu_ps_stamp_t extended = lease_stamp(config, times, femu_ps_seconds_to_nanos((int64_t)seconds));
+  entry->stamp = extended;
+  if (state->outstanding == 1U) {
+    state->has_uniform = true;
+    state->uniform = extended;
+  } else if (!state->has_uniform || !femu_ps_stamp_eq(state->uniform, extended)) {
+    state->has_uniform = false;
+  }
+}
+
+bool femu_ps_sub_complete_forward(femu_ps_sub_state_t *state, femu_slice_t message_id) {
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state == ST_FORWARD_PENDING && slice_eq(entry->stored->message_id, message_id)) {
+      entry->state = ST_ACKED;
+      advance_first_unacked(state);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool femu_ps_sub_forwarding_attempt(const femu_ps_sub_state_t *state, const femu_ps_stored_t *message,
+                                    uint32_t *attempt) {
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state == ST_FORWARD_PENDING && entry->stored == message) {
+      *attempt = entry->attempt;
+      return true;
+    }
+  }
+  return false;
+}
+
+void femu_ps_sub_resume_forward(femu_ps_sub_state_t *state, const femu_ps_stored_t *message, femu_ps_times_t times) {
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state == ST_FORWARD_PENDING && entry->stored == message) {
+      entry->state = ST_AVAILABLE;
+      entry->stamp = femu_ps_stamp_now(times);
+    }
+  }
+}
+
+size_t femu_ps_sub_pending_forwards(const femu_ps_sub_state_t *state, femu_ps_stored_t **out, size_t max) {
+  if (!state->may_have_pending) return 0U;
+  size_t pending = 0U;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    if (state->entries[i].state != ST_FORWARD_PENDING) continue;
+    if (pending < max) out[pending] = state->entries[i].stored;
+    pending++;
+  }
+  return pending;
+}
+
+void femu_ps_sub_convert_to_lease_clock(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                        femu_ps_times_t times) {
+  uint8_t clock = femu_ps_sub_lease_clock(config);
+  if (state->has_uniform) {
+    state->uniform.at = femu_ps_stamp_on(state->uniform, times, clock);
+    state->uniform.clock = clock;
+  }
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state != ST_AVAILABLE && entry->state != ST_OUTSTANDING) continue;
+    /* A due stamp stays due: its distance from now is kept. */
+    if (entry->stamp.clock != clock) {
+      entry->stamp.at = femu_ps_stamp_on(entry->stamp, times, clock);
+      entry->stamp.clock = clock;
+    }
+  }
+}
+
+/* --- Test hooks --- */
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_ps_sub_debug_set_retained_bytes(femu_ps_sub_state_t *state, uint64_t bytes) { state->retained_bytes = bytes; }
+
+bool femu_ps_sub_debug_scan_next_deadline(const femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                          femu_ps_times_t times, int64_t *at) {
+  return scan_next_deadline(state, config, times, at);
+}
+
+void femu_ps_sub_debug_fingerprint(const femu_ps_sub_state_t *state, femu_ps_buf_t *out) {
+  char line[96];
+  snprintf(line, sizeof(line), "n=%zu first=%zu out=%zu bytes=%llu|", state->count, state->first_unacked,
+           state->outstanding, (unsigned long long)state->retained_bytes);
+  femu_ps_buf_str(out, line);
+  for (size_t i = 0U; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    femu_ps_buf_slice(out, entry->stored->message_id);
+    bool stamped = entry->state == ST_AVAILABLE || entry->state == ST_OUTSTANDING;
+    snprintf(line, sizeof(line), ":%u:%u:%lld@%u:", (unsigned)entry->state, (unsigned)entry->attempt,
+             (long long)(stamped ? entry->stamp.at : 0), (unsigned)(stamped ? entry->stamp.clock : 0U));
+    femu_ps_buf_str(out, line);
+    if (entry->state == ST_OUTSTANDING) femu_ps_buf_bytes(out, entry->ack_id, entry->ack_len);
+    femu_ps_buf_str(out, "|");
+  }
+}
+#endif
+
+#endif

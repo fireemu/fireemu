@@ -795,7 +795,7 @@ static const entry_t *find_entry(const entry_t *entries, size_t count, const cha
  * official reading can differ on. */
 static size_t last_members(parser_t *p, entry_t *entries, size_t count) {
   size_t kept = 0U;
-  qsort(entries, count, sizeof(*entries), entry_cmp);
+  if (count > 1U) qsort(entries, count, sizeof(*entries), entry_cmp);
   for (size_t i = 0U; i < count; i++) {
     if (i + 1U < count && same_key(&entries[i], &entries[i + 1U])) {
       /* A repeated key keeps its last value. */
@@ -879,7 +879,7 @@ static bool official_members(entry_t *entries, size_t count, size_t *out_kept) {
     entries[kept++] = leaf;
   } else {
     /* A child that writes nothing does not replace an earlier child of the same key; any other replaces it. */
-    qsort(entries, children, sizeof(*entries), entry_cmp);
+    if (children > 1U) qsort(entries, children, sizeof(*entries), entry_cmp);
     for (size_t i = 0U; i < children; i++) {
       if (kept > 0U && same_key(&entries[kept - 1U], &entries[i])) {
         if (!entries[i].nothing) {
@@ -893,7 +893,7 @@ static bool official_members(entry_t *entries, size_t count, size_t *out_kept) {
   if (priority.value != NULL) {
     entries[kept++] = priority;
   }
-  qsort(entries, kept, sizeof(*entries), entry_cmp);
+  if (kept > 1U) qsort(entries, kept, sizeof(*entries), entry_cmp);
   *out_kept = kept;
   return true;
 }
@@ -927,7 +927,7 @@ static const femu_rtdb_json_t *indexed(parser_t *p, const femu_rtdb_json_t *arra
     members[i].key_len = (size_t)n;
     members[i].value = array->items[i];
   }
-  qsort(members, array->count, sizeof(*members), member_cmp);
+  if (array->count > 1U) qsort(members, array->count, sizeof(*members), member_cmp);
   object->members = members;
   object->count = array->count;
   return object;
@@ -1030,7 +1030,7 @@ static const femu_rtdb_json_t *json_union(parser_t *p, const femu_rtdb_json_t *e
 /* `Members::Union`: every value a key was given, merged in the order sent. False when memory ran out. */
 static bool union_members(parser_t *p, entry_t *entries, size_t count, size_t *out_kept) {
   size_t kept = 0U;
-  qsort(entries, count, sizeof(*entries), entry_cmp);
+  if (count > 1U) qsort(entries, count, sizeof(*entries), entry_cmp);
   for (size_t i = 0U; i < count; i++) {
     if (kept > 0U && same_key(&entries[kept - 1U], &entries[i])) {
       entries[kept - 1U].value = json_union(p, entries[kept - 1U].value, entries[i].value);
@@ -1193,7 +1193,7 @@ femu_rtdb_json_read_err_t femu_rtdb_json_read(const uint8_t *text, size_t len, c
   if (json != NULL && p.key_count > 0U) {
     keys = (femu_rtdb_json_key_at_t *)parser_alloc(&p, p.key_count, sizeof(*keys));
     if (keys != NULL) {
-      memcpy(keys, p.keys, p.key_count * sizeof(*keys));
+      if (p.key_count > 0U) memcpy(keys, p.keys, p.key_count * sizeof(*keys));
     }
   }
   free(p.entries);
@@ -1590,7 +1590,7 @@ femu_rtdb_err_t femu_rtdb_json_written_priority_at(const femu_rtdb_tree_t *tree,
     if (text == NULL) {
       return FEMU_RTDB_ERR_OOM;
     }
-    memcpy(text, info.priority.text, info.priority.text_len);
+    if (info.priority.text_len > 0U) memcpy(text, info.priority.text, info.priority.text_len);
     json->kind = FEMU_RTDB_JSON_STRING;
     json->text = text;
     json->text_len = info.priority.text_len;
