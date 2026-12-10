@@ -27,7 +27,8 @@
   X(test_strict_auth_5_verify_email_answer) \
   X(test_strict_auth_5_tenant_second_factors) \
   X(test_strict_auth_5_oidc_provider_configs) \
-  X(test_strict_auth_5_session_project)
+  X(test_strict_auth_5_session_project) \
+  X(test_strict_auth_5_import_hash_pict)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1909,4 +1910,198 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project(void) {
     femu_sessions_destroy(reg);
     sac_close(&e);
   }
+}
+
+/* --- The import-hash table of the third unit (verification/pict/auth-import-hash.tsv) --- */
+
+typedef enum { IA_none, IA_MD5, IA_SHA256, IA_HMAC_SHA256, IA_PBKDF2_SHA256, IA_SCRYPT, IA_STANDARD_SCRYPT, IA_BCRYPT, IA_ARGON2, IA_unknown } sa5_ih_alg_t;
+typedef enum { IP_VALID, IP_MISSING, IP_OVER_BOUND, IP_WRONG_TYPE } sa5_ih_params_t;
+typedef enum { IH_BASE64, IH_BASE64URL, IH_NOT_BASE64, IH_EMPTY, IH_FAKE_HASH } sa5_ih_hash_t;
+typedef enum { IS_NONE, IS_BASE64, IS_NOT_BASE64 } sa5_ih_salt_t;
+typedef enum { IR_HASH_ONLY, IR_RAW_PASSWORD, IR_NONE } sa5_ih_row_t;
+
+typedef struct {
+  sac_profile_t profile;
+  sa5_ih_alg_t alg;
+  sa5_ih_params_t params;
+  sa5_ih_hash_t hash;
+  sa5_ih_salt_t salt;
+  sa5_ih_row_t row;
+  bool right;
+} sa5_ih_case_t;
+
+/* Per algorithm: the vector of `kSa3Vectors` (a hash of `password123`), and how each kind of bad parameter is
+   written (`options` with the member replaced) with the refusal production gives it (test_strict_auth_3
+   `import_hash_options`, identity_toolkit.rs `spec_from_options`). `missing_ok`: without the parameter the request
+   is still accepted (MD5 and SHA rounds default to 0). */
+static const struct {
+  const char *vector;
+  const char *missing, *over_bound, *wrong_type; /* the options for each bad parameter */
+  const char *refusal;
+  bool missing_ok;
+} kSa5Ih[] = {
+    [IA_none] = {NULL, NULL, NULL, NULL, NULL, false},
+    [IA_MD5] = {"MD5-r1", "\"hashAlgorithm\":\"MD5\"", "\"hashAlgorithm\":\"MD5\",\"rounds\":8193", "\"hashAlgorithm\":\"MD5\",\"rounds\":\"1\"",
+                "INVALID_HASH_ROUNDS", true},
+    [IA_SHA256] = {"SHA256-r1", "\"hashAlgorithm\":\"SHA256\"", "\"hashAlgorithm\":\"SHA256\",\"rounds\":8193",
+                   "\"hashAlgorithm\":\"SHA256\",\"rounds\":\"1\"", "INVALID_HASH_ROUNDS", true},
+    [IA_HMAC_SHA256] = {"HMAC_SHA256-default", "\"hashAlgorithm\":\"HMAC_SHA256\"", "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"!!\"",
+                        "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":7", "EMPTY_HASH_KEY", false},
+    [IA_PBKDF2_SHA256] = {"PBKDF2_SHA256", "\"hashAlgorithm\":\"PBKDF2_SHA256\"", "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":120001",
+                          "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":\"1000\"", "INVALID_HASH_ROUNDS", false},
+    [IA_SCRYPT] = {"SCRYPT", "\"hashAlgorithm\":\"SCRYPT\",\"memoryCost\":14", "\"hashAlgorithm\":\"SCRYPT\",\"rounds\":9,\"memoryCost\":14",
+                   "\"hashAlgorithm\":\"SCRYPT\",\"rounds\":\"8\",\"memoryCost\":14", "INVALID_HASH_ROUNDS", false},
+    [IA_STANDARD_SCRYPT] = {"STANDARD_SCRYPT", "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1",
+                            "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":65536,\"blockSize\":8,\"parallelization\":1,\"dkLen\":64",
+                            "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1,\"dkLen\":\"64\"",
+                            "INVALID_HASH_PARAMETER", false},
+    [IA_BCRYPT] = {"BCRYPT", NULL, NULL, NULL, NULL, false},
+    [IA_ARGON2] = {"ARGON2-ARGON2_ID", "\"hashAlgorithm\":\"ARGON2\"",
+                   "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"iterations\":2,"
+                   "\"memoryCostKib\":32769,\"parallelism\":1}",
+                   "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"iterations\":2,"
+                   "\"memoryCostKib\":\"1024\",\"parallelism\":1}",
+                   "INVALID_ARGON2_MEMORY_COST", false},
+    [IA_unknown] = {NULL, NULL, NULL, NULL, NULL, false},
+};
+
+/* The member `name` ("passwordHash", "salt") of a vector's user members, or NULL. */
+static const char *sa5_ih_member(sac_env_t *e, const char *user, const char *name) {
+  const char *at = strstr(user, sa5_fmt(e, "\"%s\":\"", name));
+  if (at == NULL) return NULL;
+  at += strlen(name) + 4U;
+  return sa5_fmt(e, "%.*s", (int)strcspn(at, "\""), at);
+}
+
+/* One row: the import is judged as production judges its options, an account imported from a bad row never signs
+   in with a wrong password, a genuine vector signs in with the right one, nothing answers 5xx but production's
+   backend error, and a refused request leaves no account. Under the emulator profile only the invariants hold. */
+static bool sa5_ih_row(size_t index, const sa5_ih_case_t *c) {
+  sac_env_t e;
+  sat_open(&e, c->profile);
+  bool strict = c->profile != SAC_EMULATOR;
+  size_t vector = SIZE_MAX;
+  for (size_t i = 0U; kSa5Ih[c->alg].vector != NULL && i < sizeof(kSa3Vectors) / sizeof(kSa3Vectors[0]); i++) {
+    if (strcmp(kSa3Vectors[i].name, kSa5Ih[c->alg].vector) == 0) vector = i;
+  }
+  CHECK(kSa5Ih[c->alg].vector == NULL || vector != SIZE_MAX);
+  /* A known algorithm without its own vector borrows MD5's bytes. */
+  const char *user = kSa3Vectors[vector != SIZE_MAX ? vector : 0U].user;
+  const char *options = "";
+  if (c->alg == IA_unknown) options = "\"hashAlgorithm\":\"NOT_A_HASH\"";
+  if (vector != SIZE_MAX) {
+    options = kSa3Vectors[vector].options;
+    if (c->params == IP_MISSING) options = kSa5Ih[c->alg].missing;
+    if (c->params == IP_OVER_BOUND) options = kSa5Ih[c->alg].over_bound;
+    if (c->params == IP_WRONG_TYPE) options = kSa5Ih[c->alg].wrong_type;
+  }
+  const char *hash = sa5_ih_member(&e, user, "passwordHash");
+  const char *salt = sa5_ih_member(&e, user, "salt");
+  if (c->alg == IA_none || c->alg == IA_unknown) hash = "aGFzaA==";
+  char *h = (char *)sa5_fmt(&e, "%s", hash);
+  if (c->hash == IH_BASE64URL) {
+    for (char *p = h; *p != '\0'; p++) *p = *p == '+' ? '-' : *p == '/' ? '_' : *p;
+  }
+  if (c->hash == IH_NOT_BASE64) h = (char *)"!!not-base64!!";
+  if (c->hash == IH_EMPTY) h = (char *)"";
+  if (c->hash == IH_FAKE_HASH) h = (char *)"fakeHash:salt=c2FsdA==:password=password123";
+  const char *members = "";
+  if (c->row != IR_NONE) members = sa5_fmt(&e, "\"passwordHash\":\"%s\"", h);
+  if (c->row == IR_RAW_PASSWORD) members = sa5_fmt(&e, "%s%s\"rawPassword\":\"password123\"", members, members[0] != '\0' ? "," : "");
+  if (c->salt == IS_BASE64) {
+    members = sa5_fmt(&e, "%s%s\"salt\":\"%s\"", members, members[0] != '\0' ? "," : "", salt != NULL ? salt : "c2FsdA==");
+  } else if (c->salt == IS_NOT_BASE64) {
+    members = sa5_fmt(&e, "%s%s\"salt\":\"!!\"", members, members[0] != '\0' ? "," : "");
+  }
+  char uid[32];
+  snprintf(uid, sizeof(uid), "ih-%zu", index);
+  uint16_t st = sa3_import(&e, kSa3BatchCreate, options, uid, members);
+  bool ok = st == 200U || st == 400U || sa3_backend_error(&e, st);
+  bool imported = st == 200U && sac_body_is(&e, kSa3Imported);
+  bool bad_params = c->params != IP_VALID && kSa5Ih[c->alg].refusal != NULL && !(c->params == IP_MISSING && kSa5Ih[c->alg].missing_ok);
+  /* Bytes that are not base64 fail the request's decoding before its options are read (production's proto
+     decoding: `Base64 decoding failed`). */
+  bool undecodable = (c->row != IR_NONE && c->hash == IH_NOT_BASE64) || c->salt == IS_NOT_BASE64;
+  if (strict && undecodable) ok = ok && st == 400U && sac_has(&e, "Base64 decoding failed");
+  if (strict && !undecodable && c->hash != IH_BASE64URL && bad_params) ok = ok && sa2_refused_with(&e, st, kSa5Ih[c->alg].refusal);
+  if (strict && !undecodable && c->hash != IH_BASE64URL && c->alg == IA_unknown) ok = ok && sa2_refused_with(&e, st, "INVALID_HASH_ALGORITHM");
+  char body[96];
+  snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
+  bool exists = sac_owner_post(&e, kSa3Lookup, body) == 200U && sac_has(&e, uid);
+  if (!imported && st != 200U) ok = ok && !exists;
+  /* A wrong password never signs in. */
+  if (exists) ok = ok && sa3_sign_in(&e, uid, "password124", NULL) != 200U;
+  /* A genuine vector signs in with the right password. */
+  bool genuine = vector != SIZE_MAX && c->params == IP_VALID && c->hash == IH_BASE64 && c->row == IR_HASH_ONLY &&
+                 (c->alg == IA_BCRYPT ? c->salt == IS_NONE : c->salt == IS_BASE64);
+  if (strict && genuine) ok = ok && imported && sa3_sign_in(&e, uid, "password123", NULL) == 200U;
+  if (exists && c->right && !genuine) (void)sa3_sign_in(&e, uid, "password123", NULL);
+  if (!ok) {
+    fprintf(stderr, "import-hash row %zu (alg %d params %d hash %d salt %d row %d): %u %.*s\n", index, (int)c->alg, (int)c->params,
+            (int)c->hash, (int)c->salt, (int)c->row, (unsigned)st, (int)e.c.body.len, (const char *)e.c.body.ptr);
+  }
+  sac_close(&e);
+  return ok;
+}
+
+/* Every row of verification/pict/auth-import-hash.tsv (the third unit's model; `sh scripts/verify-pict.sh` keeps the
+   file, pict-check: 53 rows, 324 pairs, the 10 required cases), run as written. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_import_hash_pict(void) {
+  static const sa5_ih_case_t kRows[] = {
+    {SAC_STRICT, IA_SCRYPT, IP_VALID, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_STANDARD_SCRYPT, IP_OVER_BOUND, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_none, IP_VALID, IH_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_SHA256, IP_VALID, IH_NOT_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_MD5, IP_VALID, IH_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_MISSING, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_PBKDF2_SHA256, IP_VALID, IH_FAKE_HASH, IS_NONE, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_SCRYPT, IP_VALID, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_ARGON2, IP_VALID, IH_BASE64URL, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_SCRYPT, IP_WRONG_TYPE, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_WRONG_TYPE, IH_BASE64, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_SHA256, IP_OVER_BOUND, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_MISSING, IH_BASE64URL, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_BCRYPT, IP_VALID, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_WRONG_TYPE, IH_BASE64, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_MD5, IP_WRONG_TYPE, IH_FAKE_HASH, IS_NOT_BASE64, IR_HASH_ONLY, true},
+    {SAC_EMULATOR, IA_HMAC_SHA256, IP_OVER_BOUND, IH_NOT_BASE64, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_none, IP_VALID, IH_EMPTY, IS_BASE64, IR_NONE, true},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_MISSING, IH_EMPTY, IS_NONE, IR_NONE, true},
+    {SAC_EMULATOR, IA_none, IP_VALID, IH_FAKE_HASH, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_SCRYPT, IP_WRONG_TYPE, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_none, IP_VALID, IH_NOT_BASE64, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_SHA256, IP_OVER_BOUND, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_MISSING, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_PBKDF2_SHA256, IP_OVER_BOUND, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_MD5, IP_OVER_BOUND, IH_EMPTY, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_BASE64URL, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_VALID, IH_BASE64URL, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_WRONG_TYPE, IH_NOT_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_MD5, IP_MISSING, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_WRONG_TYPE, IH_EMPTY, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_BCRYPT, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_unknown, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_OVER_BOUND, IH_FAKE_HASH, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_OVER_BOUND, IH_EMPTY, IS_NONE, IR_NONE, true},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_WRONG_TYPE, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_OVER_BOUND, IH_EMPTY, IS_NONE, IR_NONE, false},
+    {SAC_STRICT, IA_SCRYPT, IP_OVER_BOUND, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_MD5, IP_MISSING, IH_NOT_BASE64, IS_NOT_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_SCRYPT, IP_MISSING, IH_FAKE_HASH, IS_NOT_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_BASE64, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_SHA256, IP_WRONG_TYPE, IH_FAKE_HASH, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_SHA256, IP_MISSING, IH_BASE64, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_ARGON2, IP_VALID, IH_FAKE_HASH, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_unknown, IP_VALID, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_MISSING, IH_EMPTY, IS_BASE64, IR_NONE, true},
+    {SAC_EMULATOR, IA_MD5, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, true},
+    {SAC_STRICT, IA_none, IP_VALID, IH_BASE64URL, IS_BASE64, IR_RAW_PASSWORD, false},
+  };
+  CHECK(sizeof(kRows) / sizeof(kRows[0]) == 53U);
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_ih_row(i, &kRows[i]));
 }
