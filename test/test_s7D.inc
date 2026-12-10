@@ -31,6 +31,7 @@
   X(test_s7d_s9_paging_model) \
   X(test_s7d_idt_strict_admits_mock) \
   X(test_s7d_idt_strict_refuses_without_setting) \
+  X(test_s7d_idt_strict_reason) \
   X(test_s7d_idt_tampered_rs256) \
   X(test_s7d_idt_foreign_project) \
   X(test_s7d_idt_emulator_profile) \
@@ -1493,7 +1494,7 @@ static FEMU_TEST_NOINLINE void test_s7d_idt_strict_admits_mock(void) {
 
 /* Ports `strict_without_the_setting_refuses_with_todays_response` (storage_unsigned_id_tokens.rs:125): the mock token is
  * refused with a 401 in the Google error envelope (`UNAUTHENTICATED`, `invalid ID token: ...`). The exact reason is
- * `test_s7d_gap_idt_strict_reason`. */
+ * `test_s7d_idt_strict_reason`. */
 static FEMU_TEST_NOINLINE void test_s7d_idt_strict_refuses_without_setting(void) {
   s2_env_t s;
   s7d_idt_open(&s, true, false);
@@ -1504,14 +1505,11 @@ static FEMU_TEST_NOINLINE void test_s7d_idt_strict_refuses_without_setting(void)
   s2_close(&s);
 }
 
-/* GAP of the same test: the reference's body is exactly
+/* The same test's exact reason: the reference's body is exactly
  * `{"error":{"code":401,"message":"invalid ID token: token expired","status":"UNAUTHENTICATED"}}` in the two-space
- * layout (the mock token's `exp` is 3600, long past; `validate_token_claims` reads the session epoch only while session
- * isolation is active, jwt.rs:1423-1431, so it reaches the expiry at 1437). This build reads the project's session epoch
- * first (`femu_bearer_check_claims`, native/services/femu_bearer.c:200-203) and answers
- * `invalid ID token: fireemu session epoch does not match`. Not registered. */
-static FEMU_TEST_NOINLINE void test_s7d_gap_idt_strict_reason(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7d_gap_idt_strict_reason(void) {
+ * layout (the mock token's `exp` is 3600, long past; `validate_token_claims` reads a session epoch only when the store
+ * has one, jwt.rs:1423-1431, and the project's has none, so it reaches the expiry at 1437). */
+static FEMU_TEST_NOINLINE void test_s7d_idt_strict_reason(void) {
   s2_env_t s;
   s7d_idt_open(&s, true, false);
   CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_mock_user_token(&s, "alice"))) == 401U);

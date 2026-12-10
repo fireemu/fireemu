@@ -1,0 +1,7 @@
+Values	Rule	Caller	Profile	Extra
+One	EqUid	Alice	Strict	None
+Mixed	Either	None	Strict	None
+Mixed	IsString	Alice	Strict	None
+Repeat	EqUid	Alice	Emulator	SameEq
+One	EqUid	Bob	Strict	None
+Empty	EqConst	Alice	Strict	None

@@ -59,6 +59,7 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
 #include <string.h>
 
 #include "femu_ps_dead_letter.h"
+#include "femu_ps_snapshot.h"
 
 /* --- Small helpers --- */
 
@@ -190,6 +191,7 @@ typedef struct {
   uint32_t attempt;      /* how many times the message was handed to a subscriber */
   uint8_t state;
   uint8_t ack_len;
+  bool exempt; /* restored by a snapshot seek: never expires with the subscription's retention (subscription.rs:357) */
   uint8_t ack_id[FEMU_PS_ACK_ID_LEN]; /* zero-padded; meaningful while outstanding */
 } entry_t;
 
@@ -629,7 +631,7 @@ bool femu_ps_sub_oldest_unacked_publish_time(const femu_ps_sub_state_t *state, i
 /* --- Expiry --- */
 
 /* `is_retention_expired` (subscription.rs:776): only an unordered pull subscription with an explicit window drops
- * unacknowledged messages. (PS-6 adds the exemption of entries restored by a snapshot seek.) */
+ * unacknowledged messages, and never one a snapshot seek restored. */
 static bool retention_applies(const femu_ps_subscription_config_t *config, int64_t *window) {
   if (config->enable_message_ordering || is_push(config) || !config->has_message_retention) return false;
   *window = duration_nanos(config->message_retention);
@@ -638,7 +640,8 @@ static bool retention_applies(const femu_ps_subscription_config_t *config, int64
 
 static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now) {
   int64_t window = 0;
-  return retention_applies(config, &window) && femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window);
+  return !entry->exempt && retention_applies(config, &window) &&
+         femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window);
 }
 
 /* `expire_retained_available` (subscription.rs:837). */
@@ -649,7 +652,8 @@ static void expire_retained_available(femu_ps_sub_state_t *state, const femu_ps_
   bool any = false;
   for (size_t i = state->first_unacked; i < state->count; i++) {
     entry_t *entry = &state->entries[i];
-    if (entry->state == ST_AVAILABLE && femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window)) {
+    if (!entry->exempt && entry->state == ST_AVAILABLE &&
+        femu_ps_retention_lapsed(now, entry->stored->publish_nanos, window)) {
       entry->state = ST_ACKED;
       any = true;
     }
@@ -955,6 +959,133 @@ void femu_ps_sub_convert_to_lease_clock(femu_ps_sub_state_t *state, const femu_p
   }
 }
 
+/* --- Snapshots and seek (PS-6) --- */
+
+bool femu_ps_sub_capture(const femu_ps_sub_state_t *state, femu_ps_snap_capture_t *out) {
+  femu_ps_snap_capture_init(out);
+  if (!femu_ps_snap_capture_reserve(out, state->count)) return false;
+  for (size_t i = 0U; i < state->count; i++) {
+    femu_ps_snap_capture_push(out, state->entries[i].stored, state->entries[i].state != ST_ACKED);
+  }
+  return true;
+}
+
+/* `rebuild_indexes` (subscription.rs:537) after a seek, which leaves no lease and no reservation. Never allocates. */
+static void rebuild_after_seek(femu_ps_sub_state_t *state) {
+  uint64_t bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) bytes += state->entries[i].stored->bytes;
+  state->retained_bytes = bytes;
+  state->first_unacked = 0U;
+  advance_first_unacked(state);
+  state->outstanding = 0U;
+  if (state->index_cap != 0U) memset(state->index, 0, (size_t)state->index_cap * sizeof(uint32_t));
+  state->has_uniform = false;
+  state->may_have_pending = false;
+}
+
+/* The entry becomes deliverable now with a fresh attempt budget. */
+static void replay_entry(entry_t *entry, femu_ps_times_t times) {
+  entry->state = ST_AVAILABLE;
+  entry->stamp = femu_ps_stamp_now(times);
+  entry->attempt = 0U;
+}
+
+void femu_ps_sub_seek_to_time(femu_ps_sub_state_t *state, int64_t time_nanos, femu_ps_times_t times) {
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->stored->publish_nanos < time_nanos) {
+      entry->state = ST_ACKED;
+    } else {
+      replay_entry(entry, times);
+    }
+  }
+  rebuild_after_seek(state);
+}
+
+static bool admits(const femu_ps_filter_t *filter, const femu_ps_stored_t *stored) {
+  return filter == NULL || femu_ps_filter_matches(filter, stored->message.attrs, stored->message.attr_count);
+}
+
+/* Whether a message the snapshot captured goes into this log: not here yet, and admitted by this subscription's
+ * filter (every captured id is retained by the snapshot). */
+static bool seek_missing(const femu_ps_id_table_t *existing, const femu_ps_filter_t *filter,
+                         const femu_ps_stored_t *stored) {
+  return femu_ps_id_table_find(existing, stored->message_id) == NULL && admits(filter, stored);
+}
+
+bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                  const femu_ps_filter_t *filter, const femu_ps_snap_capture_t *capture,
+                                  int64_t created_at_nanos, femu_ps_times_t times, femu_ps_error_t *err) {
+  femu_ps_id_table_t existing;
+  femu_ps_id_table_init(&existing, false);
+  if (!femu_ps_id_table_reserve(&existing, state->count)) return fail_oom(err);
+  for (size_t i = 0U; i < state->count; i++) (void)femu_ps_id_table_insert(&existing, state->entries[i].stored);
+  size_t missing = 0U;
+  uint64_t missing_bytes = 0U;
+  for (size_t k = 0U; k < capture->count; k++) {
+    if (!seek_missing(&existing, filter, capture->messages[k])) continue;
+    missing++;
+    missing_bytes += capture->messages[k]->bytes;
+  }
+  /* subscription.rs:1291-1328: the acknowledged entries may make room; the live ones and the restored ones must fit. */
+  size_t acked = 0U;
+  uint64_t acked_bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    if (state->entries[i].state != ST_ACKED) continue;
+    acked++;
+    acked_bytes += state->entries[i].stored->bytes;
+  }
+  uint64_t live_bytes = acked_bytes > state->retained_bytes ? 0U : state->retained_bytes - acked_bytes;
+  bool reclaim = !femu_ps_retention_fits(state->count, state->retained_bytes, missing, missing_bytes);
+  if (reclaim && !femu_ps_retention_fits(state->count - acked, live_bytes, missing, missing_bytes)) {
+    femu_ps_id_table_free(&existing);
+    fail_named(err, config->name, " cannot restore the snapshot within its retention bounds");
+    return false;
+  }
+  if (!femu_ps_sub_reserve(state, missing, err)) {
+    femu_ps_id_table_free(&existing);
+    return false;
+  }
+  /* Nothing below can fail. */
+  if (reclaim) reclaim_acked_entries(state);
+  size_t at = state->count;
+  for (size_t i = 0U; i < state->count; i++) {
+    const femu_ps_stored_t *stored = state->entries[i].stored;
+    if (!femu_ps_snap_capture_retained(capture, stored->message_id) && stored->publish_nanos >= created_at_nanos) {
+      at = i;
+      break;
+    }
+  }
+  if (missing > 0U) {
+    memmove(&state->entries[at + missing], &state->entries[at], (state->count - at) * sizeof(entry_t));
+    size_t put = at;
+    for (size_t k = 0U; k < capture->count; k++) {
+      femu_ps_stored_t *stored = capture->messages[k];
+      if (!seek_missing(&existing, filter, stored)) continue;
+      entry_t *entry = &state->entries[put++];
+      memset(entry, 0, sizeof(*entry));
+      entry->stored = femu_ps_stored_retain(stored);
+      entry->exempt = true;
+      replay_entry(entry, times);
+    }
+    state->count += missing;
+  }
+  femu_ps_id_table_free(&existing);
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    femu_slice_t id = entry->stored->message_id;
+    bool unacked = femu_ps_snap_capture_unacked(capture, id);
+    if (unacked || (!femu_ps_snap_capture_retained(capture, id) && entry->stored->publish_nanos >= created_at_nanos)) {
+      replay_entry(entry, times);
+      if (unacked) entry->exempt = true;
+    } else {
+      entry->state = ST_ACKED;
+    }
+  }
+  rebuild_after_seek(state);
+  return true;
+}
+
 /* --- Test hooks --- */
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -974,8 +1105,9 @@ void femu_ps_sub_debug_fingerprint(const femu_ps_sub_state_t *state, femu_ps_buf
     const entry_t *entry = &state->entries[i];
     femu_ps_buf_slice(out, entry->stored->message_id);
     bool stamped = entry->state == ST_AVAILABLE || entry->state == ST_OUTSTANDING;
-    snprintf(line, sizeof(line), ":%u:%u:%lld@%u:", (unsigned)entry->state, (unsigned)entry->attempt,
-             (long long)(stamped ? entry->stamp.at : 0), (unsigned)(stamped ? entry->stamp.clock : 0U));
+    snprintf(line, sizeof(line), ":%u:%u:%lld@%u:%u:", (unsigned)entry->state, (unsigned)entry->attempt,
+             (long long)(stamped ? entry->stamp.at : 0), (unsigned)(stamped ? entry->stamp.clock : 0U),
+             (unsigned)entry->exempt);
     femu_ps_buf_str(out, line);
     if (entry->state == ST_OUTSTANDING) femu_ps_buf_bytes(out, entry->ack_id, entry->ack_len);
     femu_ps_buf_str(out, "|");

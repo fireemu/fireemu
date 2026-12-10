@@ -618,7 +618,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_token_claim(void) {
   sat_open(&e, SAC_EXACT);
   const char *a = sat_create(&e, "{\"displayName\":\"atb-fs-a\",\"allowPasswordSignup\":true}");
   const char *gone = sat_create(&e, "{\"displayName\":\"atb-fs-gone\",\"allowPasswordSignup\":true}");
-  /* The tokens are the tenants' own: one names the session epoch of its tenant (test_strict_auth_4_session_epoch). */
+  /* The tokens are the tenants' own, and name their tenant. */
   const char *a_tok = sat_sign_up(&e, "fs-a@example.com", a, NULL);
   const char *gone_tok = sat_sign_up(&e, "fs-gone@example.com", gone, NULL);
   CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", gone, ""), "", "") == 200U);

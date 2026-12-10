@@ -9,7 +9,9 @@
  * reads back only a token whose header names that algorithm and `kid` and whose signature that key made: an
  * unsigned token, another key's and a broken signature are all refused alike.
  *
- * The private key stays in the services structure: it is never logged, written to a file, exported or answered.
+ * The private key stays in the services structure: it is never logged, written to a file, exported or answered. It is
+ * process state (store.rs `restore_into` 6403-6405: "The signer is process state shared by every copy"): a reset and
+ * a restore keep it and its `kid`, as the reference daemon does.
  *
  * Reference: `crates/fireemu-core-auth/src/jwt.rs` (`decode_token` 726-778: the algorithm, then the `kid`, then a
  * non-empty signature checked by the signer; without a signer only `alg: none` with an empty signature), and
@@ -31,19 +33,6 @@ bool auth_session_key_ensure(femu_services_t *svc) {
   svc->auth_session_kid[16] = '\0';
   svc->auth_session_key_ready = true;
   return true;
-}
-
-void femu_auth_retire_session_key(femu_services_t *svc) {
-  /* In either profile, the tokens a signing session signed before a reset or a restore stop verifying, as the
-   * reference's do: the daemon gives every store its lifecycle epoch (daemon.rs 2420) and a token of another epoch
-   * is `WrongSessionEpoch` (jwt.rs `validate_token_claims`); with a signer installed `mock_fallback` offers no
-   * unsigned path, so the emulator profile refuses it too. A signed token's claims are production's and name no
-   * epoch, so the key is what ends: the next Auth request draws another, with another `kid`. A session that does not
-   * sign has no key and keeps its unsigned tokens' reading. */
-  if (!svc->auth_session_key_ready) return;
-  femu_rsa2048_wipe(&svc->auth_session_key);
-  memset(svc->auth_session_kid, 0, sizeof(svc->auth_session_kid));
-  svc->auth_session_key_ready = false;
 }
 
 /* Whether this session signs its tokens (and has its key). */

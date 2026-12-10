@@ -86,15 +86,21 @@ tmtc=${TMTC_EXE:-tmtc}
 # tmt-ccが包む本来のコンパイラ。既定のccはLinuxではgccで、gccの警告（-Werror=array-bounds）で基準ビルドが止まる
 # （2026-12-10、Ubuntu）。ほかのビルドと同じclangに揃える。
 if [ -z "${TMT_REAL_CC:-}" ] && [ -x /usr/bin/clang ]; then export TMT_REAL_CC=/usr/bin/clang; fi
-make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
+# FEMU_MUT_MEMORY_MAX（例: 24G）があれば、枠を取った後のビルドとtmtcを、その上限・swapなしのsystemdのscopeで走らせる
+# （Linux）。枠待ちの間はscopeを作らないので、待っている実行の上限が予算に数えられない（scripts/run-mutation-remote.sh）。
+capped=""
+if [ -n "${FEMU_MUT_MEMORY_MAX:-}" ] && command -v systemd-run >/dev/null 2>&1; then
+  capped="systemd-run --user --scope -q -p MemoryMax=$FEMU_MUT_MEMORY_MAX -p MemorySwapMax=0"
+fi
+$capped make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
 sh scripts/check-test-suites.sh
 if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep -q -- '--sanitizer-build-cmd'; then
   # ASanのオブジェクトもクローン元に作っておき、変異したファイルだけをコンパイルし直させる。
-  make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
-  "$tmtc" analyze \
+  $capped make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
+  $capped "$tmtc" analyze \
     --sanitizer-build-cmd "make -j${TMT_BUILD_JOBS:-8} build/test_main_asan build/femu_cli" \
     --sanitizer-test-cmd "sh scripts/tmt-sanitizer-test.sh" \
     "$@"
 else
-  "$tmtc" analyze "$@"
+  $capped "$tmtc" analyze "$@"
 fi
