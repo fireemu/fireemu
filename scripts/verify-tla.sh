@@ -133,5 +133,13 @@ schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches
 schedule_tlc_violation StorageStoredBytes no_rollback RefusalKeepsOffset
+# Pub/Subの配送（native/pubsub/femu_ps_delivery.c、femu_ps_publish.c）: 公開の展開、リース、期限切れと再配信、ack・期限変更、購読とトピックの削除との競合。
+schedule_tlc PubsubLease "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubLease no_expire_before_ack NoLateAck
+schedule_tlc_violation PubsubLease per_sub_ack_ids NoForeignAck
+schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
+schedule_tlc_violation PubsubLease expire_early ExclusiveLease
+schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
+schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

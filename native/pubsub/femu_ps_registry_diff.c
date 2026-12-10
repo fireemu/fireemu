@@ -487,6 +487,8 @@ bool femu_ps_registry_diff_handle(FILE *out, char **f, size_t nf) {
   return understood;
 }
 
+femu_ps_registry_t *femu_ps_registry_diff_registry(void) { return g_reg; }
+
 void femu_ps_registry_diff_end(void) {
   femu_ps_registry_free(g_reg);
   g_reg = NULL;
