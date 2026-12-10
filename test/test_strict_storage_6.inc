@@ -213,12 +213,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
       /* The tenant and its account are there again, and the emulator profile reads no epoch: its unsigned token is
          a mock token, and its signing session keeps the key through a restore (`femu_auth_retire_session_key`
          retires it under strict only; the reference refuses this token, see the ledger's handover). */
-      CHECK(st == 200U);
+      CHECK(st == 200U); /* With signing: becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
     } else {
       if (st != refused) fprintf(stderr, "s6 reset/restore cfg %d: %u\n", cfg, st);
       CHECK(st == refused && !w1_storage_has(&x, "eyJ"));
       CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == refused);
     }
+    /* The emulator profile's signing restore case: becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
     CHECK(s6_doc(&x, before) == (strict ? 403U : !signing || restore ? 200U : 401U));
 
     if (restore) {
@@ -649,7 +650,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
     bool gap = !strict && signing && epoch != 0 && !admit &&
                (storage ? !(tenant_scope && tenant_state != 1) && account == 0 : !(tenant_scope && tenant_state == 3));
     if (gap) {
-      want = 200U;
+      want = 200U; /* Becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
       gap_rows++;
     }
     uint16_t got = storage ? s6_read(&x, "Firebase", token) : s6_doc(&x, token);
