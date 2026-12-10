@@ -18,10 +18,21 @@ TLA_ID=$({ cat "$tla_bin"; if [ -f "$tla_jar" ]; then cat "$tla_jar"; fi; } | fe
 TLC_WORKERS_LIGHT=${FEMU_TLC_WORKERS:-2}
 TLC_WORKERS_HEAVY=${FEMU_TLC_WORKERS_HEAVY:-auto}
 
+# TLCは標準モジュール（Naturals.tlaなど）をJavaの一時ディレクトリへ書き出して読む。モデルを並列に走らせると、
+# 別の実行が書き直している途中のファイルを読み、"Module-Table lookup failure"で落ちることがあった
+# （2026-12-10に2回、TokenEpochAgreementなど）。実行ごとに別の一時ディレクトリを使う。macOSのJavaはTMPDIRを
+# 見ないので、java.io.tmpdirで渡す。
+tlc() {
+  tmp="$FEMU_SCRATCH/jtmp-$1"
+  shift
+  mkdir -p "$tmp"
+  JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
+}
+
 run_tlc() {
   name=$1
   workers=$2
-  out=$("$tla_bin" -workers "$workers" -metadir "$FEMU_SCRATCH/meta-$name" \
+  out=$(tlc "$name" -workers "$workers" -metadir "$FEMU_SCRATCH/meta-$name" \
     -config "verification/tla/$name.cfg" "verification/tla/$name.tla" 2>&1) || {
     printf '%s\n' "$out"
     return 1
@@ -49,7 +60,7 @@ run_tlc_expect_violation() {
   name=$1
   variant=$2
   invariant=$3
-  out=$("$tla_bin" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
+  out=$(tlc "$name-$variant" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
     -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || true
   if ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
     printf '%s\n' "$out"
