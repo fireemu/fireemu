@@ -3422,7 +3422,7 @@ static femu_slice_t auth_email_owner_key(femu_arena_t *arena, femu_slice_t email
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, len);
   if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(buf, "emailown/", 9U);
-  memcpy(buf + 9U, ek.ptr + 6U, ek.len - 6U);
+  if (ek.len > 6U) memcpy(buf + 9U, ek.ptr + 6U, ek.len - 6U);
   buf[9U + ek.len - 6U] = 0U;
   if (uid.len > 0U) memcpy(buf + 10U + ek.len - 6U, uid.ptr, uid.len);
   return femu_slice_from_bytes(buf, len);
