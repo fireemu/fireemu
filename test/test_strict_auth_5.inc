@@ -1,0 +1,2691 @@
+/* Strict-profile compatibility of Auth, fifth unit: what the production recordings still answered differently
+   (the session's own update and its administrative fields, linked identities, profile values, legacy Identity
+   Toolkit tokens, an API key's project).
+   test/test_main.c includes this file after test_strict_auth_4.inc, whose `sac_*`, `sa2_*`, `sat_*`, `sa3_*` and
+   `sa4_*` helpers it shares; each suite is listed in FEMU_TEST_SUITES_STRICT_AUTH_5 and in
+   test/suites/65-strict-auth-5.suite. */
+
+#define FEMU_TEST_SUITES_STRICT_AUTH_5(X) \
+  X(test_strict_auth_5_admin_update_keeps_verified) \
+  X(test_strict_auth_5_client_update_privileges) \
+  X(test_strict_auth_5_link_provider) \
+  X(test_strict_auth_5_profile_values) \
+  X(test_strict_auth_5_query_sorted) \
+  X(test_strict_auth_5_batch_get) \
+  X(test_strict_auth_5_admin_without_credential) \
+  X(test_strict_auth_5_sign_up_display_name) \
+  X(test_strict_auth_5_temporary_proof) \
+  X(test_strict_auth_5_legacy_token_issue) \
+  X(test_strict_auth_5_legacy_token_edges) \
+  X(test_strict_auth_5_legacy_token_pict) \
+  X(test_strict_auth_5_legacy_token_routes) \
+  X(test_strict_auth_5_session_cookie_duration) \
+  X(test_strict_auth_5_mfa_refusal_shape) \
+  X(test_strict_auth_5_wipe_starts_epoch) \
+  X(test_strict_auth_5_disabled_tenant_admin_lookup) \
+  X(test_strict_auth_5_reset_password_policy) \
+  X(test_strict_auth_5_verify_email_answer) \
+  X(test_strict_auth_5_tenant_second_factors) \
+  X(test_strict_auth_5_oidc_provider_configs) \
+  X(test_strict_auth_5_session_project) \
+  X(test_strict_auth_5_import_hash_pict) \
+  X(test_strict_auth_5_query_edges) \
+  X(test_strict_auth_5_default_idp_configs) \
+  X(test_strict_auth_5_link_edges) \
+  X(test_strict_auth_5_second_factor_edges) \
+  X(test_strict_auth_5_default_idp_edges) \
+  X(test_strict_auth_5_oidc_edges) \
+  X(test_strict_auth_5_session_project_edges) \
+  X(test_strict_auth_5_session_key_lifecycle)
+
+static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
+static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
+static const char kSa5Lookup[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+
+/* A body from a format, in the arena. */
+static const char *sa5_fmt(sac_env_t *e, const char *fmt, ...) {
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0U, fmt, ap);
+  va_end(ap);
+  CHECK(n >= 0);
+  char *out = (char *)femu_arena_alloc(&e->arena, (size_t)n + 1U);
+  CHECK(out != NULL);
+  vsnprintf(out, (size_t)n + 1U, fmt, ap2);
+  va_end(ap2);
+  return out;
+}
+
+/* The status is 200; otherwise the answer is shown. */
+static bool sa5_ok(const sac_env_t *e, uint16_t st) {
+  if (st == 200U) return true;
+  fprintf(stderr, "want 200, got %u %.*s\n", (unsigned)st, (int)e->c.body.len, (const char *)e->c.body.ptr);
+  return false;
+}
+
+/* The administrator's lookup of `uid` holds `needle`. */
+static bool sa5_lookup_has(sac_env_t *e, const char *uid, const char *needle) {
+  uint16_t st = sac_owner_post(e, kSa5Lookup, sa5_fmt(e, "{\"localId\":[\"%s\"]}", uid));
+  return sac_is(e, st, 200U, needle);
+}
+
+static bool sa5_lookup_lacks(sac_env_t *e, const char *uid, const char *needle) {
+  uint16_t st = sac_owner_post(e, kSa5Lookup, sa5_fmt(e, "{\"localId\":[\"%s\"]}", uid));
+  if (st == 200U && !sac_has(e, needle)) return true;
+  fprintf(stderr, "want 200 without %s, got %u %.*s\n", needle, (unsigned)st, (int)e->c.body.len, (const char *)e->c.body.ptr);
+  return false;
+}
+
+/* An account `uid` with an address and a password, made by the owner; returns its ID token after a sign-in. */
+static const char *sa5_account(sac_env_t *e, const char *uid, const char *email) {
+  CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, sa5_fmt(e, "{\"localId\":\"%s\",\"email\":\"%s\",\"password\":\"password123\"}", uid, email))));
+  CHECK(sa5_ok(e, sac_client(e, "signInWithPassword", sat_password_body(e, email, NULL))));
+  return sa2_member(e, "idToken");
+}
+
+/* Production keeps `emailVerified` through an administrator's address change (`update`, identity_toolkit.rs
+   11961-11967: only a session's own change starts unverified; recording admin/update#change-email), and through
+   the address's removal. The emulator profile's change starts unverified, as before. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_admin_update_keeps_verified(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"up\",\"email\":\"up@example.com\",\"password\":\"password123\"}")));
+    CHECK(sac_is(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"up\",\"emailVerified\":true}"), 200U, "\"emailVerified\":true"));
+    uint16_t st = sac_owner_post(&e, kSa5Update, "{\"localId\":\"up\",\"email\":\"up-new@example.com\"}");
+    CHECK(sac_is(&e, st, 200U, strict ? "\"emailVerified\":true" : "\"emailVerified\":false"));
+    CHECK(sa5_lookup_has(&e, "up", strict ? "\"emailVerified\":true" : "\"emailVerified\":false"));
+    /* The same address in another case is no change in either profile. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"up\",\"emailVerified\":true}")));
+    CHECK(sac_is(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"up\",\"email\":\"UP-new@example.com\"}"), 200U, "\"emailVerified\":true"));
+    /* A request that changes the address and states the verification is taken at its word. */
+    st = sac_owner_post(&e, kSa5Update, "{\"localId\":\"up\",\"email\":\"up-3@example.com\",\"emailVerified\":false}");
+    CHECK(sac_is(&e, st, 200U, "\"emailVerified\":false"));
+    sac_close(&e);
+  }
+}
+
+/* The session's own update (`update`, identity_toolkit.rs 11674-11810, recordings privilege/valid-token-admin-fields
+   and privilege/tampered-token): the session is verified first, so a token that does not verify is INVALID_ID_TOKEN
+   whatever else the request carries; then `customAttributes` is INSUFFICIENT_PERMISSION, `linkProviderUserInfo`
+   UNEXPECTED_PARAMETER, `mfa` and `disableUser` OPERATION_NOT_ALLOWED; `emailVerified` is dropped and a `localId`
+   is no selector: the update lands on the session's account and never on the one named. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_client_update_privileges(void) {
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    const char *tok = sa5_account(&e, "me", "me@example.com");
+    (void)sa5_account(&e, "victim", "victim@example.com");
+
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"customAttributes\":\"{\\\"role\\\":\\\"admin\\\"}\"}", tok)),
+                           "INSUFFICIENT_PERMISSION"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"customAttributes\":\"\"}", tok)),
+                           "INSUFFICIENT_PERMISSION"));
+    CHECK(sa5_lookup_lacks(&e, "me", "customAttributes"));
+    /* The token is judged before the field. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{\"idToken\":\"not.a.token\",\"customAttributes\":\"{}\"}"), "INVALID_ID_TOKEN"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{\"idToken\":\"not.a.token\",\"disableUser\":true}"), "INVALID_ID_TOKEN"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{\"idToken\":\"not.a.token\",\"linkProviderUserInfo\":{}}"), "INVALID_ID_TOKEN"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", "{\"customAttributes\":\"{}\"}"), "MISSING_ID_TOKEN"));
+    /* A null `customAttributes` is no field. */
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"customAttributes\":null,\"displayName\":\"Mine\"}", tok))));
+    CHECK(sa5_lookup_has(&e, "me", "\"displayName\":\"Mine\""));
+
+    /* `emailVerified` is dropped, true or false. */
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"emailVerified\":true}", tok))));
+    CHECK(sa5_lookup_has(&e, "me", "\"emailVerified\":false"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"me\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"emailVerified\":false}", tok))));
+    CHECK(sa5_lookup_has(&e, "me", "\"emailVerified\":true"));
+
+    uint16_t st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"linkProviderUserInfo\":{\"providerId\":\"google.com\",\"rawId\":\"raw-priv\"}}", tok));
+    CHECK(sa2_refused_with(&e, st, "UNEXPECTED_PARAMETER : link_provider_user_info is not allowed with ID token."));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"linkProviderUserInfo\":null}", tok)),
+                           "UNEXPECTED_PARAMETER : link_provider_user_info is not allowed with ID token."));
+    CHECK(sa5_lookup_lacks(&e, "me", "google.com"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfa\":{}}", tok)), "OPERATION_NOT_ALLOWED"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"disableUser\":true}", tok)), "OPERATION_NOT_ALLOWED"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"disableUser\":false}", tok)), "OPERATION_NOT_ALLOWED"));
+    CHECK(sa5_lookup_lacks(&e, "me", "\"disabled\":true"));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"disableUser\":null}", tok))));
+
+    /* Another account's `localId` beside the session: the session's account changes, the named one does not. */
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"localId\":\"victim\",\"displayName\":\"Hijacked\"}", tok));
+    CHECK(sac_is(&e, st, 200U, "\"localId\":\"me\""));
+    CHECK(sa5_lookup_has(&e, "me", "\"displayName\":\"Hijacked\""));
+    CHECK(sa5_lookup_lacks(&e, "victim", "Hijacked"));
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"localId\":\"nobody\",\"photoUrl\":\"https://example.com/p.png\"}", tok));
+    CHECK(sac_is(&e, st, 200U, "\"localId\":\"me\""));
+    /* Without a session the named account is not reached either. */
+    CHECK(sac_client(&e, "update", "{\"localId\":\"victim\",\"photoUrl\":\"https://example.com/x.png\"}") == 400U);
+    CHECK(sa5_lookup_lacks(&e, "victim", "x.png"));
+    sac_close(&e);
+  }
+
+  /* The emulator profile refuses each of them as before. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  const char *tok = sa5_account(&e, "me", "me@example.com");
+  (void)sa5_account(&e, "victim", "victim@example.com");
+  CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"customAttributes\":\"{}\"}", tok)), "OPERATION_NOT_ALLOWED"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"emailVerified\":true}", tok)), "OPERATION_NOT_ALLOWED"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"localId\":\"victim\",\"displayName\":\"Hijacked\"}", tok)),
+                         "OPERATION_NOT_ALLOWED"));
+  CHECK(sa5_lookup_lacks(&e, "victim", "Hijacked"));
+  sac_close(&e);
+}
+
+static const char *sa5_link(sac_env_t *e, const char *uid, const char *identity) {
+  return sa5_fmt(e, "{\"localId\":\"%s\",\"linkProviderUserInfo\":%s}", uid, identity);
+}
+
+static bool sa5_federated_lookup_finds(sac_env_t *e, const char *provider, const char *raw_id, const char *uid) {
+  uint16_t st = sac_owner_post(e, kSa5Lookup, sa5_fmt(e, "{\"federatedUserId\":[{\"providerId\":\"%s\",\"rawId\":\"%s\"}]}", provider, raw_id));
+  if (uid == NULL) return st == 200U && !sac_has(e, "\"localId\"");
+  return sac_is(e, st, 200U, sa5_fmt(e, "\"localId\":\"%s\"", uid));
+}
+
+/* The administrator's `linkProviderUserInfo` (`parse_identity` 11251-11281, `update` 11896-11903, 11936-11945;
+   store.rs `link_federated` 4462-4500, `unlink_federated`; recording auth-account/provider): the identity replaces
+   the account's identity at that provider and is listed after the phone and before the password; one another account
+   holds is FEDERATED_USER_ID_ALREADY_LINKED; a missing `providerId` or `rawId` is MISSING_IDENTIFIER; `password`,
+   `phone` and `emailLink` are INVALID_PROVIDER_ID; a control character is refused. `federatedUserId` looks an
+   account up by it, and the index follows an unlink, a replacement and the account's deletion. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_link_provider(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    const char *tok = sa5_account(&e, "pv", "pv@example.com");
+    (void)sa5_account(&e, "other", "other@example.com");
+    uint16_t st = sac_owner_post(&e, kSa5Update,
+                                 sa5_link(&e, "pv", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\",\"displayName\":\"G User\",\"email\":\"pv@example.com\"}"));
+    CHECK(sac_is(&e, st, 200U, "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\",\"federatedId\":\"raw-google-1\",\"email\":\"pv@example.com\",\"displayName\":\"G User\"},{\"providerId\":\"password\""));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "pv", "{\"providerId\":\"oidc.fireemu-test\",\"rawId\":\"raw-oidc-1\"}"))));
+    CHECK(sa5_lookup_has(&e, "pv", "\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\""));
+    CHECK(sa5_lookup_has(&e, "pv", "},{\"providerId\":\"oidc.fireemu-test\",\"rawId\":\"raw-oidc-1\",\"federatedId\":\"raw-oidc-1\"},{\"providerId\":\"password\""));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", "pv"));
+    CHECK(sa5_federated_lookup_finds(&e, "oidc.fireemu-test", "raw-oidc-1", "pv"));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-oidc-1", NULL));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-2", NULL));
+
+    /* Another account cannot take the identity; the account's own may state it again. */
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\"}")),
+                           "FEDERATED_USER_ID_ALREADY_LINKED"));
+    CHECK(sa5_lookup_lacks(&e, "other", "google.com"));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", "pv"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "pv", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\",\"displayName\":\"G User\"}"))));
+    /* A refused request applies none of itself. */
+    st = sac_owner_post(&e, kSa5Update, "{\"localId\":\"other\",\"displayName\":\"Half\",\"linkProviderUserInfo\":{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\"}}");
+    CHECK(sa2_refused_with(&e, st, "FEDERATED_USER_ID_ALREADY_LINKED"));
+    CHECK(sa5_lookup_lacks(&e, "other", "Half"));
+
+    static const char *const kMissing[] = {"{\"providerId\":\"google.com\"}", "{\"rawId\":\"r\"}", "{}", "{\"providerId\":\"\",\"rawId\":\"r\"}",
+                                           "{\"providerId\":\"google.com\",\"rawId\":\"\"}", "{\"providerId\":\"google.com\",\"rawId\":null}"};
+    for (size_t i = 0U; i < sizeof(kMissing) / sizeof(kMissing[0]); i++) {
+      CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", kMissing[i])),
+                             "MISSING_IDENTIFIER : providerId & rawId are both required for provider linking"));
+    }
+    /* Only `providerId` and `rawId` are required: an empty email is no refusal. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", "{\"providerId\":\"github.com\",\"rawId\":\"raw-gh\",\"email\":\"\"}"))));
+    CHECK(sa5_lookup_has(&e, "other", "\"providerId\":\"github.com\",\"rawId\":\"raw-gh\""));
+    static const char *const kReserved[] = {"password", "phone", "emailLink"};
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", sa5_fmt(&e, "{\"providerId\":\"%s\",\"rawId\":\"r\"}", kReserved[i]))),
+                             "INVALID_PROVIDER_ID"));
+    }
+    /* NUL and other control characters, and a member of the wrong type. */
+    static const char *const kControl[][2] = {
+        {"{\"providerId\":\"goo\\u0000gle.com\",\"rawId\":\"r\"}", "providerId"},
+        {"{\"providerId\":\"google.com\",\"rawId\":\"r\\u0001\"}", "rawId"},
+        {"{\"providerId\":\"google.com\",\"rawId\":\"r\",\"email\":\"a\\u007fb\"}", "email"},
+        {"{\"providerId\":\"google.com\",\"rawId\":\"r\",\"displayName\":\"a\\nb\"}", "displayName"},
+        {"{\"providerId\":\"google.com\",\"rawId\":\"r\",\"photoUrl\":\"a\\u0085b\"}", "photoUrl"}};
+    for (size_t i = 0U; i < sizeof(kControl) / sizeof(kControl[0]); i++) {
+      CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", kControl[i][0])),
+                             sa5_fmt(&e, "INVALID_ARGUMENT : %s must not contain control characters", kControl[i][1])));
+    }
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", "{\"providerId\":7,\"rawId\":\"r\"}")),
+                           "INVALID_ARGUMENT : providerId must be a string"));
+    CHECK(sa5_lookup_lacks(&e, "other", "providerUserInfo\":[{\"providerId\":\"google.com\""));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "r", NULL));
+
+    /* A second identity at the provider replaces the first, and the first is free again. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "pv", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-2\"}"))));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", NULL));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-2", "pv"));
+    CHECK(sa5_lookup_lacks(&e, "pv", "raw-google-1"));
+    /* The replacement is listed last among the federated identities (`retain` then `push`). */
+    CHECK(sa5_lookup_has(&e, "pv", "{\"providerId\":\"oidc.fireemu-test\",\"rawId\":\"raw-oidc-1\",\"federatedId\":\"raw-oidc-1\"},{\"providerId\":\"google.com\",\"rawId\":\"raw-google-2\""));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\"}"))));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", "other"));
+
+    /* The session unlinks its own identity; the index follows. */
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"deleteProvider\":[\"google.com\"]}", tok));
+    CHECK(sac_is(&e, st, 200U, "\"providerUserInfo\":[{\"providerId\":\"oidc.fireemu-test\""));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-2", NULL));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", "other"));
+    /* A deleted account's identity is free. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"other\"}")));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", NULL));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "pv", "{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\"}"))));
+    CHECK(sa5_federated_lookup_finds(&e, "google.com", "raw-google-1", "pv"));
+
+    /* `federatedUserId` of another shape is refused. */
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":{\"providerId\":\"google.com\",\"rawId\":\"raw-google-1\"}}"),
+                           "INVALID_ARGUMENT : federatedUserId must be an array of {providerId, rawId}"));
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":[\"google.com\"]}"),
+                           "INVALID_ARGUMENT : federatedUserId must be an array of {providerId, rawId}"));
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":[{\"providerId\":\"google.com\"}]}"),
+                           "INVALID_ARGUMENT : federatedUserId items require string providerId and rawId"));
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":[{\"providerId\":1,\"rawId\":\"raw-google-1\"}]}"),
+                           "INVALID_ARGUMENT : federatedUserId items require string providerId and rawId"));
+    sac_close(&e);
+  }
+}
+
+/* A body `{"idToken":<tok>,"<member>":"<count copies of unit>"}`. */
+static const char *sa5_repeat_update(sac_env_t *e, const char *tok, const char *member, const char *unit, size_t count) {
+  size_t ul = strlen(unit);
+  size_t cap = strlen(tok) + strlen(member) + ul * count + 64U;
+  char *out = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(out != NULL);
+  int n = snprintf(out, cap, "{\"idToken\":\"%s\",\"%s\":\"", tok, member);
+  for (size_t i = 0U; i < count; i++) {
+    memcpy(out + n, unit, ul);
+    n += (int)ul;
+  }
+  memcpy(out + n, "\"}", 3U);
+  return out;
+}
+
+/* Profile values (`parse_update` 11507-11529, `user_json`; recording auth-account/values): a display name is at most
+   256 UTF-16 units (INVALID_PROFILE_ATTRIBUTE : Display name too long.); a name or a photo URL set to the empty
+   string is reported as the empty string, in the account and in its password provider, until it is deleted. The
+   emulator profile takes any length and reports no empty member. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_profile_values(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    const char *tok = sa5_account(&e, "v", "v@example.com");
+    static const char kTooLong[] = "INVALID_PROFILE_ATTRIBUTE : Display name too long.";
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "n", 256U))));
+    uint16_t st = sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "n", 257U));
+    CHECK(strict ? sa2_refused_with(&e, st, kTooLong) : sa5_ok(&e, st));
+    /* U+1D49C is two units: 128 of them fit, 129 do not; U+00E9 is one. */
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "\xF0\x9D\x92\x9C", 128U))));
+    st = sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "\xF0\x9D\x92\x9C", 129U));
+    CHECK(strict ? sa2_refused_with(&e, st, kTooLong) : sa5_ok(&e, st));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "\xC3\xA9", 256U))));
+    st = sac_client(&e, "update", sa5_repeat_update(&e, tok, "displayName", "\xC3\xA9", 257U));
+    CHECK(strict ? sa2_refused_with(&e, st, kTooLong) : sa5_ok(&e, st));
+    /* The administrator's update is held to the same length. */
+    st = sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"v\",\"displayName\":\"%s\"}", sa2_cstr(&e.arena, sa3_repeat(&e.arena, 'n', 257U))));
+    CHECK(strict ? sa2_refused_with(&e, st, kTooLong) : sa5_ok(&e, st));
+    if (strict) CHECK(sa5_lookup_lacks(&e, "v", "nnnn"));
+
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Zed\",\"photoUrl\":\"https://example.com/p.png\"}", tok))));
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"\"}", tok));
+    CHECK(sa5_ok(&e, st));
+    CHECK(sac_has(&e, "\"displayName\":\"\"") == strict);
+    CHECK(!sac_has(&e, "Zed"));
+    if (strict) {
+      CHECK(sac_has(&e, "\"email\":\"v@example.com\",\"displayName\":\"\",\"photoUrl\":\"https://example.com/p.png\"}]"));
+      CHECK(sa5_lookup_has(&e, "v", "\"displayName\":\"\",\"photoUrl\":\"https://example.com/p.png\""));
+    } else {
+      CHECK(sa5_lookup_lacks(&e, "v", "displayName"));
+    }
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"photoUrl\":\"\"}", tok))));
+    CHECK(sac_has(&e, "\"photoUrl\":\"\"") == strict);
+    CHECK(!sac_has(&e, "p.png"));
+    if (strict) CHECK(sa5_lookup_has(&e, "v", "\"email\":\"v@example.com\",\"displayName\":\"\",\"photoUrl\":\"\"}]"));
+    /* A deletion removes the member; a new value replaces the empty one. */
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"deleteAttribute\":[\"DISPLAY_NAME\"]}", tok))));
+    CHECK(sa5_lookup_lacks(&e, "v", "displayName"));
+    CHECK(sa5_lookup_has(&e, "v", strict ? "\"photoUrl\":\"\"" : "\"localId\":\"v\""));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"photoUrl\":\"https://example.com/q.png\"}", tok))));
+    CHECK(sa5_lookup_lacks(&e, "v", "\"photoUrl\":\"\""));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"photoUrl\":\"\"}", tok))));
+    CHECK(sa5_ok(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"deleteAttribute\":[\"PHOTO_URL\"]}", tok))));
+    CHECK(sa5_lookup_lacks(&e, "v", "photoUrl"));
+    sac_close(&e);
+  }
+}
+
+/* Whether the last answer names the accounts of `order` (comma-separated local IDs), each once, in that order, and
+   no other of `q1`..`q5`. */
+static bool sa5_order(sac_env_t *e, uint16_t st, const char *order) {
+  bool ok = st == 200U;
+  const char *body = sa2_cstr(&e->arena, e->c.body);
+  const char *at = body;
+  size_t named = 0U;
+  for (const char *p = order; ok && *p != '\0';) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+    const char *needle = sa5_fmt(e, "\"localId\":\"%.*s\"", (int)len, p);
+    const char *hit = strstr(at, needle);
+    ok = hit != NULL && strstr(hit + 1, needle) == NULL;
+    if (ok) at = hit + 1;
+    named++;
+    p += len + (comma != NULL ? 1U : 0U);
+  }
+  size_t listed = 0U;
+  for (const char *p = body; (p = strstr(p, "\"localId\":\"q")) != NULL; p++) listed++;
+  if (ok && listed == named) return true;
+  fprintf(stderr, "want %s, got %u %s\n", order, (unsigned)st, body);
+  return false;
+}
+
+static uint16_t sa5_query(sac_env_t *e, const char *body) {
+  return sac_owner_post(e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", body);
+}
+
+/* Five accounts made a second apart: names Carol, alice, Bob, none, Bob; q3 and q4 with a phone number. */
+static void sa5_query_fixture(sac_env_t *e) {
+  static const char *const kRows[] = {
+      "{\"localId\":\"q1\",\"email\":\"q-carol@example.com\",\"displayName\":\"Carol\"}",
+      "{\"localId\":\"q2\",\"email\":\"q-alice@example.com\",\"displayName\":\"alice\"}",
+      "{\"localId\":\"q3\",\"email\":\"q-bob@example.com\",\"displayName\":\"Bob\",\"phoneNumber\":\"+16505550106\"}",
+      "{\"localId\":\"q4\",\"phoneNumber\":\"+16505550102\"}",
+      "{\"localId\":\"q5\",\"email\":\"q-dave@example.com\",\"displayName\":\"Bob\"}"};
+  for (size_t i = 0U; i < 5U; i++) {
+    sa2_at(e, 1700004000LL + (int64_t)i, 0U);
+    CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, kRows[i])));
+  }
+}
+
+/* The administrator's query under strict (`admin_query` 12354-12414, `production_admin_query_page` 12471-12505,
+   `validate_production_admin_query_enums`, `parse_admin_query_expressions`; store.rs `matching_page` 3347-3380;
+   recording auth-account/admin/query): a page sorted by the named field, an account without the field first, ties in
+   ascending ID order in both directions; `recordsCount` counts the page and an empty page has no `userInfo`; only the
+   first expression is evaluated; a negative offset is production's internal error; an unknown `sortBy` is the proto
+   decoder's refusal. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    sa5_query_fixture(&e);
+    CHECK(sa5_order(&e, sa5_query(&e, "{}"), "q1,q2,q3,q4,q5"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"5\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_ID\",\"order\":\"DESC\",\"limit\":\"10\"}"), "q5,q4,q3,q2,q1"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"SORT_BY_FIELD_UNSPECIFIED\",\"order\":\"ORDER_UNSPECIFIED\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\",\"limit\":\"10\"}"), "q4,q3,q5,q1,q2"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"DESC\",\"limit\":\"10\"}"), "q2,q1,q3,q5,q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_EMAIL\",\"order\":\"ASC\"}"), "q4,q2,q3,q1,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_EMAIL\",\"order\":\"DESC\"}"), "q5,q1,q3,q2,q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q5,q4,q3,q2,q1"));
+    /* Nobody signed in: every account ties, so both directions are the ID order. */
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"DESC\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"ASC\"}"), "q1,q2,q3,q4,q5"));
+    /* An account that signed in is after those that never did, and first when descending. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"q3\",\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", sat_password_body(&e, "q-bob@example.com", NULL))));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"ASC\"}"), "q1,q2,q4,q5,q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"LAST_LOGIN_AT\",\"order\":\"DESC\"}"), "q3,q1,q2,q4,q5"));
+
+    /* The page: `recordsCount` is its size. */
+    CHECK(sa5_query(&e, "{\"limit\":\"0\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"2\",\"offset\":\"1\",\"sortBy\":\"USER_ID\",\"order\":\"ASC\"}"), "q2,q3"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"2\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":2,\"offset\":4}"), "q5"));
+    CHECK(sa5_query(&e, "{\"offset\":\"5\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"10000\"}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"10001\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"-1\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":\"ten\"}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"limit\":true}"), "INVALID_ARGUMENT : invalid limit"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"offset\":\"x\"}"), "INVALID_ARGUMENT : invalid offset"));
+    CHECK(sa3_backend_error(&e, sa5_query(&e, "{\"offset\":\"-1\"}")));
+    CHECK(sa3_backend_error(&e, sa5_query(&e, "{\"offset\":-1}")));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":null,\"offset\":null}"), "q1,q2,q3,q4,q5"));
+
+    /* Only the first expression is read; each is still typed. */
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}"), "q2"));
+    CHECK(sac_has(&e, "{\"recordsCount\":\"1\","));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"email\":\"Q-BOB@example.com\"}]}"), "q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"phoneNumber\":\"+16505550102\"}]}"), "q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\",\"email\":\"q-bob@example.com\"}]}"), "q3"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{}]}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"email\":\"\"}]}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_query(&e, "{\"expression\":[{\"email\":\"nobody@example.com\"}]}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":7}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q\\u00002\"}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"uid\":\"q2\"}]}"), "INVALID_ARGUMENT : unknown expression field"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[\"q2\"]}"), "INVALID_ARGUMENT : expression must be an object"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":{}}"), "INVALID_ARGUMENT : invalid expression array"));
+
+    /* The enums. */
+    uint16_t st = sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}");
+    CHECK(st == 400U && sac_body_is(&e,
+        "{\"error\":{\"code\":400,\"message\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\","
+        "\"errors\":[{\"message\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\",\"reason\":\"invalid\"}],"
+        "\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"sort_by\","
+        "\"description\":\"Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), \\\"NOT_A_FIELD\\\"\"}]}]}}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"sortBy\":7}"), "INVALID_ARGUMENT : invalid sortBy"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":\"UP\"}"), "INVALID_ARGUMENT : invalid order"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"order\":1}"), "INVALID_ARGUMENT : invalid order"));
+    /* The count alone: of the matching accounts, and it takes no page. */
+    CHECK(sa5_query(&e, "{\"returnUserInfo\":false}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\"}"));
+    CHECK(sa5_query(&e, "{\"returnUserInfo\":false,\"expression\":[{\"userId\":\"q2\"}]}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"1\"}"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"returnUserInfo\":false,\"limit\":\"1\"}"), "INVALID_ARGUMENT : limit and offset require returnUserInfo"));
+    CHECK(sac_is(&e, sa5_query(&e, "{\"returnUserInfo\":false,\"sortBy\":\"NOPE\"}"), 400U, "Invalid value at 'sort_by'"));
+    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"returnUserInfo\":\"no\"}"), "INVALID_ARGUMENT : returnUserInfo must be a boolean"));
+    /* Without the owner's credential nothing is listed. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", "key=fake-api-key", NULL, "{}") != 200U);
+    CHECK(!sac_has(&e, "q-carol"));
+    sac_close(&e);
+  }
+  /* The emulator profile counts every match and always answers the list. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa5_query_fixture(&e);
+  CHECK(sa5_query(&e, "{\"limit\":\"0\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\",\"userInfo\":[]}"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}"), "q1,q2,q3,q4,q5"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}"), "q2,q3"));
+  sac_close(&e);
+}
+
+static uint16_t sa5_batch_get(sac_env_t *e, const char *query) {
+  return sac_owner(e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", query, "");
+}
+
+/* The text of member `name` of the user `uid` in a download answer ("" when absent). */
+static const char *sa5_download_member(sac_env_t *e, const char *uid, const char *name) {
+  femu_json_val_t root;
+  femu_slice_t copy = femu_svc_arena_dup(&e->arena, e->c.body);
+  CHECK(femu_json_parse(copy, &e->arena, &root) == FEMU_JSON_OK);
+  const femu_json_val_t *users = femu_json_object_get(&root, femu_slice_from_cstr("users"));
+  for (size_t i = 0U; users != NULL && users->kind == FEMU_JSON_ARRAY && i < users->u.array_val.count; i++) {
+    const femu_json_val_t *u = &users->u.array_val.items[i];
+    const femu_json_val_t *id = femu_json_object_get(u, femu_slice_from_cstr("localId"));
+    const femu_json_val_t *v = femu_json_object_get(u, femu_slice_from_cstr(name));
+    if (id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(uid))) {
+      return v != NULL && v->kind == FEMU_JSON_STRING ? sa2_cstr(&e->arena, v->u.str_val) : "";
+    }
+  }
+  return "";
+}
+
+/* The administrator's download under strict (`admin_batch_get` 13234-13294; recording auth-account/admin/batch-get):
+   `maxResults` 0 answers no user and anything above 1000 is 1000; a page without a user has no `users`; any string
+   is read as the last ID of the page before; an account with a password carries `passwordHash`, `salt` and
+   `version` 0. The reference sends its stored digest; here the two are keyed digests of it, so that nothing a
+   password could be tested against leaves the store (the imported-key review of the fourth unit). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g1\",\"email\":\"g1@example.com\",\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g2\",\"email\":\"g2@example.com\",\"disabled\":true}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g3\",\"phoneNumber\":\"+16505550104\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g4\",\"email\":\"g4@example.com\",\"password\":\"password123\"}")));
+    femu_slice_t stored;
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/g1"), &stored));
+    femu_json_val_t rec;
+    CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, stored), &e.arena, &rec) == FEMU_JSON_OK);
+    const char *stored_hash = sa2_cstr(&e.arena, femu_json_object_get(&rec, femu_slice_from_cstr("passwordHash"))->u.str_val);
+    CHECK(strlen(stored_hash) == 64U);
+
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
+    CHECK(!sac_has(&e, stored_hash));
+    const char *hash1 = sa5_download_member(&e, "g1", "passwordHash");
+    const char *salt1 = sa5_download_member(&e, "g1", "salt");
+    const char *hash4 = sa5_download_member(&e, "g4", "passwordHash");
+    if (strict) {
+      /* 32 and 16 bytes in standard Base64; the same password on two accounts shows two values. */
+      CHECK(strlen(hash1) == 44U && strlen(salt1) == 24U && strcmp(hash1, "UkVEQUNURUQ=") != 0);
+      CHECK(strcmp(hash1, hash4) != 0 && strcmp(salt1, sa5_download_member(&e, "g4", "salt")) != 0);
+      /* One-character IDs are as much of the material. */
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"a\",\"email\":\"a@example.com\",\"password\":\"password123\"}")));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"b\",\"email\":\"b@example.com\",\"password\":\"password123\"}")));
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
+      CHECK(strcmp(sa5_download_member(&e, "a", "salt"), sa5_download_member(&e, "b", "salt")) != 0);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete", "{\"localIds\":[\"a\",\"b\"],\"force\":true}")));
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
+      CHECK(sac_has(&e, "\"version\":0"));
+      CHECK(strcmp(sa5_download_member(&e, "g2", "passwordHash"), "") == 0 && strcmp(sa5_download_member(&e, "g2", "salt"), "") == 0);
+      /* It is not the stored digest in another alphabet. */
+      femu_slice_t raw;
+      CHECK(femu_base64_std_decode(femu_slice_from_cstr(hash1), &e.arena, &raw) == FEMU_CRYPTO_OK && raw.len == 32U);
+      char raw_hex[65];
+      sac_hex(raw.ptr, raw_hex);
+      CHECK(strcmp(raw_hex, stored_hash) != 0);
+      /* Stable from one download to the next, and no other answer carries it. */
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "")));
+      CHECK(strcmp(hash1, sa5_download_member(&e, "g1", "passwordHash")) == 0 && strcmp(salt1, sa5_download_member(&e, "g1", "salt")) == 0);
+      CHECK(sa5_lookup_has(&e, "g1", "\"passwordHash\":\"UkVEQUNURUQ=\""));
+      CHECK(!sac_has(&e, "salt") && !sac_has(&e, hash1));
+    } else {
+      CHECK(strcmp(hash1, "UkVEQUNURUQ=") == 0 && strcmp(salt1, "") == 0 && !sac_has(&e, "version"));
+    }
+
+    uint16_t st = sa5_batch_get(&e, "maxResults=0");
+    if (strict) CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
+    else CHECK(sa2_refused_with(&e, st, "INVALID_PAGE_SELECTION"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1001")));
+    CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2")));
+    CHECK(sac_has(&e, "\"localId\":\"g2\"") && !sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"nextPageToken\":\"g2\""));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=g2")));
+    CHECK(sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken") && !sac_has(&e, "\"localId\":\"g2\""));
+    /* Any string is a place in the ID order. */
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=not-a-token")));
+    if (strict) CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
+    else CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[]}"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=a")));
+    CHECK(sac_has(&e, "\"localId\":\"g1\""));
+    st = sa5_batch_get(&e, "maxResults=two");
+    CHECK(sa2_refused_with(&e, st, strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
+    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=-1"), strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
+    /* Not without the owner's credential. */
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "key=fake-api-key", NULL, "") != 200U);
+    CHECK(!sac_has(&e, "g1@example.com"));
+    sac_close(&e);
+  }
+}
+
+/* An administrative route without an `Authorization` header under strict (`caller_identity_check` 5418-5465,
+   `admin_request_guard` 1735-1752, `session_management_credentials_missing` 1666-1691; recording
+   auth-account/privilege/credentials, auth-credential/session-cookie/sessions#client-api-key): an API key names a
+   caller but cannot address a project, no key at all is an unregistered caller, and session management has its own
+   refusal of a key. Nothing is read or written either way. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_admin_without_credential(void) {
+  static const char kNoProject[] =
+      "{\"error\":{\"code\":400,\"message\":\"INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.\","
+      "\"errors\":[{\"message\":\"INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.\","
+      "\"domain\":\"global\",\"reason\":\"invalid\"}]}}";
+  static const char kUnregistered[] =
+      "{\"error\":{\"code\":403,\"message\":\"Method doesn't allow unregistered callers (callers without established identity). "
+      "Please use API Key or other form of API consumer identity to call this API.\",\"errors\":[{\"message\":\"Method doesn't allow "
+      "unregistered callers (callers without established identity). Please use API Key or other form of API consumer identity to "
+      "call this API.\",\"domain\":\"global\",\"reason\":\"forbidden\"}],\"status\":\"PERMISSION_DENIED\"}}";
+  static const char *const kPosts[] = {
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete",
+      "/identitytoolkit.googleapis.com/v1/projects/other/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v1/projects/p1/tenants/t1/accounts:lookup",
+      "/identitytoolkit.googleapis.com/v2/projects/p1/tenants"};
+  static const char kBody[] = "{\"localId\":\"w1\",\"email\":\"taken@example.com\",\"force\":true,\"localIds\":[\"w1\"],\"users\":[{\"localId\":\"w2\"}]}";
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"w1\",\"email\":\"w1@example.com\"}")));
+    for (size_t i = 0U; i < sizeof(kPosts) / sizeof(kPosts[0]); i++) {
+      CHECK(sac_req(&e, "POST", kPosts[i], "key=fake-api-key", NULL, kBody) == 400U && sac_body_is(&e, kNoProject));
+      CHECK(sac_req(&e, "POST", kPosts[i], "", NULL, kBody) == 403U && sac_body_is(&e, kUnregistered));
+    }
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "key=fake-api-key", NULL, "") == 400U &&
+          sac_body_is(&e, kNoProject));
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", NULL, "") == 403U &&
+          sac_body_is(&e, kUnregistered));
+    /* Session management names the credential it wanted. */
+    uint16_t st = sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", "key=fake-api-key", NULL,
+                          "{\"idToken\":\"x\",\"validDuration\":\"300\"}");
+    CHECK(st == 401U && sac_body_is(&e,
+        "{\"error\":{\"code\":401,\"message\":\"API keys are not supported by this API. Expected OAuth2 access token or other "
+        "authentication credentials that assert a principal. See https://cloud.google.com/docs/authentication\","
+        "\"errors\":[{\"message\":\"Login Required.\",\"domain\":\"global\",\"reason\":\"required\",\"location\":\"Authorization\","
+        "\"locationType\":\"header\"}],\"status\":\"UNAUTHENTICATED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\","
+        "\"reason\":\"CREDENTIALS_MISSING\",\"domain\":\"googleapis.com\",\"metadata\":{\"method\":"
+        "\"google.cloud.identitytoolkit.v1.SessionManagementService.CreateSessionCookie\",\"service\":\"identitytoolkit.googleapis.com\"}}]}}"));
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", "", NULL, "{}") == 403U &&
+          sac_body_is(&e, kUnregistered));
+    /* The account is as it was, and no other was made. */
+    CHECK(sa5_lookup_has(&e, "w1", "\"email\":\"w1@example.com\""));
+    CHECK(sa5_lookup_lacks(&e, "w2", "\"localId\""));
+    /* A client route keeps its own judgement, and the owner's credential still works. */
+    CHECK(sac_client(&e, "signUp", "{\"email\":\"w3@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+    sac_close(&e);
+  }
+  /* The emulator profile keeps its refusal. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  uint16_t st = sac_req(&e, "POST", kPosts[1], "key=fake-api-key", NULL, kBody);
+  CHECK(st != 200U && !sac_has(&e, "target_project_id") && !sac_has(&e, "unregistered callers"));
+  sac_close(&e);
+}
+
+/* The sign-up answer names the account's display name under strict (`sign_up` 10251-10266; recording
+   auth-account/values#sign-up-ignored-fields), also when an anonymous account takes an address; an account without
+   one has no such member. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_sign_up_display_name(void) {
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    uint16_t st = sac_client(&e, "signUp", "{\"email\":\"n1@example.com\",\"password\":\"password123\",\"displayName\":\"Zed \\\"Q\\\"\",\"returnSecureToken\":true}");
+    CHECK(st == 200U && sac_has(&e, "\"displayName\":\"Zed \\\"Q\\\"\"") == strict);
+    CHECK(sac_client(&e, "signUp", "{\"email\":\"n2@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+    CHECK(!sac_has(&e, "displayName"));
+    CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U && !sac_has(&e, "displayName"));
+    const char *anonymous = sa2_member(&e, "idToken");
+    st = sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"n3@example.com\",\"password\":\"password123\",\"displayName\":\"Yan\",\"returnSecureToken\":true}", anonymous));
+    CHECK(st == 200U && sac_has(&e, "\"displayName\":\"Yan\"") == strict);
+    sac_close(&e);
+  }
+}
+
+/* Sends a code to the test number `phone` (configured code 123456) and returns its session. */
+static const char *sa5_phone_session(sac_env_t *e, const char *phone) {
+  CHECK(sac_client(e, "sendVerificationCode", sa5_fmt(e, "{\"phoneNumber\":\"%s\"}", phone)) == 200U);
+  return sa2_member(e, "sessionInfo");
+}
+
+static uint16_t sa5_proof_sign_in(sac_env_t *e, const char *proof, const char *phone) {
+  return sac_client(e, "signInWithPhoneNumber", sa5_fmt(e, "{\"temporaryProof\":\"%s\",\"phoneNumber\":\"%s\"}", proof, phone));
+}
+
+/* A link to a number another account holds, under strict (`sign_in_with_phone_number` 15017-15040,
+   `sign_in_with_temporary_proof` 15089-15110; store.rs `issue_temporary_proof` 4305, `check_temporary_proof` 4322,
+   TEMPORARY_PROOF_TTL_SECONDS; recording auth-account/phone#link-taken-phone and the two sign-ins after it): the code
+   is spent and the answer is a proof of the verified number, which signs in to the number's owner until it expires,
+   more than once. The proof is a credential: it is for one number, it is not a code session, no listing shows it,
+   and anything else is refused without a session. An unknown code session is INVALID_SESSION_INFO. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_temporary_proof(void) {
+  static const char kTestNumbers[] =
+      "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\",\"+16505550102\":\"123456\"}}}}";
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    sa2_at(&e, 1700005000LL, 0U);
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kTestNumbers) == 200U);
+    /* The owner of the number, and another account with a session. */
+    const char *session = sa5_phone_session(&e, "+16505550101");
+    CHECK(sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", session)) == 200U);
+    const char *owner = sa2_member(&e, "localId");
+    CHECK(strlen(owner) > 0U);
+    const char *other_token = sa5_account(&e, "tp-other", "tp-other@example.com");
+
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", "{\"sessionInfo\":\"vsess-999-00000000\",\"code\":\"123456\"}"),
+                           strict ? "INVALID_SESSION_INFO" : "SESSION_EXPIRED"));
+
+    session = sa5_phone_session(&e, "+16505550101");
+    uint16_t st = sac_client(&e, "signInWithPhoneNumber",
+                             sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, other_token));
+    if (!strict) {
+      CHECK(sa2_refused_with(&e, st, "PHONE_NUMBER_EXISTS"));
+      /* The emulator profile reads no proof. */
+      CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "proof-1", "+16505550101"), "MISSING_CODE"));
+      sac_close(&e);
+      continue;
+    }
+    CHECK(st == 200U && sac_has(&e, "\"phoneNumber\":\"+16505550101\"") && sac_has(&e, "\"temporaryProofExpiresIn\":\"3600\""));
+    CHECK(!sac_has(&e, "idToken") && !sac_has(&e, "refreshToken") && !sac_has(&e, "localId"));
+    const char *proof = sa2_member(&e, "temporaryProof");
+    /* 128 bits that the code session does not show. */
+    CHECK(strlen(proof) >= 38U && strstr(proof, session) == NULL);
+    /* `proof-<n>-` and 32 hex digits. */
+    const char *mac_hex = strrchr(proof, '-');
+    CHECK(strncmp(proof, "proof-", 6U) == 0 && mac_hex != NULL && strlen(mac_hex + 1) == 32U && strspn(mac_hex + 1, "0123456789abcdef") == 32U);
+    /* The code is spent, and the linking account has no number. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", session)),
+                           "INVALID_SESSION_INFO"));
+    CHECK(sa5_lookup_lacks(&e, "tp-other", "phoneNumber"));
+    /* No listing shows the proof. */
+    CHECK(sac_req(&e, "GET", "/emulator/v1/projects/p1/verificationCodes", "", NULL, "") == 200U && !sac_has(&e, "proof"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, sa5_fmt(&e, "{\"localId\":[\"%s\",\"tp-other\"]}", owner))) && !sac_has(&e, "proof"));
+
+    /* It signs in to the owner, twice. */
+    for (int round = 0; round < 2; round++) {
+      st = sa5_proof_sign_in(&e, proof, "+16505550101");
+      CHECK(st == 200U && sac_has(&e, "\"isNewUser\":false") && sac_has(&e, "\"phoneNumber\":\"+16505550101\""));
+      CHECK(strcmp(sa2_member(&e, "localId"), owner) == 0 && strlen(sa2_member(&e, "idToken")) > 0U);
+      CHECK(strstr(sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims, "\"sign_in_provider\":\"phone\"") != NULL);
+    }
+    /* Only for its number, only whole, and only as a proof. */
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550102"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"temporaryProof\":\"%s\"}", proof)), "MISSING_PHONE_NUMBER"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"temporaryProof\":\"%s\",\"phoneNumber\":7}", proof)),
+                           "MISSING_PHONE_NUMBER"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "", "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, "proof-1", "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%.*s", (int)strlen(proof) - 1, proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%sA", proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "%s\\u0000", proof), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, sa5_fmt(&e, "../uid/%s", owner), "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    char *huge = (char *)femu_arena_alloc(&e.arena, 5001U);
+    CHECK(huge != NULL);
+    memset(huge, 'p', 5000U);
+    huge[5000] = '\0';
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, huge, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    /* A live code session is no proof, and the proof is no code session. */
+    session = sa5_phone_session(&e, "+16505550101");
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, session, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", proof));
+    CHECK(st == 400U && !sac_has(&e, "idToken"));
+    st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"\"}", proof));
+    CHECK(st == 400U && !sac_has(&e, "idToken"));
+    /* The refusals spent nothing. */
+    CHECK(sa5_proof_sign_in(&e, proof, "+16505550101") == 200U);
+
+    /* A disabled owner is not signed in. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"%s\",\"disableUser\":true}", owner))));
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550101"), "USER_DISABLED"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_fmt(&e, "{\"localId\":\"%s\",\"disableUser\":false}", owner))));
+    /* It lives an hour. */
+    sa2_at(&e, 1700005000LL + 3600LL, 0U);
+    CHECK(sa5_proof_sign_in(&e, proof, "+16505550101") == 200U);
+    sa2_at(&e, 1700005000LL + 3600LL, 1000000U);
+    CHECK(sa2_refused_with(&e, sa5_proof_sign_in(&e, proof, "+16505550101"), "INVALID_TEMPORARY_PROOF"));
+    sac_close(&e);
+  }
+}
+
+/* --- The legacy Identity Toolkit token (jwt.rs `legacy_token_payload` 914-952, `verify_legacy_token` 956-1024;
+   identity_toolkit.rs `wants_legacy_token` 10605, `legacy_sign_in_token` 10612, `verify_session_accepting_with_leeway`
+   1497-1522; recording auth-credential/id-token/without-return-secure-token) --- */
+
+static const char kSa5LegacyIssuer[] = "https://identitytoolkit.google.com/";
+#define SA5_LEGACY_T0 1700006000LL
+#define SA5_LEGACY_TTL 1209600LL
+
+/* Signs the holder in without `returnSecureToken` and returns the answer's token ("" when it carries none). */
+static const char *sa5_legacy_sign_in(sac_env_t *e, const char *email) {
+  uint16_t st = sac_client(e, "signInWithPassword", sa5_fmt(e, "{\"email\":\"%s\",\"password\":\"password123\"}", email));
+  if (st != 200U) fprintf(stderr, "legacy sign-in: %u\n", (unsigned)st);
+  CHECK(st == 200U);
+  return sa2_member(e, "idToken");
+}
+
+static bool sa5_claims_have(sac_env_t *e, const char *tok, const char *needle) {
+  return strstr(sa2_jwt(&e->arena, tok).claims, needle) != NULL;
+}
+
+/* What production answers a sign-in that does not ask for a secure token: a two-week token of Identity Toolkit's own
+   issuer with the provider at the top level and no session behind it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_issue(void) {
+  for (int signing = 0; signing < 2; signing++) {
+    sac_env_t e;
+    sat_open(&e, SAC_STRICT);
+    e.svc.profile.id_token_signing_session_rsa = signing == 1;
+    sa2_at(&e, SA5_LEGACY_T0, 0U);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg2\",\"email\":\"lg2@example.com\",\"password\":\"password123\"}")));
+    static const char *const kAsks[] = {"", ",\"returnSecureToken\":false", ",\"returnSecureToken\":\"true\"", ",\"returnSecureToken\":null",
+                                        ",\"returnSecureToken\":1"};
+    for (size_t i = 0U; i < sizeof(kAsks) / sizeof(kAsks[0]); i++) {
+      uint16_t st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lg1@example.com\",\"password\":\"password123\"%s}", kAsks[i]));
+      CHECK(st == 200U && !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+      CHECK(sac_has(&e, "\"kind\":\"identitytoolkit#VerifyPasswordResponse\"") && sac_has(&e, "\"registered\":true") &&
+            sac_has(&e, "\"localId\":\"lg1\"") && sac_has(&e, "\"email\":\"lg1@example.com\"") && sac_has(&e, "\"displayName\":\"\""));
+      const char *tok = sa2_member(&e, "idToken");
+      sa2_jwt_t jwt = sa2_jwt(&e.arena, tok);
+      CHECK(strstr(jwt.header, "typ") == NULL);
+      CHECK(strstr(jwt.header, signing == 1 ? "\"alg\":\"RS256\"" : "\"alg\":\"none\"") != NULL);
+      CHECK(sa5_claims_have(&e, tok, "\"iss\":\"https://identitytoolkit.google.com/\"") && sa5_claims_have(&e, tok, "\"aud\":\"p1\""));
+      CHECK(sa5_claims_have(&e, tok, "\"iat\":1700006000") && sa5_claims_have(&e, tok, "\"exp\":1701215600"));
+      CHECK(sa5_claims_have(&e, tok, "\"user_id\":\"lg1\"") && sa5_claims_have(&e, tok, "\"sign_in_provider\":\"password\""));
+      CHECK(sa5_claims_have(&e, tok, "\"email\":\"lg1@example.com\"") && sa5_claims_have(&e, tok, "\"verified\":true"));
+      CHECK(!sa5_claims_have(&e, tok, "\"sub\"") && !sa5_claims_have(&e, tok, "auth_time") && !sa5_claims_have(&e, tok, "firebase") &&
+            !sa5_claims_have(&e, tok, "extra_claims") && !sa5_claims_have(&e, tok, "tenant") && !sa5_claims_have(&e, tok, "email_verified"));
+      /* Unsigned, it names the session epoch as an ID token does; signed, the key stands for it. */
+      CHECK(sa5_claims_have(&e, tok, "\"fireemu_session_epoch\":\"") == (signing == 0));
+    }
+    CHECK(sa5_claims_have(&e, sa5_legacy_sign_in(&e, "lg2@example.com"), "\"verified\":false"));
+    /* A sign-in, and no token issuance: `lastLoginAt` moves and `lastRefreshAt` does not. */
+    CHECK(sa5_lookup_has(&e, "lg1", "\"lastLoginAt\":\"1700006000000\""));
+    CHECK(!sac_has(&e, "lastRefreshAt"));
+    /* Asked for, the secure token and its session. */
+    uint16_t st = sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}");
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"expiresIn\":\"3600\""));
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+    /* A wrong password answers no token of either kind. */
+    CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password124\"}") == 400U && !sac_has(&e, "idToken"));
+
+    /* A custom token: the developer's claims under `extra_claims`, absent when it has none. */
+    sa2_trust_signers(&e);
+    const char *with_claims = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600,
+                                                                              ",\"claims\":{\"role\":\"developer\"}"), &kSa2TestSigner);
+    const char *bare = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600, ""), &kSa2TestSigner);
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\"}", with_claims));
+    CHECK(st == 200U && sac_has(&e, "\"kind\":\"identitytoolkit#VerifyCustomTokenResponse\"") && sac_has(&e, "\"isNewUser\":true") &&
+          !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+    const char *custom = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, custom, "\"sign_in_provider\":\"custom\"") && sa5_claims_have(&e, custom, "\"extra_claims\":{\"role\":\"developer\"}") &&
+          sa5_claims_have(&e, custom, "\"user_id\":\"lgc\"") && !sa5_claims_have(&e, custom, "\"email\"") && !sa5_claims_have(&e, custom, "verified") &&
+          sa5_claims_have(&e, custom, "\"exp\":1701215600") && sa5_claims_have(&e, custom, kSa5LegacyIssuer));
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\",\"returnSecureToken\":false}", bare));
+    CHECK(st == 200U && sac_has(&e, "\"isNewUser\":false") && !sac_has(&e, "refreshToken"));
+    CHECK(!sa5_claims_have(&e, sa2_member(&e, "idToken"), "extra_claims"));
+    /* Claims that are an empty object are none. */
+    const char *empty_claims = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600, ",\"claims\":{}"),
+                                            &kSa2TestSigner);
+    CHECK(sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\"}", empty_claims)) == 200U);
+    CHECK(!sa5_claims_have(&e, sa2_member(&e, "idToken"), "extra_claims") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"user_id\":\"lgc\""));
+    CHECK(sa5_lookup_lacks(&e, "lgc", "lastRefreshAt"));
+    /* The legacy token of a custom sign-in is the account's on lookup. */
+    CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", custom)) == 200U && sac_has(&e, "\"localId\":\"lgc\""));
+    st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\",\"returnSecureToken\":true}", bare));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"expiresIn\":\"3600\""));
+
+    /* A tenant's sign-in keeps the secure token (`wants_legacy_token`: `tenant_id().is_none()`). */
+    sa3_allow_tenants(&e);
+    const char *tenant = sat_create(&e, "{\"displayName\":\"lg-tenant\",\"allowPasswordSignup\":true}");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kSa3Project, tenant, "accounts"), "{\"localId\":\"lg1\",\"email\":\"lgt@example.com\",\"password\":\"password123\"}")));
+    st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lgt@example.com\",\"password\":\"password123\",\"tenantId\":\"%s\"}", tenant));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\""));
+    const char *tenant_token = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, tenant_token, "\"iss\":\"https://securetoken.google.com/p1\""));
+    /* Its password change without `returnSecureToken` answers a legacy token naming the tenant, and no session
+       (`update` 12074-12091; recording atb/tenant/settings#password-off-update-password). */
+    sa2_at(&e, SA5_LEGACY_T0 + 5LL, 0U);
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password456\",\"tenantId\":\"%s\"}", tenant_token, tenant));
+    CHECK(st == 200U && !sac_has(&e, "refreshToken") && !sac_has(&e, "expiresIn"));
+    const char *tenant_legacy = sa2_member(&e, "idToken");
+    CHECK(sa5_claims_have(&e, tenant_legacy, "\"iss\":\"https://identitytoolkit.google.com/\"") &&
+          sa5_claims_have(&e, tenant_legacy, sa5_fmt(&e, "\"tenant\":\"%s\"", tenant)) && sa5_claims_have(&e, tenant_legacy, "\"user_id\":\"lg1\"") &&
+          sa5_claims_have(&e, tenant_legacy, "\"sign_in_provider\":\"password\"") && sa5_claims_have(&e, tenant_legacy, "\"exp\":1701215605"));
+    /* No store takes it: the tenant honours no legacy token, and the project none that names a tenant. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\",\"tenantId\":\"%s\"}", tenant_legacy, tenant)), "INVALID_ID_TOKEN"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tenant_legacy)), "INVALID_ID_TOKEN"));
+    /* With `returnSecureToken` the tenant's change answers the secure token. */
+    st = sac_client(&e, "signInWithPassword", sa5_fmt(&e, "{\"email\":\"lgt@example.com\",\"password\":\"password456\",\"returnSecureToken\":true,\"tenantId\":\"%s\"}", tenant));
+    CHECK(st == 200U);
+    st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password789\",\"returnSecureToken\":true,\"tenantId\":\"%s\"}",
+                                          sa2_member(&e, "idToken"), tenant));
+    CHECK(st == 200U && sac_has(&e, "\"refreshToken\":\"") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+    sac_close(&e);
+  }
+  /* The emulator profile issues no legacy token and honours none. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\"}")));
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sac_has(&e, "\"refreshToken\":\"") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+  const char *forged = sa2_make_jwt(&e.arena, "{\"alg\":\"none\"}",
+                                    "{\"iss\":\"https://identitytoolkit.google.com/\",\"aud\":\"p1\",\"iat\":1700006000,\"exp\":1701215600,"
+                                    "\"user_id\":\"lg1\",\"sign_in_provider\":\"password\"}", NULL);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", forged)) == 400U && !sac_has(&e, "lg1@example.com"));
+  sac_close(&e);
+}
+
+/* The edges of what a legacy token is honoured for: its two weeks and Identity Toolkit's 300 seconds, the second it
+   was issued in against `validSince`, a store that issued none, and the routes beside lookup, update and delete. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_edges(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lg1\",\"email\":\"lg1@example.com\",\"password\":\"password123\"}")));
+  /* Before the store issued one, a token in the right shape with the right epoch is still not honoured
+     (`legacy_tokens_issued`). */
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}") == 200U);
+  const char *epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
+  CHECK(epoch != NULL);
+  const char *early = sa2_make_jwt(&e.arena, "{\"alg\":\"none\"}",
+                                   sa5_fmt(&e, "{\"iss\":\"%s\",\"aud\":\"p1\",\"iat\":1700006000,\"exp\":1701215600,\"user_id\":\"lg1\","
+                                               "\"sign_in_provider\":\"password\",\"fireemu_session_epoch\":\"%s\"}", kSa5LegacyIssuer, epoch), NULL);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)), "INVALID_ID_TOKEN"));
+  const char *tok = sa5_legacy_sign_in(&e, "lg1@example.com");
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", early)) == 200U);
+
+  /* Honoured up to 300 seconds past `exp`, not at them. */
+  sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 299LL, 999999999U);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U && sac_has(&e, "\"localId\":\"lg1\""));
+  sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 300LL, 0U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "INVALID_ID_TOKEN"));
+  /* Issued in the second the clock shows is not early; a second before is. */
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  sa2_at(&e, SA5_LEGACY_T0 - 1LL, 999999999U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "INVALID_ID_TOKEN"));
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  /* Claims of the wrong type are no token: a text `exp` or `iat`, a missing `exp`, a number for the account. */
+  static const char *const kBad[][2] = {{"\"exp\":1701215600", "\"exp\":\"1701215600\""}, {"\"exp\":1701215600", "\"ex\":1701215600"},
+                                        {"\"iat\":1700006000", "\"iat\":\"1700006000\""}, {"\"iat\":1700006000", "\"iat\":1700006000.5"},
+                                        {"\"user_id\":\"lg1\"", "\"user_id\":1"},         {"\"user_id\":\"lg1\"", "\"sub\":\"lg1\""},
+                                        {"\"aud\":\"p1\"", "\"aud\":[\"p1\"]"},           {"\"aud\":\"p1\"", "\"aud\":\"p1x\""},
+                                        {"\"aud\":\"p1\"", "\"aud\":\"p\""}};
+  for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+    const char *bad = sa4_retoken(&e, tok, kBad[i][0], kBad[i][1]);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", bad)), "INVALID_ID_TOKEN"));
+  }
+  /* The account's own password change in the same second keeps the token; one a second later ends it. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg1\",\"password\":\"password456\"}")));
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg1\",\"password\":\"password789\"}")));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "TOKEN_EXPIRED"));
+
+  /* Where only an ID token stands: the secure token exchange knows no legacy token, and neither do the routes that
+     were not observed to honour one. */
+  sa2_at(&e, SA5_LEGACY_T0 + 2LL, 0U);
+  CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"lg1@example.com\",\"password\":\"password789\"}") == 200U);
+  tok = sa2_member(&e, "idToken");
+  CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+  CHECK(sac_req(&e, "POST", "/securetoken.googleapis.com/v1/token", "key=fake-api-key", NULL, sa2_refresh_body(&e, tok)) == 400U);
+  CHECK(!sac_has(&e, "\"id_token\"") && !sac_has(&e, "\"access_token\""));
+  CHECK(sac_client(&e, "signInWithIdp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g1%%22%%7D\",\"requestUri\":\"http://localhost\"}", tok)) != 200U);
+  CHECK(sa5_lookup_lacks(&e, "lg1", "google.com"));
+  sac_close(&e);
+}
+
+typedef enum { LR_LOOKUP, LR_UPDATE, LR_DELETE, LR_COOKIE, LR_CALLABLE } sa5_legacy_route_t;
+typedef enum {
+  LT_ISSUED, LT_OTHER_ACCOUNT, LT_CUT, LT_UNSIGNED_COPY, LT_EXPIRED, LT_EARLY, LT_DELETED, LT_DISABLED, LT_REVOKED,
+  LT_TENANT, LT_RESET, LT_RESTORED, LT_AUDIENCE, LT_NO_EPOCH, LT_ISSUER
+} sa5_legacy_token_t;
+typedef struct {
+  sa5_legacy_route_t route;
+  sa5_legacy_token_t token;
+  bool signing;
+} sa5_legacy_row_t;
+
+static void sa5_legacy_fixture(sac_env_t *e) {
+  CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, "{\"localId\":\"lg-holder\",\"email\":\"h@example.com\",\"password\":\"password123\",\"displayName\":\"Holder\"}")));
+  CHECK(sa5_ok(e, sac_owner_post(e, kSa5Accounts, "{\"localId\":\"lg-victim\",\"email\":\"v@example.com\",\"password\":\"password123\",\"displayName\":\"Victim\"}")));
+}
+
+/* One row of the table: `true` when the request did what the row allows and nothing else. */
+static bool sa5_legacy_row(const sa5_legacy_row_t *row) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  e.svc.profile.id_token_signing_session_rsa = row->signing;
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  sa5_legacy_fixture(&e);
+  if (row->token == LT_RESTORED) CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+  const char *tok = sa5_legacy_sign_in(&e, "h@example.com");
+  bool holder_gone = false;
+  switch (row->token) {
+    case LT_ISSUED:
+    case LT_OTHER_ACCOUNT:
+      break;
+    case LT_CUT: {
+      const char *second = strchr(strchr(tok, '.') + 1, '.');
+      tok = sa5_fmt(&e, "%.*s%s", (int)(second - tok) - 2, tok, second);
+      break;
+    }
+    case LT_UNSIGNED_COPY:
+      tok = sa4_retoken(&e, tok, "lg-holder", "lg-victim");
+      break;
+    case LT_EXPIRED:
+      sa2_at(&e, SA5_LEGACY_T0 + SA5_LEGACY_TTL + 300LL, 0U);
+      break;
+    case LT_EARLY:
+      sa2_at(&e, SA5_LEGACY_T0 - 1LL, 0U);
+      break;
+    case LT_DELETED:
+      CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", "{\"localId\":\"lg-holder\"}")));
+      holder_gone = true;
+      break;
+    case LT_DISABLED:
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg-holder\",\"disableUser\":true}")));
+      break;
+    case LT_REVOKED:
+      sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg-holder\",\"password\":\"password456\"}")));
+      break;
+    case LT_TENANT: {
+      /* The same local ID in a tenant, whose password change answers a legacy token naming the tenant. */
+      sa3_allow_tenants(&e);
+      const char *tenant = sat_create(&e, "{\"displayName\":\"lg-tenant\",\"allowPasswordSignup\":true}");
+      const char *secure = sa3_victim(&e, tenant, "lg-holder", "ht@example.com", NULL);
+      CHECK(sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"password\":\"password456\",\"tenantId\":\"%s\"}", secure, tenant)) == 200U);
+      tok = sa2_member(&e, "idToken");
+      CHECK(sa5_claims_have(&e, tok, kSa5LegacyIssuer) && sa5_claims_have(&e, tok, "\"tenant\":\""));
+      break;
+    }
+    case LT_RESET:
+    case LT_RESTORED:
+      if (row->token == LT_RESET) {
+        CHECK(femu_services_reset_all(&e.svc));
+        sa5_legacy_fixture(&e);
+      } else {
+        CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      }
+      /* The new epoch has issued a legacy token of its own. */
+      CHECK(strlen(sa5_legacy_sign_in(&e, "h@example.com")) > 0U);
+      break;
+    case LT_AUDIENCE:
+      tok = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+      break;
+    case LT_NO_EPOCH:
+      tok = sa4_retoken(&e, tok, "\"fireemu_session_epoch\"", "\"fireemu_session_epoc_\"");
+      break;
+    case LT_ISSUER:
+      tok = sa4_retoken(&e, tok, kSa5LegacyIssuer, "https://identitytoolkit.google.com");
+      break;
+  }
+  bool honoured = row->route == LR_LOOKUP || row->route == LR_UPDATE || row->route == LR_DELETE;
+  bool allowed = honoured && (row->token == LT_ISSUED || row->token == LT_OTHER_ACCOUNT);
+  const char *beside = row->token == LT_OTHER_ACCOUNT ? ",\"localId\":\"lg-victim\"" : "";
+  bool ok = true;
+  uint16_t st = 0U;
+  switch (row->route) {
+    case LR_LOOKUP:
+      st = sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"%s}", tok, beside));
+      ok = allowed ? st == 200U && sac_has(&e, "\"localId\":\"lg-holder\"") && !sac_has(&e, "lg-victim") : st == 400U && !sac_has(&e, "example.com");
+      break;
+    case LR_UPDATE:
+      st = sac_client(&e, "update", sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Changed\"%s}", tok, beside));
+      ok = allowed ? st == 200U && sac_has(&e, "\"localId\":\"lg-holder\"") : st == 400U;
+      break;
+    case LR_DELETE:
+      st = sac_client(&e, "delete", sa5_fmt(&e, "{\"idToken\":\"%s\"%s}", tok, beside));
+      ok = allowed ? st == 200U : st == 400U;
+      break;
+    case LR_COOKIE:
+      st = sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie",
+                          sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"300\"}", tok));
+      ok = st == 400U && !sac_has(&e, "sessionCookie");
+      break;
+    case LR_CALLABLE:
+      ok = !sa4_callable(&e, tok);
+      break;
+  }
+  /* The refusal names what the reference names. */
+  if (ok && honoured && !allowed) {
+    const char *want = row->token == LT_DELETED ? "USER_NOT_FOUND" : row->token == LT_DISABLED ? "USER_DISABLED"
+                     : row->token == LT_REVOKED ? "TOKEN_EXPIRED" : "INVALID_ID_TOKEN";
+    ok = sac_has(&e, sa5_fmt(&e, "\"message\":\"%s\"", want));
+  }
+  /* The state: the other account untouched, the holder changed only by an allowed update or delete. */
+  sa2_at(&e, SA5_LEGACY_T0 + 2LL, 0U);
+  ok = ok && sa5_lookup_has(&e, "lg-victim", "\"displayName\":\"Victim\"");
+  bool holder_changed = allowed && row->route == LR_UPDATE;
+  if (allowed && row->route == LR_DELETE) holder_gone = true;
+  if (holder_gone) ok = ok && sa5_lookup_lacks(&e, "lg-holder", "\"localId\"");
+  else ok = ok && sa5_lookup_has(&e, "lg-holder", holder_changed ? "\"displayName\":\"Changed\"" : "\"displayName\":\"Holder\"");
+  if (!ok) fprintf(stderr, "legacy row route=%d token=%d signing=%d: status %u\n", (int)row->route, (int)row->token, (int)row->signing, (unsigned)st);
+  sac_close(&e);
+  return ok;
+}
+
+/* The rows of verification/pict/auth-legacy-token.tsv (`sh scripts/verify-pict.sh` keeps the file; pict-check: every
+   required case present). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_pict(void) {
+  static const sa5_legacy_row_t kRows[] = {
+    {LR_LOOKUP, LT_ISSUED, false},
+    {LR_UPDATE, LT_ISSUED, false},
+    {LR_DELETE, LT_ISSUED, false},
+    {LR_COOKIE, LT_ISSUED, false},
+    {LR_CALLABLE, LT_ISSUED, false},
+    {LR_LOOKUP, LT_ISSUED, true},
+    {LR_UPDATE, LT_ISSUED, true},
+    {LR_DELETE, LT_ISSUED, true},
+    {LR_COOKIE, LT_ISSUED, true},
+    {LR_CALLABLE, LT_ISSUED, true},
+    {LR_UPDATE, LT_OTHER_ACCOUNT, true},
+    {LR_DELETE, LT_OTHER_ACCOUNT, false},
+    {LR_LOOKUP, LT_TENANT, true},
+    {LR_UPDATE, LT_TENANT, false},
+    {LR_LOOKUP, LT_RESET, false},
+    {LR_UPDATE, LT_RESET, true},
+    {LR_DELETE, LT_RESTORED, true},
+    {LR_DELETE, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_EXPIRED, true},
+    {LR_LOOKUP, LT_REVOKED, false},
+    {LR_CALLABLE, LT_DISABLED, false},
+    {LR_CALLABLE, LT_REVOKED, true},
+    {LR_DELETE, LT_REVOKED, true},
+    {LR_CALLABLE, LT_DELETED, true},
+    {LR_LOOKUP, LT_DISABLED, true},
+    {LR_LOOKUP, LT_OTHER_ACCOUNT, true},
+    {LR_COOKIE, LT_OTHER_ACCOUNT, false},
+    {LR_COOKIE, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_UNSIGNED_COPY, true},
+    {LR_CALLABLE, LT_NO_EPOCH, false},
+    {LR_LOOKUP, LT_EARLY, false},
+    {LR_LOOKUP, LT_CUT, false},
+    {LR_DELETE, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_EARLY, true},
+    {LR_UPDATE, LT_AUDIENCE, false},
+    {LR_CALLABLE, LT_EXPIRED, false},
+    {LR_COOKIE, LT_REVOKED, true},
+    {LR_LOOKUP, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_REVOKED, true},
+    {LR_DELETE, LT_CUT, true},
+    {LR_DELETE, LT_EXPIRED, true},
+    {LR_CALLABLE, LT_RESET, true},
+    {LR_COOKIE, LT_DELETED, false},
+    {LR_UPDATE, LT_ISSUER, false},
+    {LR_UPDATE, LT_DISABLED, true},
+    {LR_LOOKUP, LT_EXPIRED, true},
+    {LR_CALLABLE, LT_EARLY, false},
+    {LR_COOKIE, LT_CUT, true},
+    {LR_COOKIE, LT_RESET, true},
+    {LR_CALLABLE, LT_CUT, false},
+    {LR_LOOKUP, LT_RESTORED, false},
+    {LR_COOKIE, LT_NO_EPOCH, false},
+    {LR_COOKIE, LT_TENANT, true},
+    {LR_DELETE, LT_TENANT, true},
+    {LR_UPDATE, LT_DELETED, false},
+    {LR_CALLABLE, LT_UNSIGNED_COPY, true},
+    {LR_UPDATE, LT_RESTORED, false},
+    {LR_DELETE, LT_ISSUER, false},
+    {LR_CALLABLE, LT_AUDIENCE, false},
+    {LR_UPDATE, LT_CUT, false},
+    {LR_LOOKUP, LT_NO_EPOCH, false},
+    {LR_LOOKUP, LT_ISSUER, false},
+    {LR_CALLABLE, LT_RESTORED, false},
+    {LR_CALLABLE, LT_OTHER_ACCOUNT, true},
+    {LR_CALLABLE, LT_ISSUER, false},
+    {LR_DELETE, LT_RESET, false},
+    {LR_UPDATE, LT_EARLY, false},
+    {LR_DELETE, LT_DELETED, false},
+    {LR_DELETE, LT_EARLY, true},
+    {LR_CALLABLE, LT_TENANT, false},
+    {LR_COOKIE, LT_EXPIRED, true},
+    {LR_DELETE, LT_DISABLED, false},
+    {LR_DELETE, LT_NO_EPOCH, false},
+    {LR_COOKIE, LT_DISABLED, false},
+    {LR_LOOKUP, LT_DELETED, false},
+    {LR_COOKIE, LT_ISSUER, false},
+    {LR_LOOKUP, LT_AUDIENCE, false},
+    {LR_COOKIE, LT_RESTORED, true},
+    {LR_UPDATE, LT_NO_EPOCH, false},
+    {LR_UPDATE, LT_UNSIGNED_COPY, true},
+  };
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_legacy_row(&kRows[i]));
+}
+
+/* The other routes production was observed to honour the legacy token on (`LegacyTokens`, identity_toolkit.rs
+   1462-1471: a verification mail, a sign-up upgrade, phone linking; recording
+   auth-credential/id-token/without-return-secure-token): each answers a secure session, and none takes a legacy token
+   that names another audience. Linking an identity provider refuses it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_routes(void) {
+  static const char kTestNumbers[] = "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550105\":\"123456\"}}}}";
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  sa2_at(&e, SA5_LEGACY_T0, 0U);
+  CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kTestNumbers) == 200U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lr1\",\"email\":\"lr1@example.com\",\"password\":\"password123\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"lr2\"}")));
+  const char *tok = sa5_legacy_sign_in(&e, "lr1@example.com");
+  const char *foreign = sa4_retoken(&e, tok, "\"aud\":\"p1\"", "\"aud\":\"p2\"");
+  /* An account without a credential, named by a legacy token of the same epoch (unsigned, as a custom sign-in's). */
+  const char *bare = sa4_retoken(&e, tok, "\"user_id\":\"lr1\"", "\"user_id\":\"lr2\"");
+
+  /* A verification mail. */
+  CHECK(sa2_refused_with(&e, sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", foreign)), "INVALID_ID_TOKEN"));
+  uint16_t st = sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", tok));
+  CHECK(st == 200U && sac_has(&e, "\"email\":\"lr1@example.com\""));
+
+  /* Phone linking: the number is the account's and the answer a secure session. */
+  const char *session = sa5_phone_session(&e, "+16505550105");
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, foreign)),
+                         "INVALID_ID_TOKEN"));
+  CHECK(sa5_lookup_lacks(&e, "lr1", "phoneNumber"));
+  st = sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"%s\"}", session, tok));
+  CHECK(st == 200U && sac_has(&e, "\"localId\":\"lr1\"") && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"isNewUser\":false"));
+  CHECK(sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"iss\":\"https://securetoken.google.com/p1\""));
+  CHECK(sa5_lookup_has(&e, "lr1", "\"phoneNumber\":\"+16505550105\""));
+
+  /* A sign-up upgrade: the account takes the address and password, and from the next second the legacy token is
+     before its `validSince`. */
+  sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"lr2@example.com\",\"password\":\"password123\"}", foreign)),
+                         "INVALID_ID_TOKEN"));
+  CHECK(sa5_lookup_lacks(&e, "lr2", "lr2@example.com"));
+  st = sac_client(&e, "signUp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"email\":\"lr2@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}", bare));
+  CHECK(st == 200U && sac_has(&e, "\"localId\":\"lr2\"") && sac_has(&e, "\"refreshToken\":\"") && sac_has(&e, "\"email\":\"lr2@example.com\""));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "delete", sa5_fmt(&e, "{\"idToken\":\"%s\"}", bare)), "TOKEN_EXPIRED"));
+  CHECK(sa5_lookup_has(&e, "lr2", "\"email\":\"lr2@example.com\""));
+
+  /* Linking an identity provider takes an ID token only. */
+  st = sac_client(&e, "signInWithIdp", sa5_fmt(&e, "{\"idToken\":\"%s\",\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g1%%22%%7D\",\"requestUri\":\"http://localhost\"}", tok));
+  CHECK(st != 200U);
+  CHECK(sa5_lookup_lacks(&e, "lr1", "google.com"));
+  sac_close(&e);
+}
+
+/* `validDuration` of a session cookie under strict (`create_session_cookie` 12559-12586; recording
+   auth-credential/session-cookie/durations): an int64 decoded with the request, whose refusal is the proto decoder's
+   and comes before the token is read; omitted it is two weeks, and any decoded value, zero included, must lie in
+   300..=1209600. The emulator profile keeps `Number(v) || two weeks`. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_cookie_duration(void) {
+  static const char kCookie[] = "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie";
+  static const struct {
+    const char *value;   /* the JSON of `validDuration` */
+    const char *shown;   /* how the decoder's refusal shows it (JSON-escaped); NULL: decoded */
+    bool in_bounds;
+  } kCases[] = {
+      {"\"300\"", NULL, true},      {"300", NULL, true},          {"\"1209600\"", NULL, true},  {"1209600", NULL, true},
+      {"\"+300\"", NULL, true},     {"299", NULL, false},         {"\"299\"", NULL, false},     {"1209601", NULL, false},
+      {"0", NULL, false},           {"\"0\"", NULL, false},       {"-300", NULL, false},        {"\"-300\"", NULL, false},
+      {"9223372036854775807", NULL, false},
+      {"3600.5", "3600.5", false},  {"\"3600.5\"", "\\\"3600.5\\\"", false},
+      {"\"an hour\"", "\\\"an hour\\\"", false},                  {"\"\"", "\\\"\\\"", false},
+      {"\" 300\"", "\\\" 300\\\"", false},                        {"true", "true", false},
+      {"[300]", "[300]", false},    {"{}", "{}", false},          {"\"9223372036854775808\"", "\\\"9223372036854775808\\\"", false},
+      {"\"0x12c\"", "\\\"0x12c\\\"", false}};
+  for (int profile = 1; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    const char *tok = sa5_account(&e, "sc1", "sc1@example.com");
+    for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+      uint16_t st = sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":%s}", tok, kCases[i].value));
+      if (kCases[i].shown != NULL) {
+        const char *message = sa5_fmt(&e, "Invalid value at 'valid_duration' (TYPE_INT64), %s", kCases[i].shown);
+        CHECK(st == 400U && sac_body_is(&e, sa5_fmt(&e,
+            "{\"error\":{\"code\":400,\"message\":\"%s\",\"errors\":[{\"message\":\"%s\",\"reason\":\"invalid\"}],\"status\":\"INVALID_ARGUMENT\","
+            "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{\"field\":\"valid_duration\","
+            "\"description\":\"%s\"}]}]}}", message, message, message)));
+        /* Before the token: the same answer without one. */
+        st = sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"validDuration\":%s}", kCases[i].value));
+        CHECK(st == 400U && sac_has(&e, "valid_duration"));
+      } else if (kCases[i].in_bounds) {
+        CHECK(st == 200U && sac_has(&e, "\"sessionCookie\":\""));
+      } else {
+        CHECK(sa2_refused_with(&e, st, "INVALID_DURATION"));
+        /* After the token's presence: without one the token is what is missing. */
+        CHECK(sa2_refused_with(&e, sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"validDuration\":%s}", kCases[i].value)), "MISSING_ID_TOKEN"));
+      }
+    }
+    /* Omitted or null: two weeks. */
+    sa2_at(&e, 1700007000LL, 0U);
+    tok = sa5_account(&e, "sc2", "sc2@example.com");
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":null}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1701216600"));
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":\"301\"}", tok)) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), "\"exp\":1700007301"));
+    /* Unsigned, the cookie names the session epoch of the ID token it was made from. */
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), sa5_fmt(&e, "\"fireemu_session_epoch\":\"%s\"", sa4_token_epoch(&e, tok))));
+    sac_close(&e);
+  }
+  /* The emulator profile: zero and text that is no number are two weeks, a fraction is cut. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  sa2_at(&e, 1700007000LL, 0U);
+  const char *tok = sa5_account(&e, "sc1", "sc1@example.com");
+  static const char *const kLenient[][2] = {{"0", "\"exp\":1701216600"}, {"\"an hour\"", "\"exp\":1701216600"}, {"3600.5", "\"exp\":1700010600"}};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(sac_owner_post(&e, kCookie, sa5_fmt(&e, "{\"idToken\":\"%s\",\"validDuration\":%s}", tok, kLenient[i][0])) == 200U);
+    CHECK(sa5_claims_have(&e, sa2_member(&e, "sessionCookie"), kLenient[i][1]));
+  }
+  sac_close(&e);
+}
+
+/* The second-factor routes answer a refusal in the v2 API's shape under strict (`v2_error_shape` 10583-10589 around
+   every MFA handler, 5717-5749), and a TOTP enrollment while the project does not enable TOTP is production's
+   refusal (`mfa_enrollment_start` 13443-13452; recording
+   auth-credential/id-token/without-return-secure-token#mfa-start-with-legacy-token and #mfa-withdraw-with-legacy-token).
+   The session may be a legacy token. The emulator profile keeps the official emulator's answers. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
+  static const char kStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start";
+  static const char kWithdraw[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:withdraw";
+  static const char kSignInStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start";
+  static const char kSignInFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize";
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    const char *secure = sa5_account(&e, "mf1", "mf1@example.com");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"mf1\",\"emailVerified\":true}")));
+    const char *tok = strict ? sa5_legacy_sign_in(&e, "mf1@example.com") : secure;
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U);
+    uint16_t st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
+    if (strict) CHECK(sat_v2_refusal(&e, st, 400U, "OPERATION_NOT_ALLOWED : TOTP based MFA not enabled.", "INVALID_ARGUMENT"));
+    else CHECK(sa2_refused_with(&e, st, "INVALID_ARGUMENT : ((Missing phoneEnrollmentInfo.))"));
+    st = sac_req(&e, "POST", kWithdraw, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"mfaEnrollmentId\":\"nope\"}", tok));
+    if (strict) CHECK(sat_v2_refusal(&e, st, 400U, "MFA_ENROLLMENT_NOT_FOUND", "INVALID_ARGUMENT"));
+    else CHECK(sa2_refused_with(&e, st, "MFA_ENROLLMENT_NOT_FOUND"));
+    /* Every route of the family, and a message that needs escaping stays one JSON string. */
+    static const char *const kPaths[] = {kStart, kWithdraw, kSignInStart, kSignInFinalize};
+    for (size_t i = 0U; i < 4U; i++) {
+      st = sac_req(&e, "POST", kPaths[i], "key=fake-api-key", NULL, "{\"idToken\":\"x\",\"mfaPendingCredential\":\"x\\\"y\",\"mfaEnrollmentId\":\"z\"}");
+      CHECK(st == 400U && sac_has(&e, "\"errors\":[") == !strict && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\"") == strict);
+      femu_json_val_t answer;
+      CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &answer) == FEMU_JSON_OK);
+      st = sac_req(&e, "POST", kPaths[i], "key=fake-api-key", NULL, "{");
+      CHECK(st == 400U && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\"") == strict);
+    }
+    /* A success is not reshaped. */
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa",
+                    "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    st = sac_req(&e, "POST", kStart, "key=fake-api-key", NULL, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tok));
+    CHECK(st == 200U && sac_has(&e, "\"totpSessionInfo\":{"));
+    sac_close(&e);
+  }
+}
+
+/* The project's account wipe starts another session epoch under strict (store.rs `clear` 2223-2249:
+   `lifecycle_epoch = epoch.next()`): a token issued before it is not the token of an account made again under the
+   same local ID, whether an ID token or a legacy token. The project's tenants are other stores and keep theirs. The
+   emulator profile's tokens carry no epoch and are taken as the official emulator takes them. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_wipe_starts_epoch(void) {
+  static const char kWipe[] = "/emulator/v1/projects/p1/accounts";
+  static const char kAccount[] = "{\"localId\":\"wp1\",\"email\":\"wp1@example.com\",\"password\":\"password123\"}";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    sa2_at(&e, SA5_LEGACY_T0, 0U);
+    sa3_allow_tenants(&e);
+    const char *tenant = sat_create(&e, "{\"displayName\":\"wp-tenant\",\"allowPasswordSignup\":true}");
+    const char *tenant_token = sa3_victim(&e, tenant, "wp1", "wpt@example.com", NULL);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+    const char *secure = sa2_member(&e, "idToken");
+    const char *before = strict ? sa4_token_epoch(&e, secure) : NULL;
+    const char *legacy = strict ? sa5_legacy_sign_in(&e, "wp1@example.com") : secure;
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, secure, NULL)) == 200U);
+
+    for (int wipe = 0; wipe < 2; wipe++) {
+      CHECK(sac_req(&e, "DELETE", kWipe, "", NULL, "") == 200U);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+      uint16_t st = sac_client(&e, "lookup", sat_token_body(&e, secure, NULL));
+      if (strict) CHECK(sa2_refused_with(&e, st, "INVALID_ID_TOKEN"));
+      else CHECK(st == 200U);
+      if (strict) {
+        /* The store honours legacy tokens again once it issues one; the earlier one stays refused. */
+        const char *again = sa5_legacy_sign_in(&e, "wp1@example.com");
+        CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, legacy, NULL)), "INVALID_ID_TOKEN"));
+        CHECK(sac_client(&e, "lookup", sat_token_body(&e, again, NULL)) == 200U);
+        CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+        const char *fresh = sa2_member(&e, "idToken");
+        const char *after = sa4_token_epoch(&e, fresh);
+        /* Each wipe is another epoch, never an earlier one. */
+        CHECK(after != NULL && strcmp(after, before) != 0 && strcmp(after, sa4_token_epoch(&e, secure)) != 0);
+        CHECK(sac_client(&e, "lookup", sat_token_body(&e, fresh, NULL)) == 200U);
+        before = after;
+      }
+      /* The tenant's session is the tenant's. */
+      CHECK(sac_client(&e, "lookup", sat_token_body(&e, tenant_token, tenant)) == 200U && sac_has(&e, "wpt@example.com"));
+    }
+    /* A reset after wipes is another epoch still. */
+    if (strict) {
+      CHECK(femu_services_reset_all(&e.svc));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, kAccount)));
+      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "wp1@example.com", NULL)) == 200U);
+      const char *reset_epoch = sa4_token_epoch(&e, sa2_member(&e, "idToken"));
+      CHECK(reset_epoch != NULL && strcmp(reset_epoch, before) != 0 && strcmp(reset_epoch, sa4_token_epoch(&e, secure)) != 0);
+    }
+    sac_close(&e);
+  }
+}
+
+/* A disabled tenant refuses its administrators' lookups too under strict (identity_toolkit.rs 4956-4964,
+   settings#auth-off-admin-lookup), by the tenant's path and by `tenantId` in the body. Other administrative
+   routes, another tenant and the project still answer, and the emulator profile's lookup is not refused. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_disabled_tenant_admin_lookup(void) {
+  static const char kProject[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
+  static const char kLookup[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    sa3_allow_tenants(&e);
+    const char *off = sat_create(&e, "{\"displayName\":\"dt-off\",\"allowPasswordSignup\":true}");
+    const char *on = sat_create(&e, "{\"displayName\":\"dt-on\",\"allowPasswordSignup\":true}");
+    (void)sa3_victim(&e, off, "dt1", "dt1@example.com", NULL);
+    (void)sa3_victim(&e, on, "dt1", "dt1-on@example.com", NULL);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"dt1\",\"email\":\"dt1-p@example.com\",\"password\":\"password123\"}")));
+    const char *by_path = sat_path(&e, kProject, off, "accounts:lookup");
+    const char *by_body = sa5_fmt(&e, "{\"localId\":[\"dt1\"],\"tenantId\":\"%s\"}", off);
+    CHECK(sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1@example.com"));
+    CHECK(sac_owner_post(&e, kLookup, by_body) == 200U && sac_has(&e, "dt1@example.com"));
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", off, ""), "updateMask=disableAuth",
+                    "{\"disableAuth\":true}") == 200U);
+    uint16_t st = sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}");
+    if (strict) CHECK(sa2_refused_with(&e, st, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    else CHECK(st == 200U && sac_has(&e, "dt1@example.com"));
+    st = sac_owner_post(&e, kLookup, by_body);
+    if (strict) CHECK(sa2_refused_with(&e, st, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    else CHECK(st == 200U && sac_has(&e, "dt1@example.com"));
+    /* Without the owner's credential the refusal is the caller's, not the tenant's state. */
+    if (strict) {
+      st = sac_req(&e, "POST", by_path, "", "", "{\"localId\":[\"dt1\"]}");
+      CHECK(st != 200U && !sac_has(&e, "TENANT_DISABLED") && !sac_has(&e, "dt1@example.com"));
+    }
+    /* The administrator still updates the tenant's account; the other tenant and the project answer. */
+    CHECK(sac_owner_post(&e, sat_path(&e, kProject, off, "accounts:update"), "{\"localId\":\"dt1\",\"displayName\":\"kept\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kProject, on, "accounts:lookup"), "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1-on@example.com"));
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "dt1-p@example.com"));
+    /* Enabled again, the lookup answers. */
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", off, ""), "updateMask=disableAuth",
+                    "{\"disableAuth\":false}") == 200U);
+    CHECK(sac_owner_post(&e, by_path, "{\"localId\":[\"dt1\"]}") == 200U && sac_has(&e, "\"displayName\":\"kept\""));
+    sac_close(&e);
+  }
+}
+
+/* A password reset judges the new password as a registration does and by the project's policy (`reset_password`
+   14274-14302: `validate_password_for(Operation::Reset)`), after the code's address is looked up and before the
+   code is spent: the refusal leaves the code usable and the old password in place. Without an enforced policy a
+   seven-character password is taken. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_reset_password_policy(void) {
+  static const char kCodes[] = "/emulator/v1/projects/p1/oobCodes";
+  static const char kShort[] = "PASSWORD_DOES_NOT_MEET_REQUIREMENTS : Missing password requirements: [Password must contain at least 8 characters";
+  for (int enforced = 0; enforced < 2; enforced++) {
+    sac_env_t e;
+    sat_open(&e, SAC_STRICT);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"rp1\",\"email\":\"rp1@example.com\",\"password\":\"password123\"}")));
+    if (enforced != 0) sa2_set_policy(&e, false);
+    CHECK(sac_client(&e, "sendOobCode", "{\"requestType\":\"PASSWORD_RESET\",\"email\":\"rp1@example.com\"}") == 200U);
+    CHECK(sac_owner(&e, "GET", kCodes, "", "") == 200U);
+    /* The one code in the list. */
+    static const char kMark[] = "\"oobCode\":\"";
+    const char *listed = (const char *)sa2_cstr(&e.arena, e.c.body);
+    const char *at = strstr(listed, kMark);
+    CHECK(at != NULL);
+    at += sizeof(kMark) - 1U;
+    const char *code = sa5_fmt(&e, "%.*s", (int)strcspn(at, "\""), at);
+    CHECK(code[0] != '\0');
+    /* Under six characters, a control character and an over-long password are refused whatever the policy. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!x\"}", code)),
+                           "WEAK_PASSWORD : Password should be at least 6 characters"));
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!xy\\u0000z9\"}", code)),
+                           "WEAK_PASSWORD : Password should be at least 6 characters"));
+    uint16_t st = sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!xyz\"}", code));
+    if (enforced != 0) {
+      CHECK(st == 400U && sac_has(&e, kShort));
+      /* Long enough, but without the digit the policy asks for. */
+      st = sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Abc!wxyz\"}", code));
+      CHECK(st == 400U && sac_has(&e, "Password must contain a numeric character"));
+      /* Nothing was changed and the code is still good. */
+      CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "rp1@example.com", NULL)) == 200U);
+      CHECK(sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!wxyz\"}", code)) == 200U);
+      CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPassword", sat_password_body(&e, "rp1@example.com", NULL)), "INVALID_LOGIN_CREDENTIALS"));
+    } else {
+      CHECK(st == 200U);
+    }
+    /* Spent by the reset that held. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "resetPassword", sa5_fmt(&e, "{\"oobCode\":\"%s\",\"newPassword\":\"Ab1!wxyz\"}", code)),
+                           "INVALID_OOB_CODE"));
+    sac_close(&e);
+  }
+}
+
+/* Applying a verification code answers production's SetAccountInfoResponse under strict (`account_update_answer`
+   14462-14487): the account's providers and the redacted password hash with the address, never the stored digest.
+   The emulator profile keeps the official emulator's three members. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_verify_email_answer(void) {
+  static const char kCodes[] = "/emulator/v1/projects/p1/oobCodes";
+  static const char kMark[] = "\"oobCode\":\"";
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    bool strict = profile == (int)SAC_STRICT;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"ve1\",\"email\":\"ve1@example.com\",\"password\":\"password123\","
+                                                      "\"displayName\":\"Vera\"}")));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "ve1@example.com", NULL)) == 200U);
+    const char *tok = sa2_member(&e, "idToken");
+    CHECK(sac_client(&e, "sendOobCode", sa5_fmt(&e, "{\"requestType\":\"VERIFY_EMAIL\",\"idToken\":\"%s\"}", tok)) == 200U);
+    CHECK(sac_owner(&e, "GET", kCodes, "", "") == 200U);
+    const char *at = strstr((const char *)sa2_cstr(&e.arena, e.c.body), kMark);
+    CHECK(at != NULL);
+    at += sizeof(kMark) - 1U;
+    const char *code = sa5_fmt(&e, "%.*s", (int)strcspn(at, "\""), at);
+    CHECK(sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)) == 200U);
+    CHECK(sac_has(&e, "\"localId\":\"ve1\"") && sac_has(&e, "\"email\":\"ve1@example.com\"") && sac_has(&e, "\"emailVerified\":true"));
+    if (strict) {
+      CHECK(sac_has(&e, "\"providerUserInfo\":[{\"providerId\":\"password\"") && sac_has(&e, "\"passwordHash\":\"UkVEQUNURUQ=\""));
+      CHECK(sac_has(&e, "\"displayName\":\"Vera\"") && !sac_has(&e, "\"salt\"") && !sac_has(&e, "idToken"));
+    } else {
+      CHECK(!sac_has(&e, "providerUserInfo") && !sac_has(&e, "passwordHash") && !sac_has(&e, "displayName"));
+    }
+    /* The code is spent. */
+    CHECK(sa2_refused_with(&e, sac_client(&e, "update", sa5_fmt(&e, "{\"oobCode\":\"%s\"}", code)), "INVALID_OOB_CODE"));
+    sac_close(&e);
+  }
+}
+
+/* --- Second factors under production's rules --- */
+
+static const char kSa5MfaEnrollStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start";
+static const char kSa5MfaEnrollFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:finalize";
+static const char kSa5MfaSignInStart[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:start";
+static const char kSa5MfaSignInFinalize[] = "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize";
+static const char kSa5SmsOff[] = "OPERATION_NOT_ALLOWED : SMS based MFA not enabled.";
+
+static uint16_t sa5_v2(sac_env_t *e, const char *path, const char *body) {
+  return sac_req(e, "POST", path, "key=fake-api-key", NULL, body);
+}
+
+/* String member `name` (the first one, at any depth) of the last answer. */
+static const char *sa5_field(sac_env_t *e, const char *name) {
+  char *out = (char *)femu_arena_alloc(&e->arena, 4096U);
+  CHECK(out != NULL);
+  CHECK(m6_json_extract_string_field(sa2_cstr(&e->arena, e->c.body), name, out, 4096U));
+  return out;
+}
+
+/* A version-4 UUID in lower case (store.rs `new_enrollment_id` 5826-5850). */
+static bool sa5_is_uuid4(const char *s) {
+  if (strlen(s) != 36U) return false;
+  for (size_t i = 0U; i < 36U; i++) {
+    bool dash = i == 8U || i == 13U || i == 18U || i == 23U;
+    if (dash ? s[i] != '-' : !((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
+  }
+  return s[14] == '4' && (s[19] == '8' || s[19] == '9' || s[19] == 'a' || s[19] == 'b');
+}
+
+/* `email` signs in to `tenant` (NULL: the project) with the password of `sa5_account`. */
+static uint16_t sa5_sign_in(sac_env_t *e, const char *email, const char *tenant) {
+  return sac_client(e, "signInWithPassword", sat_password_body(e, email, tenant));
+}
+
+/* Production's second factors (store.rs `second_factor_rules_are_production` 4036-4043, the strict profile): a
+   tenant's follow its own MFA configuration, not the project's. A phone factor needs the scope's SMS second factors
+   (`mfa_enrollment_start` 13408-13414; recording atb/tenant/inheritance#phone-enroll-in-tenant, mfa#phone-start-n1),
+   and a tenant's phone sign-in finalize checks them before the session (13666-13672, mfa#sms-finalize-m1-in-n).
+   Enrollment IDs are version-4 UUIDs (`new_enrollment_id` 5826), a user's factor time is kept in microseconds and an
+   administrator's in milliseconds, written as a protobuf Timestamp (`factor_time` 5803, `mfa_info` 13799). The TOTP
+   enrollment answer names `totpAuthInfo` (13575-13581). A sign-in asks for a factor only while the scope's MFA is on,
+   except that a project account with a TOTP factor is still asked (`second_factor_required_for` 4026-4034;
+   mfa#sign-in-n1-with-factor, sign-in-m1-mfa-off), and the pending answer keeps the password sign-in's displayName
+   (identity_toolkit.rs 10800-10812, mfa#second-factor-m1). The emulator profile keeps the official emulator's rules. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
+  static const char kV1[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    e.c.now = femu_i128_from_sec_nanos(1700004000LL, 123456789U);
+    const char *m = sat_create(&e, "{\"displayName\":\"mfa-m\",\"allowPasswordSignup\":true,\"mfaConfig\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],"
+                                   "\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]},"
+                                   "\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}");
+    const char *n = sat_create(&e, "{\"displayName\":\"mfa-n\",\"allowPasswordSignup\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\"}}");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, m, "accounts"),
+                                    "{\"localId\":\"m1\",\"email\":\"m1@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, n, "accounts"),
+                                    "{\"localId\":\"n1\",\"email\":\"n1@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+
+    /* Tenant N has no MFA configuration of its own: no phone factor, whatever the project enables; nothing is kept. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "n1@example.com", n)));
+    const char *n_tok = sa2_member(&e, "idToken");
+    CHECK(sat_v2_refusal(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
+                                                                         "\"+16505550101\"},\"tenantId\":\"%s\"}", n_tok, n)),
+                         400U, kSa5SmsOff, "INVALID_ARGUMENT"));
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:lookup"), "{\"localId\":[\"n1\"]}") == 200U && !sac_has(&e, "mfaInfo"));
+
+    /* Tenant M enables them: the factor's ID is a UUID and its time is in microseconds. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    const char *m_tok = sa2_member(&e, "idToken");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
+                                                                 "\"+16505550100\"},\"tenantId\":\"%s\"}", m_tok, m))));
+    const char *session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                                                                    "\"code\":\"123456\"},\"displayName\":\"Phone\",\"tenantId\":\"%s\"}",
+                                                                    m_tok, session, m))));
+    const char *claims = sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims;
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, m, "accounts:lookup"), "{\"localId\":[\"m1\"]}") == 200U);
+    const char *phone_id = sa5_field(&e, "mfaEnrollmentId");
+    CHECK(sa5_is_uuid4(phone_id) && strstr(claims, sa5_fmt(&e, "\"second_factor_identifier\":\"%s\"", phone_id)) != NULL);
+    CHECK(sac_has(&e, "\"enrolledAt\":\"2023-11-14T23:20:00.123456Z\""));
+
+    /* The pending answer keeps the display name; the phone finalize in tenant N is refused before its session. */
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    CHECK(sac_has(&e, "\"mfaPendingCredential\"") && sac_has(&e, "\"displayName\":\"\"") && !sac_has(&e, "idToken"));
+    const char *pending = sa2_member(&e, "mfaPendingCredential");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInStart, sa5_fmt(&e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\","
+                                                                 "\"phoneSignInInfo\":{},\"tenantId\":\"%s\"}", pending, phone_id, m))));
+    const char *sign_in_session = sa5_field(&e, "sessionInfo");
+    const char *finalize = "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
+                           "\"code\":\"123456\"},\"tenantId\":\"%s\"}";
+    CHECK(sat_v2_refusal(&e, sa5_v2(&e, kSa5MfaSignInFinalize, sa5_fmt(&e, finalize, pending, phone_id, sign_in_session, n)), 400U,
+                         kSa5SmsOff, "INVALID_ARGUMENT"));
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInFinalize, sa5_fmt(&e, finalize, pending, phone_id, sign_in_session, m))));
+    m_tok = sa2_member(&e, "idToken");
+
+    /* A TOTP factor: a UUID, and the answer names its kind. */
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{},\"tenantId\":\"%s\"}", m_tok, m))));
+    const char *secret = sa5_field(&e, "sharedSecretKey");
+    session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize,
+                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"},"
+                                        "\"displayName\":\"Authenticator\",\"tenantId\":\"%s\"}",
+                                    m_tok, session, mf_totp_code(secret, 1700004000LL), m))));
+    CHECK(sac_has(&e, "\"totpAuthInfo\":{}") && sac_has(&e, "\"idToken\""));
+    claims = sa2_jwt(&e.arena, sa2_member(&e, "idToken")).claims;
+    const char *totp_at = strstr(claims, "\"second_factor_identifier\":\"");
+    CHECK(totp_at != NULL);
+    CHECK(sa5_is_uuid4(sa5_fmt(&e, "%.36s", totp_at + strlen("\"second_factor_identifier\":\""))));
+
+    /* An administrator's factor in tenant N: a UUID and milliseconds; N's MFA is off, so the sign-in is not asked
+       for it. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:update"),
+                                    "{\"localId\":\"n1\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550101\",\"displayName\":\"Phone\"}]}}")));
+    CHECK(sac_owner_post(&e, sat_path(&e, kV1, n, "accounts:lookup"), "{\"localId\":[\"n1\"]}") == 200U);
+    CHECK(sa5_is_uuid4(sa5_field(&e, "mfaEnrollmentId")) && sac_has(&e, "\"enrolledAt\":\"2023-11-14T23:20:00.123Z\""));
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "n1@example.com", n)));
+    CHECK(sac_has(&e, "\"idToken\"") && !sac_has(&e, "mfaPendingCredential"));
+    CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "idToken")), n) == 0);
+
+    /* Tenant M switched off: its accounts sign in without a factor, TOTP included. */
+    CHECK(sac_owner(&e, "PATCH", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", m, ""), "updateMask=mfaConfig", "{\"mfaConfig\":{\"state\":\"DISABLED\"}}") == 200U);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
+    CHECK(sac_has(&e, "\"idToken\"") && !sac_has(&e, "mfaPendingCredential"));
+    sac_close(&e);
+  }
+
+  /* The project, MFA off: a phone factor alone is not asked for under strict, a TOTP factor still is; the emulator
+     profile asks for any factor. */
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    bool strict = profile != (int)SAC_EMULATOR;
+    e.c.now = femu_i128_from_sec_nanos(1700004000LL, 123456789U);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"pp\",\"email\":\"pp@example.com\",\"emailVerified\":true,\"password\":\"password123\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"pp\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550102\"}]}}")));
+    CHECK(sa5_lookup_has(&e, "pp", "\"mfaEnrollmentId\""));
+    const char *pp_id = sa5_field(&e, "mfaEnrollmentId");
+    CHECK(sa5_is_uuid4(pp_id) == strict && (strict || strlen(pp_id) == 28U));
+    CHECK(sac_has(&e, strict ? "\"enrolledAt\":\"2023-11-14T23:20:00.123Z\"" : "\"enrolledAt\":\"2023-11-14T23:20:00.123456789Z\""));
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa",
+                    "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    const char *tt_tok = sa5_account(&e, "tt", "tt@example.com");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"tt\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "tt@example.com", NULL)));
+    tt_tok = sa2_member(&e, "idToken");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", tt_tok))));
+    const char *secret = sa5_field(&e, "sharedSecretKey");
+    const char *session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize,
+                            sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}",
+                                    tt_tok, session, mf_totp_code(secret, 1700004000LL)))));
+    CHECK(sac_has(&e, "\"totpAuthInfo\":{}") == strict);
+    CHECK(sa5_lookup_has(&e, "tt", "\"mfaEnrollmentId\""));
+    CHECK(sac_has(&e, strict ? "\"enrolledAt\":\"2023-11-14T23:20:00.123456Z\"" : "\"enrolledAt\":\"2023-11-14T23:20:00.123456789Z\""));
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "pp@example.com", NULL)));
+    CHECK(sac_has(&e, "mfaPendingCredential") == !strict && sac_has(&e, "\"idToken\"") == strict);
+    CHECK(sa5_ok(&e, sa5_sign_in(&e, "tt@example.com", NULL)));
+    CHECK(sac_has(&e, "mfaPendingCredential") && !sac_has(&e, "\"idToken\""));
+    CHECK(sac_has(&e, "\"registered\":true,\"displayName\":\"\"") == strict);
+    sac_close(&e);
+  }
+}
+
+/* --- OIDC provider configurations (Identity Platform Admin v2) --- */
+
+/* `.../v2/projects/p1[/tenants/<t>]/oauthIdpConfigs[/<id>]`. */
+static const char *sa5_idp_path(sac_env_t *e, const char *tenant, const char *id) {
+  return sa5_fmt(e, "/identitytoolkit.googleapis.com/v2/projects/p1%s%s/oauthIdpConfigs%s%s", tenant != NULL ? "/tenants/" : "",
+                 tenant != NULL ? tenant : "", id != NULL ? "/" : "", id != NULL ? id : "");
+}
+
+static const char kSa5Oidc[] = "{\"displayName\":\"atb provider\",\"enabled\":true,\"clientId\":\"atb-client\",\"issuer\":"
+                               "\"https://accounts.google.com\",\"responseType\":{\"idToken\":true}}";
+
+static bool sa5_not_found(sac_env_t *e, uint16_t st) {
+  return sat_v2_refusal(e, st, 404U, "CONFIGURATION_NOT_FOUND", "NOT_FOUND");
+}
+
+/* OIDC provider configurations of the project and of each tenant (`provider_config_management` 7783-7960,
+   `parse_oidc` 8359, `patch_oidc` 8527, `oidc_json` 8692), as production answers them under strict
+   (`management_answer` 3277-3380: the project by number, `responseType` with its true members, a false `enabled`
+   left out, an empty list `{}`, a configuration missing from the addressed scope CONFIGURATION_NOT_FOUND;
+   `strict_oidc_create_refusal` 8040-8110; recording atb/tenant/providers). A tenant's configurations are its own:
+   another tenant and the project neither see nor delete them. Only the owner's credential reaches them. The
+   emulator profile does not serve the route (unchanged). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    const char *a = sat_create(&e, "{\"displayName\":\"prov-a\"}");
+    const char *b = sat_create(&e, "{\"displayName\":\"prov-b\"}");
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, a, NULL), "oauthIdpConfigId=oidc.atb-a", kSa5Oidc)));
+    const char *want = sa5_fmt(&e, "{\"name\":\"projects/123456789012/tenants/%s/oauthIdpConfigs/oidc.atb-a\",\"enabled\":true,"
+                                   "\"clientId\":\"atb-client\",\"issuer\":\"https://accounts.google.com\",\"responseType\":{\"idToken\":true},"
+                                   "\"displayName\":\"atb provider\"}", a);
+    CHECK(sac_body_is(&e, want));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "") == 200U && sac_body_is(&e, want));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, NULL), "", "") == 200U &&
+          sac_body_is(&e, sa5_fmt(&e, "{\"oauthIdpConfigs\":[%s]}", want)));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, b, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, b, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, b, "oidc.atb-a"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.atb-a"), "", "")));
+    /* Without the owner's credential nothing is read, written or deleted. */
+    CHECK(sac_req(&e, "GET", sa5_idp_path(&e, a, NULL), "key=fake-api-key", NULL, "") != 200U && !sac_has(&e, "atb-client"));
+    CHECK(sac_req(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "Bearer not-the-owner", "") != 200U && !sac_has(&e, "atb-client"));
+    CHECK(sac_req(&e, "DELETE", sa5_idp_path(&e, a, "oidc.atb-a"), "key=fake-api-key", NULL, "") != 200U);
+    CHECK(sac_req(&e, "POST", sa5_idp_path(&e, NULL, NULL), "key=fake-api-key&oauthIdpConfigId=oidc.sneak", NULL, kSa5Oidc) != 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "") == 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "DELETE", sa5_idp_path(&e, a, "oidc.atb-a"), "", "")) && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, a, "oidc.atb-a"), "", "")));
+    /* An unknown tenant holds none and gets none. */
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, "nope-1", NULL), "oauthIdpConfigId=oidc.atb-a", kSa5Oidc) != 200U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+
+    /* Production's refusals of a creation; nothing is made. */
+    static const struct {
+      const char *id;
+      const char *body;
+      uint16_t status;
+      const char *message;
+    } kRefusals[] = {
+        {"oidc.", kSa5Oidc, 400U, "INVALID_CONFIG_ID : Oauth_idp_config_id must start with 'oidc.' and can only have alphanumeric characters, hyphens, underscores or periods. The part after 'oidc.' must also start with a lowercase letter, end with an alphanumeric character, and have at least 2 characters."},
+        {"saml.x1", kSa5Oidc, 400U, NULL},
+        {"oidc.a%20b", kSa5Oidc, 400U, NULL},
+        {"oidc.x1", "{\"issuer\":\"https://accounts.google.com\"}", 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"http://accounts.google.com\"}", 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://\"}", 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"idToken\":true,\"code\":true}}", 400U,
+         "INVALID_CONFIG : response_type should have exactly one of 'idToken' and 'code' being true. Setting both types to be true ('{code: true, idToken: true}') is not yet supported."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"code\":true}}", 400U,
+         "INVALID_CONFIG : client_secret cannot be empty for code flow."},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"responseType\":{\"token\":true}}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"enabled\":\"yes\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"displayName\":7}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\\u0000d\",\"issuer\":\"https://a.example\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"displayName\":\"a\\nb\"}", 400U, "INVALID_ARGUMENT"},
+        {"oidc.x1", "[]", 400U, NULL},
+        {NULL, kSa5Oidc, 400U, NULL},
+    };
+    for (size_t i = 0U; i < sizeof(kRefusals) / sizeof(kRefusals[0]); i++) {
+      const char *query = kRefusals[i].id != NULL ? sa5_fmt(&e, "oauthIdpConfigId=%s", kRefusals[i].id) : "";
+      uint16_t st = sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), query, kRefusals[i].body);
+      if (kRefusals[i].message != NULL && strlen(kRefusals[i].message) > 160U) {
+        /* Longer than `sat_v2_refusal`'s buffer. */
+        CHECK(st == kRefusals[i].status && sac_body_is(&e, sa5_fmt(&e, "{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":"
+                                                                         "\"INVALID_ARGUMENT\"}}", kRefusals[i].message)));
+      } else if (kRefusals[i].message != NULL) {
+        CHECK(sat_v2_refusal(&e, st, kRefusals[i].status, kRefusals[i].message, "INVALID_ARGUMENT"));
+      } else {
+        CHECK(st == kRefusals[i].status && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\""));
+      }
+    }
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    /* A long member is bounded. */
+    size_t big = 9000U;
+    char *long_id = (char *)femu_arena_alloc(&e.arena, big + 1U);
+    CHECK(long_id != NULL);
+    memset(long_id, 'c', big);
+    long_id[big] = '\0';
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.big",
+                    sa5_fmt(&e, "{\"clientId\":\"%s\",\"issuer\":\"https://a.example\"}", long_id)) == 400U);
+
+    /* The project's own: a code-flow configuration keeps its secret; the list pages in creation order. */
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.zz",
+                               "{\"clientId\":\"c1\",\"issuer\":\"https://a.example\",\"clientSecret\":\"s1\",\"responseType\":{\"code\":true}}")));
+    CHECK(sac_body_is(&e, "{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.zz\",\"clientId\":\"c1\",\"issuer\":\"https://a.example\","
+                          "\"responseType\":{\"code\":true},\"clientSecret\":\"s1\"}"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.aa", kSa5Oidc)));
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.mm", kSa5Oidc)));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.mm", kSa5Oidc), 409U,
+                         "CONFIGURATION_EXISTS : The OAuthIdpConfig already exists with config_id: oidc.mm", "ALREADY_EXISTS"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U);
+    const char *page = sa2_cstr(&e.arena, e.c.body);
+    CHECK(strstr(page, "oidc.zz") != NULL && strstr(page, "oidc.aa") != NULL && strstr(page, "oidc.mm") == NULL &&
+          strstr(page, "oidc.zz") < strstr(page, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.aa\""));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2&pageToken=oidc.aa", "") == 200U);
+    CHECK(sac_has(&e, "oidc.mm") && !sac_has(&e, "oidc.zz") && !sac_has(&e, "nextPageToken"));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.none", "") == 400U);
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=0", "") == 200U && sac_has(&e, "oidc.zz") &&
+          !sac_has(&e, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.zz\""));
+    /* An update by mask: a false `enabled` is left out; an unknown path, or a type a response cannot have, changes
+       nothing. */
+    CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=displayName,enabled",
+                               "{\"displayName\":\"renamed\",\"enabled\":false}")));
+    CHECK(sac_has(&e, "\"displayName\":\"renamed\"") && !sac_has(&e, "\"enabled\""));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=clientSecretX", "{}"), 400U,
+                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=responseType.code",
+                                       "{\"responseType\":{\"code\":true}}"),
+                         400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=responseType.idToken,responseType.code,clientSecret",
+                               "{\"responseType\":{\"idToken\":false,\"code\":true},\"clientSecret\":\"s2\"}")));
+    CHECK(sac_has(&e, "\"responseType\":{\"code\":true}") && sac_has(&e, "\"clientSecret\":\"s2\""));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.none"), "updateMask=displayName", "{\"displayName\":\"x\"}")));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.aa"), "", "") == 200U && sac_has(&e, "\"displayName\":\"renamed\"") &&
+          sac_has(&e, "\"clientSecret\":\"s2\""));
+    sac_close(&e);
+  }
+  /* The emulator profile does not serve them: the service leaves the request to the server's fallback, or refuses
+     it. */
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  static const char *const kMethods[] = {"POST", "GET"};
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr(kMethods[i]);
+    req.path_raw = femu_slice_from_cstr(sa5_idp_path(&e, NULL, NULL));
+    req.query_raw = femu_slice_from_cstr("oauthIdpConfigId=oidc.atb-a");
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    req.header_count = 1U;
+    req.body = femu_slice_from_cstr(kSa5Oidc);
+    uint16_t st = 500U;
+    const char *rsn = NULL, *ct = NULL;
+    bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct,
+                                                 e.c.xh, &e.c.xhc, &e.c.body);
+    CHECK(!answered || st != 200U);
+  }
+  sac_close(&e);
+}
+
+/* --- Another project served by the daemon (a session of the control API) --- */
+
+/* A registry with the session of `demo-other` and its key `other-key`. */
+static femu_session_registry_t *sa5_other_session(void) {
+  femu_session_registry_t *reg = femu_sessions_create("p1", false);
+  CHECK(reg != NULL);
+  static const femu_slice_t kKeys[1] = {{(const uint8_t *)"other-key", 9U}};
+  static const bool kIsString[1] = {true};
+  femu_session_request_t rq;
+  memset(&rq, 0, sizeof(rq));
+  rq.has_project = true;
+  rq.project = femu_slice_from_cstr("demo-other");
+  rq.api_keys = kKeys;
+  rq.api_key_is_string = kIsString;
+  rq.api_key_count = 1U;
+  CHECK(femu_sessions_add(reg, &rq, NULL, 0U) == 200U);
+  return reg;
+}
+
+/* An API key a session declared selects that session's project, whose accounts are its own (identity_toolkit.rs
+   `request_project` 3388-3411, `api_key_project` 3477-3501; R18 auth-fs-cross `foreignToken`): its sign-up is an
+   account of that project with a token for it, which the daemon's project neither lists nor accepts, and the path
+   of either project reaches only its own accounts. A key no session declared is refused where the configuration
+   declares keys, and stays refused once its session is gone; it never writes to the daemon's project. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project(void) {
+  static const char kOtherLookup[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:lookup";
+  static const char kOtherDelete[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:delete";
+  static const femu_slice_t kDeclared[1] = {{(const uint8_t *)"fake-api-key", 12U}};
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    e.svc.profile.auth_api_keys = kDeclared;
+    e.svc.profile.auth_api_key_count = 1U;
+    femu_session_registry_t *reg = sa5_other_session();
+    /* Before the server hands the registry over, the session's key is unknown. */
+    const char *sign_up = "{\"email\":\"far@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}";
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U &&
+          sac_has(&e, "API_KEY_INVALID"));
+    e.svc.profile.auth_sessions = reg;
+    CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up)));
+    const char *tok = sa2_member(&e, "idToken");
+    const char *uid = sa2_member(&e, "localId");
+    const char *claims = sa2_jwt(&e.arena, tok).claims;
+    CHECK(strstr(claims, "\"aud\":\"demo-other\"") != NULL && strstr(claims, "securetoken.google.com/demo-other\"") != NULL);
+    /* The session's own: its key and its path find the account; the daemon's project does not. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=other-key", NULL, sat_token_body(&e, tok, NULL)) == 200U &&
+          sac_has(&e, uid));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far@example.com\"]}") == 200U && sac_has(&e, uid));
+    CHECK(sac_owner_post(&e, kSa5Lookup, "{\"email\":[\"far@example.com\"]}") == 200U && !sac_has(&e, uid));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 400U && !sac_has(&e, uid));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "far@example.com", NULL)) == 400U);
+    /* The daemon's accounts are not the session's either. */
+    const char *home = sa5_account(&e, "home1", "home1@example.com");
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=other-key", NULL, sat_token_body(&e, home, NULL)) == 400U &&
+          !sac_has(&e, "home1"));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"localId\":[\"home1\"]}") == 200U && !sac_has(&e, "home1"));
+    CHECK(sac_owner_post(&e, kOtherDelete, "{\"localId\":\"home1\"}") != 200U || !sac_has(&e, "home1"));
+    CHECK(sa5_lookup_has(&e, "home1", "home1@example.com"));
+    /* A key nobody declared writes nowhere. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=nobody-key", NULL,
+                  "{\"email\":\"stray@example.com\",\"password\":\"password123\"}") == 400U && sac_has(&e, "API_KEY_INVALID"));
+    CHECK(sac_owner_post(&e, kSa5Lookup, "{\"email\":[\"stray@example.com\"]}") == 200U && !sac_has(&e, "stray"));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"stray@example.com\"]}") == 200U && !sac_has(&e, "stray"));
+    /* The session's account is deleted on its own path, and reads back as gone. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kOtherDelete, sa5_fmt(&e, "{\"localId\":\"%s\"}", uid))));
+    CHECK(sac_owner_post(&e, kOtherLookup, sa5_fmt(&e, "{\"localId\":[\"%s\"]}", uid)) == 200U && !sac_has(&e, uid));
+    CHECK(sa5_lookup_has(&e, "home1", "home1@example.com"));
+    /* Its session gone, the key is refused again. */
+    CHECK(femu_sessions_remove(reg, femu_slice_from_cstr("demo-other")) == 200U);
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U &&
+          sac_has(&e, "API_KEY_INVALID"));
+    e.svc.profile.auth_sessions = NULL;
+    femu_sessions_destroy(reg);
+    sac_close(&e);
+  }
+}
+
+/* --- The import-hash table of the third unit (verification/pict/auth-import-hash.tsv) --- */
+
+typedef enum { IA_none, IA_MD5, IA_SHA256, IA_HMAC_SHA256, IA_PBKDF2_SHA256, IA_SCRYPT, IA_STANDARD_SCRYPT, IA_BCRYPT, IA_ARGON2, IA_unknown } sa5_ih_alg_t;
+typedef enum { IP_VALID, IP_MISSING, IP_OVER_BOUND, IP_WRONG_TYPE } sa5_ih_params_t;
+typedef enum { IH_BASE64, IH_BASE64URL, IH_NOT_BASE64, IH_EMPTY, IH_FAKE_HASH } sa5_ih_hash_t;
+typedef enum { IS_NONE, IS_BASE64, IS_NOT_BASE64 } sa5_ih_salt_t;
+typedef enum { IR_HASH_ONLY, IR_RAW_PASSWORD, IR_NONE } sa5_ih_row_t;
+
+typedef struct {
+  sac_profile_t profile;
+  sa5_ih_alg_t alg;
+  sa5_ih_params_t params;
+  sa5_ih_hash_t hash;
+  sa5_ih_salt_t salt;
+  sa5_ih_row_t row;
+  bool right;
+} sa5_ih_case_t;
+
+/* Per algorithm: the vector of `kSa3Vectors` (a hash of `password123`), and how each kind of bad parameter is
+   written (`options` with the member replaced) with the refusal production gives it (test_strict_auth_3
+   `import_hash_options`, identity_toolkit.rs `spec_from_options`). `missing_ok`: without the parameter the request
+   is still accepted (MD5 and SHA rounds default to 0). */
+static const struct {
+  const char *vector;
+  const char *missing, *over_bound, *wrong_type; /* the options for each bad parameter */
+  const char *refusal;
+  bool missing_ok;
+} kSa5Ih[] = {
+    [IA_none] = {NULL, NULL, NULL, NULL, NULL, false},
+    [IA_MD5] = {"MD5-r1", "\"hashAlgorithm\":\"MD5\"", "\"hashAlgorithm\":\"MD5\",\"rounds\":8193", "\"hashAlgorithm\":\"MD5\",\"rounds\":\"1\"",
+                "INVALID_HASH_ROUNDS", true},
+    [IA_SHA256] = {"SHA256-r1", "\"hashAlgorithm\":\"SHA256\"", "\"hashAlgorithm\":\"SHA256\",\"rounds\":8193",
+                   "\"hashAlgorithm\":\"SHA256\",\"rounds\":\"1\"", "INVALID_HASH_ROUNDS", true},
+    [IA_HMAC_SHA256] = {"HMAC_SHA256-default", "\"hashAlgorithm\":\"HMAC_SHA256\"", "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":\"!!\"",
+                        "\"hashAlgorithm\":\"HMAC_SHA256\",\"signerKey\":7", "EMPTY_HASH_KEY", false},
+    [IA_PBKDF2_SHA256] = {"PBKDF2_SHA256", "\"hashAlgorithm\":\"PBKDF2_SHA256\"", "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":120001",
+                          "\"hashAlgorithm\":\"PBKDF2_SHA256\",\"rounds\":\"1000\"", "INVALID_HASH_ROUNDS", false},
+    [IA_SCRYPT] = {"SCRYPT", "\"hashAlgorithm\":\"SCRYPT\",\"memoryCost\":14", "\"hashAlgorithm\":\"SCRYPT\",\"rounds\":9,\"memoryCost\":14",
+                   "\"hashAlgorithm\":\"SCRYPT\",\"rounds\":\"8\",\"memoryCost\":14", "INVALID_HASH_ROUNDS", false},
+    [IA_STANDARD_SCRYPT] = {"STANDARD_SCRYPT", "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1",
+                            "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":65536,\"blockSize\":8,\"parallelization\":1,\"dkLen\":64",
+                            "\"hashAlgorithm\":\"STANDARD_SCRYPT\",\"cpuMemCost\":1024,\"blockSize\":8,\"parallelization\":1,\"dkLen\":\"64\"",
+                            "INVALID_HASH_PARAMETER", false},
+    [IA_BCRYPT] = {"BCRYPT", NULL, NULL, NULL, NULL, false},
+    [IA_ARGON2] = {"ARGON2-ARGON2_ID", "\"hashAlgorithm\":\"ARGON2\"",
+                   "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"iterations\":2,"
+                   "\"memoryCostKib\":32769,\"parallelism\":1}",
+                   "\"hashAlgorithm\":\"ARGON2\",\"argon2Parameters\":{\"hashLengthBytes\":32,\"hashType\":\"ARGON2_ID\",\"iterations\":2,"
+                   "\"memoryCostKib\":\"1024\",\"parallelism\":1}",
+                   "INVALID_ARGON2_MEMORY_COST", false},
+    [IA_unknown] = {NULL, NULL, NULL, NULL, NULL, false},
+};
+
+/* The member `name` ("passwordHash", "salt") of a vector's user members, or NULL. */
+static const char *sa5_ih_member(sac_env_t *e, const char *user, const char *name) {
+  const char *at = strstr(user, sa5_fmt(e, "\"%s\":\"", name));
+  if (at == NULL) return NULL;
+  at += strlen(name) + 4U;
+  return sa5_fmt(e, "%.*s", (int)strcspn(at, "\""), at);
+}
+
+/* One row: the import is judged as production judges its options, an account imported from a bad row never signs
+   in with a wrong password, a genuine vector signs in with the right one, nothing answers 5xx but production's
+   backend error, and a refused request leaves no account. Under the emulator profile only the invariants hold. */
+static bool sa5_ih_row(size_t index, const sa5_ih_case_t *c) {
+  sac_env_t e;
+  sat_open(&e, c->profile);
+  bool strict = c->profile != SAC_EMULATOR;
+  size_t vector = SIZE_MAX;
+  for (size_t i = 0U; kSa5Ih[c->alg].vector != NULL && i < sizeof(kSa3Vectors) / sizeof(kSa3Vectors[0]); i++) {
+    if (strcmp(kSa3Vectors[i].name, kSa5Ih[c->alg].vector) == 0) vector = i;
+  }
+  CHECK(kSa5Ih[c->alg].vector == NULL || vector != SIZE_MAX);
+  /* A known algorithm without its own vector borrows MD5's bytes. */
+  const char *user = kSa3Vectors[vector != SIZE_MAX ? vector : 0U].user;
+  const char *options = "";
+  if (c->alg == IA_unknown) options = "\"hashAlgorithm\":\"NOT_A_HASH\"";
+  if (vector != SIZE_MAX) {
+    options = kSa3Vectors[vector].options;
+    if (c->params == IP_MISSING) options = kSa5Ih[c->alg].missing;
+    if (c->params == IP_OVER_BOUND) options = kSa5Ih[c->alg].over_bound;
+    if (c->params == IP_WRONG_TYPE) options = kSa5Ih[c->alg].wrong_type;
+  }
+  const char *hash = sa5_ih_member(&e, user, "passwordHash");
+  const char *salt = sa5_ih_member(&e, user, "salt");
+  if (c->alg == IA_none || c->alg == IA_unknown) hash = "aGFzaA==";
+  char *h = (char *)sa5_fmt(&e, "%s", hash);
+  if (c->hash == IH_BASE64URL) {
+    for (char *p = h; *p != '\0'; p++) *p = *p == '+' ? '-' : *p == '/' ? '_' : *p;
+  }
+  if (c->hash == IH_NOT_BASE64) h = (char *)"!!not-base64!!";
+  if (c->hash == IH_EMPTY) h = (char *)"";
+  if (c->hash == IH_FAKE_HASH) h = (char *)"fakeHash:salt=c2FsdA==:password=password123";
+  const char *members = "";
+  if (c->row != IR_NONE) members = sa5_fmt(&e, "\"passwordHash\":\"%s\"", h);
+  if (c->row == IR_RAW_PASSWORD) members = sa5_fmt(&e, "%s%s\"rawPassword\":\"password123\"", members, members[0] != '\0' ? "," : "");
+  if (c->salt == IS_BASE64) {
+    members = sa5_fmt(&e, "%s%s\"salt\":\"%s\"", members, members[0] != '\0' ? "," : "", salt != NULL ? salt : "c2FsdA==");
+  } else if (c->salt == IS_NOT_BASE64) {
+    members = sa5_fmt(&e, "%s%s\"salt\":\"!!\"", members, members[0] != '\0' ? "," : "");
+  }
+  char uid[32];
+  snprintf(uid, sizeof(uid), "ih-%zu", index);
+  uint16_t st = sa3_import(&e, kSa3BatchCreate, options, uid, members);
+  bool ok = st == 200U || st == 400U || sa3_backend_error(&e, st);
+  bool imported = st == 200U && sac_body_is(&e, kSa3Imported);
+  bool bad_params = c->params != IP_VALID && kSa5Ih[c->alg].refusal != NULL && !(c->params == IP_MISSING && kSa5Ih[c->alg].missing_ok);
+  /* Bytes that are not base64 fail the request's decoding before its options are read (production's proto
+     decoding: `Base64 decoding failed`). */
+  bool undecodable = (c->row != IR_NONE && c->hash == IH_NOT_BASE64) || c->salt == IS_NOT_BASE64;
+  if (strict && undecodable) ok = ok && st == 400U && sac_has(&e, "Base64 decoding failed");
+  if (strict && !undecodable && c->hash != IH_BASE64URL && bad_params) ok = ok && sa2_refused_with(&e, st, kSa5Ih[c->alg].refusal);
+  if (strict && !undecodable && c->hash != IH_BASE64URL && c->alg == IA_unknown) ok = ok && sa2_refused_with(&e, st, "INVALID_HASH_ALGORITHM");
+  char body[96];
+  snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
+  bool exists = sac_owner_post(&e, kSa3Lookup, body) == 200U && sac_has(&e, uid);
+  if (!imported && st != 200U) ok = ok && !exists;
+  /* A wrong password never signs in. */
+  if (exists) ok = ok && sa3_sign_in(&e, uid, "password124", NULL) != 200U;
+  /* A genuine vector signs in with the right password. */
+  bool genuine = vector != SIZE_MAX && c->params == IP_VALID && c->hash == IH_BASE64 && c->row == IR_HASH_ONLY &&
+                 (c->alg == IA_BCRYPT ? c->salt == IS_NONE : c->salt == IS_BASE64);
+  if (strict && genuine) ok = ok && imported && sa3_sign_in(&e, uid, "password123", NULL) == 200U;
+  if (exists && c->right && !genuine) (void)sa3_sign_in(&e, uid, "password123", NULL);
+  if (!ok) {
+    fprintf(stderr, "import-hash row %zu (alg %d params %d hash %d salt %d row %d): %u %.*s\n", index, (int)c->alg, (int)c->params,
+            (int)c->hash, (int)c->salt, (int)c->row, (unsigned)st, (int)e.c.body.len, (const char *)e.c.body.ptr);
+  }
+  sac_close(&e);
+  return ok;
+}
+
+/* Every row of verification/pict/auth-import-hash.tsv (the third unit's model; `sh scripts/verify-pict.sh` keeps the
+   file, pict-check: 53 rows, 324 pairs, the 10 required cases), run as written. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_import_hash_pict(void) {
+  static const sa5_ih_case_t kRows[] = {
+    {SAC_STRICT, IA_SCRYPT, IP_VALID, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_STANDARD_SCRYPT, IP_OVER_BOUND, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_none, IP_VALID, IH_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_SHA256, IP_VALID, IH_NOT_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_MD5, IP_VALID, IH_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_MISSING, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_PBKDF2_SHA256, IP_VALID, IH_FAKE_HASH, IS_NONE, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_SCRYPT, IP_VALID, IH_BASE64, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_ARGON2, IP_VALID, IH_BASE64URL, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_SCRYPT, IP_WRONG_TYPE, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_WRONG_TYPE, IH_BASE64, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_SHA256, IP_OVER_BOUND, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_MISSING, IH_BASE64URL, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_BCRYPT, IP_VALID, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_WRONG_TYPE, IH_BASE64, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_MD5, IP_WRONG_TYPE, IH_FAKE_HASH, IS_NOT_BASE64, IR_HASH_ONLY, true},
+    {SAC_EMULATOR, IA_HMAC_SHA256, IP_OVER_BOUND, IH_NOT_BASE64, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_none, IP_VALID, IH_EMPTY, IS_BASE64, IR_NONE, true},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_MISSING, IH_EMPTY, IS_NONE, IR_NONE, true},
+    {SAC_EMULATOR, IA_none, IP_VALID, IH_FAKE_HASH, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_SCRYPT, IP_WRONG_TYPE, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_none, IP_VALID, IH_NOT_BASE64, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_SHA256, IP_OVER_BOUND, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_MISSING, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_PBKDF2_SHA256, IP_OVER_BOUND, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_MD5, IP_OVER_BOUND, IH_EMPTY, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_BASE64URL, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_VALID, IH_BASE64URL, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_WRONG_TYPE, IH_NOT_BASE64, IS_NONE, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_BCRYPT, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, false},
+    {SAC_EMULATOR, IA_MD5, IP_MISSING, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_WRONG_TYPE, IH_EMPTY, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_BCRYPT, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_STRICT, IA_unknown, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_OVER_BOUND, IH_FAKE_HASH, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_ARGON2, IP_OVER_BOUND, IH_EMPTY, IS_NONE, IR_NONE, true},
+    {SAC_EMULATOR, IA_PBKDF2_SHA256, IP_WRONG_TYPE, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_FAKE_HASH, IS_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_STANDARD_SCRYPT, IP_OVER_BOUND, IH_EMPTY, IS_NONE, IR_NONE, false},
+    {SAC_STRICT, IA_SCRYPT, IP_OVER_BOUND, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_MD5, IP_MISSING, IH_NOT_BASE64, IS_NOT_BASE64, IR_HASH_ONLY, true},
+    {SAC_STRICT, IA_SCRYPT, IP_MISSING, IH_FAKE_HASH, IS_NOT_BASE64, IR_HASH_ONLY, false},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_BASE64, IS_NONE, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_unknown, IP_VALID, IH_NOT_BASE64, IS_NOT_BASE64, IR_RAW_PASSWORD, false},
+    {SAC_EMULATOR, IA_SHA256, IP_WRONG_TYPE, IH_FAKE_HASH, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_SHA256, IP_MISSING, IH_BASE64, IS_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_EMULATOR, IA_ARGON2, IP_VALID, IH_FAKE_HASH, IS_NOT_BASE64, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_unknown, IP_VALID, IH_BASE64URL, IS_NONE, IR_RAW_PASSWORD, true},
+    {SAC_STRICT, IA_HMAC_SHA256, IP_MISSING, IH_EMPTY, IS_BASE64, IR_NONE, true},
+    {SAC_EMULATOR, IA_MD5, IP_VALID, IH_EMPTY, IS_NOT_BASE64, IR_NONE, true},
+    {SAC_STRICT, IA_none, IP_VALID, IH_BASE64URL, IS_BASE64, IR_RAW_PASSWORD, false},
+  };
+  CHECK(sizeof(kRows) / sizeof(kRows[0]) == 53U);
+  for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_ih_row(i, &kRows[i]));
+}
+
+/* `{"expression":[<count> times {}]}`. */
+static const char *sa5_query_expressions(sac_env_t *e, size_t count) {
+  size_t cap = 32U + count * 3U;
+  char *body = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(body != NULL);
+  size_t n = (size_t)snprintf(body, cap, "{\"expression\":[");
+  for (size_t i = 0U; i < count; i++) n += (size_t)snprintf(body + n, cap - n, "%s{}", i > 0U ? "," : "");
+  snprintf(body + n, cap - n, "]}");
+  return body;
+}
+
+/* The edges of the strict query (`parse_admin_query_expressions`, `production_admin_query_page`): 128 expressions
+   and a 4096-byte selector are the most taken; every member of an item is judged, the last one too; a one-character
+   selector selects; the offset is an integer up to INT64_MAX, signed, of digits only; a page that ends exactly at the
+   last account, one that starts at it and one past it; two accounts are sorted; accounts created in the same
+   millisecond tie (ID order both ways) and a millisecond apart do not; an account with a one-character name is after
+   one without a name. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_query_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  sa2_at(&e, 1700004000LL, 5000000U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q2\",\"email\":\"q-two@example.com\",\"displayName\":\"A\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q1\",\"email\":\"q-one@example.com\"}")));
+  /* Two accounts. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_ID\",\"order\":\"DESC\"}"), "q2,q1"));
+  CHECK(sac_has(&e, "\"userInfo\":[{") && sac_has(&e, "},{\"localId\":\"q1\""));
+  /* A one-character name is a name, after none. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"DESC\"}"), "q2,q1"));
+  /* The same millisecond: a tie, in ID order both ways. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q1,q2"));
+  /* One millisecond later. */
+  sa2_at(&e, 1700004000LL, 6000000U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q0\",\"email\":\"q-zero@example.com\",\"displayName\":\"Z\"}")));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2,q0"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q0,q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\"}"), "q1,q2,q0"));
+  /* The page's edges over three accounts. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"2\",\"offset\":\"1\"}"), "q1,q2"));
+  CHECK(sac_has(&e, "{\"recordsCount\":\"2\","));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"3\"}"), "q0,q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"2\"}"), "q2"));
+  CHECK(sa5_query(&e, "{\"offset\":\"3\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_query(&e, "{\"offset\":\"9223372036854775807\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_query(&e, "{\"offset\":\"922337203685477580\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"+1\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"-0\"}"), "q0,q1,q2"));
+  static const char *const kBadOffsets[] = {"9223372036854775808", "1/", "1:", "/", ":", "", "-", "+", " 1", "1 "};
+  for (size_t i = 0U; i < sizeof(kBadOffsets) / sizeof(kBadOffsets[0]); i++) {
+    CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_fmt(&e, "{\"offset\":\"%s\"}", kBadOffsets[i])), "INVALID_ARGUMENT : invalid offset"));
+  }
+  /* Expressions: 128 taken, 129 not. */
+  CHECK(sa5_order(&e, sa5_query(&e, sa5_query_expressions(&e, 128U)), "q0,q1,q2"));
+  CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_query_expressions(&e, 129U)), "INVALID_ARGUMENT : invalid expression array"));
+  /* A selector of 4096 bytes is judged (and matches nobody); 4097 is refused. */
+  char *selector = (char *)femu_arena_alloc(&e.arena, 4098U);
+  CHECK(selector != NULL);
+  memset(selector, 'u', 4097U);
+  selector[4097] = '\0';
+  CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_fmt(&e, "{\"expression\":[{\"userId\":\"%s\"}]}", selector)),
+                         "INVALID_ARGUMENT : invalid expression selector"));
+  selector[4096] = '\0';
+  CHECK(sa5_query(&e, sa5_fmt(&e, "{\"expression\":[{\"userId\":\"%s\"}]}", selector)) == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  /* The last member of an item is judged as the first. */
+  CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q1\",\"uid\":\"q2\"}]}"), "INVALID_ARGUMENT : unknown expression field"));
+  CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q1\",\"email\":7}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+  /* A one-character selector selects. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q\",\"email\":\"q@example.com\"}")));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q\"}]}"), "q"));
+  CHECK(sac_has(&e, "{\"recordsCount\":\"1\","));
+  sac_close(&e);
+}
+
+/* --- Default identity provider configurations (Identity Platform Admin v2) --- */
+
+/* `.../admin/v2/projects/p1[/tenants/<t>]/defaultSupportedIdpConfigs[/<id>]`. */
+static const char *sa5_didp_path(sac_env_t *e, const char *tenant, const char *id) {
+  return sa5_fmt(e, "/identitytoolkit.googleapis.com/admin/v2/projects/p1%s%s/defaultSupportedIdpConfigs%s%s", tenant != NULL ? "/tenants/" : "",
+                 tenant != NULL ? tenant : "", id != NULL ? "/" : "", id != NULL ? id : "");
+}
+
+/* `defaultSupportedIdpConfigs` of the project and of each tenant (`default_idp_config_management` 8107-8170,
+   `patch_default_idp`, `default_idp_json`, `supported_idps` 4175) as production answered them (AUTH-FEDERATION
+   record-oidc `provider-config/default-supported`): the list of the IdPs one may name; an empty list `{}`; the project
+   by number; a false `enabled` left out; a deleted one CONFIGURATION_NOT_FOUND. The `admin/` prefix of the Admin
+   SDK's paths reaches the OIDC collection too. A tenant's are its own; only the owner's credential reaches them; bad
+   IDs, members of the wrong type, control characters and unknown mask paths are refused and write nothing. The
+   emulator profile does not serve the routes. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
+  static const char kWant[] = "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"clientId\":\"fireemu-client\","
+                              "\"clientSecret\":\"fireemu-secret\"}";
+  static const char kBody[] = "{\"enabled\":false,\"clientId\":\"fireemu-client\",\"clientSecret\":\"fireemu-secret\"}";
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)profile);
+    CHECK(sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/admin/v2/defaultSupportedIdps", "", "") == 200U &&
+          sac_body_is(&e, "{\"defaultSupportedIdps\":[{\"idpId\":\"apple.com\"},{\"idpId\":\"facebook.com\"},{\"idpId\":\"gc.apple.com\"},"
+                          "{\"idpId\":\"github.com\"},{\"idpId\":\"google.com\"},{\"idpId\":\"linkedin.com\"},{\"idpId\":\"microsoft.com\"},"
+                          "{\"idpId\":\"playgames.google.com\"},{\"idpId\":\"twitter.com\"},{\"idpId\":\"yahoo.com\"}]}"));
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody) == 200U && sac_body_is(&e, kWant));
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_body_is(&e, kWant));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody), 409U, "ALREADY_EXISTS", "ALREADY_EXISTS"));
+    CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "facebook.com"), "updateMask=enabled", "{\"enabled\":true}") == 200U &&
+          sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"enabled\":true,\"clientId\":\"fireemu-client\","
+                          "\"clientSecret\":\"fireemu-secret\"}"));
+    /* Members the mask does not name stay; a named one absent from the body is cleared. */
+    CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "facebook.com"), "updateMask=clientSecret,appleSignInConfig.codeFlowConfig",
+                    "{\"clientId\":\"ignored\",\"appleSignInConfig\":{\"bundleIds\":[\"com.example\"]}}") == 200U &&
+          sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"enabled\":true,\"clientId\":\"fireemu-client\","
+                          "\"appleSignInConfig\":{\"bundleIds\":[\"com.example\"]}}"));
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=google.com", "{}") == 200U &&
+          sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/google.com\"}"));
+    /* The list in creation order, and its pages. */
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=1", "") == 200U &&
+          sac_has(&e, "facebook.com\"") && !sac_has(&e, "google.com\"") && sac_has(&e, "\"nextPageToken\":\"facebook.com\""));
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=facebook.com", "") == 200U &&
+          sac_body_is(&e, "{\"defaultSupportedIdpConfigs\":[{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/google.com\"}]}"));
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=nope.com", "") == 400U);
+    /* Refusals write nothing. */
+    static const struct {
+      const char *method, *id, *query, *body;
+    } kRefused[] = {
+        {"POST", NULL, "", "{}"},
+        {"POST", NULL, "idpId=", "{}"},
+        {"POST", NULL, "idpId=a%2Fb", "{}"},
+        {"POST", NULL, "idpId=x.com", "[]"},
+        {"POST", NULL, "idpId=x.com", "{\"enabled\":\"yes\"}"},
+        {"POST", NULL, "idpId=x.com", "{\"clientId\":7}"},
+        {"POST", NULL, "idpId=x.com", "{\"clientId\":\"a\\u0000b\"}"},
+        {"POST", NULL, "idpId=x.com", "{\"clientSecret\":\"a\\nb\"}"},
+        {"POST", NULL, "idpId=x.com", "{\"appleSignInConfig\":\"x\"}"},
+        {"PATCH", "facebook.com", "updateMask=issuer", "{\"issuer\":\"https://x\"}"},
+        {"PATCH", "facebook.com", "updateMask=enabled", "{\"enabled\":1}"},
+        {"PATCH", "facebook.com", "updateMask=clientId", "{\"clientId\":\"\\u0001\"}"},
+        {"PATCH", "facebook.com", "updateMask=appleSignInConfigX", "{}"},
+        {"PATCH", "facebook.com", "", "[]"},
+        {"GET", "bad id", "", ""},
+    };
+    for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
+      uint16_t st = sac_owner(&e, kRefused[i].method, sa5_didp_path(&e, NULL, kRefused[i].id), kRefused[i].query, kRefused[i].body);
+      if (!sat_v2_refusal(&e, st, 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT")) fprintf(stderr, "default IdP refusal %zu\n", i);
+      CHECK(sat_v2_refusal(&e, st, 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    }
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "x.com"), "", "") == 404U);
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_has(&e, "\"enabled\":true,\"clientId\":\"fireemu-client\""));
+    /* A tenant's are its own. */
+    const char *t = sat_create(&e, "{\"displayName\":\"didp-t\"}");
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, t, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, t, "facebook.com"), "", "")));
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, t, NULL), "idpId=github.com", "{\"enabled\":true}") == 200U &&
+          sac_body_is(&e, sa5_fmt(&e, "{\"name\":\"projects/123456789012/tenants/%s/defaultSupportedIdpConfigs/github.com\",\"enabled\":true}", t)));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "github.com"), "", "")));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "github.com"), "", "")));
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, t, "github.com"), "", "") == 200U);
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, "nope-1", NULL), "idpId=github.com", "{}") != 200U);
+    /* Without the owner's credential nothing is read, written or deleted. */
+    CHECK(sac_req(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "key=fake-api-key", NULL, "") != 200U && !sac_has(&e, "fireemu-client"));
+    CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/admin/v2/defaultSupportedIdps", "key=fake-api-key", NULL, "") != 200U);
+    CHECK(sac_req(&e, "DELETE", sa5_didp_path(&e, NULL, "facebook.com"), "", "Bearer not-the-owner", "") != 200U);
+    CHECK(sac_req(&e, "POST", sa5_didp_path(&e, NULL, NULL), "key=fake-api-key&idpId=apple.com", NULL, "{}") != 200U);
+    CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "apple.com"), "", "") == 404U);
+    /* Deleted. */
+    CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "")));
+    /* The OIDC collection under the `admin/` prefix. */
+    CHECK(sa5_ok(&e, sac_owner(&e, "POST", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/oauthIdpConfigs", "oauthIdpConfigId=oidc.adm-a", kSa5Oidc)));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.adm-a"), "", "") == 200U && sac_has(&e, "oauthIdpConfigs/oidc.adm-a\""));
+    CHECK(sa5_ok(&e, sac_owner(&e, "GET", sa5_fmt(&e, "/identitytoolkit.googleapis.com/admin/v2/projects/p1/tenants/%s/oauthIdpConfigs", t), "", "")) &&
+          sac_body_is(&e, "{}"));
+    sac_close(&e);
+  }
+  /* The emulator profile does not serve them. */
+  sac_env_t e;
+  sat_open(&e, SAC_EMULATOR);
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("POST");
+  req.path_raw = femu_slice_from_cstr(sa5_didp_path(&e, NULL, NULL));
+  req.query_raw = femu_slice_from_cstr("idpId=facebook.com");
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  req.header_count = 1U;
+  req.body = femu_slice_from_cstr(kBody);
+  uint16_t st = 500U;
+  const char *rsn = NULL, *ct = NULL;
+  bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct, e.c.xh,
+                                               &e.c.xhc, &e.c.body);
+  CHECK(!answered || st != 200U);
+  sac_close(&e);
+}
+
+/* The edges the mutation of the predecessor's update and lookup lines left open (`update` 11896-11945,
+   `federated_identifiers` 11014, `sign_in_with_phone_number` 15017): an account holds 16 identities and a 17th is
+   refused without a write; an identity linked to an account that has no other one is found by `federatedUserId`;
+   two `federatedUserId` items of two accounts list both; an empty `idToken` on a phone sign-in is no token. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_link_edges(void) {
+  static const char kNumbers[] = "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550111\":\"123456\"}}}}";
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"bare\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "bare", "{\"providerId\":\"github.com\",\"rawId\":\"gh-bare\"}"))));
+  CHECK(sa5_federated_lookup_finds(&e, "github.com", "gh-bare", "bare"));
+  /* Sixteen identities, then a refusal that writes nothing. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"many\"}")));
+  for (int i = 0; i < 16; i++) {
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", sa5_fmt(&e, "{\"providerId\":\"oidc.p%02d\",\"rawId\":\"r%02d\"}", i, i)))));
+  }
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p15", "r15", "many"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", "{\"providerId\":\"oidc.p16\",\"rawId\":\"r16\"}")),
+                         "INVALID_ARGUMENT : too many linked identities"));
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p16", "r16", NULL));
+  /* Restating one of the sixteen is a replacement, not a seventeenth. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "many", "{\"providerId\":\"oidc.p03\",\"rawId\":\"r03b\"}"))));
+  CHECK(sa5_federated_lookup_finds(&e, "oidc.p03", "r03b", "many") && sa5_federated_lookup_finds(&e, "oidc.p03", "r03", NULL));
+  /* Two items naming two accounts. */
+  uint16_t st = sac_owner_post(&e, kSa5Lookup, "{\"federatedUserId\":[{\"providerId\":\"github.com\",\"rawId\":\"gh-bare\"},"
+                                                "{\"providerId\":\"oidc.p00\",\"rawId\":\"r00\"}]}");
+  CHECK(sac_is(&e, st, 200U, "\"localId\":\"bare\"") && sac_has(&e, "},{\"localId\":\"many\""));
+  /* An empty `idToken` is no token: the code signs in. */
+  CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", kNumbers) == 200U);
+  const char *session = sa5_phone_session(&e, "+16505550111");
+  CHECK(sa5_ok(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"\"}", session))));
+  CHECK(sac_has(&e, "\"phoneNumber\":\"+16505550111\"") && sac_has(&e, "\"idToken\":\"ey"));
+  sac_close(&e);
+}
+
+/* Edges this writer's mutation left open: an imported second factor keeps the ID the row gives and gets a UUID only
+   without one (`batch_create` `mfaInfo`); the refusal of SMS second factors that are off is a tenant's, so the
+   project's sign-in finalize goes on to judge its pending credential (13666-13672). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_second_factor_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+                                  "{\"users\":[{\"localId\":\"mi1\",\"email\":\"mi1@example.com\",\"emailVerified\":true,\"mfaInfo\":["
+                                  "{\"phoneInfo\":\"+16505550121\",\"mfaEnrollmentId\":\"given-1\"},{\"phoneInfo\":\"+16505550122\"}]}]}")));
+  CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#UploadAccountResponse\"}"));
+  CHECK(sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"mi1\"]}") == 200U);
+  CHECK(sac_has(&e, "\"mfaEnrollmentId\":\"given-1\""));
+  const char *second = strstr((const char *)e.c.body.ptr, "+16505550122");
+  CHECK(second != NULL);
+  const char *id_at = strstr(second, "\"mfaEnrollmentId\":\"");
+  if (id_at == NULL) {
+    /* The member may precede the phone number. */
+    const char *last = NULL;
+    for (const char *p = (const char *)e.c.body.ptr; (p = strstr(p, "\"mfaEnrollmentId\":\"")) != NULL; p++) last = p;
+    id_at = last;
+  }
+  CHECK(id_at != NULL && sa5_is_uuid4(sa5_fmt(&e, "%.36s", id_at + strlen("\"mfaEnrollmentId\":\""))));
+  uint16_t st = sa5_v2(&e, kSa5MfaSignInFinalize,
+                       "{\"mfaPendingCredential\":\"not-a-credential\",\"phoneVerificationInfo\":{\"sessionInfo\":\"s\",\"code\":\"123456\"}}");
+  CHECK(st == 400U && !sac_has(&e, kSa5SmsOff));
+  sac_close(&e);
+}
+
+static bool sa5_didp_create(sac_env_t *e, const char *id) {
+  return sac_owner(e, "POST", sa5_didp_path(e, NULL, NULL), sa5_fmt(e, "idpId=%s", id), "{}") == 200U;
+}
+
+/* The edges of the default IdP collection its mutation left open: the ID's characters at each range's ends; an
+   `appleSignInConfig` of 4096 bytes as written and one of 4097; the list in creation order whatever the IDs' order,
+   past the first growth of the scan, its page ends and a token naming the last; a mask with a trailing comma and
+   one a character short of `appleSignInConfig`; 1000 configurations and a refused 1001st, in each collection. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  static const char *const kValid[] = {"A", "Z", "a", "z", "0", "9", "Az09._-"};
+  for (size_t i = 0U; i < sizeof(kValid) / sizeof(kValid[0]); i++) CHECK(sa5_didp_create(&e, kValid[i]));
+  static const char *const kInvalid[] = {"a%40b", "a%5Bb", "a%60b", "a%7Bb", "a%2Fb", "a:b", "ab%21", "%40"};
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) {
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), sa5_fmt(&e, "idpId=%s", kInvalid[i]), "{}"), 400U,
+                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+  }
+  /* The list: creation order, not the IDs' order. */
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=3", "") == 200U &&
+        sac_body_is(&e, "{\"defaultSupportedIdpConfigs\":[{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/A\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/Z\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/a\"}],\"nextPageToken\":\"a\"}"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=0&pageSize=2", "") == 200U &&
+        sac_body_is(&e, "{\"defaultSupportedIdpConfigs\":[{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/9\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/Az09._-\"}]}"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=Az09._-", "") == 200U && sac_body_is(&e, "{}"));
+  /* Past sixteen, still in creation order. */
+  for (int i = 30; i > 10; i--) CHECK(sa5_didp_create(&e, sa5_fmt(&e, "g%02d", i)));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=1000", "") == 200U);
+  const char *body = sa2_cstr(&e.arena, e.c.body);
+  const char *at = strstr(body, "/Az09._-\"");
+  for (int i = 30; i > 10 && at != NULL; i--) at = strstr(at, sa5_fmt(&e, "/g%02d\"", i));
+  CHECK(at != NULL && strstr(body, "nextPageToken") == NULL);
+  /* `appleSignInConfig` as written: 4096 bytes taken, 4097 not. */
+  char *filler = (char *)femu_arena_alloc(&e.arena, 4097U);
+  CHECK(filler != NULL);
+  memset(filler, 'x', 4096U);
+  filler[4088] = '\0';
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "A"), "updateMask=appleSignInConfig", sa5_fmt(&e, "{\"appleSignInConfig\":{\"k\":\"%s\"}}", filler)) == 200U &&
+        sac_has(&e, "\"appleSignInConfig\":{\"k\":\"xxx"));
+  filler[4088] = 'x';
+  filler[4089] = '\0';
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfig",
+                                     sa5_fmt(&e, "{\"appleSignInConfig\":{\"k\":\"%s\"}}", filler)), 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "Z"), "", "") == 200U && !sac_has(&e, "appleSignInConfig"));
+  /* Masks. */
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=enabled,clientId,", "{\"enabled\":true,\"clientId\":\"c\"}") == 200U &&
+        sac_has(&e, "\"enabled\":true,\"clientId\":\"c\""));
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfi", "{}"), 400U, "INVALID_ARGUMENT",
+                       "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfig", "{\"appleSignInConfig\":{}}") == 200U &&
+        sac_has(&e, "\"appleSignInConfig\":{}"));
+  /* 1000 in the scope; the 1001st is refused and not made. */
+  for (int i = 27; i < 1000; i++) CHECK(sa5_didp_create(&e, sa5_fmt(&e, "n%04d", i)));
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=last", "{}"), 400U,
+                       "QUOTA_EXCEEDED : too many provider configurations", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "last"), "", "") == 404U);
+  CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "n0999"), "", "") == 200U);
+  CHECK(sa5_didp_create(&e, "last"));
+  /* The OIDC collection's bound is the same, and counted apart. */
+  for (int i = 0; i < 1000; i++) {
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "oauthIdpConfigId=oidc.n%04d", i), kSa5Oidc) == 200U);
+  }
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.last", kSa5Oidc), 400U,
+                       "QUOTA_EXCEEDED : too many provider configurations", "INVALID_ARGUMENT"));
+  CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.last"), "", "")));
+  CHECK(sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.n0999"), "", "") == 200U);
+  CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.last", kSa5Oidc) == 200U);
+  sac_close(&e);
+}
+
+static uint16_t sa5_oidc_create(sac_env_t *e, const char *id, const char *body) {
+  return sac_owner(e, "POST", sa5_idp_path(e, NULL, NULL), sa5_fmt(e, "oauthIdpConfigId=%s", id), body);
+}
+
+static bool sa5_oidc_invalid(sac_env_t *e, uint16_t st) {
+  return sat_v2_refusal(e, st, 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT");
+}
+
+/* The edges of the OIDC collection its mutation left open (`valid_provider_id`, `valid_url`, `parse_response_type`,
+   `paged_provider_list`, `patch_oidc`): the ID's length and characters at each range's ends, the issuer's scheme
+   and host characters, a member's bound and control characters at its end, a `token` response type of the wrong
+   type, a custom method on the path, the page size's digits and clamps over 1000 configurations, page ends, and a
+   mask with a trailing comma. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  char long_id[160];
+  memcpy(long_id, "oidc.", 5U);
+  memset(long_id + 5, 'a', 123U);
+  long_id[128] = '\0';
+  const char *const valid[] = {"oidc.a", "oidc.AZaz09._-", "oidc.Z", "oidc.0", "oidc.9", long_id};
+  for (size_t i = 0U; i < sizeof(valid) / sizeof(valid[0]); i++) {
+    uint16_t st = sa5_oidc_create(&e, valid[i], kSa5Oidc);
+    if (st != 200U) fprintf(stderr, "valid OIDC ID %s: %u\n", valid[i], (unsigned)st);
+    CHECK(st == 200U);
+  }
+  long_id[128] = 'a';
+  long_id[129] = '\0';
+  static const char *const kInvalid[] = {"oidc", "oidc.a%60", "oidc.a%7B", "oidc.a%40", "oidc.a%5B", "oidc.a%2F", "oidc.a:", "oidc.ab%21"};
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) CHECK(sa5_oidc_create(&e, kInvalid[i], kSa5Oidc) == 400U);
+  CHECK(sa5_oidc_create(&e, long_id, kSa5Oidc) == 400U);
+  /* A custom method is another route. */
+  {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr("GET");
+    req.path_raw = femu_slice_from_cstr(sa5_idp_path(&e, NULL, "oidc.a:x"));
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    req.header_count = 1U;
+    uint16_t st = 500U;
+    const char *rsn = NULL, *ct = NULL;
+    bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct, e.c.xh,
+                                                 &e.c.xhc, &e.c.body);
+    CHECK(!answered || st != 200U);
+  }
+  /* The issuer: https and a host of visible characters at creation; http also on a patch. */
+  static const char *const kBadIssuers[] = {"https://", "https://a b", "https://a ", "https://a\\u001f", "ftp://a", "https:/a"};
+  for (size_t i = 0U; i < sizeof(kBadIssuers) / sizeof(kBadIssuers[0]); i++) {
+    uint16_t st = sa5_oidc_create(&e, "oidc.iss", sa5_fmt(&e, "{\"clientId\":\"c\",\"issuer\":\"%s\"}", kBadIssuers[i]));
+    CHECK(st == 400U && sac_has(&e, "INVALID_ISSUER"));
+  }
+  CHECK(sa5_oidc_create(&e, "oidc.iss", "{\"clientId\":\"c\",\"issuer\":\"https://a!b\"}") == 200U);
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://h\"}") == 200U &&
+        sac_has(&e, "\"issuer\":\"http://h\""));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://\"}")));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http:/h\"}")));
+  /* Members: 4096 bytes taken, 4097 not; a control character at the end refused; a space taken. */
+  char *text = (char *)femu_arena_alloc(&e.arena, 4098U);
+  CHECK(text != NULL);
+  memset(text, 'd', 4097U);
+  text[4096] = '\0';
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", sa5_fmt(&e, "{\"displayName\":\"%s\"}", text)) == 200U);
+  text[4096] = 'd';
+  text[4097] = '\0';
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", sa5_fmt(&e, "{\"displayName\":\"%s\"}", text))));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", "{\"displayName\":\"ab\\u001f\"}")));
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName,", "{\"displayName\":\"a b\"}") == 200U &&
+        sac_has(&e, "\"displayName\":\"a b\""));
+  /* `responseType.token` of the wrong type. */
+  CHECK(sa5_oidc_invalid(&e, sa5_oidc_create(&e, "oidc.tok", "{\"clientId\":\"c\",\"issuer\":\"https://a\",\"responseType\":{\"idToken\":true,\"token\":\"x\"}}")));
+  /* Pages: two on a page, a token naming the last. */
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U && sac_has(&e, "},{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.AZaz09._-\"") &&
+        sac_has(&e, "\"nextPageToken\":\"oidc.AZaz09._-\""));
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.iss", "") == 200U && sac_body_is(&e, "{}"));
+  /* Up to 1000: the page size's clamp and digits. */
+  for (int i = 0; i < 993; i++) CHECK(sa5_oidc_create(&e, sa5_fmt(&e, "oidc.m%04d", i), kSa5Oidc) == 200U);
+  static const struct {
+    const char *size;
+    bool more;
+    size_t items;
+  } kSizes[] = {{"999", true, 999U}, {"1000", false, 1000U}, {"1001", false, 1000U}, {"0", true, 1U}, {"1", true, 1U},
+                {"0000000000000000002", true, 2U}, {"00000000000000000002", true, 20U}, {"2/", true, 20U}, {"2:", true, 20U}, {"", true, 20U}};
+  for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "pageSize=%s", kSizes[i].size), "") == 200U);
+    size_t items = 0U;
+    for (const char *p = sa2_cstr(&e.arena, e.c.body); (p = strstr(p, "\"name\":")) != NULL; p++) items++;
+    if (items != kSizes[i].items || sac_has(&e, "nextPageToken") != kSizes[i].more) {
+      fprintf(stderr, "pageSize=%s: %zu items\n", kSizes[i].size, items);
+    }
+    CHECK(items == kSizes[i].items && sac_has(&e, "nextPageToken") == kSizes[i].more);
+  }
+  sac_close(&e);
+}
+
+/* The edges of the session project's store its mutation left open: the `admin/v2` path selects the project as the
+   `v1` path does; the project's own configuration, once changed, is not overwritten by the daemon's on the next
+   request; and a store past the first growth of the write-back still drops a deleted account and keeps the rest. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project_edges(void) {
+  static const char kOtherAdmin[] = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other/defaultSupportedIdpConfigs";
+  static const char kOtherConfig[] = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other/config";
+  static const char kOtherDelete[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:delete";
+  static const char kOtherLookup[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:lookup";
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  femu_session_registry_t *reg = sa5_other_session();
+  e.svc.profile.auth_sessions = reg;
+  /* `admin/v2/projects/demo-other/...` is the session's. */
+  CHECK(sac_owner(&e, "POST", kOtherAdmin, "idpId=github.com", "{}") == 200U);
+  CHECK(sac_owner(&e, "GET", sa5_fmt(&e, "%s/github.com", kOtherAdmin), "", "") == 200U);
+  CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "github.com"), "", "")));
+  /* The session's configuration is its own and stays. */
+  CHECK(sac_owner(&e, "PATCH", kOtherConfig, "updateMask=signIn.email.enabled", "{\"signIn\":{\"email\":{\"enabled\":false}}}") == 200U);
+  const char *sign_up = "{\"email\":\"off@example.com\",\"password\":\"password123\"}";
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U);
+  CHECK(sa5_ok(&e, sac_client(&e, "signUp", sign_up)));
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U);
+  CHECK(sac_owner(&e, "PATCH", kOtherConfig, "updateMask=signIn.email.enabled", "{\"signIn\":{\"email\":{\"enabled\":true}}}") == 200U);
+  /* Twenty accounts, one deleted. */
+  for (int i = 0; i < 20; i++) {
+    CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL,
+                             sa5_fmt(&e, "{\"email\":\"far%02d@example.com\",\"password\":\"password123\"}", i))));
+  }
+  CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far07@example.com\"]}") == 200U);
+  const char *uid = sa5_field(&e, "localId");
+  CHECK(uid[0] != '\0');
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kOtherDelete, sa5_fmt(&e, "{\"localId\":\"%s\"}", uid))));
+  CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far07@example.com\"]}") == 200U && !sac_has(&e, "far07"));
+  for (int i = 0; i < 20; i++) {
+    if (i == 7) continue;
+    CHECK(sac_owner_post(&e, kOtherLookup, sa5_fmt(&e, "{\"email\":[\"far%02d@example.com\"]}", i)) == 200U &&
+          sac_has(&e, sa5_fmt(&e, "far%02d@example.com", i)));
+  }
+  e.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(reg);
+  sac_close(&e);
+}
+
+/* --- The session key through a reset or a restore --- */
+
+/* One Storage read of `/v0/b/p1.appspot.com/o/sk.txt` with `Bearer <token>`. */
+static uint16_t sa5_storage_read(sac_env_t *e, const char *token) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/v0/b/p1.appspot.com/o/sk.txt");
+  const char *authz = sa5_fmt(e, "Bearer %s", token);
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(authz)};
+  req.header_count = 1U;
+  const char *reason = NULL, *ct = NULL;
+  femu_http_header_t xh[40];
+  size_t xhc = 0U;
+  uint16_t st = 0U;
+  femu_slice_t body;
+  CHECK(femu_storage_serve_http1(&e->svc, &req, femu_slice_from_cstr("p1"), e->c.now, &e->arena, &st, &reason, &ct, xh, 40U, &xhc, &body));
+  return st;
+}
+
+/* A signing session (`auth.idTokenSigning: session-rsa`) retires its key at a reset and at a restore in either
+   profile, so a token signed before stops verifying on Firestore and Storage, as the reference refuses it (daemon.rs
+   2420 gives every store its lifecycle epoch; jwt.rs `validate_token_claims` 1429 `WrongSessionEpoch`, and with a
+   signer `mock_fallback` 1117-1149 offers no unsigned path). The account signs in again and its new token stands.
+   An emulator session that does not sign keeps the official emulator's unsigned tokens as before. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
+  for (int cfg = 0; cfg < 8; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
+    sac_env_t e;
+    sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    e.svc.project_id = femu_slice_from_cstr("p1");
+    e.svc.profile.auth_project_numbers = kSa2ProjectNumbers;
+    e.svc.profile.auth_project_number_count = 1U;
+    e.svc.profile.id_token_signing_session_rsa = signing;
+    CHECK(femu_services_set_rules(&e.svc,
+                                  femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} "
+                                                       "{ allow read: if request.auth != null && request.auth.uid == 'sk1'; } }"),
+                                  NULL, NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_set_storage_rules(&e.svc,
+                                          femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+                                                               "    match /{all=**} { allow read: if request.auth != null && request.auth.uid == 'sk1'; }\n  }\n}\n"),
+                                          NULL, NULL) == FEMU_CEL_OK);
+    if (restore) CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp-sk")) == FEMU_STORE_OK);
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
+    const char *before = sa2_member(&e, "idToken");
+    if (restore) {
+      CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp-sk")) == FEMU_STORE_OK);
+    } else {
+      CHECK(femu_services_reset_all(&e.svc));
+    }
+    /* The document, the object and the account exist after either. */
+    CHECK(sac_req(&e, "PATCH", "/v1/projects/p1/databases/(default)/documents/c/sk", "", "Bearer owner", "{\"fields\":{}}") == 200U);
+    {
+      femu_http1_req_t req;
+      memset(&req, 0, sizeof(req));
+      req.method = femu_slice_from_cstr("POST");
+      req.path_raw = femu_slice_from_cstr("/v0/b/p1.appspot.com/o");
+      req.query_raw = femu_slice_from_cstr("name=sk.txt");
+      req.body = femu_slice_from_cstr("x");
+      req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+      req.header_count = 1U;
+      const char *reason = NULL, *ct = NULL;
+      femu_http_header_t xh[40];
+      size_t xhc = 0U;
+      uint16_t st = 0U;
+      femu_slice_t body;
+      CHECK(femu_storage_serve_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &reason, &ct, xh, 40U, &xhc, &body) &&
+            st == 200U);
+    }
+    if (!restore) {
+      CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U);
+    } else {
+      CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U ||
+            sac_has(&e, "DUPLICATE_LOCAL_ID"));
+    }
+    uint16_t doc = sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", before), "");
+    uint16_t obj = sa5_storage_read(&e, before);
+    if (signing || strict) {
+      if (doc == 200U || obj == 200U) fprintf(stderr, "session key cfg %d: doc %u object %u\n", cfg, doc, obj);
+      CHECK(doc != 200U && obj != 200U);
+    } else {
+      /* The emulator's unsigned token is a mock token, as the official emulator reads it. */
+      CHECK(doc == 200U && obj == 200U);
+    }
+    /* A new sign-in's token stands. */
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
+    const char *after = sa2_member(&e, "idToken");
+    CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", after), "") == 200U);
+    CHECK(sa5_storage_read(&e, after) == 200U);
+    sac_close(&e);
+  }
+}

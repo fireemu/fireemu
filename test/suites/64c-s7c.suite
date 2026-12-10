@@ -1,0 +1,16 @@
+# s7c: Storage参照テストの移植グループC（test/test_s7C.inc）。
+test_s7c_malformed_firebase_credentials
+test_s7c_survivors
+test_s7c_provisioning_matrix
+test_s7c_bucket_delete
+test_s7c_emulator_paging
+test_s7c_notes_model
+test_s7c_list_params
+test_s7c_refuse_modes
+test_s7c_modes_model
+test_s7c_signed_round_trip
+test_s7c_rebound_host
+test_s7c_served_marker_header
+test_s7c_recording_run1
+test_s7c_recording_run1_emulator
+test_s7c_recording_run2

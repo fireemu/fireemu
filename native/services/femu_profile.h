@@ -145,6 +145,11 @@ typedef struct {
    * Not derived from the profile; the configuration sets it. */
   bool refuse_unknown_projects;
 
+  /* `storage.maxStoredBytes` (reference `RuntimeConfig::storage_max_stored_bytes`): the object data the Storage store
+   * may retain, across every bucket; `0` bounds nothing (the key is unset; the configuration refuses `0`). The same
+   * in both profiles. Not derived from the profile; the configuration sets it. */
+  uint64_t storage_max_stored_bytes;
+
   /* Auth settings of the configuration (reference `RuntimeConfig`). The arrays belong to the `femu_config_t` that
    * read them (or to a test) and outlive the services that copy this structure. */
   const femu_profile_project_number_t *auth_project_numbers; /* `daemon.authProjectNumbers` */
@@ -152,6 +157,9 @@ typedef struct {
   const femu_slice_t *auth_api_keys; /* `auth.apiKeys`: none declared accepts any key */
   size_t auth_api_key_count;
   bool id_token_signing_session_rsa; /* `auth.idTokenSigning`: `session-rsa` (true) or `unsigned-emulator` */
+  /* The control API's session registry (`femu_session_registry_t`, native/io), set by the server once it exists;
+   * Auth serves a registered project from its own store and takes its API keys (`femu_auth_project.c`). */
+  const void *auth_sessions;
   const femu_profile_signer_key_t *auth_custom_token_signers; /* `auth.customTokenSigners` */
   size_t auth_custom_token_signer_count;
 

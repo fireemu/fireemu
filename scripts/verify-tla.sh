@@ -117,6 +117,11 @@ schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
 schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
+# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。期・テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る。
+schedule_tlc LegacyTokenLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation LegacyTokenLifecycle no_epoch EarlierAccountsRefused
+schedule_tlc_violation LegacyTokenLifecycle no_tenant TenantTokensRefused
+schedule_tlc_violation LegacyTokenLifecycle no_valid_since RevokedTokensRefused
 # Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
@@ -124,5 +129,28 @@ schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
 schedule_tlc_violation PubsubRegistry no_detach AttachedToLiveIncarnation
 schedule_tlc_violation PubsubRegistry no_record IssuedCursorResolves
 schedule_tlc_violation PubsubRegistry snapshots_by_name TopicSnapshotsOfThisIncarnation
+# IDトークンの受け入れ（native/services/femu_bearer.c、femu_auth_view.c）: テナントの削除・復元・リセット、アカウントの無効化と、Storage・Firestoreの判定の交互。
+schedule_tlc TokenAdmission "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TokenAdmission no_route StorageAdmitsOnlyLive
+schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
+schedule_tlc_violation TokenAdmission reach StorageNeverAdmitsTenant
+schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageStoredBytes split WithinBound
+schedule_tlc_violation StorageStoredBytes counter CountMatches
+schedule_tlc_violation StorageStoredBytes no_rollback RefusalKeepsOffset
+# Pub/Subの配送（native/pubsub/femu_ps_delivery.c、femu_ps_publish.c）: 公開の展開、リース、期限切れと再配信、ack・期限変更、購読とトピックの削除との競合。
+schedule_tlc PubsubLease "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubLease no_expire_before_ack NoLateAck
+schedule_tlc_violation PubsubLease per_sub_ack_ids NoForeignAck
+schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
+schedule_tlc_violation PubsubLease expire_early ExclusiveLease
+schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
+schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
+# Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
+schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
+schedule_tlc_violation PubsubDeadLetter no_hold HoldWhileReserved
+schedule_tlc_violation PubsubDeadLetter no_recheck ForwardedAuthorized
+schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

@@ -767,6 +767,13 @@ static bool config_asks_for_storage_capability(const char *config_json) {
   return asked;
 }
 
+/* `femu_services_t.storage_bucket_project`: the session registry's owner of a bucket (NULL until a session exists:
+ * every bucket is then the server's project). */
+static const char *server_bucket_project(const void *ctx, femu_slice_t bucket) {
+  const femu_server_t *srv = (const femu_server_t *)ctx;
+  return srv->sessions != NULL ? femu_sessions_project_of_bucket(srv->sessions, bucket) : NULL;
+}
+
 static bool init_appcheck(femu_server_t *srv, const char *config_json) {
   srv->services.appcheck = femu_appcheck_create();
   if (srv->services.appcheck == NULL) return false;
@@ -3875,6 +3882,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   /* Reference `daemon.rs` `contention_for`: production showed a 20 s wait (STRICT_CONTENTION_WAIT). */
   if (srv->services.profile.kind == FEMU_PROFILE_STRICT) srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS;
   srv->services.storage_settings = cfg->storage_settings;
+  srv->services.storage_bucket_project = server_bucket_project;
+  srv->services.storage_bucket_project_ctx = srv;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
   if ((cfg->firestore_rules.len > 0U &&

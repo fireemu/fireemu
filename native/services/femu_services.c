@@ -5250,8 +5250,8 @@ static void fs_explain_put_json(svc_buf_t *b, const fs_explain_metrics_t *m) {
       int n = snprintf(tmp, sizeof(tmp), "\"resultsReturned\":\"%" PRId64 "\",", m->results_returned);
       (void)sbuf_put(b, tmp, (size_t)n);
     }
-    int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", m->duration_ns / 1000000000ULL,
-                     m->duration_ns % 1000000000ULL);
+    int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", (uint64_t)(m->duration_ns / 1000000000ULL),
+                     (uint64_t)(m->duration_ns % 1000000000ULL));
     (void)sbuf_put(b, tmp, (size_t)n);
     if (m->reads > 0U) fs_explain_put_u64(b, "readOperations", m->reads, false);
     if (m->has_debug) {
@@ -5872,8 +5872,9 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
   int64_t exp_at = 0, issued_at = 0, auth_time = 0;
   bool expired = false;
   /* A project token of an earlier session epoch (before a reset or a restore) is not this session's
-   * (`WrongSessionEpoch`, judged before the expiry). */
-  if (verified && femu_bearer_unsigned_epoch_refused(svc, claims)) verified = false;
+   * (`WrongSessionEpoch`, judged before the expiry), and a tenant's token must name a tenant the project made (one
+   * that exists, or was deleted in this run) and that tenant's epoch (`WrongTenant`). */
+  if (verified && femu_bearer_unsigned_claims_refused(svc, claims, arena)) verified = false;
   if (verified) {
     if (!fs_claim_i64(claims, "exp", &exp_at)) {
       verified = false;

@@ -65,6 +65,42 @@ bool femu_auth_config_route(femu_services_t *svc,
                             const char **out_content_type,
                             femu_slice_t *out_body);
 
+/* Shared by the provider configuration collections (`femu_auth_providers.c`, `femu_auth_default_idps.c`). */
+typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT } auth_idp_collection_t;
+/* `{"error":{"code":<c>,"message":<m>,"status":<s>}}` (404 NOT_FOUND, 409 ALREADY_EXISTS, else INVALID_ARGUMENT). */
+bool auth_idp_reply_v2(femu_arena_t *arena,
+                       uint16_t code,
+                       const char *message,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body);
+/* `"name":"projects/{number or ID}/[tenants/{t}/]<collection>/{id}"`. */
+void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id);
+/* `pageSize`: a whole number (else 20), within 1 to 1000. */
+size_t auth_idp_page_size(const femu_qparams_t *qp);
+/* Whether a member is one this build keeps: at most 4096 bytes, no control character. */
+bool auth_idp_text_ok(femu_slice_t s);
+/* `defaultSupportedIdpConfigs` (`femu_auth_default_idps.c`): the route's project and ID are parsed by
+ * `femu_auth_providers_route`, which has checked the owner's credential. */
+bool auth_default_idp_handle(femu_services_t *svc,
+                             const femu_http1_req_t *req,
+                             femu_slice_t project,
+                             bool has_id,
+                             femu_slice_t id,
+                             const femu_qparams_t *qp,
+                             femu_arena_t *arena,
+                             uint16_t *out_status,
+                             const char **out_reason,
+                             const char **out_content_type,
+                             femu_slice_t *out_body);
+/* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
+bool auth_default_idp_reply_supported(femu_arena_t *arena,
+                                      uint16_t *out_status,
+                                      const char **out_reason,
+                                      const char **out_content_type,
+                                      femu_slice_t *out_body);
+
 /* The table as `femu_auth_dispatch_http1` walks it, in order (`NULL` past the end). */
 size_t femu_auth_extra_route_count(void);
 femu_auth_route_fn_t femu_auth_extra_route_at(size_t index);
@@ -89,7 +125,13 @@ typedef struct {
   femu_slice_t phone_number;
   femu_slice_t display_name;
   femu_slice_t photo_url;
+  /* Strict: the member was set to the empty string, which production reports as one (`user_json`: `Some("")`). */
+  bool display_name_empty;
+  bool photo_url_empty;
   femu_slice_t password_hash;
+  /* Never stored: what a strict download reports as the account's hash and salt (`auth_download_hash_material`). */
+  femu_slice_t download_hash;
+  femu_slice_t download_salt;
   bool disabled;
   uint64_t token_version;
   /* What the account's refresh tokens are bound to: the `token_version` it was created with, so a token outlives
@@ -392,6 +434,24 @@ bool auth_tenant_enter(femu_services_t *svc,
 /* Writes what the request changed in the tenant back to the project's store and leaves the tenant; `false` when
  * out of memory (nothing written). */
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena);
+
+/* Another project a session of the control API registered (`femu_auth_project.c`): the request runs in its store. */
+typedef struct {
+  bool active;
+  femu_slice_t project;
+  femu_cow_btree_t daemon_store;
+  uint64_t installed_version;
+} auth_project_scope_t;
+/* Selects and installs the request's project; `false` when out of memory (nothing installed). */
+bool auth_project_enter(femu_services_t *svc,
+                        const femu_rest_path_t *rp,
+                        const femu_qparams_t *qp,
+                        femu_slice_t default_project_id,
+                        femu_arena_t *arena,
+                        auth_project_scope_t *scope);
+bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
+/* Whether a registered session declared API key `key`. */
+bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);
 uint64_t auth_tenant_current_incarnation(void);
@@ -409,6 +469,11 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
 /* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
  * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */
 void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
+/* How many times the project's accounts were wiped (`DELETE /emulator/v1/projects/{p}/accounts`) since the store was
+ * last replaced, as the project store records it under FEMU_AUTH_WIPE_COUNT_KEY: each wipe is another epoch of the
+ * project (store.rs `clear`: `lifecycle_epoch = epoch.next()`). Zero when none is recorded. */
+#define FEMU_AUTH_WIPE_COUNT_KEY "epoch/wipes"
+uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store);
 /* Whether an ID token's claims name the running scope's epoch (jwt.rs `validate_token_claims`, WrongSessionEpoch).
  * A token without the claim is refused under strict and taken as a foreign unsigned token by the emulator profile. */
 bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);

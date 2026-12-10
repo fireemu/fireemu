@@ -180,6 +180,16 @@ verify_kernel "femu_ps_registry" "native/pubsub/femu_ps_registry.c" \
 verify_kernel "femu_ps_pb_delivery" "native/pubsub/femu_ps_pb_delivery.c" \
   femu_ps_pb_stream_lease_seconds femu_ps_pb_ack_deadline_admitted femu_ps_pb_base64url_value
 
+# 15d. femu_ps_clock.{h,c} + femu_ps_delivery.{h,c}: saturating time arithmetic, backoff doubling and its step bound, retention lapse, delivery clock offset, ack id generator step, retention room, ack index capacity, constant-time compare (12 kernels)
+verify_kernel "femu_ps_clock" "native/pubsub/femu_ps_clock.c" \
+  femu_ps_time_add femu_ps_time_sub femu_ps_seconds_to_nanos femu_ps_backoff_double femu_ps_backoff_steps femu_ps_retention_lapsed \
+  femu_ps_clock_offset_add femu_ps_clock_delivery_at
+verify_kernel "femu_ps_delivery" "native/pubsub/femu_ps_delivery.c" \
+  femu_ps_splitmix_next_state femu_ps_retention_fits femu_ps_index_capacity femu_ps_ct_equal
+# 15e. femu_ps_dead_letter.{h,c}: the attempt limit, the fraction digits of the strict publish-time attribute, the project number check (3 kernels)
+verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
+  femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok
+
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \

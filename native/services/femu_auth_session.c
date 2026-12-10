@@ -34,11 +34,13 @@ bool auth_session_key_ensure(femu_services_t *svc) {
 }
 
 void femu_auth_retire_session_key(femu_services_t *svc) {
-  /* Strict: the tokens signed before a reset or a restore stop verifying, as the reference's do when the session
-   * epoch they name is over (jwt.rs `validate_token_claims`, `WrongSessionEpoch`). A signed token's claims are
-   * production's and name no epoch, so the key is what ends: the next Auth request draws another, with another
-   * `kid`. The emulator profile keeps its key for the session. */
-  if (svc->profile.kind != FEMU_PROFILE_STRICT || !svc->auth_session_key_ready) return;
+  /* In either profile, the tokens a signing session signed before a reset or a restore stop verifying, as the
+   * reference's do: the daemon gives every store its lifecycle epoch (daemon.rs 2420) and a token of another epoch
+   * is `WrongSessionEpoch` (jwt.rs `validate_token_claims`); with a signer installed `mock_fallback` offers no
+   * unsigned path, so the emulator profile refuses it too. A signed token's claims are production's and name no
+   * epoch, so the key is what ends: the next Auth request draws another, with another `kid`. A session that does not
+   * sign has no key and keeps its unsigned tokens' reading. */
+  if (!svc->auth_session_key_ready) return;
   femu_rsa2048_wipe(&svc->auth_session_key);
   memset(svc->auth_session_kid, 0, sizeof(svc->auth_session_kid));
   svc->auth_session_key_ready = false;

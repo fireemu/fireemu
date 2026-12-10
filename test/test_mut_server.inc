@@ -183,7 +183,7 @@ static size_t ms_h2_session(femu_server_t *srv, const uint32_t *settings, size_t
     out[op++] = (uint8_t)v;
   }
   CHECK(op + frames_len <= sizeof(out));
-  memcpy(out + op, frames, frames_len);
+  if (frames_len > 0U) memcpy(out + op, frames, frames_len);
   op += frames_len;
   int fd = m7_connect_loopback(srv->bound_firestore_port);
   size_t sent = 0U, got = 0U;
