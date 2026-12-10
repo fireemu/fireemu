@@ -7,6 +7,7 @@
 #include "femu_product_registry.h"
 #include "femu_ps_grpc.h"
 #include "femu_ps_rest.h"
+#include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
 #include "femu_wire.h"
 
@@ -36,8 +37,9 @@ typedef struct {
   grpc_pull_t **pulls; /* gRPC Pulls waiting (strict, nothing to deliver yet) */
   size_t pull_count, pull_cap;
   char *unary_message; /* the last unary status message, alive until the next call */
-  bool streams_stale;  /* a request may have changed what the StreamingPull streams can deliver */
-  uint64_t next_stream_poll_ms;
+  bool delivery_stale; /* a request may have changed what the streams and push subscriptions can deliver */
+  uint64_t next_delivery_poll_ms;
+  femu_ps_pusher_t *pusher;
 } ps_port_t;
 
 /* A gRPC Pull, served as a stream so a strict one can wait (`pull_unary`, lib.rs:1101). */
@@ -92,6 +94,12 @@ static void *ps_create(femu_server_t *srv) {
     free(port);
     return NULL;
   }
+  port->pusher = femu_ps_pusher_new(&port->svc, &srv->loop);
+  if (port->pusher == NULL) {
+    femu_ps_service_destroy(&port->svc);
+    free(port);
+    return NULL;
+  }
   return port;
 }
 
@@ -109,6 +117,7 @@ static void ps_destroy(void *ctx) {
   for (size_t i = 0U; i < port->pull_count; i++) port->pulls[i]->port = NULL;
   free(port->pulls);
   free(port->unary_message);
+  femu_ps_pusher_free(port->pusher);
   femu_ps_service_destroy(&port->svc);
   free(port);
 }
@@ -117,6 +126,15 @@ femu_ps_service_t *femu_ps_port_service(femu_server_t *srv) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) {
       return &((ps_port_t *)srv->product_ctx[i])->svc;
+    }
+  }
+  return NULL;
+}
+
+femu_ps_pusher_t *femu_ps_port_pusher(femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) {
+      return ((ps_port_t *)srv->product_ctx[i])->pusher;
     }
   }
   return NULL;
@@ -260,7 +278,7 @@ static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t au
   femu_ps_grpc_reply_init(&reply);
   (void)femu_ps_grpc_unary(&port->svc, path, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false, pb_msg,
                            read_clocks(srv), &reply);
-  port->streams_stale = true;
+  port->delivery_stale = true;
   *out_mutated = false;
   *out_framed = NULL;
   *out_framed_len = 0U;
@@ -489,7 +507,7 @@ static void stream_message(femu_server_t *srv, femu_grpc_stream_ref_t ref, void 
   femu_ps_grpc_reply_free(&reply);
   if (!ok) return;
   /* An ack or a deadline change can make room on other streams too. */
-  port->streams_stale = true;
+  port->delivery_stale = true;
   stream_deliver(srv, ref, stream);
 }
 
@@ -526,7 +544,7 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
   femu_ps_rest_handle(&port->svc, &request, read_clocks(srv), &reply);
-  port->streams_stale = true;
+  port->delivery_stale = true;
   if (reply.may_wait) {
     held_pull_t *h = hold_copy(&request, conn, req->keep_alive);
     if (h != NULL && held_add(port, h)) {
@@ -543,7 +561,7 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   return FEMU_PRODUCT_REPLIED;
 }
 
-static void streams_poll(femu_server_t *srv, ps_port_t *port, uint64_t now);
+static void streams_poll(femu_server_t *srv);
 
 static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
   ps_port_t *port = (ps_port_t *)ctx;
@@ -571,7 +589,14 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
     held_remove(port, i);
   }
   grpc_pulls_tick(srv, port, now);
-  streams_poll(srv, port, now);
+  bool due = port->delivery_stale || now >= port->next_delivery_poll_ms;
+  if (due) {
+    port->delivery_stale = false;
+    port->next_delivery_poll_ms = now + PULL_POLL_MS;
+    streams_poll(srv);
+  }
+  bool rescan = femu_ps_pusher_take_rescan(port->pusher);
+  femu_ps_pusher_tick(port->pusher, read_clocks(srv), now, due || rescan);
 }
 
 /* The 20 s bound: the last empty answer goes out (`pull_unary` returns it at the deadline). */
@@ -603,14 +628,10 @@ static const femu_grpc_stream_route_t k_grpc_routes[] = {
 };
 
 /* The reference wakes a stream on a publication, a budget change or the next lease deadline (with a 1 s safety
- * recheck). Here every stream tries a delivery right after a request that may have changed something, and every
- * 25 ms otherwise, which covers lapsed leases, retry backoffs and written-out budgets. */
-static void streams_poll(femu_server_t *srv, ps_port_t *port, uint64_t now) {
-  if (!port->streams_stale && now < port->next_stream_poll_ms) return;
-  port->streams_stale = false;
-  port->next_stream_poll_ms = now + PULL_POLL_MS;
-  femu_server_grpc_stream_notify(srv, &k_grpc_routes[1]);
-}
+ * recheck), and a push subscription on a publication or when its deferral is due. Here every stream and every push
+ * subscription is looked at right after a request that may have changed something, and every 25 ms otherwise, which
+ * covers lapsed leases, retry and push backoffs, and written-out budgets. */
+static void streams_poll(femu_server_t *srv) { femu_server_grpc_stream_notify(srv, &k_grpc_routes[1]); }
 
 const femu_product_ops_t femu_ps_product_ops = {
     .name = "pubsub",

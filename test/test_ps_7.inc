@@ -12,6 +12,8 @@
 #include "femu_ps_rest.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ps_service.h"
+#include "femu_ps_push.h"
+#include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
 #include "femu_ps_pb_delivery.h"
 
@@ -35,7 +37,13 @@
   X(test_ps_7_stream_lease)       \
   X(test_ps_7_stream_half_close)  \
   X(test_ps_7_stream_bounds)      \
-  X(test_ps_7_stream_port)
+  X(test_ps_7_stream_port)        \
+  X(test_ps_7_push_endpoint)      \
+  X(test_ps_7_push_request)       \
+  X(test_ps_7_push_response)      \
+  X(test_ps_7_push_pict)          \
+  X(test_ps_7_push_port)          \
+  X(test_ps_7_push_workers)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
 #define PS7_CLOCK_SECONDS 1767323045LL
@@ -2073,4 +2081,658 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
     femu_server_destroy(&srv);
     femu_product_port_set_clock(NULL);
   }
+}
+
+/* --- Push (femu_ps_push.c, femu_ps_pusher.c) --- */
+
+/* `parse_endpoint` (push.rs:85): plain http to 127.0.0.1, localhost or [::1] only, with the reference's reasons. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_endpoint(void) {
+  struct {
+    const char *value;
+    const char *host; /* NULL: refused with `why` */
+    unsigned port;
+    const char *authority;
+    const char *path;
+    const char *why;
+  } rows[] = {
+      {"http://127.0.0.1:8080/push", "127.0.0.1", 8080U, "127.0.0.1:8080", "/push", NULL},
+      {"http://localhost/x?y=1", "localhost", 80U, "localhost", "/x?y=1", NULL},
+      {"http://[::1]:9/a/b", "::1", 9U, "[::1]:9", "/a/b", NULL},
+      {"http://[::1]/", "::1", 80U, "[::1]", "/", NULL},
+      {"http://[::1]", "::1", 80U, "[::1]", "/", NULL},
+      {"http://127.0.0.1:+80/", "127.0.0.1", 80U, "127.0.0.1:+80", "/", NULL},
+      {"http://127.0.0.1:65535", "127.0.0.1", 65535U, "127.0.0.1:65535", "/", NULL},
+      {"http://127.0.0.1:0/", "127.0.0.1", 0U, "127.0.0.1:0", "/", NULL},
+      {"https://127.0.0.1/", NULL, 0U, NULL, NULL, "push endpoint must use http://"},
+      {"HTTP://127.0.0.1/", NULL, 0U, NULL, NULL, "push endpoint must use http://"},
+      {"http:/", NULL, 0U, NULL, NULL, "push endpoint must use http://"},
+      {"http://", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://127.0.0.1/a b", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://127.0.0.1/a\tb", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://127.0.0.1/\r\nX: y", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://user:pw@127.0.0.1/", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://127.0.0.1/#frag", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http:///path", NULL, 0U, NULL, NULL, "push endpoint is malformed"},
+      {"http://[::1/", NULL, 0U, NULL, NULL, "push endpoint has an invalid IPv6 host"},
+      {"http://[::1]x/", NULL, 0U, NULL, NULL, "push endpoint has an invalid port"},
+      {"http://[::1]:65536/", NULL, 0U, NULL, NULL, "push endpoint has an invalid port"},
+      {"http://127.0.0.1:/", NULL, 0U, NULL, NULL, "push endpoint has an invalid port"},
+      {"http://127.0.0.1:65536/", NULL, 0U, NULL, NULL, "push endpoint has an invalid port"},
+      {"http://127.0.0.1:-1/", NULL, 0U, NULL, NULL, "push endpoint has an invalid port"},
+      {"http://::1/", NULL, 0U, NULL, NULL, "IPv6 push endpoints must use brackets"},
+      {"http://example.com/", NULL, 0U, NULL, NULL, "push endpoint must resolve to loopback"},
+      {"http://127.0.0.2/", NULL, 0U, NULL, NULL, "push endpoint must resolve to loopback"},
+      {"http://LOCALHOST/", NULL, 0U, NULL, NULL, "push endpoint must resolve to loopback"},
+      {"http://169.254.169.254/latest", NULL, 0U, NULL, NULL, "push endpoint must resolve to loopback"},
+      {"http://[::ffff:127.0.0.1]/", NULL, 0U, NULL, NULL, "push endpoint must resolve to loopback"},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    femu_ps_push_endpoint_t endpoint;
+    const char *why = NULL;
+    bool ok = femu_ps_push_endpoint_parse(femu_slice_from_cstr(rows[i].value), &endpoint, &why);
+    if (rows[i].host == NULL) {
+      if (ok || why == NULL || strcmp(why, rows[i].why) != 0) fprintf(stderr, "ps7 endpoint %s: %s\n", rows[i].value, why);
+      CHECK(!ok && why != NULL && strcmp(why, rows[i].why) == 0);
+      continue;
+    }
+    CHECK(ok);
+    CHECK(femu_slice_eq(endpoint.host, femu_slice_from_cstr(rows[i].host)) && endpoint.port == rows[i].port);
+    CHECK(femu_slice_eq(endpoint.authority, femu_slice_from_cstr(rows[i].authority)));
+    CHECK(femu_slice_eq(endpoint.path, femu_slice_from_cstr(rows[i].path)));
+  }
+}
+
+/* The acknowledgement policy (`PushAckPolicy`), the backoff (`push_backoff_after`), the body (`push_body`) and the
+ * request (`deliver_async`), which carries no credential. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_request(void) {
+  for (unsigned status = 0U; status < 1000U; status++) {
+    bool strict_ack = status == 102U || status == 200U || status == 201U || status == 202U || status == 204U;
+    CHECK(femu_ps_push_is_ack(true, (uint16_t)status) == strict_ack);
+    CHECK(femu_ps_push_is_ack(false, (uint16_t)status) == (status >= 200U && status <= 299U));
+  }
+  CHECK(femu_ps_push_backoff_nanos(0U) == 0);
+  CHECK(femu_ps_push_backoff_nanos(1U) == 100000000LL);
+  CHECK(femu_ps_push_backoff_nanos(2U) == 200000000LL);
+  CHECK(femu_ps_push_backoff_nanos(10U) == 51200000000LL);
+  CHECK(femu_ps_push_backoff_nanos(11U) == 60000000000LL);
+  CHECK(femu_ps_push_backoff_nanos(21U) == 60000000000LL);
+  CHECK(femu_ps_push_backoff_nanos(22U) == 60000000000LL);
+  CHECK(femu_ps_push_backoff_nanos(UINT32_MAX) == 60000000000LL);
+
+  femu_ps_attr_t attrs[2] = {{femu_slice_from_cstr("a"), femu_slice_from_cstr("x\"y\\z")},
+                             {femu_slice_from_cstr("b\n"), femu_slice_from_cstr("\x01\x7f\xc2\x85\xc2\xa0\xe3\x81\x82\r\t")}};
+  femu_ps_stored_t stored;
+  memset(&stored, 0, sizeof(stored));
+  stored.message_id = femu_slice_from_cstr("7");
+  stored.publish_nanos = PS7_CLOCK_SECONDS * 1000000000LL + 5;
+  stored.message.data = femu_slice_from_cstr("hi");
+  stored.message.attrs = attrs;
+  stored.message.attr_count = 2U;
+  stored.message.ordering_key = femu_slice_from_cstr("k\"");
+  femu_ps_buf_t body;
+  femu_ps_buf_init(&body);
+  femu_ps_push_body(&body, femu_slice_from_cstr(PS7_SUB), &stored, 3U, true);
+  const char *want =
+      "{\"message\":{\"data\":\"aGk=\",\"messageId\":\"7\",\"publishTime\":\"2026-01-02T03:04:05.000000005Z\","
+      "\"attributes\":{\"a\":\"x\\\"y\\\\z\",\"b\\n\":\"\\u0001\\u007f\\u0085\xc2\xa0\xe3\x81\x82\\r\\t\"},"
+      "\"orderingKey\":\"k\\\"\"},\"subscription\":\"projects/demo-app/subscriptions/orders-sub\",\"deliveryAttempt\":3}";
+  if (body.len != strlen(want) || memcmp(body.ptr, want, body.len) != 0) {
+    fprintf(stderr, "ps7 push body: %.*s\n", (int)body.len, body.ptr);
+  }
+  CHECK(body.len == strlen(want) && memcmp(body.ptr, want, body.len) == 0);
+  femu_ps_buf_free(&body);
+
+  /* No ordering key, no attempt, whole seconds, and the base64 padding of 0, 1 and 3 bytes. */
+  const char *data[3] = {"", "f", "foo"};
+  const char *b64[3] = {"", "Zg==", "Zm9v"};
+  for (int i = 0; i < 3; i++) {
+    memset(&stored, 0, sizeof(stored));
+    stored.message_id = femu_slice_from_cstr("8");
+    stored.publish_nanos = PS7_CLOCK_SECONDS * 1000000000LL;
+    stored.message.data = femu_slice_from_cstr(data[i]);
+    femu_ps_buf_init(&body);
+    femu_ps_push_body(&body, femu_slice_from_cstr(PS7_SUB), &stored, 1U, false);
+    char expect[512];
+    snprintf(expect, sizeof(expect),
+             "{\"message\":{\"data\":\"%s\",\"messageId\":\"8\",\"publishTime\":\"2026-01-02T03:04:05Z\","
+             "\"attributes\":{}},\"subscription\":\"projects/demo-app/subscriptions/orders-sub\"}",
+             b64[i]);
+    CHECK(body.len == strlen(expect) && memcmp(body.ptr, expect, body.len) == 0);
+    femu_ps_buf_free(&body);
+  }
+
+  femu_ps_push_endpoint_t endpoint;
+  const char *why = NULL;
+  CHECK(femu_ps_push_endpoint_parse(femu_slice_from_cstr("http://localhost:8085/hook?x=1"), &endpoint, &why));
+  femu_ps_buf_t request;
+  femu_ps_buf_init(&request);
+  femu_ps_push_request(&request, &endpoint, femu_slice_from_cstr("{}"));
+  const char *want_request = "POST /hook?x=1 HTTP/1.1\r\nHost: localhost:8085\r\nContent-Type: application/json\r\n"
+                             "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+  CHECK(request.len == strlen(want_request) && memcmp(request.ptr, want_request, request.len) == 0);
+  femu_ps_buf_free(&request);
+}
+
+/* `read_http_response_status` (push.rs:385) over what has arrived: framing by Content-Length, chunks or the close,
+ * 204/304 without a body, informational responses (at most 8, and 102 alone at the close), the status line, and the
+ * 256 KiB Content-Length bound. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_response(void) {
+  struct {
+    const char *bytes;
+    bool eof;
+    femu_ps_push_response_t want;
+    unsigned status;
+    const char *why;
+  } rows[] = {
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint closed before completing response body"},
+      {"HTTP/1.1 200 OK\r\ncontent-length:  +2 \r\n\r\nok", false, FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok", false, FEMU_PS_PUSH_RESPONSE_DONE, 200U,
+       NULL},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nok", false, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned conflicting Content-Length headers"},
+      {"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned an invalid Content-Length"},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint response is too large"},
+      {"HTTP/1.1 204 No Content\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_DONE, 204U, NULL},
+      {"HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_DONE, 304U, NULL},
+      {"HTTP/1.1 200 OK\r\n\r\nabc", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 200 OK\r\n\r\nabc", true, FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.0 404 Not Found\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_DONE, 404U, NULL},
+      {"HTTP/1.1 200\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 078 OK\r\nContent-Length: 0\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_DONE, 78U, NULL},
+      {"HTTP/1.1 999 X\r\nContent-Length: 0\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_DONE, 999U, NULL},
+      {"HTTP/1.1 200x\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U, "push endpoint returned an invalid status"},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", false,
+       FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n+3;x=y\r\nabc\r\n0\r\nX: y\r\n\r\n", false,
+       FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint closed before completing chunked response"},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint closed before terminating chunked response"},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY", false, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned malformed chunk framing"},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned invalid chunk size"},
+      {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n \xc2\xa0" "3 \r\nabc\r\n0\r\n\r\n", false,
+       FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", false,
+       FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 102 Processing\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_DONE, 102U, NULL},
+      {"HTTP/1.1 102 Processing\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 100 Continue\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint closed after an informational response"},
+      {"HTTP/2 200\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U, "push endpoint returned an invalid HTTP status line"},
+      {"HTTP/1.1 20 OK\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U, "push endpoint returned an invalid status"},
+      {"HTTP/1.1 2000\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U, "push endpoint returned an invalid status"},
+      {"HTTP/1.1 200 \xff\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned a non-UTF-8 status line"},
+      {"HTTP/1.1 200 OK\r\nX: \xe9\r\nContent-Length: 0\r\n\r\n", false, FEMU_PS_PUSH_RESPONSE_DONE, 200U, NULL},
+      {"HTTP/1.1 200 OK\r\nBroken\r\n\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U,
+       "push endpoint returned a malformed HTTP header"},
+      {"HTTP/1.1 200 OK\r\n", false, FEMU_PS_PUSH_RESPONSE_MORE, 0U, NULL},
+      {"HTTP/1.1 200 OK\r\n", true, FEMU_PS_PUSH_RESPONSE_ERROR, 0U, "push endpoint returned an incomplete HTTP response"},
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    uint16_t status = 0U;
+    const char *why = NULL;
+    femu_ps_push_response_t got = femu_ps_push_response_read((const uint8_t *)rows[i].bytes, strlen(rows[i].bytes),
+                                                             rows[i].eof, &status, &why);
+    if (got != rows[i].want) fprintf(stderr, "ps7 push response row %zu: got %d (%s)\n", i, (int)got, why);
+    CHECK(got == rows[i].want);
+    if (got == FEMU_PS_PUSH_RESPONSE_DONE) CHECK(status == rows[i].status);
+    if (got == FEMU_PS_PUSH_RESPONSE_ERROR) CHECK(why != NULL && strcmp(why, rows[i].why) == 0);
+  }
+  /* Eight informational responses before the final one are read; a ninth is one too many. */
+  for (int informational = 8; informational <= 9; informational++) {
+    char bytes[1024] = "";
+    for (int k = 0; k < informational; k++) strcat(bytes, "HTTP/1.1 100 Continue\r\n\r\n");
+    strcat(bytes, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    uint16_t status = 0U;
+    const char *why = NULL;
+    femu_ps_push_response_t got =
+        femu_ps_push_response_read((const uint8_t *)bytes, strlen(bytes), false, &status, &why);
+    if (informational == 8) {
+      CHECK(got == FEMU_PS_PUSH_RESPONSE_DONE && status == 200U);
+    } else {
+      CHECK(got == FEMU_PS_PUSH_RESPONSE_ERROR && strcmp(why, "push endpoint sent too many informational responses") == 0);
+    }
+  }
+  /* A Content-Length body of exactly 256 KiB completes. */
+  static uint8_t big[300000];
+  const char *head = "HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n";
+  size_t head_len = strlen(head);
+  memcpy(big, head, head_len);
+  memset(big + head_len, 'b', 262144U);
+  uint16_t status = 0U;
+  const char *why = NULL;
+  CHECK(femu_ps_push_response_read(big, head_len + 262143U, false, &status, &why) == FEMU_PS_PUSH_RESPONSE_MORE);
+  CHECK(femu_ps_push_response_read(big, head_len + 262144U, false, &status, &why) == FEMU_PS_PUSH_RESPONSE_DONE &&
+        status == 200U);
+}
+
+/* One row of verification/pict/pubsub-push-response.pict: the answer is built from the row, the verdict follows the
+ * rule in the model's header. */
+static void ps7_push_pict_row(char **f) {
+  static const char *const kProfile[] = {"emulator", "strict"};
+  static const char *const kFraming[] = {"length", "chunked", "close"};
+  static const char *const kArrival[] = {"whole", "bytewise"};
+  int profile = ps7_pick(f[0], kProfile, 2), framing = ps7_pick(f[3], kFraming, 3), arrival = ps7_pick(f[4], kArrival, 2);
+  unsigned status = (unsigned)strtoul(f[1], NULL, 10);
+  int informational = atoi(f[2]);
+  CHECK(profile >= 0 && framing >= 0 && arrival >= 0 && status > 0U && informational >= 0 && informational <= 9);
+  if (profile < 0 || framing < 0 || arrival < 0 || informational < 0 || informational > 9) return;
+  char answer[1024] = "";
+  for (int i = 0; i < informational; i++) strcat(answer, "HTTP/1.1 100 Continue\r\n\r\n");
+  bool needs_close = status == 102U || (framing == 2 && status != 204U && status != 304U);
+  char line[64];
+  snprintf(line, sizeof(line), "HTTP/1.1 %s Reason\r\n", f[1]);
+  strcat(answer, line);
+  if (status != 102U) {
+    if (framing == 0) strcat(answer, "Content-Length: 2\r\n\r\n");
+    if (framing == 1) strcat(answer, "Transfer-Encoding: chunked\r\n\r\n");
+    if (framing == 2) strcat(answer, "X-Framing: close\r\n\r\n");
+    if (status != 204U && status != 304U) strcat(answer, framing == 1 ? "2\r\nok\r\n0\r\n\r\n" : "ok");
+  } else {
+    strcat(answer, "\r\n");
+  }
+  size_t len = strlen(answer);
+  uint16_t got = 0U;
+  const char *why = NULL;
+  if (informational == 9) {
+    CHECK(femu_ps_push_response_read((const uint8_t *)answer, len, true, &got, &why) == FEMU_PS_PUSH_RESPONSE_ERROR &&
+          strcmp(why, "push endpoint sent too many informational responses") == 0);
+    return;
+  }
+  if (arrival == 1) {
+    for (size_t n = 0U; n < len; n++) {
+      femu_ps_push_response_t r = femu_ps_push_response_read((const uint8_t *)answer, n, false, &got, &why);
+      if (r != FEMU_PS_PUSH_RESPONSE_MORE) fprintf(stderr, "ps7 push pict prefix %zu of %s: %d\n", n, answer, (int)r);
+      CHECK(r == FEMU_PS_PUSH_RESPONSE_MORE);
+    }
+  }
+  femu_ps_push_response_t whole = femu_ps_push_response_read((const uint8_t *)answer, len, false, &got, &why);
+  CHECK(whole == (needs_close ? FEMU_PS_PUSH_RESPONSE_MORE : FEMU_PS_PUSH_RESPONSE_DONE));
+  if (needs_close) whole = femu_ps_push_response_read((const uint8_t *)answer, len, true, &got, &why);
+  bool ok = whole == FEMU_PS_PUSH_RESPONSE_DONE && got == status;
+  if (!ok) fprintf(stderr, "ps7 push pict %s/%s/%s/%s/%s: %d %u\n", f[0], f[1], f[2], f[3], f[4], (int)whole, got);
+  CHECK(ok);
+  bool ack = profile == 1 ? (status == 102U || status == 200U || status == 201U || status == 202U || status == 204U)
+                          : (status >= 200U && status <= 299U);
+  CHECK(femu_ps_push_is_ack(profile == 1, got) == ack);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_7_push_pict(void) {
+  static const char *const kFiles[2] = {"verification/pict/pubsub-push-response.tsv",
+                                        "verification/pict/pubsub-push-response.seed.tsv"};
+  for (size_t file = 0U; file < 2U; file++) {
+    FILE *fp = fopen(kFiles[file], "r");
+    CHECK(fp != NULL);
+    if (fp == NULL) continue;
+    char line[256];
+    size_t rows = 0U;
+    bool header = true;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+      line[strcspn(line, "\r\n")] = '\0';
+      if (header) {
+        header = false;
+        continue;
+      }
+      if (line[0] == '\0') continue;
+      char *fields[6];
+      CHECK(ps2_split_tabs(line, fields, 6U) == 5U);
+      ps7_push_pict_row(fields);
+      rows++;
+    }
+    fclose(fp);
+    CHECK(rows >= (file == 0U ? 50U : 12U));
+  }
+}
+
+/* One REST request with a JSON body and, when given, an `Authorization` value; reads the whole answer (its head
+ * and its Content-Length body), which must be 200. */
+static void ps7_rest(femu_server_t *srv, int fd, const char *method, const char *path, const char *auth,
+                     const char *body) {
+  char req[2048];
+  int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost\r\n%s%s%sContent-Length: %zu\r\n\r\n%s",
+                   method, path, auth != NULL ? "Authorization: " : "", auth != NULL ? auth : "",
+                   auth != NULL ? "\r\n" : "", strlen(body), body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  m7_send_all(srv, fd, req, (size_t)n);
+  static char buf[8192];
+  size_t len = 0U;
+  bool complete = false;
+  for (int spin = 0; spin < 3000 && !complete; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, buf + len, sizeof(buf) - 1U - len);
+    if (r > 0) len += (size_t)r;
+    buf[len] = '\0';
+    const char *end = strstr(buf, "\r\n\r\n");
+    const char *cl = strstr(buf, "Content-Length: ");
+    complete = end != NULL && cl != NULL && len >= (size_t)(end + 4 - buf) + (size_t)strtoul(cl + 16, NULL, 10);
+  }
+  CHECK(complete && strncmp(buf, "HTTP/1.1 200", 12U) == 0);
+}
+
+/* Turns the reactor until the push listener `lfd` has a connection and one whole request (its head and its
+ * Content-Length body) has come in, into `req`. Returns the connection, or -1 when none came within `steps` turns. */
+static int ps7_push_accept(femu_server_t *srv, int lfd, char *req, size_t cap, size_t *len, int steps) {
+  int fd = -1;
+  for (int i = 0; i < steps && fd < 0; i++) {
+    (void)femu_server_step(srv, 1);
+    fd = accept(lfd, NULL, NULL);
+  }
+  *len = 0U;
+  if (fd < 0) return -1;
+  CHECK(femu_set_nonblocking_cloexec(fd));
+  for (int i = 0; i < 2000; i++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = recv(fd, req + *len, cap - 1U - *len, 0);
+    if (r > 0) *len += (size_t)r;
+    req[*len] = '\0';
+    const char *end = strstr(req, "\r\n\r\n");
+    const char *cl = strstr(req, "Content-Length: ");
+    if (end != NULL && cl != NULL && *len >= (size_t)(end + 4 - req) + (size_t)strtoul(cl + 16, NULL, 10)) break;
+  }
+  return fd;
+}
+
+/* Sends `len` bytes of `bytes` to the pusher (turning the reactor while the socket is full), then closes when
+ * `close_after`; turns the reactor a little more so the answer is read. */
+static void ps7_push_answer(femu_server_t *srv, int fd, const char *bytes, size_t len, bool close_after) {
+  size_t sent = 0U;
+  for (int i = 0; i < 100000 && sent < len; i++) {
+    ssize_t w = send(fd, bytes + sent, len - sent, 0);
+    if (w > 0) sent += (size_t)w;
+    (void)femu_server_step(srv, 1);
+  }
+  CHECK(sent == len);
+  if (close_after) close(fd);
+  for (int i = 0; i < 20; i++) (void)femu_server_step(srv, 1);
+}
+
+/* Whether the pusher closed `fd` (a read sees the end of the stream). */
+static bool ps7_push_closed(femu_server_t *srv, int fd) {
+  for (int i = 0; i < 200; i++) {
+    char sink[256];
+    ssize_t r = recv(fd, sink, sizeof(sink), 0);
+    if (r == 0) return true;
+    (void)femu_server_step(srv, 1);
+  }
+  return false;
+}
+
+/* Moves the server's (pinned) virtual clock forward by `ms`. */
+static void ps7_advance_logical(femu_server_t *srv, uint64_t ms) {
+  femu_i128_t delta = {0, ms * 1000000ULL};
+  femu_i128_t source = {0, 0U};
+  CHECK(femu_vclock_advance(&srv->clock, delta, source) == FEMU_CLOCK_OK);
+}
+
+/* Push over the network (lib.rs `deliver_push_messages`, push.rs `deliver`) in both profiles: a publication reaches
+ * the loopback endpoint as a POST with only Host, Content-Type, Content-Length and Connection (the client's bearer
+ * token, which strict requires, goes nowhere); an acknowledging answer acknowledges, anything else nacks and holds the
+ * subscription back 100 ms on the logical clock (strict refuses 203, the emulator takes any 2xx); the ack deadline
+ * bounds the wait for an answer (not at 9 999 ms, at 10 000 ms); an answer is read up to 256 KiB in all (one byte
+ * more fails); a refused connection fails; an endpoint the delivery rule refuses is never contacted; a subscription
+ * deleted while its request is in flight is left alone. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    g_ps7_now = 5000U;
+    femu_product_port_set_clock(ps7_clock);
+    femu_ps_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.strict = strict != 0;
+    settings.local_bearer_token = strict != 0 ? "secret-token-ps7" : NULL;
+    settings.seed = PS7_SEED;
+    femu_server_t srv;
+    ps7_port_start(&srv, &settings);
+    femu_ps_pusher_t *pusher = femu_ps_port_pusher(&srv);
+    CHECK(pusher != NULL);
+    uint16_t push_port = 0U;
+    int lfd = femu_tcp_listen_loopback(0U, &push_port);
+    CHECK(lfd >= 0);
+    int fd = ps7_connect(&srv);
+    const char *auth = strict != 0 ? "Bearer secret-token-ps7" : NULL;
+    char body[512];
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", auth, "{}");
+    snprintf(body, sizeof(body),
+             "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/hook"
+             "\"}}",
+             (unsigned)push_port);
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/push-sub", auth, body);
+    femu_slice_t sub = femu_slice_from_cstr("projects/demo-app/subscriptions/push-sub");
+    const char *publish = "{\"messages\":[{\"data\":\"eA==\",\"attributes\":{\"k\":\"v\"}}]}";
+
+    /* Delivered and acknowledged; no credential reaches the endpoint. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    static char req[16384];
+    size_t req_len = 0U;
+    int conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    char host[64];
+    snprintf(host, sizeof(host), "Host: 127.0.0.1:%u\r\n", (unsigned)push_port);
+    CHECK(strncmp(req, "POST /hook HTTP/1.1\r\n", 21U) == 0 && strstr(req, host) != NULL);
+    CHECK(strstr(req, "Content-Type: application/json\r\n") != NULL && strstr(req, "Connection: close\r\n") != NULL);
+    const char *head_end = strstr(req, "\r\n\r\n");
+    CHECK(head_end != NULL);
+    size_t lines = 0U;
+    for (const char *p = req; p < head_end; p++) lines += (p[0] == '\r' && p[1] == '\n') ? 1U : 0U;
+    CHECK(lines == 4U); /* the request line and exactly three more headers before the blank line */
+    CHECK(strcasestr(req, "authorization") == NULL && strstr(req, "secret-token") == NULL);
+    CHECK(strstr(req, "\"data\":\"eA==\"") != NULL && strstr(req, "\"attributes\":{\"k\":\"v\"}") != NULL);
+    CHECK(strstr(req, "\"subscription\":\"projects/demo-app/subscriptions/push-sub\"}") != NULL);
+    const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    ps7_push_answer(&srv, conn, ok, strlen(ok), false);
+    CHECK(ps7_push_closed(&srv, conn));
+    close(conn);
+    int64_t resume = 0;
+    uint32_t failures = 0U;
+    CHECK(femu_ps_pusher_active(pusher) == 0U && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+    g_ps7_now += 25U;
+    CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0); /* acknowledged: not sent again */
+
+    /* 203: strict nacks and backs off; the emulator acknowledges. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    const char *non_auth = "HTTP/1.1 203 Non-Authoritative Information\r\nContent-Length: 0\r\n\r\n";
+    ps7_push_answer(&srv, conn, non_auth, strlen(non_auth), true);
+    femu_ps_reading_t now = {0, 0U, true};
+    now.logical = PS7_CLOCK_SECONDS * 1000000000LL;
+    if (strict != 0) {
+      CHECK(femu_ps_pusher_backoff(pusher, sub, &resume, &failures) && failures == 1U);
+      CHECK(resume == now.logical + 100000000LL);
+      /* Held back while the logical clock stands still, however often it is looked at. */
+      g_ps7_now += 25U;
+      CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
+      ps7_advance_logical(&srv, 99U);
+      g_ps7_now += 25U;
+      CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
+      ps7_advance_logical(&srv, 1U);
+      g_ps7_now += 25U;
+      conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+      CHECK(conn >= 0 && strstr(req, "\"data\":\"eA==\"") != NULL);
+      /* A second failure doubles the wait; a success clears it. */
+      ps7_push_answer(&srv, conn, non_auth, strlen(non_auth), true);
+      CHECK(femu_ps_pusher_backoff(pusher, sub, &resume, &failures) && failures == 2U);
+      CHECK(resume == now.logical + 100000000LL + 200000000LL);
+      ps7_advance_logical(&srv, 200U);
+      g_ps7_now += 25U;
+      conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+      CHECK(conn >= 0);
+      ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+    }
+    CHECK(!femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+    g_ps7_now += 25U;
+    CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
+
+    /* The ack deadline (10 s) bounds the answer. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    g_ps7_now += 9999U;
+    for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
+    CHECK(femu_ps_pusher_active(pusher) == 1U && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+    g_ps7_now += 1U;
+    CHECK(ps7_push_closed(&srv, conn));
+    close(conn);
+    CHECK(femu_ps_pusher_active(pusher) == 0U);
+    CHECK(femu_ps_pusher_backoff(pusher, sub, &resume, &failures) && failures == 1U);
+    ps7_advance_logical(&srv, 100U);
+    g_ps7_now += 25U;
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+    CHECK(!femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+
+    /* The answer's size: 256 KiB in all is read (closed-delimited), one byte more fails. */
+    static char large[262145];
+    const char *large_head = "HTTP/1.1 200 OK\r\n\r\n";
+    memset(large, 'z', sizeof(large));
+    memcpy(large, large_head, strlen(large_head));
+    for (int over = 0; over < 2; over++) {
+      ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+      conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+      CHECK(conn >= 0);
+      ps7_push_answer(&srv, conn, large, 262144U + (size_t)over, true);
+      for (int i = 0; i < 50; i++) (void)femu_server_step(&srv, 1);
+      CHECK(femu_ps_pusher_active(pusher) == 0U);
+      CHECK(femu_ps_pusher_backoff(pusher, sub, &resume, &failures) == (over == 1));
+      if (over == 1) {
+        ps7_advance_logical(&srv, 100U);
+        g_ps7_now += 25U;
+        conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+        CHECK(conn >= 0);
+        ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+      }
+    }
+
+    /* An update that stops pushing while a request is in flight keeps the incarnation: the answer still
+     * acknowledges, and nothing is left to pull. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/push-sub:modifyPushConfig", auth,
+             "{\"pushConfig\":{}}");
+    ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+    CHECK(femu_ps_pusher_active(pusher) == 0U && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+    femu_ps_pull_result_t pulled;
+    femu_ps_pull_result_init(&pulled);
+    bool report = false;
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    CHECK(femu_ps_service_pull(femu_ps_port_service(&srv), sub, 10U, false, ps7_reading(), &pulled, &report, &err));
+    CHECK(pulled.received_count == 0U);
+    femu_ps_pull_result_free(&pulled);
+    femu_ps_error_reset(&err);
+    char restore[160];
+    snprintf(restore, sizeof(restore), "{\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/hook\"}}",
+             (unsigned)push_port);
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/push-sub:modifyPushConfig", auth, restore);
+
+    /* A subscription deleted while its request is in flight: the request is dropped at once, nothing is recorded. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0);
+    ps7_rest(&srv, fd, "DELETE", "/v1/projects/demo-app/subscriptions/push-sub", auth, "");
+    CHECK(ps7_push_closed(&srv, conn));
+    close(conn);
+    CHECK(femu_ps_pusher_active(pusher) == 0U && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+
+    /* A refused connection fails at once. */
+    close(lfd);
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/push-sub", auth, body);
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    for (int i = 0; i < 200 && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures); i++) {
+      (void)femu_server_step(&srv, 1);
+    }
+    CHECK(femu_ps_pusher_backoff(pusher, sub, &resume, &failures) && failures == 1U);
+
+    if (strict != 0) {
+      /* Strict admits an https endpoint anywhere; the delivery rule never contacts it. */
+      ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/remote-sub", auth,
+               "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":"
+               "\"https://example.com/push\"}}");
+      ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+      for (int i = 0; i < 50; i++) (void)femu_server_step(&srv, 1);
+      CHECK(femu_ps_pusher_active(pusher) == 0U);
+      CHECK(!femu_ps_pusher_backoff(pusher, femu_slice_from_cstr("projects/demo-app/subscriptions/remote-sub"), &resume,
+                                    &failures));
+    }
+    close(fd);
+    femu_server_destroy(&srv);
+    femu_product_port_set_clock(NULL);
+  }
+}
+
+/* `MAX_PUSH_WORKERS`: with 257 push subscriptions waiting on an endpoint that does not answer, 256 requests are in
+ * flight and the last subscription waits for a free worker, however long it waits; one answered frees a worker for it.
+ * (The listener's backlog refuses some of the first connections; those subscriptions back off and come again.) */
+static FEMU_TEST_NOINLINE void test_ps_7_push_workers(void) {
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_server_t srv;
+  ps7_port_start(&srv, NULL);
+  femu_ps_pusher_t *pusher = femu_ps_port_pusher(&srv);
+  uint16_t push_port = 0U;
+  int lfd = femu_tcp_listen_loopback(0U, &push_port);
+  CHECK(lfd >= 0);
+  int fd = ps7_connect(&srv);
+  ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", NULL, "{}");
+  char body[256], path[128];
+  snprintf(body, sizeof(body),
+           "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/\"}}",
+           (unsigned)push_port);
+  for (int i = 0; i < 257; i++) {
+    snprintf(path, sizeof(path), "/v1/projects/demo-app/subscriptions/s-%03d", i);
+    ps7_rest(&srv, fd, "PUT", path, NULL, body);
+  }
+  static int conns[300];
+  size_t accepted = 0U;
+  ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", NULL, "{\"messages\":[{\"data\":\"eA==\"}]}");
+  for (int i = 0; i < 20000 && accepted < 256U; i++) {
+    (void)femu_server_step(&srv, 1);
+    int c = accept(lfd, NULL, NULL);
+    if (c >= 0) conns[accepted++] = c;
+    if (i % 20 == 19) {
+      ps7_advance_logical(&srv, 1000U);
+      g_ps7_now += 25U;
+    }
+  }
+  CHECK(accepted == 256U);
+  /* Every backoff has run out, and still nothing more is sent. */
+  for (int round = 0; round < 4; round++) {
+    ps7_advance_logical(&srv, 60000U);
+    g_ps7_now += 25U;
+    for (int i = 0; i < 20; i++) {
+      (void)femu_server_step(&srv, 1);
+      int c = accept(lfd, NULL, NULL);
+      CHECK(c < 0);
+      if (c >= 0) close(c);
+    }
+  }
+  CHECK(femu_ps_pusher_active(pusher) == 256U);
+  /* One answer frees a worker; the waiting subscription gets it. */
+  const char *ok = "HTTP/1.1 204 No Content\r\n\r\n";
+  CHECK(send(conns[0], ok, strlen(ok), 0) == (ssize_t)strlen(ok));
+  int last = -1;
+  for (int i = 0; i < 4000 && last < 0; i++) {
+    (void)femu_server_step(&srv, 1);
+    if (i == 10) g_ps7_now += 25U;
+    last = accept(lfd, NULL, NULL);
+  }
+  CHECK(last >= 0 && femu_ps_pusher_active(pusher) == 256U);
+  close(last);
+  for (size_t i = 0U; i < accepted; i++) close(conns[i]);
+  close(lfd);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
 }
