@@ -20,6 +20,7 @@
   X(test_rtdb_12_diagnostics)                \
   X(test_rtdb_12_depth_bounds)               \
   X(test_rtdb_12_hostile_text)               \
+  X(test_rtdb_12_lexical_edges)              \
   X(test_rtdb_12_java_classes)               \
   X(test_rtdb_12_regex_guard)                \
   X(test_rtdb_12_regex_steps)                \
@@ -926,6 +927,63 @@ static void test_rtdb_12_descend(void) {
   CHECK(femu_rtdb_rules_descend(root, (const uint8_t *)"\xEF\xBF\xBD", 3U, &wildcard) == NULL);
   femu_rtdb_rules_free(rules);
   femu_rtdb_rules_free(NULL);
+}
+
+/* --- The edges of each character class the readers test: whitespace, comments, the first letter, surrogate pairs,
+   string escapes (what each decodes to) --- */
+
+static void test_rtdb_12_lexical_edges(void) {
+  /* Whitespace is `char::is_whitespace`: U+0009..U+000D and U+2000..U+200A, not the units beside them. A `/` at
+     the end is not a comment; a comment left open ends the file. The first letter of a file that is not an object
+     chooses the word. */
+  rt12_expect_error("\x08""{\"rules\":{}}", "1:1: Expected '{'.");
+  rt12_expect_dump("\x09""{\"rules\":{}}", "{}");
+  rt12_expect_dump("\x0D""{\"rules\":{}}", "{}");
+  rt12_expect_error("\x0E""{\"rules\":{}}", "1:1: Expected '{'.");
+  rt12_expect_error("\xE1""\xBF""\xBF""{\"rules\":{}}", "1:1: Expected '{'.");
+  rt12_expect_dump("\xE2""\x80""\x80""{\"rules\":{}}", "{}");
+  rt12_expect_dump("\xE2""\x80""\x8A""{\"rules\":{}}", "{}");
+  rt12_expect_error("\xE2""\x80""\x8B""{\"rules\":{}}", "1:1: Expected '{'.");
+  rt12_expect_error("{\"rules\":{}}/", "1:14: Expected '/' or '*'.");
+  rt12_expect_error("{\"rules\":{}} /", "1:15: Expected '/' or '*'.");
+  rt12_expect_error("{\"rules\":{}} /* *", "1:18: Unexpected EOF.");
+  rt12_expect_error("{\"rules\":{}} /*", "1:16: Unexpected EOF.");
+  rt12_expect_dump("{\"rules\":{}} //", "{}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\udc00\":{}}}", "{\"\\xF0\\x90\\x80\\x80\":{}}");
+  rt12_expect_dump("{\"rules\":{\"\xED""\x9F""\xBF""\\udc00\":{\".read\":true}}}", "{!\"\\xED\\x9F\\xBF\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\udbff\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\xF4""\x8F""\xBF""\xBF""\":{\".read\":true}}}", "{\"\\xF4\\x8F\\xBF\\xBF\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udbff\xEE""\x80""\x80""\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\xEE\\x80\\x80\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udc00\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udfff\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\xED""\x9F""\xBF""\":{\".read\":true}}}", "{\"\\xED\\x9F\\xBF\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\xEE""\x80""\x80""\":{\".read\":true}}}", "{\"\\xEE\\x80\\x80\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\xF0""\x90""\x80""\x80""\":{\".read\":true}}}", "{\"\\xF0\\x90\\x80\\x80\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800x\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBDx\\x000\":{.read=true}}");
+  /* String escapes decode as JavaScript's do: the six letters, `\\x` and `\\u` with their digits (or the letter
+     itself when the digits are short), legacy octal up to \\377, anything else as itself. */
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\n\\\\t\\\\r\\\\b\\\\f\\\\v' == auth.uid\"}}", "{.read=(== @0:B s:\"\\x0A\\x09\\x0D\\x08\\x0C\\x0B\" (.uid @18:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\x41\\\\u0042\\\\x4g\\\\u12' == auth.uid\"}}", "{.read=(== @0:B s:\"ABx4gu12\" (.uid @24:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\x' == auth.uid\"}}", "{.read=(== @0:B s:\"x\" (.uid @8:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\u004' == auth.uid\"}}", "{.read=(== @0:B s:\"u004\" (.uid @11:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\101\\\\7\\\\377\\\\400\\\\08\\\\1234\\\\3777\\\\4000' == auth.uid\"}}", "{.read=(== @0:B s:\"A\\x07\\xC3\\xBF 0\\x008S4\\xC3\\xBF7 00\" (.uid @38:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\q\\\\'\\\\\\\"' == auth.uid\"}}", "{.read=(== @0:B s:\"q'\\x22\" (.uid @12:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\0' == auth.uid\"}}", "{.read=(== @0:B s:\"\\x00\" (.uid @8:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\8\\\\9' == auth.uid\"}}", "{.read=(== @0:B s:\"89\" (.uid @10:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\/' == auth.uid\"}}", "{.read=(== @0:B s:\"/\" (.uid @8:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uD800\\\\uDC00' == auth.uid\"}}", "{.read=(== @0:B s:\"\\xF0\\x90\\x80\\x80\" (.uid @18:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uFFFF\\\\uffff\\\\xFF\\\\xfF' == auth.uid\"}}", "{.read=(== @0:B s:\"\\xEF\\xBF\\xBF\\xEF\\xBF\\xBF\\xC3\\xBF\\xC3\\xBF\" (.uid @26:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\u00Ag' == auth.uid\"}}", "{.read=(== @0:B s:\"u00Ag\" (.uid @12:SNBJE v:auth))}");
+  rt12_expect_error("`", "1:1: Expected '{'.");
+  rt12_expect_error("@", "1:1: Expected '{'.");
+  rt12_expect_error("[", "1:1: Expected '{'.");
+  rt12_expect_error("{", "1:2: Expected 'rules' property.");
+  rt12_expect_error("a", "1:1: Parse error.");
+  rt12_expect_error("z", "1:1: Parse error.");
+  rt12_expect_error("A", "1:1: Parse error.");
+  rt12_expect_error("Z", "1:1: Parse error.");
+  rt12_expect_error("t", "1:2: Unexpected EOF.");
 }
 
 /* --- The steps of the regex check: pinned, so a sort or a split that costs more (or less) is seen --- */

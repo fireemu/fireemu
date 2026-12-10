@@ -10,6 +10,7 @@ test_rtdb_12_rule_places
 test_rtdb_12_diagnostics
 test_rtdb_12_depth_bounds
 test_rtdb_12_hostile_text
+test_rtdb_12_lexical_edges
 test_rtdb_12_java_classes
 test_rtdb_12_regex_guard
 test_rtdb_12_regex_steps
