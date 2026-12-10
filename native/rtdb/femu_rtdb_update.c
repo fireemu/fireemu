@@ -468,6 +468,23 @@ femu_rtdb_err_t femu_rtdb_json_resolve(const femu_rtdb_tree_t *tree, const femu_
 
 /* --- The echo of a PATCH (rest.rs `patch_echo`) --- */
 
+size_t femu_rtdb_keys_after(const uint8_t *text, size_t len, size_t skip, femu_slice_t *out, size_t cap) {
+  size_t key = 0U, start = 0U, written = 0U;
+  if (len == 0U) {
+    return 0U;
+  }
+  for (size_t at = 0U; at <= len; at++) {
+    if (at == len || text[at] == (uint8_t)'/') {
+      if (key >= skip && written < cap) {
+        out[written++] = femu_slice_from_bytes(text + start, at - start);
+      }
+      key++;
+      start = at + 1U;
+    }
+  }
+  return written;
+}
+
 static bool echo_node(const femu_rtdb_write_node_t *node, const femu_rtdb_json_t *const *values, femu_arena_t *arena,
                       femu_rtdb_json_ordered_t *out) {
   memset(out, 0, sizeof(*out));
@@ -521,21 +538,12 @@ bool femu_rtdb_patch_echo(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *
     raw[i] = entries[i].key;
     /* The entry's keys below the base: the joined path's keys after the base's. */
     const femu_rtdb_path_t *path = paths[i];
-    depths[i] = path->depth > skip ? path->depth - skip : 0U;
-    femu_slice_t *list = (femu_slice_t *)femu_arena_calloc(arena, depths[i] + 1U, sizeof(*list));
+    size_t below = path->depth > skip ? path->depth - skip : 0U;
+    femu_slice_t *list = (femu_slice_t *)femu_arena_calloc(arena, below + 1U, sizeof(*list));
     if (list == NULL) {
       return false;
     }
-    size_t key = 0U, start = 0U;
-    for (size_t at = 0U; at <= path->len; at++) {
-      if (at == path->len || path->text[at] == (uint8_t)'/') {
-        if (key >= skip) {
-          list[key - skip] = femu_slice_from_bytes(path->text + start, at - start);
-        }
-        key++;
-        start = at + 1U;
-      }
-    }
+    depths[i] = femu_rtdb_keys_after(path->text, path->len, skip, list, below);
     keys[i] = list;
   }
   femu_rtdb_write_node_t root;

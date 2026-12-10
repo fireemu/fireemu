@@ -67,6 +67,10 @@ femu_rtdb_err_t femu_rtdb_json_resolve(const femu_rtdb_tree_t *tree, const femu_
                                        const femu_rtdb_json_t *value, int64_t now_millis, femu_arena_t *arena,
                                        const femu_rtdb_json_t **out);
 
+/* The keys of the path text `text` (keys joined by `/`; empty: none) after its first `skip`, at most `cap` of them,
+ * into `out`, each a slice of `text` without `/`; the number written. */
+size_t femu_rtdb_keys_after(const uint8_t *text, size_t len, size_t skip, femu_slice_t *out, size_t cap);
+
 /* `patch_echo`: the answer to a PATCH at `base` whose entries name the parsed paths `paths` (base joined with each
  * key): each entry's value resolved against `tree` (a value the reference cannot resolve echoes as null), gathered by
  * path in write order. False when memory ran out. */
