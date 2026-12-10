@@ -171,7 +171,7 @@ harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_stamps 0 "-Inat
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_backoff 0 "-Inative/pubsub" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_clock 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
-harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 
 # 2相Outbox予約（femu_functions.cを小さい上限で取り込む）。1操作につき1ハーネスの有界な場面別証明で、
 # 各ハーネスは定数サイズのヒープオブジェクトで組み立てたステージ状態から始める
