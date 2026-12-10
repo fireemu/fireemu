@@ -351,7 +351,12 @@ pub fn java_double(value: f64) -> String {
         return "NaN".to_owned();
     }
     if value.is_infinite() {
-        return if value < 0.0 { "-Infinity" } else { "Infinity" }.to_owned();
+        return if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_owned();
     }
     if value == 0.0 {
         return if value.is_sign_negative() {
@@ -366,15 +371,11 @@ pub fn java_double(value: f64) -> String {
     if digits.len() == 1 {
         (digits, exponent) = nearest_two_digits(magnitude);
     }
-    let sign = if value < 0.0 { "-" } else { "" };
+    let sign = if value.is_sign_negative() { "-" } else { "" };
     if (1e-3..1e7).contains(&magnitude) {
         if exponent >= 0 {
             let point = usize::try_from(exponent).unwrap_or(0) + 1;
-            let whole: String = if digits.len() > point {
-                digits[..point].to_owned()
-            } else {
-                format!("{digits}{}", "0".repeat(point - digits.len()))
-            };
+            let whole = format!("{:0<point$}", &digits[..digits.len().min(point)]);
             let fraction = if digits.len() > point {
                 &digits[point..]
             } else {
