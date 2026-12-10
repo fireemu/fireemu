@@ -5933,6 +5933,9 @@ static bool se_fb_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   }
   if (!found) return se_fb_object_not_found(c);
   if (!se_remove_live(c, &m)) return true;
+  /* Production frames the 204 with `Content-Length: 0` (recorded STORAGE-STRICTNESS-OBS ss-48adbd8e, F2; reference
+   * storage.rs:10266); the official emulator sends none. */
+  if (c->strict) se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
 

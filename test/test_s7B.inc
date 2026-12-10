@@ -14,7 +14,6 @@
   X(test_s7b_gap_chunked_rules_answer_kept) \
   X(test_s7b_gap_no_rules_notice_limit) \
   X(test_s7b_gap_no_rules_notice_once_per_bucket) \
-  X(test_s7b_gap_firebase_delete_length) \
   X(test_s7b_gap_emulator_json_delete_length) \
   X(test_s7b_gap_emulator_parent_list) \
   X(test_s7b_gap_emulator_xml_put) \
@@ -1507,7 +1506,7 @@ static const char *s7b_length_of(const char *head) {
 /* Ports `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266), both profiles, over the daemon's real
    Storage port: the JSON API object delete (both spellings of the route) answers 204 with `Content-Length: 0` and no
    body; the Firebase delete answers 204 without a body; a missing object is the ordinary 404 with its own length. The strict Firebase delete's length is the gap
-   `test_s7b_gap_firebase_delete_length`, the emulator profile's JSON API delete length
+   the emulator profile's JSON API delete length
    `test_s7b_gap_emulator_json_delete_length`. */
 static FEMU_TEST_NOINLINE void test_s7b_delete_content_lengths_on_the_wire(void) {
   static char resp[8192];
@@ -1535,9 +1534,9 @@ static FEMU_TEST_NOINLINE void test_s7b_delete_content_lengths_on_the_wire(void)
     const char *head = s7b_head_of(resp);
     CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
     const char *length = s7b_length_of(head);
-    /* Under strict the reference also sends `Content-Length: 0` here (`test_s7b_gap_firebase_delete_length`); the emulator
-       profile sends none. */
+    /* Under strict the reference also sends `Content-Length: 0` here (recorded F2); the emulator profile sends none. */
     if (strict == 0) CHECK(length == NULL);
+    if (strict != 0) CHECK(length != NULL && strcmp(length, "0") == 0);
     const char *end = strstr(resp, "\r\n\r\n");
     CHECK(end != NULL && end[4] == '\0');
     s7b_to_storage(&d, "DELETE", "/storage/v1/b/" S7B_BUCKET "/o/not-there.txt", "Authorization: Bearer owner\r\n", NULL, resp,
@@ -1548,27 +1547,6 @@ static FEMU_TEST_NOINLINE void test_s7b_delete_content_lengths_on_the_wire(void)
     CHECK(length == NULL || strcmp(length, "0") != 0);
     femu_server_destroy(&d.srv);
   }
-}
-
-/* GAP of `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266, :10328-10345; RECORDED
-   STORAGE-STRICTNESS-OBS run ss-48adbd8e, case F2, in the doc comment :10264). Request: `DELETE /v0/b/<bucket>/o/kept.txt`
-   as the owner, strict profile, over the wire. Reference: `204` with `Content-Length: 0` and no body (the emulator profile
-   sends no length). C: `204` with no `Content-Length` header at all; `se_fb_delete` (native/services/femu_storage.c:5918-5927)
-   replies without the `content-length` header that the JSON API delete (:6957-6958) and the XML-style delete (:8033) set. */
-static FEMU_TEST_NOINLINE void test_s7b_gap_firebase_delete_length(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7b_gap_firebase_delete_length(void) {
-  static char resp[8192];
-  s7b_daemon_t d;
-  s7b_daemon_open_as(&d, S7B_ALLOW_ALL, true);
-  s7b_to_storage(&d, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=kept.txt",
-                 "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "x", resp, sizeof(resp));
-  CHECK(s7b_code(resp) == 200U);
-  s7b_to_storage(&d, "DELETE", "/v0/b/" S7B_BUCKET "/o/kept.txt", "Authorization: Bearer owner\r\n", NULL, resp, sizeof(resp));
-  const char *head = s7b_head_of(resp);
-  CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
-  const char *length = s7b_length_of(head);
-  CHECK(length != NULL && strcmp(length, "0") == 0);
-  femu_server_destroy(&d.srv);
 }
 
 /* GAP of `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266, :10312-10330: "Both profiles send
