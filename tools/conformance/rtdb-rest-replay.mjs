@@ -1,8 +1,8 @@
 // The reference's `tools/sdk-smoke-database/rest-replay.mjs` corpus (124 recorded production REST requests) against
-// femu_cli, without the step the reference replayer starts with: installing the Rules of the recording needs the
-// Rules evaluator (RTDB-13). The daemon runs strict with the default access open, so a row whose answer depends on
-// the Rules (the `protected` branch, a query that needs `.indexOn`) or on PATCH (RTDB-6) is counted as deferred
-// instead of judged. Every other row is judged with the reference's own `judgeRow`.
+// femu_cli. As the reference replayer does, it first installs the Rules the production instance had (its `RULES`,
+// sent as `pythonJsonDumps` writes them, with the owner credential). The daemon runs strict with the default access
+// open; a row whose answer depends on PATCH (RTDB-6) is counted as deferred instead of judged. Every other row is
+// judged with the reference's own `judgeRow`.
 //
 //   node tools/conformance/rtdb-rest-replay.mjs --out <new dir> [--femu build/femu_cli] [--ref ~/work/firebase-emulator]
 import { spawn } from 'node:child_process';
@@ -34,8 +34,6 @@ const send = async (origin, { method, url, body, headers }) => {
 // Why a row cannot be judged before its unit lands.
 const deferred = (request) => {
   if (request.method === 'PATCH' || request.id.startsWith('patch-')) return 'RTDB-6'; // a read of what a PATCH wrote too
-  if (request.url.includes('/protected')) return 'RTDB-13';
-  if (/orderBy=(%22|")(?!\$)/.test(request.url)) return 'RTDB-13'; // `.indexOn` comes from the Rules
   return null;
 };
 
@@ -54,6 +52,8 @@ try {
     await new Promise((r) => setTimeout(r, 200));
   }
   const origin = `http://127.0.0.1:${dbPort}`;
+  const rules = await send(origin, { method: 'PUT', url: '/.settings/rules.json', body: replayer.pythonJsonDumps(replayer.RULES), headers: { authorization: 'Bearer owner' } });
+  if (rules.status !== 200) throw Error(`installing the Rules answered ${rules.status}: ${rules.bodyText}`);
   const productionRows = fixture.rounds.flatMap((round) => round.rows);
   const rows = [];
   for (const [i, request] of replayer.localRequests(fixture).entries()) {
