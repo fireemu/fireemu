@@ -2674,16 +2674,19 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
     uint16_t obj = sa5_storage_read(&e, before);
     if (doc != 200U || obj != 200U) fprintf(stderr, "session key cfg %d: doc %u object %u\n", cfg, doc, obj);
     CHECK(doc == 200U && obj == 200U);
-    /* Another project's audience, under the strict unsigned session: refused on both. (The emulator profile's unsigned
-       mock-token path is left as it was; a signing session's copy would carry no valid signature.) */
-    if (!signing && strict) {
+    /* Another project's audience in an unsigned session (a signing session's copy would carry no valid signature).
+       Strict: 403 on both, as production answers a foreign audience. The emulator profile's Storage admits it as a
+       mock token of that audience, as the reference does (storage.rs 2753-2760, measured with
+       tools/conformance/epoch-probe/aud-run.sh, reference/aud-emulator.jsonl); its Firestore refuses it with 401. */
+    if (!signing) {
       sa2_jwt_t jwt = sa2_jwt(&e.arena, before);
       const char *at = strstr(jwt.claims, "\"aud\":\"p1\"");
       CHECK(at != NULL);
       const char *foreign = sa2_make_jwt(&e.arena, jwt.header,
                                          sa5_fmt(&e, "%.*s\"aud\":\"p2\"%s", (int)(at - jwt.claims), jwt.claims, at + strlen("\"aud\":\"p1\"")), NULL);
-      CHECK(sa5_storage_read(&e, foreign) != 200U);
-      CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", foreign), "") != 200U);
+      CHECK(sa5_storage_read(&e, foreign) == (strict ? 403U : 200U));
+      CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", foreign), "") ==
+            (strict ? 403U : 401U));
     }
     /* The account deleted: Storage refuses the token (the emulator profile's unsigned session reads a mock token);
        Firestore does not read the account. */
