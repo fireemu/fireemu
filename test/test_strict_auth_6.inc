@@ -276,6 +276,10 @@ static const char *a6_owners(sac_env_t *e, const char *tenant, const char *email
   CHECK(out != NULL);
   size_t n = 0U;
   const char *text = sa2_cstr(&e->arena, e->c.body);
+  /* The answer parses: one comma between accounts, none before the first. */
+  femu_json_val_t parsed;
+  CHECK(femu_json_parse(femu_slice_from_cstr(text), &e->arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT);
+  CHECK(strstr(text, "[,") == NULL && strstr(text, ",,") == NULL && strstr(text, "}{") == NULL);
   for (const char *p = strstr(text, "\"localId\":\""); p != NULL; p = strstr(p, "\"localId\":\"")) {
     p += 11;
     const char *end = strchr(p, '"');
