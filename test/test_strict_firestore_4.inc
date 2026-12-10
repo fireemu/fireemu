@@ -2428,6 +2428,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_update_mask_path_bytes(vo
     CHECK(sf4_mask_case(&c, "h", path, 200U, NULL));
     (void)sf4_fill(path, CAP, n, 'x', 1496U);
     CHECK(sf4_mask_case(&c, "i", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    /* So is an escaped backslash: `a\\b` (3) + 1 + 1,495 = 1,499. */
+    n = sf4_appendf(path, CAP, 0U, "`a\\\\\\\\b`.");
+    (void)sf4_fill(path, CAP, n, 'x', 1495U);
+    CHECK(sf4_mask_case(&c, "j", path, 200U, NULL));
+    (void)sf4_fill(path, CAP, n, 'x', 1496U);
+    CHECK(sf4_mask_case(&c, "k", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
     /* A refused mask writes nothing. */
     femu_slice_t rb;
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskc0", "", "owner", NULL, &rb) == 404U);
