@@ -2821,6 +2821,10 @@ typedef struct {
   uint32_t expr_max;
   uint32_t doc_reads_used;
   uint32_t doc_reads_max;
+  /* The hard error being unwound is the document-access budget (`RULES-DOC-ACCESS-*`), which ends only its allow. */
+  bool doc_budget_hit;
+  /* An allow ran out of the document-access budget: the request is refused unless a later allow grants it. */
+  bool doc_budget_raised;
   cel_doc_cache_entry_t doc_cache[CEL_VM_MAX_DOC_CACHE];
 
   femu_cel_val_t vstack[CEL_VM_MAX_VAL_STACK];
@@ -2875,6 +2879,7 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   uint32_t next_reads = vm->doc_reads_used;
   if (found_entry == NULL) {
     if (!femu_cel_budget_charge(vm->doc_reads_used, 1U, vm->doc_reads_max, &next_reads)) {
+      vm->doc_budget_hit = true;
       return make_hard_err();
     }
   }
@@ -4680,9 +4685,17 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
           agg = FemuCelSpec_cel_or4(agg, 1U);
           if (agg == 1U) return 1U;
         } else {
+          vm->doc_budget_hit = false;
           femu_cel_val_t r = run_vm_at(vm, mb->allows[a].cond_pc);
           uint8_t r4 = val_to_kleene4(&r);
-          if (r4 == 3U) return 3U;
+          if (r4 == 3U) {
+            /* Reference `eval.rs` `walk_items` and `stops_request`: running out of the document-access budget is an
+             * error the walk remembers while later allows are still heard; any other hard error ends the request. */
+            if (!vm->doc_budget_hit) return 3U;
+            vm->doc_budget_hit = false;
+            vm->doc_budget_raised = true;
+            continue;
+          }
           agg = FemuCelSpec_cel_or4(agg, r4);
           if (agg == 1U) return 1U;
         }
@@ -5186,6 +5199,9 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
       agg = FemuCelSpec_cel_or4(agg, sub);
       if (agg == 1U) break;
     }
+    /* A service whose walk ran out of the document-access budget and granted nothing denies the request; the next
+     * service block is not consulted (reference `eval.rs` `evaluate`, `Err(EvalError::Budget)`). */
+    if (agg != 1U && vm->doc_budget_raised) agg = 3U;
     if (agg == 1U || agg == 3U) break;
   }
 

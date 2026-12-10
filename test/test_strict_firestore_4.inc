@@ -23,7 +23,8 @@
   X(test_strict_firestore_4_index_canonical_filters) \
   X(test_strict_firestore_4_rules_query_in) \
   X(test_strict_firestore_4_rest_credentials_missing) \
-  X(test_strict_firestore_4_rules_list_budget)
+  X(test_strict_firestore_4_rules_list_budget) \
+  X(test_strict_firestore_4_rules_budget_then_true)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -2949,6 +2950,95 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_list_budget(void) {
       sf4_budget_rules(&c, "get", k, k);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", NULL, NULL, &rb) == (k <= 10U ? 200U : 403U));
     }
+    sf_close(&c);
+  }
+}
+
+/* --- A document-read budget refused in one allow does not end the request --- */
+
+static size_t sf4_exists_chain(char *out, size_t cap, size_t n, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    n = sf4_appendf(out, cap, n, "%sexists(/databases/$(db)/documents/src/m%zu)", i > 0U ? " || " : "", i);
+  }
+  return n;
+}
+
+/* fs-rules `limits.mjs` `balanced`: `n` leaves `true` joined by `&&` in a balanced tree. */
+static size_t sf4_balanced(char *out, size_t cap, size_t n, size_t leaves) {
+  if (leaves == 1U) return sf4_appendf(out, cap, n, "true");
+  n = sf4_appendf(out, cap, n, "(");
+  n = sf4_balanced(out, cap, n, leaves / 2U);
+  n = sf4_appendf(out, cap, n, " && ");
+  n = sf4_balanced(out, cap, n, leaves - leaves / 2U);
+  return sf4_appendf(out, cap, n, ")");
+}
+
+/* Reference core-rules `eval.rs` `walk_items` (888-913) and `stops_request` (1610-1625): running out of the
+ * document-access budget makes that allow (or that `match`) an error the walk remembers, and a later allow that holds
+ * still grants the request (fs-rules `runtime-limits/evaluation#budget-then-true`); with no later grant the request is
+ * refused. Only the per-request expression budget ends the walk whatever follows (`limits.mjs` `terms-500-then-true` is denied). Both profiles evaluate alike. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_budget_then_true(void) {
+  static char src[65536];
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    size_t n = sf4_appendf(src, sizeof(src), 0U, "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { ");
+    /* Sibling matches: the budget first, then a grant; the grant first, then the budget. */
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/budget-then-true { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    n = sf4_appendf(src, sizeof(src), n, "; } match /rt/budget-then-true { allow get: if true; } ");
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/true-then-budget { allow get: if true; } match /rt/true-then-budget { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    /* One match, two allows. */
+    n = sf4_appendf(src, sizeof(src), n, "; } match /rt/same-match { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    n = sf4_appendf(src, sizeof(src), n, "; allow get: if true; } ");
+    /* The budget alone, and the budget then a false allow. */
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/budget-only { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    n = sf4_appendf(src, sizeof(src), n, "; } match /rt/budget-then-false { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    n = sf4_appendf(src, sizeof(src), n, "; } match /rt/budget-then-false { allow get: if false; } ");
+    /* Ten reads stay within the budget. */
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/ten { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 10U);
+    n = sf4_appendf(src, sizeof(src), n, " || true; } ");
+    /* A nested match raising the budget, then a sibling grant. */
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/{d} { match /nested/x { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    n = sf4_appendf(src, sizeof(src), n, "; } } match /rt/nested-grant/{rest=**} { allow get: if true; } ");
+    /* The per-request expression budget stays fatal. */
+    n = sf4_appendf(src, sizeof(src), n, "match /rt/exprs-then-true { allow get: if ");
+    n = sf4_balanced(src, sizeof(src), n, 500U);
+    n = sf4_appendf(src, sizeof(src), n, "; } match /rt/exprs-then-true { allow get: if true; } ");
+    (void)sf4_appendf(src, sizeof(src), n, "} }");
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(src), NULL, NULL) == FEMU_CEL_OK);
+    static const struct {
+      const char *doc;
+      uint16_t status;
+    } k_rows[] = {
+        {"rt/budget-then-true", 404U}, {"rt/true-then-budget", 404U}, {"rt/same-match", 404U},
+        {"rt/budget-only", 403U},      {"rt/budget-then-false", 403U}, {"rt/ten", 404U},
+        {"rt/nested-grant/nested/x", 404U}, {"rt/exprs-then-true", 403U},
+    };
+    for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+      char path[128];
+      snprintf(path, sizeof(path), FSC_DOCS "/%s", k_rows[i].doc);
+      femu_slice_t rb;
+      uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", path, "", NULL, NULL, &rb);
+      if (got != k_rows[i].status) fprintf(stderr, "budget row %s: %u\n", k_rows[i].doc, got);
+      CHECK(got == k_rows[i].status);
+    }
+    /* A service block that ran out of the budget and granted nothing ends the evaluation: a later service block's
+     * grant is not consulted (`evaluate`, `Err(EvalError::Budget)`). */
+    n = sf4_appendf(src, sizeof(src), 0U, "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { "
+                                          "match /rt/x { allow get: if ");
+    n = sf4_exists_chain(src, sizeof(src), n, 11U);
+    (void)sf4_appendf(src, sizeof(src), n, "; } } } service cloud.firestore { match /databases/{db}/documents { "
+                                           "match /rt/x { allow get: if true; } } }");
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(src), NULL, NULL) == FEMU_CEL_OK);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/rt/x", "", NULL, NULL, &rb) == 403U);
     sf_close(&c);
   }
 }
