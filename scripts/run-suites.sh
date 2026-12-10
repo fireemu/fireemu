@@ -56,6 +56,25 @@ for f in test/suites/*.suite; do
 done
 pids=""
 
+# FEMU_SUITES_RECHECK=1: 失敗したグループを1つずつ単独でもう一度流し、そこでも失敗したものだけを失敗とする。
+# ミューテーションのASan再判定（scripts/run-mutation.sh）用。tmtcはこのスクリプトを最大-j本同時に流すので、
+# 負荷によるタイムアウトやポートの衝突で失敗し、等価な変異まで検出扱いになっていた（2026-12-10、Ubuntu -j 16で
+# `stored > freed`→`>=`が検出扱い。単独では3回とも全スイートが通った）。変異はバイナリに入っているので、
+# 本当の検出は単独でも再現する。
+if [ -n "$failed" ] && [ "${FEMU_SUITES_RECHECK:-0}" = 1 ]; then
+  again=""
+  for g in $failed; do
+    if FEMU_TEST_SUITE_FILE="test/suites/$g.suite" "$bin" >"$out/$g.recheck.log" 2>&1 &&
+       grep -qE "^(Selected suites passed|All unit, live loopback E2E)" "$out/$g.recheck.log"; then
+      echo "run-suites: $g は単独で流し直すと通った（同時実行の負荷による失敗として扱わない）" >&2
+    else
+      again="$again $g"
+      tail -n 30 "$out/$g.recheck.log" >&2
+    fi
+  done
+  failed=$again
+fi
+
 n=$(/bin/ls test/suites/*.suite | wc -l | tr -d ' ')
 if [ -n "$failed" ]; then
   echo "run-suites: 失敗したグループ:$failed" >&2

@@ -93,7 +93,7 @@ if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep 
   make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
   "$tmtc" analyze \
     --sanitizer-build-cmd "make -j${TMT_BUILD_JOBS:-8} build/test_main_asan build/femu_cli" \
-    --sanitizer-test-cmd "ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan" \
+    --sanitizer-test-cmd "sh scripts/tmt-sanitizer-test.sh" \
     "$@"
 else
   "$tmtc" analyze "$@"
