@@ -18,7 +18,10 @@
   X(test_strict_storage6_capability_entropy)     \
   X(test_strict_storage6_firebase_claim_shapes)  \
   X(test_strict_storage6_jwks_memory)            \
-  X(test_strict_storage6_state_matrix)
+  X(test_strict_storage6_state_matrix)           \
+  X(test_strict_storage6_auth_view)
+
+#include "femu_auth_view.h"
 
 #define S6_IDTK "/identitytoolkit.googleapis.com/v1/projects/p1"
 #define S6_IDTK2 "/identitytoolkit.googleapis.com/v2/projects/p1"
@@ -659,4 +662,96 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
   }
   fclose(fp);
   CHECK(rows == 35U && admitted == 15U && gap_rows == 2U);
+}
+
+/* Writes `key` = `val` into the project's Auth store directly (what no route would write). */
+static void s6_store_put(w1_env_t *x, const char *key, const char *val) {
+  bool changed = false;
+  CHECK(femu_btree_upsert(&x->e.svc.auth_store, femu_slice_from_cstr(key), femu_slice_from_cstr(val), &changed) == FEMU_STORE_OK);
+}
+
+/* `femu_auth_view.h` on its own: a tenant ID is looked up only when it is a name a tenant can have (1 to 128
+   letters, digits and hyphens; `tn_id_ok`), so a key of any other name is never read, even where one exists; an
+   account is read from the project's store or from a live tenant's own keys; a stored record that does not parse,
+   and an arena that runs out, are unreadable (never an account), and a tenant lookup without memory finds none. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_auth_view(void) {
+  w1_env_t x;
+  w1_open(&x, true);
+  femu_services_t *svc = &x.e.svc;
+  femu_arena_t *arena = &x.e.arena;
+  char name[200];
+  /* Lengths 128 (the longest) and 129. */
+  memset(name, 'A', 129U);
+  name[128] = '\0';
+  char key[256];
+  snprintf(key, sizeof(key), "tenant/%s", name);
+  s6_store_put(&x, key, "{}");
+  CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(name), arena) == FEMU_AUTH_VIEW_TENANT_LIVE);
+  name[128] = 'A';
+  name[129] = '\0';
+  snprintf(key, sizeof(key), "tenant/%s", name);
+  s6_store_put(&x, key, "{}");
+  CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(name), arena) == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
+  /* The empty name, even with a key for it. */
+  s6_store_put(&x, "tenant/", "{}");
+  CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(""), arena) == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
+  /* Every character class at its edges: the letters, the digits and the hyphen are names; their neighbours are not. */
+  static const char *const k_names[] = {"a", "z", "A", "Z", "0", "9", "-", "a-Z9"};
+  static const char *const k_not_names[] = {"`", "{", "@", "[", "/", ":", ",", ".", "_", "a b", "a\x01", "\xc3\xa9"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    snprintf(key, sizeof(key), "tenant/%s", k_names[i]);
+    s6_store_put(&x, key, "{}");
+    CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(k_names[i]), arena) == FEMU_AUTH_VIEW_TENANT_LIVE);
+    snprintf(key, sizeof(key), "tgone/x%s", k_names[i]);
+    s6_store_put(&x, key, "{}");
+    snprintf(name, sizeof(name), "x%s", k_names[i]);
+    CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(name), arena) == FEMU_AUTH_VIEW_TENANT_DELETED);
+  }
+  for (size_t i = 0U; i < sizeof(k_not_names) / sizeof(k_not_names[0]); i++) {
+    snprintf(key, sizeof(key), "tenant/%s", k_not_names[i]);
+    s6_store_put(&x, key, "{}");
+    snprintf(key, sizeof(key), "tgone/%s", k_not_names[i]);
+    s6_store_put(&x, key, "{}");
+    CHECK(femu_auth_view_tenant(svc, femu_slice_from_cstr(k_not_names[i]), arena) == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
+  }
+  /* A name with a NUL inside is not a name. */
+  CHECK(femu_auth_view_tenant(svc, femu_slice_from_bytes((const uint8_t *)"a\0b", 3U), arena) == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
+
+  /* Accounts: the project's `u1`, and a tenant's. */
+  const char *a = w1_tenant(&x, "s6-view");
+  (void)s6_tenant_account(&x, a, "v@example.com");
+  femu_slice_t ta = femu_slice_from_cstr(a), none = femu_slice_from_cstr("");
+  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u2"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, ta, none, arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  CHECK(femu_auth_view_account(svc, femu_slice_from_cstr("never-made-1"), femu_slice_from_cstr("u1"), arena) ==
+        FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  s6_tenant_update(&x, a, "accounts:update", "{\"localId\":\"u1\",\"disableUser\":true}");
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_DISABLED);
+  CHECK(femu_auth_view_account(svc, none, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+  /* Without memory: never an account. */
+  for (size_t cap = 1U; cap <= 4096U; cap += 7U) {
+    femu_arena_t small;
+    CHECK(femu_arena_init_bounded(&small, cap, cap));
+    femu_auth_view_account_t got = femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), &small);
+    CHECK(got == FEMU_AUTH_VIEW_ACCOUNT_DISABLED || got == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE || got == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+    femu_auth_view_tenant_t t = femu_auth_view_tenant(svc, ta, &small);
+    CHECK(t == FEMU_AUTH_VIEW_TENANT_LIVE || t == FEMU_AUTH_VIEW_TENANT_UNKNOWN);
+    femu_arena_destroy(&small);
+  }
+  /* A stored record that is not an object. */
+  snprintf(key, sizeof(key), "tn/%s/uid/u1", a);
+  femu_slice_t stored;
+  CHECK(femu_btree_get(&svc->auth_store, femu_slice_from_cstr(key), &stored));
+  s6_store_put(&x, key, "[]");
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
+  s6_store_put(&x, key, "{");
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNREADABLE);
+  /* Deleted: its keys are gone with it, and its name is a deleted tenant's. */
+  w1_delete_tenant(&x, a);
+  CHECK(femu_auth_view_tenant(svc, ta, arena) == FEMU_AUTH_VIEW_TENANT_DELETED);
+  CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
+  w1_close(&x);
 }

@@ -7,3 +7,4 @@ test_strict_storage6_capability_entropy
 test_strict_storage6_firebase_claim_shapes
 test_strict_storage6_jwks_memory
 test_strict_storage6_state_matrix
+test_strict_storage6_auth_view
