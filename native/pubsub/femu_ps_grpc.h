@@ -40,6 +40,13 @@ typedef struct {
 void femu_ps_grpc_reply_init(femu_ps_grpc_reply_t *reply);
 void femu_ps_grpc_reply_free(femu_ps_grpc_reply_t *reply);
 
+/* `convert::status` (convert.rs:20): the core error's class as the status and `wire_error_message` as the message
+ * (RESOURCE_EXHAUSTED "out of memory" when memory ran out). Resets `err`. */
+void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err);
+/* tonic's "Error, {en,de}coded message length too large" (codec/decode.rs:188, encode.rs:189), OUT_OF_RANGE.
+ * `which` is "encoded" or "decoded". */
+void femu_ps_grpc_too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit);
+
 /* Whether `path` is one of the two services (`native_request`, authentication.rs). */
 bool femu_ps_grpc_is_service_path(femu_slice_t path);
 

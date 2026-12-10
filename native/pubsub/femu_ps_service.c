@@ -157,12 +157,18 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
 
 bool femu_ps_service_pull(femu_ps_service_t *svc, femu_slice_t subscription, size_t max, bool separate_unkeyed,
                           femu_ps_reading_t at, femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err) {
-  femu_ps_times_t times = femu_ps_service_times(svc, at);
   femu_ps_pull_request_t request;
   memset(&request, 0, sizeof(request));
   request.max = max;
   request.separate_unkeyed = separate_unkeyed;
-  if (!femu_ps_pull_forwarding(svc->reg, subscription, &request, times, result, NULL, err)) return false;
+  return femu_ps_service_pull_admitted(svc, subscription, &request, at, result, report, err);
+}
+
+bool femu_ps_service_pull_admitted(femu_ps_service_t *svc, femu_slice_t subscription,
+                                   const femu_ps_pull_request_t *request, femu_ps_reading_t at,
+                                   femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err) {
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  if (!femu_ps_pull_forwarding(svc->reg, subscription, request, times, result, NULL, err)) return false;
   femu_ps_subscription_config_t config;
   femu_ps_error_t ignored;
   femu_ps_error_init(&ignored);
@@ -170,6 +176,25 @@ bool femu_ps_service_pull(femu_ps_service_t *svc, femu_slice_t subscription, siz
             config.has_dead_letter_policy;
   femu_ps_error_reset(&ignored);
   return true;
+}
+
+bool femu_ps_service_retain_outstanding(femu_ps_service_t *svc, femu_slice_t subscription, femu_slice_t *ack_ids,
+                                        size_t *count, femu_ps_reading_t at, femu_ps_error_t *err) {
+  return femu_ps_retain_outstanding_ack_ids(svc->reg, subscription, ack_ids, count, femu_ps_service_times(svc, at),
+                                            err);
+}
+
+bool femu_ps_service_apply_stream_frame(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,
+                                        size_t ack_count, const femu_slice_t *modify_ids, const uint32_t *seconds,
+                                        size_t modify_count, femu_ps_reading_t at, femu_ps_error_t *err) {
+  if (ack_count == 0U && modify_count == 0U) return true;
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  bool ok = femu_ps_expire_lapsed(svc->reg, subscription, times, err) &&
+            (ack_count == 0U || femu_ps_acknowledge(svc->reg, subscription, ack_ids, ack_count, NULL, err)) &&
+            femu_ps_modify_ack_deadlines(svc->reg, subscription, modify_ids, seconds, modify_count, times, err);
+  /* An ack can make room for a pending dead-letter transfer; the reference retries after every applied frame. */
+  if (ok) femu_ps_service_retry_dead_letters(svc, at);
+  return ok;
 }
 
 bool femu_ps_service_acknowledge(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,

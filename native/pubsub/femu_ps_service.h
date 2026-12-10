@@ -102,6 +102,19 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
 bool femu_ps_service_pull(femu_ps_service_t *svc, femu_slice_t subscription, size_t max, bool separate_unkeyed,
                           femu_ps_reading_t at, femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err);
 
+/* `pull_admitted` (lib.rs:1015) for a StreamingPull: the stream's lease length when it set one, and `admit` judging the
+ * whole batch before any lease starts (a refusal pulls nothing). */
+bool femu_ps_service_pull_admitted(femu_ps_service_t *svc, femu_slice_t subscription,
+                                   const femu_ps_pull_request_t *request, femu_ps_reading_t at,
+                                   femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err);
+/* `retain_outstanding_ack_ids`: keeps, in order, the broker ids whose lease is still outstanding. */
+bool femu_ps_service_retain_outstanding(femu_ps_service_t *svc, femu_slice_t subscription, femu_slice_t *ack_ids,
+                                        size_t *count, femu_ps_reading_t at, femu_ps_error_t *err);
+/* `apply_stream_frame` (lib.rs:1243): with anything to apply, lapsed leases expire once, then the acks, then each
+ * deadline change in order, then pending dead letters are retried. */
+bool femu_ps_service_apply_stream_frame(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,
+                                        size_t ack_count, const femu_slice_t *modify_ids, const uint32_t *seconds,
+                                        size_t modify_count, femu_ps_reading_t at, femu_ps_error_t *err);
 /* `acknowledge` (lib.rs:1360): lapsed leases expire first; a successful ack retries pending dead letters. */
 bool femu_ps_service_acknowledge(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,
                                  size_t count, femu_ps_reading_t at, femu_ps_error_t *err);

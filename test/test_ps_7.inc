@@ -12,6 +12,8 @@
 #include "femu_ps_rest.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ps_service.h"
+#include "femu_ps_stream.h"
+#include "femu_ps_pb_delivery.h"
 
 #define FEMU_TEST_SUITES_PS_7(X)  \
   X(test_ps_7_rest_oracle)        \
@@ -27,7 +29,13 @@
   X(test_ps_7_port)               \
   X(test_ps_7_grpc_port)          \
   X(test_ps_7_grpc_port_timing)   \
-  X(test_ps_7_admission)
+  X(test_ps_7_admission)          \
+  X(test_ps_7_stream_open)        \
+  X(test_ps_7_stream_credit)      \
+  X(test_ps_7_stream_lease)       \
+  X(test_ps_7_stream_half_close)  \
+  X(test_ps_7_stream_bounds)      \
+  X(test_ps_7_stream_port)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
 #define PS7_CLOCK_SECONDS 1767323045LL
@@ -1356,4 +1364,713 @@ static FEMU_TEST_NOINLINE void test_ps_7_admission(void) {
   femu_ps_error_reset(&err);
   CHECK(femu_ps_admit_publish_request_size(10485760ULL, &err) == false);
   femu_ps_error_reset(&err);
+}
+
+/* --- StreamingPull (femu_ps_stream.c) --- */
+
+static void ps7_put_varint(uint8_t *out, size_t *n, uint64_t v) {
+  while (v >= 0x80U) {
+    out[(*n)++] = (uint8_t)(v | 0x80U);
+    v >>= 7U;
+  }
+  out[(*n)++] = (uint8_t)v;
+}
+
+/* A StreamingPullRequest opener: subscription = 1, stream_ack_deadline_seconds = 5 (left out when 0),
+ * max_outstanding_messages = 7 (left out when 0). */
+static size_t ps7_stream_opener(uint8_t *out, const char *subscription, int64_t deadline, int64_t max_outstanding) {
+  size_t n = 0U;
+  ps7_pb_bytes(out, &n, 0x0aU, subscription);
+  if (deadline != 0) {
+    out[n++] = 0x28U;
+    ps7_put_varint(out, &n, (uint64_t)deadline);
+  }
+  if (max_outstanding != 0) {
+    out[n++] = 0x38U;
+    ps7_put_varint(out, &n, (uint64_t)max_outstanding);
+  }
+  return n;
+}
+
+/* A follow-up frame: `ack` in ack_ids = 2 when given; `modify` in modify_deadline_ack_ids = 4 when given, and
+ * `seconds` in modify_deadline_seconds = 3 (unpacked) when `with_seconds`; `deadline` in stream_ack_deadline_seconds
+ * when not 0. */
+static size_t ps7_stream_frame(uint8_t *out, const char *ack, const char *modify, bool with_seconds, int64_t seconds,
+                               int64_t deadline) {
+  size_t n = 0U;
+  if (ack != NULL) {
+    size_t len = strlen(ack);
+    out[n++] = 0x12U;
+    ps7_put_varint(out, &n, len);
+    memcpy(out + n, ack, len);
+    n += len;
+  }
+  if (modify != NULL) {
+    size_t len = strlen(modify);
+    out[n++] = 0x22U;
+    ps7_put_varint(out, &n, len);
+    memcpy(out + n, modify, len);
+    n += len;
+  }
+  if (with_seconds) {
+    out[n++] = 0x18U;
+    ps7_put_varint(out, &n, (uint64_t)seconds);
+  }
+  if (deadline != 0) {
+    out[n++] = 0x28U;
+    ps7_put_varint(out, &n, (uint64_t)deadline);
+  }
+  return n;
+}
+
+/* The reading `ms` milliseconds of wall time after `ps7_reading()` (the logical clock stands still, so leases run on
+ * wall time). */
+static femu_ps_reading_t ps7_after(uint64_t ms) {
+  femu_ps_reading_t at = ps7_reading();
+  at.wall_nanos += ms * 1000000ULL;
+  return at;
+}
+
+static uint32_t ps7_stream_receive(femu_ps_stream_t *stream, const uint8_t *msg, size_t len, femu_ps_reading_t at,
+                                   bool *open, char *message, size_t cap) {
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  *open = femu_ps_stream_receive(stream, femu_slice_from_bytes(msg, len), at, &reply);
+  uint32_t status = reply.status;
+  if (message != NULL) {
+    snprintf(message, cap, "%.*s", (int)reply.message.len, reply.message.ptr != NULL ? reply.message.ptr : "");
+  }
+  femu_ps_grpc_reply_free(&reply);
+  return status;
+}
+
+/* One delivery attempt: how many messages it delivered (their ack ids copied into `ids` when given), or -1 when the
+ * stream ended (`*status`). The whole response goes to `resp` when given. */
+static int ps7_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_reading_t at, char ids[][256],
+                              size_t cap, uint32_t *status, uint8_t *resp, size_t *resp_len) {
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  bool ok = femu_ps_stream_deliver(stream, queued, at, &reply);
+  *status = reply.status;
+  int count = -1;
+  if (ok) {
+    static char scratch[128][256];
+    count = (int)ps7_ack_ids((const uint8_t *)reply.response.ptr, reply.response.len, ids != NULL ? ids : scratch,
+                             ids != NULL ? cap : 128U);
+    if (resp != NULL) {
+      if (reply.response.len > 0U) memcpy(resp, reply.response.ptr, reply.response.len);
+      *resp_len = reply.response.len;
+    }
+  }
+  femu_ps_grpc_reply_free(&reply);
+  return count;
+}
+
+/* A topic `orders` and its subscription `orders-sub` in demo-app (`ordering` enables message ordering), and `count`
+ * messages of `size` bytes each, published one by one. */
+static void ps7_stream_setup(femu_ps_service_t *svc, bool ordering, size_t count, size_t size) {
+  uint8_t msg[256];
+  size_t n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  CHECK(ps7_grpc_call(svc, "/google.pubsub.v1.Publisher/CreateTopic", msg, n, NULL, 0U, NULL) == 0U);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+  if (ordering) {
+    msg[n++] = 0x50U; /* enable_message_ordering = 10 */
+    msg[n++] = 0x01U;
+  }
+  CHECK(ps7_grpc_call(svc, "/google.pubsub.v1.Subscriber/CreateSubscription", msg, n, NULL, 0U, NULL) == 0U);
+  uint8_t *data = (uint8_t *)malloc(size > 0U ? size : 1U);
+  CHECK(data != NULL);
+  memset(data, 'd', size);
+  for (size_t i = 0U; i < count; i++) {
+    femu_ps_message_t m;
+    memset(&m, 0, sizeof(m));
+    m.data = femu_slice_from_bytes(data, size);
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    CHECK(femu_ps_service_publish(svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), &m, 1U, ps7_reading(),
+                                  NULL, &err));
+  }
+  free(data);
+}
+
+#define PS7_SUB "projects/demo-app/subscriptions/orders-sub"
+
+/* A stream on orders-sub opened with `deadline` and `max_outstanding`, which must be accepted. */
+static femu_ps_stream_t *ps7_stream_opened(femu_ps_service_t *svc, int64_t deadline, int64_t max_outstanding) {
+  femu_ps_stream_t *stream = femu_ps_stream_new(svc);
+  CHECK(stream != NULL);
+  uint8_t msg[128];
+  size_t n = ps7_stream_opener(msg, PS7_SUB, deadline, max_outstanding);
+  bool open = false;
+  CHECK(ps7_stream_receive(stream, msg, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+  CHECK(femu_ps_stream_opened(stream));
+  return stream;
+}
+
+/* The opener (subscriber.rs:552-589) in both profiles: no request at all, a malformed or missing subscription, and
+ * strict's refusal of an opener without a stream ack deadline (which leases nothing: a unary Pull still gets the
+ * message); the emulator reports a missing subscription from the first delivery. Strict responses carry the
+ * subscription properties (also when both are false), the emulator's none. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_open(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict != 0, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    uint8_t msg[256];
+    static uint8_t resp[1024];
+    size_t rlen = 0U;
+    char message[256];
+    bool open = false;
+    uint32_t status = 0U;
+
+    femu_ps_stream_t *stream = femu_ps_stream_new(&svc);
+    CHECK(stream != NULL && !femu_ps_stream_opened(stream));
+    femu_ps_grpc_reply_t reply;
+    femu_ps_grpc_reply_init(&reply);
+    CHECK(!femu_ps_stream_half_close(stream, &reply) && reply.status == 3U);
+    CHECK(reply.message.len == 37U && memcmp(reply.message.ptr, "streaming pull opened with no request", 37U) == 0);
+    femu_ps_grpc_reply_free(&reply);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 0 && status == 0U);
+    femu_ps_stream_free(stream);
+
+    /* An empty opener (no subscription) and a malformed name. */
+    stream = femu_ps_stream_new(&svc);
+    CHECK(ps7_stream_receive(stream, msg, 0U, ps7_reading(), &open, NULL, 0U) == 3U && !open);
+    femu_ps_stream_free(stream);
+    stream = femu_ps_stream_new(&svc);
+    size_t n = ps7_stream_opener(msg, "malformed", 10, 0);
+    CHECK(ps7_stream_receive(stream, msg, n, ps7_reading(), &open, NULL, 0U) == 3U && !open);
+    femu_ps_stream_free(stream);
+
+    stream = femu_ps_stream_new(&svc);
+    n = ps7_stream_opener(msg, "projects/demo-app/subscriptions/missing", 10, 0);
+    status = ps7_stream_receive(stream, msg, n, ps7_reading(), &open, NULL, 0U);
+    if (strict != 0) {
+      CHECK(status == 5U && !open);
+    } else {
+      CHECK(status == 0U && open);
+      CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == -1 && status == 5U);
+    }
+    femu_ps_stream_free(stream);
+
+    /* No stream ack deadline. */
+    stream = femu_ps_stream_new(&svc);
+    n = ps7_stream_opener(msg, PS7_SUB, 0, 1);
+    status = ps7_stream_receive(stream, msg, n, ps7_reading(), &open, message, sizeof(message));
+    if (strict != 0) {
+      CHECK(status == 13U && !open && strcmp(message, FEMU_PS_PB_STREAM_NO_DEADLINE_MESSAGE) == 0);
+      size_t pn = 0U;
+      ps7_pb_bytes(msg, &pn, 0x0aU, PS7_SUB);
+      msg[pn++] = 0x18U;
+      msg[pn++] = 0x01U;
+      CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", msg, pn, resp, sizeof(resp), &rlen) == 0U);
+      char ids[1][256];
+      CHECK(ps7_ack_ids(resp, rlen, ids, 1U) == 1U);
+    } else {
+      CHECK(status == 0U && open);
+      CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, resp, &rlen) == 1);
+      /* No subscription properties: the response is the one received message. */
+      size_t at = 1U;
+      size_t inner = ps7_varint(resp, rlen, &at);
+      CHECK(resp[0] == 0x0aU && at + inner == rlen);
+    }
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* Strict properties: ordering on (field 2 = true), and both false (an empty submessage). */
+  for (int ordering = 0; ordering < 2; ordering++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, ordering != 0, 1U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+    static uint8_t resp[1024];
+    size_t rlen = 0U;
+    uint32_t status = 0U;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, resp, &rlen) == 1);
+    if (ordering != 0) {
+      CHECK(rlen > 4U && resp[rlen - 4U] == 0x22U && resp[rlen - 3U] == 0x02U && resp[rlen - 2U] == 0x10U &&
+            resp[rlen - 1U] == 0x01U);
+    } else {
+      CHECK(rlen > 2U && resp[rlen - 2U] == 0x22U && resp[rlen - 1U] == 0x00U);
+    }
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* The strict message credit (`stream_pull_max`, subscriber.rs:194) and the frames that release it
+ * (`apply_stream_request`): `max_outstanding_messages` holds back deliveries until an ack, a nack (deadline 0) or a
+ * lapsed lease frees a slot; the emulator ignores the credit. At most 100 messages per response either way. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_credit(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict != 0, NULL);
+    ps7_stream_setup(&svc, false, 3U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 1);
+    char ids[4][256];
+    uint32_t status = 0U;
+    uint8_t frame[512];
+    bool open = false;
+    if (strict == 0) {
+      CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 4U, &status, NULL, NULL) == 3);
+      femu_ps_stream_free(stream);
+      femu_ps_service_destroy(&svc);
+      continue;
+    }
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 4U, &status, NULL, NULL) == 1);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 0);
+    /* An ack frees the slot. */
+    size_t n = ps7_stream_frame(frame, ids[0], NULL, false, 0, 0);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 4U, &status, NULL, NULL) == 1);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 0);
+    /* A nack (deadline 0) frees it and makes the message available again. */
+    n = ps7_stream_frame(frame, NULL, ids[0], true, 0, 0);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 4U, &status, NULL, NULL) == 1);
+    /* A lapsed lease frees it: not at 9.999 s, at 10 s. */
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(9999U), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(10000U), NULL, 0U, &status, NULL, NULL) == 1);
+    femu_ps_stream_free(stream);
+
+    /* The credit is the stream's own (another stream's lease does not count): with three messages available, a
+     * credit of 2 takes two, and an ack of one lets exactly one more through. */
+    femu_ps_message_t more;
+    memset(&more, 0, sizeof(more));
+    more.data = femu_slice_from_cstr("m");
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    for (int k = 0; k < 2; k++) {
+      CHECK(femu_ps_service_publish(&svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), &more, 1U,
+                                    ps7_reading(), NULL, &err));
+    }
+    stream = ps7_stream_opened(&svc, 600, 2);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(10000U), ids, 4U, &status, NULL, NULL) == 2);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(10000U), NULL, 0U, &status, NULL, NULL) == 0);
+    n = ps7_stream_frame(frame, ids[1], NULL, false, 0, 0);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_after(10000U), &open, NULL, 0U) == 0U && open);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(10000U), NULL, 0U, &status, NULL, NULL) == 1);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* The batch bound: 150 messages come as 100 and 50; a credit of 120 as 100 and 20; one of 100 as 100 and none. */
+  const int64_t limits[4] = {0, 150, 120, 100};
+  const int seconds[4] = {100, 100, 100, 100};
+  const int rest[4] = {50, 50, 20, 0};
+  for (int i = 0; i < 4; i++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 150U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 60, limits[i]);
+    uint32_t status = 0U;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == seconds[i]);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == rest[i]);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* The stream's lease length (`stream_lease_seconds`, subscriber.rs:210): a positive opener deadline is clamped to
+ * 10..=600 s, a negative one leaves the subscription's 10 s; a later frame's deadline applies to later deliveries
+ * only. Strict frames must pair each modified id with an admitted deadline; the emulator takes what pairs up. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_lease(void) {
+  /* {opener deadline, ms when still leased, ms when lapsed} */
+  const int64_t rows[5][3] = {{5, 9999, 10000}, {10, 9999, 10000}, {11, 10999, 11000}, {700, 599999, 600000},
+                              {-1, 9999, 10000}};
+  for (int i = 0; i < 5; i++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, rows[i][0], 0);
+    uint32_t status = 0U;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 1);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after((uint64_t)rows[i][1]), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after((uint64_t)rows[i][2]), NULL, 0U, &status, NULL, NULL) == 1);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* A later frame's deadline: the first lease keeps 30 s, the next one gets 60 s. */
+  {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 30, 0);
+    uint32_t status = 0U;
+    uint8_t frame[64];
+    bool open = false;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 1);
+    size_t n = ps7_stream_frame(frame, NULL, NULL, false, 0, 60);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(29999U), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(30000U), NULL, 0U, &status, NULL, NULL) == 1);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(89999U), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(90000U), NULL, 0U, &status, NULL, NULL) == 1);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* Frame admission: a modified id without its deadline, and deadlines 600 (taken) and 601 (refused). */
+  for (int strict = 0; strict < 2; strict++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict != 0, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    char ids[1][256];
+    uint32_t status = 0U;
+    uint8_t frame[512];
+    char message[256];
+    bool open = false;
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 1U, &status, NULL, NULL) == 1);
+    size_t n = ps7_stream_frame(frame, NULL, ids[0], false, 0, 0);
+    status = ps7_stream_receive(stream, frame, n, ps7_reading(), &open, message, sizeof(message));
+    if (strict != 0) {
+      CHECK(status == 3U && !open);
+      CHECK(strcmp(message, "Invalid arguments provided: the number of ack ids to modify must be equal to the number "
+                            "of ack deadlines.") == 0);
+    } else {
+      CHECK(status == 0U && open);
+    }
+    femu_ps_stream_free(stream);
+    stream = ps7_stream_opened(&svc, 10, 0);
+    n = ps7_stream_frame(frame, NULL, ids[0], true, 600, 0);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+    /* The 600 s deadline holds the message past the stream's 10 s lease. */
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(599999U), NULL, 0U, &status, NULL, NULL) == 0);
+    n = ps7_stream_frame(frame, NULL, ids[0], true, 601, 0);
+    status = ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U);
+    CHECK(strict != 0 ? (status == 3U && !open) : (status == 0U && open));
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* Half-closing (subscriber.rs:644): a strict client that closes its side before anything arrived still gets its
+ * delivery; after a delivery, and always in the emulator, the stream ends OK. A frame on an unknown subscription is
+ * not the stream's failure (`let _ = apply_stream_frame`). */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_half_close(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict != 0, NULL);
+    ps7_stream_setup(&svc, false, 0U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+    femu_ps_grpc_reply_t reply;
+    femu_ps_grpc_reply_init(&reply);
+    bool goes_on = femu_ps_stream_half_close(stream, &reply);
+    CHECK(reply.status == 0U && goes_on == (strict != 0));
+    femu_ps_grpc_reply_free(&reply);
+    if (strict == 0) {
+      /* The emulator opens on a missing subscription; an ack frame for it does not end the stream. */
+      femu_ps_stream_t *missing = femu_ps_stream_new(&svc);
+      uint8_t msg[128];
+      size_t n = ps7_stream_opener(msg, "projects/demo-app/subscriptions/missing", 10, 0);
+      bool open = false;
+      CHECK(ps7_stream_receive(missing, msg, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+      n = ps7_stream_frame(msg, "x", "y", true, 5, 0);
+      CHECK(ps7_stream_receive(missing, msg, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+      femu_ps_stream_free(missing);
+    } else {
+      femu_ps_message_t m;
+      memset(&m, 0, sizeof(m));
+      m.data = femu_slice_from_cstr("x");
+      femu_ps_error_t err;
+      femu_ps_error_init(&err);
+      CHECK(femu_ps_service_publish(&svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), &m, 1U,
+                                    ps7_reading(), NULL, &err));
+      uint32_t status = 0U;
+      CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 1);
+      femu_ps_grpc_reply_init(&reply);
+      CHECK(!femu_ps_stream_half_close(stream, &reply) && reply.status == 0U);
+      femu_ps_grpc_reply_free(&reply);
+    }
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* The stream's bounds: the output budget (`OutputBudget::try_reserve`: a batch is refused, leasing nothing, when
+ * bytes are queued and it would not fit beside them within 16 MiB), its size bound (convert.rs:129), tonic's 10 MiB
+ * decoding bound (the opener's failure is the call's status, a later one ends the stream OK) and encoding bound (the
+ * oversized response fails after its leases), and a subscription deleted under an open stream. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_bounds(void) {
+  /* The size bound. */
+  femu_ps_attr_t attr = {femu_slice_from_cstr("ab"), femu_slice_from_cstr("cde")};
+  femu_ps_stored_t stored;
+  memset(&stored, 0, sizeof(stored));
+  stored.message_id = femu_slice_from_cstr("12");
+  stored.message.data = femu_slice_from_cstr("xyz");
+  stored.message.attrs = &attr;
+  stored.message.attr_count = 1U;
+  stored.message.ordering_key = femu_slice_from_cstr("k");
+  femu_ps_stored_t *pair[2] = {&stored, &stored};
+  CHECK(femu_ps_stream_size_bound(pair, 0U) == 32U);
+  CHECK(femu_ps_stream_size_bound(pair, 1U) == 32U + 3U + (2U + 3U + 16U) + 1U + 2U + 512U);
+  CHECK(femu_ps_stream_size_bound(pair, 2U) == 32U + 2U * (3U + 21U + 1U + 2U + 512U));
+
+  /* The budget at its edge. */
+  {
+    femu_ps_service_t svc;
+    ps7_service(&svc, false, NULL);
+    ps7_stream_setup(&svc, false, 0U, 1U);
+    femu_ps_message_t m[2];
+    memset(m, 0, sizeof(m));
+    m[0].data = femu_slice_from_cstr("a");
+    m[1].data = femu_slice_from_cstr("b");
+    femu_ps_published_t published;
+    femu_ps_published_init(&published);
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    CHECK(femu_ps_service_publish(&svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), m, 2U, ps7_reading(),
+                                  &published, &err));
+    size_t bound = femu_ps_stream_size_bound(published.messages, published.count);
+    femu_ps_published_free(&published);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+    uint32_t status = 0U;
+    size_t room = FEMU_PS_STREAM_OUTPUT_BUDGET - bound;
+    CHECK(ps7_stream_deliver(stream, room + 1U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, SIZE_MAX, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, room, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 2);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* Decoding: 10 MiB passes (and its name is refused), one byte more is OUT_OF_RANGE; malformed bytes are INTERNAL.
+   * After the opener, either ends the stream OK. */
+  {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 0U, 1U);
+    char message[256];
+    bool open = true;
+    uint8_t *big = ps7_sized_request(FEMU_PS_GRPC_MAX_MESSAGE_BYTES + 1U, 'x');
+    femu_ps_stream_t *stream = femu_ps_stream_new(&svc);
+    CHECK(ps7_stream_receive(stream, big, FEMU_PS_GRPC_MAX_MESSAGE_BYTES + 1U, ps7_reading(), &open, message,
+                             sizeof(message)) == 11U && !open);
+    CHECK(strcmp(message, "Error, decoded message length too large: found 10485761 bytes, the limit is: 10485760 "
+                          "bytes") == 0);
+    femu_ps_stream_free(stream);
+    free(big);
+    big = ps7_sized_request(FEMU_PS_GRPC_MAX_MESSAGE_BYTES, 'x');
+    stream = femu_ps_stream_new(&svc);
+    CHECK(ps7_stream_receive(stream, big, FEMU_PS_GRPC_MAX_MESSAGE_BYTES, ps7_reading(), &open, NULL, 0U) == 3U);
+    femu_ps_stream_free(stream);
+    const uint8_t truncated[2] = {0x0aU, 0x05U};
+    stream = femu_ps_stream_new(&svc);
+    CHECK(ps7_stream_receive(stream, truncated, 2U, ps7_reading(), &open, NULL, 0U) == 13U && !open);
+    femu_ps_stream_free(stream);
+    stream = ps7_stream_opened(&svc, 10, 0);
+    CHECK(ps7_stream_receive(stream, truncated, 2U, ps7_reading(), &open, NULL, 0U) == 0U && !open);
+    femu_ps_stream_free(stream);
+    stream = ps7_stream_opened(&svc, 10, 0);
+    CHECK(ps7_stream_receive(stream, big, FEMU_PS_GRPC_MAX_MESSAGE_BYTES, ps7_reading(), &open, NULL, 0U) == 0U &&
+          open);
+    free(big);
+    big = ps7_sized_request(FEMU_PS_GRPC_MAX_MESSAGE_BYTES + 1U, 'x');
+    CHECK(ps7_stream_receive(stream, big, FEMU_PS_GRPC_MAX_MESSAGE_BYTES + 1U, ps7_reading(), &open, NULL, 0U) == 0U &&
+          !open);
+    free(big);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* Encoding: two 6 MB messages fit the budget alone but not tonic's bound; they stay leased. */
+  {
+    femu_ps_service_t svc;
+    ps7_service(&svc, false, NULL);
+    ps7_stream_setup(&svc, false, 2U, 6000000U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+    uint32_t status = 0U;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == -1 && status == 11U);
+    femu_ps_stream_free(stream);
+    uint8_t msg[128];
+    size_t n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
+    msg[n++] = 0x18U;
+    msg[n++] = 0x02U;
+    static uint8_t resp[64];
+    size_t rlen = 1U;
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", msg, n, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(rlen == 0U);
+    femu_ps_service_destroy(&svc);
+  }
+
+  /* A subscription deleted under the stream ends it NOT_FOUND, with or without credit. */
+  for (int limit = 0; limit < 2; limit++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, limit);
+    uint32_t status = 0U;
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == 1);
+    uint8_t msg[128];
+    size_t n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/DeleteSubscription", msg, n, NULL, 0U, NULL) == 0U);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == -1 && status == 5U);
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* Opens stream `sid` (HEADERS without END_STREAM), with `auth` when given. */
+static void ps7_grpc_open(femu_server_t *srv, int fd, uint32_t sid, const char *path, const char *auth) {
+  uint8_t out[512];
+  uint8_t hb[400];
+  size_t hn = 0U;
+  hb[hn++] = 0x83U;
+  hb[hn++] = 0x86U;
+  hn += ms_hp_lit(hb + hn, 4U, (const uint8_t *)path, strlen(path));
+  hn += ms_hp_lit(hb + hn, 31U, (const uint8_t *)"application/grpc", 16U);
+  if (auth != NULL) hn += ms_hp_lit(hb + hn, 23U, (const uint8_t *)auth, strlen(auth));
+  femu_h2_write_frame_header(out, (uint32_t)hn, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, sid);
+  memcpy(out + 9U, hb, hn);
+  m7_send_all(srv, fd, (const char *)out, 9U + hn);
+}
+
+/* One message on stream `sid` (none when `msg` is NULL), ending the client's side when `end`. */
+static void ps7_grpc_data(femu_server_t *srv, int fd, uint32_t sid, const uint8_t *msg, size_t len, bool end) {
+  uint8_t out[512];
+  CHECK(len + 14U <= sizeof(out));
+  size_t body = msg != NULL ? 5U + len : 0U;
+  femu_h2_write_frame_header(out, (uint32_t)body, FEMU_H2_FRAME_DATA, end ? FEMU_H2_FLAG_END_STREAM : 0U, sid);
+  if (msg != NULL) {
+    femu_grpc_write_frame_header(out + 9U, 0U, (uint32_t)len);
+    if (len > 0U) memcpy(out + 14U, msg, len);
+  }
+  m7_send_all(srv, fd, (const char *)out, 9U + body);
+}
+
+/* StreamingPull over the port: authentication before the opener; a publication reaches an open stream on the same
+ * turn of the reactor, and one made behind the port's back (no request through it) by the 25 ms poll, not at 24 ms;
+ * a strict stream half-closed before its first delivery stays open for it, and one half-closed after a delivery ends
+ * OK, as an emulator one does at once; strict's opener without a deadline ends INTERNAL; a client that resets its
+ * stream frees it. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    g_ps7_now = 5000U;
+    femu_product_port_set_clock(ps7_clock);
+    femu_ps_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.strict = strict != 0;
+    settings.local_bearer_token = "tok";
+    settings.seed = PS7_SEED;
+    femu_server_t srv;
+    ps7_port_start(&srv, &settings);
+    static fws_rx_t rx;
+    memset(&rx, 0, sizeof(rx));
+    int fd = m7_connect_loopback(srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
+    uint8_t preface[64];
+    size_t pn = si_h2_preface(preface);
+    m7_send_all(&srv, fd, (const char *)preface, pn);
+    uint8_t msg[256];
+    size_t n = 0U;
+    int status = -1;
+    size_t count = 0U;
+    const char *auth = "Bearer tok";
+    const char *path = "/google.pubsub.v1.Subscriber/StreamingPull";
+    ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+    ps7_grpc_send(&srv, fd, 1U, "/google.pubsub.v1.Publisher/CreateTopic", auth, msg, n);
+    fws_pump(&srv, fd, &rx, 1U, 0U, 2000);
+    n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
+    ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+    ps7_grpc_send(&srv, fd, 3U, "/google.pubsub.v1.Subscriber/CreateSubscription", auth, msg, n);
+    fws_pump(&srv, fd, &rx, 3U, 0U, 2000);
+    CHECK(ps7_grpc_ended(&rx, 3U, &status, &count, NULL) && status == 0);
+    uint8_t opener[128];
+    size_t opener_len = ps7_stream_opener(opener, PS7_SUB, 10, 0);
+    uint8_t publish[128];
+    size_t publish_len = 0U;
+    ps7_pb_bytes(publish, &publish_len, 0x0aU, "projects/demo-app/topics/orders");
+    publish[publish_len++] = 0x12U;
+    publish[publish_len++] = 0x03U;
+    ps7_pb_bytes(publish, &publish_len, 0x0aU, "x");
+
+    /* Authentication (strict only enforces it). */
+    ps7_grpc_open(&srv, fd, 5U, path, NULL);
+    ps7_grpc_data(&srv, fd, 5U, opener, opener_len, false);
+    ps7_grpc_open(&srv, fd, 7U, path, "Bearer nope");
+    ps7_grpc_data(&srv, fd, 7U, opener, opener_len, false);
+    ps7_spin(&srv, fd, &rx);
+    if (strict != 0) {
+      CHECK(ps7_grpc_ended(&rx, 5U, &status, &count, NULL) && status == 7 && count == 0U);
+      CHECK(ps7_grpc_ended(&rx, 7U, &status, &count, NULL) && status == 16 && count == 0U);
+    } else {
+      CHECK(!ps7_grpc_ended(&rx, 5U, &status, &count, NULL) && !ps7_grpc_ended(&rx, 7U, &status, &count, NULL));
+      uint8_t rst[16];
+      size_t rn = si_h2_rst(rst, 5U, 8U);
+      m7_send_all(&srv, fd, (const char *)rst, rn);
+      rn = si_h2_rst(rst, 7U, 8U);
+      m7_send_all(&srv, fd, (const char *)rst, rn);
+      ps7_spin(&srv, fd, &rx);
+    }
+
+    /* A publication through the port reaches the open stream at once. */
+    ps7_grpc_open(&srv, fd, 9U, path, auth);
+    ps7_grpc_data(&srv, fd, 9U, opener, opener_len, false);
+    ps7_spin(&srv, fd, &rx);
+    CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 0U);
+    ps7_grpc_send(&srv, fd, 11U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+    fws_pump(&srv, fd, &rx, 9U, 1U, 2000);
+    CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 1U);
+
+    /* One published behind the port's back waits for the poll. */
+    femu_ps_message_t m;
+    memset(&m, 0, sizeof(m));
+    m.data = femu_slice_from_cstr("y");
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    g_ps7_now += 25U;
+    ps7_spin(&srv, fd, &rx);
+    CHECK(femu_ps_service_publish(femu_ps_port_service(&srv), femu_slice_from_cstr("projects/demo-app/topics/orders"),
+                                  &m, 1U, ps7_reading(), NULL, &err));
+    g_ps7_now += 24U;
+    ps7_spin(&srv, fd, &rx);
+    CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 1U);
+    g_ps7_now += 1U;
+    fws_pump(&srv, fd, &rx, 9U, 2U, 2000);
+    CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 2U);
+
+    /* Half-close after deliveries: the stream ends OK. */
+    ps7_grpc_data(&srv, fd, 9U, NULL, 0U, true);
+    fws_pump(&srv, fd, &rx, 9U, 0U, 2000);
+    CHECK(ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && status == 0 && count == 2U);
+
+    /* Half-close before any delivery: strict keeps the stream for it, the emulator ends it. */
+    ps7_grpc_open(&srv, fd, 13U, path, auth);
+    ps7_grpc_data(&srv, fd, 13U, opener, opener_len, true);
+    ps7_spin(&srv, fd, &rx);
+    if (strict != 0) {
+      CHECK(!ps7_grpc_ended(&rx, 13U, &status, &count, NULL));
+      ps7_grpc_send(&srv, fd, 15U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+      fws_pump(&srv, fd, &rx, 13U, 1U, 2000);
+      CHECK(!ps7_grpc_ended(&rx, 13U, &status, &count, NULL) && count == 1U);
+      /* The client resets it; the state goes with it (test-leaks). */
+      uint8_t rst[16];
+      size_t rn = si_h2_rst(rst, 13U, 8U);
+      m7_send_all(&srv, fd, (const char *)rst, rn);
+      ps7_spin(&srv, fd, &rx);
+      /* No stream ack deadline. */
+      ps7_grpc_open(&srv, fd, 17U, path, auth);
+      n = ps7_stream_opener(msg, PS7_SUB, 0, 0);
+      ps7_grpc_data(&srv, fd, 17U, msg, n, false);
+      fws_pump(&srv, fd, &rx, 17U, 0U, 2000);
+      CHECK(ps7_grpc_ended(&rx, 17U, &status, &count, NULL) && status == 13 && count == 0U);
+    } else {
+      CHECK(ps7_grpc_ended(&rx, 13U, &status, &count, NULL) && status == 0 && count == 0U);
+    }
+    /* A stream closed with no request at all. */
+    ps7_grpc_open(&srv, fd, 19U, path, auth);
+    ps7_grpc_data(&srv, fd, 19U, NULL, 0U, true);
+    fws_pump(&srv, fd, &rx, 19U, 0U, 2000);
+    CHECK(ps7_grpc_ended(&rx, 19U, &status, &count, NULL) && status == 3);
+    close(fd);
+    femu_server_destroy(&srv);
+    femu_product_port_set_clock(NULL);
+  }
 }

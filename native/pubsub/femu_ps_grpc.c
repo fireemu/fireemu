@@ -50,7 +50,7 @@ typedef struct {
 } call_t;
 
 /* tonic's "Error, {en,de}coded message length too large" (codec/decode.rs:188, encode.rs:189), OUT_OF_RANGE. */
-static void too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit) {
+void femu_ps_grpc_too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit) {
   reply->status = FEMU_PS_GRPC_OUT_OF_RANGE;
   femu_ps_buf_str(&reply->message, "Error, ");
   femu_ps_buf_str(&reply->message, which);
@@ -70,10 +70,12 @@ static bool fail_text(call_t *c, uint32_t status, const char *message) {
 static bool fail_oom(call_t *c) { return fail_text(c, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory"); }
 
 /* `convert::status` (convert.rs:20): the class maps one to one; the message is `wire_error_message`. */
-static bool fail_core(call_t *c, femu_ps_error_t *err) {
+void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err) {
   if (err->out_of_memory) {
     femu_ps_error_reset(err);
-    return fail_oom(c);
+    reply->status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+    femu_ps_buf_str(&reply->message, "out of memory");
+    return;
   }
   static const uint32_t k_codes[] = {FEMU_PS_GRPC_OK,
                                      FEMU_PS_GRPC_INVALID_ARGUMENT,
@@ -82,10 +84,14 @@ static bool fail_core(call_t *c, femu_ps_error_t *err) {
                                      FEMU_PS_GRPC_FAILED_PRECONDITION,
                                      FEMU_PS_GRPC_RESOURCE_EXHAUSTED,
                                      FEMU_PS_GRPC_UNIMPLEMENTED};
-  c->reply->status = (size_t)err->code < sizeof(k_codes) / sizeof(k_codes[0]) ? k_codes[err->code]
-                                                                               : FEMU_PS_GRPC_INTERNAL;
-  femu_ps_pb_wire_error_message(err, &c->reply->message);
+  reply->status = (size_t)err->code < sizeof(k_codes) / sizeof(k_codes[0]) ? k_codes[err->code]
+                                                                             : FEMU_PS_GRPC_INTERNAL;
+  femu_ps_pb_wire_error_message(err, &reply->message);
   femu_ps_error_reset(err);
+}
+
+static bool fail_core(call_t *c, femu_ps_error_t *err) {
+  femu_ps_grpc_fail(c->reply, err);
   return false;
 }
 
@@ -95,7 +101,7 @@ static bool encode_response(call_t *c, femu_ps_pb_msg_t *response) {
   femu_ps_pb_normalize(response);
   uint64_t size = femu_ps_pb_encoded_len(response);
   if (size > FEMU_PS_GRPC_MAX_MESSAGE_BYTES) {
-    too_large(c->reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+    femu_ps_grpc_too_large(c->reply, "encoded", size, FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
     return false;
   }
   if (!femu_ps_pb_encode(response, &c->reply->response) || c->reply->response.failed) {
@@ -799,7 +805,7 @@ bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_sl
   /* lib.rs:2127: the strict Publisher decodes one byte past the bound. */
   uint64_t limit = FEMU_PS_GRPC_MAX_MESSAGE_BYTES + (svc->strict && has_prefix(path, PUBLISHER_PREFIX) ? 1U : 0U);
   if (request.len > limit) {
-    too_large(reply, "decoded", request.len, limit);
+    femu_ps_grpc_too_large(reply, "decoded", request.len, limit);
     return true;
   }
   call_t c;

@@ -7,6 +7,7 @@
 #include "femu_product_registry.h"
 #include "femu_ps_grpc.h"
 #include "femu_ps_rest.h"
+#include "femu_ps_stream.h"
 #include "femu_wire.h"
 
 /* `pull_unary` (lib.rs:1101): the cadence and the bound of a waiting strict unary Pull. */
@@ -35,13 +36,15 @@ typedef struct {
   grpc_pull_t **pulls; /* gRPC Pulls waiting (strict, nothing to deliver yet) */
   size_t pull_count, pull_cap;
   char *unary_message; /* the last unary status message, alive until the next call */
+  bool streams_stale;  /* a request may have changed what the StreamingPull streams can deliver */
+  uint64_t next_stream_poll_ms;
 } ps_port_t;
 
 /* A gRPC Pull, served as a stream so a strict one can wait (`pull_unary`, lib.rs:1101). */
 struct grpc_pull {
   ps_port_t *port;
   femu_grpc_stream_ref_t ref;
-  uint8_t *authorization; /* a copy, as long as the server's (it keeps at most 1023 bytes) */
+  uint8_t *authorization; /* a copy, as long as the server's (it keeps at most 8191 bytes) */
   size_t authorization_len;
   uint8_t *request;
   size_t request_len;
@@ -257,6 +260,7 @@ static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t au
   femu_ps_grpc_reply_init(&reply);
   (void)femu_ps_grpc_unary(&port->svc, path, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false, pb_msg,
                            read_clocks(srv), &reply);
+  port->streams_stale = true;
   *out_mutated = false;
   *out_framed = NULL;
   *out_framed_len = 0U;
@@ -291,6 +295,24 @@ static void grpc_pull_free(grpc_pull_t *pull) {
   free(pull);
 }
 
+/* authentication.rs, which runs before a stream's first request is read. */
+static bool stream_authenticated(ps_port_t *port, femu_slice_t auth_hdr, uint32_t *status, const char **message) {
+  switch (femu_ps_authenticate(&port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false,
+                               femu_slice_from_bytes(NULL, 0U))) {
+    case FEMU_PS_AUTH_MISSING:
+      *status = FEMU_PS_GRPC_PERMISSION_DENIED;
+      *message = FEMU_PS_MISSING_CREDENTIAL_MESSAGE;
+      return false;
+    case FEMU_PS_AUTH_INVALID:
+      *status = FEMU_PS_GRPC_UNAUTHENTICATED;
+      *message = FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
+      return false;
+    case FEMU_PS_AUTH_ACCEPTED:
+      break;
+  }
+  return true;
+}
+
 static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
                            uint32_t *status, const char **message) {
   ps_port_t *port = port_of(srv);
@@ -303,21 +325,9 @@ static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_
     return false;
   }
   pull->authorization_len = auth_hdr.len;
-  /* authentication.rs runs before the request is read. */
-  switch (femu_ps_authenticate(&port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false,
-                               femu_slice_from_bytes(NULL, 0U))) {
-    case FEMU_PS_AUTH_MISSING:
-      grpc_pull_free(pull);
-      *status = FEMU_PS_GRPC_PERMISSION_DENIED;
-      *message = FEMU_PS_MISSING_CREDENTIAL_MESSAGE;
-      return false;
-    case FEMU_PS_AUTH_INVALID:
-      grpc_pull_free(pull);
-      *status = FEMU_PS_GRPC_UNAUTHENTICATED;
-      *message = FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
-      return false;
-    case FEMU_PS_AUTH_ACCEPTED:
-      break;
+  if (!stream_authenticated(port, auth_hdr, status, message)) {
+    grpc_pull_free(pull);
+    return false;
   }
   pull->port = port;
   pull->ref = ref;
@@ -421,6 +431,87 @@ static void grpc_pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now) {
   }
 }
 
+/* --- StreamingPull (femu_ps_stream.h) --- */
+
+#define STREAMING_PULL_PATH "/google.pubsub.v1.Subscriber/StreamingPull"
+
+/* Ends the stream with the reply's status; the server sends what was queued first. */
+static void stream_end(femu_server_t *srv, ps_port_t *port, femu_grpc_stream_ref_t ref,
+                       const femu_ps_grpc_reply_t *reply) {
+  (void)femu_server_grpc_stream_close(srv, ref, reply->status, keep_message(port, &reply->message));
+}
+
+/* Delivers while there is something to deliver and room in the output budget (the reference's loop stays `ready`
+ * after each response), or ends the stream on a failure. */
+static void stream_deliver(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_ps_stream_t *stream) {
+  ps_port_t *port = port_of(srv);
+  if (port == NULL) return;
+  for (;;) {
+    femu_ps_grpc_reply_t reply;
+    femu_ps_grpc_reply_init(&reply);
+    bool ok = femu_ps_stream_deliver(stream, femu_server_grpc_stream_pending_bytes(srv, ref), read_clocks(srv),
+                                     &reply);
+    bool sent = ok && reply.response.len > 0U &&
+                femu_server_grpc_stream_send(srv, ref, femu_slice_from_bytes((const uint8_t *)reply.response.ptr,
+                                                                             reply.response.len));
+    if (!ok) stream_end(srv, port, ref, &reply);
+    femu_ps_grpc_reply_free(&reply);
+    if (!sent) return;
+  }
+}
+
+static bool stream_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
+                        uint32_t *status, const char **message) {
+  (void)ref;
+  ps_port_t *port = port_of(srv);
+  femu_ps_stream_t *stream = port != NULL ? femu_ps_stream_new(&port->svc) : NULL;
+  if (stream == NULL) {
+    *status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+    *message = "out of memory";
+    return false;
+  }
+  if (!stream_authenticated(port, auth_hdr, status, message)) {
+    femu_ps_stream_free(stream);
+    return false;
+  }
+  *state = stream;
+  return true;
+}
+
+static void stream_message(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state, femu_slice_t pb_msg) {
+  femu_ps_stream_t *stream = (femu_ps_stream_t *)state;
+  ps_port_t *port = port_of(srv);
+  if (port == NULL) return;
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  bool ok = femu_ps_stream_receive(stream, pb_msg, read_clocks(srv), &reply);
+  if (!ok) stream_end(srv, port, ref, &reply);
+  femu_ps_grpc_reply_free(&reply);
+  if (!ok) return;
+  /* An ack or a deadline change can make room on other streams too. */
+  port->streams_stale = true;
+  stream_deliver(srv, ref, stream);
+}
+
+static void stream_half_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state) {
+  ps_port_t *port = port_of(srv);
+  if (port == NULL) return;
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  if (!femu_ps_stream_half_close((femu_ps_stream_t *)state, &reply)) stream_end(srv, port, ref, &reply);
+  femu_ps_grpc_reply_free(&reply);
+}
+
+static void stream_notify(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state) {
+  stream_deliver(srv, ref, (femu_ps_stream_t *)state);
+}
+
+static void stream_end_state(femu_server_t *srv, void *state, bool cancelled) {
+  (void)srv;
+  (void)cancelled;
+  femu_ps_stream_free((femu_ps_stream_t *)state);
+}
+
 static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                             const femu_http1_req_t *req) {
   ps_port_t *port = (ps_port_t *)ctx;
@@ -435,6 +526,7 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
   femu_ps_rest_handle(&port->svc, &request, read_clocks(srv), &reply);
+  port->streams_stale = true;
   if (reply.may_wait) {
     held_pull_t *h = hold_copy(&request, conn, req->keep_alive);
     if (h != NULL && held_add(port, h)) {
@@ -450,6 +542,8 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   femu_ps_rest_reply_free(&reply);
   return FEMU_PRODUCT_REPLIED;
 }
+
+static void streams_poll(femu_server_t *srv, ps_port_t *port, uint64_t now);
 
 static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
   ps_port_t *port = (ps_port_t *)ctx;
@@ -477,6 +571,7 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
     held_remove(port, i);
   }
   grpc_pulls_tick(srv, port, now);
+  streams_poll(srv, port, now);
 }
 
 /* The 20 s bound: the last empty answer goes out (`pull_unary` returns it at the deadline). */
@@ -504,7 +599,18 @@ static void ps_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, voi
 
 static const femu_grpc_stream_route_t k_grpc_routes[] = {
     {PULL_PATH, grpc_pull_open, grpc_pull_message, grpc_pull_half_close, NULL, grpc_pull_end},
+    {STREAMING_PULL_PATH, stream_open, stream_message, stream_half_close, stream_notify, stream_end_state},
 };
+
+/* The reference wakes a stream on a publication, a budget change or the next lease deadline (with a 1 s safety
+ * recheck). Here every stream tries a delivery right after a request that may have changed something, and every
+ * 25 ms otherwise, which covers lapsed leases, retry backoffs and written-out budgets. */
+static void streams_poll(femu_server_t *srv, ps_port_t *port, uint64_t now) {
+  if (!port->streams_stale && now < port->next_stream_poll_ms) return;
+  port->streams_stale = false;
+  port->next_stream_poll_ms = now + PULL_POLL_MS;
+  femu_server_grpc_stream_notify(srv, &k_grpc_routes[1]);
+}
 
 const femu_product_ops_t femu_ps_product_ops = {
     .name = "pubsub",
