@@ -871,6 +871,35 @@ static void rt5_sign_up(femu_server_t *srv, char *out, size_t cap) {
   out[end - at] = '\0';
 }
 
+/* `token` (an unsigned ID token the daemon issued for `demo-test`) with its issuer and audience naming `project`
+   instead, every other claim (the subject, the times, the session epoch) kept; `out` holds it. */
+static void rt5_retarget(const char *token, const char *project, char *out, size_t cap) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 64U * 1024U));
+  femu_slice_t claims, head, body;
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(token), &arena, &claims));
+  static char in[4096], text[4096];
+  CHECK(claims.len < sizeof(in));
+  memcpy(in, claims.ptr, claims.len);
+  in[claims.len] = '\0';
+  static const char *const k_from[] = {"\"iss\":\"https://securetoken.google.com/demo-test\"", "\"aud\":\"demo-test\""};
+  char to[2][256];
+  snprintf(to[0], sizeof(to[0]), "\"iss\":\"https://securetoken.google.com/%s\"", project);
+  snprintf(to[1], sizeof(to[1]), "\"aud\":\"%s\"", project);
+  for (int k = 0; k < 2; k++) {
+    char *at = strstr(in, k_from[k]);
+    CHECK(at != NULL);
+    *at = '\0';
+    snprintf(text, sizeof(text), "%s%s%s", in, to[k], at + strlen(k_from[k]));
+    snprintf(in, sizeof(in), "%s", text);
+  }
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &head) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(in), &arena, &body) == FEMU_CRYPTO_OK);
+  CHECK(head.len + body.len + 3U < cap);
+  snprintf(out, cap, "%.*s.%.*s.", (int)head.len, (const char *)head.ptr, (int)body.len, (const char *)body.ptr);
+  femu_arena_destroy(&arena);
+}
+
 static unsigned rt5_port_get(femu_server_t *srv, const char *target, const char *headers, char *resp, size_t cap) {
   return rt5_status_of(s3_send(srv, srv->bound_product_port[FEMU_PRODUCT_DATABASE], "GET", target, headers, NULL, 0U,
                                resp, cap));
@@ -909,6 +938,20 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
     CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 401U);
     CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_GHOST, NULL, resp, sizeof(resp)) == 401U);
     CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_EXPIRED, NULL, resp, sizeof(resp)) == 401U);
+    if (!signing) {
+      /* The account exists in the daemon's project; a token naming another project's instance is no user of it, nor
+         of that project (the reference verifies it against the default store, whose project is the daemon's). */
+      static char forged[4096];
+      rt5_retarget(token, "evil", forged, sizeof(forged));
+      snprintf(target, sizeof(target), "/a.json?ns=evil-default-rtdb&auth=%s", forged);
+      CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 401U);
+      /* The same claims re-encoded for the daemon's own project still name the account (the control). */
+      rt5_retarget(token, "demo-test", forged, sizeof(forged));
+      snprintf(target, sizeof(target), "/a.json?ns=demo-test&auth=%s", forged);
+      CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
+      snprintf(target, sizeof(target), "/a.json?ns=demo-test-default-rtdb&auth=%s", forged);
+      CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
+    }
     /* A signing session refuses every unsigned token, the mock one too. */
     CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_MOCK, NULL, resp, sizeof(resp)) == (signing ? 401U : 200U));
     CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_MOCK_OTHER, NULL, resp, sizeof(resp)) == 401U);
