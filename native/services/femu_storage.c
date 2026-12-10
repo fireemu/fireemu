@@ -4407,10 +4407,19 @@ static bool se_refuse_token(se_ctx_t *c, const femu_bearer_result_t *refused) {
   return false;
 }
 
-/* Whether the claims' audience is not this project's (`foreign`; a token without a string `aud` names none). */
-static bool se_foreign_audience(const se_ctx_t *c, const femu_json_val_t *claims) {
+/* The project that owns the request's bucket (`project_of_bucket`): the session registry's answer, or this
+ * service's project when there is none. */
+static femu_slice_t se_owner_project(const se_ctx_t *c) {
+  const femu_services_t *svc = c->svc;
+  if (svc->storage_bucket_project == NULL || c->gate_bucket.len == 0U) return svc->project_id;
+  const char *owner = svc->storage_bucket_project(svc->storage_bucket_project_ctx, c->gate_bucket);
+  return owner != NULL ? femu_slice_from_cstr(owner) : svc->project_id;
+}
+
+/* Whether the claims' audience is not `owner` (`foreign`; a token without a string `aud` names none). */
+static bool se_foreign_audience(const femu_json_val_t *claims, femu_slice_t owner) {
   const femu_json_val_t *aud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
-  return aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, c->svc->project_id);
+  return aud == NULL || aud->kind != FEMU_JSON_STRING || !femu_slice_eq(aud->u.str_val, owner);
 }
 
 /* The claims as the caller of the request (`request.auth`). `false`: out of memory, or no string `sub`. */
@@ -4452,17 +4461,27 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
     if (!c->strict || recorded_anonymous) return true; /* Anonymous */
     return se_refuse_token(c, &verified);
   }
-  bool foreign = se_foreign_audience(c, &verified.claims);
+  femu_slice_t owner = se_owner_project(c);
+  bool own_project = femu_slice_eq(owner, svc->project_id);
+  bool foreign = se_foreign_audience(&verified.claims, owner);
   if (c->strict && foreign) {
     (void)se_prod_err(c, 403U, "Permission denied.");
     return false;
   }
-  if (femu_bearer_route_storage_tenant(svc, foreign, c->arena, &verified) != FEMU_BEARER_OK) {
+  if (femu_bearer_route_storage_tenant(svc, foreign, own_project, c->arena, &verified) != FEMU_BEARER_OK) {
     return se_refuse_token(c, &verified);
   }
-  femu_bearer_policy_t policy = {svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
-  verdict = femu_bearer_check_claims(svc, &policy, c->arena, &verified);
-  if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(svc, c->arena, &verified);
+  if (own_project) {
+    femu_bearer_policy_t policy = {svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
+    verdict = femu_bearer_check_claims(svc, &policy, c->arena, &verified);
+    if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(svc, c->arena, &verified);
+  } else {
+    /* Another session's project: this build keeps no Auth store for it (`store_for` finds none), so no token is
+     * verified there. */
+    verified.actual = owner;
+    verified.verdict = FEMU_BEARER_NO_STORE;
+    verdict = FEMU_BEARER_NO_STORE;
+  }
   bool mock = verdict != FEMU_BEARER_OK && !signs && svc->profile.auth_allow_unsigned_id_tokens &&
               femu_bearer_is_sdk_mock_token(tok, c->arena);
   if (verdict == FEMU_BEARER_OK || mock) {
@@ -4479,7 +4498,9 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
 static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok) {
   femu_bearer_result_t decoded;
   if (femu_bearer_decode_unsigned(tok, c->arena, &decoded) != FEMU_BEARER_OK) return true;
-  if (femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(c, &decoded.claims), c->arena, &decoded) == FEMU_BEARER_OK) {
+  femu_slice_t owner = se_owner_project(c);
+  if (femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(&decoded.claims, owner), femu_slice_eq(owner, c->svc->project_id),
+                                       c->arena, &decoded) == FEMU_BEARER_OK) {
     return true;
   }
   return se_refuse_token(c, &decoded);

@@ -25,7 +25,8 @@ typedef enum {
   FEMU_BEARER_UNKNOWN_USER, /* `femu_bearer_check_account`: the subject is no account of the project or tenant */
   FEMU_BEARER_USER_DISABLED,
   FEMU_BEARER_SESSION_EPOCH, /* the token names another session epoch (before a reset or a restore), or none */
-  FEMU_BEARER_TENANT_PROJECT /* Cloud Storage: a tenant's token whose audience is another project */
+  FEMU_BEARER_TENANT_PROJECT, /* Cloud Storage: a tenant's token whose audience is another project */
+  FEMU_BEARER_NO_STORE        /* Cloud Storage: the bucket's project has no Auth store here (`actual` names it) */
 } femu_bearer_verdict_t;
 
 /* What the request's surface expects of the claims. */
@@ -85,9 +86,11 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
  * before the claims are read): a token that names a tenant (any string, the empty one included) must name one that
  * exists now, or it is `FEMU_BEARER_TENANT` (`unknown tenant`); a deleted tenant's token is refused here, where
  * Firestore still honours it. With `foreign_audience` (the emulator profile only; strict answered 403 before) a
- * tenant's token is `FEMU_BEARER_TENANT_PROJECT`. */
+ * tenant's token is `FEMU_BEARER_TENANT_PROJECT`. Without `own_project` the bucket belongs to another session's
+ * project, whose tenants this build does not keep: every tenant is unknown there. */
 femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
                                                        bool foreign_audience,
+                                                       bool own_project,
                                                        femu_arena_t *arena,
                                                        femu_bearer_result_t *io);
 

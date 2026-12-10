@@ -19,7 +19,9 @@
   X(test_strict_storage6_firebase_claim_shapes)  \
   X(test_strict_storage6_jwks_memory)            \
   X(test_strict_storage6_state_matrix)           \
-  X(test_strict_storage6_auth_view)
+  X(test_strict_storage6_auth_view)              \
+  X(test_strict_storage6_bucket_project)         \
+  X(test_strict_storage6_bucket_project_server)
 
 #include "femu_auth_view.h"
 
@@ -754,4 +756,159 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_auth_view(void) {
   CHECK(femu_auth_view_tenant(svc, ta, arena) == FEMU_AUTH_VIEW_TENANT_DELETED);
   CHECK(femu_auth_view_account(svc, ta, femu_slice_from_cstr("u1"), arena) == FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
   w1_close(&x);
+}
+
+static void s6_quiet_note(void *ctx, femu_slice_t line) {
+  (void)ctx;
+  (void)line;
+}
+
+/* A session registry with one more project, p2, that owns `p2.appspot.com` and `shared-b2`. */
+static const char *s6_bucket_project(const void *ctx, femu_slice_t bucket) {
+  (void)ctx;
+  if (femu_slice_eq(bucket, femu_slice_from_cstr("p2.appspot.com")) || femu_slice_eq(bucket, femu_slice_from_cstr("shared-b2"))) {
+    return "p2";
+  }
+  return "p1";
+}
+
+/* Cloud Storage judges a token against the project that owns the bucket (`principal_or_message`: `project_of_bucket`,
+   then `store_for(owner_project)`, and the audience must name the owner). A token of this project is another
+   project's on a bucket another session owns: under strict a plain 403, so it can neither read nor write there; the
+   emulator profile's signing session finds no such token in the owner's store (401), and its unsigned session takes
+   an unsigned token as a mock token of its own audience, as on any bucket, unless it names a tenant
+   (`tenant claims require a registered project`). This build keeps no Auth store for another session's project, so
+   a token minted for p2 names nobody (`no Auth store for project "p2"`), except the SDK's mock token where mock tokens
+   are taken. The owner credential is the owner everywhere. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_bucket_project(void) {
+  for (int cfg = 0; cfg < 4; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    x.e.svc.storage_bucket_project = s6_bucket_project;
+    x.e.svc.on_storage_note = s6_quiet_note;
+    CHECK(w1_storage(&x, "POST", "/v0/b/p2.appspot.com/o", "name=g.txt", "Bearer owner", "two") == 200U);
+    CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+    const char *own = sa2_member(&x.e, "idToken");
+    /* On this project's bucket the token names its caller. */
+    CHECK(s6_read(&x, "Firebase", own) == 200U);
+    /* On p2's bucket it is another project's token. */
+    uint16_t read = w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/g.txt", "", w1_authz(&x, "Firebase", own), "");
+    uint16_t write = w1_storage(&x, "POST", "/v0/b/p2.appspot.com/o", "name=h.txt", w1_authz(&x, "Firebase", own), "x");
+    uint16_t del = w1_storage(&x, "DELETE", "/v0/b/p2.appspot.com/o/g.txt", "", w1_authz(&x, "Firebase", own), "");
+    if (strict) {
+      CHECK(read == 403U && write == 403U && del == 403U);
+    } else if (signing) {
+      CHECK(read == 401U && write == 401U && del == 401U);
+      CHECK(w1_storage_has(&x, "invalid ID token: no Auth store for project \\\"p2\\\""));
+    } else {
+      /* The unsigned token is a mock token of its own audience (`unsigned_mock`); the rules decide. The rules allow
+         `u1` to read only. */
+      CHECK(read == 200U && write == 403U && del == 403U);
+    }
+    CHECK(w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/g.txt", "", "Bearer owner", "") == 200U);
+    CHECK(w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/h.txt", "", "Bearer owner", "") == 404U);
+
+    /* A token minted for p2. */
+    w1_spec_t s = w1_good();
+    s.audience = "p2";
+    s.issuer = "p2";
+    if (!signing) {
+      s.alg = W1_ALG_NONE;
+      s.signature = W1_SIG_EMPTY;
+      s.kid = W1_KID_ABSENT;
+    }
+    const char *p2tok = w1_token(&x, &s);
+    uint16_t st = w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/g.txt", "", w1_authz(&x, "Firebase", p2tok), "");
+    if (!strict && !signing) {
+      CHECK(st == 200U);
+    } else {
+      CHECK(st == 401U && w1_storage_has(&x, "invalid ID token: no Auth store for project \\\"p2\\\""));
+    }
+    /* On this project's bucket that token is another project's. */
+    st = s6_read(&x, "Firebase", p2tok);
+    CHECK(st == (strict ? 403U : signing ? 401U : 200U));
+    /* A tenant claim with an audience other than the bucket's owner. */
+    s = w1_good();
+    s.tenant = "t-1";
+    if (!signing) {
+      s.alg = W1_ALG_NONE;
+      s.signature = W1_SIG_EMPTY;
+      s.kid = W1_KID_ABSENT;
+    }
+    st = w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/g.txt", "", w1_authz(&x, "Firebase", w1_token(&x, &s)), "");
+    if (strict) {
+      CHECK(st == 403U);
+    } else {
+      CHECK(st == 401U && w1_storage_has(&x, "invalid ID token: tenant claims require a registered project"));
+    }
+    /* A declared bucket of p2 is p2's as well. */
+    CHECK(w1_storage(&x, "GET", "/v0/b/shared-b2/o/g.txt", "", w1_authz(&x, "Firebase", own), "") ==
+          (strict ? 403U : signing ? 401U : 404U));
+    if (!strict) {
+      /* The SDK's mock token is a mock token wherever mock tokens are taken. */
+    }
+    if (strict && !signing) {
+      const char *mock = s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p2\",\"sub\":\"u1\",\"user_id\":\"u1\"}");
+      CHECK(w1_storage(&x, "GET", "/v0/b/p2.appspot.com/o/g.txt", "", w1_authz(&x, "Firebase", mock), "") == 200U);
+      CHECK(w1_storage(&x, "POST", "/v0/b/p2.appspot.com/o", "name=h.txt", w1_authz(&x, "Firebase", mock), "x") == 403U);
+    }
+    w1_close(&x);
+  }
+}
+
+/* The server hands Cloud Storage its session registry: once a session declares a project, that project's default
+   bucket is its own, and a token of the server's project (here the SDK's mock token, which a strict profile that is
+   not production-exact takes) is another project's there. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_bucket_project_server(void) {
+  static char resp[16384];
+  char auth[128], headers[2048];
+  femu_profile_t p;
+  femu_profile_init(&p);
+  femu_profile_set(&p, FEMU_PROFILE_STRICT);
+  femu_profile_set_production_exact(&p, false);
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.profile = &p;
+  cfg.storage_port_enabled = true;
+  CHECK(femu_server_init(&srv, &cfg));
+  srv.services.on_storage_note = s6_quiet_note;
+  CHECK(femu_services_set_storage_rules(&srv.services,
+                                        femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+                                                             "    match /{all=**} { allow read: if request.auth != null; }\n  }\n}\n"),
+                                        NULL, NULL) == FEMU_CEL_OK);
+  uint16_t port = srv.bound_storage_port;
+  static const char *const k_buckets[] = {"demo-test.appspot.com", "demo-two.appspot.com"};
+  for (size_t i = 0U; i < 2U; i++) {
+    char path[160];
+    snprintf(path, sizeof(path), "/v0/b/%s/o?name=f.txt", k_buckets[i]);
+    s3_send(&srv, port, "POST", path, "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "x", 1U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  }
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 64U * 1024U));
+  const char *mock = sa2_make_jwt(&arena, S6_MOCK_HEADER, "{\"aud\":\"demo-test\",\"sub\":\"u1\",\"user_id\":\"u1\"}", NULL);
+  snprintf(headers, sizeof(headers), "Authorization: Firebase %s\r\n", mock);
+  /* No session yet: every bucket is the server's project's. */
+  for (size_t i = 0U; i < 2U; i++) {
+    char path[160];
+    snprintf(path, sizeof(path), "/v0/b/%s/o/f.txt", k_buckets[i]);
+    s3_send(&srv, port, "GET", path, headers, NULL, 0U, resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  }
+  s3_bearer(&srv, auth);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"demo-two\",\"name\":\"two\"}", resp, sizeof(resp)), 200U,
+              "{\"buckets\":[],\"created\":true,\"name\":\"two\",\"project\":\"demo-two\"}"));
+  s3_send(&srv, port, "GET", "/v0/b/demo-test.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  s3_send(&srv, port, "GET", "/v0/b/demo-two.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 403 ") == resp && strstr(resp, "eyJ") == NULL);
+  s3_send(&srv, port, "DELETE", "/v0/b/demo-two.appspot.com/o/f.txt", headers, NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 403 ") == resp);
+  /* The owner credential still reads it, and the object is still there. */
+  s3_send(&srv, port, "GET", "/v0/b/demo-two.appspot.com/o/f.txt", "Authorization: Bearer owner\r\n", NULL, 0U, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  femu_arena_destroy(&arena);
+  femu_server_destroy(&srv);
 }

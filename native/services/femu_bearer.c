@@ -225,13 +225,14 @@ femu_bearer_verdict_t femu_bearer_verify(const femu_services_t *svc,
 
 femu_bearer_verdict_t femu_bearer_route_storage_tenant(const femu_services_t *svc,
                                                        bool foreign_audience,
+                                                       bool own_project,
                                                        femu_arena_t *arena,
                                                        femu_bearer_result_t *io) {
   if (!io->decoded) return bearer_refuse(io, FEMU_BEARER_MALFORMED);
   const femu_json_val_t *tenant = bearer_tenant_claim(&io->claims);
   if (tenant == NULL) return FEMU_BEARER_OK;
   if (foreign_audience) return bearer_refuse(io, FEMU_BEARER_TENANT_PROJECT);
-  if (femu_auth_view_tenant(svc, tenant->u.str_val, arena) != FEMU_AUTH_VIEW_TENANT_LIVE) {
+  if (!own_project || femu_auth_view_tenant(svc, tenant->u.str_val, arena) != FEMU_AUTH_VIEW_TENANT_LIVE) {
     io->actual = tenant->u.str_val;
     io->tenant_named = true;
     return bearer_refuse(io, FEMU_BEARER_TENANT);
@@ -315,6 +316,9 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
       }
       break;
     case FEMU_BEARER_TENANT_PROJECT: return femu_slice_from_cstr("tenant claims require a registered project");
+    case FEMU_BEARER_NO_STORE:
+      if (bearer_plain(result->actual)) return bearer_join(arena, "no Auth store for project \"", result->actual, "\"", none, "");
+      break;
     case FEMU_BEARER_SESSION_EPOCH: return femu_slice_from_cstr("fireemu session epoch does not match");
     case FEMU_BEARER_EXPIRED: return femu_slice_from_cstr("token expired");
     case FEMU_BEARER_UNKNOWN_USER: return femu_slice_from_cstr("token subject is not a known user");
