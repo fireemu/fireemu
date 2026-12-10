@@ -1182,14 +1182,15 @@ static bool ui1_cli_names_ui(const char *ui_port) {
     up = access(ready, F_OK) == 0;
     if (!up) usleep(5000);
   }
-  CHECK(up);
   close(in[1]);
   int wstatus = 0;
-  CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+  bool clean = waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
   s3_read_file(err_path, errout, sizeof(errout));
+  /* The directory goes before any check can end the test. */
   (void)unlink(err_path);
   (void)unlink(ready);
   (void)rmdir(dir);
+  CHECK(up && clean);
   const char *line = strstr(errout, "Emulator UI: http://127.0.0.1:");
   return line != NULL && strtoul(line + 30, NULL, 10) > 0UL;
 }
