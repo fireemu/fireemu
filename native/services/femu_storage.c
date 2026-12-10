@@ -2,6 +2,7 @@
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
 #include "femu_storage_production.h"
+#include "femu_storage_quota.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
 #include "femu_storage_versions.h"
@@ -1168,6 +1169,15 @@ static bool commit_storage_object(femu_services_t *svc,
     }
   }
 
+  /* `storage.maxStoredBytes` holds on this port too: the store is the same. The object replaced is freed. */
+  uint64_t stored_limit = svc->profile.storage_max_stored_bytes;
+  if (stored_limit > 0U &&
+      !femu_storage_quota_admits(stored_limit, femu_storage_quota_stored_bytes(&svc->storage_store),
+                                 femu_storage_quota_key_size(&svc->storage_store, skey), (uint64_t)media_bytes.len)) {
+    return reply_storage_err(is_gcs, arena, 402U, "Payment Required", FEMU_STORAGE_QUOTA_REASON,
+                             FEMU_STORAGE_QUOTA_MESSAGE, out_status, out_reason, out_ct, out_body);
+  }
+
   femu_slice_t ex_event_json = femu_slice_from_bytes(NULL, 0U);
   if (ex_found && svc->on_st_stage_event != NULL &&
       !serialize_storage_event_obj_json(&ex_meta, arena, &ex_event_json)) {
@@ -2282,7 +2292,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         out_reason,
         out_content_type,
         out_body);
-    if (*out_status >= 500U || *out_status == 429U) {
+    /* The bound's refusal (402) leaves the session as it was, so it can finish once there is room. */
+    if (*out_status >= 500U || *out_status == 429U || *out_status == 402U) {
       return ok;
     }
     if (*out_status == 200U) {
@@ -2649,7 +2660,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         out_reason,
         out_content_type,
         out_body);
-    if (*out_status >= 500U || *out_status == 429U) {
+    /* The bound's refusal (402) leaves the session as it was, so it can finish once there is room. */
+    if (*out_status >= 500U || *out_status == 429U || *out_status == 402U) {
       free(resp_copy);
       return ok;
     }
@@ -3929,8 +3941,11 @@ static void se_cel_time(femu_cel_val_t *v, femu_slice_t rfc3339) {
 }
 
 /* `resource` / `request.resource` as the reference hands them to the rules runtime: `crc32c` is
- * the decimal checksum, `metadata` is always a map and never shows the download tokens. */
-static bool se_cel_resource(const se_obj_meta_t *m, femu_arena_t *arena, femu_cel_val_t *out_map) {
+ * the decimal checksum, `metadata` never shows the download tokens. `metadata` is a map, except that
+ * `null_empty_metadata` makes an empty one `null` (reference `incoming_rules_value`: production's shape for an upload
+ * without custom metadata under strict, recorded stage 3 v9 `incoming-upload-simple-metadata-true`). */
+static bool se_cel_resource(const se_obj_meta_t *m, bool null_empty_metadata, femu_arena_t *arena,
+                            femu_cel_val_t *out_map) {
   enum { K_FIELDS = 16 };
   femu_cel_kv_t *ents = (femu_cel_kv_t *)femu_arena_alloc(arena, K_FIELDS * sizeof(femu_cel_kv_t));
   femu_cel_val_t *vs = (femu_cel_val_t *)femu_arena_alloc(arena, K_FIELDS * sizeof(femu_cel_val_t));
@@ -3984,9 +3999,13 @@ static bool se_cel_resource(const se_obj_meta_t *m, femu_arena_t *arena, femu_ce
       mc++;
     }
   }
-  vs[15].kind = FEMU_CEL_VAL_MAP;
-  vs[15].u.map_v.entries = ments;
-  vs[15].u.map_v.count = mc;
+  if (null_empty_metadata && mc == 0U) {
+    vs[15].kind = FEMU_CEL_VAL_NULL;
+  } else {
+    vs[15].kind = FEMU_CEL_VAL_MAP;
+    vs[15].u.map_v.entries = ments;
+    vs[15].u.map_v.count = mc;
+  }
 
   static const char *const k_names[K_FIELDS] = {
       "name", "bucket", "generation", "metageneration", "size", "timeCreated", "updated", "md5Hash",
@@ -4138,6 +4157,47 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
 static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live);
 static bool se_versioned(se_ctx_t *c, femu_slice_t bucket);
 
+/* What a receiving session holds before a chunk is appended (`upload_checkpoint`). */
+typedef struct {
+  size_t received;
+  uint32_t run_md5[4];
+  size_t run_md5_len;
+  uint32_t run_crc32c;
+  size_t run_crc_len;
+} se_session_mark_t;
+
+static se_session_mark_t se_session_mark(const femu_storage_upload_t *u) {
+  se_session_mark_t mark = {u->received, {u->run_md5[0], u->run_md5[1], u->run_md5[2], u->run_md5[3]},
+                            u->run_md5_len, u->run_crc32c, u->run_crc_len};
+  return mark;
+}
+
+/* A finalizing chunk the bound refused (402) is taken back with its running digests, so the offset does not advance
+ * and the same chunk finishes the upload once there is room (`upload_chunk` / `rollback_upload`). Any other outcome
+ * keeps what the session holds. */
+static void se_session_rollback(const se_ctx_t *c, femu_storage_upload_t *u, const se_session_mark_t *mark) {
+  if (*c->status != 402U || u->state != FEMU_ST_UPLOAD_ACTIVE) return;
+  u->received = mark->received;
+  memcpy(u->run_md5, mark->run_md5, sizeof(u->run_md5));
+  u->run_md5_len = mark->run_md5_len;
+  u->run_crc32c = mark->run_crc32c;
+  u->run_crc_len = mark->run_crc_len;
+}
+
+/* `storage.maxStoredBytes` (`check_stored_bytes`): whether a new generation of `m->size` bytes at `key` fits. The
+ * object it replaces is freed unless it is kept as a noncurrent generation. On refusal the 402 is written: no
+ * Retry-After, the Firebase dialect's minimal envelope or the JSON API's (adapter `core_err`). */
+static bool se_stored_bytes_admit(se_ctx_t *c, femu_slice_t key, uint64_t size, bool keeps_replaced) {
+  const femu_cow_btree_t *store = &c->svc->storage_store;
+  uint64_t limit = c->svc->profile.storage_max_stored_bytes;
+  if (limit == 0U) return true;
+  uint64_t freed = keeps_replaced ? 0U : femu_storage_quota_key_size(store, key);
+  if (femu_storage_quota_admits(limit, femu_storage_quota_stored_bytes(store), freed, size)) return true;
+  femu_slice_t msg = femu_slice_from_cstr(FEMU_STORAGE_QUOTA_MESSAGE);
+  (void)(c->fb_dialect ? se_fb_err(c, 402U, msg) : se_gcs_err(c, 402U, msg, FEMU_STORAGE_QUOTA_REASON));
+  return false;
+}
+
 static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
   femu_services_t *svc = c->svc;
   femu_slice_t key, stored, event_stored;
@@ -4162,6 +4222,8 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
       archive = replaced.generation != m->generation;
     }
   }
+  /* A new generation is held to the bound before anything is announced or written. */
+  if (kind == SE_EV_FINALIZE && !se_stored_bytes_admit(c, key, m->size, archive)) return false;
   event_stored = stored;
   if (event_view != NULL && kind != SE_EV_NONE && !se_serialize_stored(event_view, c->arena, &event_stored)) {
     (void)se_oom(c);
@@ -4951,8 +5013,10 @@ static bool se_authorize(se_ctx_t *c,
     (void)se_fb_denied(c, method);
     return false;
   }
-  if ((existing != NULL && !se_cel_resource(existing, c->arena, &existing_cel)) ||
-      (incoming != NULL && !se_cel_resource(incoming, c->arena, &incoming_cel)) ||
+  /* Only an upload's `request.resource` (a create) shows empty custom metadata as `null`, and only under strict. */
+  bool null_empty_metadata = c->strict && method == FEMU_CEL_METHOD_CREATE;
+  if ((existing != NULL && !se_cel_resource(existing, false, c->arena, &existing_cel)) ||
+      (incoming != NULL && !se_cel_resource(incoming, null_empty_metadata, c->arena, &incoming_cel)) ||
       !femu_services_eval_storage_rules(c->svc, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
                                         &c->auth, c->now, existing != NULL, existing != NULL ? &existing_cel : NULL,
                                         incoming != NULL || method == FEMU_CEL_METHOD_DELETE, incoming != NULL,
@@ -5869,6 +5933,9 @@ static bool se_fb_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   }
   if (!found) return se_fb_object_not_found(c);
   if (!se_remove_live(c, &m)) return true;
+  /* Production frames the 204 with `Content-Length: 0` (recorded STORAGE-STRICTNESS-OBS ss-48adbd8e, F2; reference
+   * storage.rs:10266); the official emulator sends none. */
+  if (c->strict) se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
 
@@ -6158,6 +6225,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
   bool uploading = se_has_command(command, "upload");
   bool finalizing = se_has_command(command, "finalize");
   if (!uploading && !finalizing) return se_plain_status(c, 400U);
+  se_session_mark_t mark = se_session_mark(u);
   if (uploading) {
     femu_slice_t raw_offset = femu_slice_from_cstr("0");
     uint64_t offset = 0ULL;
@@ -6166,12 +6234,8 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       return se_fb_err(c, 400U, femu_slice_from_cstr("invalid X-Goog-Upload-Offset header"));
     }
     /* A chunk into a session that has ended is the bare 400, however it ended and whether or not the request also
-     * finalizes (reference `append_upload_owned`: `UploadFinalized`). The emulator profile keeps replaying the
-     * refusal of a session the rules refused. */
-    if (u->state == FEMU_ST_UPLOAD_DENIED && !c->strict) {
-      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
-      return se_plain_status(c, 403U);
-    }
+     * finalizes, in both profiles (reference `append_upload_owned`: `UploadFinalized`; the official emulator's
+     * `continueResumableUpload` throws `UploadNotActiveError` for a refused session too). */
     if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
     if (offset != (uint64_t)u->received) {
       /* Production (recorded, lean-v5) answers a chunk at the wrong offset with this text. */
@@ -6212,7 +6276,10 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
   if (!se_session_meta(c, u, &m)) return se_oom(c);
   if (!se_session_hashes_hold(c, u, false)) return true;
   se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
-  if (outcome == SE_COMMIT_FAILED) return true;
+  if (outcome == SE_COMMIT_FAILED) {
+    se_session_rollback(c, u, &mark);
+    return true;
+  }
   se_close_session(c, u, outcome == SE_COMMIT_OK ? FEMU_ST_UPLOAD_FINAL : FEMU_ST_UPLOAD_DENIED);
   if (outcome == SE_COMMIT_OK) se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
   return true;
@@ -6962,6 +7029,26 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   return se_reply_gcs_object(c, &m);
 }
 
+/* The project that owns `bucket` (`project_of_bucket`): the session registry's answer, or this service's project. */
+static femu_slice_t se_project_of_bucket(const se_ctx_t *c, femu_slice_t bucket) {
+  const femu_services_t *svc = c->svc;
+  if (svc->storage_bucket_project == NULL) return svc->project_id;
+  const char *owner = svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket);
+  return owner != NULL ? femu_slice_from_cstr(owner) : svc->project_id;
+}
+
+/* A copy into a bucket of another project crosses a tenancy boundary only with the owner credential, in both
+ * profiles (reference `dispatch` 4168-4179: `json_api_authenticated`). A repeated `Authorization` reads as none. */
+static bool se_copy_crosses_projects_refused(se_ctx_t *c, femu_slice_t src_bucket, femu_slice_t dst_bucket) {
+  if (femu_slice_eq(se_project_of_bucket(c, src_bucket), se_project_of_bucket(c, dst_bucket))) return false;
+  size_t auth_count = 0U;
+  for (size_t i = 0U; i < c->req->header_count; i++) auth_count += ascii_ieq_cstr(c->req->headers[i].name, "authorization") ? 1U : 0U;
+  femu_slice_t presented = femu_slice_from_cstr("");
+  if (auth_count == 1U && se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner")) return false;
+  (void)se_gcs_err(c, 403U, femu_slice_from_cstr("the destination bucket belongs to another project"), "forbidden");
+  return true;
+}
+
 static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t src_bucket,
                         femu_slice_t src_name,
@@ -6972,11 +7059,16 @@ static bool se_gcs_copy(se_ctx_t *c,
   bool found = false, has_source_gen = false;
   uint64_t source_gen = 0ULL;
   femu_slice_t ct;
+  if (se_copy_crosses_projects_refused(c, src_bucket, dst_bucket)) return true;
   /* Production answers a copyTo with no body and the recorded `text/plain` type 400 `Parse Error` (reference
    * `gcs_copy`, V4-MD-copy); the official emulator copies. */
   if (c->strict && !rewrite && c->req->body.len == 0U && se_hdr(c, "content-type", &ct) && se_is_recorded_text_plain(ct)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("Parse Error"), "parseError");
   }
+  /* Under strict the source's `ifSource*` guards and the destination's `if*` guards are read before the source
+   * (reference `gcs_copy`: `precondition_named(.., "ifSource")`, `precondition`); the official emulator reads none. */
+  se_pre_t source_pre, dst_pre;
+  if (!se_preconditions(c, "ifSource", &source_pre) || !se_preconditions(c, "if", &dst_pre)) return true;
   if (c->strict && !se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
   /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
   if (!(has_source_gen ? se_load_generation(c, src_bucket, src_name, source_gen, &src, &found)
@@ -6984,6 +7076,8 @@ static bool se_gcs_copy(se_ctx_t *c,
     return se_oom(c);
   }
   if (!found) return se_gcs_no_such_object(c, src_bucket, src_name, false);
+  se_pre_outcome_t source_outcome = se_pre_check(&source_pre, &src);
+  if (source_outcome != SE_PRE_OK) return se_pre_refuse(c, source_outcome, false);
   src.time_deleted = femu_slice_from_cstr("");
   if (!se_names_ok(c, dst_bucket, &dst_name)) return true;
   const femu_json_val_t *doc = NULL;
@@ -7004,6 +7098,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   se_acl_request(c, &dst, "destinationPredefinedAcl", true, doc);
   femu_slice_t bytes;
   if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
+  if (!se_upload_guard(c, dst_bucket, dst.name, &dst_pre)) return true;
   if (!se_finish_new(c, &dst, bytes)) return se_oom(c);
   if (!se_put(c, &dst, SE_EV_FINALIZE, NULL)) return true;
   femu_slice_t json;
@@ -7149,7 +7244,7 @@ static bool se_bucket_resource_json(se_ctx_t *c, femu_slice_t bucket, const femu
   (void)femu_sbuf_puts(&b, ubla);
   (void)femu_sbuf_puts(&b, "},\"publicAccessPrevention\":\"inherited\"}");
   __int128 nanos = femu_i128_to_native(c->now);
-  (void)snprintf(num, sizeof(num), "%" PRIu64, nanos > 0 ? (uint64_t)nanos : 0ULL);
+  (void)snprintf(num, sizeof(num), "%" PRIu64, (uint64_t)(nanos > 0 ? (uint64_t)nanos : 0ULL));
   se_put_field(&b, "generation", femu_slice_from_cstr(num));
   (void)femu_sbuf_puts(&b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
   (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(now_ms));
@@ -7362,6 +7457,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
       return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
     }
   }
+  se_session_mark_t mark = se_session_mark(u);
   if (!(has_range && probe)) {
     bool over_budget = false;
     if (!upload_append_bytes(c->svc, u, c->req->body, &over_budget)) {
@@ -7387,6 +7483,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!se_session_hashes_hold(c, u, true)) return true;
   (void)se_gcs_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
   if (*c->status == 200U) se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
+  se_session_rollback(c, u, &mark);
   return true;
 }
 
@@ -7463,7 +7560,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     }
   }
   if (!has_name) return se_plain_status(c, 400U);
-  if (name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
+  /* The official emulator drops one leading `/` of an uploaded name; production keeps `/x` and `x` apart (recorded,
+   * STORAGE-RULES-S9; reference `gcs_upload` `strip_leading`), and so does strict. */
+  if (!c->strict && name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;

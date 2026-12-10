@@ -134,6 +134,10 @@ schedule_tlc TokenAdmission "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TokenAdmission no_route StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission reach StorageNeverAdmitsTenant
+schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageStoredBytes split WithinBound
+schedule_tlc_violation StorageStoredBytes counter CountMatches
+schedule_tlc_violation StorageStoredBytes no_rollback RefusalKeepsOffset
 # Pub/Subの配送（native/pubsub/femu_ps_delivery.c、femu_ps_publish.c）: 公開の展開、リース、期限切れと再配信、ack・期限変更、購読とトピックの削除との競合。
 schedule_tlc PubsubLease "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubLease no_expire_before_ack NoLateAck

@@ -56,12 +56,17 @@ SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
+SERVICES_SRCS += native/services/femu_storage_quota.c
 SERVICES_SRCS += native/services/femu_bearer.c
 SERVICES_SRCS += native/services/femu_auth_view.c
 FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 # Pub/Sub (native/pubsub): one file per line.
 CPPFLAGS += -Inative/pubsub
+# glibc hides POSIX/BSD declarations (clock_gettime, O_CLOEXEC, strdup) under plain -std=c11; macOS shows them.
+ifeq ($(shell uname -s),Linux)
+CPPFLAGS += -D_DEFAULT_SOURCE
+endif
 PUBSUB_SRCS += native/pubsub/femu_ps_error.c
 PUBSUB_SRCS += native/pubsub/femu_ps_name.c
 PUBSUB_SRCS += native/pubsub/femu_ps_message.c

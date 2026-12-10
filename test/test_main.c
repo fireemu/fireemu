@@ -22295,8 +22295,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   rs[2].value = femu_slice_from_cstr("2");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("cdef")) == 403U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
-  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 403U);
-  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Forbidden")));
+  /* A chunk (even an empty one) into the refused session is the bare 400 (official emulator
+   * `continueResumableUpload`: `UploadNotActiveError`; reference `append_upload_owned`: `UploadFinalized`). */
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   rs[1].value = femu_slice_from_cstr("query");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 2U, femu_slice_from_cstr("")) == 200U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-size-received", hv, sizeof(hv)), "6") == 0);
@@ -25252,6 +25254,11 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_4.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
+#include "test_strict_storage_7.inc"
+#include "test_s7C.inc"
+#include "test_s7A.inc"
+#include "test_s7B.inc"
+#include "test_s7D.inc"
 #include "test_auth_body_scope.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
@@ -25419,6 +25426,11 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_RTDB_4(X) \
   FEMU_TEST_SUITES_WIRING_1(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_7(X) \
+  FEMU_TEST_SUITES_S7C(X) \
+  FEMU_TEST_SUITES_S7A(X) \
+  FEMU_TEST_SUITES_S7B(X) \
+  FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X)
 
 typedef struct {
