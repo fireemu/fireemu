@@ -1082,10 +1082,11 @@ bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json
   /* A tenant that exists, or that left in this run, deleted or taken away by a reset or a restore: Firestore checks
    * the token of a tenant that is not live against the project (rules.rs 960-1016, `removed_tenant`;
    * `verify_firestore_rules_token_of_removed_tenant`, observed 200 after a reset). A name this project never gave
-   * out stays refused here (the reference reads it the same way; this build keeps the refusal, see the ledger). The
+   * out stays refused here, although the reference admits it too (only a forged unsigned token can carry one). The
    * project's store, and so each of its tenants, has no lifecycle epoch (store.rs 7009-7021 gives the default
    * project's store none, and a tenant has one only when its parent does, 8285-8311), so the token names none to
    * compare (`validate_token_claims` 1418-1430 compares only `Some(expected)`). */
-  return tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL) || tn_gone(&svc->auth_store, t->u.str_val, arena, &inc) ||
-         tn_past(&svc->auth_store, t->u.str_val);
+  if (tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL)) return true;
+  if (tn_gone(&svc->auth_store, t->u.str_val, arena, &inc)) return true;
+  return tn_past(&svc->auth_store, t->u.str_val);
 }
