@@ -28,6 +28,7 @@
   X(test_strict_auth_7_default_keeps_sessions)   \
   X(test_strict_auth_7_session_snapshots)        \
   X(test_strict_auth_7_store_for)                \
+  X(test_strict_auth_7_store_view)               \
   X(test_strict_auth_7_control_routes)           \
   X(test_strict_auth_7_mfa_link_shared_email)
 
@@ -492,6 +493,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_reset_scope(void) {
   CHECK(a7_create_u1(&a, A7_P, t) == 200U);
   const char *q_tok = a7_sign_in(&a, A7_Q, NULL);
   const char *home = a7_sign_in(&a, "p1", NULL);
+  CHECK(sac_owner(&a.x.e, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/" A7_P "/config",
+                  "updateMask=signIn.allowDuplicateEmails", "{\"signIn\":{\"allowDuplicateEmails\":true}}") == 200U);
   CHECK(femu_session_scope_capture(&a.x.e.svc, a.reg, femu_slice_from_cstr(A7_P), femu_slice_from_cstr("kept"), "c", NULL, NULL) == 200U);
   CHECK(femu_session_scope_reset(&a.x.e.svc, a.reg, femu_slice_from_cstr(A7_P)) == 200U);
   /* Its own: gone. */
@@ -502,6 +505,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_reset_scope(void) {
   /* The others': as they were, and their tokens still stand. */
   CHECK(a7_all_ok(a7_surfaces(&a, A7_Q, NULL, q_tok)));
   CHECK(a7_all_ok(a7_surfaces(&a, "p1", NULL, home)));
+  /* Its configuration stays (store.rs `clear` keeps it): what only the session set (before the reset, below) is still
+     set, tenants are still allowed and a new one is made without allowing them again; the daemon's configuration
+     never had it. */
+  CHECK(sac_owner(&a.x.e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/" A7_P "/config", "", "") == 200U &&
+        sac_has(&a.x.e, "\"allowDuplicateEmails\":true"));
+  CHECK(sac_owner(&a.x.e, "POST", A7_IDTK2 "/tenants", "", "{\"displayName\":\"again\"}") == 200U);
+  CHECK(sac_owner(&a.x.e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config", "", "") == 200U &&
+        !sac_has(&a.x.e, "\"allowDuplicateEmails\":true"));
   /* The snapshot stays. */
   const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(a.reg, femu_slice_from_cstr(A7_P));
   CHECK(snaps != NULL && snaps->count == 1U);
@@ -637,6 +648,44 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_store_for(void) {
     CHECK(sac_owner(&a.x.e, "DELETE", sat_path(&a.x.e, A7_IDTK2, t, ""), "", "") == 200U);
     CHECK(w1_storage(&a.x, "GET", A7_OBJECT, "", w1_authz(&a.x, "Firebase", t_tok), "") == 401U);
     CHECK(w1_firestore(&a.x, A7_DOC, w1_authz(&a.x, "Bearer", t_tok)) == 200U);
+    a7_close(&a);
+  }
+}
+
+/* `store_for` takes the session's store by reference: entering it allocates no node of the B+tree whatever the
+   session holds (the cost of a verification does not grow with the session), and a session deleted, reset or
+   restored while a verification holds its store leaves that store readable until the verification leaves (under
+   ASan: no read of a released node, no double release). */
+static FEMU_TEST_NOINLINE void test_strict_auth_7_store_view(void) {
+  for (int change = 0; change < 3; change++) {
+    a7_env_t a;
+    a7_open(&a, true, true, false);
+    femu_slice_t p = femu_slice_from_cstr(A7_P);
+    for (int i = 0; i < 40; i++) {
+      CHECK(sac_owner_post(&a.x.e, A7_IDTK "/accounts", sa5_fmt(&a.x.e, "{\"localId\":\"m%d\",\"email\":\"m%d@example.com\"}", i, i)) ==
+            200U);
+    }
+    CHECK(a7_create_u1(&a, A7_P, NULL) == 200U);
+    if (change == 2) {
+      CHECK(femu_session_scope_capture(&a.x.e.svc, a.reg, p, femu_slice_from_cstr("s"), "c", NULL, NULL) == 200U);
+    }
+    size_t nodes_before = femu_btree_debug_live_nodes();
+    femu_session_store_scope_t store;
+    CHECK(femu_session_store_enter(&a.x.e.svc, p, &a.x.e.arena, &store) && store.active);
+    CHECK(femu_btree_debug_live_nodes() == nodes_before);
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("u1"), &a.x.e.arena) ==
+          FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+    /* The session changes under the verification: removed, reset, or restored to a snapshot taken before u1 left. */
+    if (change == 0) CHECK(femu_session_scope_remove(&a.x.e.svc, a.reg, p) == 200U);
+    if (change == 1) CHECK(femu_session_scope_reset(&a.x.e.svc, a.reg, p) == 200U);
+    if (change == 2) CHECK(femu_session_scope_restore(&a.x.e.svc, a.reg, p, femu_slice_from_cstr("s"), NULL) == 200U);
+    /* The verification still reads the store it took. */
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), &a.x.e.arena) ==
+          FEMU_AUTH_VIEW_ACCOUNT_ACTIVE);
+    femu_session_store_leave(&a.x.e.svc, &store);
+    /* The daemon's store is back: no account of the session is read through it. */
+    CHECK(femu_auth_view_account(&a.x.e.svc, femu_slice_from_bytes(NULL, 0U), femu_slice_from_cstr("m39"), &a.x.e.arena) ==
+          FEMU_AUTH_VIEW_ACCOUNT_UNKNOWN);
     a7_close(&a);
   }
 }
