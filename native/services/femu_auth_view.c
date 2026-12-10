@@ -33,7 +33,7 @@ static femu_slice_t view_key(femu_arena_t *arena, const char *prefix, femu_slice
   memcpy(buf + p, id.ptr, id.len);
   if (rest != NULL) {
     buf[p + id.len] = (uint8_t)'/';
-    if (rest->len > 0U) memcpy(buf + p + id.len + 1U, rest->ptr, rest->len);
+    memcpy(buf + p + id.len + 1U, rest->ptr, rest->len); /* `rest` is a non-empty account key */
   }
   return femu_slice_from_bytes(buf, p + id.len + extra);
 }
