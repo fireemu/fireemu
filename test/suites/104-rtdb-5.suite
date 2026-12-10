@@ -7,6 +7,7 @@ test_rtdb_5_access_strict
 test_rtdb_5_access_routes
 test_rtdb_5_namespaces
 test_rtdb_5_paths
+test_rtdb_5_server
 test_rtdb_5_limits
 test_rtdb_5_kernels
 test_rtdb_5_out_of_memory

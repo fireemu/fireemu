@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "femu_bearer.h"
+#include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_rtdb_rest.h"
 
@@ -33,24 +35,73 @@ static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t n
   return femu_slice_from_cstr(srv->project_id);
 }
 
-/* `Credentials::id_tokens`: an `auth=` ID token is a user when the daemon's Auth verifies it as a token of the
- * project of the namespace, as Firestore's Rules verify one. Anything else names no one. */
+/* Whether `token` has the exact shape the SDK's `createMockUserToken` writes (jwt.rs `is_sdk_mock_token`): three
+ * segments, a header that decodes to exactly `{"alg":"none","type":"JWT"}`, and an empty signature. */
+static bool is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
+  static const char k_header[] = "{\"alg\":\"none\",\"type\":\"JWT\"}";
+  size_t first = token.len, dots = 0U;
+  for (size_t i = 0U; i < token.len; i++) {
+    if (token.ptr[i] != (uint8_t)'.') continue;
+    if (dots == 0U) first = i;
+    dots++;
+  }
+  if (dots != 2U || token.len == 0U || token.ptr[token.len - 1U] != (uint8_t)'.') return false;
+  femu_slice_t header;
+  if (femu_base64url_decode(femu_slice_from_bytes(token.ptr, first), arena, &header) != FEMU_CRYPTO_OK) return false;
+  return femu_slice_eq(header, femu_slice_from_cstr(k_header));
+}
+
+/* The strict profile's reading (database_rules.rs `credentials` with `TokenAcceptance::Verified`, jwt.rs
+ * `verify_rules_token_for_project`): the token is verified as an ID token of the project (issuer, audience, expiry
+ * without leeway, issue and sign-in times not in the future, the session epoch), then its account (it exists, is
+ * not disabled, and the token is not older than a revocation); failing that, while unsigned ID tokens are allowed and
+ * the session issues no signed ones, the SDK's exact mock token naming this project's audience and a subject
+ * (`mock_fallback`). A tenant's token is no user here (the reference verifies it against that tenant's accounts; this
+ * build does not route it, so it refuses). */
+static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, femu_slice_t project, femu_i128_t now,
+                                   femu_arena_t *arena) {
+  femu_services_t *svc = &server->srv->services;
+  femu_slice_t uid;
+  femu_json_val_t claims;
+  if (femu_auth_verify_callable_token(svc, project, token, now, arena, &uid, &claims)) return true;
+  if (!svc->profile.auth_allow_unsigned_id_tokens || femu_bearer_session_signs(svc) || !is_sdk_mock_token(token, arena)) {
+    return false;
+  }
+  femu_jwt_verified_t mock;
+  if (femu_jwt_decode_and_verify(token, femu_slice_from_bytes(NULL, 0U), true, arena, &mock) != FEMU_CRYPTO_OK ||
+      mock.payload.kind != FEMU_JSON_OBJECT) {
+    return false;
+  }
+  const femu_json_val_t *aud = femu_json_object_get(&mock.payload, femu_slice_from_cstr("aud"));
+  const femu_json_val_t *sub = femu_json_object_get(&mock.payload, femu_slice_from_cstr("sub"));
+  return aud != NULL && aud->kind == FEMU_JSON_STRING && femu_slice_eq(aud->u.str_val, project) && sub != NULL &&
+         sub->kind == FEMU_JSON_STRING;
+}
+
+/* `Credentials::id_tokens`: an `auth=` ID token is a user when the daemon's Auth accepts it as a token of the
+ * project of the namespace: under strict as the reference verifies one (`verify_id_token_strict`), in the emulator
+ * profile as Firestore's Rules read one. Anything else names no one. */
 static bool verify_id_token(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
                             femu_slice_t *claims) {
   static const char k_bearer[] = "Bearer ";
   rtdb_server_t *server = (rtdb_server_t *)ctx;
   femu_i128_t now;
+  if (!femu_i128_from_millis_checked(now_ms, &now)) return false;
+  femu_slice_t project = project_of_instance(server->srv, ns);
+  if (server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED) {
+    if (!verify_id_token_strict(server, token, project, now, arena)) return false;
+    return femu_rtdb_jwt_claims_text(token, arena, claims);
+  }
   femu_cel_auth_t auth;
   bool admin = false;
-  if (!femu_i128_from_millis_checked(now_ms, &now)) return false;
   uint8_t *header = (uint8_t *)femu_arena_alloc(arena, sizeof(k_bearer) + token.len);
   if (header == NULL) return false;
   memcpy(header, k_bearer, sizeof(k_bearer) - 1U);
   if (token.len > 0U) memcpy(header + sizeof(k_bearer) - 1U, token.ptr, token.len);
   memset(&auth, 0, sizeof(auth));
   if (!femu_auth_extract_bearer_for_project(&server->srv->services,
-                                            femu_slice_from_bytes(header, sizeof(k_bearer) - 1U + token.len),
-                                            project_of_instance(server->srv, ns), now, arena, &auth, &admin)) {
+                                            femu_slice_from_bytes(header, sizeof(k_bearer) - 1U + token.len), project,
+                                            now, arena, &auth, &admin)) {
     return false;
   }
   /* `auth=owner` is not the owner credential: only an access token is. */

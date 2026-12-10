@@ -16,6 +16,7 @@
   X(test_rtdb_5_access_routes)      \
   X(test_rtdb_5_namespaces)         \
   X(test_rtdb_5_paths)              \
+  X(test_rtdb_5_server)             \
   X(test_rtdb_5_limits)             \
   X(test_rtdb_5_kernels)            \
   X(test_rtdb_5_out_of_memory)
@@ -818,6 +819,119 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_paths(void) {
   CHECK(rt5_do(db, "PUT", "/w.json", NULL, "{\"a/../b\":1}") == 400U);
   CHECK(rt5_do(db, "GET", "/w.json", NULL, NULL) == 200U && rt5_body_is("null"));
   rt5_end(db);
+}
+
+/* --- The port: the daemon's options and its `auth=` verifier (femu_rtdb_server.c) --- */
+
+#define RT5_GHOST                                                                                                     \
+  "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3NlY3VyZXRva2VuLmdvb2dsZS5jb20vZGVtby10ZXN0IiwiYXVkIjoiZGVt" \
+  "by10ZXN0IiwiYXV0aF90aW1lIjoxNzAwMDAyMDAwLCJpYXQiOjE3MDAwMDIwMDAsImV4cCI6MTcwMDAwNjYwMCwic3ViIjoiZ2hvc3QiLCJ1c2VyX2lk" \
+  "IjoiZ2hvc3QiLCJmaXJlYmFzZSI6eyJpZGVudGl0aWVzIjp7fSwic2lnbl9pbl9wcm92aWRlciI6ImFub255bW91cyJ9fQ."
+#define RT5_EXPIRED                                                                                                   \
+  "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJpc3MiOiJodHRwczovL3NlY3VyZXRva2VuLmdvb2dsZS5jb20vZGVtby10ZXN0IiwiYXVkIjoiZGVt" \
+  "by10ZXN0IiwiYXV0aF90aW1lIjoxNzAwMDAyMDAwLCJpYXQiOjE3MDAwMDIwMDAsImV4cCI6MTcwMDAwMjkwMCwic3ViIjoiZ2hvc3QiLCJ1c2VyX2lk" \
+  "IjoiZ2hvc3QiLCJmaXJlYmFzZSI6eyJpZGVudGl0aWVzIjp7fSwic2lnbl9pbl9wcm92aWRlciI6ImFub255bW91cyJ9fQ."
+/* The exact shape the SDK's `createMockUserToken` writes (`{"alg":"none","type":"JWT"}`, no signature). */
+#define RT5_MOCK                                                                                                      \
+  "eyJhbGciOiJub25lIiwidHlwZSI6IkpXVCJ9.eyJzdWIiOiJtb2NreSIsImF1ZCI6ImRlbW8tdGVzdCIsImlhdCI6MTcwMDAwMjAwMH0."
+#define RT5_MOCK_OTHER                                                                                                \
+  "eyJhbGciOiJub25lIiwidHlwZSI6IkpXVCJ9.eyJzdWIiOiJtb2NreSIsImF1ZCI6Im90aGVyLXByb2oiLCJpYXQiOjE3MDAwMDIwMDB9."
+
+/* The status of `resp`. */
+static unsigned rt5_status_of(const char *resp) {
+  unsigned status = 0U;
+  return sscanf(resp, "HTTP/1.1 %u ", &status) == 1 ? status : 0U;
+}
+
+/* A daemon with the database port open, in `kind` (and productionExact when `exact`); `signing`: the session signs
+   its ID tokens. */
+static void rt5_daemon(femu_server_t *srv, femu_profile_t *p, femu_profile_kind_t kind, bool exact, bool signing) {
+  femu_server_config_t cfg;
+  femu_profile_init(p);
+  femu_profile_set(p, kind);
+  femu_profile_set_production_exact(p, exact);
+  p->id_token_signing_session_rsa = signing;
+  s3_config(&cfg, true, false);
+  cfg.profile = p;
+  CHECK(femu_server_init(srv, &cfg));
+  CHECK(srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0U);
+}
+
+/* An ID token of a new account of `demo-test`, from the daemon's own Auth (`out` holds it). */
+static void rt5_sign_up(femu_server_t *srv, char *out, size_t cap) {
+  static char resp[16384];
+  s3_send(srv, srv->bound_firestore_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k",
+          "Content-Type: application/json\r\n", "{\"returnSecureToken\":true}", 26U, resp, sizeof(resp));
+  const char *at = strstr(resp, "\"idToken\":\"");
+  CHECK(rt5_status_of(resp) == 200U && at != NULL);
+  at += 11;
+  const char *end = strchr(at, '"');
+  CHECK(end != NULL && (size_t)(end - at) < cap);
+  memcpy(out, at, (size_t)(end - at));
+  out[end - at] = '\0';
+}
+
+static unsigned rt5_port_get(femu_server_t *srv, const char *target, const char *headers, char *resp, size_t cap) {
+  return rt5_status_of(s3_send(srv, srv->bound_product_port[FEMU_PRODUCT_DATABASE], "GET", target, headers, NULL, 0U,
+                               resp, cap));
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
+  static char resp[65536], target[8192], token[4096];
+  femu_server_t srv;
+  femu_profile_t p;
+
+  /* The emulator profile with open access: a write and a read over the port, the realtime protocol waits for its
+     unit, the reference's headers. */
+  rt5_daemon(&srv, &p, FEMU_PROFILE_EMULATOR, false, false);
+  uint16_t db = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  CHECK(s3_is(s3_send(&srv, db, "PUT", "/a.json?ns=demo-test", NULL, "{\"x\":1}", 7U, resp, sizeof(resp)), 200U,
+              "{\"x\":1}"));
+  CHECK(strstr(resp, "Content-Type: application/json; charset=utf-8\r\n") != NULL &&
+        strstr(resp, "Access-Control-Allow-Origin: *\r\n") != NULL);
+  CHECK(s3_is(s3_send(&srv, db, "GET", "/a/x.json?ns=demo-test", NULL, NULL, 0U, resp, sizeof(resp)), 200U, "1"));
+  CHECK(rt5_status_of(s3_send(&srv, db, "GET", "/.ws?v=5&ns=demo-test", NULL, NULL, 0U, resp, sizeof(resp))) == 400U);
+  /* Any access token is an administrator here, and a token that names no one is anonymous. */
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", "Authorization: Bearer whatever\r\n", resp, sizeof(resp)) == 200U);
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_GHOST, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(rt5_port_get(&srv, "/.inspect/databases.json", NULL, resp, sizeof(resp)) == 200U);
+  femu_server_destroy(&srv);
+
+  /* Strict (open access): only the owner is an administrator, and an `auth=` token is a user only when the daemon's
+     Auth verifies it as the reference's `verify_rules_token_for_project` does: the claims, then the account; else
+     the SDK's exact mock token while unsigned ID tokens are allowed. */
+  for (int signing = 0; signing <= 1; signing++) {
+    rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, signing != 0);
+    rt5_sign_up(&srv, token, sizeof(token));
+    snprintf(target, sizeof(target), "/a.json?ns=demo-test&auth=%s", token);
+    CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
+    snprintf(target, sizeof(target), "/a.json?ns=other-default-rtdb&auth=%s", token); /* another project's instance */
+    CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_GHOST, NULL, resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_EXPIRED, NULL, resp, sizeof(resp)) == 401U);
+    /* A signing session refuses every unsigned token, the mock one too. */
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_MOCK, NULL, resp, sizeof(resp)) == (signing ? 401U : 200U));
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_MOCK_OTHER, NULL, resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=owner", NULL, resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", "Authorization: Bearer whatever\r\n", resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", "Authorization: Bearer owner\r\n", resp, sizeof(resp)) == 200U);
+    CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", NULL, resp, sizeof(resp)) == 200U);
+    /* The namespace list is the owner's under strict. */
+    CHECK(rt5_port_get(&srv, "/.inspect/databases.json", NULL, resp, sizeof(resp)) == 401U);
+    CHECK(rt5_port_get(&srv, "/.inspect/databases.json", "Authorization: Bearer owner\r\n", resp, sizeof(resp)) == 200U);
+    femu_server_destroy(&srv);
+  }
+
+  /* productionExact: the default access is locked (only the owner reads and writes) and no mock token is a user. */
+  rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, true, false);
+  db = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  CHECK(rt5_status_of(s3_send(&srv, db, "PUT", "/a.json?ns=demo-test", NULL, "1", 1U, resp, sizeof(resp))) == 401U);
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", NULL, resp, sizeof(resp)) == 401U);
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test&auth=" RT5_MOCK, NULL, resp, sizeof(resp)) == 401U);
+  CHECK(rt5_status_of(s3_send(&srv, db, "PUT", "/a.json?ns=demo-test", "Authorization: Bearer owner\r\n", "1", 1U, resp,
+                              sizeof(resp))) == 200U);
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", "Authorization: Bearer owner\r\n", resp, sizeof(resp)) == 200U);
+  femu_server_destroy(&srv);
 }
 
 /* --- Limits: at the limit and one past it --- */
