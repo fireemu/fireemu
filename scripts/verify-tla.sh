@@ -124,5 +124,10 @@ schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
 schedule_tlc_violation PubsubRegistry no_detach AttachedToLiveIncarnation
 schedule_tlc_violation PubsubRegistry no_record IssuedCursorResolves
 schedule_tlc_violation PubsubRegistry snapshots_by_name TopicSnapshotsOfThisIncarnation
+# IDトークンの受け入れ（native/services/femu_bearer.c、femu_auth_view.c）: テナントの削除・復元・リセット、アカウントの無効化と、Storage・Firestoreの判定の交互。
+schedule_tlc TokenAdmission "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TokenAdmission no_route StorageAdmitsOnlyLive
+schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
+schedule_tlc_violation TokenAdmission reach StorageNeverAdmitsTenant
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

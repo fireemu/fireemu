@@ -13,14 +13,17 @@
    Atomic = FALSE は、状態を先に読み（Read）、あとで判定する（Decide）設計の比較用。間にテナントの削除や
    アカウントの無効化が挟まると、古い状態で通す窓ができる（StorageAdmitsOnlyLive が破れる）。
    StorageRoutesTenant = FALSE は、Storageがテナントの存在とテナントのアカウントを見ない設計（修正前の実装）の
-   比較用で、削除済みテナントのトークンや、無効化されたテナントのアカウントのトークンが通る。 *)
+   比較用で、削除済みテナントのトークンや、無効化されたテナントのアカウントのトークンが通る。
+   対象はstrictプロファイル（mockトークンを受けない判定）。SDKのmockトークンは範囲も期も持たないので、この
+   モデルの外にある（jwt.rs mock_fallback）。状態空間を有界にするため、通した判定は直近の1件（last）だけを持ち、
+   読みの持ち越しも1件までとする。不変条件は各判定の直後の状態で確かめるので、直近の1件で全判定を見たことになる。 *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS MaxEpoch, Atomic, StorageRoutesTenant
 
-VARIABLES tenant, acct, epoch, snap, tokens, pending, admitted
+VARIABLES tenant, acct, epoch, snap, tokens, pending, last
 
-vars == <<tenant, acct, epoch, snap, tokens, pending, admitted>>
+vars == <<tenant, acct, epoch, snap, tokens, pending, last>>
 
 Scopes == {"project", "tenant"}
 Products == {"storage", "firestore"}
@@ -30,6 +33,9 @@ Eps == 0..MaxEpoch
 Tokens == [scope : Scopes, ep : Eps]
 Seen == [tenant : TenantStates, acct : AcctStates, epoch : Eps]
 NoSnap == [taken |-> FALSE, tenant |-> "unknown", acct |-> [s \in Scopes |-> "gone"]]
+Admission == [tok : Tokens, product : Products, at : Seen]
+Pending == [tok : Tokens, product : Products, seen : Seen]
+None == [none |-> TRUE]
 
 TypeOK ==
   /\ tenant \in TenantStates
@@ -37,8 +43,8 @@ TypeOK ==
   /\ epoch \in Eps
   /\ snap \in [taken : BOOLEAN, tenant : TenantStates, acct : [Scopes -> AcctStates]]
   /\ tokens \subseteq Tokens
-  /\ pending \subseteq [tok : Tokens, product : Products, seen : Seen]
-  /\ admitted \subseteq [tok : Tokens, product : Products, at : Seen]
+  /\ pending \in Pending \cup {None}
+  /\ last \in Admission \cup {None}
 
 Init ==
   /\ tenant = "unknown"
@@ -46,45 +52,45 @@ Init ==
   /\ epoch = 0
   /\ snap = NoSnap
   /\ tokens = {}
-  /\ pending = {}
-  /\ admitted = {}
+  /\ pending = None
+  /\ last = None
 
 (* --- Authの状態変化 --- *)
 
 CreateTenant ==
   /\ tenant = "unknown"
   /\ tenant' = "live"
-  /\ UNCHANGED <<acct, epoch, snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<acct, epoch, snap, tokens, pending, last>>
 
 (* 削除はテナントのアカウントも消す（tn/<id>/ の鍵）。 *)
 DeleteTenant ==
   /\ tenant = "live"
   /\ tenant' = "deleted"
   /\ acct' = [acct EXCEPT !["tenant"] = "gone"]
-  /\ UNCHANGED <<epoch, snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<epoch, snap, tokens, pending, last>>
 
 HasStore(s) == s = "project" \/ tenant = "live"
 
 CreateAccount(s) ==
   /\ HasStore(s) /\ acct[s] = "gone"
   /\ acct' = [acct EXCEPT ![s] = "active"]
-  /\ UNCHANGED <<tenant, epoch, snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<tenant, epoch, snap, tokens, pending, last>>
 
 SetAccount(s, to) ==
   /\ HasStore(s) /\ acct[s] # "gone" /\ acct[s] # to
   /\ acct' = [acct EXCEPT ![s] = to]
-  /\ UNCHANGED <<tenant, epoch, snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<tenant, epoch, snap, tokens, pending, last>>
 
 (* サインイン: 有効なアカウントに、今の期のトークンを出す。 *)
 Issue(s) ==
   /\ HasStore(s) /\ acct[s] = "active"
   /\ tokens' = tokens \cup {[scope |-> s, ep |-> epoch]}
-  /\ UNCHANGED <<tenant, acct, epoch, snap, pending, admitted>>
+  /\ UNCHANGED <<tenant, acct, epoch, snap, pending, last>>
 
 Checkpoint ==
   /\ ~snap.taken
   /\ snap' = [taken |-> TRUE, tenant |-> tenant, acct |-> acct]
-  /\ UNCHANGED <<tenant, acct, epoch, tokens, pending, admitted>>
+  /\ UNCHANGED <<tenant, acct, epoch, tokens, pending, last>>
 
 (* リセット: 店は空になり、期が進む。発行済みのトークンは利用者の手元に残る。 *)
 Reset ==
@@ -92,7 +98,7 @@ Reset ==
   /\ epoch' = epoch + 1
   /\ tenant' = "unknown"
   /\ acct' = [s \in Scopes |-> "gone"]
-  /\ UNCHANGED <<snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<snap, tokens, pending, last>>
 
 (* 復元: チェックポイント時点の店に戻り（削除済みのテナントが生き返ることもある）、期が進む。 *)
 Restore ==
@@ -100,7 +106,7 @@ Restore ==
   /\ epoch' = epoch + 1
   /\ tenant' = snap.tenant
   /\ acct' = snap.acct
-  /\ UNCHANGED <<snap, tokens, pending, admitted>>
+  /\ UNCHANGED <<snap, tokens, pending, last>>
 
 (* --- 判定 --- *)
 
@@ -124,53 +130,55 @@ Admits(t, product, seen) == IF product = "storage" THEN StorageAdmits(t, seen) E
 Verify(t, product) ==
   /\ Atomic
   /\ t \in tokens
-  /\ Admits(t, product, SeenOf(t))
-  /\ admitted' = admitted \cup {[tok |-> t, product |-> product, at |-> SeenOf(t)]}
+  /\ last' = IF Admits(t, product, SeenOf(t)) THEN [tok |-> t, product |-> product, at |-> SeenOf(t)] ELSE None
   /\ UNCHANGED <<tenant, acct, epoch, snap, tokens, pending>>
 
 (* 比較用: 読んだ状態を持ち越して、あとで決める。 *)
 Read(t, product) ==
   /\ ~Atomic
-  /\ t \in tokens
-  /\ pending' = pending \cup {[tok |-> t, product |-> product, seen |-> SeenOf(t)]}
-  /\ UNCHANGED <<tenant, acct, epoch, snap, tokens, admitted>>
+  /\ t \in tokens /\ pending = None
+  /\ pending' = [tok |-> t, product |-> product, seen |-> SeenOf(t)]
+  /\ UNCHANGED <<tenant, acct, epoch, snap, tokens, last>>
 
-Decide(p) ==
+Decide ==
   /\ ~Atomic
-  /\ p \in pending
-  /\ pending' = pending \ {p}
-  /\ admitted' = IF Admits(p.tok, p.product, p.seen)
-                   THEN admitted \cup {[tok |-> p.tok, product |-> p.product, at |-> SeenOf(p.tok)]}
-                   ELSE admitted
+  /\ pending # None
+  /\ pending' = None
+  /\ last' = IF Admits(pending.tok, pending.product, pending.seen)
+               THEN [tok |-> pending.tok, product |-> pending.product, at |-> SeenOf(pending.tok)]
+               ELSE None
   /\ UNCHANGED <<tenant, acct, epoch, snap, tokens>>
 
 Next ==
   \/ CreateTenant \/ DeleteTenant \/ Checkpoint \/ Reset \/ Restore
   \/ \E s \in Scopes : CreateAccount(s) \/ Issue(s) \/ SetAccount(s, "disabled") \/ SetAccount(s, "active") \/ SetAccount(s, "gone")
   \/ \E t \in Tokens, product \in Products : Verify(t, product) \/ Read(t, product)
-  \/ \E p \in pending : Decide(p)
+  \/ Decide
   (* 期の上限に達して操作が尽きた状態は終端であってデッドロックではない。 *)
   \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
+(* 直近の判定が通したもの（無ければ空）。 *)
+Admitted == IF last = None THEN {} ELSE {last}
+
 (* Storageが通したとき、その時点で: 期はトークンの期、テナントのトークンならテナントは今あり、
    トークンの範囲のアカウントは有効。 *)
 StorageAdmitsOnlyLive ==
-  \A a \in admitted : a.product = "storage" =>
+  \A a \in Admitted : a.product = "storage" =>
     /\ a.tok.ep = a.at.epoch
     /\ a.tok.scope = "tenant" => a.at.tenant = "live"
     /\ a.at.acct = "active"
 
 (* Firestoreが通したとき、その時点で: 期はトークンの期、テナントのトークンならテナントは未知ではない。 *)
 FirestoreAdmitsOnlyThisEpoch ==
-  \A a \in admitted : a.product = "firestore" =>
+  \A a \in Admitted : a.product = "firestore" =>
     /\ a.tok.ep = a.at.epoch
     /\ a.tok.scope = "tenant" => a.at.tenant # "unknown"
 
 (* リセット・復元より前のトークンは、どちらの製品でも通らない。 *)
-NoTokenOfAnEarlierEpoch == \A a \in admitted : a.tok.ep = a.at.epoch
+NoTokenOfAnEarlierEpoch == \A a \in Admitted : a.tok.ep = a.at.epoch
 
 (* 到達可能性の確認用（成り立たないことを確かめる）: Storageがテナントのトークンを通す列がある。 *)
-StorageNeverAdmitsTenant == \A a \in admitted : ~(a.product = "storage" /\ a.tok.scope = "tenant")
+StorageNeverAdmitsTenant == \A a \in Admitted : ~(a.product = "storage" /\ a.tok.scope = "tenant")
 =============================================================================

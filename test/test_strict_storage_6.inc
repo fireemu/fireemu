@@ -17,7 +17,8 @@
   X(test_strict_storage6_unsigned_strict)       \
   X(test_strict_storage6_capability_entropy)     \
   X(test_strict_storage6_firebase_claim_shapes)  \
-  X(test_strict_storage6_jwks_memory)
+  X(test_strict_storage6_jwks_memory)            \
+  X(test_strict_storage6_state_matrix)
 
 #define S6_IDTK "/identitytoolkit.googleapis.com/v1/projects/p1"
 #define S6_IDTK2 "/identitytoolkit.googleapis.com/v2/projects/p1"
@@ -542,4 +543,120 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_jwks_memory(void) {
   }
   CHECK(refused > 0U && served > 0U);
   w1_close(&x);
+}
+
+/* Re-seeds what a reset removed: the document and the object. */
+static void s6_reseed(w1_env_t *x) {
+  CHECK(sac_req(&x->e, "PATCH", W1_DOC, "", "Bearer owner", "{\"fields\":{}}") == 200U);
+  CHECK(w1_storage(x, "POST", "/v0/b/p1.appspot.com/o", "name=f.txt", "Bearer owner", "x") == 200U);
+}
+
+/* Sets the account `u1` of `tenant` (NULL: the project's) to `state` (0 active, 1 disabled, 2 gone). */
+static void s6_set_account(w1_env_t *x, const char *tenant, int state) {
+  if (state == 0) return;
+  const char *body = state == 1 ? "{\"localId\":\"u1\",\"disableUser\":true}" : "{\"localId\":\"u1\"}";
+  const char *method = state == 1 ? "accounts:update" : "accounts:delete";
+  if (tenant != NULL) {
+    s6_tenant_update(x, tenant, method, body);
+  } else {
+    char path[128];
+    snprintf(path, sizeof(path), S6_IDTK "/%s", method);
+    CHECK(sac_owner_post(&x->e, path, body) == 200U);
+  }
+}
+
+/* Every row of verification/pict/tenant-token-state.tsv: an ID token Auth issued to `u1` of the project or of a
+   tenant (for a tenant that is unknown in the current epoch, one made outside Auth), presented after the state the
+   row names was reached. What the reference answers:
+   - Cloud Storage (`principal_or_message`): a tenant's token needs its tenant to exist now; then the emulator
+     profile's unsigned session takes any unsigned token as a mock token (`mock_fallback`); otherwise the token must
+     be of the current epoch and its account, in its own store, active. A refusal is 401.
+   - Firestore (`rules.rs`): the emulator profile's unsigned session takes it as a mock token; otherwise a tenant's
+     token needs a tenant that exists or was deleted in this run, and the current epoch. The account is not read.
+     A refusal is 403 under strict and 401 in the emulator profile.
+   The one row kind this build does not answer as the reference does is the emulator profile's signing session
+   after a reset or a restore: its key is kept there (`femu_auth_retire_session_key`, Auth's file), so a token of
+   before still verifies where the reference's epoch check refuses it. Those rows are checked against what this build
+   does and counted; see the ledger's handover. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
+  static const char *const k_profile[] = {"strict", "emulator"};
+  static const char *const k_product[] = {"storage", "firestore"};
+  static const char *const k_signing[] = {"signed", "unsigned"};
+  static const char *const k_scope[] = {"project", "tenant"};
+  static const char *const k_account[] = {"active", "disabled", "gone"};
+  static const char *const k_tenant[] = {"na", "live", "deleted", "unknown"};
+  static const char *const k_epoch[] = {"current", "before_reset", "before_restore"};
+  FILE *fp = fopen("verification/pict/tenant-token-state.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256];
+  char *cols[9];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U, admitted = 0U, gap_rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    CHECK(split_tsv_cols(line, cols, 9U) == 7U);
+    bool strict = w1_pick(cols[0], k_profile, 2U) == 0, storage = w1_pick(cols[1], k_product, 2U) == 0;
+    bool signing = w1_pick(cols[2], k_signing, 2U) == 0, tenant_scope = w1_pick(cols[3], k_scope, 2U) == 1;
+    int account = w1_pick(cols[4], k_account, 3U), tenant_state = w1_pick(cols[5], k_tenant, 4U), epoch = w1_pick(cols[6], k_epoch, 3U);
+    rows++;
+
+    w1_env_t x;
+    w1_open_with(&x, strict, signing);
+    const char *tenant = NULL, *token = NULL;
+    /* A restore goes back to before the tenant was made when the tenant is to be unknown afterwards. */
+    if (epoch == 2 && tenant_state == 3) CHECK(femu_services_checkpoint(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    if (tenant_scope && !(tenant_state == 3 && epoch == 0)) {
+      tenant = w1_tenant(&x, "s6-matrix");
+      token = s6_tenant_account(&x, tenant, "m@example.com");
+    } else if (tenant_scope) {
+      token = s6_forged(&x, signing, "never-made-1");
+    } else {
+      CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "u1@example.com", NULL)) == 200U);
+      token = sa2_member(&x.e, "idToken");
+    }
+    if (epoch == 2 && tenant_state != 3) CHECK(femu_services_checkpoint(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    if (epoch == 1) {
+      CHECK(femu_services_reset_all(&x.e.svc));
+      s6_reseed(&x);
+      if (!tenant_scope) {
+        CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts", "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
+      }
+    } else if (epoch == 2) {
+      CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    }
+    if (tenant_state == 2) {
+      w1_delete_tenant(&x, tenant);
+    } else if (tenant_state == 1 || !tenant_scope) {
+      s6_set_account(&x, tenant, account);
+    }
+
+    bool admit;
+    if (storage) {
+      if (tenant_scope && tenant_state != 1) admit = false;
+      else if (!strict && !signing) admit = true;
+      else admit = epoch == 0 && account == 0;
+    } else {
+      if (!strict && !signing) admit = true;
+      else admit = epoch == 0 && !(tenant_scope && tenant_state == 3);
+    }
+    uint16_t want = admit ? 200U : storage ? 401U : strict ? 403U : 401U;
+    /* The emulator profile's signing session keeps its key through a reset and a restore. */
+    bool gap = !strict && signing && epoch != 0 && !admit &&
+               (storage ? !(tenant_scope && tenant_state != 1) && account == 0 : !(tenant_scope && tenant_state == 3));
+    if (gap) {
+      want = 200U;
+      gap_rows++;
+    }
+    uint16_t got = storage ? s6_read(&x, "Firebase", token) : s6_doc(&x, token);
+    if (got != want) {
+      fprintf(stderr, "s6 matrix row %zu (%s %s %s %s %s %s %s): want %u, got %u\n", rows, cols[0], cols[1], cols[2], cols[3],
+              cols[4], cols[5], cols[6], want, got);
+    }
+    CHECK(got == want);
+    if (storage && got == 401U) CHECK(w1_storage_has(&x, "invalid ID token: ") && !w1_storage_has(&x, "eyJ"));
+    if (want == 200U) admitted++;
+    w1_close(&x);
+  }
+  fclose(fp);
+  CHECK(rows == 35U && admitted == 15U && gap_rows == 2U);
 }
