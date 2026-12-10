@@ -15,11 +15,12 @@
 #include "femu_ps_push.h"
 #include "femu_ps_registry.h"
 
-/* A peer that closed early must not raise SIGPIPE (macOS sets SO_NOSIGPIPE on the socket instead). */
+/* A peer that closed early must not raise SIGPIPE (macOS sets SO_NOSIGPIPE on the socket instead), and no call may
+ * block the reactor even if the socket were left blocking. */
 #ifdef MSG_NOSIGNAL
-#define SEND_FLAGS MSG_NOSIGNAL
+#define SEND_FLAGS (MSG_NOSIGNAL | MSG_DONTWAIT)
 #else
-#define SEND_FLAGS 0
+#define SEND_FLAGS MSG_DONTWAIT
 #endif
 
 /* The push backoff of one subscription incarnation (`PushBackoff`). */
@@ -275,7 +276,7 @@ static step_t advance_request(worker_t *w, uint64_t now_ms) {
   bool eof = false;
   for (;;) {
     uint8_t chunk[4096];
-    ssize_t n = recv(w->fd, chunk, sizeof(chunk), 0);
+    ssize_t n = recv(w->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
     if (n == 0) {
       eof = true;
       break;

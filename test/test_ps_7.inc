@@ -42,6 +42,8 @@
   X(test_ps_7_push_request)       \
   X(test_ps_7_push_response)      \
   X(test_ps_7_push_pict)          \
+  X(test_ps_7_push_bounds)        \
+  X(test_ps_7_stream_encode_bound) \
   X(test_ps_7_push_port)          \
   X(test_ps_7_push_workers)
 
@@ -1666,11 +1668,12 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_credit(void) {
     femu_ps_service_destroy(&svc);
   }
 
-  /* The batch bound: 150 messages come as 100 and 50; a credit of 120 as 100 and 20; one of 100 as 100 and none. */
-  const int64_t limits[4] = {0, 150, 120, 100};
-  const int seconds[4] = {100, 100, 100, 100};
-  const int rest[4] = {50, 50, 20, 0};
-  for (int i = 0; i < 4; i++) {
+  /* The batch bound: 150 messages come as 100 and 50; a credit of 120 as 100 and 20; one of 100 as 100 and none; one
+   * of 101 as 100 and 1; one of 99 as 99 and none. */
+  const int64_t limits[6] = {0, 150, 120, 100, 101, 99};
+  const int seconds[6] = {100, 100, 100, 100, 100, 99};
+  const int rest[6] = {50, 50, 20, 0, 1, 0};
+  for (int i = 0; i < 6; i++) {
     femu_ps_service_t svc;
     ps7_service(&svc, true, NULL);
     ps7_stream_setup(&svc, false, 150U, 1U);
@@ -1718,7 +1721,12 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_lease(void) {
     CHECK(ps7_stream_deliver(stream, 0U, ps7_after(29999U), NULL, 0U, &status, NULL, NULL) == 0);
     CHECK(ps7_stream_deliver(stream, 0U, ps7_after(30000U), NULL, 0U, &status, NULL, NULL) == 1);
     CHECK(ps7_stream_deliver(stream, 0U, ps7_after(89999U), NULL, 0U, &status, NULL, NULL) == 0);
+    /* A frame without a deadline leaves the stream's 60 s (not the subscription's 10 s). */
+    n = ps7_stream_frame(frame, NULL, NULL, false, 0, 0);
+    CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
     CHECK(ps7_stream_deliver(stream, 0U, ps7_after(90000U), NULL, 0U, &status, NULL, NULL) == 1);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(149999U), NULL, 0U, &status, NULL, NULL) == 0);
+    CHECK(ps7_stream_deliver(stream, 0U, ps7_after(150000U), NULL, 0U, &status, NULL, NULL) == 1);
     femu_ps_stream_free(stream);
     femu_ps_service_destroy(&svc);
   }
@@ -2395,6 +2403,175 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_pict(void) {
   }
 }
 
+/* One answer read whole: `want` is DONE with `status`, or ERROR with `why`, or MORE (when `why` and `status` are 0). */
+static void ps7_push_read(const char *answer, bool eof, femu_ps_push_response_t want, unsigned status, const char *why) {
+  uint16_t got = 0U;
+  const char *reason = NULL;
+  femu_ps_push_response_t r = femu_ps_push_response_read((const uint8_t *)answer, strlen(answer), eof, &got, &reason);
+  bool ok = r == want && (want != FEMU_PS_PUSH_RESPONSE_DONE || got == status) &&
+            (want != FEMU_PS_PUSH_RESPONSE_ERROR || (reason != NULL && strcmp(reason, why) == 0));
+  if (!ok) fprintf(stderr, "ps7 push read [%s]: %d %u %s\n", answer, (int)r, got, reason != NULL ? reason : "-");
+  CHECK(ok);
+}
+
+/* The response reader at the edges of its small parsers (push.rs): Rust's unsigned parsing for Content-Length
+ * (decimal) and chunk sizes (hex, with `+`), `str::trim`'s Unicode whitespace around a chunk size and the
+ * Transfer-Encoding tokens, ASCII case folding of header names (a name one letter off is another header), the status
+ * line's shape and its three digits, the informational range 100..=199, and the chunk size's overflow edge. The body
+ * escapes the control characters at their edges and writes the publish time on both sides of the epoch. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_bounds(void) {
+  const femu_ps_push_response_t DONE = FEMU_PS_PUSH_RESPONSE_DONE, MORE = FEMU_PS_PUSH_RESPONSE_MORE,
+                                ERR = FEMU_PS_PUSH_RESPONSE_ERROR;
+  char answer[512];
+  /* Content-Length digits: 0..9 only (the bytes beside them and letters are refused). */
+  static const char *const kBadLength[] = {"/", ":", "1/", "1:", "a", "z", "A", "Z", "`", "{", "@", "[", "+", "-1", ""};
+  for (size_t i = 0U; i < sizeof(kBadLength) / sizeof(kBadLength[0]); i++) {
+    snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\nContent-Length: %s\r\n\r\n", kBadLength[i]);
+    ps7_push_read(answer, true, ERR, 0U, "push endpoint returned an invalid Content-Length");
+  }
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n", false, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Length: 09\r\n\r\n012345678", false, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Length:\t2\t\r\n\r\nok", false, DONE, 200U, NULL);
+  /* Chunk sizes in hex: a..f and A..F are digits, g/G and the bytes beside the ranges are not. */
+  static const char *const kGoodChunk[] = {"a", "f", "A", "F", "+a", "0a", "9"};
+  static const unsigned kGoodChunkSize[] = {10U, 15U, 10U, 15U, 10U, 10U, 9U};
+  for (size_t i = 0U; i < sizeof(kGoodChunk) / sizeof(kGoodChunk[0]); i++) {
+    char body[32];
+    memset(body, 'b', kGoodChunkSize[i]);
+    body[kGoodChunkSize[i]] = '\0';
+    snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%s\r\n%s\r\n0\r\n\r\n",
+             kGoodChunk[i], body);
+    ps7_push_read(answer, false, DONE, 200U, NULL);
+  }
+  static const char *const kBadChunk[] = {"g", "G", "z", "Z", "`", "{", "@", "[", "/", ":", "+", "", "\xe3\x80\x80"};
+  for (size_t i = 0U; i < sizeof(kBadChunk) / sizeof(kBadChunk[0]); i++) {
+    snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%s\r\nxx\r\n0\r\n\r\n",
+             kBadChunk[i]);
+    ps7_push_read(answer, false, ERR, 0U, "push endpoint returned invalid chunk size");
+  }
+  /* The overflow edge: 2^64-3 is a size to wait for, 2^64-2 and up are too large. */
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffd\r\nxx", false, MORE, 0U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffe\r\nxx", false, ERR, 0U,
+                "push endpoint response is too large");
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\nxx", false, ERR, 0U,
+                "push endpoint returned invalid chunk size");
+  /* Unicode whitespace (`char::is_whitespace`) around a chunk size is trimmed, on either side. */
+  static const char *const kSpace[] = {" ", "\t", "\x0b", "\x0c", "\xc2\x85", "\xc2\xa0", "\xe1\x9a\x80",
+                                       "\xe2\x80\x80", "\xe2\x80\x85", "\xe2\x80\x8a", "\xe2\x80\xa8", "\xe2\x80\xa9",
+                                       "\xe2\x80\xaf", "\xe2\x81\x9f", "\xe3\x80\x80"};
+  for (size_t i = 0U; i < sizeof(kSpace) / sizeof(kSpace[0]); i++) {
+    snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%s%s2%s%s\r\nok\r\n0\r\n\r\n",
+             kSpace[i], kSpace[i], kSpace[i], kSpace[i]);
+    ps7_push_read(answer, false, DONE, 200U, NULL);
+  }
+  /* Characters next to them are not whitespace. */
+  static const char *const kNotSpace[] = {"\x08", "\x0e", "\x1f", "\xc2\x84", "\xc2\x86", "\xc2\xa1", "\xe1\x9a\x81",
+                                          "\xe1\x9b\x80", "\xe2\x80\x8b", "\xe2\x80\xa7", "\xe2\x80\xaa", "\xe2\x80\xb0",
+                                          "\xe2\x81\x9e", "\xe2\x81\xa0", "\xe2\x82\x80", "\xe3\x80\x81", "\xe3\x81\x80",
+                                          "\xe4\x80\x80"};
+  for (size_t i = 0U; i < sizeof(kNotSpace) / sizeof(kNotSpace[0]); i++) {
+    for (int side = 0; side < 2; side++) {
+      snprintf(answer, sizeof(answer), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%s2%s\r\nok\r\n0\r\n\r\n",
+               side == 0 ? kNotSpace[i] : "", side == 1 ? kNotSpace[i] : "");
+      ps7_push_read(answer, false, ERR, 0U, "push endpoint returned invalid chunk size");
+    }
+  }
+  /* Transfer-Encoding tokens are trimmed the same way; header names fold ASCII case only. */
+  ps7_push_read("HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: gzip,\xe3\x80\x80" "CHUNKED\xc2\xa0\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                false, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked,\r\n\r\n2\r\nok\r\n0\r\n\r\n", false, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunke\r\n\r\nabc", false, MORE, 0U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nTransfer-Encodinh: chunked\r\n\r\nabc", false, MORE, 0U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Lengti: 1\r\n\r\nabc", false, MORE, 0U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Lengti: 1\r\n\r\nabc", true, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 1\r\n\r\na", false, DONE, 200U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\n Content-Length \t: 1\r\n\r\na", false, DONE, 200U, NULL);
+  /* A last header line of one byte is still a header (malformed without its colon). */
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX\r\n\r\n", false, ERR, 0U,
+                "push endpoint returned a malformed HTTP header");
+  /* The status line. */
+  ps7_push_read("HTTP/1.1\r\n\r\n", true, ERR, 0U, "push endpoint returned an invalid HTTP status line");
+  ps7_push_read("HTTP/1.1 \r\n\r\n", true, ERR, 0U, "push endpoint returned an invalid status");
+  static const char *const kBadStatus[] = {"20", "/00", ":00", "2/0", "2:0", "20/", "20:", "20 "};
+  for (size_t i = 0U; i < sizeof(kBadStatus) / sizeof(kBadStatus[0]); i++) {
+    snprintf(answer, sizeof(answer), "HTTP/1.1 %s\r\nContent-Length: 0\r\n\r\n", kBadStatus[i]);
+    ps7_push_read(answer, true, ERR, 0U, "push endpoint returned an invalid status");
+  }
+  ps7_push_read("HTTP/1.0 099 Low\r\nContent-Length: 0\r\n\r\n", false, DONE, 99U, NULL);
+  ps7_push_read("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n", false, DONE, 201U, NULL);
+  ps7_push_read("HTTP/1.1 199 Hint\r\n\r\nHTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", false, DONE, 202U, NULL);
+  ps7_push_read("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 500 Late\r\n\r\n", false, DONE, 200U, NULL);
+
+  /* The body: U+001F and U+0080..U+009F escaped, a space and U+00A0..U+00BF not; a one-letter ordering key; the
+   * publish time on both sides of the epoch. */
+  femu_ps_attr_t attr = {femu_slice_from_cstr("k"), femu_slice_from_cstr("\x1f \xc2\x80\xc2\x9f\xc2\xa0\xc2\xbf~")};
+  const int64_t nanos[3] = {-1, 0, 1};
+  const char *const times[3] = {"1969-12-31T23:59:59.999999999Z", "1970-01-01T00:00:00Z",
+                                "1970-01-01T00:00:00.000000001Z"};
+  for (int i = 0; i < 3; i++) {
+    femu_ps_stored_t stored;
+    memset(&stored, 0, sizeof(stored));
+    stored.message_id = femu_slice_from_cstr("9");
+    stored.publish_nanos = nanos[i];
+    stored.message.attrs = &attr;
+    stored.message.attr_count = 1U;
+    stored.message.ordering_key = femu_slice_from_cstr("o");
+    femu_ps_buf_t body;
+    femu_ps_buf_init(&body);
+    femu_ps_push_body(&body, femu_slice_from_cstr("s"), &stored, 1U, false);
+    char want[256];
+    snprintf(want, sizeof(want),
+             "{\"message\":{\"data\":\"\",\"messageId\":\"9\",\"publishTime\":\"%s\",\"attributes\":{\"k\":"
+             "\"\\u001f \\u0080\\u009f\xc2\xa0\xc2\xbf~\"},\"orderingKey\":\"o\"},\"subscription\":\"s\"}",
+             times[i]);
+    if (body.len != strlen(want) || memcmp(body.ptr, want, body.len) != 0) {
+      fprintf(stderr, "ps7 push body: %.*s\n", (int)body.len, body.ptr);
+    }
+    CHECK(body.len == strlen(want) && memcmp(body.ptr, want, body.len) == 0);
+    femu_ps_buf_free(&body);
+  }
+}
+
+/* The StreamingPull response at tonic's encoding bound: a response of exactly 10 MiB goes out, one byte more fails
+ * with OUT_OF_RANGE after the lease (encode.rs:189). */
+static int ps7_stream_sized(size_t data_size, uint8_t *resp, size_t *resp_len, uint32_t *status) {
+  femu_ps_service_t svc;
+  ps7_service(&svc, false, NULL);
+  /* Two messages (one may not pass 10 MB): 5 000 000 bytes and `data_size - 5 000 000`. */
+  ps7_stream_setup(&svc, false, 1U, 5000000U);
+  uint8_t *data = (uint8_t *)malloc(data_size - 5000000U);
+  CHECK(data != NULL);
+  memset(data, 'e', data_size - 5000000U);
+  femu_ps_message_t m;
+  memset(&m, 0, sizeof(m));
+  m.data = femu_slice_from_bytes(data, data_size - 5000000U);
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  CHECK(femu_ps_service_publish(&svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), &m, 1U, ps7_reading(),
+                                NULL, &err));
+  femu_ps_error_reset(&err);
+  free(data);
+  femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
+  *resp_len = 0U;
+  int count = ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, status, resp, resp_len);
+  femu_ps_stream_free(stream);
+  femu_ps_service_destroy(&svc);
+  return count;
+}
+
+static FEMU_TEST_NOINLINE void test_ps_7_stream_encode_bound(void) {
+  uint8_t *resp = (uint8_t *)malloc(FEMU_PS_GRPC_MAX_MESSAGE_BYTES + 4096U);
+  CHECK(resp != NULL);
+  if (resp == NULL) return;
+  size_t len = 0U;
+  uint32_t status = 0U;
+  size_t probe = FEMU_PS_GRPC_MAX_MESSAGE_BYTES - 4096U;
+  CHECK(ps7_stream_sized(probe, resp, &len, &status) == 2 && len > 0U && len < FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+  size_t exact = probe + (FEMU_PS_GRPC_MAX_MESSAGE_BYTES - len);
+  CHECK(ps7_stream_sized(exact, resp, &len, &status) == 2 && len == FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+  CHECK(ps7_stream_sized(exact + 1U, resp, &len, &status) == -1 && status == 11U);
+  free(resp);
+}
 /* One REST request with a JSON body and, when given, an `Authorization` value; reads the whole answer (its head
  * and its Content-Length body), which must be 200. */
 static void ps7_rest(femu_server_t *srv, int fd, const char *method, const char *path, const char *auth,
@@ -2468,12 +2645,14 @@ static bool ps7_push_closed(femu_server_t *srv, int fd) {
   return false;
 }
 
-/* Moves the server's (pinned) virtual clock forward by `ms`. */
-static void ps7_advance_logical(femu_server_t *srv, uint64_t ms) {
-  femu_i128_t delta = {0, ms * 1000000ULL};
+/* Moves the server's (pinned) virtual clock forward by `ns`. */
+static void ps7_advance_logical_ns(femu_server_t *srv, uint64_t ns) {
+  femu_i128_t delta = {0, ns};
   femu_i128_t source = {0, 0U};
   CHECK(femu_vclock_advance(&srv->clock, delta, source) == FEMU_CLOCK_OK);
 }
+
+static void ps7_advance_logical(femu_server_t *srv, uint64_t ms) { ps7_advance_logical_ns(srv, ms * 1000000ULL); }
 
 /* Push over the network (lib.rs `deliver_push_messages`, push.rs `deliver`) in both profiles: a publication reaches
  * the loopback endpoint as a POST with only Host, Content-Type, Content-Length and Connection (the client's bearer
@@ -2552,10 +2731,10 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
       /* Held back while the logical clock stands still, however often it is looked at. */
       g_ps7_now += 25U;
       CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
-      ps7_advance_logical(&srv, 99U);
+      ps7_advance_logical_ns(&srv, 99999999U); /* one nanosecond short */
       g_ps7_now += 25U;
       CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
-      ps7_advance_logical(&srv, 1U);
+      ps7_advance_logical_ns(&srv, 1U);
       g_ps7_now += 25U;
       conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
       CHECK(conn >= 0 && strstr(req, "\"data\":\"eA==\"") != NULL);
