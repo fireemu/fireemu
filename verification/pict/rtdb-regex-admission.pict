@@ -1,0 +1,10 @@
+atom: literal, dot, class, negclass, digit, nonword, group, alternation
+repeat: none, star, plus, optional, exact, atleast, range, nested
+count: na, zero, one, small, below-guard, above-guard, huge
+flag: none, i
+chars: ascii-letter, ascii-other, bmp-cased, bmp-uncased, astral, last-unit
+anchors: both, none, start, end
+
+IF [repeat] IN {"none", "star", "plus", "optional"} THEN [count] = "na";
+IF [repeat] IN {"exact", "atleast", "range", "nested"} THEN [count] <> "na";
+IF [atom] IN {"dot", "digit", "nonword"} THEN [chars] = "ascii-letter";

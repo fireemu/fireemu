@@ -1,0 +1,13 @@
+atom	repeat	count	flag	chars	anchors
+literal	none	na	none	ascii-letter	both
+literal	none	na	none	ascii-letter	none
+class	plus	na	none	ascii-letter	both
+class	plus	na	i	ascii-letter	both
+literal	exact	below-guard	none	ascii-letter	both
+literal	exact	above-guard	none	ascii-letter	both
+literal	atleast	huge	none	ascii-letter	both
+group	nested	small	none	ascii-letter	both
+alternation	range	small	i	ascii-letter	none
+class	none	na	i	last-unit	both
+negclass	exact	small	i	bmp-cased	none
+dot	star	na	none	ascii-letter	none
