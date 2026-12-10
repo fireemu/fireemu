@@ -1,0 +1,9 @@
+# Storage参照テストの移植 B群（test/test_s7B.inc）。
+test_s7b_set_rules_admission
+test_s7b_set_rules_body_limit
+test_s7b_set_rules_chunked_cut_off
+test_s7b_set_rules_preflight
+test_s7b_set_rules_loopback_peer
+test_s7b_no_ruleset_denies
+test_s7b_demo_project_open_without_rules
+test_s7b_no_ruleset_refusals_keep_their_bytes
