@@ -15,7 +15,8 @@
   X(test_strict_firestore_6_write_refusals) \
   X(test_strict_firestore_6_commit_sum) \
   X(test_strict_firestore_6_delete_routes) \
-  X(test_strict_firestore_6_index_charge_pict)
+  X(test_strict_firestore_6_index_charge_pict) \
+  X(test_strict_firestore_6_walk_details)
 
 /* --- The arithmetic: `index_usage.rs` unit tests, `tests/size.rs` --- */
 
@@ -215,6 +216,68 @@ static const char *sf6_delete(femu_arena_t *a, const char *relative, femu_value_
   const char *text = femu_fs_delete_transaction_refusal(&set, sf6_doc(a, relative), &fields, route, a, &oom);
   CHECK(!oom);
   return text;
+}
+
+/* The details of the document walk (reference `index_usage.rs` `automatic_usage` over `FieldPath::canonical`):
+ * - a field is charged the `string_size` of its canonical path, plain when `[A-Za-z_][A-Za-z0-9_]*`, else in
+ *   backticks with each backtick and backslash escaped;
+ * - an array's elements are counted once each in value order, wherever the duplicates stand;
+ * - fields are visited in name order, so the first refusal is the first field's by name, not by position. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_6_walk_details(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 1U << 20));
+  static const struct {
+    const char *name;
+    uint64_t canonical;
+  } kNames[] = {
+      {"a", 2U},   {"z", 2U},   {"A", 2U},   {"Z", 2U},   {"_", 2U},   {"a0", 3U},  {"a9", 3U},     {"ab0", 4U},
+      {"a-", 5U},  {"`", 5U},   {"x`", 6U},  {"@", 4U},   {"[", 4U},   {"{", 4U},   {"0a", 5U},     {"9", 4U},
+      {"a/", 5U},  {"a:", 5U},  {"a\\", 6U}, {"-a", 5U},
+  };
+  for (size_t i = 0U; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+    femu_fs_index_usage_t u;
+    CHECK(sf6_usage(&a, "-", "c/d", sf6_one(&a, kNames[i].name, sf4_int(1)), &u) == NULL);
+    if (u.total_bytes != 2U * (20U + kNames[i].canonical + 8U + 32U)) {
+      fprintf(stderr, "field %s: total %llu\n", kNames[i].name, (unsigned long long)u.total_bytes);
+    }
+    CHECK(u.entries == 2U && u.total_bytes == 2U * (20U + kNames[i].canonical + 8U + 32U));
+  }
+
+  /* [1.0, 2, 1]: two distinct elements (the equal ones are neither first nor adjacent). */
+  {
+    femu_value_t items[3] = {sf4_int(0), sf4_int(2), sf4_int(1)};
+    items[0].kind = FEMU_VAL_DOUBLE;
+    items[0].u.double_val = 1.0;
+    femu_value_t arr;
+    memset(&arr, 0, sizeof(arr));
+    arr.kind = FEMU_VAL_ARRAY;
+    arr.u.array_val.items = items;
+    arr.u.array_val.count = 3U;
+    femu_fs_index_usage_t u;
+    CHECK(sf6_usage(&a, "-", "c/d", sf6_one(&a, "a", arr), &u) == NULL);
+    CHECK(u.entries == 2U + 2U * 2U);
+    CHECK(u.total_bytes == 2U * (20U + 2U + 24U + 32U) + 4U * (20U + 2U + 8U + 32U));
+  }
+
+  /* Field `z` (stored first) would pass 40,000 entries; field `r` (a 5,600-byte reference, charged whole) is too
+   * large. By name `r` comes first, so its refusal is the answer. */
+  {
+    char *target = (char *)femu_arena_alloc(&a, 5601U);
+    CHECK(target != NULL);
+    memset(target, 'x', 5600U);
+    target[5600] = '\0';
+    femu_value_t ref;
+    memset(&ref, 0, sizeof(ref));
+    ref.kind = FEMU_VAL_REFERENCE;
+    ref.u.slice_val = femu_slice_from_bytes((const uint8_t *)target, 5600U);
+    const char *keys[2] = {"z", "r"};
+    femu_value_t values[2] = {sf4_ints(&a, 0, 20000U), ref};
+    CHECK(sf6_text_is(sf6_usage(&a, "-", "c/d", sf6_map(&a, 2U, keys, values), NULL), FEMU_FS_ENTRY_TOO_LARGE_TEXT));
+    const char *alone[1] = {"z"};
+    CHECK(sf6_text_is(sf6_usage(&a, "-", "c/d", sf6_map(&a, 1U, alone, values), NULL),
+                      "too many index entries for entity /c/d"));
+  }
+  femu_arena_destroy(&a);
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_6_document_usage(void) {
