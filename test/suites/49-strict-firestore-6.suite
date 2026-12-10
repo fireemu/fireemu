@@ -1,0 +1,8 @@
+# tmtcのファイル別テスト選択（tmt.tomlのtest_files）の単位。test/test_main.cのスイート名を1行に1つ書く。
+# 名前順に実行されるので、速いグループほど番号を小さくする。
+test_strict_firestore_6_charge_arithmetic
+test_strict_firestore_6_document_usage
+test_strict_firestore_6_overrides_and_composites
+test_strict_firestore_6_write_refusals
+test_strict_firestore_6_commit_sum
+test_strict_firestore_6_delete_routes

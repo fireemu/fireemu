@@ -2444,3 +2444,35 @@ bool femu_fs_index_dnf(const femu_structured_query_t *query, femu_arena_t *arena
   *count = dnf.n;
   return true;
 }
+
+/* --- Index accounting (reference `index_usage.rs`) --- */
+
+const char *femu_fs_document_index_usage(const femu_fs_index_set_t *set,
+                                         femu_slice_t doc_name,
+                                         const femu_value_t *fields,
+                                         femu_arena_t *arena,
+                                         femu_fs_index_usage_t *out,
+                                         bool *out_oom) {
+  (void)set;
+  (void)doc_name;
+  (void)fields;
+  (void)arena;
+  memset(out, 0, sizeof(*out));
+  *out_oom = false;
+  return NULL;
+}
+
+const char *femu_fs_delete_transaction_refusal(const femu_fs_index_set_t *set,
+                                               femu_slice_t doc_name,
+                                               const femu_value_t *fields,
+                                               femu_fs_write_route_t route,
+                                               femu_arena_t *arena,
+                                               bool *out_oom) {
+  (void)set;
+  (void)doc_name;
+  (void)fields;
+  (void)route;
+  (void)arena;
+  *out_oom = false;
+  return NULL;
+}
