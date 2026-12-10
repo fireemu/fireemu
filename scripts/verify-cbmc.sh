@@ -197,5 +197,11 @@ done
 # The Emulator UI's static-file path rules (native/ui).
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
 
+# Firestore's index accounting arithmetic (native/services/femu_fs_index_charge.h): saturation, entry sizes, the
+# entry count and budget verdicts, and the per-route delete threshold against the reference's 128-bit product.
+for fn in proof_fs_charge_saturation proof_fs_charge_entry_bytes proof_fs_charge_usage proof_fs_charge_delete; do
+  harness verification/cbmc/verify_fs_index_charge.c "$fn" 0 "" "--unwind 2"
+done
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

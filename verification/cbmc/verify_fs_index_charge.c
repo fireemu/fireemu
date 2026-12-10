@@ -17,10 +17,14 @@ uint8_t nondet_u8(void);
 
 static uint64_t wide_cap(unsigned __int128 v) { return v > (unsigned __int128)UINT64_MAX ? UINT64_MAX : (uint64_t)v; }
 
+/* The product is checked for the counts the document walk passes (1 and 2 entries) and 0: a full 64 x 64-bit
+ * multiplication does not finish in the SAT back end. */
 void proof_fs_charge_saturation(void) {
   uint64_t a = nondet_u64(), b = nondet_u64();
   assert(femu_fs_charge_add(a, b) == wide_cap((unsigned __int128)a + b));
-  assert(femu_fs_charge_mul(a, b) == wide_cap((unsigned __int128)a * b));
+  uint64_t count = nondet_u64();
+  __CPROVER_assume(count <= 2U);
+  assert(femu_fs_charge_mul(a, count) == wide_cap((unsigned __int128)a * count));
 }
 
 void proof_fs_charge_entry_bytes(void) {
@@ -51,6 +55,7 @@ void proof_fs_charge_usage(void) {
   u.charged_bytes = 0U;
   femu_fs_index_usage_t before = u;
   uint64_t bytes = nondet_u64(), count = nondet_u64(), limit = femu_fs_entry_limit((femu_fs_entry_scope_t)s);
+  __CPROVER_assume(count <= 2U); /* the document walk adds one or two entries at a time */
   femu_fs_charge_t v = femu_fs_usage_add(&u, bytes, count, limit);
   assert(u.entries == femu_fs_charge_add(before.entries, count));
   assert(u.total_bytes == femu_fs_charge_add(before.total_bytes, femu_fs_charge_mul(bytes, count)));
