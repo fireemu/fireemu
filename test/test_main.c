@@ -22294,8 +22294,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   rs[2].value = femu_slice_from_cstr("2");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("cdef")) == 403U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
-  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 403U);
-  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Forbidden")));
+  /* A chunk (even an empty one) into the refused session is the bare 400 (official emulator
+   * `continueResumableUpload`: `UploadNotActiveError`; reference `append_upload_owned`: `UploadFinalized`). */
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   rs[1].value = femu_slice_from_cstr("query");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 2U, femu_slice_from_cstr("")) == 200U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-size-received", hv, sizeof(hv)), "6") == 0);
