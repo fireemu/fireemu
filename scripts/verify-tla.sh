@@ -129,5 +129,9 @@ schedule_tlc TokenAdmission "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TokenAdmission no_route StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission reach StorageNeverAdmitsTenant
+schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageStoredBytes split WithinBound
+schedule_tlc_violation StorageStoredBytes counter CountMatches
+schedule_tlc_violation StorageStoredBytes no_rollback RefusalKeepsOffset
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
