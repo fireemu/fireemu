@@ -24,7 +24,16 @@ run_one() {
 }
 export -f run_one
 export out COMMON_FLAGS INC_FLAGS PATH
-tr '\n' '\0' < "$LIST" | xargs -0 -P "${CBMC_PROG_JOBS:-4}" -I{} bash -c 'run_one "$1"' _ {}
+# xargs -Iは置き換える文字列が255バイトまで（BSD）で、長い行のハーネスを黙って飛ばしていた（2026-12-10、UI-1が
+# 7件の欠落を発見）。-n 1で引数として渡す。全部のハーネスが出力を残し、rc=0で終わったことも確かめる。
+tr '\n' '\0' < "$LIST" | xargs -0 -n 1 -P "${CBMC_PROG_JOBS:-4}" bash -c 'run_one "$1"' _ > "$out/jobs.log"
+cat "$out/jobs.log"
+want=$(wc -l < "$LIST" | tr -d ' ')
+done_ok=$(grep -c ' rc=0 ' "$out/jobs.log")
+if [ "$done_ok" -ne "$want" ]; then
+  echo "run_prog: ${want}件のハーネスのうち、rc=0で終わったのは${done_ok}件" >&2
+  exit 1
+fi
 # scan.py は疑わしい行に SUS を付ける（ok の行は無害な掛け算の添字）。scan2.py は出力の1行が1件の検出。
 python3 -I "$repo/verification/cbmc/tools/scan.py" "$out"/prog/*.ssa > "$out/scan.tsv"
 python3 -I "$repo/verification/cbmc/tools/scan2.py" "$out"/prog/*.ssa > "$out/scan2.tsv"
