@@ -146,5 +146,11 @@ schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
 schedule_tlc_violation PubsubLease expire_early ExclusiveLease
 schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
 schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
+# Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
+schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
+schedule_tlc_violation PubsubDeadLetter no_hold HoldWhileReserved
+schedule_tlc_violation PubsubDeadLetter no_recheck ForwardedAuthorized
+schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

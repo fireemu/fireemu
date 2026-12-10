@@ -1,0 +1,20 @@
+# PS-5: Pub/Sub dead-letter forwarding and its authority, delivery attempts, ordering keys and retry policies with transfers (test/test_ps_5.inc).
+test_ps_5_kernels
+test_ps_5_publish_time_attribute
+test_ps_5_dead_letters_reach_topic
+test_ps_5_destination_recreated
+test_ps_5_resume_releases
+test_ps_5_strict_ungranted
+test_ps_5_strict_metadata
+test_ps_5_grants_requirement
+test_ps_5_emulator_legacy
+test_ps_5_authority_matrix
+test_ps_5_project_numbers
+test_ps_5_revoked_before_publish
+test_ps_5_commit_refusals
+test_ps_5_pending_list
+test_ps_5_ordering_with_transfers
+test_ps_5_retry_with_transfers
+test_ps_5_alloc_failure
+test_ps_5_stale_copies
+test_ps_5_pict

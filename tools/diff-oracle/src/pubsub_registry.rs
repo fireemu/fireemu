@@ -116,7 +116,7 @@ fn show_config(c: &SubscriptionConfig) -> String {
     )
 }
 
-fn show_policy(p: ResourcePolicy) -> String {
+pub(super) fn show_policy(p: ResourcePolicy) -> String {
     let bindings = p
         .bindings
         .iter()

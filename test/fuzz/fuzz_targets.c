@@ -1030,9 +1030,10 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_PS_DELIVERY)
+#include "femu_ps_dead_letter.h"
 #include "femu_ps_delivery.h"
 #include "femu_ps_registry.h"
-/* Pub/Subの公開と配送（native/pubsub/femu_ps_publish.c、femu_ps_delivery.c、femu_ps_clock.c）。
+/* Pub/Subの公開と配送（native/pubsub/femu_ps_publish.c、femu_ps_delivery.c、femu_ps_clock.c）とデッドレター転送（femu_ps_dead_letter.c）。
  * 入力を3バイトずつの操作列として読み、1つのレジストリに流す（名前は小さな集合から選ぶので、作り直し・削除・別購読が起きる）。
  * 操作: トピック・購読の作成と削除、公開（属性・順序キー・NUL・長大を含む）、pull、ack、期限変更（0秒・巨大を含む）、
  * 期限切れ、時計の切り替え、論理時計と配送時計の前進と巻き戻し。
@@ -1237,12 +1238,121 @@ static void psd_step_clock(psd_t *s, uint8_t a, uint8_t b) {
   }
 }
 
+/* Dead-letter forwarding (femu_ps_dead_letter.c): a pull that forwards, a retry of every pending transfer, the
+ * authority switches, project numbers taken from the input (NUL, control bytes, leading zeros, too long), and the
+ * service agent's grants. Checks: a pull never completes more transfers than it reserved; the pending list agrees
+ * with `has_pending`, names only subscriptions with a dead-letter policy, and only its configured topic; an accepted
+ * number is a valid one and reads back; without enforcement every transfer is authorized. */
+static void psd_pull_forwarding(psd_t *s, uint8_t a, uint8_t b) {
+  size_t sub = a % 3U;
+  femu_ps_pull_request_t request;
+  memset(&request, 0, sizeof(request));
+  request.max = (size_t)(b & 7U);
+  request.separate_unkeyed = (b & 8U) != 0U;
+  femu_ps_pull_result_t result;
+  femu_ps_pull_result_init(&result);
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  size_t forwarded = 0U;
+  bool ok = femu_ps_pull_forwarding(s->reg, psd_s(kPsdSubs[sub]), &request, psd_times(s), &result, &forwarded, &err);
+  if (ok) {
+    FUZZ_REQUIRE(forwarded <= result.dead_letter_count);
+    for (size_t i = 0U; i < result.received_count; i++) psd_remember(s, sub, result.received[i].ack_id);
+  }
+  femu_ps_pull_result_free(&result);
+  psd_check(ok, &err);
+}
+
+static void psd_pending(psd_t *s, uint8_t b) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  if ((b & 1U) != 0U) {
+    size_t forwarded = 0U;
+    psd_check(femu_ps_retry_pending_dead_letters(s->reg, s->logical, &forwarded, &err), &err);
+  }
+  femu_ps_forwards_t forwards;
+  bool ok = femu_ps_pending_dead_letters(s->reg, &forwards, &err);
+  if (ok) {
+    FUZZ_REQUIRE((forwards.count > 0U) == femu_ps_has_pending_dead_letters(s->reg));
+    for (size_t i = 0U; i < forwards.count; i++) {
+      femu_ps_sub_ref_t ref;
+      FUZZ_REQUIRE(femu_ps_registry_sub_ref(s->reg, forwards.items[i].source_subscription, &ref));
+      FUZZ_REQUIRE(ref.config->has_dead_letter_policy);
+      FUZZ_REQUIRE(forwards.items[i].dead_letter_topic.len == ref.config->dead_letter_topic.len &&
+                   memcmp(forwards.items[i].dead_letter_topic.ptr, ref.config->dead_letter_topic.ptr,
+                          forwards.items[i].dead_letter_topic.len) == 0);
+    }
+  }
+  femu_ps_forwards_free(&forwards);
+  psd_check(ok, &err);
+}
+
+static void psd_authority(psd_t *s, const uint8_t *in, size_t len, size_t at, uint8_t a, uint8_t b) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  switch (a & 3U) {
+    case 0:
+      femu_ps_set_dead_letter_iam_enforcement(s->reg, (b & 1U) != 0U);
+      if ((b & 2U) != 0U) femu_ps_set_dead_letter_grants_required(s->reg, (b & 4U) != 0U);
+      break;
+    case 1: {
+      /* The number is the next (b & 31) input bytes, as they are. */
+      size_t n = (size_t)(b & 31U);
+      if (n > len - at) n = len - at;
+      femu_ps_project_number_t pair = {psd_s((a & 4U) != 0U ? "q-two" : "p-one"),
+                                       (b & 0x80U) != 0U ? psd_s("42") : femu_slice_from_bytes(in + at, n)};
+      bool ok = femu_ps_set_project_numbers(s->reg, &pair, 1U, &err);
+      femu_slice_t got;
+      if (ok) {
+        FUZZ_REQUIRE(femu_ps_project_number_ok(pair.number.ptr, pair.number.len));
+        FUZZ_REQUIRE(femu_ps_project_number(s->reg, pair.project, &got) && got.len == pair.number.len &&
+                     memcmp(got.ptr, pair.number.ptr, got.len) == 0);
+      } else {
+        FUZZ_REQUIRE(!femu_ps_project_number_ok(pair.number.ptr, pair.number.len) || err.out_of_memory);
+      }
+      psd_check(ok, &err);
+      break;
+    }
+    case 2: {
+      /* The grant of the service agent of number 42 (or another member) on a subscription or a topic. */
+      femu_slice_t member = psd_s((b & 1U) != 0U ? "serviceAccount:service-42@gcp-sa-pubsub.iam.gserviceaccount.com"
+                                                 : "serviceAccount:service-43@gcp-sa-pubsub.iam.gserviceaccount.com");
+      bool on_sub = (b & 2U) != 0U;
+      femu_slice_t resource = psd_s(on_sub ? kPsdSubs[(a >> 2U) % 3U] : kPsdTopics[(a >> 2U) % 3U]);
+      femu_ps_binding_t binding;
+      binding.role = psd_s((b & 4U) != 0U ? (on_sub ? "roles/pubsub.subscriber" : "roles/pubsub.publisher")
+                                          : "roles/owner");
+      binding.members = &member;
+      binding.member_count = 1U;
+      femu_ps_policy_t policy;
+      if (femu_ps_registry_get_policy(s->reg, resource, &policy, &err)) {
+        femu_slice_t etag = policy.etag;
+        psd_check(femu_ps_registry_set_policy(s->reg, resource, etag, true, 1U, &binding, (b & 8U) != 0U ? 0U : 1U,
+                                              &policy, &err),
+                  &err);
+      } else {
+        femu_ps_error_reset(&err);
+      }
+      break;
+    }
+    default: {
+      femu_slice_t source = psd_s(kPsdSubs[(a >> 2U) % 3U]);
+      femu_slice_t topic = psd_s(kPsdTopics[(a >> 4U) % 3U]);
+      bool authorized = femu_ps_dead_letter_authorized(s->reg, source, topic);
+      if (!femu_ps_dead_letter_iam_enforced(s->reg) || !femu_ps_dead_letter_grants_required(s->reg)) {
+        FUZZ_REQUIRE(authorized);
+      }
+      break;
+    }
+  }
+}
+
 static void psd_run(psd_t *s, const uint8_t *in, size_t len) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   for (size_t i = 0U; i + 3U <= len; i += 3U) {
     uint8_t op = in[i], a = in[i + 1U], b = in[i + 2U];
-    switch (op % 14U) {
+    switch (op % 18U) {
       case 0: {
         femu_ps_topic_t t;
         memset(&t, 0, sizeof(t));
@@ -1273,6 +1383,10 @@ static void psd_run(psd_t *s, const uint8_t *in, size_t len) {
         femu_ps_set_push_minimum_redelivery_interval(s->reg, (int64_t)(b & 3U) * 1000000000LL - 1);
         break;
       }
+      case 13:
+      case 14: psd_pull_forwarding(s, a, b); break;
+      case 15: psd_pending(s, b); break;
+      case 16: psd_authority(s, in, len, i + 3U, a, b); break;
       default: psd_step_clock(s, a, b); break;
     }
   }

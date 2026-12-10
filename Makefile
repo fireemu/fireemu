@@ -86,6 +86,8 @@ PUBSUB_SRCS += native/pubsub/femu_ps_clock.c
 PUBSUB_SRCS += native/pubsub/femu_ps_delivery.c
 PUBSUB_SRCS += native/pubsub/femu_ps_publish.c
 PUBSUB_SRCS += native/pubsub/femu_ps_delivery_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
