@@ -1,0 +1,10 @@
+method: GET, PUT, POST, DELETE
+print: none, pretty, silent, bad
+shallow: none, true, false
+order: none, key, value, priority, child-indexed, child-unindexed
+if_match: none, current, stale, null-etag, with-etag-header
+auth: none, owner, bearer-other, access-token-other, auth-user, auth-opaque, auth-malformed
+profile: emulator, strict
+access: open, locked
+
+IF [access] = "locked" THEN [profile] = "strict";

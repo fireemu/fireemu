@@ -1,0 +1,925 @@
+/* Parsing a REST request: the `.json` path, the query parameters and the query
+ * (fireemu-adapter-database/src/request.rs, fireemu-core-types/src/codec.rs). Every refusal text is the reference's.
+ *
+ * Everything decoded or built here lives in the request's arena. A check answers true when the request passes; false
+ * with a status is the refusal, false with status 0 means the arena is exhausted. */
+
+#include "femu_rtdb_rest.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_rtdb_key.h"
+
+/* --- C-with-PAL kernels --- */
+
+int femu_rtdb_percent_value(uint8_t hi, uint8_t lo)
+  _ensures(return >= -1 && return <= 255)
+{
+  int h = -1;
+  int l = -1;
+  if (hi >= 48U && hi <= 57U) {
+    h = (int)hi - 48;
+  } else if (hi >= 65U && hi <= 70U) {
+    h = (int)hi - 55;
+  } else if (hi >= 97U && hi <= 102U) {
+    h = (int)hi - 87;
+  }
+  if (lo >= 48U && lo <= 57U) {
+    l = (int)lo - 48;
+  } else if (lo >= 65U && lo <= 70U) {
+    l = (int)lo - 55;
+  } else if (lo >= 97U && lo <= 102U) {
+    l = (int)lo - 87;
+  }
+  if (h < 0 || l < 0) return -1;
+  return h * 16 + l;
+}
+
+int femu_rtdb_timeout_class(int64_t nanos)
+  _ensures(nanos <= 0 ==> return == 1)
+  _ensures(nanos > 0 && nanos <= 900000000000 ==> return == 0)
+  _ensures(nanos > 900000000000 ==> return == 2)
+{
+  if (nanos <= 0) return 1;
+  if (nanos > 900000000000LL) return 2;
+  return 0;
+}
+
+uint32_t femu_rtdb_limit_clamp(int64_t value)
+  _ensures(value <= 0 ==> return == 0)
+  _ensures(value > 0 && value <= 4294967295 ==> return == value)
+  _ensures(value > 4294967295 ==> return == 4294967295)
+{
+  if (value <= 0) return 0U;
+  if (value > 4294967295LL) return 4294967295U;
+  return (uint32_t)value;
+}
+
+/* --- Refusals --- */
+
+static bool refuse(femu_rtdb_refusal_t *refusal, uint16_t status, const char *message) {
+  refusal->status = status;
+  refusal->plain = false;
+  refusal->message = femu_slice_from_cstr(message);
+  return false;
+}
+
+static bool refuse_oom(femu_rtdb_refusal_t *refusal) {
+  refusal->status = 0U;
+  refusal->plain = false;
+  refusal->message = femu_slice_from_bytes(NULL, 0U);
+  return false;
+}
+
+/* A 400 whose text is `before`, `middle` (bytes) and `after`. */
+static bool refuse_built(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, const char *before, femu_slice_t middle,
+                         const char *after) {
+  size_t before_len = strlen(before), after_len = strlen(after);
+  uint8_t *text = (uint8_t *)femu_arena_alloc(arena, before_len + middle.len + after_len + 1U);
+  if (text == NULL) return refuse_oom(refusal);
+  if (before_len > 0U) memcpy(text, before, before_len);
+  if (middle.len > 0U) memcpy(text + before_len, middle.ptr, middle.len);
+  if (after_len > 0U) memcpy(text + before_len + middle.len, after, after_len);
+  refusal->status = 400U;
+  refusal->plain = false;
+  refusal->message = femu_slice_from_bytes(text, before_len + middle.len + after_len);
+  return false;
+}
+
+/* --- Percent escapes --- */
+
+bool femu_rtdb_escapes_well_formed(const uint8_t *text, size_t len) {
+  size_t i = 0U;
+  while (i < len) {
+    if (text[i] == (uint8_t)'%') {
+      if (len - i < 3U || femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) < 0) return false;
+      i += 3U;
+    } else {
+      i++;
+    }
+  }
+  return true;
+}
+
+/* The length of the malformed part `bytes` begins with, as Rust's `Utf8Error::error_len` reports it (the maximal
+ * prefix of a well-formed sequence, at least one byte); 0 when `bytes` begins with a well-formed sequence. A sequence
+ * cut by the end of the text is malformed to the end. */
+static size_t lossy_malformed_len(const uint8_t *bytes, size_t len) {
+  uint8_t lead = bytes[0];
+  if (lead < 0x80U) return 0U;
+  size_t need;
+  uint8_t lo = 0x80U, hi = 0xBFU;
+  if (lead >= 0xC2U && lead <= 0xDFU) {
+    need = 2U;
+  } else if (lead >= 0xE0U && lead <= 0xEFU) {
+    need = 3U;
+    if (lead == 0xE0U) lo = 0xA0U;
+    if (lead == 0xEDU) hi = 0x9FU;
+  } else if (lead >= 0xF0U && lead <= 0xF4U) {
+    need = 4U;
+    if (lead == 0xF0U) lo = 0x90U;
+    if (lead == 0xF4U) hi = 0x8FU;
+  } else {
+    return 1U;
+  }
+  if (len < 2U) return 1U;
+  if (bytes[1] < lo || bytes[1] > hi) return 1U;
+  for (size_t i = 2U; i < need; i++) {
+    if (i >= len) return i;
+    if (bytes[i] < 0x80U || bytes[i] > 0xBFU) return i;
+  }
+  return 0U;
+}
+
+bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_space, femu_arena_t *arena,
+                              femu_slice_t *out) {
+  /* Decoding never grows the text; each malformed byte grows to at most three (U+FFFD). */
+  uint8_t *raw = (uint8_t *)femu_arena_alloc(arena, len + 1U);
+  if (raw == NULL) return false;
+  size_t raw_len = 0U;
+  for (size_t i = 0U; i < len;) {
+    int value = (text[i] == (uint8_t)'%' && len - i >= 3U) ? femu_rtdb_percent_value(text[i + 1U], text[i + 2U]) : -1;
+    if (value >= 0) {
+      raw[raw_len++] = (uint8_t)value;
+      i += 3U;
+    } else {
+      raw[raw_len++] = (text[i] == (uint8_t)'+' && plus_is_space) ? (uint8_t)' ' : text[i];
+      i++;
+    }
+  }
+  if (femu_utf8_validate(raw, raw_len)) {
+    *out = femu_slice_from_bytes(raw, raw_len);
+    return true;
+  }
+  if (raw_len > (SIZE_MAX - 1U) / 3U) return false;
+  uint8_t *fixed = (uint8_t *)femu_arena_alloc(arena, raw_len * 3U + 1U);
+  if (fixed == NULL) return false;
+  size_t fixed_len = 0U;
+  for (size_t i = 0U; i < raw_len;) {
+    size_t bad = lossy_malformed_len(raw + i, raw_len - i);
+    if (bad > 0U) {
+      fixed[fixed_len++] = 0xEFU;
+      fixed[fixed_len++] = 0xBFU;
+      fixed[fixed_len++] = 0xBDU;
+      i += bad;
+      continue;
+    }
+    size_t step = femu_utf8_step(raw, raw_len, i);
+    if (step == 0U) step = 1U; /* unreachable: a well-formed sequence has a width */
+    memcpy(fixed + fixed_len, raw + i, step);
+    fixed_len += step;
+    i += step;
+  }
+  *out = femu_slice_from_bytes(fixed, fixed_len);
+  return true;
+}
+
+static bool slice_is(femu_slice_t s, const char *text) {
+  size_t len = strlen(text);
+  return s.len == len && (len == 0U || memcmp(s.ptr, text, len) == 0);
+}
+
+/* --- The target --- */
+
+/* The next `&`-separated pair of `query` from `*at` that is not empty; false at the end. */
+static bool next_pair(femu_slice_t query, size_t *at, femu_slice_t *name, bool *has_value, femu_slice_t *value) {
+  while (*at < query.len) {
+    size_t start = *at, end = start;
+    while (end < query.len && query.ptr[end] != (uint8_t)'&') end++;
+    *at = end < query.len ? end + 1U : end;
+    if (end == start) continue;
+    size_t eq = start;
+    while (eq < end && query.ptr[eq] != (uint8_t)'=') eq++;
+    *name = femu_slice_from_bytes(query.ptr + start, eq - start);
+    *has_value = eq < end;
+    *value = eq < end ? femu_slice_from_bytes(query.ptr + eq + 1U, end - eq - 1U) : femu_slice_from_bytes(query.ptr + end, 0U);
+    return true;
+  }
+  return false;
+}
+
+static void split_query(femu_slice_t target, femu_slice_t *path, femu_slice_t *query) {
+  const uint8_t *mark = target.len > 0U ? (const uint8_t *)memchr(target.ptr, '?', target.len) : NULL;
+  if (mark == NULL) {
+    *path = target;
+    *query = femu_slice_from_bytes(target.ptr + target.len, 0U);
+    return;
+  }
+  *path = femu_slice_from_bytes(target.ptr, (size_t)(mark - target.ptr));
+  *query = femu_slice_from_bytes(mark + 1, target.len - path->len - 1U);
+}
+
+bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params,
+                            bool *too_many) {
+  femu_slice_t query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U;
+  split_query(target, path, &query);
+  params->count = 0U;
+  *too_many = false;
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name, value;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
+    /* A `+` stays a plus, except in `timeout`, which the official emulator reads with `+` as a space. */
+    if (!femu_rtdb_percent_decode(raw_value.ptr, raw_value.len, slice_is(name, "timeout"), arena, &value)) return false;
+    size_t slot = params->count;
+    for (size_t i = 0U; i < params->count; i++) {
+      if (femu_slice_eq(params->items[i].name, name)) slot = i; /* the last of a repeated name wins */
+    }
+    if (slot == params->count) {
+      if (params->count == FEMU_RTDB_REST_MAX_PARAMS) {
+        *too_many = true;
+        return false;
+      }
+      params->count++;
+    }
+    params->items[slot].name = name;
+    params->items[slot].value = value;
+  }
+  return true;
+}
+
+bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value) {
+  for (size_t i = 0U; i < params->count; i++) {
+    if (slice_is(params->items[i].name, name)) {
+      if (value != NULL) *value = params->items[i].value;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool has_param(const femu_rtdb_params_t *params, const char *name) { return femu_rtdb_param(params, name, NULL); }
+
+bool femu_rtdb_check_ambiguity(femu_slice_t target, size_t authorization_count, femu_arena_t *arena,
+                               femu_rtdb_refusal_t *refusal) {
+  femu_slice_t path, query, raw_name, raw_value;
+  bool has_value;
+  size_t at = 0U, seen = 0U;
+  bool auth = false, access_token = false;
+  split_query(target, &path, &query);
+  /* A target is at most the request head, so its names are few: each is compared with the ones before it. */
+  femu_slice_t *names = NULL;
+  size_t pairs = 0U;
+  for (size_t i = 0U; i <= query.len; i++) {
+    if (i == query.len || query.ptr[i] == (uint8_t)'&') pairs++;
+  }
+  names = (femu_slice_t *)femu_arena_alloc(arena, pairs * sizeof(*names));
+  if (names == NULL) return refuse_oom(refusal);
+  while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
+    femu_slice_t name;
+    if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return refuse_oom(refusal);
+    for (size_t i = 0U; i < seen; i++) {
+      if (femu_slice_eq(names[i], name)) {
+        return refuse_built(refusal, arena, "Ambiguous request: the query parameter '", name, "' is given more than once.");
+      }
+    }
+    names[seen++] = name;
+    if (slice_is(name, "auth")) auth = true;
+    if (slice_is(name, "access_token")) access_token = true;
+  }
+  if ((auth ? 1U : 0U) + (access_token ? 1U : 0U) + authorization_count > 1U) {
+    return refuse(refusal, 400U,
+                  "Ambiguous request: more than one credential (auth, access_token or an Authorization header).");
+  }
+  return true;
+}
+
+static femu_slice_t strip_json_suffix(femu_slice_t raw_path, bool *had) {
+  *had = raw_path.len >= 5U && memcmp(raw_path.ptr + raw_path.len - 5U, ".json", 5U) == 0;
+  return *had ? femu_slice_from_bytes(raw_path.ptr, raw_path.len - 5U) : raw_path;
+}
+
+/* Whether the first non-empty `/`-separated segment of `decoded` is `.settings`. */
+static bool first_segment_is_settings(femu_slice_t decoded) {
+  size_t start = 0U;
+  while (start < decoded.len && decoded.ptr[start] == (uint8_t)'/') start++;
+  size_t end = start;
+  while (end < decoded.len && decoded.ptr[end] != (uint8_t)'/') end++;
+  return slice_is(femu_slice_from_bytes(decoded.ptr + start, end - start), ".settings");
+}
+
+bool femu_rtdb_names_settings(femu_slice_t raw_path, femu_arena_t *arena) {
+  bool had;
+  femu_slice_t stem = strip_json_suffix(raw_path, &had), decoded;
+  /* Out of memory reads as the rules route, the more guarded of the two. */
+  if (!femu_rtdb_percent_decode(stem.ptr, stem.len, false, arena, &decoded)) return true;
+  return first_segment_is_settings(decoded);
+}
+
+static bool refuse_number(femu_rtdb_refusal_t *refusal, femu_arena_t *arena, const char *format, uint32_t number) {
+  char text[160];
+  int n = snprintf(text, sizeof(text), format, (unsigned)number);
+  if (n < 0 || (size_t)n >= sizeof(text)) return refuse_oom(refusal);
+  return refuse_built(refusal, arena, "", femu_slice_from_bytes((const uint8_t *)text, (size_t)n), "");
+}
+
+bool femu_rtdb_location(femu_slice_t raw_path, bool writing, const femu_rtdb_limits_t *limits, femu_arena_t *arena,
+                        femu_rtdb_location_t *out, femu_rtdb_refusal_t *refusal) {
+  /* `/.inspect` is answered whatever follows it, `.json` or not. */
+  size_t lead = 0U;
+  while (lead < raw_path.len && raw_path.ptr[lead] == (uint8_t)'/') lead++;
+  if (raw_path.len - lead >= 8U && memcmp(raw_path.ptr + lead, ".inspect", 8U) == 0) {
+    size_t rest = lead + 8U;
+    if (rest == raw_path.len || raw_path.ptr[rest] == (uint8_t)'/') {
+      while (rest < raw_path.len && raw_path.ptr[rest] == (uint8_t)'/') rest++;
+      out->kind = FEMU_RTDB_LOCATION_INSPECT;
+      out->inspect = femu_slice_from_bytes(raw_path.ptr + rest, raw_path.len - rest);
+      return true;
+    }
+  }
+  bool had;
+  femu_slice_t stem = strip_json_suffix(raw_path, &had), decoded;
+  if (!had) {
+    refusal->status = 400U;
+    refusal->plain = true;
+    refusal->message = femu_slice_from_cstr("Append .json to your URL to use the REST API.");
+    return false;
+  }
+  if (!femu_rtdb_percent_decode(stem.ptr, stem.len, false, arena, &decoded)) return refuse_oom(refusal);
+  if (first_segment_is_settings(decoded)) {
+    out->kind = FEMU_RTDB_LOCATION_SETTINGS;
+    return true;
+  }
+  femu_rtdb_err_t err = femu_rtdb_path_parse(decoded.ptr, decoded.len, limits, &out->path);
+  if (err == FEMU_RTDB_ERR_PATH_TOO_LONG) {
+    return refuse_number(refusal, arena,
+                         "Invalid path: Path specified exceeds the maximum length that can be written (%u bytes).",
+                         limits->max_path_bytes);
+  }
+  if (err != FEMU_RTDB_OK || femu_rtdb_path_is_info(&out->path)) {
+    return refuse(refusal, 400U, "Invalid path: Invalid token in path");
+  }
+  if (writing && femu_rtdb_path_depth(&out->path) > limits->max_depth) {
+    return refuse_number(refusal, arena,
+                         "Invalid path: Path specified exceeds the maximum depth that can be written (%u).",
+                         limits->max_depth);
+  }
+  out->kind = FEMU_RTDB_LOCATION_DATA;
+  return true;
+}
+
+/* --- Output options --- */
+
+static bool ascii_ieq(femu_slice_t s, const char *lower) {
+  size_t len = strlen(lower);
+  if (s.len != len) return false;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t b = s.ptr[i];
+    if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') b = (uint8_t)(b + 32U);
+    if (b != (uint8_t)lower[i]) return false;
+  }
+  return true;
+}
+
+bool femu_rtdb_output(const femu_rtdb_params_t *params, bool writing, femu_rtdb_output_t *out,
+                      femu_rtdb_refusal_t *refusal) {
+  femu_slice_t value;
+  memset(out, 0, sizeof(*out));
+  /* A write ignores `format`. */
+  if (!writing && femu_rtdb_param(params, "format", &value)) {
+    if (!slice_is(value, "export")) return refuse(refusal, 400U, "Export format must be export if present");
+    out->export_format = true;
+  }
+  out->style = FEMU_RTDB_JSON_COMPACT;
+  if (femu_rtdb_param(params, "print", &value)) {
+    if (slice_is(value, "pretty")) out->style = FEMU_RTDB_JSON_PRETTY;
+    out->silent = slice_is(value, "silent");
+  }
+  /* The official emulator reads `true` in any case. */
+  out->shallow = femu_rtdb_param(params, "shallow", &value) && ascii_ieq(value, "true");
+  out->has_callback = femu_rtdb_param(params, "callback", &out->callback);
+  out->has_download = femu_rtdb_param(params, "download", &out->download);
+  return true;
+}
+
+bool femu_rtdb_check_write_size_limit(const femu_rtdb_params_t *params, bool production_shapes,
+                                      femu_rtdb_refusal_t *refusal) {
+  femu_slice_t limit;
+  if (!femu_rtdb_param(params, "writeSizeLimit", &limit)) return true;
+  if (slice_is(limit, "tiny") || slice_is(limit, "small") || slice_is(limit, "medium") || slice_is(limit, "large") ||
+      slice_is(limit, "unlimited")) {
+    return true;
+  }
+  /* The official emulator lists the values in one order, production (RTDB-REST-20261104-01) in another. */
+  return refuse(refusal, 400U,
+                production_shapes ? "writeSizeLimit should be one of {tiny, large, small, medium, unlimited}"
+                                  : "writeSizeLimit should be one of {medium, tiny, large, unlimited, small}");
+}
+
+bool femu_rtdb_check_disable_triggers(const femu_rtdb_params_t *params, bool writing, bool has_authorization,
+                                      femu_slice_t authorization, femu_rtdb_refusal_t *refusal) {
+  femu_slice_t value;
+  if (!writing || !femu_rtdb_param(params, "disableTriggers", &value)) return true;
+  if (!slice_is(value, "true") && !slice_is(value, "false")) {
+    return refuse(refusal, 400U, "disableTriggers should be one of {true, false}");
+  }
+  bool bearer = has_authorization && authorization.len >= 7U && memcmp(authorization.ptr, "Bearer ", 7U) == 0;
+  if (!bearer && !has_param(params, "access_token")) {
+    return refuse(refusal, 400U,
+                  "Only users with firebasedatabase.instances.update permissions are allowed to specify disableTriggers");
+  }
+  return true;
+}
+
+static const char *const k_query_params[] = {"orderBy",  "startAt", "startAfter",   "endAt",
+                                             "endBefore", "equalTo", "limitToFirst", "limitToLast"};
+
+bool femu_rtdb_has_query(const femu_rtdb_params_t *params) {
+  for (size_t i = 0U; i < sizeof(k_query_params) / sizeof(k_query_params[0]); i++) {
+    if (has_param(params, k_query_params[i])) return true;
+  }
+  return false;
+}
+
+/* --- Limits --- */
+
+bool femu_rtdb_parse_i64(const uint8_t *text, size_t len, int64_t *out) {
+  size_t i = 0U;
+  bool negative = false;
+  if (len > 0U && (text[0] == (uint8_t)'+' || text[0] == (uint8_t)'-')) {
+    negative = text[0] == (uint8_t)'-';
+    i = 1U;
+  }
+  if (i == len) return false;
+  /* Accumulated as a negative number, whose range holds the magnitude of every i64. */
+  int64_t value = 0;
+  for (; i < len; i++) {
+    if (text[i] < (uint8_t)'0' || text[i] > (uint8_t)'9') return false;
+    int64_t digit = (int64_t)(text[i] - (uint8_t)'0');
+    if (value < (INT64_MIN + digit) / 10) return false;
+    value = value * 10 - digit;
+  }
+  if (!negative) {
+    if (value == INT64_MIN) return false;
+    value = -value;
+  }
+  *out = value;
+  return true;
+}
+
+/* `limit`: absent, or a positive integer capped at the largest u32. */
+static bool read_limit(const femu_rtdb_params_t *params, const char *name, femu_arena_t *arena, bool *present,
+                       uint32_t *out, femu_rtdb_refusal_t *refusal) {
+  femu_slice_t text;
+  int64_t value;
+  *present = femu_rtdb_param(params, name, &text);
+  if (!*present) return true;
+  femu_slice_t name_slice = femu_slice_from_cstr(name);
+  if (!femu_rtdb_parse_i64(text.ptr, text.len, &value)) {
+    return refuse_built(refusal, arena, "", name_slice, " must be an integer");
+  }
+  *out = femu_rtdb_limit_clamp(value);
+  if (*out == 0U) return refuse_built(refusal, arena, "", name_slice, " must be positive");
+  return true;
+}
+
+/* --- The query --- */
+
+static bool refuse_order(femu_rtdb_refusal_t *refusal) {
+  return refuse(refusal, 400U, "orderBy must be a valid JSON encoded path");
+}
+
+/* `order_by`: `$key`, `$value`, `$priority`, `.priority`, or a child path (the root included). */
+static bool read_order(femu_slice_t text, femu_arena_t *arena, femu_rtdb_query_t *query, femu_rtdb_refusal_t *refusal) {
+  femu_rtdb_json_read_t read;
+  femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text.ptr, text.len, NULL, arena, &read);
+  if (err == FEMU_RTDB_JSON_READ_OOM) return refuse_oom(refusal);
+  if (err != FEMU_RTDB_JSON_READ_OK || read.json->kind != FEMU_RTDB_JSON_STRING) return refuse_order(refusal);
+  femu_slice_t name = femu_slice_from_bytes(read.json->text, read.json->text_len);
+  if (slice_is(name, "$key")) {
+    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_KEY, NULL);
+    return true;
+  }
+  if (slice_is(name, "$value")) {
+    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_VALUE, NULL);
+    return true;
+  }
+  if (slice_is(name, "$priority")) {
+    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_PRIORITY, NULL);
+    return true;
+  }
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_path_t path;
+  if (femu_rtdb_path_parse(name.ptr, name.len, &limits, &path) != FEMU_RTDB_OK || femu_rtdb_path_is_info(&path)) {
+    return refuse_order(refusal);
+  }
+  if (femu_rtdb_path_depth(&path) == 1U && femu_rtdb_path_is_priority(&path)) {
+    femu_rtdb_query_init(query, FEMU_RTDB_ORDER_PRIORITY, NULL);
+    return true;
+  }
+  femu_rtdb_query_init(query, FEMU_RTDB_ORDER_CHILD, &path);
+  return true;
+}
+
+/* Rust's `char::is_whitespace` at `text[at]`: the width of the character when it is white space, else 0. */
+static size_t unicode_space_width(const uint8_t *text, size_t len, size_t at) {
+  uint8_t b = text[at];
+  if ((b >= 0x09U && b <= 0x0DU) || b == 0x20U) return 1U;
+  if (b == 0xC2U && len - at >= 2U && (text[at + 1U] == 0x85U || text[at + 1U] == 0xA0U)) return 2U;
+  if (len - at < 3U) return 0U;
+  uint8_t c = text[at + 1U], d = text[at + 2U];
+  if (b == 0xE1U && c == 0x9AU && d == 0x80U) return 3U;                             /* U+1680 */
+  if (b == 0xE2U && c == 0x80U && ((d >= 0x80U && d <= 0x8AU) || d == 0xA8U || d == 0xA9U || d == 0xAFU)) return 3U;
+  if (b == 0xE2U && c == 0x81U && d == 0x9FU) return 3U;                             /* U+205F */
+  if (b == 0xE3U && c == 0x80U && d == 0x80U) return 3U;                             /* U+3000 */
+  return 0U;
+}
+
+static const femu_rtdb_json_t k_json_null = {.kind = FEMU_RTDB_JSON_NULL};
+
+/* A bound's JSON value: the emulator profile (`lenient`) reads a lone surrogate escape in a string as `?`. Returns 1
+ * when read, 0 when it does not parse, -1 when memory ran out. */
+static int parse_bound(femu_slice_t text, bool lenient, bool prefix, femu_arena_t *arena, femu_rtdb_json_read_t *read) {
+  femu_rtdb_json_read_opts_t opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.lone = lenient ? FEMU_RTDB_JSON_LONE_REPLACE : FEMU_RTDB_JSON_LONE_REFUSE;
+  opts.lone_with = (uint32_t)'?';
+  opts.prefix = prefix;
+  femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text.ptr, text.len, &opts, arena, read);
+  if (err == FEMU_RTDB_JSON_READ_OOM) return -1;
+  return err == FEMU_RTDB_JSON_READ_OK ? 1 : 0;
+}
+
+typedef struct {
+  bool present;
+  const femu_rtdb_json_t *value;
+  bool has_key;
+  femu_slice_t key;
+} bound_param_t;
+
+/* `bound_value`: a JSON primitive, optionally followed by `,` and a JSON string key. An object or array value is
+ * read as `null`, as the official emulator reads `{}`. */
+static bool read_bound(const femu_rtdb_params_t *params, const char *name, bool key_order, bool lenient,
+                       femu_arena_t *arena, bound_param_t *out, femu_rtdb_refusal_t *refusal) {
+  femu_slice_t text;
+  memset(out, 0, sizeof(*out));
+  out->present = femu_rtdb_param(params, name, &text);
+  if (!out->present) return true;
+  femu_rtdb_json_read_t read;
+  int got = parse_bound(text, lenient, false, arena, &read);
+  if (got < 0) return refuse_oom(refusal);
+  if (got == 0) {
+    /* `value,"key"`: the value ends where its grammar ends, then a comma and a JSON string. */
+    femu_rtdb_json_read_t key;
+    got = parse_bound(text, lenient, true, arena, &read);
+    if (got < 0) return refuse_oom(refusal);
+    bool ok = got == 1;
+    size_t at = ok ? read.consumed : 0U;
+    while (ok && at < text.len) {
+      size_t width = unicode_space_width(text.ptr, text.len, at);
+      if (width == 0U) break;
+      at += width;
+    }
+    ok = ok && at < text.len && text.ptr[at] == (uint8_t)',';
+    if (ok) {
+      got = parse_bound(femu_slice_from_bytes(text.ptr + at + 1U, text.len - at - 1U), lenient, false, arena, &key);
+      if (got < 0) return refuse_oom(refusal);
+      ok = got == 1 && key.json->kind == FEMU_RTDB_JSON_STRING;
+    }
+    if (!ok) return refuse(refusal, 400U, "Constraint index field must be a JSON primitive");
+    out->has_key = true;
+    out->key = femu_slice_from_bytes(key.json->text, key.json->text_len);
+  }
+  out->value = read.json;
+  if (key_order) {
+    if (out->has_key) return refuse(refusal, 400U, "Too many parameters for key index");
+    if (out->value->kind != FEMU_RTDB_JSON_STRING) {
+      return refuse(refusal, 400U, "Provided key index type is invalid, must be string");
+    }
+  }
+  if (out->value->kind == FEMU_RTDB_JSON_ARRAY || out->value->kind == FEMU_RTDB_JSON_OBJECT) out->value = &k_json_null;
+  return true;
+}
+
+bool femu_rtdb_request_query(const femu_rtdb_params_t *params, bool check_timeout, bool lenient, femu_arena_t *arena,
+                             bool *has_query, femu_rtdb_query_t *query, femu_rtdb_refusal_t *refusal) {
+  femu_slice_t order_text;
+  *has_query = femu_rtdb_has_query(params);
+  if (!*has_query) return !check_timeout || femu_rtdb_check_timeout(params, refusal);
+  if (!femu_rtdb_param(params, "orderBy", &order_text)) {
+    return refuse(refusal, 400U, "orderBy must be defined when other query parameters are defined");
+  }
+  if (!read_order(order_text, arena, query, refusal)) return false;
+  bool start_at = has_param(params, "startAt"), start_after = has_param(params, "startAfter");
+  bool end_at = has_param(params, "endAt"), end_before = has_param(params, "endBefore");
+  if (start_at && start_after) return refuse(refusal, 400U, "Only one of startAfter and startAt may be specified");
+  if (end_at && end_before) return refuse(refusal, 400U, "Only one of endAt and endBefore may be specified");
+  if (has_param(params, "equalTo") && (start_at || start_after || end_at || end_before)) {
+    return refuse(refusal, 400U,
+                  "equalTo cannot be specified in addition to startAfter, startAt, endAt, or endBefore");
+  }
+  bool key_order = query->order == FEMU_RTDB_ORDER_KEY;
+  bound_param_t bound;
+#define FEMU_RTDB_BOUND(NAME, APPLY)                                                         \
+  if (!read_bound(params, NAME, key_order, lenient, arena, &bound, refusal)) return false;   \
+  if (bound.present) APPLY(query, bound.value, bound.has_key ? bound.key.ptr : NULL, bound.has_key ? bound.key.len : 0U)
+  FEMU_RTDB_BOUND("equalTo", femu_rtdb_query_equal_to);
+  FEMU_RTDB_BOUND("startAt", femu_rtdb_query_start_at);
+  FEMU_RTDB_BOUND("startAfter", femu_rtdb_query_start_after);
+  FEMU_RTDB_BOUND("endAt", femu_rtdb_query_end_at);
+  FEMU_RTDB_BOUND("endBefore", femu_rtdb_query_end_before);
+#undef FEMU_RTDB_BOUND
+  if (check_timeout && !femu_rtdb_check_timeout(params, refusal)) return false;
+  bool has_first, has_last;
+  uint32_t first = 0U, last = 0U;
+  if (!read_limit(params, "limitToFirst", arena, &has_first, &first, refusal)) return false;
+  if (!read_limit(params, "limitToLast", arena, &has_last, &last, refusal)) return false;
+  if (has_first && has_last) return refuse(refusal, 400U, "Only one of limitToFirst and limitToLast may be specified");
+  if (has_first) femu_rtdb_query_limit_to_first(query, first);
+  if (has_last) femu_rtdb_query_limit_to_last(query, last);
+  return true;
+}
+
+bool femu_rtdb_shallow_page(const femu_rtdb_params_t *params, femu_rtdb_shallow_page_t *out,
+                            femu_rtdb_refusal_t *refusal) {
+  static const struct {
+    const char *name;
+    const char *message;
+  } k_refused[] = {
+      {"limitToLast", "limitToLast not supported for with shallow GET"},
+      {"startAt", "startAt not supported for with shallow GET, use startAfter"},
+      {"endAt", "endAt not supported for with shallow GET, use limitToFirst"},
+      {"orderBy", "orderBy not supported for with shallow GET, keys are returned in lexicographical order"},
+  };
+  memset(out, 0, sizeof(*out));
+  /* The messages of a limit need no arena: the name is a literal. */
+  femu_slice_t text;
+  out->has_limit = femu_rtdb_param(params, "limitToFirst", &text);
+  if (out->has_limit) {
+    int64_t value;
+    if (!femu_rtdb_parse_i64(text.ptr, text.len, &value)) return refuse(refusal, 400U, "limitToFirst must be an integer");
+    out->limit = femu_rtdb_limit_clamp(value);
+    if (out->limit == 0U) return refuse(refusal, 400U, "limitToFirst must be positive");
+  }
+  for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+    if (has_param(params, k_refused[i].name)) return refuse(refusal, 400U, k_refused[i].message);
+  }
+  out->has_start_after = femu_rtdb_param(params, "startAfter", &out->start_after);
+  out->present = out->has_limit || out->has_start_after;
+  return true;
+}
+
+bool femu_rtdb_required_index(const femu_rtdb_query_t *query, char *out, size_t cap) {
+  if (query->order == FEMU_RTDB_ORDER_VALUE) {
+    if (cap < 7U) return false;
+    memcpy(out, ".value", 7U);
+    return true;
+  }
+  if (query->order != FEMU_RTDB_ORDER_CHILD) return false;
+  size_t len = femu_rtdb_path_byte_len(&query->child);
+  if (cap <= len) return false;
+  if (len > 0U) memcpy(out, query->child.text, len);
+  out[len] = '\0';
+  return true;
+}
+
+/* --- `timeout` --- */
+
+/* The nanoseconds of a duration unit Scala's `Duration` knows; 0 for any other text. */
+static int64_t unit_nanos(const uint8_t *unit, size_t len) {
+  static const struct {
+    const char *name;
+    int64_t nanos;
+  } k_units[] = {
+      {"d", 86400000000000LL},     {"day", 86400000000000LL},    {"days", 86400000000000LL},
+      {"h", 3600000000000LL},      {"hr", 3600000000000LL},      {"hrs", 3600000000000LL},
+      {"hour", 3600000000000LL},   {"hours", 3600000000000LL},   {"m", 60000000000LL},
+      {"min", 60000000000LL},      {"mins", 60000000000LL},      {"minute", 60000000000LL},
+      {"minutes", 60000000000LL},  {"s", 1000000000LL},          {"sec", 1000000000LL},
+      {"secs", 1000000000LL},      {"second", 1000000000LL},     {"seconds", 1000000000LL},
+      {"ms", 1000000LL},           {"milli", 1000000LL},         {"millis", 1000000LL},
+      {"millisecond", 1000000LL},  {"milliseconds", 1000000LL},  {"\xC2\xB5s", 1000LL},
+      {"micro", 1000LL},           {"micros", 1000LL},           {"microsecond", 1000LL},
+      {"microseconds", 1000LL},    {"ns", 1LL},                  {"nano", 1LL},
+      {"nanos", 1LL},              {"nanosecond", 1LL},          {"nanoseconds", 1LL},
+  };
+  for (size_t i = 0U; i < sizeof(k_units) / sizeof(k_units[0]); i++) {
+    if (strlen(k_units[i].name) == len && memcmp(k_units[i].name, unit, len) == 0) return k_units[i].nanos;
+  }
+  return 0;
+}
+
+/* Java's `Character.isWhitespace` at `text[at]`: the width of the character when it is white space, else 0. Unlike
+ * Rust's, it takes the separators U+001C..U+001F and leaves out the no-break spaces and U+0085. */
+static size_t java_space_width(const uint8_t *text, size_t len, size_t at) {
+  uint8_t b = text[at];
+  if ((b >= 0x09U && b <= 0x0DU) || (b >= 0x1CU && b <= 0x1FU) || b == 0x20U) return 1U;
+  if (len - at < 3U) return 0U;
+  uint8_t c = text[at + 1U], d = text[at + 2U];
+  if (b == 0xE1U && c == 0x9AU && d == 0x80U) return 3U; /* U+1680 */
+  if (b == 0xE2U && c == 0x80U && ((d >= 0x80U && d <= 0x8AU && d != 0x87U) || d == 0xA8U || d == 0xA9U)) return 3U;
+  if (b == 0xE2U && c == 0x81U && d == 0x9FU) return 3U; /* U+205F */
+  if (b == 0xE3U && c == 0x80U && d == 0x80U) return 3U; /* U+3000 */
+  return 0U;
+}
+
+static bool is_digit(uint8_t b) { return b >= (uint8_t)'0' && b <= (uint8_t)'9'; }
+static bool is_alpha(uint8_t b) { return (b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z'); }
+
+/* Rust's `f64::from_str` grammar for an unsigned ASCII text without letters other than the exponent's: digits with
+ * an optional point (a digit on at least one side) and an optional exponent. */
+static bool decimal_grammar(const uint8_t *text, size_t len) {
+  size_t i = 0U, digits = 0U;
+  while (i < len && is_digit(text[i])) i++, digits++;
+  if (i < len && text[i] == (uint8_t)'.') {
+    i++;
+    while (i < len && is_digit(text[i])) i++, digits++;
+  }
+  if (digits == 0U) return false;
+  if (i < len && (text[i] == (uint8_t)'e' || text[i] == (uint8_t)'E')) {
+    i++;
+    if (i < len && (text[i] == (uint8_t)'+' || text[i] == (uint8_t)'-')) i++;
+    size_t exponent = 0U;
+    while (i < len && is_digit(text[i])) i++, exponent++;
+    if (exponent == 0U) return false;
+  }
+  return i == len;
+}
+
+/* `hex_double`: a hexadecimal number with its binary exponent, as Java reads it: the first 15 significant digits are
+ * kept with a sticky bit for any non-zero digit after them, and the exponent is applied in steps. */
+static bool hex_double(const uint8_t *hex, size_t len, double *out) {
+  size_t p = 0U;
+  while (p < len && hex[p] != (uint8_t)'p' && hex[p] != (uint8_t)'P') p++;
+  if (p == len) return false;
+  size_t point = 0U;
+  while (point < p && hex[point] != (uint8_t)'.') point++;
+  size_t whole_len = point, fraction_len = point < p ? p - point - 1U : 0U;
+  if (whole_len == 0U && fraction_len == 0U) return false;
+  const uint8_t *exponent = hex + p + 1U;
+  size_t exponent_len = len - p - 1U;
+  bool negative = exponent_len > 0U && exponent[0] == (uint8_t)'-';
+  if (exponent_len > 0U && (exponent[0] == (uint8_t)'+' || exponent[0] == (uint8_t)'-')) exponent++, exponent_len--;
+  if (exponent_len == 0U) return false;
+  int64_t shift = 0;
+  for (size_t i = 0U; i < exponent_len; i++) {
+    if (!is_digit(exponent[i])) return false;
+    shift = shift * 10 + (int64_t)(exponent[i] - (uint8_t)'0');
+    if (shift > ((int64_t)1 << 40)) shift = (int64_t)1 << 40; /* far beyond any double: saturate */
+  }
+  if (negative) shift = -shift;
+  /* The digits of the mantissa, the point skipped; any other character fails. */
+  uint64_t bits = 0U;
+  size_t significant = 0U, kept = 0U;
+  bool started = false;
+  for (size_t i = 0U; i < p; i++) {
+    if (i == point) continue;
+    int value = femu_rtdb_percent_value((uint8_t)'0', hex[i]);
+    if (value < 0) return false;
+    if (!started && value == 0) continue;
+    started = true;
+    significant++;
+    if (kept < 15U) {
+      bits = bits * 16U + (uint64_t)value;
+      kept++;
+    } else if (value != 0) {
+      bits |= 1U;
+    }
+  }
+  if (!started) {
+    *out = 0.0;
+    return true;
+  }
+  int64_t power = shift + 4 * ((int64_t)(significant - kept) - (int64_t)fraction_len);
+  double value = (double)bits;
+  while (power != 0 && value != 0.0 && isfinite(value)) {
+    int64_t step = power > 1000 ? 1000 : (power < -1000 ? -1000 : power);
+    value *= ldexp(1.0, (int)step);
+    power -= step;
+  }
+  *out = value;
+  return true;
+}
+
+/* Java's `Double.parseDouble` for a text without trailing letters: trimmed of characters up to U+0020, an optional
+ * sign, then a decimal number with an optional exponent, or a hexadecimal one with its binary exponent. */
+static bool java_parse_double(const uint8_t *text, size_t len, double *out) {
+  while (len > 0U && text[0] <= 0x20U) text++, len--;
+  while (len > 0U && text[len - 1U] <= 0x20U) len--;
+  bool negative = false;
+  if (len > 0U && (text[0] == (uint8_t)'-' || text[0] == (uint8_t)'+')) {
+    negative = text[0] == (uint8_t)'-';
+    text++, len--;
+  }
+  double magnitude;
+  if (len >= 2U && text[0] == (uint8_t)'0' && (text[1] == (uint8_t)'x' || text[1] == (uint8_t)'X')) {
+    if (!hex_double(text + 2U, len - 2U, &magnitude)) return false;
+  } else {
+    if (!decimal_grammar(text, len)) return false; /* a second sign fails here too */
+    char stack[64];
+    char *copy = len < sizeof(stack) ? stack : (char *)malloc(len + 1U);
+    if (copy == NULL) return false;
+    if (len > 0U) memcpy(copy, text, len);
+    copy[len] = '\0';
+    magnitude = strtod(copy, NULL);
+    if (copy != stack) free(copy);
+  }
+  *out = negative ? -magnitude : magnitude;
+  return true;
+}
+
+femu_rtdb_duration_err_t femu_rtdb_duration_nanos(const uint8_t *text, size_t len, int64_t *out) {
+  /* The largest magnitude a double reads exactly (2^53); Scala reads a longer length as a long. */
+  static const double k_max_precise = 9007199254740992.0;
+  static const double k_two63 = 9223372036854775808.0;
+  uint8_t stack[128];
+  uint8_t *compact = len <= sizeof(stack) ? stack : (uint8_t *)malloc(len);
+  if (compact == NULL) return FEMU_RTDB_DURATION_FORMAT;
+  size_t n = 0U;
+  for (size_t i = 0U; i < len;) {
+    size_t space = java_space_width(text, len, i);
+    if (space > 0U) {
+      i += space;
+    } else {
+      compact[n++] = text[i++];
+    }
+  }
+  femu_rtdb_duration_err_t result = FEMU_RTDB_DURATION_FORMAT;
+  /* The unit: the trailing letters. Of the letters beyond ASCII only the micro sign spells a unit, so any other
+   * character beyond ASCII ends in a format error whichever side of the split it falls on. */
+  size_t unit_start = n;
+  for (;;) {
+    if (unit_start > 0U && is_alpha(compact[unit_start - 1U])) {
+      unit_start--;
+    } else if (unit_start > 1U && compact[unit_start - 2U] == 0xC2U && compact[unit_start - 1U] == 0xB5U) {
+      unit_start -= 2U;
+    } else {
+      break;
+    }
+  }
+  int64_t per = unit_nanos(compact + unit_start, n - unit_start);
+  double value;
+  if (per != 0 && java_parse_double(compact, unit_start, &value)) {
+    if (value >= -k_max_precise && value <= k_max_precise) {
+      /* `fromNanos(unit.toNanos(1) * length)`: rounded half up, refused beyond a long. */
+      double nanos = (double)per * value;
+      if (nanos > k_two63) {
+        result = FEMU_RTDB_DURATION_RANGE;
+      } else {
+        double floor_nanos = floor(nanos);
+        double half_up = nanos - floor_nanos >= 0.5 ? floor_nanos + 1.0 : floor_nanos;
+        if (half_up <= -k_two63) {
+          result = FEMU_RTDB_DURATION_RANGE; /* Scala's durations stop at -(2^63 - 1) ns */
+        } else {
+          *out = half_up >= k_two63 ? INT64_MAX : (int64_t)half_up;
+          result = FEMU_RTDB_DURATION_OK;
+        }
+      }
+    } else {
+      /* A long length: `new FiniteDuration(length, unit)`, bounded by 2^63 - 1 ns. */
+      int64_t whole;
+      if (femu_rtdb_parse_i64(compact, unit_start, &whole)) {
+        int64_t bound = INT64_MAX / per;
+        if (whole > bound || whole < -bound) {
+          result = FEMU_RTDB_DURATION_RANGE;
+        } else {
+          *out = whole * per;
+          result = FEMU_RTDB_DURATION_OK;
+        }
+      }
+    }
+  }
+  if (compact != stack) free(compact);
+  return result;
+}
+
+bool femu_rtdb_check_timeout(const femu_rtdb_params_t *params, femu_rtdb_refusal_t *refusal) {
+  femu_slice_t text;
+  int64_t nanos = 0;
+  if (!femu_rtdb_param(params, "timeout", &text)) return true;
+  switch (femu_rtdb_duration_nanos(text.ptr, text.len, &nanos)) {
+    case FEMU_RTDB_DURATION_FORMAT:
+      return refuse(refusal, 400U,
+                    "timeout must contain length and unit (s/seconds/min/minutes), such as 1s, 2seconds, or 3min");
+    case FEMU_RTDB_DURATION_RANGE: return refuse(refusal, 500U, "Unexpected server error");
+    case FEMU_RTDB_DURATION_OK: break;
+  }
+  switch (femu_rtdb_timeout_class(nanos)) {
+    case 1: return refuse(refusal, 400U, "timeout must be positive");
+    case 2: return refuse(refusal, 400U, "timeout must not be longer than 15 minutes");
+    default: return true;
+  }
+}
+
+/* --- JSONP --- */
+
+bool femu_rtdb_callback_is_safe(const uint8_t *name, size_t len) {
+  if (len == 0U || len > 128U) return false;
+  bool start = true;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t b = name[i];
+    if (b == (uint8_t)'.') {
+      if (start) return false;
+      start = true;
+      continue;
+    }
+    bool word = is_alpha(b) || b == (uint8_t)'_' || b == (uint8_t)'$';
+    if (!word && !(is_digit(b) && !start)) return false;
+    start = false;
+  }
+  return !start;
+}

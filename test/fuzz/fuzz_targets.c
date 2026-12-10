@@ -1513,6 +1513,118 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_REST)
+#include "femu_rtdb_rest.h"
+
+/* One REST request of the Realtime Database against a database holding a known value. The input: a byte choosing
+   the method, a byte of options (bit 0 strict, bit 1 locked, bit 2 the owner credential), the target up to `\n`, header
+   lines `Name: value` up to an empty line, then the body. Invariants: every request is answered with a status this
+   layer makes; a request that is not answered 200 or 204 changes nothing; a JSONP answer calls an identifier path. */
+static const char k_rtdb_rest_seed[] = "{\"a\":{\"x\":1,\".priority\":2},\"b\":[1,2],\"c\":\"s\"}";
+
+static unsigned rtdb_rest_send(femu_rtdb_db_t *db, const char *method, femu_slice_t target,
+                               const femu_rtdb_header_t *headers, size_t header_count, femu_slice_t body,
+                               femu_rtdb_response_t *response) {
+  femu_rtdb_request_t request;
+  request.method = femu_slice_from_cstr(method);
+  request.target = target;
+  request.headers = headers;
+  request.header_count = header_count;
+  request.body = body;
+  memset(response, 0, sizeof(*response));
+  femu_rtdb_rest_handle(db, &request, 1792408481564LL, false, response);
+  return response->status;
+}
+
+/* The export of the whole default namespace, as the owner reads it (heap; the caller frees it). */
+static char *rtdb_rest_snapshot(femu_rtdb_db_t *db, size_t *len) {
+  static const femu_rtdb_header_t owner = {{(const uint8_t *)"Authorization", 13U}, {(const uint8_t *)"Bearer owner", 12U}};
+  femu_rtdb_response_t response;
+  FUZZ_REQUIRE(rtdb_rest_send(db, "GET", femu_slice_from_cstr("/.json?format=export"), &owner, 1U,
+                              femu_slice_from_bytes((const uint8_t *)"", 0U), &response) == 200U);
+  char *copy = malloc(response.body.len + 1U);
+  FUZZ_REQUIRE(copy != NULL);
+  if (response.body.len > 0U) memcpy(copy, response.body.bytes, response.body.len);
+  *len = response.body.len;
+  femu_rtdb_response_free(&response);
+  return copy;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  static const char *const methods[] = {"GET", "PUT", "POST", "DELETE", "PATCH", "OPTIONS", "HEAD", "get"};
+  static const uint16_t statuses[] = {200U, 204U, 304U, 400U, 401U, 403U, 404U, 405U, 412U, 413U, 500U};
+  if (size < 2U) return 0;
+  const char *method = methods[data[0] & 7U];
+  uint8_t flags = data[1];
+  femu_slice_t rest = femu_slice_from_bytes(data + 2, size - 2U), target, tail;
+  fuzz_split(rest.ptr, rest.len, (uint8_t)'\n', &target, &tail);
+  femu_rtdb_header_t headers[16];
+  size_t header_count = 0U;
+  if (flags & 4U) {
+    headers[header_count].name = femu_slice_from_cstr("Authorization");
+    headers[header_count].value = femu_slice_from_cstr("Bearer owner");
+    header_count++;
+  }
+  while (tail.len > 0U) {
+    femu_slice_t line, after;
+    fuzz_split(tail.ptr, tail.len, (uint8_t)'\n', &line, &after);
+    tail = after;
+    if (line.len == 0U) break;
+    const uint8_t *colon = memchr(line.ptr, ':', line.len);
+    if (colon == NULL || header_count == sizeof(headers) / sizeof(headers[0])) continue;
+    size_t name_len = (size_t)(colon - line.ptr);
+    size_t value_at = name_len + 1U;
+    while (value_at < line.len && line.ptr[value_at] == (uint8_t)' ') value_at++;
+    headers[header_count].name = femu_slice_from_bytes(line.ptr, name_len);
+    headers[header_count].value = femu_slice_from_bytes(line.ptr + value_at, line.len - value_at);
+    header_count++;
+  }
+  femu_rtdb_rest_options_t options;
+  femu_rtdb_rest_options_init(&options);
+  femu_rtdb_options_init(&options.core, (flags & 1U) != 0U);
+  options.credentials_strict = (flags & 1U) != 0U;
+  options.inspect_needs_owner = (flags & 3U) != 0U;
+  options.rules = (flags & 2U) != 0U ? FEMU_RTDB_RULES_DENY_ALL : FEMU_RTDB_RULES_ALLOW_ALL;
+  options.arena_max_bytes = 64U * 1024U * 1024U;
+  femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+  FUZZ_REQUIRE(db != NULL);
+  static const femu_rtdb_header_t owner = {{(const uint8_t *)"Authorization", 13U}, {(const uint8_t *)"Bearer owner", 12U}};
+  femu_rtdb_response_t response;
+  FUZZ_REQUIRE(rtdb_rest_send(db, "PUT", femu_slice_from_cstr("/.json"), &owner, 1U,
+                              femu_slice_from_cstr(k_rtdb_rest_seed), &response) == 200U);
+  femu_rtdb_response_free(&response);
+  size_t before_len = 0U, after_len = 0U;
+  char *before = rtdb_rest_snapshot(db, &before_len);
+  /* The target is copied to the heap so that a read past its end is seen. */
+  uint8_t *target_copy = malloc(target.len + 1U);
+  FUZZ_REQUIRE(target_copy != NULL);
+  if (target.len > 0U) memcpy(target_copy, target.ptr, target.len);
+  unsigned status = rtdb_rest_send(db, method, femu_slice_from_bytes(target_copy, target.len), headers, header_count,
+                                   tail, &response);
+  bool known = false;
+  for (size_t i = 0U; i < sizeof(statuses) / sizeof(statuses[0]); i++) known = known || status == statuses[i];
+  FUZZ_REQUIRE(known);
+  FUZZ_REQUIRE(response.header_count <= FEMU_RTDB_RESPONSE_MAX_HEADERS);
+  FUZZ_REQUIRE(response.body.len == 0U || response.body.bytes != NULL);
+  const char *type = femu_rtdb_response_header(&response, "Content-Type");
+  if (type != NULL && strncmp(type, "application/javascript", 22U) == 0) {
+    FUZZ_REQUIRE(response.body.len > 5U && memcmp(response.body.bytes, "/**/ ", 5U) == 0);
+    const uint8_t *open = memchr(response.body.bytes, '(', response.body.len);
+    FUZZ_REQUIRE(open != NULL);
+    FUZZ_REQUIRE(femu_rtdb_callback_is_safe(response.body.bytes + 5, (size_t)(open - response.body.bytes) - 5U));
+  }
+  femu_rtdb_response_free(&response);
+  char *after = rtdb_rest_snapshot(db, &after_len);
+  if (status != 200U && status != 204U) {
+    FUZZ_REQUIRE(after_len == before_len && (before_len == 0U || memcmp(before, after, before_len) == 0));
+  }
+  free(before);
+  free(after);
+  free(target_copy);
+  femu_rtdb_db_destroy(db);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_UI_PATH)
 #include "femu_ui.h"
 #include "femu_ui_assets.h"
