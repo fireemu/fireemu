@@ -45,6 +45,8 @@ SERVICES_SRCS += native/services/femu_auth_config.c
 SERVICES_SRCS += native/services/femu_auth_import.c
 SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
+SERVICES_SRCS += native/services/femu_auth_project.c
+SERVICES_SRCS += native/services/femu_auth_default_idps.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
 SERVICES_SRCS += native/services/femu_fs_index.c
@@ -84,6 +86,8 @@ PUBSUB_SRCS += native/pubsub/femu_ps_clock.c
 PUBSUB_SRCS += native/pubsub/femu_ps_delivery.c
 PUBSUB_SRCS += native/pubsub/femu_ps_publish.c
 PUBSUB_SRCS += native/pubsub/femu_ps_delivery_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_dead_letter.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.

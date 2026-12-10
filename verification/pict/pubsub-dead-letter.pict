@@ -1,0 +1,14 @@
+# Pub/Sub PS-5: one poisoned message and one successor through a subscription with an optional dead-letter policy
+# (native/pubsub/femu_ps_dead_letter.c, femu_ps_delivery.c; reference: crates/fireemu-core-pubsub/src/state.rs:393-500,
+# 2425-2592, subscription.rs:902-1110). Ordering and Keys decide whether the successor waits behind the poisoned
+# message; Retry is the backoff between attempts; DeadLetter is who may forward (emulator: always; strict: the two
+# grants of the source project's service agent; ungranted: the policy has no effect; missing-topic: the transfer stays
+# pending); Failure is how each attempt fails; Budget is max_delivery_attempts. test_ps_5_pict (test/test_ps_5.inc) runs
+# each row: Budget failed attempts with the expected attempt numbers and backoffs, then the pull that forwards (or
+# delivers again), then the successor and the copy in the dead-letter topic.
+Ordering: ordered, unordered
+Retry: none, bounded, zero
+DeadLetter: none, emulator, strict-granted, strict-ungranted, missing-topic
+Failure: nack, expire
+Keys: unkeyed, one-key, two-keys
+Budget: 5, 6, 100

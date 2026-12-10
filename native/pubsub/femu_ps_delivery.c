@@ -58,6 +58,8 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_ps_dead_letter.h"
+
 /* --- Small helpers --- */
 
 static bool fail_oom(femu_ps_error_t *err) {
@@ -745,7 +747,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
     for (size_t i = state->first_unacked; i < state->count && !unkeyed_only; i++) {
       const entry_t *entry = &state->entries[i];
       unkeyed_only = entry->stored->message.ordering_key.len == 0U && entry_deliverable(entry, times) &&
-                     (!has_limit || entry->attempt < limit);
+                     !femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit);
     }
   }
 
@@ -764,7 +766,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
       continue;
     }
     /* A message that used its whole attempt budget is forwarded rather than delivered again. */
-    if (has_limit && entry->attempt >= limit) {
+    if (femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit)) {
       if (keyed) {
         bool emitted = key_set_has(&keys, key, KEY_EMITTED);
         key_set_add(&keys, key, KEY_BLOCKED);
@@ -900,6 +902,39 @@ bool femu_ps_sub_complete_forward(femu_ps_sub_state_t *state, femu_slice_t messa
     }
   }
   return false;
+}
+
+bool femu_ps_sub_forwarding_attempt(const femu_ps_sub_state_t *state, const femu_ps_stored_t *message,
+                                    uint32_t *attempt) {
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    const entry_t *entry = &state->entries[i];
+    if (entry->state == ST_FORWARD_PENDING && entry->stored == message) {
+      *attempt = entry->attempt;
+      return true;
+    }
+  }
+  return false;
+}
+
+void femu_ps_sub_resume_forward(femu_ps_sub_state_t *state, const femu_ps_stored_t *message, femu_ps_times_t times) {
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->state == ST_FORWARD_PENDING && entry->stored == message) {
+      entry->state = ST_AVAILABLE;
+      entry->stamp = femu_ps_stamp_now(times);
+    }
+  }
+}
+
+size_t femu_ps_sub_pending_forwards(const femu_ps_sub_state_t *state, femu_ps_stored_t **out, size_t max) {
+  if (!state->may_have_pending) return 0U;
+  size_t pending = 0U;
+  for (size_t i = state->first_unacked; i < state->count; i++) {
+    if (state->entries[i].state != ST_FORWARD_PENDING) continue;
+    if (pending < max) out[pending] = state->entries[i].stored;
+    pending++;
+  }
+  return pending;
 }
 
 void femu_ps_sub_convert_to_lease_clock(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,

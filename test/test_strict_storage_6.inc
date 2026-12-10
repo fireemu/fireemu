@@ -185,10 +185,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_lifecycle(void) {
 }
 
 /* A reset removes every tenant, and a restore brings back the tenants of the checkpoint under another session epoch
-   (a strict signing session retires its key instead): under strict a tenant's token of before either names nobody
-   afterwards, on Storage or on Firestore, even when the restore brought its tenant and its account back. The
-   emulator profile reads no epoch: after a reset the tenant is unknown and its token refused on Storage, and after
-   a restore the token of a tenant that is there again stands, as before. */
+   (a signing session retires its key instead, in either profile): under strict a tenant's token of before either
+   names nobody afterwards, on Storage or on Firestore, even when the restore brought its tenant and its account back.
+   A signing session's token of before no longer verifies in the emulator profile either. The emulator profile's
+   unsigned token reads no epoch: after a reset the tenant is unknown and its token refused on Storage, and after a
+   restore the token of a tenant that is there again stands, as before. */
 static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
   for (int cfg = 0; cfg < 8; cfg++) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
@@ -209,31 +210,34 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
 
     uint16_t st = s6_read(&x, "Firebase", before);
     const uint16_t refused = 401U;
-    if (!strict && restore) {
-      /* The tenant and its account are there again, and the emulator profile reads no epoch: its unsigned token is
-         a mock token, and its signing session keeps the key through a restore (`femu_auth_retire_session_key`
-         retires it under strict only; the reference refuses this token, see the ledger's handover). */
-      CHECK(st == 200U); /* With signing: becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
+    if (!strict && signing) {
+      /* The retired key's token does not verify; the emulator profile's Storage reads it as no user, so the rules
+         refuse it with 403 (the reference answers 401 here). */
+      CHECK(st == 403U && !w1_storage_has(&x, "eyJ"));
+      CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == 403U);
+    } else if (!strict && restore) {
+      /* The tenant and its account are there again, and the emulator profile's unsigned token is a mock token that
+         reads no epoch. */
+      CHECK(st == 200U);
     } else {
       if (st != refused) fprintf(stderr, "s6 reset/restore cfg %d: %u\n", cfg, st);
       CHECK(st == refused && !w1_storage_has(&x, "eyJ"));
       CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Bearer", before), "") == refused);
     }
-    /* The emulator profile's signing restore case: becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
-    CHECK(s6_doc(&x, before) == (strict ? 403U : !signing || restore ? 200U : 401U));
+    CHECK(s6_doc(&x, before) == (strict ? 403U : signing ? 401U : 200U));
 
     if (restore) {
       /* The restored tenant's account signs in again, and that token stands. */
       CHECK(sac_client(&x.e, "signInWithPassword", sat_password_body(&x.e, "a@example.com", a)) == 200U);
       const char *after = sa2_member(&x.e, "idToken");
-      CHECK((strcmp(after, before) != 0) == strict);
+      CHECK((strcmp(after, before) != 0) == (strict || signing));
       CHECK(s6_read(&x, "Firebase", after) == 200U && s6_doc(&x, after) == 200U);
     } else {
       /* A tenant made after the reset has another ID, and does not revive the token. */
       const char *fresh = w1_tenant(&x, "s6-tenant-a");
       CHECK(strcmp(fresh, a) != 0);
       (void)s6_tenant_account(&x, fresh, "a@example.com");
-      CHECK(s6_read(&x, "Firebase", before) == refused);
+      CHECK(s6_read(&x, "Firebase", before) == (!strict && signing ? 403U : refused));
     }
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
     w1_close(&x);
@@ -597,7 +601,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
   char line[256];
   char *cols[9];
   CHECK(fgets(line, sizeof(line), fp) != NULL);
-  size_t rows = 0U, admitted = 0U, gap_rows = 0U;
+  size_t rows = 0U, admitted = 0U, retired_rows = 0U;
   while (fgets(line, sizeof(line), fp) != NULL) {
     if (line[0] == '\n' || line[0] == '\0') continue;
     CHECK(split_tsv_cols(line, cols, 9U) == 7U);
@@ -646,12 +650,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
       else admit = epoch == 0 && !(tenant_scope && tenant_state == 3);
     }
     uint16_t want = admit ? 200U : storage ? 401U : strict ? 403U : 401U;
-    /* The emulator profile's signing session keeps its key through a reset and a restore. */
-    bool gap = !strict && signing && epoch != 0 && !admit &&
-               (storage ? !(tenant_scope && tenant_state != 1) && account == 0 : !(tenant_scope && tenant_state == 3));
-    if (gap) {
-      want = 200U; /* Becomes 401 once Auth retires the key in every profile (strict-auth-5b) */
-      gap_rows++;
+    /* The emulator profile's Storage reads a token whose key was retired as no user, and its rules refuse that with
+       403 (the reference answers 401). */
+    bool retired = !strict && signing && epoch != 0 && storage && !(tenant_scope && tenant_state != 1);
+    if (retired) {
+      want = 403U;
+      retired_rows++;
     }
     uint16_t got = storage ? s6_read(&x, "Firebase", token) : s6_doc(&x, token);
     if (got != want) {
@@ -659,12 +663,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
               cols[4], cols[5], cols[6], want, got);
     }
     CHECK(got == want);
-    if (storage && got == 401U) CHECK(w1_storage_has(&x, "invalid ID token: ") && !w1_storage_has(&x, "eyJ"));
+    if (storage && got == 401U) CHECK(w1_storage_has(&x, "invalid ID token: "));
+    if (storage && got != 200U) CHECK(!w1_storage_has(&x, "eyJ"));
     if (want == 200U) admitted++;
     w1_close(&x);
   }
   fclose(fp);
-  CHECK(rows == 35U && admitted == 15U && gap_rows == 2U);
+  CHECK(rows == 35U && admitted == 13U && retired_rows == 1U);
 }
 
 /* Writes `key` = `val` into the project's Auth store directly (what no route would write). */
