@@ -2327,8 +2327,8 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
   (void)femu_sbuf_puts(&pb, "{\"iss\":\"" FEMU_AUTH_LEGACY_TOKEN_ISSUER "\",\"aud\":");
   (void)femu_sbuf_put_json_str(&pb, project);
   char times[96];
-  int tn = snprintf(times, sizeof(times), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"user_id\":", iat,
-                    iat + FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS);
+  int tn = snprintf(times, sizeof(times), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"user_id\":", (int64_t)iat,
+                    (int64_t)(iat + FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS));
   (void)femu_sbuf_put(&pb, times, (size_t)tn);
   (void)femu_sbuf_put_json_str(&pb, u->uid);
   (void)femu_sbuf_puts(&pb, ",\"sign_in_provider\":");
