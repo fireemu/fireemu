@@ -7053,6 +7053,10 @@ static bool se_gcs_copy(se_ctx_t *c,
   if (c->strict && !rewrite && c->req->body.len == 0U && se_hdr(c, "content-type", &ct) && se_is_recorded_text_plain(ct)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("Parse Error"), "parseError");
   }
+  /* Under strict the source's `ifSource*` guards and the destination's `if*` guards are read before the source
+   * (reference `gcs_copy`: `precondition_named(.., "ifSource")`, `precondition`); the official emulator reads none. */
+  se_pre_t source_pre, dst_pre;
+  if (!se_preconditions(c, "ifSource", &source_pre) || !se_preconditions(c, "if", &dst_pre)) return true;
   if (c->strict && !se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
   /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
   if (!(has_source_gen ? se_load_generation(c, src_bucket, src_name, source_gen, &src, &found)
@@ -7060,6 +7064,8 @@ static bool se_gcs_copy(se_ctx_t *c,
     return se_oom(c);
   }
   if (!found) return se_gcs_no_such_object(c, src_bucket, src_name, false);
+  se_pre_outcome_t source_outcome = se_pre_check(&source_pre, &src);
+  if (source_outcome != SE_PRE_OK) return se_pre_refuse(c, source_outcome, false);
   src.time_deleted = femu_slice_from_cstr("");
   if (!se_names_ok(c, dst_bucket, &dst_name)) return true;
   const femu_json_val_t *doc = NULL;
@@ -7080,6 +7086,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   se_acl_request(c, &dst, "destinationPredefinedAcl", true, doc);
   femu_slice_t bytes;
   if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
+  if (!se_upload_guard(c, dst_bucket, dst.name, &dst_pre)) return true;
   if (!se_finish_new(c, &dst, bytes)) return se_oom(c);
   if (!se_put(c, &dst, SE_EV_FINALIZE, NULL)) return true;
   femu_slice_t json;

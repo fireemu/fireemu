@@ -39,7 +39,8 @@
   X(test_s7a_worker_project_resumable_audience) \
   X(test_s7a_boundary_bytes_multipart_is_refused) \
   X(test_s7a_media_answer_has_bytes_and_cors)   \
-  X(test_s7a_copy_into_another_session)
+  X(test_s7a_copy_into_another_session)         \
+  X(test_s7a_rewrite_source_precondition)
 
 static int g_s7a_strict;
 
@@ -1396,19 +1397,42 @@ static FEMU_TEST_NOINLINE void test_s7a_rewrite_preconditions_and_conditional_re
   }
 }
 
-/* GAP, not registered. `ifSourceGenerationMatch=999` on a rewrite of an existing source is 412 (storage.rs:5016-5023,
-   strict). This build never reads the `ifSource*` guards of a rewrite or a copy (`ifSource` appears nowhere in
-   native/services/femu_storage.c; `se_preconditions` at :6478 reads only the `if*` guards of the object itself), so the
-   rewrite is 200. */
-static FEMU_TEST_NOINLINE void test_s7a_gap_rewrite_source_precondition(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_rewrite_source_precondition(void) {
-  s2_env_t s;
-  s5_open(&s, true, SS_ALLOW_ALL);
-  S7A_STATUS(s7a_anonymous_media(&s, "open%2Fsrc"), 200U);
-  S7A_STATUS(s5_req(&s, "POST",
-                    "/b/" SS_BUCKET "/o/open%2Fsrc/rewriteTo/b/" SS_BUCKET "/o/open%2Fdst?ifSourceGenerationMatch=999",
-                    S5_NONE, ""), 412U);
-  s2_close(&s);
+/* Ports the source-precondition step of `rewrite_source_preconditions_and_conditional_reads` (storage.rs:5016-5023;
+   reference `gcs_copy`: `precondition_named(.., "ifSource")` checked against the source, `precondition` against the
+   destination). Under strict a copy or rewrite holds to the source's `ifSource*` guards (412 when a match fails, 304
+   when a not-match holds, 400 for a value that is no number) and the destination's `if*` guards; nothing is written
+   when one refuses. The emulator profile reads none of them, as the official emulator does. */
+static uint16_t s7a_copy_with(s2_env_t *s, const char *verb, const char *dst, const char *query) {
+  char target[256];
+  snprintf(target, sizeof(target), "/b/" SS_BUCKET "/o/open%%2Fsrc/%s/b/" SS_BUCKET "/o/%s?%s", verb, dst, query);
+  return s5_req(s, "POST", target, S5_NONE, "");
+}
+
+static FEMU_TEST_NOINLINE void test_s7a_rewrite_source_precondition(void) {
+  static const char *const k_verbs[] = {"rewriteTo", "copyTo"};
+  for (size_t v = 0U; v < 2U; v++) {
+    for (int strict = 1; strict >= 0; strict--) {
+      s2_env_t s;
+      s5_open(&s, strict != 0, SS_ALLOW_ALL);
+      const char *verb = k_verbs[v];
+      S7A_STATUS(s7a_anonymous_media(&s, "open%2Fsrc"), 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd1", "ifSourceGenerationMatch=999"), strict != 0 ? 412U : 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd2", "ifSourceMetagenerationMatch=2"), strict != 0 ? 412U : 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd3", "ifSourceMetagenerationNotMatch=1"), strict != 0 ? 304U : 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd4", "ifSourceGenerationMatch=abc"), strict != 0 ? 400U : 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd5", "ifSourceMetagenerationMatch=1"), 200U);
+      /* The destination's guards: `ifGenerationMatch=0` holds only while the destination is absent. */
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd5", "ifGenerationMatch=0"), strict != 0 ? 412U : 200U);
+      S7A_STATUS(s7a_copy_with(&s, verb, "open%2Fd6", "ifGenerationMatch=0"), 200U);
+      static const char *const k_refused[] = {"open%2Fd1", "open%2Fd2", "open%2Fd3", "open%2Fd4"};
+      for (size_t i = 0U; i < 4U; i++) {
+        char read[160];
+        snprintf(read, sizeof(read), "/storage/v1/b/" SS_BUCKET "/o/%s", k_refused[i]);
+        S7A_STATUS(s5_req(&s, "GET", read, S5_NONE, ""), strict != 0 ? 404U : 200U);
+      }
+      s2_close(&s);
+    }
+  }
 }
 
 /* A Storage environment for the Firestore-reading rules: Auth, Firestore and Storage of project `p1` with the Storage
