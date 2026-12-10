@@ -124,6 +124,10 @@ schedule_tlc_violation LegacyTokenLifecycle no_valid_since RevokedTokensRefused
 schedule_tlc TokenEpochAgreement "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TokenEpochAgreement epoch NoStricterThanRef
 schedule_tlc_violation TokenEpochAgreement loose NoLooserThanRef
+# strictのimportで1つのメールアドレスを複数のアカウントが持つときの索引（native/services/femu_auth.c の auth_email_owners）。持ち主の集合・作成順・lookupの持ち主・パスワードのサインイン先・EMAIL_EXISTSの判定が参照実装の2つの索引と一致する。それまでの持ち主を記録しない変種は持ち主を1人失い、いまの持ち主の鍵だけで判定する変種はEMAIL_EXISTSを返し損ねる。
+schedule_tlc EmailOwners "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation EmailOwners no_previous OwnersAgree
+schedule_tlc_violation EmailOwners active_only TakenAgrees
 # Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate

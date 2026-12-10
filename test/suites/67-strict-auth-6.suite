@@ -2,3 +2,4 @@
 test_strict_auth_6_probe_rows
 test_strict_auth_6_probe_pict
 test_strict_auth_6_refusals_kept
+test_strict_auth_6_shared_email

@@ -11,7 +11,8 @@
 #define FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
   X(test_strict_auth_6_probe_rows)        \
   X(test_strict_auth_6_probe_pict)        \
-  X(test_strict_auth_6_refusals_kept)
+  X(test_strict_auth_6_refusals_kept)     \
+  X(test_strict_auth_6_shared_email)
 
 /* `tok`'s claims with the first occurrence of `from` replaced by `to` (no replacement when `from` is NULL), signed
    again with the session key under the session's `kid`: what only a holder of the key could make. */
@@ -250,4 +251,127 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_refusals_kept(void) {
     CHECK(strcmp(gone.lookup, "USER_NOT_FOUND") == 0 && gone.storage == (!strict && !signing ? 200U : 401U) && !sa4_callable(&x.e, tok));
     w1_close(&x);
   }
+}
+
+/* --- An Address Several Accounts Hold (Strict Import) --- */
+
+static const char kA6Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
+static const char kA6Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
+static const char kA6Delete[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete";
+
+/* Imports one row into the project (`tenant` NULL) or tenant `tenant`: `uid` with `email`, a password when `password`. */
+static uint16_t a6_import(sac_env_t *e, const char *tenant, const char *uid, const char *email, const char *password) {
+  char body[512];
+  snprintf(body, sizeof(body), "{\"users\":[{\"localId\":\"%s\",\"email\":\"%s\"%s%s%s}]}", uid, email,
+           password != NULL ? ",\"rawPassword\":\"" : "", password != NULL ? password : "", password != NULL ? "\"" : "");
+  return sac_owner_post(e, tenant != NULL ? sat_path(e, kSa3Project, tenant, "accounts:batchCreate") : kSa3BatchCreate, body);
+}
+
+/* The uids an administrator's lookup of `email` reports, in the answer's order, as `"a,b,"` (empty: none). */
+static const char *a6_owners(sac_env_t *e, const char *tenant, const char *email) {
+  char body[256];
+  snprintf(body, sizeof(body), "{\"email\":[\"%s\"]}", email);
+  CHECK(sac_owner_post(e, tenant != NULL ? sat_path(e, kSa3Project, tenant, "accounts:lookup") : kSa3Lookup, body) == 200U);
+  char *out = (char *)femu_arena_alloc(&e->arena, e->c.body.len + 1U);
+  CHECK(out != NULL);
+  size_t n = 0U;
+  const char *text = sa2_cstr(&e->arena, e->c.body);
+  for (const char *p = strstr(text, "\"localId\":\""); p != NULL; p = strstr(p, "\"localId\":\"")) {
+    p += 11;
+    const char *end = strchr(p, '"');
+    CHECK(end != NULL);
+    memcpy(out + n, p, (size_t)(end - p));
+    n += (size_t)(end - p);
+    out[n++] = ',';
+  }
+  out[n] = '\0';
+  return out;
+}
+
+/* Signs in with `email` and `password`; the status, and in `*uid` the account reached (NULL when refused). */
+static uint16_t a6_password_sign_in(sac_env_t *e, const char *tenant, const char *email, const char *password, const char **uid) {
+  char body[384];
+  snprintf(body, sizeof(body), "{\"email\":\"%s\",\"password\":\"%s\",\"returnSecureToken\":true%s%s%s}", email, password,
+           tenant != NULL ? ",\"tenantId\":\"" : "", tenant != NULL ? tenant : "", tenant != NULL ? "\"" : "");
+  uint16_t st = sac_client(e, "signInWithPassword", body);
+  *uid = st == 200U ? sa2_member(e, "localId") : NULL;
+  return st;
+}
+
+/* Production's import takes an address another account holds (identity_toolkit.rs 12904 `allow_shared_email`);
+   every holder answers a lookup of the address in creation order (11134, store.rs 5282 `users_by_email`); a password
+   sign-in reaches the earliest holder with a password while the last one written holds the lookup (store.rs 5299);
+   creating an account or moving an account onto the address is still refused (store.rs 2009). Removing a holder
+   leaves the others in the lookup and ends password sign-in to the address (store.rs 2036-2051). Another tenant's
+   holder of the address is no holder here, and the emulator profile refuses the import with its own message. */
+static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *ta = sat_create(&e, kSa4Tenant);
+  const char *uid = NULL;
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"first\",\"email\":\"shared@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(a6_import(&e, NULL, "other", "other@example.com", "password789") == 200U && sac_body_is(&e, kSa3Imported));
+  /* Allowed: the import shares the address (case aside), and both hold it, earliest first. */
+  CHECK(a6_import(&e, NULL, "second", "Shared@Example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,second,") == 0);
+  CHECK(strcmp(a6_owners(&e, NULL, "SHARED@example.com"), "first,second,") == 0);
+  CHECK(a6_import(&e, NULL, "third", "shared@example.com", "password456") == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,second,third,") == 0);
+  /* An account named twice is reported once. */
+  CHECK(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"third\"],\"email\":[\"shared@example.com\"]}") == 200U);
+  CHECK(strstr(strstr(sa2_cstr(&e.arena, e.c.body), "\"localId\":\"third\"") + 1, "\"localId\":\"third\"") == NULL);
+  /* The password sign-in: the earliest holder with a password, whichever password is given. */
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 200U && strcmp(uid, "first") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password456", &uid) == 400U && uid == NULL);
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "wrong-password", &uid) == 400U && uid == NULL);
+  /* Denied: a new account or another account's move onto the address. */
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Accounts, "{\"localId\":\"fourth\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", "{\"email\":\"shared@example.com\",\"password\":\"password321\"}"), "EMAIL_EXISTS"));
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Update, "{\"localId\":\"other\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,second,third,") == 0);
+  /* Naming the address again is refused even to a holder while others hold it (`validate_email_update`, store.rs
+     3079-3081 asks `email_owned_by_other` over every holder); an update without it is not. */
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Update, "{\"localId\":\"first\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
+  CHECK(sac_owner_post(&e, kA6Update, "{\"localId\":\"first\",\"displayName\":\"kept\"}") == 200U);
+  /* Control characters and NUL in a shared row are refused as in any row; nothing joins the holders. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"ctl\",\"email\":\"shared\\u0000@example.com\"}]}") == 200U &&
+        sac_has(&e, "\"error\""));
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"ctl\",\"email\":\"shared@example.com\\u0001\"}]}") == 200U &&
+        sac_has(&e, "\"error\""));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,second,third,") == 0);
+  /* Another tenant: its own holder of the address is no holder of the project's, and the reverse. */
+  CHECK(a6_import(&e, ta, "in-tenant", "shared@example.com", "password123") == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(strcmp(a6_owners(&e, ta, "shared@example.com"), "in-tenant,") == 0);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,second,third,") == 0);
+  CHECK(a6_password_sign_in(&e, ta, "shared@example.com", "password123", &uid) == 200U && strcmp(uid, "in-tenant") == 0);
+  /* Removing a holder: the others still answer the lookup; the address's password sign-in ends. */
+  CHECK(sac_owner_post(&e, kA6Delete, "{\"localId\":\"second\"}") == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,third,") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 400U && uid == NULL);
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kA6Accounts, "{\"localId\":\"fifth\",\"email\":\"shared@example.com\"}"), "EMAIL_EXISTS"));
+  /* Moving a holder away: it no longer answers; the last one leaving frees the address. */
+  CHECK(sac_owner_post(&e, kA6Update, "{\"localId\":\"third\",\"email\":\"moved@example.com\"}") == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,") == 0);
+  CHECK(sac_owner_post(&e, kA6Delete, "{\"localId\":\"first\"}") == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "") == 0);
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"sixth\",\"email\":\"shared@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "sixth,") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 200U && strcmp(uid, "sixth") == 0);
+  /* A recreated uid elsewhere is no holder: an old record of `second` does not bring it back. */
+  CHECK(a6_import(&e, NULL, "second", "elsewhere@example.com", NULL) == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "sixth,") == 0);
+  /* Imported again onto the address, it is the newest holder, not where its old record put it. */
+  CHECK(sac_owner_post(&e, kA6Delete, "{\"localId\":\"second\"}") == 200U);
+  CHECK(a6_import(&e, NULL, "second", "shared@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "sixth,second,") == 0);
+  CHECK(a6_password_sign_in(&e, NULL, "shared@example.com", "password123", &uid) == 200U && strcmp(uid, "sixth") == 0);
+  sac_close(&e);
+
+  /* The emulator profile: the import is refused, and only the first holder answers. */
+  sat_open(&e, SAC_EMULATOR);
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"first\",\"email\":\"shared@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(a6_import(&e, NULL, "second", "shared@example.com", NULL) == 200U &&
+        sac_has(&e, "Auth Emulator does not support importing duplicate email"));
+  CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,") == 0);
+  sac_close(&e);
 }
