@@ -158,6 +158,8 @@ harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_namespace_ns 0 "" "--unw
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_namespace_host 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_escapes 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_callback 0 "" "--unwind 7"
+harness verification/cbmc/verify_rtdb_rules.c proof_rtdb_rules_decode_lossy 0 "" "--unwind 7"
+harness verification/cbmc/verify_rtdb_rules.c proof_rtdb_rules_unit_escape 0 "" "--unwind 7 --unwindset strlen.0:14,strcmp.0:14"
 # Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"

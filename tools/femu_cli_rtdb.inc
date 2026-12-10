@@ -39,6 +39,7 @@ static bool rtdb_json_script_answer(char *line) {
 }
 #include "femu_rtdb_script.h"
 #include "femu_rtdb_server_value.h"
+#include "femu_cli_rtdb_rules.inc"
 
 static bool rtdb_hex_arg(const char *hex, uint8_t *out, size_t cap, size_t *len) {
   return decode_hex(hex, strlen(hex), out, cap, len);
@@ -113,6 +114,10 @@ static int cmd_diff_rtdb(void) {
       femu_rtdb_script_line(&script, line + 1, &script_out);
       if (script_out.failed || script_out.text == NULL) return 2;
       printf("%s\n", script_out.text);
+      continue;
+    }
+    if (line[0] == '!') {
+      if (rtdb_rules_line(line + 1) != 0) return 2;
       continue;
     }
     if (line[0] == '&') {

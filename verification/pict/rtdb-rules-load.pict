@@ -1,0 +1,10 @@
+class: literal, name, member, method, unary, binary, chain, ternary, regex, string
+fault: none, syntax, unknown, type
+position: none, start, middle, end
+kind: read, write, validate
+place: root, named, wildcard, deep
+spelling: plain, escaped, multiline, comment
+other: none, second-error, index
+
+IF [fault] = "none" THEN [position] = "none";
+IF [fault] <> "none" THEN [position] <> "none";

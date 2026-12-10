@@ -1,0 +1,1 @@
+newData.isString() && newData.val().length < 10

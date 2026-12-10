@@ -1,0 +1,1 @@
+auth.uid.beginsWith('x') && auth.uid.contains('y')
