@@ -21,6 +21,7 @@
   X(test_strict_firestore_4_batch_write_texts) \
   X(test_strict_firestore_4_index_link_shapes) \
   X(test_strict_firestore_4_index_canonical_filters) \
+  X(test_strict_firestore_4_index_canonical_order) \
   X(test_strict_firestore_4_rules_query_in) \
   X(test_strict_firestore_4_rest_credentials_missing) \
   X(test_strict_firestore_4_rules_list_budget) \
@@ -2755,6 +2756,56 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_filters(v
   CHECK(!femu_fs_index_same_with_implied_name(sf4_index(&a, "qvec C n:asc,emb:vector3"), sf4_index(&a, "qvec C n:asc,emb:vector2")));
   femu_arena_destroy(&a);
 }
+
+/* Reference `query.rs` `canonical_filter_cmp`: disjuncts sort by kind, then path (by segments, so `a.c` comes before
+ * `b`), operator (in `FieldOp` declaration order: `==` before `<` before `<=`) and value, and `index.rs` lists the
+ * scans and the missing indexes in that order however the query is written. `Value` equality of arrays looks at every
+ * element and no further. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_order(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 65536U));
+  char out[2048], other[2048];
+  static const struct {
+    const char *query, *reversed, *scans;
+  } k_rows[] = {
+      {"tasks C|or(and(eq:a,eq:b),and(lt:a,eq:c))", "tasks C|or(and(lt:a,eq:c),and(eq:a,eq:b))",
+       " | index tasks C a:asc,b:asc,__name__:asc | index tasks C c:asc,a:asc,__name__:asc"},
+      {"tasks C|or(and(lt:a,eq:b),and(le:a,eq:c))", "tasks C|or(and(le:a,eq:c),and(lt:a,eq:b))",
+       " | index tasks C b:asc,a:asc,__name__:asc | index tasks C c:asc,a:asc,__name__:asc"},
+      {"tasks C|or(and(eq1:a,eq:b),and(eq2:a,eq:c))", "tasks C|or(and(eq2:a,eq:c),and(eq1:a,eq:b))",
+       " | index tasks C a:asc,b:asc,__name__:asc | index tasks C a:asc,c:asc,__name__:asc"},
+      {"tasks C|or(and(isnull:a,eq:b),and(eq:a,eq:c))", "tasks C|or(and(eq:a,eq:c),and(isnull:a,eq:b))",
+       " | index tasks C a:asc,c:asc,__name__:asc | index tasks C a:asc,b:asc,__name__:asc"},
+      {"tasks C|or(and(eq:b,gt:c),and(eq:a.c,gt:c))", "tasks C|or(and(eq:a.c,gt:c),and(eq:b,gt:c))",
+       " | index tasks C a.c:asc,c:asc,__name__:asc | index tasks C b:asc,c:asc,__name__:asc"},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    sf4_full(&a, "-", k_rows[i].query, FEMU_FS_INDEX_POLICY_EMULATOR, out, sizeof(out));
+    sf4_full(&a, "-", k_rows[i].reversed, FEMU_FS_INDEX_POLICY_EMULATOR, other, sizeof(other));
+    bool ok = strcmp(out, other) == 0 && strstr(out, k_rows[i].scans) != NULL;
+    if (!ok) fprintf(stderr, "canonical order %zu: [%s] reversed [%s] want scans [%s]\n", i, out, other, k_rows[i].scans);
+    CHECK(ok);
+  }
+  /* Arrays: the same elements are one disjunct, a different last element two; the element past the end is not read
+   * (both arrays are views of three-element buffers whose third elements differ). */
+  femu_value_t *buf = (femu_value_t *)femu_arena_alloc(&a, 9U * sizeof(femu_value_t));
+  CHECK(buf != NULL);
+  static const int64_t k_elems[9] = {1, 2, 8, 1, 2, 9, 1, 3, 9};
+  for (size_t i = 0U; i < 9U; i++) buf[i] = sf4_int(k_elems[i]);
+  femu_value_t x = sf4_val(FEMU_VAL_ARRAY), y = sf4_val(FEMU_VAL_ARRAY), z = sf4_val(FEMU_VAL_ARRAY);
+  x.u.array_val.items = &buf[0];
+  y.u.array_val.items = &buf[3];
+  z.u.array_val.items = &buf[6];
+  x.u.array_val.count = y.u.array_val.count = z.u.array_val.count = 2U;
+  CHECK(sf4_or_scans(&a, x, y) == 1U);
+  CHECK(sf4_or_scans(&a, x, z) == 2U);
+  CHECK(sf4_or_scans(&a, z, y) == 2U);
+  femu_value_t x1 = x;
+  x1.u.array_val.count = 1U;
+  CHECK(sf4_or_scans(&a, x, x1) == 2U);
+  femu_arena_destroy(&a);
+}
+
 
 /* --- Rules query proofs: an `in` filter --- */
 
