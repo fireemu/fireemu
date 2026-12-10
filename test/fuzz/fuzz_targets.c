@@ -636,22 +636,30 @@ static int fuzz_one(const uint8_t *data, size_t size) {
    答えが一致すること（どちらかが自前の上限で止まった場合は、製品が受理していないこと）を確かめる。
    第2実装については、既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えに
    なること、小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）も確かめる。 */
+#define RT12B_FUZZ_PRODUCT_STEPS 20000000U
+#define RT12B_FUZZ_SECOND_WORK (1ULL << 24)
 static int fuzz_one(const uint8_t *data, size_t size) {
   if (size == 0U) return 0;
   bool ci = (data[0] & 1U) != 0U;
   const uint8_t *pattern = data + 1;
   size_t len = size - 1U;
 
+  /* Lowered bounds on both sides keep one input under the fuzzer's 10 s timeout under ASan (at the full bounds,
+     the product takes seconds of native CPU on nested counts of wide classes and the second implementation more);
+     a lowered bound only turns an answer into its bound's refusal, which the comparison below allows. The full
+     bounds are measured by verification/rtdb-12b/measure_regex_bounds.py and asked by the differential oracle. */
+  femu_rtdb_rules_regex_debug_max_work(RT12B_FUZZ_PRODUCT_STEPS);
+  const femu_rtdb_regex_admission_limits_t bounds = {RT12B_FUZZ_SECOND_WORK, FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES};
   femu_rtdb_regex_admission_t full, again, small;
-  femu_rtdb_err_t err = femu_rtdb_regex_admission_check(pattern, len, ci, NULL, &full);
+  femu_rtdb_err_t err = femu_rtdb_regex_admission_check(pattern, len, ci, &bounds, &full);
   FUZZ_REQUIRE((err == FEMU_RTDB_OK) == (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM));
   FUZZ_REQUIRE(full.kind <= FEMU_RTDB_REGEX_UNCHECKED_OOM);
   FUZZ_REQUIRE(full.message == femu_rtdb_regex_admission_message(full.kind));
   FUZZ_REQUIRE((full.kind == FEMU_RTDB_REGEX_ADMITTED) == (full.message == NULL));
-  FUZZ_REQUIRE(full.work <= FEMU_RTDB_REGEX_DEFAULT_MAX_WORK);
+  FUZZ_REQUIRE(full.work <= RT12B_FUZZ_SECOND_WORK);
   FUZZ_REQUIRE(full.peak_bytes <= FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES);
 
-  (void)femu_rtdb_regex_admission_check(pattern, len, ci, NULL, &again);
+  (void)femu_rtdb_regex_admission_check(pattern, len, ci, &bounds, &again);
   if (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && again.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
     FUZZ_REQUIRE(again.kind == full.kind && again.work == full.work && again.peak_bytes == full.peak_bytes);
   }
