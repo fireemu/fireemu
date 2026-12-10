@@ -12,6 +12,7 @@ test_rtdb_12_depth_bounds
 test_rtdb_12_hostile_text
 test_rtdb_12_java_classes
 test_rtdb_12_regex_guard
+test_rtdb_12_regex_steps
 test_rtdb_12_descend
 test_rtdb_12_oom
 test_rtdb_12_pict

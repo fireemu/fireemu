@@ -96,6 +96,8 @@ static _Thread_local uint64_t t_load_work;
 
 void femu_rtdb_rules_regex_begin_load(void) { t_load_work = 0U; }
 
+uint64_t femu_rtdb_rules_regex_debug_load_work(void) { return t_load_work; }
+
 /* Test hook: the bound on the steps of one load (MAX_WORK unless a test lowers it). Read on the loader's thread, so
  * a test sets it before the load starts. */
 static uint64_t g_max_work = MAX_WORK;

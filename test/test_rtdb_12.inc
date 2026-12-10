@@ -22,6 +22,7 @@
   X(test_rtdb_12_hostile_text)               \
   X(test_rtdb_12_java_classes)               \
   X(test_rtdb_12_regex_guard)                \
+  X(test_rtdb_12_regex_steps)                \
   X(test_rtdb_12_descend)                    \
   X(test_rtdb_12_oom)                        \
   X(test_rtdb_12_pict)
@@ -925,6 +926,46 @@ static void test_rtdb_12_descend(void) {
   CHECK(femu_rtdb_rules_descend(root, (const uint8_t *)"\xEF\xBF\xBD", 3U, &wildcard) == NULL);
   femu_rtdb_rules_free(rules);
   femu_rtdb_rules_free(NULL);
+}
+
+/* --- The steps of the regex check: pinned, so a sort or a split that costs more (or less) is seen --- */
+
+/* The count is part of what the check promises: a file is refused at the same step on every platform (the check
+   uses its own sorts, not qsort, whose comparisons differ between macOS and glibc). The numbers were measured on
+   macOS and checked on Linux. */
+static void test_rtdb_12_regex_steps(void) {
+  static const struct {
+    const char *pattern;
+    bool ignore_case;
+    uint64_t steps;
+  } cases[] = {
+      {"^(a|b)*a(a|b){11}$", false, 934577U},
+      {"^[a-z]+@[a-z]+\\.(com|org|net)$", false, 1980U},
+      {"(ab|cd|ef)*g{3,7}", false, 6784U},
+      {"^[^aeiou]{2,9}[0-9]+$", true, 12183U},
+      {"^(foo|bar|baz|qux)+$", true, 7734U},
+      {".*abc.*", false, 2156U},
+      {"^(a?){40}a{40}$", false, 24781U},
+      {"[a-f0-9]{8}-[a-f0-9]{4}", false, 8679U},
+      {"^(x|xy|xyz|y|yz|z)*$", false, 1033U},
+      {"^[A-Za-z_][A-Za-z0-9_]{0,30}$", true, 9706U},
+      {"^[a-z]{4997}c", true, 887856U},
+      {"Mixed|CASE|wOrDs", true, 11090U},
+      {".{1,20}{5,40}", false, 4807594U},
+      {"a[ab]{6}", false, 49029U},
+      {"^(ab|a)(bc|c)?(d|cd)*$", false, 1914U},
+      {"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", true, 13994U},
+      {"^((a|b)(c|d)|e{2,4})+f$", false, 2736U},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CHECK(strcmp(rt12_admit(cases[i].pattern, cases[i].ignore_case), "") == 0);
+    uint64_t steps = femu_rtdb_rules_regex_debug_load_work();
+    if (steps != cases[i].steps) fprintf(stderr, "steps of %s: %llu\n", cases[i].pattern, (unsigned long long)steps);
+    CHECK(steps == cases[i].steps);
+  }
+  /* The literals of one load share the count. */
+  femu_rtdb_rules_regex_begin_load();
+  CHECK(femu_rtdb_rules_regex_debug_load_work() == 0U);
 }
 
 /* --- Memory: every allocation of a load may fail --- */
