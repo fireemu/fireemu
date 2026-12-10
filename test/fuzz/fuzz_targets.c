@@ -2211,6 +2211,99 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_RULES_EVAL)
+#include "femu_rtdb_json.h"
+#include "femu_rtdb_rules.h"
+#include "femu_rtdb_rules_eval.h"
+/* The decisions of Realtime Database rules (native/rtdb/femu_rtdb_rules_eval.c). The input: a byte of options (bit 0
+   an `auth` object, bit 1 the jar dialect, bits 2-3 the read kind), then an expression up to `\n`, a JSON value up to
+   `\n`, and a key. The expression E is loaded as the `.read` and `.write` of `/t/$k`, and `!(E)` as those of
+   `/n/$k`; the value is stored at both `/t` and `/n`. Invariants: nothing crashes; E and !(E) are never both
+   allowed (an error makes both false, never both true); the same decision twice is the same; no evaluation passes
+   the work bound. */
+static void fuzz_eval_escape(char *out, size_t *w, femu_slice_t text) {
+  for (size_t i = 0U; i < text.len; i++) {
+    uint8_t b = text.ptr[i];
+    if (b == '"' || b == '\\') {
+      out[(*w)++] = '\\';
+      out[(*w)++] = (char)b;
+    } else if (b < 0x20U) {
+      *w += (size_t)snprintf(out + *w, 7U, "\\u%04x", b);
+    } else {
+      out[(*w)++] = (char)b;
+    }
+  }
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  static const char k_auth[] = "{\"uid\":\"u1\",\"provider\":\"password\",\"token\":{\"sub\":\"u1\",\"admin\":true},\"n\":[1,\"a\"]}";
+  if (size < 1U || size > 4096U) return 0;
+  uint8_t flags = data[0];
+  femu_slice_t expr, rest, value, key;
+  fuzz_split(data + 1, size - 1U, (uint8_t)'\n', &expr, &rest);
+  fuzz_split(rest.ptr, rest.len, (uint8_t)'\n', &value, &key);
+  /* Four copies of the expression, each byte escaped to at most 6 bytes, and the fixed text around them. */
+  char *text = malloc(expr.len * 24U + 256U);
+  FUZZ_REQUIRE(text != NULL);
+  size_t w = 0U;
+  static const char *const k_parts[] = {"{\"rules\":{\"t\":{\"$k\":{\".read\":\"", "\",\".write\":\"",
+                                        "\"}},\"n\":{\"$k\":{\".read\":\"!(", ")\",\".write\":\"!(", ")\"}}}}"};
+  for (size_t p = 0U; p < 5U; p++) {
+    size_t part_len = strlen(k_parts[p]);
+    memcpy(text + w, k_parts[p], part_len);
+    w += part_len;
+    if (p < 4U) fuzz_eval_escape(text, &w, expr);
+  }
+  femu_rtdb_rules_t *rules = femu_rtdb_rules_load((const uint8_t *)text, w);
+  free(text);
+  if (rules == NULL) return 0;
+  if (!rules->ok) {
+    femu_rtdb_rules_free(rules);
+    return 0;
+  }
+  femu_arena_t arena;
+  FUZZ_REQUIRE(femu_arena_init(&arena, 4096U));
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_tree_t tree;
+  FUZZ_REQUIRE(femu_rtdb_tree_init(&tree, &limits));
+  femu_rtdb_json_read_t read;
+  femu_rtdb_sv_context_t context = {1700000000000LL};
+  femu_rtdb_path_t t, n;
+  FUZZ_REQUIRE(femu_rtdb_path_parse((const uint8_t *)"t", 1U, &limits, &t) == FEMU_RTDB_OK);
+  FUZZ_REQUIRE(femu_rtdb_path_parse((const uint8_t *)"n", 1U, &limits, &n) == FEMU_RTDB_OK);
+  if (femu_rtdb_json_read(value.ptr, value.len, NULL, &arena, &read) == FEMU_RTDB_JSON_READ_OK) {
+    (void)femu_rtdb_tree_set(&tree, &t, read.json, context, NULL);
+    (void)femu_rtdb_tree_set(&tree, &n, read.json, context, NULL);
+  }
+  femu_rtdb_path_t at_t, at_n;
+  if (femu_rtdb_path_child(&t, key.ptr, key.len, &at_t) != FEMU_RTDB_OK ||
+      femu_rtdb_path_child(&n, key.ptr, key.len, &at_n) != FEMU_RTDB_OK) {
+    FUZZ_REQUIRE(femu_rtdb_path_child(&t, (const uint8_t *)"k", 1U, &at_t) == FEMU_RTDB_OK);
+    FUZZ_REQUIRE(femu_rtdb_path_child(&n, (const uint8_t *)"k", 1U, &at_n) == FEMU_RTDB_OK);
+  }
+  const femu_rtdb_json_t *auth = NULL;
+  if (flags & 1U) {
+    FUZZ_REQUIRE(femu_rtdb_json_read((const uint8_t *)k_auth, sizeof(k_auth) - 1U, NULL, &arena, &read) ==
+                 FEMU_RTDB_JSON_READ_OK);
+    auth = read.json;
+  }
+  femu_rtdb_requester_t who = {auth, 1700000000000LL, (flags & 2U) != 0U};
+  femu_rtdb_read_kind_t kind = (femu_rtdb_read_kind_t)((flags >> 2) % 3U);
+  femu_rtdb_rules_debug_reset_work_high_water();
+  bool read_t = femu_rtdb_rules_can_read(rules, &tree, &at_t, NULL, kind, &who);
+  bool read_n = femu_rtdb_rules_can_read(rules, &tree, &at_n, NULL, kind, &who);
+  FUZZ_REQUIRE(!(read_t && read_n));
+  FUZZ_REQUIRE(femu_rtdb_rules_can_read(rules, &tree, &at_t, NULL, kind, &who) == read_t);
+  bool write_t = femu_rtdb_rules_can_write(rules, &tree, &tree, &at_t, 1U, &who);
+  bool write_n = femu_rtdb_rules_can_write(rules, &tree, &tree, &at_n, 1U, &who);
+  FUZZ_REQUIRE(!(write_t && write_n));
+  FUZZ_REQUIRE(femu_rtdb_rules_debug_work_high_water() <= FEMU_RTDB_RULES_MAX_WORK);
+  femu_rtdb_tree_destroy(&tree);
+  femu_arena_destroy(&arena);
+  femu_rtdb_rules_free(rules);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

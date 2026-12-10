@@ -30,7 +30,8 @@
   X(test_rtdb_13_rest_writes)                \
   X(test_rtdb_13_rest_namespaces)            \
   X(test_rtdb_13_rest_verified_auth)         \
-  X(test_rtdb_13_rest_oom)
+  X(test_rtdb_13_rest_oom)                    \
+  X(test_rtdb_13_pict_decisions)
 
 /* --- Helpers --- */
 
@@ -1461,4 +1462,154 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_oom(void) {
   CHECK(reached_end);
   CHECK(rt5_do(db, "GET", "/priv.json", RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
   rt5_end(db);
+}
+
+/* --- PICT: verification/pict/rtdb-rules-decisions.tsv (rule x op x who x depth x data x mode) --- */
+
+typedef struct {
+  const char *rule, *op, *who, *data, *mode;
+  int depth;
+} rt13_pict_row_t;
+
+static bool rt13_is(const char *a, const char *b) { return strcmp(a, b) == 0; }
+
+/* The rules of each `rule` value (`unloaded`: none). */
+static const char *rt13_pict_rules(const char *rule) {
+  if (rt13_is(rule, "upper_true")) {
+    return "{\"rules\":{\"r\":{\".read\":true,\".write\":true,\"a\":{\".read\":false,\".write\":false}}}}";
+  }
+  if (rt13_is(rule, "lower_only")) return "{\"rules\":{\"r\":{\"a\":{\".read\":true,\".write\":true}}}}";
+  if (rt13_is(rule, "auth_uid")) {
+    return "{\"rules\":{\"r\":{\".read\":\"auth != null && auth.uid == 'u1'\",\".write\":\"auth.uid == 'u1'\"}}}";
+  }
+  if (rt13_is(rule, "validate_number")) {
+    return "{\"rules\":{\"r\":{\".read\":true,\".write\":true,\"$k\":{\".validate\":\"newData.isNumber()\"}}}}";
+  }
+  if (rt13_is(rule, "query_order")) {
+    return "{\"rules\":{\"r\":{\".read\":\"query.orderByChild == 'h'\",\".write\":true,\".indexOn\":[\"h\"]}}}";
+  }
+  if (rt13_is(rule, "none")) return "{\"rules\":{\"other\":{\".read\":true}}}";
+  return NULL;
+}
+
+/* The oracle: what the request is answered, from the semantics of rules/mod.rs and access.rs written out for these
+   rules (independently of the evaluator). */
+static unsigned rt13_pict_expected(const rt13_pict_row_t *row) {
+  bool open = rt13_is(row->mode, "open");
+  bool bypass = rt13_is(row->who, "owner") || (rt13_is(row->who, "admin_other") && open);
+  bool u1 = rt13_is(row->who, "user_u1") || rt13_is(row->who, "owner_override_u1");
+  bool loaded = !rt13_is(row->rule, "unloaded");
+  const char *rule = row->rule, *op = row->op;
+  bool query = rt13_is(op, "GET_query");
+  bool check = rt13_is(op, "GET_shallow") || rt13_is(op, "PUT_cond");
+  bool read;
+  if (bypass) {
+    read = true;
+  } else if (!loaded) {
+    read = open;
+  } else if (rt13_is(rule, "upper_true") || rt13_is(rule, "validate_number")) {
+    read = true;
+  } else if (rt13_is(rule, "lower_only")) {
+    read = row->depth >= 2;
+  } else if (rt13_is(rule, "auth_uid")) {
+    read = u1;
+  } else if (rt13_is(rule, "query_order")) {
+    read = query && !check;
+  } else {
+    read = false;
+  }
+  if (rt13_is(op, "GET") || rt13_is(op, "GET_shallow") || query) {
+    if (!read) return 401U;
+    if (query) return loaded && rt13_is(rule, "query_order") && row->depth == 1 ? 200U : 400U;
+    return 200U;
+  }
+  bool post = rt13_is(op, "POST");
+  bool write;
+  if (bypass) {
+    write = true;
+  } else if (!loaded) {
+    write = open;
+  } else if (rt13_is(rule, "upper_true") || rt13_is(rule, "query_order")) {
+    write = true;
+  } else if (rt13_is(rule, "lower_only")) {
+    write = row->depth >= 2; /* a push below /r lands at /r/<id>, which no level names */
+  } else if (rt13_is(rule, "auth_uid")) {
+    write = u1;
+  } else if (rt13_is(rule, "validate_number")) {
+    /* `.validate` at /r/$k: the new /r/a must be a number wherever it exists. */
+    if (rt13_is(op, "DELETE")) {
+      write = true;
+    } else if (post) {
+      write = row->depth == 1;
+    } else {
+      write = row->depth <= 2;
+    }
+  } else {
+    write = false;
+  }
+  if (rt13_is(op, "PUT_cond")) return write && read ? 412U : 401U;
+  return write ? 200U : 401U;
+}
+
+static unsigned rt13_pict_run(const rt13_pict_row_t *row) {
+  femu_rtdb_db_t *db = rt5_db(false, rt13_is(row->mode, "locked"));
+  const char *rules = rt13_pict_rules(row->rule);
+  if (rules != NULL) CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, rules) == 200U);
+  const char *path = row->depth == 1 ? "/r" : row->depth == 2 ? "/r/a" : "/r/a/b";
+  char target[512];
+  if (!rt13_is(row->data, "absent")) {
+    snprintf(target, sizeof(target), "%s.json", path);
+    CHECK(rt5_do(db, "PUT", target, RT5_OWNER, rt13_is(row->data, "number") ? "5" : "\"s\"") == 200U);
+  }
+  const char *headers = NULL, *params = "";
+  if (rt13_is(row->who, "user_u1")) params = "auth=" RT5_JWT;
+  if (rt13_is(row->who, "user_u2")) params = "auth=" RT13_JWT_U2;
+  if (rt13_is(row->who, "owner")) headers = RT5_OWNER;
+  if (rt13_is(row->who, "admin_other")) headers = "Authorization: Bearer any";
+  if (rt13_is(row->who, "owner_override_null")) {
+    headers = RT5_OWNER;
+    params = "auth_variable_override=null";
+  }
+  if (rt13_is(row->who, "owner_override_u1")) {
+    headers = RT5_OWNER;
+    params = "auth_variable_override=%7B%22uid%22%3A%22u1%22%7D";
+  }
+  const char *extra = rt13_is(row->op, "GET_shallow") ? "shallow=true" : rt13_is(row->op, "GET_query") ? "orderBy=%22h%22" : "";
+  char cond_headers[256];
+  if (rt13_is(row->op, "PUT_cond")) {
+    snprintf(cond_headers, sizeof(cond_headers), "%s%sIf-Match: \"stale\"", headers != NULL ? headers : "",
+             headers != NULL ? "\n" : "");
+    headers = cond_headers;
+  }
+  snprintf(target, sizeof(target), "%s.json?%s%s%s", path, params, params[0] != '\0' && extra[0] != '\0' ? "&" : "", extra);
+  const char *method = rt13_is(row->op, "PUT_cond") ? "PUT" : strncmp(row->op, "GET", 3U) == 0 ? "GET" : row->op;
+  const char *body = rt13_is(method, "GET") || rt13_is(method, "DELETE") ? NULL : "1";
+  unsigned status = rt5_do(db, method, target, headers, body);
+  rt5_end(db);
+  return status;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_pict_decisions(void) {
+  FILE *fp = fopen("verification/pict/rtdb-rules-decisions.tsv", "r");
+  CHECK(fp != NULL);
+  char line[512];
+  char *cols[8];
+  size_t rows = 0U, failed = 0U;
+  CHECK(fgets(line, sizeof(line), fp) != NULL); /* the header */
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    if (line[0] == '\0') continue;
+    CHECK(rt5_split(line, cols, 8U) == 6U);
+    rt13_pict_row_t row = {cols[0], cols[1], cols[2], cols[4], cols[5], atoi(cols[3])};
+    unsigned want = rt13_pict_expected(&row), got = rt13_pict_run(&row);
+    if (want != got) {
+      fprintf(stderr, "rtdb-13 pict row %zu (%s %s %s %d %s %s): %u, expected %u\n", rows + 1U, row.rule, row.op, row.who,
+              row.depth, row.data, row.mode, got, want);
+      failed++;
+    }
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows == 62U);
+  CHECK(failed == 0U);
 }

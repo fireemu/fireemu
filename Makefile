@@ -214,6 +214,7 @@ FUZZ_TARGETS += ps_net
 FUZZ_TARGETS += rtdb_rest
 FUZZ_TARGETS += ui_path
 FUZZ_TARGETS += rtdb_rules
+FUZZ_TARGETS += rtdb_rules_eval
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

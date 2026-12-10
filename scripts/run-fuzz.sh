@@ -24,6 +24,7 @@ TARGETS="$TARGETS ps_net"
 TARGETS="$TARGETS rtdb_rest"
 TARGETS="$TARGETS ui_path"
 TARGETS="$TARGETS rtdb_rules"
+TARGETS="$TARGETS rtdb_rules_eval"
 CPPFLAGS=$(make -pn 2>/dev/null | sed -n 's/^CPPFLAGS = //p' | head -n 1)
 LIB_SRCS=$(make -pn 2>/dev/null | sed -n 's/^LIB_SRCS := //p' | head -n 1)
 SAN_FLAGS="-std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"

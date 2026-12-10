@@ -1,0 +1,9 @@
+# RTDB-13: the decisions of loaded Realtime Database rules through the REST API (test_rtdb_13_pict_decisions).
+# rule: which rules are loaded under /r (unloaded: none, the rules mode decides); op: the request; who: the
+# credential; depth: the target /r, /r/a or /r/a/b; data: what the target holds before; mode: the default access.
+rule: upper_true, lower_only, auth_uid, validate_number, query_order, none, unloaded
+op: GET, GET_shallow, GET_query, PUT, POST, DELETE, PUT_cond
+who: anonymous, user_u1, user_u2, owner, admin_other, owner_override_null, owner_override_u1
+depth: 1, 2, 3
+data: absent, number, string
+mode: open, locked

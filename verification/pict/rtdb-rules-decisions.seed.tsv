@@ -1,0 +1,17 @@
+rule	op	who	depth	data	mode
+upper_true	GET	anonymous	3	absent	open
+upper_true	PUT	anonymous	3	number	locked
+lower_only	GET	anonymous	1	number	open
+auth_uid	GET	user_u1	2	number	open
+auth_uid	GET	user_u2	2	number	open
+auth_uid	PUT	owner_override_u1	1	absent	locked
+auth_uid	GET	owner_override_null	1	number	open
+validate_number	PUT	user_u1	3	absent	open
+validate_number	POST	anonymous	2	absent	open
+validate_number	DELETE	anonymous	3	number	open
+query_order	GET_query	anonymous	2	number	open
+query_order	GET_shallow	anonymous	1	number	open
+none	GET	admin_other	1	number	locked
+none	PUT_cond	owner	2	number	open
+unloaded	GET	anonymous	1	absent	locked
+unloaded	PUT	anonymous	1	absent	open
