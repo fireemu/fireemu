@@ -75,6 +75,10 @@ PUBSUB_SRCS += native/pubsub/femu_ps_pb_diff.c
 PUBSUB_SRCS += native/pubsub/femu_ps_registry.c
 PUBSUB_SRCS += native/pubsub/femu_ps_pb_delivery.c
 PUBSUB_SRCS += native/pubsub/femu_ps_registry_diff.c
+PUBSUB_SRCS += native/pubsub/femu_ps_clock.c
+PUBSUB_SRCS += native/pubsub/femu_ps_delivery.c
+PUBSUB_SRCS += native/pubsub/femu_ps_publish.c
+PUBSUB_SRCS += native/pubsub/femu_ps_delivery_diff.c
 LIB_SRCS += $(PUBSUB_SRCS)
 
 # Realtime Database (native/rtdb), one file per line.
@@ -169,6 +173,7 @@ FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
 FUZZ_TARGETS += ps_registry
+FUZZ_TARGETS += ps_delivery
 FUZZ_TARGETS += rtdb_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
