@@ -6,7 +6,8 @@ Rulesファイル1つの読み込み（femu_cli diff-rtdb の ! 行、femu_rtdb_
     python3 -I verification/rtdb-12b/measure_regex_bounds.py build/femu_cli [--max-cpu 秒] [名前...]
 
 --max-cpuを付けると、CPU時間がそれを超えた読み込みがあれば終了コード1（既定は表を出すだけ）。
-2026-12-10の実測（Apple Silicon、18コア）: `.{1,1000}{5,570}$`が約6.0〜6.4秒・269MiB、`.{1,50}{5,570}$`が約5.7秒・386MiB。
+2026-12-10の実測（Apple Silicon、18コア）: 7ee36faでは`.{1,1000}{5,570}$`が約6.0〜6.4秒・269MiB、`.{1,50}{5,570}$`が約5.7秒・386MiB
+（ソートの比較が歩数に入っていなかった）。90d497cで`.{1,N}{5,570}$`族は1.46〜1.88秒・97MiB以下。
 """
 import argparse, re, subprocess, sys
 
