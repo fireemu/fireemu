@@ -1758,7 +1758,8 @@ static uint32_t mode_range(reader_t *r, uint16_t lo, uint16_t hi) {
   uint32_t result = ast_new(r, A_EMPTY, NO_NODE, NO_NODE);
   bool alphabetic = java_alphabetic(lo);
   uint32_t unit = lo;
-  while (result != NO_NODE) {
+  /* (A range written backwards has no unit, and the walk no part.) */
+  while (result != NO_NODE && lo <= hi) {
     uint32_t run = java_alphabetic_run_end((uint16_t)unit);
     uint32_t change = run + 1U;
     uint16_t end = run >= hi || change == hi ? hi : (uint16_t)run;

@@ -821,6 +821,11 @@ static void test_rtdb_12_regex_guard(void) {
   rt12_expect(rt12_read_rule("'x'.matches(/^[a-\\uffff]$/)"), "ok");
   rt12_expect(rt12_read_rule("'x'.matches(/^[a-\\uffff]$/i)"),
               "1:32: Could not check regular expression: case-insensitive range ends at U+FFFF\n");
+  /* A range written backwards holds no unit, with or without /i (the run walk of 4c73a47 walked it to U+FFFF and
+     answered with the bound: the reference loads these). */
+  rt12_expect(rt12_read_rule("'x'.matches(/^[\\ud7ff-\\u017f]$/i)"), "ok");
+  rt12_expect(rt12_read_rule("'x'.matches(/^[z-a]?b$/i)"), "ok");
+  CHECK(strcmp(rt12_admit("^[\\ud7ff-\\u017f]([a-`].\\ud7ff{3}){1957}$", true), "") == 0);
 
   /* This implementation's bounds (the strict side: the reference admits these, slowly): refused with a text that
      names the bound and not the pattern. */
