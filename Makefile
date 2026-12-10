@@ -93,6 +93,7 @@ PUBSUB_SRCS += native/pubsub/femu_ps_snapshot_diff.c
 PUBSUB_SRCS += native/pubsub/femu_ps_rest_json.c
 PUBSUB_SRCS += native/pubsub/femu_ps_service.c
 PUBSUB_SRCS += native/pubsub/femu_ps_rest.c
+PUBSUB_SRCS += native/pubsub/femu_ps_grpc.c
 PUBSUB_SRCS += native/pubsub/femu_ps_port.c
 LIB_SRCS += $(PUBSUB_SRCS)
 

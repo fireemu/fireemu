@@ -7,6 +7,7 @@
    tools/pubsub-rest-oracle/record.py on a frozen clock), replayed here byte for byte. */
 
 #include "femu_product_registry.h"
+#include "femu_ps_grpc.h"
 #include "femu_ps_port.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_rest_json.h"
@@ -14,6 +15,7 @@
 
 #define FEMU_TEST_SUITES_PS_7(X)  \
   X(test_ps_7_rest_oracle)        \
+  X(test_ps_7_grpc_oracle)        \
   X(test_ps_7_authenticate)       \
   X(test_ps_7_token_not_logged)   \
   X(test_ps_7_body_bounds)        \
@@ -160,6 +162,116 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
   if (failures != 0U) fprintf(stderr, "ps7 oracle: %zu of %zu cases differ\n", failures, total);
   CHECK(failures == 0U);
   CHECK(total == 372U);
+  femu_arena_destroy(&arena);
+  free(text);
+}
+
+static uint8_t ps7_hex_digit(uint8_t c) {
+  if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+  if (c >= 'a' && c <= 'f') return (uint8_t)(c - 'a' + 10);
+  CHECK(c >= 'A' && c <= 'F');
+  return (uint8_t)(c - 'A' + 10);
+}
+
+/* Hex text to bytes (malloc'ed; at least one byte so an empty message has a pointer). */
+static uint8_t *ps7_unhex(femu_slice_t text, size_t *len) {
+  CHECK(text.len % 2U == 0U);
+  uint8_t *out = (uint8_t *)malloc(text.len / 2U + 1U);
+  CHECK(out != NULL);
+  for (size_t i = 0U; i < text.len / 2U; i++) {
+    out[i] = (uint8_t)(ps7_hex_digit(text.ptr[2U * i]) << 4 | ps7_hex_digit(text.ptr[2U * i + 1U]));
+  }
+  *len = text.len / 2U;
+  return out;
+}
+
+/* The text a gRPC client shows after percent-decoding `grpc-message` in full: tonic writes `#` as `%23`, which
+ * grpc-js's `decodeURI` leaves in place, while strict's middleware restores it (lib.rs:4640) and femu's encoder never
+ * escapes it. Both decode to the same text, which is what is compared. */
+static size_t ps7_percent_decode(femu_slice_t text, char *out, size_t cap) {
+  size_t n = 0U;
+  for (size_t i = 0U; i < text.len; i++) {
+    CHECK(n + 1U < cap);
+    if (text.ptr[i] == '%' && i + 2U < text.len) {
+      out[n++] = (char)(ps7_hex_digit(text.ptr[i + 1U]) << 4 | ps7_hex_digit(text.ptr[i + 2U]));
+      i += 2U;
+    } else {
+      out[n++] = (char)text.ptr[i];
+    }
+  }
+  out[n] = '\0';
+  return n;
+}
+
+/* Every recorded gRPC set (tools/pubsub-grpc-oracle/record.mjs): a fresh service with the set's profile and token, the
+ * recorded request bytes in order, and the status, message and response bytes compared. */
+static FEMU_TEST_NOINLINE void test_ps_7_grpc_oracle(void) {
+  size_t len;
+  char *text = ps7_read_file("test/data/pubsub/grpc-oracle.json", &len);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16));
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, len), &arena, &root) == FEMU_JSON_OK);
+  CHECK(root.kind == FEMU_JSON_ARRAY && root.u.array_val.count == 5U);
+  size_t failures = 0U, total = 0U;
+  static char want_message[4096], got_message[4096];
+  for (size_t s = 0U; s < root.u.array_val.count; s++) {
+    const femu_json_val_t *set = &root.u.array_val.items[s];
+    femu_slice_t set_name = ps7_field(set, "set");
+    const femu_json_val_t *strict = femu_json_object_get(set, femu_slice_from_cstr("strict"));
+    const femu_json_val_t *token = femu_json_object_get(set, femu_slice_from_cstr("token"));
+    CHECK(strict != NULL && strict->kind == FEMU_JSON_BOOL && token != NULL);
+    char token_text[64] = {0};
+    if (token->kind == FEMU_JSON_STRING) {
+      CHECK(token->u.str_val.len < sizeof(token_text));
+      memcpy(token_text, token->u.str_val.ptr, token->u.str_val.len);
+    }
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict->u.bool_val, token->kind == FEMU_JSON_STRING ? token_text : NULL);
+    const femu_json_val_t *cases = femu_json_object_get(set, femu_slice_from_cstr("cases"));
+    CHECK(cases != NULL && cases->kind == FEMU_JSON_ARRAY);
+    for (size_t i = 0U; i < cases->u.array_val.count; i++) {
+      const femu_json_val_t *c = &cases->u.array_val.items[i];
+      const femu_json_val_t *auth = femu_json_object_get(c, femu_slice_from_cstr("authorization"));
+      CHECK(auth != NULL && auth->kind == FEMU_JSON_ARRAY && auth->u.array_val.count <= 4U);
+      femu_slice_t authorization[4];
+      for (size_t a = 0U; a < auth->u.array_val.count; a++) authorization[a] = auth->u.array_val.items[a].u.str_val;
+      size_t request_len;
+      uint8_t *request = ps7_unhex(ps7_field(c, "sent"), &request_len);
+      femu_ps_grpc_reply_t reply;
+      femu_ps_grpc_reply_init(&reply);
+      bool handled = femu_ps_grpc_unary(&svc, ps7_field(c, "path"), authorization, auth->u.array_val.count, false,
+                                        femu_slice_from_bytes(request, request_len), ps7_reading(), &reply);
+      free(request);
+      const femu_json_val_t *code = femu_json_object_get(c, femu_slice_from_cstr("code"));
+      CHECK(code != NULL && code->kind == FEMU_JSON_INT64);
+      const femu_json_val_t *response = femu_json_object_get(c, femu_slice_from_cstr("response"));
+      CHECK(response != NULL);
+      size_t want_len = 0U;
+      uint8_t *want = response->kind == FEMU_JSON_STRING ? ps7_unhex(response->u.str_val, &want_len) : NULL;
+      ps7_percent_decode(ps7_field(c, "details"), want_message, sizeof(want_message));
+      femu_slice_t got_text = femu_slice_from_bytes((const uint8_t *)reply.message.ptr, reply.message.len);
+      ps7_percent_decode(got_text, got_message, sizeof(got_message));
+      total++;
+      bool same = handled && code->u.int64_val == (int64_t)reply.status && strcmp(want_message, got_message) == 0 &&
+                  (want == NULL ? reply.status != 0U
+                                : reply.status == 0U && reply.response.len == want_len &&
+                                      (want_len == 0U || memcmp(reply.response.ptr, want, want_len) == 0));
+      if (!same) {
+        failures++;
+        femu_slice_t name = ps7_field(c, "name");
+        fprintf(stderr, "ps7 grpc %.*s/%.*s: want %ld %s, got %u %s (%zu response bytes, want %zu)\n",
+                (int)set_name.len, (const char *)set_name.ptr, (int)name.len, (const char *)name.ptr,
+                (long)code->u.int64_val, want_message, reply.status, got_message, reply.response.len, want_len);
+      }
+      free(want);
+      femu_ps_grpc_reply_free(&reply);
+    }
+    femu_ps_service_destroy(&svc);
+  }
+  if (failures != 0U) fprintf(stderr, "ps7 grpc oracle: %zu of %zu cases differ\n", failures, total);
+  CHECK(failures == 0U);
+  CHECK(total == 303U);
   femu_arena_destroy(&arena);
   free(text);
 }
