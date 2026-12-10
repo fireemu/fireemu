@@ -234,7 +234,8 @@ static bool handle(FILE *out, char **f, size_t nf) {
     }
   } else {
     understood = femu_ps_pb_diff_handle(out, f, nf) || femu_ps_registry_diff_handle(out, f, nf) ||
-                 femu_ps_delivery_diff_handle(out, f, nf) || femu_ps_dead_letter_diff_handle(out, f, nf);
+                 femu_ps_delivery_diff_handle(out, f, nf) || femu_ps_dead_letter_diff_handle(out, f, nf) ||
+                 femu_ps_snapshot_diff_handle(out, f, nf);
   }
   for (size_t i = 0U; i < nstore; i++) free(store[i].ptr);
   femu_ps_error_reset(&err);

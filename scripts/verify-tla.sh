@@ -152,5 +152,12 @@ schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
 schedule_tlc_violation PubsubDeadLetter no_hold HoldWhileReserved
 schedule_tlc_violation PubsubDeadLetter no_recheck ForwardedAuthorized
 schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
+# Pub/Subのスナップショットとシーク（native/pubsub/femu_ps_snapshot.c、femu_ps_delivery.c、femu_ps_publish.c）: 保持バイトの勘定と上限、準備と確定の間のスナップショット作成、シーク前のack IDと転送の無効化。約330万状態。
+schedule_tlc PubsubSeek "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubSeek seek_keeps_leases NoStaleEffect
+schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted
+schedule_tlc_violation PubsubSeek commit_ignores_snapshots CapturesLater
+schedule_tlc_violation PubsubSeek commit_by_id NoStaleEffect
+schedule_tlc_violation PubsubSeek release_shared_always RetainedExact
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
