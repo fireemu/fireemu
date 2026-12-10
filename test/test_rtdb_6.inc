@@ -30,7 +30,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_reference_trace(void) {
   }
   CHECK(stats.mismatched == 0U);
   CHECK(stats.deferred_patch == 0U);
-  CHECK(stats.compared >= 9729U + 148U);
+  CHECK(stats.compared == 11829U && stats.sequences_cut == 37U); /* was 9729 compared and 185 cut before RTDB-6 */
 }
 
 /* Every PATCH case of rest-patch.trace, in the emulator, strict and locked profiles, and every PICT row: all compared,
@@ -112,7 +112,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_write_order(void) {
     hashed += count > 4U ? 1U : 0U;
   }
   fclose(fp);
-  CHECK(rows == 445U && hashed >= 200U && nested >= 100U);
+  CHECK(rows == 405U && hashed >= 200U && nested >= 100U);
 
   /* An empty write is an empty node; a repeated path keeps the first entry in map order, and a path below another's
      end is still listed below it (the reference's tree refuses such a write, but the gathering does not). */
@@ -195,28 +195,30 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_atomicity(void) {
 static FEMU_TEST_NOINLINE void test_rtdb_6_access(void) {
   static const struct {
     bool strict, locked;
+    /* refused with the credential, before the body is read (a strict profile's credential that names no one) */
+    bool early;
     const char *target, *headers;
     unsigned status;
     const char *message;
   } k_rows[] = {
-      {false, false, "/.json", NULL, 200U, NULL},
-      {false, false, "/.json?auth=opaque", NULL, 200U, NULL},
-      {false, false, "/.json", "Authorization: Bearer anything", 200U, NULL},
-      {false, true, "/.json", RT5_OWNER, 200U, NULL},
-      {false, true, "/.json?access_token=owner", NULL, 200U, NULL},
-      {false, true, "/.json", NULL, 401U, "Permission denied"},
-      {false, true, "/.json", "Authorization: Bearer anything", 401U, "Permission denied"},
-      {false, true, "/.json?auth=" RT5_JWT, NULL, 401U, "Permission denied"},
-      {false, true, "/.json?auth_variable_override=%7B%22uid%22%3A%22u%22%7D", RT5_OWNER, 401U, "Permission denied"},
-      {true, false, "/.json", RT5_OWNER, 200U, NULL},
-      {true, false, "/.json", NULL, 200U, NULL},
-      {true, false, "/.json", "Authorization: Bearer anything", 401U, "Permission denied"},
-      {true, false, "/.json?access_token=x", NULL, 401U, "Permission denied"},
-      {true, false, "/.json?auth=opaque", NULL, 401U, "Permission denied"},
-      {true, false, "/.json?auth=" RT5_JWT_NO_SUB, NULL, 401U, "Permission denied"},
-      {true, true, "/.json", RT5_OWNER, 200U, NULL},
-      {true, true, "/.json", NULL, 401U, "Permission denied"},
-      {true, true, "/.json?auth=" RT5_JWT, NULL, 401U, "Permission denied"},
+      {false, false, false, "/.json", NULL, 200U, NULL},
+      {false, false, false, "/.json?auth=opaque", NULL, 200U, NULL},
+      {false, false, false, "/.json", "Authorization: Bearer anything", 200U, NULL},
+      {false, true, false, "/.json", RT5_OWNER, 200U, NULL},
+      {false, true, false, "/.json?access_token=owner", NULL, 200U, NULL},
+      {false, true, false, "/.json", NULL, 401U, "Permission denied"},
+      {false, true, false, "/.json", "Authorization: Bearer anything", 401U, "Permission denied"},
+      {false, true, false, "/.json?auth=" RT5_JWT, NULL, 401U, "Permission denied"},
+      {false, true, false, "/.json?auth_variable_override=%7B%22uid%22%3A%22u%22%7D", RT5_OWNER, 401U, "Permission denied"},
+      {true, false, false, "/.json", RT5_OWNER, 200U, NULL},
+      {true, false, false, "/.json", NULL, 200U, NULL},
+      {true, false, true, "/.json", "Authorization: Bearer anything", 401U, "Permission denied"},
+      {true, false, true, "/.json?access_token=x", NULL, 401U, "Permission denied"},
+      {true, false, true, "/.json?auth=opaque", NULL, 401U, "Permission denied"},
+      {true, false, true, "/.json?auth=" RT5_JWT_NO_SUB, NULL, 401U, "Permission denied"},
+      {true, true, false, "/.json", RT5_OWNER, 200U, NULL},
+      {true, true, false, "/.json", NULL, 401U, "Permission denied"},
+      {true, true, false, "/.json?auth=" RT5_JWT, NULL, 401U, "Permission denied"}, /* a user: judged by the access */
   };
   for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
     femu_rtdb_db_t *db = rt5_db(k_rows[i].strict, k_rows[i].locked);
@@ -232,11 +234,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_access(void) {
       CHECK(status == k_rows[i].status && rt5_body_is("{\"a\":{\"x\":9},\"new\":{\"deep\":1}}"));
       CHECK(rt5_do(db, "GET", "/new/deep.json", RT5_OWNER, NULL) == 200U && rt5_body_is("1"));
     }
-    /* A refused body is refused before the credentials are judged; a refused credential before the paths are joined. */
-    CHECK(rt5_refused(rt5_do(db, "PATCH", k_rows[i].target, k_rows[i].headers, "{\"$\":1}"), 400U, RT6_PATCH_ERROR));
+    /* A refused body is refused before the default access is judged (a strict credential that names no one is refused
+       first, with the request); a refused access before the paths are joined. */
+    unsigned bad_status = rt5_do(db, "PATCH", k_rows[i].target, k_rows[i].headers, "{\"$\":1}");
+    CHECK(k_rows[i].early ? rt5_refused(bad_status, 401U, "Permission denied") : rt5_refused(bad_status, 400U, RT6_PATCH_ERROR));
+    char below[256];
+    snprintf(below, sizeof(below), "/a/x/.priority%s", k_rows[i].target + 1);
+    unsigned below_status = rt5_do(db, "PATCH", below, k_rows[i].headers, "{\"y\":1}");
     if (k_rows[i].message != NULL) {
-      CHECK(rt5_refused(rt5_do(db, "PATCH", "/a/x/.priority.json", k_rows[i].headers, "{\"y\":1}"), k_rows[i].status,
-                        k_rows[i].message));
+      CHECK(rt5_refused(below_status, k_rows[i].status, k_rows[i].message));
+    } else {
+      CHECK(rt5_refused(below_status, 400U, RT6_PATCH_ERROR));
     }
     rt5_end(db);
   }
@@ -256,16 +264,16 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_namespaces(void) {
   CHECK(rt5_do(db, "GET", "/.json?ns=one", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"k\":{\"x\":1,\"y\":2},\"n\":6}"));
   /* Keys that would leave the base or name another database are refused or stay keys of this one. */
   static const char *const k_refused[] = {
-      "{\"../two/n\":1}", "{\"k/../../n\":1}", "{\"%2E%2E/n\":1}", "{\".\":1}", "{\"..\":1}", "{\".info/x\":1}",
+      "{\"../two/n\":1}", "{\"k/../../n\":1}", "{\".\":1}", "{\"..\":1}", "{\".info/x\":1}",
       "{\"/\":1}", "{\"\":1}", "{\"k/.priority/x\":1}",
   };
   for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
     CHECK(rt5_refused(rt5_do(db, "PATCH", "/k.json?ns=one", RT5_OWNER, k_refused[i]), 400U, RT6_PATCH_ERROR));
   }
-  CHECK(rt5_do(db, "PATCH", "/k.json?ns=one", RT5_OWNER, "{\"z?ns=two\":1,\"w&ns=two\":2}") == 200U);
+  CHECK(rt5_do(db, "PATCH", "/k.json?ns=one", RT5_OWNER, "{\"z?ns=two\":1,\"w&ns=two\":2,\"%2E%2E\":3}") == 200U);
   CHECK(rt5_do(db, "GET", "/.json?ns=two", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"m\":1,\"n\":100}"));
   CHECK(rt5_do(db, "GET", "/k.json?ns=one", RT5_OWNER, NULL) == 200U);
-  CHECK(rt5_body_is("{\"w&ns=two\":2,\"x\":1,\"y\":2,\"z?ns=two\":1}"));
+  CHECK(rt5_body_is("{\"%2E%2E\":3,\"w&ns=two\":2,\"x\":1,\"y\":2,\"z?ns=two\":1}"));
   /* A bad namespace name is refused before the body is read. */
   CHECK(rt5_refused(rt5_do(db, "PATCH", "/.json?ns=Two!", RT5_OWNER, "{\"m\":2}"), 403U, "Invalid Firebase database name"));
   rt5_end(db);
@@ -338,7 +346,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_input_limits(void) {
   memcpy(text + 7U + big, "\"}", 3U);
   CHECK(rt5_refused(rt5_send(db, false, "PATCH", "/.json", 6U, RT5_OWNER, text, big + 9U), 400U, RT6_PATCH_ERROR));
   free(text);
-  CHECK(rt5_do(db, "GET", "/s.json?shallow=true", RT5_OWNER, NULL) == 200U && rt5_body_is("true"));
+  CHECK(rt5_do(db, "GET", "/s.json", RT5_OWNER, NULL) == 200U && g_rt5_resp.body.len == big + 2U);
+  CHECK(g_rt5_resp.body.bytes[1] == (uint8_t)'x'); /* the refused one left the accepted one */
   rt5_end(db);
 
   /* Many entries: the request's memory bounds an update; the largest that fits is written whole, one entry more is
@@ -362,7 +371,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_input_limits(void) {
     snprintf(state, sizeof(state), "%zu", g_rt5_resp.body.len);
     unsigned status = rt5_send(db, false, "PATCH", "/m.json?print=silent", 20U, NULL, many, len);
     if (status == 413U) {
-      CHECK(rt5_refused(status, 413U, "Request body too large."));
+      CHECK(rt5_body_is("Request body too large.")); /* in plain text */
       CHECK(rt5_do(db, "GET", "/.json?shallow=true", NULL, NULL) == 200U);
       CHECK(g_rt5_resp.body.len == (size_t)strtoul(state, NULL, 10));
       break;
@@ -402,7 +411,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_out_of_memory(void) {
       "{\"a/x\":{\".sv\":{\"increment\":1}},\"b\":null,\"k1\":1,\"k2\":2,\"k3\":{\"y\":[1,2]},\"a/.priority\":9}";
   static const char k_old[] = "{\"a\":{\".priority\":2.0,\"x\":3,\"y\":\"two\"},\"b\":{\"x\":1},\"d\":5}";
   static const char k_new[] =
-      "{\"a\":{\".priority\":9.0,\"x\":4,\"y\":\"two\"},\"d\":5,\"k1\":1,\"k2\":2,\"k3\":{\"y\":[1,2]}}";
+      "{\"a\":{\".priority\":9,\"x\":4,\"y\":\"two\"},\"d\":5,\"k1\":1,\"k2\":2,\"k3\":{\"y\":[1,2]}}";
   for (int which = 0; which < 2; which++) {
     size_t steps = 0U;
     for (size_t fail = 0U; fail == 0U || fail <= steps + 1U; fail++) {
@@ -417,7 +426,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_out_of_memory(void) {
       femu_rtdb_tree_debug_fail_at(0U);
       if (fail == 0U) {
         steps = used;
-        CHECK(status == 200U && rt5_body_is("{\"a\":{\"x\":4,\".priority\":9},\"b\":null,\"k1\":1,\"k2\":2,\"k3\":{\"y\":[1,2]}}"));
+        CHECK(status == 200U && rt5_body_is("{\"k2\":2,\"a\":{\"x\":4,\".priority\":9},\"b\":null,\"k1\":1,\"k3\":{\"y\":[1,2]}}"));
       } else {
         CHECK(status == 200U || status == 413U || status == 500U);
       }

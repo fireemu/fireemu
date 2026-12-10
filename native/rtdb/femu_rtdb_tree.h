@@ -165,6 +165,14 @@ femu_rtdb_err_t femu_rtdb_tree_update(femu_rtdb_tree_t *tree, const femu_rtdb_pa
                                       const femu_rtdb_update_entry_t *entries, size_t count,
                                       femu_rtdb_sv_context_t context);
 
+/* femu_rtdb_tree_update for entries whose paths are already joined to the base and parsed (`paths[i]` holds
+ * `values[i]`): the paths are checked to be disjoint, every entry is checked and resolved against the tree before the
+ * update, the values are applied and then the priorities. Nothing is written on any error. The caller owns the
+ * memory of the paths, so a request's memory bound covers them. */
+femu_rtdb_err_t femu_rtdb_tree_update_parsed(femu_rtdb_tree_t *tree, const femu_rtdb_path_t *const *paths,
+                                             const femu_rtdb_json_t *const *values, size_t count,
+                                             femu_rtdb_sv_context_t context);
+
 /* `Tree::replace_root` with the root of `root` (an import): a value equal to what is stored leaves the stored form in
  * place. `root` is left untouched. */
 femu_rtdb_err_t femu_rtdb_tree_replace_root(femu_rtdb_tree_t *tree, const femu_rtdb_tree_t *root);

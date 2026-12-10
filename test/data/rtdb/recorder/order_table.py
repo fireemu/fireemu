@@ -4,7 +4,7 @@
 usage: order_table.py <reference checkout> <out.tsv>
 
 Sources (crates/fireemu-adapter-database/tests/fixtures): multi-path-order-official-emulator-4.11.2.json (`flat`,
-`writes`, `nested`, `production5`), multi-path-order-cases-official-emulator-4.11.2.json (`nested`, `flatIntegers`) and
+`writes`, `production5`), multi-path-order-cases-official-emulator-4.11.2.json (`nested`, `flatIntegers`) and
 scala-map-order-scala-2.12.12.json (`sets`), plus the rows of scala_map.rs's own tests. Each row is
 `count<TAB>key...<TAB>written...`: the keys as sent and the paths in the order they are written (keys split at `/`,
 empty segments dropped, joined by `/`), as scala_map.rs `write_order` gives them. Bytes below 0x20, 0x7f and above,
@@ -33,7 +33,7 @@ def main():
     first = json.load(open(os.path.join(fixtures, 'multi-path-order-official-emulator-4.11.2.json')))
     for section in ('flat', 'writes'):
         rows += [(case['keys'], case['order']) for case in first[section]]
-    rows += [(case['registered'], case['order']) for case in first['nested']]
+    # `nested` there is the fire order of onDisconnect registrations (on_disconnect.rs `fired`), not a write's.
     rows.append((first['production5']['registered'], first['production5']['order']))
     cases = json.load(open(os.path.join(fixtures, 'multi-path-order-cases-official-emulator-4.11.2.json')))
     rows += [(case['keys'], case['order']) for case in cases['nested'] + cases['flatIntegers']]
