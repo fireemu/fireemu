@@ -1028,13 +1028,39 @@ static void test_rtdb_12_lexical_edges(void) {
   rt12_expect_error("{\"rules\":{\".read\":\"true\\n&&\\n\"}}", "1:22: Unexpected end of expression");
   rt12_expect_error("{\"rules\":{\".read\":\"(true\"}}", "1:25: missing ) in parenthetical");
   rt12_expect_error("{\"rules\":{\".read\":\"x\\ny\"}}", "1:23: Rule expressions may not contain multiple expressions.");
+  /* Flags after a regular expression: letters other than i are refused as flags; the characters beside the letter
+     ranges end the literal. Keys: `\u` escapes at the edges of both surrogate halves (checked against the reference
+     as above). */
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/a)\"}}", "1:41: invalid flag after regular expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/z)\"}}", "1:41: invalid flag after regular expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/A)\"}}", "1:41: invalid flag after regular expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/Z)\"}}", "1:41: invalid flag after regular expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/`)\"}}", "1:41: illegal character");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/{)\"}}", "1:41: missing ) after argument list");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/@)\"}}", "1:41: missing ) after argument list");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/[)\"}}", "1:42: syntax error");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/a/i)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/a/i)}");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/ia)\"}}", "1:42: invalid flag after regular expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a/b)\"}}", "1:41: invalid flag after regular expression");
+  rt12_expect_dump("{\"rules\":{\"\\ud7ff\\udc00\":{\".read\":true}}}", "{!\"\\xED\\x9F\\xBF\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\udc00\":{\".read\":true}}}", "{\"\\xF0\\x90\\x80\\x80\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udbff\\udc00\":{\".read\":true}}}", "{\"\\xF4\\x8F\\xB0\\x80\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udc00\\udc00\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\udbff\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\udfff\":{\".read\":true}}}", "{\"\\xF0\\x90\\x8F\\xBF\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\\ue000\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\xEE\\x80\\x80\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud800\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ud7ff\":{\".read\":true}}}", "{\"\\xED\\x9F\\xBF\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\udfff\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"\\ue000\":{\".read\":true}}}", "{\"\\xEE\\x80\\x80\":{.read=true}}");
+  rt12_expect_dump("{\"rules\":{\"x\\ud800\":{\".read\":true}}}", "{!\"x\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
 }
 
 /* --- The steps of the regex check: pinned, so a sort or a split that costs more (or less) is seen --- */
 
 /* The count is part of what the check promises: a file is refused at the same step on every platform (the check
    uses its own sorts, not qsort, whose comparisons differ between macOS and glibc). The numbers were measured on
-   macOS and checked on Linux. */
+   macOS; the first seventeen were checked on Linux too. */
 static void test_rtdb_12_regex_steps(void) {
   static const struct {
     const char *pattern;
@@ -1058,6 +1084,21 @@ static void test_rtdb_12_regex_steps(void) {
       {"^(ab|a)(bc|c)?(d|cd)*$", false, 1914U},
       {"[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}", true, 13994U},
       {"^((a|b)(c|d)|e{2,4})+f$", false, 2736U},
+      /* Case-insensitive ranges across the edges of the letter runs (one step per run). */
+      {"[0-z]{3}", true, 2475U},
+      {"[@-`]x", true, 2228U},
+      {"[Z-a]y", true, 2066U},
+      {"[a-b]", true, 1354U},
+      {"[A-Z0-9_]+", true, 2260U},
+      {"^[\\u00b5-\\u00c0]+$", true, 1422U},
+      {"^[\\u00aa-\\u00ba]{2}$", true, 1017U},
+      {"^[\\u0100-\\u02ff]$", true, 1171U},
+      {"^[\\u0370-\\u03ff]+$", true, 1388U},
+      {"^[\\u2000-\\u2200]$", true, 1017U},
+      {"^[!-\\u00ff]*$", true, 1074U},
+      {"^[\\u00df-\\u00f7]$", true, 729U},
+      {"^[\\u00c0-\\u00d6]$", true, 1216U},
+      {"^[\\uffd0-\\ufffe]$", true, 1246U},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     CHECK(strcmp(rt12_admit(cases[i].pattern, cases[i].ignore_case), "") == 0);
