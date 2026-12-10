@@ -1,0 +1,2 @@
+# Storage参照テストの移植D群（test/test_s7D.inc）。
+test_s7d_range_corpus
