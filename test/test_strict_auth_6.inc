@@ -12,7 +12,8 @@
   X(test_strict_auth_6_probe_rows)        \
   X(test_strict_auth_6_probe_pict)        \
   X(test_strict_auth_6_refusals_kept)     \
-  X(test_strict_auth_6_shared_email)
+  X(test_strict_auth_6_shared_email)      \
+  X(test_strict_auth_6_shared_email_idp)
 
 /* `tok`'s claims with the first occurrence of `from` replaced by `to` (no replacement when `from` is NULL), signed
    again with the session key under the session's `kid`: what only a holder of the key could make. */
@@ -405,5 +406,90 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email(void) {
   CHECK(a6_import(&e, NULL, "second", "shared@example.com", NULL) == 200U &&
         sac_has(&e, "Auth Emulator does not support importing duplicate email"));
   CHECK(strcmp(a6_owners(&e, NULL, "shared@example.com"), "first,") == 0);
+  sac_close(&e);
+}
+
+/* `accounts:signInWithIdp` for google.com with the assertion `{"sub":sub,"email":email,"email_verified":true}` (the
+   token percent-encoded into `postBody`), for tenant `tenant` (NULL: the project), linking to the session of
+   `id_token` when it is not NULL. */
+static uint16_t a6_idp(sac_env_t *e, const char *tenant, const char *sub, const char *email, const char *id_token) {
+  char claims[256];
+  snprintf(claims, sizeof(claims), "{\"sub\":\"%s\",\"email\":\"%s\",\"email_verified\":true}", sub, email);
+  char encoded[768];
+  size_t n = 0U;
+  for (const char *p = claims; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+      encoded[n++] = (char)c;
+    } else {
+      n += (size_t)snprintf(encoded + n, sizeof(encoded) - n, "%%%02X", c);
+    }
+  }
+  encoded[n] = '\0';
+  return sac_client(e, "signInWithIdp",
+                    sa5_fmt(e, "{%s%s%s%s%s\"postBody\":\"providerId=google.com&id_token=%s\",\"requestUri\":\"http://localhost\","
+                               "\"returnSecureToken\":true}",
+                            id_token != NULL ? "\"idToken\":\"" : "", id_token != NULL ? id_token : "", id_token != NULL ? "\"," : "",
+                            tenant != NULL ? "\"tenantId\":\"" : "", tenant != NULL ? sa5_fmt(e, "%s\",", tenant) : "", encoded));
+}
+
+/* An identity provider's sign-in or link onto an address that accounts share after a strict import, as the reference
+   decides it (store.rs `sign_in_with_idp_as` 4560-4650; identity_toolkit.rs 15736-15760 and `link_idp_identity`
+   15828-15855). A sign-in whose address has a lookup owner signs that owner in. Without one, a new account would hold
+   an address other accounts hold, and google.com's new account is refused with EMAIL_EXISTS (`create_user`, store.rs
+   3719, `email_owned_by_other` over every holder). An address nobody holds, or only another tenant's account holds,
+   makes a new account with it. A link (`idToken`) never gives the session's account the address (`link_federated`
+   sets no email), so it cannot add a holder. */
+static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email_idp(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *ta = sat_create(&e, kSa4Tenant);
+  /* `gone@`: holders g-a and g-b; g-b, the lookup owner, is deleted, so g-a holds it without being the lookup's. */
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"g-a\",\"email\":\"gone@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(a6_import(&e, NULL, "g-b", "gone@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sac_owner_post(&e, kA6Delete, "{\"localId\":\"g-b\"}") == 200U);
+  CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
+  /* Denied: a new account onto an address another account holds; nothing is created. */
+  CHECK(sa2_refused_with(&e, a6_idp(&e, NULL, "sub-gone", "gone@example.com", NULL), "EMAIL_EXISTS"));
+  CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
+  CHECK(sac_owner_post(&e, kSa3Lookup, "{\"federatedUserId\":[{\"providerId\":\"google.com\",\"rawId\":\"sub-gone\"}]}") == 200U &&
+        !sac_has(&e, "\"localId\""));
+  /* Allowed: an address nobody holds makes a new account holding it. */
+  CHECK(a6_idp(&e, NULL, "sub-solo", "solo@example.com", NULL) == 200U && sac_has(&e, "\"isNewUser\":true"));
+  const char *solo = sa2_member(&e, "localId");
+  CHECK(strcmp(a6_owners(&e, NULL, "solo@example.com"), sa5_fmt(&e, "%s,", solo)) == 0);
+  /* Signing in again with the account's own address: the same account, not a new one. */
+  CHECK(a6_idp(&e, NULL, "sub-solo", "solo@example.com", NULL) == 200U && strcmp(sa2_member(&e, "localId"), solo) == 0);
+  /* The address's lookup owner is signed in by a new identity carrying it (step 2 of `sign_in_with_idp_as`). */
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"s-a\",\"email\":\"pair@example.com\",\"emailVerified\":true}") == 200U);
+  CHECK(a6_import(&e, NULL, "s-b", "pair@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_idp(&e, NULL, "sub-pair", "pair@example.com", NULL) == 200U && strcmp(sa2_member(&e, "localId"), "s-b") == 0 &&
+        sac_has(&e, "\"isNewUser\":false"));
+  CHECK(strcmp(a6_owners(&e, NULL, "pair@example.com"), "s-a,s-b,") == 0);
+  /* Another tenant: its holder does not count for the project, and the project's does not count for the tenant. */
+  CHECK(a6_import(&e, ta, "t-a", "tenant-only@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(a6_idp(&e, NULL, "sub-p", "tenant-only@example.com", NULL) == 200U && sac_has(&e, "\"isNewUser\":true"));
+  CHECK(strcmp(a6_owners(&e, ta, "tenant-only@example.com"), "t-a,") == 0);
+  CHECK(a6_idp(&e, ta, "sub-t", "gone@example.com", NULL) == 200U && sac_has(&e, "\"isNewUser\":true"));
+  const char *in_tenant = sa2_member(&e, "localId");
+  CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
+  CHECK(strcmp(a6_owners(&e, ta, "gone@example.com"), sa5_fmt(&e, "%s,", in_tenant)) == 0);
+  /* A link onto an address the session's account alone holds: allowed, and it stays the only holder. */
+  CHECK(sac_owner_post(&e, kA6Accounts, "{\"localId\":\"own\",\"email\":\"own@example.com\",\"password\":\"password123\"}") == 200U);
+  const char *uid = NULL;
+  CHECK(a6_password_sign_in(&e, NULL, "own@example.com", "password123", &uid) == 200U && strcmp(uid, "own") == 0);
+  const char *own_tok = sa2_member(&e, "idToken");
+  CHECK(a6_idp(&e, NULL, "sub-own", "own@example.com", own_tok) == 200U && strcmp(sa2_member(&e, "localId"), "own") == 0);
+  CHECK(strcmp(a6_owners(&e, NULL, "own@example.com"), "own,") == 0);
+  /* A link onto an address another account holds: the session's account without an address takes the identity, not
+     the address, so it does not become a holder. */
+  CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U);
+  const char *anon = sa2_member(&e, "localId");
+  const char *anon_tok = sa2_member(&e, "idToken");
+  CHECK(a6_idp(&e, NULL, "sub-link", "gone@example.com", anon_tok) == 200U && strcmp(sa2_member(&e, "localId"), anon) == 0);
+  CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
+  /* The identity keeps its own address in its provider information; the account has none. */
+  CHECK(sac_owner_post(&e, kSa3Lookup, sa5_fmt(&e, "{\"localId\":[\"%s\"]}", anon)) == 200U &&
+        sac_has(&e, sa5_fmt(&e, "\"localId\":\"%s\"", anon)) && !sac_has(&e, sa5_fmt(&e, "\"localId\":\"%s\",\"email\"", anon)));
   sac_close(&e);
 }

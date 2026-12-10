@@ -9009,12 +9009,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     bool claim_email = false;
     if (target_u.email.len == 0U && a_email.len > 0U) {
-      femu_slice_t ex_em_uid;
       femu_slice_t cek = auth_email_key(arena, a_email);
       if (cek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+      /* Only an address no other account holds: an address several accounts share after a strict import is not
+       * given to another one by a link (`link_federated`, store.rs 4462-4500, sets no address). */
+      if (!auth_email_taken(&svc->auth_store, arena, a_email, target_u.uid)) {
         target_u.email = a_email;
         target_u.email_verified = a_ev;
         claim_email = true;
@@ -9194,12 +9195,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         auth_assign_emulator_valid_since(&live_u, now);
       } else {
         if (live_u.email.len == 0U && a_email.len > 0U) {
-          femu_slice_t ex_em_uid;
           femu_slice_t cek = auth_email_key(arena, a_email);
           if (cek.ptr == NULL) {
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
-          if (!femu_btree_get(&svc->auth_store, cek, &ex_em_uid)) {
+          /* As before the hooks: only an address no other account holds. */
+          if (!auth_email_taken(&svc->auth_store, arena, a_email, live_u.uid)) {
             live_u.email = a_email;
             live_u.email_verified = a_ev;
             claim_email = true;
