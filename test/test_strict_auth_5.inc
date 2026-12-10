@@ -28,7 +28,8 @@
   X(test_strict_auth_5_tenant_second_factors) \
   X(test_strict_auth_5_oidc_provider_configs) \
   X(test_strict_auth_5_session_project) \
-  X(test_strict_auth_5_import_hash_pict)
+  X(test_strict_auth_5_import_hash_pict) \
+  X(test_strict_auth_5_query_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -219,6 +220,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_link_provider(void) {
       CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", kMissing[i])),
                              "MISSING_IDENTIFIER : providerId & rawId are both required for provider linking"));
     }
+    /* Only `providerId` and `rawId` are required: an empty email is no refusal. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", "{\"providerId\":\"github.com\",\"rawId\":\"raw-gh\",\"email\":\"\"}"))));
+    CHECK(sa5_lookup_has(&e, "other", "\"providerId\":\"github.com\",\"rawId\":\"raw-gh\""));
     static const char *const kReserved[] = {"password", "phone", "emailLink"};
     for (size_t i = 0U; i < 3U; i++) {
       CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa5Update, sa5_link(&e, "other", sa5_fmt(&e, "{\"providerId\":\"%s\",\"rawId\":\"r\"}", kReserved[i]))),
@@ -528,6 +532,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
       /* 32 and 16 bytes in standard Base64; the same password on two accounts shows two values. */
       CHECK(strlen(hash1) == 44U && strlen(salt1) == 24U && strcmp(hash1, "UkVEQUNURUQ=") != 0);
       CHECK(strcmp(hash1, hash4) != 0 && strcmp(salt1, sa5_download_member(&e, "g4", "salt")) != 0);
+      /* One-character IDs are as much of the material. */
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"a\",\"email\":\"a@example.com\",\"password\":\"password123\"}")));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"b\",\"email\":\"b@example.com\",\"password\":\"password123\"}")));
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
+      CHECK(strcmp(sa5_download_member(&e, "a", "salt"), sa5_download_member(&e, "b", "salt")) != 0);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete", "{\"localIds\":[\"a\",\"b\"],\"force\":true}")));
+      CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1000")));
       CHECK(sac_has(&e, "\"version\":0"));
       CHECK(strcmp(sa5_download_member(&e, "g2", "passwordHash"), "") == 0 && strcmp(sa5_download_member(&e, "g2", "salt"), "") == 0);
       /* It is not the stored digest in another alphabet. */
@@ -706,6 +717,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_temporary_proof(void) {
     const char *proof = sa2_member(&e, "temporaryProof");
     /* 128 bits that the code session does not show. */
     CHECK(strlen(proof) >= 38U && strstr(proof, session) == NULL);
+    /* `proof-<n>-` and 32 hex digits. */
+    const char *mac_hex = strrchr(proof, '-');
+    CHECK(strncmp(proof, "proof-", 6U) == 0 && mac_hex != NULL && strlen(mac_hex + 1) == 32U && strspn(mac_hex + 1, "0123456789abcdef") == 32U);
     /* The code is spent, and the linking account has no number. */
     CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", session)),
                            "INVALID_SESSION_INFO"));
@@ -836,6 +850,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_issue(void) {
     st = sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\",\"returnSecureToken\":false}", bare));
     CHECK(st == 200U && sac_has(&e, "\"isNewUser\":false") && !sac_has(&e, "refreshToken"));
     CHECK(!sa5_claims_have(&e, sa2_member(&e, "idToken"), "extra_claims"));
+    /* Claims that are an empty object are none. */
+    const char *empty_claims = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, kSa2OwnSigner, "\"lgc\"", SA5_LEGACY_T0, 3600, ",\"claims\":{}"),
+                                            &kSa2TestSigner);
+    CHECK(sac_client(&e, "signInWithCustomToken", sa5_fmt(&e, "{\"token\":\"%s\"}", empty_claims)) == 200U);
+    CHECK(!sa5_claims_have(&e, sa2_member(&e, "idToken"), "extra_claims") && sa5_claims_have(&e, sa2_member(&e, "idToken"), "\"user_id\":\"lgc\""));
     CHECK(sa5_lookup_lacks(&e, "lgc", "lastRefreshAt"));
     /* The legacy token of a custom sign-in is the account's on lookup. */
     CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", custom)) == 200U && sac_has(&e, "\"localId\":\"lgc\""));
@@ -2104,4 +2123,78 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_import_hash_pict(void) {
   };
   CHECK(sizeof(kRows) / sizeof(kRows[0]) == 53U);
   for (size_t i = 0U; i < sizeof(kRows) / sizeof(kRows[0]); i++) CHECK(sa5_ih_row(i, &kRows[i]));
+}
+
+/* `{"expression":[<count> times {}]}`. */
+static const char *sa5_query_expressions(sac_env_t *e, size_t count) {
+  size_t cap = 32U + count * 3U;
+  char *body = (char *)femu_arena_alloc(&e->arena, cap);
+  CHECK(body != NULL);
+  size_t n = (size_t)snprintf(body, cap, "{\"expression\":[");
+  for (size_t i = 0U; i < count; i++) n += (size_t)snprintf(body + n, cap - n, "%s{}", i > 0U ? "," : "");
+  snprintf(body + n, cap - n, "]}");
+  return body;
+}
+
+/* The edges of the strict query (`parse_admin_query_expressions`, `production_admin_query_page`): 128 expressions
+   and a 4096-byte selector are the most taken; every member of an item is judged, the last one too; a one-character
+   selector selects; the offset is an integer up to INT64_MAX, signed, of digits only; a page that ends exactly at the
+   last account, one that starts at it and one past it; two accounts are sorted; accounts created in the same
+   millisecond tie (ID order both ways) and a millisecond apart do not; an account with a one-character name is after
+   one without a name. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_query_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  sa2_at(&e, 1700004000LL, 5000000U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q2\",\"email\":\"q-two@example.com\",\"displayName\":\"A\"}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q1\",\"email\":\"q-one@example.com\"}")));
+  /* Two accounts. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_ID\",\"order\":\"DESC\"}"), "q2,q1"));
+  CHECK(sac_has(&e, "\"userInfo\":[{") && sac_has(&e, "},{\"localId\":\"q1\""));
+  /* A one-character name is a name, after none. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"DESC\"}"), "q2,q1"));
+  /* The same millisecond: a tie, in ID order both ways. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q1,q2"));
+  /* One millisecond later. */
+  sa2_at(&e, 1700004000LL, 6000000U);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q0\",\"email\":\"q-zero@example.com\",\"displayName\":\"Z\"}")));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"ASC\"}"), "q1,q2,q0"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"CREATED_AT\",\"order\":\"DESC\"}"), "q0,q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NAME\",\"order\":\"ASC\"}"), "q1,q2,q0"));
+  /* The page's edges over three accounts. */
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"2\",\"offset\":\"1\"}"), "q1,q2"));
+  CHECK(sac_has(&e, "{\"recordsCount\":\"2\","));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"3\"}"), "q0,q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"2\"}"), "q2"));
+  CHECK(sa5_query(&e, "{\"offset\":\"3\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_query(&e, "{\"offset\":\"9223372036854775807\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_query(&e, "{\"offset\":\"922337203685477580\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"+1\"}"), "q1,q2"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"offset\":\"-0\"}"), "q0,q1,q2"));
+  static const char *const kBadOffsets[] = {"9223372036854775808", "1/", "1:", "/", ":", "", "-", "+", " 1", "1 "};
+  for (size_t i = 0U; i < sizeof(kBadOffsets) / sizeof(kBadOffsets[0]); i++) {
+    CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_fmt(&e, "{\"offset\":\"%s\"}", kBadOffsets[i])), "INVALID_ARGUMENT : invalid offset"));
+  }
+  /* Expressions: 128 taken, 129 not. */
+  CHECK(sa5_order(&e, sa5_query(&e, sa5_query_expressions(&e, 128U)), "q0,q1,q2"));
+  CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_query_expressions(&e, 129U)), "INVALID_ARGUMENT : invalid expression array"));
+  /* A selector of 4096 bytes is judged (and matches nobody); 4097 is refused. */
+  char *selector = (char *)femu_arena_alloc(&e.arena, 4098U);
+  CHECK(selector != NULL);
+  memset(selector, 'u', 4097U);
+  selector[4097] = '\0';
+  CHECK(sa2_refused_with(&e, sa5_query(&e, sa5_fmt(&e, "{\"expression\":[{\"userId\":\"%s\"}]}", selector)),
+                         "INVALID_ARGUMENT : invalid expression selector"));
+  selector[4096] = '\0';
+  CHECK(sa5_query(&e, sa5_fmt(&e, "{\"expression\":[{\"userId\":\"%s\"}]}", selector)) == 200U && sac_body_is(&e, "{\"recordsCount\":\"0\"}"));
+  /* The last member of an item is judged as the first. */
+  CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q1\",\"uid\":\"q2\"}]}"), "INVALID_ARGUMENT : unknown expression field"));
+  CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q1\",\"email\":7}]}"), "INVALID_ARGUMENT : invalid expression selector"));
+  /* A one-character selector selects. */
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"q\",\"email\":\"q@example.com\"}")));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q\"}]}"), "q"));
+  CHECK(sac_has(&e, "{\"recordsCount\":\"1\","));
+  sac_close(&e);
 }
