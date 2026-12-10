@@ -1,0 +1,408 @@
+/* PS-7: Pub/Sub over the network: the REST surface and its authentication (native/pubsub/femu_ps_rest.c,
+   femu_ps_rest_json.c, femu_ps_service.c; reference: crates/fireemu-adapter-pubsub/src/rest.rs, rest_json.rs,
+   authentication.rs, admission.rs, lib.rs). test/test_main.c includes this file; each suite here is listed in
+   FEMU_TEST_SUITES_PS_7 and in test/suites/126-ps-7.suite.
+
+   test/data/pubsub/rest-oracle.json holds the reference's answers to fixed request sequences (recorded by
+   tools/pubsub-rest-oracle/record.py on a frozen clock), replayed here byte for byte. */
+
+#include "femu_ps_rest.h"
+#include "femu_ps_rest_json.h"
+#include "femu_ps_service.h"
+
+#define FEMU_TEST_SUITES_PS_7(X)  \
+  X(test_ps_7_rest_oracle)        \
+  X(test_ps_7_authenticate)       \
+  X(test_ps_7_token_not_logged)   \
+  X(test_ps_7_body_bounds)        \
+  X(test_ps_7_query_decoding)     \
+  X(test_ps_7_project_boundary)   \
+  X(test_ps_7_admission)
+
+/* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
+#define PS7_CLOCK_SECONDS 1767323045LL
+/* The reference daemon's Pub/Sub seed: `daemon.seed` (42) ^ 0x5053_5542 (daemon.rs:396). */
+#define PS7_SEED (42ULL ^ 0x50535542ULL)
+
+static femu_ps_reading_t ps7_reading(void) {
+  femu_ps_reading_t at = {PS7_CLOCK_SECONDS * 1000000000LL, 1000000000ULL, true};
+  return at;
+}
+
+static void ps7_service(femu_ps_service_t *svc, bool strict, const char *token) {
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = strict;
+  settings.local_bearer_token = token;
+  settings.seed = PS7_SEED;
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  CHECK(femu_ps_service_init(svc, &settings, ps7_reading(), &err));
+}
+
+static char *ps7_read_file(const char *path, size_t *len) {
+  FILE *fp = fopen(path, "rb");
+  CHECK(fp != NULL);
+  CHECK(fseek(fp, 0, SEEK_END) == 0);
+  long size = ftell(fp);
+  CHECK(size > 0);
+  CHECK(fseek(fp, 0, SEEK_SET) == 0);
+  char *text = (char *)malloc((size_t)size);
+  CHECK(text != NULL);
+  CHECK(fread(text, 1U, (size_t)size, fp) == (size_t)size);
+  fclose(fp);
+  *len = (size_t)size;
+  return text;
+}
+
+static femu_slice_t ps7_field(const femu_json_val_t *obj, const char *key) {
+  const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(key));
+  CHECK(v != NULL && v->kind == FEMU_JSON_STRING);
+  return v->u.str_val;
+}
+
+/* Runs one request through the REST handler. `target` is the path with its query. */
+static void ps7_call(femu_ps_service_t *svc, const char *method, femu_slice_t target, const femu_http_header_t *headers,
+                     size_t header_count, femu_slice_t body, femu_ps_rest_reply_t *reply) {
+  femu_ps_rest_request_t request;
+  memset(&request, 0, sizeof(request));
+  request.method = femu_slice_from_cstr(method);
+  size_t q = 0U;
+  while (q < target.len && target.ptr[q] != '?') q++;
+  request.path = femu_slice_from_bytes(target.ptr, q);
+  request.query = q < target.len ? femu_slice_from_bytes(target.ptr + q + 1U, target.len - q - 1U)
+                                 : femu_slice_from_bytes(NULL, 0U);
+  request.headers = headers;
+  request.header_count = header_count;
+  request.body = body;
+  femu_ps_rest_reply_free(reply);
+  femu_ps_rest_reply_init(reply);
+  femu_ps_rest_handle(svc, &request, ps7_reading(), reply);
+}
+
+static void ps7_print_mismatch(const char *set, femu_slice_t name, long want_status, uint16_t got_status,
+                               femu_slice_t want, const femu_ps_buf_t *got) {
+  fprintf(stderr, "ps7 %s/%.*s: want %ld, got %u\n--- want\n%.*s\n--- got\n%.*s\n", set, (int)name.len,
+          (const char *)name.ptr, want_status, got_status, (int)want.len, (const char *)want.ptr, (int)got->len,
+          got->ptr != NULL ? got->ptr : "");
+}
+
+/* Every recorded set: a fresh service with the set's profile and token, the cases in order, the answers compared byte
+ * for byte (status, content type and body). */
+static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
+  size_t len;
+  char *text = ps7_read_file("test/data/pubsub/rest-oracle.json", &len);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16));
+  femu_json_val_t root;
+  CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, len), &arena, &root) == FEMU_JSON_OK);
+  CHECK(root.kind == FEMU_JSON_ARRAY && root.u.array_val.count == 5U);
+  size_t failures = 0U, total = 0U;
+  for (size_t s = 0U; s < root.u.array_val.count; s++) {
+    const femu_json_val_t *set = &root.u.array_val.items[s];
+    femu_slice_t set_name = ps7_field(set, "set");
+    char set_text[64];
+    CHECK(set_name.len < sizeof(set_text));
+    memcpy(set_text, set_name.ptr, set_name.len);
+    set_text[set_name.len] = '\0';
+    const femu_json_val_t *strict = femu_json_object_get(set, femu_slice_from_cstr("strict"));
+    const femu_json_val_t *token = femu_json_object_get(set, femu_slice_from_cstr("token"));
+    CHECK(strict != NULL && strict->kind == FEMU_JSON_BOOL && token != NULL);
+    char token_text[64] = {0};
+    if (token->kind == FEMU_JSON_STRING) {
+      CHECK(token->u.str_val.len < sizeof(token_text));
+      memcpy(token_text, token->u.str_val.ptr, token->u.str_val.len);
+    }
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict->u.bool_val, token->kind == FEMU_JSON_STRING ? token_text : NULL);
+    const femu_json_val_t *cases = femu_json_object_get(set, femu_slice_from_cstr("cases"));
+    CHECK(cases != NULL && cases->kind == FEMU_JSON_ARRAY);
+    femu_ps_rest_reply_t reply;
+    femu_ps_rest_reply_init(&reply);
+    for (size_t i = 0U; i < cases->u.array_val.count; i++) {
+      const femu_json_val_t *c = &cases->u.array_val.items[i];
+      femu_slice_t method = ps7_field(c, "method");
+      char method_text[16];
+      CHECK(method.len < sizeof(method_text));
+      memcpy(method_text, method.ptr, method.len);
+      method_text[method.len] = '\0';
+      const femu_json_val_t *hv = femu_json_object_get(c, femu_slice_from_cstr("headers"));
+      CHECK(hv != NULL && hv->kind == FEMU_JSON_ARRAY && hv->u.array_val.count <= 4U);
+      femu_http_header_t headers[4];
+      for (size_t h = 0U; h < hv->u.array_val.count; h++) {
+        const femu_json_val_t *pair = &hv->u.array_val.items[h];
+        CHECK(pair->kind == FEMU_JSON_ARRAY && pair->u.array_val.count == 2U);
+        headers[h].name = pair->u.array_val.items[0].u.str_val;
+        headers[h].value = pair->u.array_val.items[1].u.str_val;
+      }
+      ps7_call(&svc, method_text, ps7_field(c, "path"), headers, hv->u.array_val.count, ps7_field(c, "body"),
+               &reply);
+      const femu_json_val_t *status = femu_json_object_get(c, femu_slice_from_cstr("status"));
+      CHECK(status != NULL && status->kind == FEMU_JSON_INT64);
+      femu_slice_t want = ps7_field(c, "answer");
+      femu_slice_t type = ps7_field(c, "type");
+      total++;
+      bool same = status->u.int64_val == reply.status && reply.body.len == want.len &&
+                  (want.len == 0U || memcmp(reply.body.ptr, want.ptr, want.len) == 0) && reply.content_type != NULL &&
+                  femu_slice_eq(type, femu_slice_from_cstr(reply.content_type));
+      if (!same) {
+        failures++;
+        ps7_print_mismatch(set_text, ps7_field(c, "name"), (long)status->u.int64_val, reply.status, want,
+                           &reply.body);
+      }
+    }
+    femu_ps_rest_reply_free(&reply);
+    femu_ps_service_destroy(&svc);
+  }
+  if (failures != 0U) fprintf(stderr, "ps7 oracle: %zu of %zu cases differ\n", failures, total);
+  CHECK(failures == 0U);
+  CHECK(total == 372U);
+  femu_arena_destroy(&arena);
+  free(text);
+}
+
+/* authentication.rs `admission`: the emulator accepts everything; strict without a token accepts a request without
+ * credentials and refuses any credential; strict with a token wants exactly one `Bearer <token>` header and nothing
+ * else (allow and deny paths). */
+static FEMU_TEST_NOINLINE void test_ps_7_authenticate(void) {
+  femu_ps_service_t emulator, open_strict, strict;
+  ps7_service(&emulator, false, "tok");
+  ps7_service(&open_strict, true, NULL);
+  ps7_service(&strict, true, "tok");
+  femu_slice_t right = femu_slice_from_cstr("Bearer tok");
+  femu_slice_t wrong = femu_slice_from_cstr("Bearer tok2");
+  femu_slice_t shorter = femu_slice_from_cstr("Bearer to");
+  femu_slice_t nul = femu_slice_from_bytes((const uint8_t *)"Bearer to\0", 10U);
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t two[2] = {right, right};
+  CHECK(femu_ps_authenticate(&emulator, &wrong, 1U, true, femu_slice_from_cstr("key=x")) == FEMU_PS_AUTH_ACCEPTED);
+  CHECK(femu_ps_authenticate(&emulator, NULL, 0U, false, none) == FEMU_PS_AUTH_ACCEPTED);
+  CHECK(femu_ps_authenticate(&open_strict, NULL, 0U, false, none) == FEMU_PS_AUTH_ACCEPTED);
+  CHECK(femu_ps_authenticate(&open_strict, &right, 1U, false, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&open_strict, NULL, 0U, false, femu_slice_from_cstr("key=x")) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, NULL, 0U, false, none) == FEMU_PS_AUTH_MISSING);
+  CHECK(femu_ps_authenticate(&strict, NULL, 0U, false, femu_slice_from_cstr("pageSize=1")) == FEMU_PS_AUTH_MISSING);
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, false, none) == FEMU_PS_AUTH_ACCEPTED);
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, false, femu_slice_from_cstr("pageSize=1")) == FEMU_PS_AUTH_ACCEPTED);
+  CHECK(femu_ps_authenticate(&strict, &wrong, 1U, false, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, &shorter, 1U, false, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, &nul, 1U, false, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, two, 2U, false, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, true, none) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, false, femu_slice_from_cstr("access_token=tok")) ==
+        FEMU_PS_AUTH_INVALID);
+  /* A query parameter spelled with escapes still counts (`decode_query`), and `key` alone counts too. */
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, false, femu_slice_from_cstr("%6Bey")) == FEMU_PS_AUTH_INVALID);
+  CHECK(femu_ps_authenticate(&strict, &right, 1U, false, femu_slice_from_cstr("keys=1")) == FEMU_PS_AUTH_ACCEPTED);
+  femu_ps_service_destroy(&emulator);
+  femu_ps_service_destroy(&open_strict);
+  femu_ps_service_destroy(&strict);
+}
+
+/* No answer ever carries the configured token, whether the credential was right, wrong or a near miss. */
+static FEMU_TEST_NOINLINE void test_ps_7_token_not_logged(void) {
+  femu_ps_service_t svc;
+  ps7_service(&svc, true, "TOPSECRET-value");
+  femu_ps_rest_reply_t reply;
+  femu_ps_rest_reply_init(&reply);
+  static const char *const k_values[] = {"Bearer TOPSECRET-value", "Bearer TOPSECRET-valu", "TOPSECRET-value",
+                                         "Bearer TOPSECRET-value "};
+  for (size_t i = 0U; i < sizeof(k_values) / sizeof(k_values[0]); i++) {
+    femu_http_header_t h = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(k_values[i])};
+    ps7_call(&svc, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/TOPSECRET-value"), &h, 1U,
+             femu_slice_from_cstr("{}"), &reply);
+    CHECK(reply.status == (i == 0U ? 200U : 401U)); /* the right token is admitted */
+    femu_slice_t body = femu_slice_from_bytes((const uint8_t *)reply.body.ptr, reply.body.len);
+    bool found = false;
+    for (size_t k = 0U; k + 15U <= body.len; k++) found |= memcmp(body.ptr + k, "TOPSECRET-value", 15U) == 0;
+    /* Only the resource name the caller chose may appear, and only on the accepted request. */
+    CHECK(i == 0U || !found);
+  }
+  femu_ps_rest_reply_free(&reply);
+  femu_ps_service_destroy(&svc);
+}
+
+/* Bodies past the bound, NUL and control characters, and very long input. */
+static FEMU_TEST_NOINLINE void test_ps_7_body_bounds(void) {
+  femu_ps_service_t emulator, strict;
+  ps7_service(&emulator, false, NULL);
+  ps7_service(&strict, true, NULL);
+  femu_ps_rest_reply_t reply;
+  femu_ps_rest_reply_init(&reply);
+  size_t big = FEMU_PS_REST_MAX_JSON_BYTES + 1U;
+  uint8_t *body = (uint8_t *)malloc(big);
+  CHECK(body != NULL);
+  memset(body, ' ', big);
+  body[0] = '{';
+  body[big - 1U] = '}';
+  ps7_call(&strict, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/large"), NULL, 0U,
+           femu_slice_from_bytes(body, FEMU_PS_MAX_MESSAGE_BYTES + 1U), &reply);
+  CHECK(reply.status == 400U);
+  CHECK(strstr(reply.body.ptr, "Request payload size exceeds the limit: 10485760 bytes.") != NULL);
+  /* Within the strict bound the same body is read. */
+  body[FEMU_PS_MAX_MESSAGE_BYTES - 1U] = '}';
+  ps7_call(&strict, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/large"), NULL, 0U,
+           femu_slice_from_bytes(body, FEMU_PS_MAX_MESSAGE_BYTES), &reply);
+  CHECK(reply.status == 200U);
+  ps7_call(&emulator, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/large"), NULL, 0U,
+           femu_slice_from_bytes(body, big), &reply);
+  CHECK(reply.status == 400U);
+  CHECK(strstr(reply.body.ptr, "request body is too large") != NULL);
+  free(body);
+  /* A raw NUL or control byte inside a JSON string is refused by the parser. */
+  static const uint8_t k_nul[] = "{\"labels\":{\"a\":\"x\0y\"}}";
+  ps7_call(&emulator, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/ctl"), NULL, 0U,
+           femu_slice_from_bytes(k_nul, sizeof(k_nul) - 1U), &reply);
+  CHECK(reply.status == 400U);
+  CHECK(strstr(reply.body.ptr, "control character") != NULL);
+  /* An escaped NUL reaches the validators: strict labels refuse it, attribute keys refuse it in both profiles. */
+  ps7_call(&strict, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/ctl"), NULL, 0U,
+           femu_slice_from_cstr("{\"labels\":{\"a\\u0000\":\"x\"}}"), &reply);
+  CHECK(reply.status == 400U);
+  CHECK(strstr(reply.body.ptr, "INVALID_ARGUMENT") != NULL);
+  /* A path segment with an escaped control byte is a name with `%` in it (paths are not decoded). */
+  ps7_call(&emulator, "GET", femu_slice_from_cstr("/v1/projects/demo-app/topics/a%00bc"), NULL, 0U,
+           femu_slice_from_bytes(NULL, 0U), &reply);
+  CHECK(reply.status == 404U);
+  /* A raw control byte in a path segment makes an invalid name. */
+  ps7_call(&emulator, "PUT", femu_slice_from_bytes((const uint8_t *)"/v1/projects/demo-app/topics/ab\x01" "c", 33U),
+           NULL, 0U, femu_slice_from_bytes(NULL, 0U), &reply);
+  CHECK(reply.status == 400U);
+  /* A path of thousands of segments is refused without walking them all into a route. */
+  size_t deep_len = 30U + 2U * 5000U;
+  char *deep = (char *)malloc(deep_len + 1U);
+  CHECK(deep != NULL);
+  memcpy(deep, "/v1/projects/demo-app/topics/t", 30U);
+  for (size_t i = 0U; i < 5000U; i++) memcpy(deep + 30U + 2U * i, "/x", 2U);
+  ps7_call(&emulator, "GET", femu_slice_from_bytes((const uint8_t *)deep, deep_len), NULL, 0U,
+           femu_slice_from_bytes(NULL, 0U), &reply);
+  CHECK(reply.status == 404U);
+  CHECK(strstr(reply.body.ptr, "invalid topic resource path") != NULL);
+  free(deep);
+  /* Deep JSON nesting is refused by the parser's depth bound. */
+  char nested[1100];
+  memset(nested, '[', 520U);
+  memset(nested + 520U, ']', 520U);
+  ps7_call(&emulator, "PUT", femu_slice_from_cstr("/v1/projects/demo-app/topics/nest"), NULL, 0U,
+           femu_slice_from_bytes((const uint8_t *)nested, 1040U), &reply);
+  CHECK(reply.status == 400U);
+  femu_ps_rest_reply_free(&reply);
+  femu_ps_service_destroy(&emulator);
+  femu_ps_service_destroy(&strict);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_7_query_decoding(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 256U));
+  femu_slice_t out;
+  CHECK(femu_ps_decode_query(&arena, femu_slice_from_cstr("a+b%41%e3%81%82"), &out));
+  CHECK(femu_slice_eq(out, femu_slice_from_cstr("a bA\xe3\x81\x82")));
+  CHECK(!femu_ps_decode_query(&arena, femu_slice_from_cstr("%4"), &out));
+  CHECK(!femu_ps_decode_query(&arena, femu_slice_from_cstr("%zz"), &out));
+  CHECK(!femu_ps_decode_query(&arena, femu_slice_from_cstr("%ff"), &out));
+  CHECK(femu_ps_decode_query(&arena, femu_slice_from_cstr(""), &out) && out.len == 0U);
+  femu_arena_destroy(&arena);
+}
+
+/* Project boundaries: a resource of one project is reached only through its own project's path. The same leaf under
+ * another project names a different (missing) resource for read, update, delete, publish and pull, and a body that
+ * names another project's resource cannot redirect a route (the emulator refuses the mismatch; strict keeps the
+ * route's name, rest.rs `topic_from_json` route precedence). A subscription may still name a topic of another
+ * project, as production allows (tests/rest.rs:1083). */
+static FEMU_TEST_NOINLINE void test_ps_7_project_boundary(void) {
+  for (int profile = 0; profile < 2; profile++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, profile == 1, NULL);
+    femu_ps_rest_reply_t reply;
+    femu_ps_rest_reply_init(&reply);
+    femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+#define PS7_DO(method, path, body) \
+  ps7_call(&svc, method, femu_slice_from_cstr(path), NULL, 0U, femu_slice_from_cstr(body), &reply)
+    PS7_DO("PUT", "/v1/projects/demo-a/topics/owned", "{}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PUT", "/v1/projects/demo-a/subscriptions/owned-sub", "{\"topic\":\"projects/demo-a/topics/owned\"}");
+    CHECK(reply.status == 200U);
+    PS7_DO("POST", "/v1/projects/demo-a/topics/owned:publish", "{\"messages\":[{\"data\":\"eA==\"}]}");
+    CHECK(reply.status == 200U);
+    /* Allowed: the owner's own paths. */
+    PS7_DO("GET", "/v1/projects/demo-a/topics/owned", "");
+    CHECK(reply.status == 200U);
+    PS7_DO("GET", "/v1/projects/demo-a/subscriptions/owned-sub", "");
+    CHECK(reply.status == 200U);
+    /* Denied: the same leaves under another project. */
+    PS7_DO("GET", "/v1/projects/demo-b/topics/owned", "");
+    CHECK(reply.status == 404U);
+    PS7_DO("GET", "/v1/projects/demo-b/subscriptions/owned-sub", "");
+    CHECK(reply.status == 404U);
+    PS7_DO("PATCH", "/v1/projects/demo-b/topics/owned", "{\"topic\":{\"labels\":{\"a\":\"b\"}},\"updateMask\":\"labels\"}");
+    CHECK(reply.status == 404U);
+    PS7_DO("PATCH", "/v1/projects/demo-b/subscriptions/owned-sub",
+           "{\"subscription\":{\"ackDeadlineSeconds\":30},\"updateMask\":\"ackDeadlineSeconds\"}");
+    CHECK(reply.status == 404U);
+    PS7_DO("POST", "/v1/projects/demo-b/topics/owned:publish", "{\"messages\":[{\"data\":\"eA==\"}]}");
+    CHECK(reply.status == 404U);
+    PS7_DO("POST", "/v1/projects/demo-b/subscriptions/owned-sub:pull", "{\"maxMessages\":1,\"returnImmediately\":true}");
+    CHECK(reply.status == 404U);
+    PS7_DO("DELETE", "/v1/projects/demo-b/subscriptions/owned-sub", "");
+    CHECK(reply.status == 404U);
+    PS7_DO("DELETE", "/v1/projects/demo-b/topics/owned", "");
+    CHECK(reply.status == 404U);
+    PS7_DO("GET", "/v1/projects/demo-b/topics", "");
+    CHECK(reply.status == 200U && reply.body.len <= 3U); /* `{}` (strict adds a newline) */
+    PS7_DO("GET", "/v1/projects/demo-b/subscriptions", "");
+    CHECK(reply.status == 200U && reply.body.len <= 3U);
+    /* A body naming another project's topic cannot redirect a PATCH of this one. */
+    PS7_DO("PATCH", "/v1/projects/demo-b/topics/other",
+           "{\"topic\":{\"name\":\"projects/demo-a/topics/owned\"},\"updateMask\":\"labels\"}");
+    CHECK(reply.status == 400U);
+    CHECK(strstr(reply.body.ptr, "topic.name must match the request path") != NULL);
+    /* A create whose body names another project's resource. */
+    PS7_DO("PUT", "/v1/projects/demo-b/topics/owned", "{\"name\":\"projects/demo-a/topics/owned\"}");
+    if (profile == 1) {
+      CHECK(reply.status == 200U);
+      CHECK(strstr(reply.body.ptr, "projects/demo-b/topics/owned") != NULL);
+    } else {
+      CHECK(reply.status == 400U);
+    }
+    /* The owner's resources are untouched, and its message is still there. */
+    PS7_DO("POST", "/v1/projects/demo-a/subscriptions/owned-sub:pull", "{\"maxMessages\":5,\"returnImmediately\":true}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "eA==") != NULL);
+#undef PS7_DO
+    (void)none;
+    femu_ps_rest_reply_free(&reply);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* admission.rs: the strict bounds and their messages. */
+static FEMU_TEST_NOINLINE void test_ps_7_admission(void) {
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  size_t max;
+  CHECK(!femu_ps_admit_max_messages(0, &max, &err));
+  CHECK(strcmp(femu_ps_error_message(&err),
+               "You have passed an invalid argument to the service (argument=max_messages).") == 0);
+  femu_ps_error_reset(&err);
+  CHECK(femu_ps_admit_max_messages(1, &max, &err) && max == 1U);
+  uint32_t deadline;
+  CHECK(femu_ps_admit_ack_deadline(0, &deadline, &err) && deadline == 0U);
+  CHECK(femu_ps_admit_ack_deadline(600, &deadline, &err) && deadline == 600U);
+  CHECK(!femu_ps_admit_ack_deadline(601, &deadline, &err));
+  femu_ps_error_reset(&err);
+  CHECK(!femu_ps_admit_ack_deadline(-1, &deadline, &err));
+  femu_ps_error_reset(&err);
+  CHECK(femu_ps_admit_message_count(1U, &err) && femu_ps_admit_message_count(1000U, &err));
+  CHECK(!femu_ps_admit_message_count(1001U, &err));
+  CHECK(strcmp(femu_ps_error_message(&err),
+               "The value for message_count is too large. You passed 1001 in the request, but the maximum value is "
+               "1000.") == 0);
+  femu_ps_error_reset(&err);
+  CHECK(femu_ps_admit_publish_request_size(10000000ULL, &err));
+  CHECK(!femu_ps_admit_publish_request_size(10000001ULL, &err));
+  femu_ps_error_reset(&err);
+  CHECK(!femu_ps_admit_publish_request_size(10485761ULL, &err));
+  CHECK(strcmp(femu_ps_error_message(&err), "Request payload size exceeds the limit: 10485760 bytes.") == 0);
+  femu_ps_error_reset(&err);
+  CHECK(femu_ps_admit_publish_request_size(10485760ULL, &err) == false);
+  femu_ps_error_reset(&err);
+}

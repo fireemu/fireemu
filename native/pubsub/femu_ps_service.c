@@ -1,0 +1,367 @@
+#include "femu_ps_service.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_ps_label.h"
+#include "femu_ps_pb_delivery.h"
+#include "femu_ps_pb_resource.h"
+#include "generated/femu_ps_pb_schema.h"
+
+bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *settings, femu_ps_reading_t start,
+                          femu_ps_error_t *err) {
+  memset(svc, 0, sizeof(*svc));
+  svc->reg = femu_ps_registry_new();
+  if (svc->reg == NULL) return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  svc->strict = settings->strict;
+  if (settings->local_bearer_token != NULL) {
+    size_t n = strlen(settings->local_bearer_token);
+    svc->local_bearer_token = (char *)malloc(n + 1U);
+    if (svc->local_bearer_token == NULL) {
+      femu_ps_service_destroy(svc);
+      return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+    }
+    memcpy(svc->local_bearer_token, settings->local_bearer_token, n + 1U);
+  }
+  femu_ps_set_seed(svc->reg, settings->seed);
+  /* daemon.rs:526 and `configured_pubsub_handle`: the numbers, then strict's enforcement and the grant rule. */
+  if (settings->project_number_count > 0U &&
+      !femu_ps_set_project_numbers(svc->reg, settings->project_numbers, settings->project_number_count, err)) {
+    femu_ps_service_destroy(svc);
+    return false;
+  }
+  if (settings->strict) femu_ps_set_dead_letter_iam_enforcement(svc->reg, true);
+  femu_ps_set_dead_letter_grants_required(svc->reg, settings->dead_letter_grants_required);
+  femu_ps_set_push_minimum_redelivery_interval(svc->reg, settings->push_minimum_redelivery_nanos);
+  femu_ps_delivery_clock_init(&svc->delivery, start.logical, start.wall_nanos, start.still);
+  return true;
+}
+
+void femu_ps_service_destroy(femu_ps_service_t *svc) {
+  if (svc->reg != NULL) femu_ps_registry_free(svc->reg);
+  if (svc->local_bearer_token != NULL) {
+    /* The token is a secret: wipe it before the memory goes back. */
+    volatile char *p = svc->local_bearer_token;
+    while (*p != '\0') *p++ = '\0';
+    free(svc->local_bearer_token);
+  }
+  memset(svc, 0, sizeof(*svc));
+}
+
+femu_ps_times_t femu_ps_service_times(femu_ps_service_t *svc, femu_ps_reading_t reading) {
+  return femu_ps_delivery_clock_times(&svc->delivery, reading.logical, reading.wall_nanos, reading.still);
+}
+
+/* --- Admission (admission.rs) --- */
+
+bool femu_ps_admit_max_messages(int64_t value, size_t *out, femu_ps_error_t *err) {
+  if (value <= 0) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
+                        "You have passed an invalid argument to the service (argument=max_messages).");
+  }
+  *out = (size_t)value;
+  return true;
+}
+
+bool femu_ps_admit_ack_deadline(int64_t value, uint32_t *out, femu_ps_error_t *err) {
+  if (value < 0 || value > 600) {
+    char text[160];
+    (void)snprintf(text, sizeof(text),
+                   "Invalid ack deadline given (ack_deadline=%lld). The ack deadline must be between 0 and 600 "
+                   "seconds.",
+                   (long long)value);
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, text);
+  }
+  *out = (uint32_t)value;
+  return true;
+}
+
+bool femu_ps_admit_ack_ids(femu_arena_t *arena, const femu_slice_t *ids, size_t count, femu_slice_t *out,
+                           femu_ps_error_t *err) {
+  if (count == 0U) return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "You have not specified an ack ID in the request.");
+  for (size_t i = 0U; i < count; i++) {
+    char internal[FEMU_PS_ACK_INTERNAL_LEN + 1U];
+    if (!femu_ps_ack_token_decode(ids[i], internal)) {
+      femu_ps_buf_t m;
+      femu_ps_buf_init(&m);
+      femu_ps_buf_str(&m, "You have passed an invalid ack ID to the service (ack_id=");
+      femu_ps_buf_slice(&m, ids[i]);
+      femu_ps_buf_str(&m, ").");
+      return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &m);
+    }
+    uint8_t *copy = (uint8_t *)femu_arena_alloc_aligned(arena, FEMU_PS_ACK_INTERNAL_LEN, 1U);
+    if (copy == NULL) return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+    memcpy(copy, internal, FEMU_PS_ACK_INTERNAL_LEN);
+    out[i] = femu_slice_from_bytes(copy, FEMU_PS_ACK_INTERNAL_LEN);
+  }
+  return true;
+}
+
+bool femu_ps_admit_message_count(size_t count, femu_ps_error_t *err) {
+  if (count == 0U) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
+                        "The value for message_count is too small. You passed 0 in the request, but the minimum value "
+                        "is 1.");
+  }
+  if (count > 1000U) {
+    char text[160];
+    (void)snprintf(text, sizeof(text),
+                   "The value for message_count is too large. You passed %zu in the request, but the maximum value is "
+                   "1000.",
+                   count);
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, text);
+  }
+  return true;
+}
+
+bool femu_ps_admit_publish_request_size(uint64_t bytes, femu_ps_error_t *err) {
+  if (bytes > 10485760ULL) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "Request payload size exceeds the limit: 10485760 bytes.");
+  }
+  if (bytes > 10000000ULL) {
+    char text[160];
+    (void)snprintf(text, sizeof(text),
+                   "The value for request_size is too large. You passed %llu in the request, but the maximum value is "
+                   "10000000.",
+                   (unsigned long long)bytes);
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, text);
+  }
+  return true;
+}
+
+const char *femu_ps_missing_seek_target(bool strict) {
+  return strict ? "No target was specified in the SeekRequest. Must specify either a time or a snapshot."
+                : "seek requires a time or a snapshot";
+}
+
+/* --- Operations --- */
+
+bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const femu_ps_message_t *messages,
+                             size_t count, femu_ps_reading_t at, femu_ps_published_t *out, femu_ps_error_t *err) {
+  if (svc->strict && count <= 1000U && femu_ps_registry_topic_exists(svc->reg, topic)) {
+    /* `publish_locked`: the topic, the count and each message's own error come before the batch rule. */
+    for (size_t i = 0U; i < count; i++) {
+      if (!femu_ps_message_validate(&messages[i], err)) return false;
+    }
+    for (size_t i = 1U; i < count; i++) {
+      if (!femu_slice_eq(messages[i].ordering_key, messages[0].ordering_key)) {
+        return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION,
+                            "In a single publish request, all messages must have no ordering key or they must all "
+                            "have the same ordering key. [code=539b]");
+      }
+    }
+  }
+  return femu_ps_publish(svc->reg, topic, messages, count, at.logical, out, err);
+}
+
+bool femu_ps_service_pull(femu_ps_service_t *svc, femu_slice_t subscription, size_t max, bool separate_unkeyed,
+                          femu_ps_reading_t at, femu_ps_pull_result_t *result, bool *report, femu_ps_error_t *err) {
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  femu_ps_pull_request_t request;
+  memset(&request, 0, sizeof(request));
+  request.max = max;
+  request.separate_unkeyed = separate_unkeyed;
+  if (!femu_ps_pull_forwarding(svc->reg, subscription, &request, times, result, NULL, err)) return false;
+  femu_ps_subscription_config_t config;
+  femu_ps_error_t ignored;
+  femu_ps_error_init(&ignored);
+  *report = femu_ps_registry_get_subscription(svc->reg, subscription, &config, &ignored) &&
+            config.has_dead_letter_policy;
+  femu_ps_error_reset(&ignored);
+  return true;
+}
+
+bool femu_ps_service_acknowledge(femu_ps_service_t *svc, femu_slice_t subscription, const femu_slice_t *ack_ids,
+                                 size_t count, femu_ps_reading_t at, femu_ps_error_t *err) {
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  if (!femu_ps_expire_lapsed(svc->reg, subscription, times, err)) return false;
+  if (!femu_ps_acknowledge(svc->reg, subscription, ack_ids, count, NULL, err)) return false;
+  femu_ps_service_retry_dead_letters(svc, at);
+  return true;
+}
+
+bool femu_ps_service_modify_ack_deadline(femu_ps_service_t *svc, femu_slice_t subscription,
+                                         const femu_slice_t *ack_ids, size_t count, uint32_t seconds,
+                                         femu_ps_reading_t at, femu_ps_error_t *err) {
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  if (!femu_ps_expire_lapsed(svc->reg, subscription, times, err)) return false;
+  return femu_ps_modify_ack_deadline(svc->reg, subscription, ack_ids, count, seconds, times, err);
+}
+
+bool femu_ps_service_seek_to_time(femu_ps_service_t *svc, femu_slice_t subscription, int64_t time_nanos,
+                                  femu_ps_reading_t at, femu_ps_error_t *err) {
+  /* `seek_to_time` reads the logical clock only. */
+  return femu_ps_seek_to_time(svc->reg, subscription, time_nanos, femu_ps_times_logical(at.logical), err);
+}
+
+bool femu_ps_service_seek_to_snapshot(femu_ps_service_t *svc, femu_slice_t subscription, femu_slice_t snapshot,
+                                      femu_ps_reading_t at, femu_ps_error_t *err) {
+  return femu_ps_seek_to_snapshot(svc->reg, subscription, snapshot, femu_ps_times_logical(at.logical), err);
+}
+
+void femu_ps_service_retry_dead_letters(femu_ps_service_t *svc, femu_ps_reading_t at) {
+  femu_ps_error_t ignored;
+  femu_ps_error_init(&ignored);
+  (void)femu_ps_retry_pending_dead_letters(svc->reg, at.logical, NULL, &ignored);
+  femu_ps_error_reset(&ignored);
+}
+
+void femu_ps_service_after_mode_change(femu_ps_service_t *svc, femu_slice_t subscription, femu_ps_reading_t at) {
+  femu_ps_times_t times = femu_ps_service_times(svc, at);
+  femu_ps_error_t ignored;
+  femu_ps_error_init(&ignored);
+  (void)femu_ps_convert_to_lease_clock(svc->reg, subscription, times, &ignored);
+  femu_ps_error_reset(&ignored);
+}
+
+/* --- Wire topics --- */
+
+static femu_slice_t arena_copy(femu_arena_t *arena, femu_slice_t s, bool *ok) {
+  if (s.len == 0U) return femu_slice_from_bytes(NULL, 0U);
+  uint8_t *p = (uint8_t *)femu_arena_alloc_aligned(arena, s.len, 1U);
+  if (p == NULL) {
+    *ok = false;
+    return femu_slice_from_bytes(NULL, 0U);
+  }
+  memcpy(p, s.ptr, s.len);
+  return femu_slice_from_bytes(p, s.len);
+}
+
+/* The pairs of a normalized map<string, string> (key order). */
+static bool map_pairs(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint32_t field, const femu_ps_attr_t **out,
+                      size_t *count) {
+  uint32_t n = femu_ps_pb_count(msg, field);
+  femu_ps_attr_t *pairs = (femu_ps_attr_t *)femu_arena_calloc(arena, (size_t)n + 1U, sizeof(femu_ps_attr_t));
+  if (pairs == NULL) return false;
+  for (uint32_t i = 0U; i < n; i++) {
+    const femu_ps_pb_entry_t *e = femu_ps_pb_entry(msg, field, i);
+    pairs[i].key = e->key;
+    pairs[i].value = e->value.bytes;
+  }
+  *out = pairs;
+  *count = n;
+  return true;
+}
+
+static bool repeated_strings(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint32_t field,
+                             const femu_slice_t **out, size_t *count) {
+  uint32_t n = msg != NULL ? femu_ps_pb_count(msg, field) : 0U;
+  femu_slice_t *items = (femu_slice_t *)femu_arena_calloc(arena, (size_t)n + 1U, sizeof(femu_slice_t));
+  if (items == NULL) return false;
+  for (uint32_t i = 0U; i < n; i++) items[i] = femu_ps_pb_item_str(msg, field, i);
+  *out = items;
+  *count = n;
+  return true;
+}
+
+bool femu_ps_topic_from_pb(femu_arena_t *arena, const femu_ps_pb_msg_t *topic, bool strict, femu_ps_topic_t *out,
+                           femu_ps_error_t *err) {
+  memset(out, 0, sizeof(*out));
+  if (!femu_ps_pb_validate_topic_options(topic, strict, err)) return false;
+  out->name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__NAME);
+  if (!map_pairs(arena, topic, FEMU_PS_PB_TOPIC__LABELS, &out->labels, &out->label_count)) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  }
+  if (strict) {
+    /* `validate_labels` walks the map in key order; a decoded map is already sorted. */
+    for (size_t i = 0U; i < out->label_count; i++) {
+      if (!femu_ps_label_validate(out->labels[i].key, out->labels[i].value, err)) return false;
+    }
+  }
+  const femu_ps_pb_msg_t *retention = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_RETENTION_DURATION);
+  if (retention != NULL) {
+    femu_ps_pb_time_t d;
+    if (!femu_ps_pb_duration_read(retention, false, &d, err)) return false;
+    out->has_message_retention = true;
+    out->message_retention.seconds = d.seconds;
+    out->message_retention.nanos = d.nanos;
+  }
+  const femu_ps_pb_msg_t *policy = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY);
+  if (policy != NULL) {
+    out->has_storage_policy = true;
+    if (!repeated_strings(arena, policy, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ALLOWED_PERSISTENCE_REGIONS,
+                          &out->allowed_persistence_regions, &out->region_count)) {
+      return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+    }
+    out->enforce_in_transit = femu_ps_pb_bool(policy, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT);
+  }
+  out->kms_key_name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME);
+  if (!map_pairs(arena, topic, FEMU_PS_PB_TOPIC__TAGS, &out->tags, &out->tag_count)) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  }
+  return true;
+}
+
+static bool path_is(femu_slice_t path, const char *want) { return femu_slice_eq(path, femu_slice_from_cstr(want)); }
+
+bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_t *reg, femu_slice_t name,
+                                    const femu_ps_pb_msg_t *topic, const femu_ps_pb_msg_t *field_mask,
+                                    femu_ps_topic_update_t *out, bool *supported, femu_ps_error_t *err) {
+  memset(out, 0, sizeof(*out));
+  *supported = false;
+  uint32_t n = field_mask != NULL ? femu_ps_pb_count(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS) : 0U;
+  if (n == 0U) return true;
+  bool labels = false, kms = false, whole = false, regions = false, enforce = false;
+  for (uint32_t i = 0U; i < n; i++) {
+    femu_slice_t path = femu_ps_pb_item_str(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
+    if (path_is(path, "labels")) {
+      labels = true;
+    } else if (path_is(path, "kms_key_name")) {
+      kms = true;
+    } else if (path_is(path, "message_storage_policy")) {
+      whole = true;
+    } else if (path_is(path, "message_storage_policy.allowed_persistence_regions")) {
+      regions = true;
+    } else if (path_is(path, "message_storage_policy.enforce_in_transit")) {
+      enforce = true;
+    } else {
+      return true;
+    }
+  }
+  *supported = true;
+  bool ok = true;
+  if (labels) {
+    out->set_labels = true;
+    ok = map_pairs(arena, topic, FEMU_PS_PB_TOPIC__LABELS, &out->labels, &out->label_count);
+  }
+  if (kms) {
+    out->set_kms_key_name = true;
+    out->kms_key_name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME);
+  }
+  const femu_ps_pb_msg_t *requested = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY);
+  if (ok && whole) {
+    out->set_storage_policy = true;
+    out->has_storage_policy = requested != NULL;
+    if (requested != NULL) {
+      ok = repeated_strings(arena, requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ALLOWED_PERSISTENCE_REGIONS,
+                            &out->allowed_persistence_regions, &out->region_count);
+      out->enforce_in_transit = femu_ps_pb_bool(requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT);
+    }
+  } else if (ok && (regions || enforce)) {
+    /* `topic_storage_policy`: the stored policy, or NOT_FOUND. Its strings are copied, since the update replaces
+     * the storage they live in. */
+    femu_ps_topic_t stored;
+    if (!femu_ps_registry_get_topic(reg, name, &stored, err)) return false;
+    out->set_storage_policy = true;
+    out->has_storage_policy = true;
+    if (regions) {
+      ok = repeated_strings(arena, requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ALLOWED_PERSISTENCE_REGIONS,
+                            &out->allowed_persistence_regions, &out->region_count);
+    } else if (stored.has_storage_policy && stored.region_count > 0U) {
+      femu_slice_t *copy = (femu_slice_t *)femu_arena_calloc(arena, stored.region_count, sizeof(femu_slice_t));
+      ok = copy != NULL;
+      for (size_t i = 0U; ok && i < stored.region_count; i++) {
+        copy[i] = arena_copy(arena, stored.allowed_persistence_regions[i], &ok);
+      }
+      out->allowed_persistence_regions = copy;
+      out->region_count = stored.region_count;
+    }
+    out->enforce_in_transit =
+        enforce ? requested != NULL &&
+                      femu_ps_pb_bool(requested, FEMU_PS_PB_MESSAGE_STORAGE_POLICY__ENFORCE_IN_TRANSIT)
+                : stored.has_storage_policy && stored.enforce_in_transit;
+  }
+  if (!ok) return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
+  return true;
+}

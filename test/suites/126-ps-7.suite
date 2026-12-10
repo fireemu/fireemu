@@ -1,0 +1,8 @@
+# PS-7: Pub/Sub over the network: the REST surface and its authentication (test/test_ps_7.inc).
+test_ps_7_rest_oracle
+test_ps_7_authenticate
+test_ps_7_token_not_logged
+test_ps_7_body_bounds
+test_ps_7_query_decoding
+test_ps_7_project_boundary
+test_ps_7_admission
