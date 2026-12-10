@@ -33,9 +33,12 @@
 /* This file's own bounds (the reference shares rows where this file copies them): past them a literal is refused
  * as undecided. A load runs on the server's one thread, so they are set by how long one load may hold it: the
  * steps are counted over all the literals of one rules file (femu_rtdb_rules_regex_begin_load starts the count),
- * and a file built to reach the bounds costs about 1 to 2.5 s of CPU and under 64 MiB (verification/rtdb-rules/
- * measure_regex.py worst). Every recorded rules file stays far below: the most any of the 84,927 needs is 1,284,036
- * steps, 5,001 states and 55,316 edges (measure_regex.py table). FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT names
+ * a sort's comparisons count four to a step (ctx_sort), and a file built to reach the bounds costs at most about
+ * 2 s of CPU (measure_regex.py worst, under load: 1.8 s for nested counts of wide classes, which took 6 s before
+ * sorts were counted) and under 200 MiB, most of it a 4 MB literal word. Every recorded rules file stays far below:
+ * the most any of the 84,927 needs is 2,197,942 steps, 5,001 states and 55,316 edges (measure_regex.py table); of
+ * the 1,282 hostile and boundary files, a 4,998-unit floating word takes the most, 81,253,910 steps, and still
+ * reaches the guard's answer. FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT names
  * these numbers. */
 #define MAX_GRAPH_STATES 250000U
 #define MAX_GRAPH_EDGES 1000000U
@@ -102,6 +105,32 @@ void femu_rtdb_rules_regex_debug_max_work(uint64_t steps) { g_max_work = steps =
 static bool spend(ctx_t *ctx, uint64_t steps) {
   ctx->work += steps;
   return ctx->work <= g_max_work - t_load_work ? true : fail(ctx, F_UNDECIDED);
+}
+
+/* The comparisons of the sort under way on this thread (qsort has no context argument everywhere). */
+static _Thread_local int (*t_sort_cmp)(const void *, const void *);
+static _Thread_local uint64_t t_sort_comparisons;
+
+static int counted_cmp(const void *a, const void *b) {
+  t_sort_comparisons++;
+  return t_sort_cmp(a, b);
+}
+
+/* Sorts `n` items of `size` bytes and counts its comparisons as steps, four to a step: the steps are what bounds
+ * the time a load holds the thread, a comparison costs about a quarter of a step, and a pattern of wide classes
+ * under nested counts spends most of its time sorting (`.{1,50}{5,570}$` took 1.4 billion comparisons, 5.6 s, when
+ * sorts were not counted). The sort still runs past the bound; the failure is recorded and the construction stops
+ * at its next check. */
+static void ctx_sort(ctx_t *ctx, void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+  if (n < 2U) return;
+  t_sort_cmp = cmp;
+  t_sort_comparisons = 0U;
+  /* Most lists arrive in order already (subsets built in order, edges appended by unit): a pass finds them. */
+  const unsigned char *items = (const unsigned char *)base;
+  size_t i = 1U;
+  while (i < n && counted_cmp(items + (i - 1U) * size, items + i * size) <= 0) i++;
+  if (i < n) qsort(base, n, size, counted_cmp);
+  (void)spend(ctx, (t_sort_comparisons + 3U) / 4U);
 }
 
 static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size) {
@@ -200,9 +229,9 @@ static int compare_u32(const void *a, const void *b) {
 }
 
 /* Sorts `list` and drops its repeats. */
-static void u32s_sort_unique(u32s_t *list) {
+static void u32s_sort_unique(ctx_t *ctx, u32s_t *list) {
   if (list->count < 2U) return;
-  qsort(list->items, list->count, sizeof(uint32_t), compare_u32);
+  ctx_sort(ctx, list->items, list->count, sizeof(uint32_t), compare_u32);
   size_t kept = 1U;
   for (size_t i = 1U; i < list->count; i++) {
     if (list->items[i] != list->items[kept - 1U]) list->items[kept++] = list->items[i];
@@ -477,12 +506,12 @@ static int compare_edge_by_unit(const void *a, const void *b) {
 }
 
 /* Joins the edges of each state that lead to the same state over adjoining units, and orders them by unit. */
-static void graph_reduce_edges(graph_t *g) {
+static void graph_reduce_edges(ctx_t *ctx, graph_t *g) {
   g->edge_count = 0U;
   for (size_t i = 0U; i < g->count; i++) {
     state_t *state = &g->states[i];
     if (state->count > 1U) {
-      qsort(state->edges, state->count, sizeof(edge_t), compare_edge_by_target);
+      ctx_sort(ctx, state->edges, state->count, sizeof(edge_t), compare_edge_by_target);
       uint32_t kept = 1U;
       for (uint32_t e = 1U; e < state->count; e++) {
         edge_t *last = &state->edges[kept - 1U];
@@ -494,7 +523,7 @@ static void graph_reduce_edges(graph_t *g) {
         }
       }
       state->count = kept;
-      qsort(state->edges, state->count, sizeof(edge_t), compare_edge_by_unit);
+      ctx_sort(ctx, state->edges, state->count, sizeof(edge_t), compare_edge_by_unit);
     }
     g->edge_count += state->count;
   }
@@ -578,7 +607,7 @@ static bool graph_remove_dead(ctx_t *ctx, graph_t *g) {
       g->count = kept;
       g->cap = (size_t)kept + 1U;
       g->initial = map[g->initial];
-      graph_reduce_edges(g);
+      graph_reduce_edges(ctx, g);
     }
   }
   u32s_free(ctx, &order);
@@ -666,7 +695,7 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
     ok = ok && spend(ctx, (uint64_t)event_count + len + 1U);
     if (!ok) break;
     walk.out.states[cursor].accept = accept;
-    if (event_count > 1U) qsort(events, event_count, sizeof(event_t), compare_event);
+    ctx_sort(ctx, events, event_count, sizeof(event_t), compare_event);
     /* Between two neighbouring ends of edges the successor is the same: the states held there. */
     active.count = 0U;
     size_t next_event = 0U;
@@ -687,7 +716,7 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
         if (held[active.items[i]] != 0U) active.items[kept++] = active.items[i];
       }
       active.count = kept;
-      u32s_sort_unique(&active);
+      u32s_sort_unique(ctx, &active);
       ok = ok && spend(ctx, (uint64_t)active.count + 1U);
       uint32_t to = ok ? walk_subset(ctx, &walk, active.items, active.count) : UINT32_MAX;
       ok = ok && to != UINT32_MAX && walk_edge(ctx, &walk, cursor, lo, end - 1U, to);
@@ -835,7 +864,7 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
     }
     ok = ok && spend(ctx, 2U * (uint64_t)count + 1U);
     if (!ok) break;
-    if (count > 1U) qsort(gathered, count, sizeof(incoming_t), compare_incoming);
+    ctx_sort(ctx, gathered, count, sizeof(incoming_t), compare_incoming);
     interner_clear(&signatures);
     size_t split_count = 0U;
     for (size_t i = 0U; ok && i < count;) {
@@ -859,7 +888,7 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
       if (ok) splits[split_count++] = (split_t){p.membership[source], id, source};
     }
     if (!ok) break;
-    if (split_count > 1U) qsort(splits, split_count, sizeof(split_t), compare_split);
+    ctx_sort(ctx, splits, split_count, sizeof(split_t), compare_split);
     for (size_t start = 0U; ok && start < split_count;) {
       uint32_t block = splits[start].block;
       size_t end = start, groups = 0U;
@@ -1125,7 +1154,7 @@ static bool graph_points(ctx_t *ctx, const graph_t *g, const uint32_t *sources, 
       if (ok && state->edges[e].hi < 0xFFFFU) ok = u32s_push(ctx, out, (uint32_t)state->edges[e].hi + 1U);
     }
   }
-  if (ok) u32s_sort_unique(out);
+  if (ok) u32s_sort_unique(ctx, out);
   return ok;
 }
 
@@ -1283,9 +1312,9 @@ static bool pairs_push(ctx_t *ctx, u32s_t *pairs, uint32_t a, uint32_t b) {
 
 /* Sorts the pairs and keeps, of those with the same first half, only the least (`lower`'s map) or, with
  * `whole`, drops only exact repeats. */
-static void pairs_settle(u32s_t *pairs, bool whole) {
+static void pairs_settle(ctx_t *ctx, u32s_t *pairs, bool whole) {
   size_t count = pairs->count / 2U;
-  if (count > 1U) qsort(pairs->items, count, 2U * sizeof(uint32_t), compare_pair);
+  ctx_sort(ctx, pairs->items, count, 2U * sizeof(uint32_t), compare_pair);
   size_t kept = 0U;
   for (size_t i = 0U; i < count; i++) {
     uint32_t a = pairs->items[2U * i], b = pairs->items[2U * i + 1U];
@@ -1336,7 +1365,7 @@ static bool counted_points(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t
     if (kind == KEY_NULLABLE && pairs[2U * i + 1U] < c->bound) ok = u32s_push(ctx, &c->sources, pairs[2U * i]);
     if (kind == KEY_INDEXED) ok = u32s_push(ctx, &c->sources, pairs[2U * i + 1U]);
   }
-  if (ok) u32s_sort_unique(&c->sources);
+  if (ok) u32s_sort_unique(ctx, &c->sources);
   return ok && graph_points(ctx, c->child, c->sources.items, c->sources.count, &c->points);
 }
 
@@ -1382,7 +1411,7 @@ static bool counted_next(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t l
       if (first_accept + 1U < c->bound) ok = pairs_push(ctx, &c->pairs, start_target, first_accept + 1U);
       if (ok && c->unbounded) ok = u32s_push(ctx, &c->tail, start_target);
     }
-    pairs_settle(&c->pairs, false);
+    pairs_settle(ctx, &c->pairs, false);
   } else if (kind == KEY_INDEXED) {
     for (uint32_t i = 0U; ok && i < pair_count; i++) {
       uint32_t copy = pairs[2U * i], q = pairs[2U * i + 1U];
@@ -1395,10 +1424,10 @@ static bool counted_next(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t l
         ok = u32s_push(ctx, &c->tail, start_target);
       }
     }
-    pairs_settle(&c->pairs, true);
+    pairs_settle(ctx, &c->pairs, true);
   }
   if (!ok) return false;
-  u32s_sort_unique(&c->tail);
+  u32s_sort_unique(ctx, &c->tail);
   c->next.count = 0U;
   ok = u32s_push(ctx, &c->next, next_kind) && u32s_push(ctx, &c->next, (uint32_t)(c->pairs.count / 2U));
   for (size_t i = 0U; ok && i < c->pairs.count; i++) ok = u32s_push(ctx, &c->next, c->pairs.items[i]);
