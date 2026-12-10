@@ -87,6 +87,13 @@ const char *femu_sessions_project(const femu_session_registry_t *reg, femu_slice
   return s != NULL ? s->project : NULL;
 }
 
+bool femu_sessions_has_project(const femu_session_registry_t *reg, femu_slice_t project) {
+  for (size_t i = 0U; i < reg->count; i++) {
+    if (slice_is(project, reg->rows[i].project)) return true;
+  }
+  return false;
+}
+
 const char *femu_sessions_project_of_api_key(const femu_session_registry_t *reg, femu_slice_t key) {
   for (size_t i = 0U; i < reg->count; i++) {
     for (size_t k = 0U; k < reg->rows[i].api_key_count; k++) {
@@ -424,6 +431,7 @@ static bool route_error(femu_server_t *srv, femu_server_route_reply_t *reply, ui
 
 static femu_session_registry_t *registry_of(femu_server_t *srv) {
   if (srv->sessions == NULL) srv->sessions = femu_sessions_create(srv->project_id, !srv->sessions_allow_non_demo_projects);
+  srv->services.profile.auth_sessions = srv->sessions; /* Auth serves the registered projects (femu_auth_project.c) */
   return srv->sessions;
 }
 

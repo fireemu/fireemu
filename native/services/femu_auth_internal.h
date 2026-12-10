@@ -398,6 +398,24 @@ bool auth_tenant_enter(femu_services_t *svc,
 /* Writes what the request changed in the tenant back to the project's store and leaves the tenant; `false` when
  * out of memory (nothing written). */
 bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_arena_t *arena);
+
+/* Another project a session of the control API registered (`femu_auth_project.c`): the request runs in its store. */
+typedef struct {
+  bool active;
+  femu_slice_t project;
+  femu_cow_btree_t daemon_store;
+  uint64_t installed_version;
+} auth_project_scope_t;
+/* Selects and installs the request's project; `false` when out of memory (nothing installed). */
+bool auth_project_enter(femu_services_t *svc,
+                        const femu_rest_path_t *rp,
+                        const femu_qparams_t *qp,
+                        femu_slice_t default_project_id,
+                        femu_arena_t *arena,
+                        auth_project_scope_t *scope);
+bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
+/* Whether a registered session declared API key `key`. */
+bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);
 uint64_t auth_tenant_current_incarnation(void);

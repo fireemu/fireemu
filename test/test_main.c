@@ -35,6 +35,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
+#include "femu_control_sessions.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_wire.h"

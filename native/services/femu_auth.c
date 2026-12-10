@@ -7163,6 +7163,9 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
     if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
   }
+  /* A key a session declared selects that session's project (`api_key_project` 3477-3501); any other key is
+   * refused, never taken for the default project's. */
+  if (auth_project_api_key_registered(svc, key)) return false;
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
 }
 
@@ -7178,6 +7181,19 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                  const char **out_reason,
                                  const char **out_content_type,
                                  femu_slice_t *out_body);
+
+static bool auth_dispatch_in_project(femu_services_t *svc,
+                                     const femu_http1_req_t *req,
+                                     const femu_rest_path_t *rp,
+                                     const femu_qparams_t *qp,
+                                     femu_slice_t default_project_id,
+                                     bool admin_bypass,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body);
 
 #define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
 
@@ -7207,6 +7223,27 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }
+  /* A request for another project a session registered runs in that project's store (`femu_auth_project.c`). */
+  auth_project_scope_t project;
+  if (!auth_project_enter(svc, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
+  bool answered = auth_dispatch_in_project(svc, req, rp, qp, project.active ? project.project : default_project_id, admin_bypass,
+                                           now, arena, AUTH_OUT);
+  if (!auth_project_leave(svc, &project, arena)) return auth_reply_oom(arena, AUTH_OUT);
+  return answered;
+}
+
+static bool auth_dispatch_in_project(femu_services_t *svc,
+                                     const femu_http1_req_t *req,
+                                     const femu_rest_path_t *rp,
+                                     const femu_qparams_t *qp,
+                                     femu_slice_t default_project_id,
+                                     bool admin_bypass,
+                                     femu_i128_t now,
+                                     femu_arena_t *arena,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_content_type,
+                                     femu_slice_t *out_body) {
   /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
   auth_tenant_scope_t scope;
   if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;

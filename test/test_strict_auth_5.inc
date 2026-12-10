@@ -26,7 +26,8 @@
   X(test_strict_auth_5_reset_password_policy) \
   X(test_strict_auth_5_verify_email_answer) \
   X(test_strict_auth_5_tenant_second_factors) \
-  X(test_strict_auth_5_oidc_provider_configs)
+  X(test_strict_auth_5_oidc_provider_configs) \
+  X(test_strict_auth_5_session_project)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -1831,4 +1832,81 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
     CHECK(!answered || st != 200U);
   }
   sac_close(&e);
+}
+
+/* --- Another project served by the daemon (a session of the control API) --- */
+
+/* A registry with the session of `demo-other` and its key `other-key`. */
+static femu_session_registry_t *sa5_other_session(void) {
+  femu_session_registry_t *reg = femu_sessions_create("p1", false);
+  CHECK(reg != NULL);
+  static const femu_slice_t kKeys[1] = {{(const uint8_t *)"other-key", 9U}};
+  static const bool kIsString[1] = {true};
+  femu_session_request_t rq;
+  memset(&rq, 0, sizeof(rq));
+  rq.has_project = true;
+  rq.project = femu_slice_from_cstr("demo-other");
+  rq.api_keys = kKeys;
+  rq.api_key_is_string = kIsString;
+  rq.api_key_count = 1U;
+  CHECK(femu_sessions_add(reg, &rq, NULL, 0U) == 200U);
+  return reg;
+}
+
+/* An API key a session declared selects that session's project, whose accounts are its own (identity_toolkit.rs
+   `request_project` 3388-3411, `api_key_project` 3477-3501; R18 auth-fs-cross `foreignToken`): its sign-up is an
+   account of that project with a token for it, which the daemon's project neither lists nor accepts, and the path
+   of either project reaches only its own accounts. A key no session declared is refused where the configuration
+   declares keys, and stays refused once its session is gone; it never writes to the daemon's project. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project(void) {
+  static const char kOtherLookup[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:lookup";
+  static const char kOtherDelete[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:delete";
+  static const femu_slice_t kDeclared[1] = {{(const uint8_t *)"fake-api-key", 12U}};
+  for (int profile = 0; profile < 3; profile++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)profile);
+    e.svc.profile.auth_api_keys = kDeclared;
+    e.svc.profile.auth_api_key_count = 1U;
+    femu_session_registry_t *reg = sa5_other_session();
+    /* Before the server hands the registry over, the session's key is unknown. */
+    const char *sign_up = "{\"email\":\"far@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}";
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U &&
+          sac_has(&e, "API_KEY_INVALID"));
+    e.svc.profile.auth_sessions = reg;
+    CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up)));
+    const char *tok = sa2_member(&e, "idToken");
+    const char *uid = sa2_member(&e, "localId");
+    const char *claims = sa2_jwt(&e.arena, tok).claims;
+    CHECK(strstr(claims, "\"aud\":\"demo-other\"") != NULL && strstr(claims, "securetoken.google.com/demo-other\"") != NULL);
+    /* The session's own: its key and its path find the account; the daemon's project does not. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=other-key", NULL, sat_token_body(&e, tok, NULL)) == 200U &&
+          sac_has(&e, uid));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far@example.com\"]}") == 200U && sac_has(&e, uid));
+    CHECK(sac_owner_post(&e, kSa5Lookup, "{\"email\":[\"far@example.com\"]}") == 200U && !sac_has(&e, uid));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 400U && !sac_has(&e, uid));
+    CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "far@example.com", NULL)) == 400U);
+    /* The daemon's accounts are not the session's either. */
+    const char *home = sa5_account(&e, "home1", "home1@example.com");
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", "key=other-key", NULL, sat_token_body(&e, home, NULL)) == 400U &&
+          !sac_has(&e, "home1"));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"localId\":[\"home1\"]}") == 200U && !sac_has(&e, "home1"));
+    CHECK(sac_owner_post(&e, kOtherDelete, "{\"localId\":\"home1\"}") != 200U || !sac_has(&e, "home1"));
+    CHECK(sa5_lookup_has(&e, "home1", "home1@example.com"));
+    /* A key nobody declared writes nowhere. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=nobody-key", NULL,
+                  "{\"email\":\"stray@example.com\",\"password\":\"password123\"}") == 400U && sac_has(&e, "API_KEY_INVALID"));
+    CHECK(sac_owner_post(&e, kSa5Lookup, "{\"email\":[\"stray@example.com\"]}") == 200U && !sac_has(&e, "stray"));
+    CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"stray@example.com\"]}") == 200U && !sac_has(&e, "stray"));
+    /* The session's account is deleted on its own path, and reads back as gone. */
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kOtherDelete, sa5_fmt(&e, "{\"localId\":\"%s\"}", uid))));
+    CHECK(sac_owner_post(&e, kOtherLookup, sa5_fmt(&e, "{\"localId\":[\"%s\"]}", uid)) == 200U && !sac_has(&e, uid));
+    CHECK(sa5_lookup_has(&e, "home1", "home1@example.com"));
+    /* Its session gone, the key is refused again. */
+    CHECK(femu_sessions_remove(reg, femu_slice_from_cstr("demo-other")) == 200U);
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U &&
+          sac_has(&e, "API_KEY_INVALID"));
+    e.svc.profile.auth_sessions = NULL;
+    femu_sessions_destroy(reg);
+    sac_close(&e);
+  }
 }
