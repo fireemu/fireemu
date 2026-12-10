@@ -126,6 +126,19 @@ fn cases() -> Vec<Vec<Step>> {
     ] {
         v.push(patch("/p.json", body));
     }
+    // Found by mutation testing: paths of different parents sent interleaved, placeholders that resolve against the
+    // location itself (`.value`, `.priority`) and child keys as long as those names, and walking into children.
+    for body in [
+        "{\"a/x\":1,\"b/x\":2,\"a/y\":3}", "{\"m/a\":1,\"n/a\":2,\"m/b\":3,\"n/b\":4,\"o\":5,\"m/c\":6}",
+        "{\"q/r/a\":1,\"q/s\":2,\"q/r/b\":3,\"t\":4,\"q/r/c\":5}",
+        "{\"d\":{\".value\":{\".sv\":{\"increment\":2}}}}", "{\"a\":{\".priority\":{\".sv\":{\"increment\":1}},\"x\":1}}",
+        "{\"a\":{\".value\":{\"x\":{\".sv\":{\"increment\":1}}},\".priority\":{\".sv\":{\"increment\":1}}}}",
+        "{\"d\":{\"zzzzzz\":{\".sv\":{\"increment\":1}}}}", "{\"a\":{\"zzzzzzzzz\":{\".sv\":{\"increment\":1}}}}",
+        "{\"c\":{\"x\":{\".sv\":{\"increment\":4}}}}", "{\"c\":{\"zz\":{\"q\":{\".sv\":{\"increment\":4}}}}}",
+        "{\"a\":{\"x\":{\".sv\":{\"increment\":1}},\".priority\":{\".sv\":{\"increment\":1}}}}",
+    ] {
+        v.push(patch("/p.json", body));
+    }
     // Base paths.
     for (target, body) in [
         ("/.json", "{\"p/a/x\":9}"), ("/.json", "{\"p\":null}"), ("/p/a.json", "{\"x\":9,\"z\":1}"), ("/p/a.json", "{\".priority\":9}"),

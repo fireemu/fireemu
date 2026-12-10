@@ -89,7 +89,8 @@ typedef struct {
   femu_arena_t *arena;
 } gather_t;
 
-/* Entries by their keys (a path before its descendants), then by rank. */
+/* Entries by their keys (a path before its descendants). Entries with the same keys stay in the order the sort got
+ * them, which is by rank (the sort is stable and starts from the map order). */
 static int entry_cmp(const gather_t *g, size_t a, size_t b) {
   size_t da = g->depths[a], db = g->depths[b];
   for (size_t k = 0U; k < da && k < db; k++) {
@@ -98,10 +99,7 @@ static int entry_cmp(const gather_t *g, size_t a, size_t b) {
       return c;
     }
   }
-  if (da != db) {
-    return da < db ? -1 : 1;
-  }
-  return g->rank[a] < g->rank[b] ? -1 : (g->rank[a] > g->rank[b] ? 1 : 0);
+  return da == db ? 0 : (da < db ? -1 : 1);
 }
 
 /* A stable bottom-up merge sort of `items` by `less_or_equal`. */
@@ -217,9 +215,7 @@ bool femu_rtdb_write_tree(const femu_slice_t *raw, const femu_slice_t *const *ke
     rank[idx[k]] = k;
   }
   gather_t g = {keys, depths, rank, arena};
-  for (size_t k = 0U; k < count; k++) {
-    idx[k] = k;
-  }
+  /* `idx` holds the entries in map order, so equal paths keep it through the stable sort. */
   merge_sort(idx, idx + count, count, entry_le, &g);
   return gather(&g, idx, 0U, count, 0U, root);
 }

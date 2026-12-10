@@ -42,10 +42,10 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_patch_trace(void) {
     fprintf(stderr, "rest-patch.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched\n",
             stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched);
   }
-  CHECK(stats.sequences == 838U);
+  CHECK(stats.sequences == 871U);
   CHECK(stats.sequences_cut == 0U);
   CHECK(stats.mismatched == 0U);
-  CHECK(stats.compared == stats.requests && stats.requests == 2547U);
+  CHECK(stats.compared == stats.requests && stats.requests == 2646U);
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 }
 
@@ -129,6 +129,59 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_write_order(void) {
   CHECK(root.count == 1U && root.children[0].leaf == 0U && root.children[0].count == 1U);
   CHECK(femu_rtdb_write_order(&root, order, 300U) == 2U && order[0] == 0U && order[1] == 2U);
   CHECK(femu_rtdb_write_order(&root, order, 1U) == 1U); /* the capacity bounds what is written */
+
+  /* Two texts of the same path among five entries (hashed order): the node keeps the one first in map order, whether
+     or not that is the first sent. Both ways round are seen. */
+  static const char *const k_same[4][2] = {{"/a", "a"}, {"a", "/a"}, {"a/", "//a"}, {"//a", "a/"}};
+  bool later_first = false;
+  for (size_t c = 0U; c < 4U; c++) {
+    femu_slice_t r5[5] = {femu_slice_from_cstr(k_same[c][0]), femu_slice_from_cstr(k_same[c][1]), femu_slice_from_cstr("b"),
+                          femu_slice_from_cstr("c"), femu_slice_from_cstr("d")};
+    femu_slice_t b[1] = {femu_slice_from_cstr("b")}, cc[1] = {femu_slice_from_cstr("c")}, d[1] = {femu_slice_from_cstr("d")};
+    const femu_slice_t *k5[5] = {a, a, b, cc, d};
+    size_t d5[5] = {1U, 1U, 1U, 1U, 1U}, map[5], rank[5];
+    CHECK(femu_rtdb_scala_order(r5, 5U, map));
+    for (size_t k = 0U; k < 5U; k++) rank[map[k]] = k;
+    size_t want = rank[0] < rank[1] ? 0U : 1U;
+    later_first = later_first || want == 1U;
+    CHECK(femu_rtdb_write_tree(r5, k5, d5, 5U, &arena, &root));
+    CHECK(femu_rtdb_write_order(&root, order, 300U) == 4U);
+    bool seen = false;
+    for (size_t k = 0U; k < root.count; k++) {
+      if (femu_slice_eq(root.children[k].key, a[0])) {
+        CHECK(root.children[k].leaf == want);
+        seen = true;
+      }
+    }
+    CHECK(seen);
+  }
+  CHECK(later_first);
+  femu_arena_destroy(&arena);
+
+  /* `femu_rtdb_json_resolve` refuses a placeholder with any sibling but `.priority`, wherever the sibling sorts. */
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_tree_t tree;
+  CHECK(femu_arena_init(&arena, 0U) && femu_rtdb_tree_init(&tree, &limits));
+  femu_rtdb_path_t at;
+  CHECK(femu_rtdb_path_parse((const uint8_t *)"p", 1U, &limits, &at) == FEMU_RTDB_OK);
+  static const struct {
+    const char *json;
+    femu_rtdb_err_t want;
+  } k_sv[] = {
+      {"{\".sv\":\"timestamp\"}", FEMU_RTDB_OK},
+      {"{\".sv\":\"timestamp\",\".priority\":1}", FEMU_RTDB_OK},
+      {"{\".sv\":\"timestamp\",\"y\":1}", FEMU_RTDB_ERR_INVALID_SERVER_VALUE},  /* the sibling sorts last */
+      {"{\".sv\":\"timestamp\",\".a\":1}", FEMU_RTDB_ERR_INVALID_SERVER_VALUE}, /* first */
+      {"{\"x\":{\".sv\":\"timestamp\",\"$\":1}}", FEMU_RTDB_ERR_INVALID_SERVER_VALUE},
+  };
+  for (size_t i = 0U; i < sizeof(k_sv) / sizeof(k_sv[0]); i++) {
+    femu_rtdb_json_read_t read;
+    CHECK(femu_rtdb_json_read((const uint8_t *)k_sv[i].json, strlen(k_sv[i].json), NULL, &arena, &read) ==
+          FEMU_RTDB_JSON_READ_OK);
+    const femu_rtdb_json_t *out = NULL;
+    CHECK(femu_rtdb_json_resolve(&tree, &at, read.json, 42, &arena, &out) == k_sv[i].want);
+  }
+  femu_rtdb_tree_destroy(&tree);
   femu_arena_destroy(&arena);
 }
 
