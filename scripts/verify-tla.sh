@@ -146,6 +146,11 @@ schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
 schedule_tlc_violation PubsubLease expire_early ExclusiveLease
 schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
 schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
+# Pub/Subの待つstrict Pull（native/pubsub/femu_ps_port.c、RESTの保留とgRPCのPullストリーム）: 1度だけ答える、去ったクライアントや答え済みのPullにリースしない、期限で必ず答える。約1.5万状態。
+schedule_tlc PubsubHeldPull "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubHeldPull keep_after_close NoLeaseToAbsent
+schedule_tlc_violation PubsubHeldPull keep_after_answer NoLeaseToAbsent
+schedule_tlc_violation PubsubHeldPull late_deadline WaitingWithinDeadline
 # Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce

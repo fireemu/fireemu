@@ -1,0 +1,13 @@
+Profile	Token	Credential	Transport	Call
+strict	configured	absent	grpc	unknown
+strict	configured	absent	rest	bad-body
+strict	configured	right	grpc	publisher
+strict	configured	right	rest	subscriber
+strict	configured	wrong	grpc	bad-body
+strict	none	absent	grpc	subscriber
+strict	none	right	rest	publisher
+strict	configured	repeated	rest	publisher
+strict	configured	api-key	grpc	publisher
+emulator	configured	wrong	grpc	publisher
+emulator	none	absent	rest	publisher
+emulator	configured	absent	grpc	bad-body

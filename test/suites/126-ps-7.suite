@@ -6,6 +6,8 @@ test_ps_7_token_not_logged
 test_ps_7_body_bounds
 test_ps_7_query_decoding
 test_ps_7_project_boundary
+test_ps_7_grpc_project_boundary
+test_ps_7_auth_pict
 test_ps_7_port
 test_ps_7_grpc_port
 test_ps_7_admission

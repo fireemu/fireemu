@@ -21,6 +21,8 @@
   X(test_ps_7_body_bounds)        \
   X(test_ps_7_query_decoding)     \
   X(test_ps_7_project_boundary)   \
+  X(test_ps_7_grpc_project_boundary) \
+  X(test_ps_7_auth_pict)          \
   X(test_ps_7_port)               \
   X(test_ps_7_grpc_port)          \
   X(test_ps_7_admission)
@@ -418,6 +420,285 @@ static FEMU_TEST_NOINLINE void test_ps_7_query_decoding(void) {
   CHECK(!femu_ps_decode_query(&arena, femu_slice_from_cstr("%ff"), &out));
   CHECK(femu_ps_decode_query(&arena, femu_slice_from_cstr(""), &out) && out.len == 0U);
   femu_arena_destroy(&arena);
+}
+
+static void ps7_pb_bytes(uint8_t *out, size_t *n, uint8_t tag, const char *value);
+
+/* One gRPC call on `svc`: the status, and the response bytes copied into `out` (up to `cap`). */
+static uint32_t ps7_grpc_call(femu_ps_service_t *svc, const char *method, const uint8_t *msg, size_t len, uint8_t *out,
+                         size_t cap, size_t *out_len) {
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
+  CHECK(femu_ps_grpc_unary(svc, femu_slice_from_cstr(method), &none, 0U, false, femu_slice_from_bytes(msg, len),
+                           ps7_reading(), &reply));
+  uint32_t status = reply.status;
+  if (out_len != NULL) *out_len = 0U;
+  if (out != NULL && reply.response.len <= cap) {
+    if (reply.response.len > 0U) memcpy(out, reply.response.ptr, reply.response.len);
+    if (out_len != NULL) *out_len = reply.response.len;
+  }
+  femu_ps_grpc_reply_free(&reply);
+  return status;
+}
+
+static size_t ps7_varint(const uint8_t *p, size_t len, size_t *at) {
+  size_t v = 0U;
+  for (unsigned shift = 0U; *at < len && shift < 28U; shift += 7U) {
+    uint8_t b = p[(*at)++];
+    v |= (size_t)(b & 0x7fU) << shift;
+    if ((b & 0x80U) == 0U) break;
+  }
+  return v;
+}
+
+/* The ack ids of a PullResponse (`received_messages` = 1, `ack_id` = 1); returns how many. */
+static size_t ps7_ack_ids(const uint8_t *resp, size_t len, char ids[][256], size_t cap) {
+  size_t n = 0U, at = 0U;
+  while (at < len && resp[at] == 0x0aU) {
+    at++;
+    size_t inner = ps7_varint(resp, len, &at);
+    size_t end = at + inner;
+    CHECK(end <= len);
+    if (at < end && resp[at] == 0x0aU && n < cap) {
+      size_t a = at + 1U;
+      size_t id_len = ps7_varint(resp, end, &a);
+      CHECK(id_len < 256U && a + id_len <= end);
+      memcpy(ids[n], resp + a, id_len);
+      ids[n][id_len] = '\0';
+      n++;
+    }
+    at = end;
+  }
+  return n;
+}
+
+/* An AcknowledgeRequest or ModifyAckDeadlineRequest: subscription = 1, ack_ids = 4 (Ack: 2), deadline = 3. */
+static size_t ps7_ack_request(uint8_t *out, const char *subscription, const char *ack_id, bool modify, int deadline) {
+  size_t n = 0U;
+  ps7_pb_bytes(out, &n, 0x0aU, subscription);
+  size_t id_len = strlen(ack_id);
+  out[n++] = modify ? 0x22U : 0x12U;
+  out[n++] = (uint8_t)(0x80U | (id_len & 0x7fU));
+  out[n++] = (uint8_t)(id_len >> 7U);
+  memcpy(out + n, ack_id, id_len);
+  n += id_len;
+  if (modify) {
+    out[n++] = 0x18U;
+    out[n++] = (uint8_t)deadline;
+  }
+  return n;
+}
+
+/* Project boundaries over gRPC, in both profiles: an ack id issued for one project's subscription acknowledges
+ * nothing on the same-named subscription of another project (the message comes back once nacked), and acknowledges
+ * on its own (it does not come back); another project's list is empty and the same leaf under it is NOT_FOUND. */
+static FEMU_TEST_NOINLINE void test_ps_7_grpc_project_boundary(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, strict != 0, NULL);
+    static uint8_t msg[1024], resp[4096];
+    size_t n = 0U, rlen = 0U;
+    const char *topics[2] = {"projects/demo-app/topics/orders", "projects/other-app/topics/orders"};
+    const char *subs[2] = {"projects/demo-app/subscriptions/s-1", "projects/other-app/subscriptions/s-1"};
+    for (size_t p = 0U; p < 2U; p++) {
+      n = 0U;
+      ps7_pb_bytes(msg, &n, 0x0aU, topics[p]);
+      CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/CreateTopic", msg, n, NULL, 0U, NULL) == 0U);
+      n = 0U;
+      ps7_pb_bytes(msg, &n, 0x0aU, subs[p]);
+      ps7_pb_bytes(msg, &n, 0x12U, topics[p]);
+      CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/CreateSubscription", msg, n, NULL, 0U, NULL) == 0U);
+    }
+    n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, topics[0]);
+    msg[n++] = 0x12U;
+    msg[n++] = 0x03U;
+    ps7_pb_bytes(msg, &n, 0x0aU, "x");
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/Publish", msg, n, NULL, 0U, NULL) == 0U);
+
+    uint8_t pull[96];
+    size_t pull_len = 0U;
+    ps7_pb_bytes(pull, &pull_len, 0x0aU, subs[0]);
+    pull[pull_len++] = 0x10U; /* return_immediately */
+    pull[pull_len++] = 0x01U;
+    pull[pull_len++] = 0x18U; /* max_messages = 1 */
+    pull[pull_len++] = 0x01U;
+    char ids[2][256];
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", pull, pull_len, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(ps7_ack_ids(resp, rlen, ids, 2U) == 1U);
+
+    /* Deny: the other project's subscription takes the id but acknowledges nothing. */
+    n = ps7_ack_request(msg, subs[1], ids[0], false, 0);
+    (void)ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Acknowledge", msg, n, NULL, 0U, NULL);
+    n = ps7_ack_request(msg, subs[0], ids[0], true, 0);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/ModifyAckDeadline", msg, n, NULL, 0U, NULL) == 0U);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", pull, pull_len, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(ps7_ack_ids(resp, rlen, ids, 2U) == 1U);
+    /* The other project's subscription has nothing. */
+    uint8_t other_pull[96];
+    size_t other_len = 0U;
+    ps7_pb_bytes(other_pull, &other_len, 0x0aU, subs[1]);
+    memcpy(other_pull + other_len, pull + pull_len - 4U, 4U);
+    other_len += 4U;
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", other_pull, other_len, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(rlen == 0U);
+
+    /* Allow: its own subscription acknowledges it for good. */
+    n = ps7_ack_request(msg, subs[0], ids[0], false, 0);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Acknowledge", msg, n, NULL, 0U, NULL) == 0U);
+    n = ps7_ack_request(msg, subs[0], ids[0], true, 0);
+    (void)ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/ModifyAckDeadline", msg, n, NULL, 0U, NULL);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", pull, pull_len, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(rlen == 0U);
+
+    /* Reads stay in their project. */
+    n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, "projects/third-app");
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/ListTopics", msg, n, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(rlen == 0U);
+    n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, "projects/third-app/topics/orders");
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/GetTopic", msg, n, NULL, 0U, NULL) == 5U);
+    n = 0U;
+    ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app");
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/ListTopics", msg, n, resp, sizeof(resp), &rlen) == 0U);
+    CHECK(rlen > 0U && memmem(resp, rlen, "other-app", 9U) == NULL && memmem(resp, rlen, topics[0], 31U) != NULL);
+    femu_ps_service_destroy(&svc);
+  }
+}
+
+/* --- PICT (verification/pict/pubsub-auth.pict) --- */
+
+static int ps7_pick(const char *value, const char *const *names, int count) {
+  for (int i = 0; i < count; i++) {
+    if (strcmp(value, names[i]) == 0) return i;
+  }
+  return -1;
+}
+
+/* One row: the verdict from the rule in the model's header, then the call. Accepted publisher/subscriber calls
+ * succeed; an accepted unknown method is UNIMPLEMENTED (REST: a 4xx other than 401/403) and an accepted undecodable
+ * body INTERNAL (REST: 400). */
+static void ps7_auth_row(char **f) {
+  static const char *const kProfile[] = {"emulator", "strict"};
+  static const char *const kToken[] = {"none", "configured"};
+  static const char *const kCredential[] = {"absent", "right", "wrong", "lowercase", "bare", "api-key", "repeated"};
+  static const char *const kTransport[] = {"rest", "grpc"};
+  static const char *const kCall[] = {"publisher", "subscriber", "unknown", "bad-body"};
+  int profile = ps7_pick(f[0], kProfile, 2), token = ps7_pick(f[1], kToken, 2);
+  int credential = ps7_pick(f[2], kCredential, 7), transport = ps7_pick(f[3], kTransport, 2);
+  int call = ps7_pick(f[4], kCall, 4);
+  CHECK(profile >= 0 && token >= 0 && credential >= 0 && transport >= 0 && call >= 0);
+  if (profile < 0 || token < 0 || credential < 0 || transport < 0 || call < 0) return;
+  femu_ps_service_t svc;
+  ps7_service(&svc, profile == 1, token == 1 ? "tok" : NULL);
+  /* demo-app's topic and subscription, created in the emulator profile's way (no credential needed there). */
+  bool was_strict = svc.strict;
+  svc.strict = false;
+  static uint8_t msg[256];
+  size_t n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/CreateTopic", msg, n, NULL, 0U, NULL) == 0U);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+  CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/CreateSubscription", msg, n, NULL, 0U, NULL) == 0U);
+  svc.strict = was_strict;
+
+  /* authentication.rs: 0 accepted, 1 missing, 2 invalid. */
+  int verdict = 0;
+  if (profile == 1) {
+    if (credential == 0) verdict = token == 1 ? 1 : 0;
+    else verdict = (credential == 1 && token == 1) ? 0 : 2;
+  }
+  femu_slice_t auths[2];
+  size_t auth_count = 0U;
+  static const char *const kValue[] = {NULL, "Bearer tok", "Bearer nope", "bearer tok", "tok", NULL, "Bearer tok"};
+  if (kValue[credential] != NULL) auths[auth_count++] = femu_slice_from_cstr(kValue[credential]);
+  if (credential == 6) auths[auth_count++] = femu_slice_from_cstr("Bearer tok");
+  bool api_key = credential == 5;
+
+  if (transport == 1) {
+    static const char *const kPath[] = {"/google.pubsub.v1.Publisher/GetTopic",
+                                        "/google.pubsub.v1.Subscriber/GetSubscription",
+                                        "/google.pubsub.v1.Subscriber/Nope", "/google.pubsub.v1.Publisher/GetTopic"};
+    n = 0U;
+    if (call == 3) {
+      msg[n++] = 0x0aU; /* a length running past the end */
+      msg[n++] = 0x7fU;
+    } else {
+      ps7_pb_bytes(msg, &n, 0x0aU,
+                   call == 1 ? "projects/demo-app/subscriptions/orders-sub" : "projects/demo-app/topics/orders");
+    }
+    femu_ps_grpc_reply_t reply;
+    femu_ps_grpc_reply_init(&reply);
+    CHECK(femu_ps_grpc_unary(&svc, femu_slice_from_cstr(kPath[call]), auths, auth_count, api_key,
+                             femu_slice_from_bytes(msg, n), ps7_reading(), &reply));
+    static const uint32_t kAccepted[] = {0U, 0U, 12U, 13U};
+    uint32_t want = verdict == 1 ? 7U : verdict == 2 ? 16U : kAccepted[call];
+    if (reply.status != want) {
+      fprintf(stderr, "ps7 auth pict %s/%s/%s/%s/%s: want %u, got %u\n", f[0], f[1], f[2], f[3], f[4], want,
+              reply.status);
+    }
+    CHECK(reply.status == want);
+    femu_ps_grpc_reply_free(&reply);
+  } else {
+    femu_http_header_t headers[3];
+    size_t header_count = 0U;
+    for (size_t i = 0U; i < auth_count; i++) {
+      headers[header_count].name = femu_slice_from_cstr("authorization");
+      headers[header_count++].value = auths[i];
+    }
+    if (api_key) {
+      headers[header_count].name = femu_slice_from_cstr("x-goog-api-key");
+      headers[header_count++].value = femu_slice_from_cstr("k");
+    }
+    static const char *const kMethod[] = {"GET", "GET", "POST", "PUT"};
+    static const char *const kTarget[] = {"/v1/projects/demo-app/topics/orders",
+                                          "/v1/projects/demo-app/subscriptions/orders-sub",
+                                          "/v1/projects/demo-app/topics/orders:nope", "/v1/projects/demo-app/topics/t-2"};
+    femu_ps_rest_reply_t reply;
+    femu_ps_rest_reply_init(&reply);
+    ps7_call(&svc, kMethod[call], femu_slice_from_cstr(kTarget[call]), headers, header_count,
+             femu_slice_from_cstr(call == 3 ? "{" : call == 2 ? "{}" : ""), &reply);
+    bool ok;
+    if (verdict == 1) ok = reply.status == 403U;
+    else if (verdict == 2) ok = reply.status == 401U;
+    else if (call <= 1) ok = reply.status == 200U;
+    else if (call == 3) ok = reply.status == 400U;
+    else ok = reply.status >= 400U && reply.status < 500U && reply.status != 401U && reply.status != 403U;
+    if (!ok) fprintf(stderr, "ps7 auth pict %s/%s/%s/%s/%s: got %u\n", f[0], f[1], f[2], f[3], f[4], reply.status);
+    CHECK(ok);
+    femu_ps_rest_reply_free(&reply);
+  }
+  femu_ps_service_destroy(&svc);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_7_auth_pict(void) {
+  static const char *const kFiles[2] = {"verification/pict/pubsub-auth.tsv", "verification/pict/pubsub-auth.seed.tsv"};
+  for (size_t file = 0U; file < 2U; file++) {
+    FILE *fp = fopen(kFiles[file], "r");
+    CHECK(fp != NULL);
+    if (fp == NULL) continue;
+    char line[256];
+    size_t rows = 0U;
+    bool header = true;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+      line[strcspn(line, "\r\n")] = '\0';
+      if (header) {
+        header = false;
+        continue;
+      }
+      if (line[0] == '\0') continue;
+      char *fields[6];
+      CHECK(ps2_split_tabs(line, fields, 6U) == 5U);
+      ps7_auth_row(fields);
+      rows++;
+    }
+    fclose(fp);
+    CHECK(rows >= (file == 0U ? 25U : 12U));
+  }
 }
 
 /* Project boundaries: a resource of one project is reached only through its own project's path. The same leaf under
