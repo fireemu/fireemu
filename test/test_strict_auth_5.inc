@@ -31,7 +31,8 @@
   X(test_strict_auth_5_import_hash_pict) \
   X(test_strict_auth_5_query_edges) \
   X(test_strict_auth_5_default_idp_configs) \
-  X(test_strict_auth_5_link_edges)
+  X(test_strict_auth_5_link_edges) \
+  X(test_strict_auth_5_second_factor_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2351,5 +2352,33 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_link_edges(void) {
   const char *session = sa5_phone_session(&e, "+16505550111");
   CHECK(sa5_ok(&e, sac_client(&e, "signInWithPhoneNumber", sa5_fmt(&e, "{\"sessionInfo\":\"%s\",\"code\":\"123456\",\"idToken\":\"\"}", session))));
   CHECK(sac_has(&e, "\"phoneNumber\":\"+16505550111\"") && sac_has(&e, "\"idToken\":\"ey"));
+  sac_close(&e);
+}
+
+/* Edges this writer's mutation left open: an imported second factor keeps the ID the row gives and gets a UUID only
+   without one (`batch_create` `mfaInfo`); the refusal of SMS second factors that are off is a tenant's, so the
+   project's sign-in finalize goes on to judge its pending credential (13666-13672). */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_second_factor_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+                                  "{\"users\":[{\"localId\":\"mi1\",\"email\":\"mi1@example.com\",\"emailVerified\":true,\"mfaInfo\":["
+                                  "{\"phoneInfo\":\"+16505550121\",\"mfaEnrollmentId\":\"given-1\"},{\"phoneInfo\":\"+16505550122\"}]}]}")));
+  CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#UploadAccountResponse\"}"));
+  CHECK(sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"mi1\"]}") == 200U);
+  CHECK(sac_has(&e, "\"mfaEnrollmentId\":\"given-1\""));
+  const char *second = strstr((const char *)e.c.body.ptr, "+16505550122");
+  CHECK(second != NULL);
+  const char *id_at = strstr(second, "\"mfaEnrollmentId\":\"");
+  if (id_at == NULL) {
+    /* The member may precede the phone number. */
+    const char *last = NULL;
+    for (const char *p = (const char *)e.c.body.ptr; (p = strstr(p, "\"mfaEnrollmentId\":\"")) != NULL; p++) last = p;
+    id_at = last;
+  }
+  CHECK(id_at != NULL && sa5_is_uuid4(sa5_fmt(&e, "%.36s", id_at + strlen("\"mfaEnrollmentId\":\""))));
+  uint16_t st = sa5_v2(&e, kSa5MfaSignInFinalize,
+                       "{\"mfaPendingCredential\":\"not-a-credential\",\"phoneVerificationInfo\":{\"sessionInfo\":\"s\",\"code\":\"123456\"}}");
+  CHECK(st == 400U && !sac_has(&e, kSa5SmsOff));
   sac_close(&e);
 }
