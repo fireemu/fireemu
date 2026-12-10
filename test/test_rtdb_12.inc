@@ -984,6 +984,50 @@ static void test_rtdb_12_lexical_edges(void) {
   rt12_expect_error("A", "1:1: Parse error.");
   rt12_expect_error("Z", "1:1: Parse error.");
   rt12_expect_error("t", "1:2: Unexpected EOF.");
+  /* Names: the first letter (and the characters beside the ranges), `\u` escapes in a name (a surrogate decodes to
+     U+FFFD in the message). Strings: surrogate pairs at the edges of both halves, and halves left alone. Regular
+     expressions: anchors, counts left open. Where an expression ends, and the line and column of the end. All of
+     these answers were checked against the reference (rtdb-rules-answers of the differential oracle). */
+  rt12_expect_error("{\"rules\":{\".read\":\"a\"}}", "1:20: Unknown variable 'a'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"z\"}}", "1:20: Unknown variable 'z'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"A\"}}", "1:20: Unknown variable 'A'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"Z\"}}", "1:20: Unknown variable 'Z'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"`\"}}", "1:21: illegal character");
+  rt12_expect_error("{\"rules\":{\".read\":\"{\"}}", "1:21: missing } in compound statement");
+  rt12_expect_error("{\"rules\":{\".read\":\"@\"}}", "1:21: missing name after .@");
+  rt12_expect_error("{\"rules\":{\".read\":\"[\"}}", "1:21: missing ] after element list");
+  rt12_expect_dump("{\"rules\":{\".read\":\"\\\\u0061uth != null\"}}", "{.read=(!= @0:B v:auth null)}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"a\\\\u0075th != null\"}}", "{.read=(!= @0:B v:auth null)}");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\uD800 != null\"}}", "1:21: Unknown variable '\xEF""\xBF""\xBD""'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\uDFFF != null\"}}", "1:21: Unknown variable '\xEF""\xBF""\xBD""'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\uD7FF != null\"}}", "1:21: Unknown variable '\xED""\x9F""\xBF""'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\uE000 != null\"}}", "1:21: Unknown variable '\xEE""\x80""\x80""'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\u004F != null\"}}", "1:21: Unknown variable 'O'.");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\\\u004f != null\"}}", "1:21: Unknown variable 'O'.");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uD7FF\\\\uD800' == auth.uid\"}}", "{.read=(== @0:B u:\"\\xED\\x9F\\xBF\\xED\\xA0\\x80\" (.uid @18:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uDBFF\\\\uDC00\\\\uDBFF\\\\uDFFF' == auth.uid\"}}", "{.read=(== @0:B s:\"\\xF4\\x8F\\xB0\\x80\\xF4\\x8F\\xBF\\xBF\" (.uid @30:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uDBFF\\\\uE000' == auth.uid\"}}", "{.read=(== @0:B u:\"\\xED\\xAF\\xBF\\xEE\\x80\\x80\" (.uid @18:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uDC00\\\\uDFFF\\\\uE000' == auth.uid\"}}", "{.read=(== @0:B u:\"\\xED\\xB0\\x80\\xED\\xBF\\xBF\\xEE\\x80\\x80\" (.uid @24:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'x\\\\uD800' == auth.uid\"}}", "{.read=(== @0:B u:\"x\\xED\\xA0\\x80\" (.uid @13:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\uD800\\\\uDBFF' == auth.uid\"}}", "{.read=(== @0:B u:\"\\xED\\xA0\\x80\\xED\\xAF\\xBF\" (.uid @18:SNBJE v:auth))}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/$/)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/$/)}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/^/)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/^/)}");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a$$/)\"}}", "1:37: Illegal regular expression, unescaped ^, ^ can only appear at the end of regular expressions");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/^^a/)\"}}", "1:37: Illegal regular expression, unescaped ^, ^ can only appear at the end of regular expressions");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/a{2}/)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/a{2}/)}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/a{2}$/)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/a{2}$/)}");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/a{2,}/)\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/a{2,}/)}");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a{/)\"}}", "1:37: Illegal regular expression, integer expected at position 4");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a{2/)\"}}", "1:37: Illegal regular expression, expected '}' at position 5");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(/a{2,/)\"}}", "1:37: Illegal regular expression, expected '}' at position 6");
+  rt12_expect_error("{\"rules\":{\".read\":\"auth.uid.matches(//)\"}}", "1:40: Unexpected end of expression");
+  rt12_expect_dump("{\"rules\":{\".read\":\"auth.uid.matches(/a/)\\n\"}}", "{.read=(call=matches @0:B (.matches @0:SNBJEm=matches (.uid @0:SNBJE v:auth)) re:/a/)}");
+  rt12_expect_error("{\"rules\":{\".read\":\"true &&\"}}", "1:27: Unexpected end of expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"true &&\\n\"}}", "1:28: Unexpected end of expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"\\ntrue &&\"}}", "1:28: Unexpected end of expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"true\\n&&\\n\"}}", "1:22: Unexpected end of expression");
+  rt12_expect_error("{\"rules\":{\".read\":\"(true\"}}", "1:25: missing ) in parenthetical");
+  rt12_expect_error("{\"rules\":{\".read\":\"x\\ny\"}}", "1:23: Rule expressions may not contain multiple expressions.");
 }
 
 /* --- The steps of the regex check: pinned, so a sort or a split that costs more (or less) is seen --- */
