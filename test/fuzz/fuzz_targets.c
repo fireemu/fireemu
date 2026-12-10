@@ -1622,6 +1622,9 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   free(after);
   free(target_copy);
   femu_rtdb_db_destroy(db);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_UI_PATH)
 #include "femu_ui.h"
 #include "femu_ui_assets.h"
