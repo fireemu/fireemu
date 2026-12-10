@@ -7,7 +7,17 @@ set -eu
 cd "$(dirname "$0")/.."
 ref=${1:-"$HOME/work/firebase-emulator"}
 head_ref=$(sed 's/^ref: //' "$ref/.git/HEAD")
-if [ -f "$ref/.git/$head_ref" ]; then commit=$(cat "$ref/.git/$head_ref"); else commit=$head_ref; fi
+if [ -f "$ref/.git/$head_ref" ]; then
+  commit=$(cat "$ref/.git/$head_ref")
+elif [ -f "$ref/.git/packed-refs" ] && grep -q " $head_ref\$" "$ref/.git/packed-refs"; then
+  commit=$(grep " $head_ref\$" "$ref/.git/packed-refs" | cut -d' ' -f1)
+else
+  commit=$head_ref
+fi
+case "$commit" in
+  *[!0-9a-f]* | "") echo "ui-bundle: cannot read the reference commit ($commit)" >&2; exit 1 ;;
+esac
+[ "${#commit}" -eq 40 ] || { echo "ui-bundle: cannot read the reference commit ($commit)" >&2; exit 1; }
 out=$(mktemp -d "${TMPDIR:-/tmp}/femu-ui-dist.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 pnpm -C "$ref/ui" exec tsc --noEmit -p tsconfig.json
