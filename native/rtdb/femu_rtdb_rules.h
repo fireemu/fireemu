@@ -289,7 +289,7 @@ static inline uint32_t femu_rtdb_rules_surrogate_pair(uint32_t high, uint32_t lo
   _ensures(return >= 65536 && return <= 1114111)
   _ensures(return == 65536 + (high - 55296) * 1024 + (low - 56320))
 {
-  return 0x10000U + ((high - 0xD800U) << 10) + (low - 0xDC00U);
+  return 0x10000U + (high - 0xD800U) * 1024U + (low - 0xDC00U);
 }
 
 /* The value of the hex digit `c`, or 16 when it is none. */

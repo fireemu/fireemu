@@ -830,20 +830,25 @@ static void test_rtdb_12_regex_guard(void) {
   optionals = rt12_repeat("^", "a?", 300U, "$");
   CHECK(strcmp(rt12_admit(optionals, false), "") == 0);
   free(optionals);
+  /* Sorting counts against the steps (a comparison a quarter of a step): wide classes under nested counts spend most
+     of their time sorting, and uncounted these took 4 to 6 s of CPU before the bound stopped them (the reference
+     answers the guard or does not answer). */
+  CHECK(strcmp(rt12_admit(".{1,20}{5,570}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  CHECK(strcmp(rt12_admit(".{1,50}{5,570}$", true), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
   CHECK(strlen(FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) < 200U);
   CHECK(strstr(FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, "250000 automaton states") != NULL);
   CHECK(strstr(FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, "1000000 transitions") != NULL);
   CHECK(strstr(FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, "100000000 steps") != NULL);
   /* The steps are counted over one load: literals that each pass alone are refused once the file as a whole has
      taken the budget, and the next load starts afresh. */
-  char *one = rt12_repeat("{\"rules\":{\"k\":{\".read\":\"'x'.matches(/^", "a?", 600U, "$/)\"}}}");
+  char *one = rt12_repeat("{\"rules\":{\"k\":{\".read\":\"'x'.matches(/^", "a?", 450U, "$/)\"}}}");
   rt12_expect(one, "ok");
   free(one);
-  char *unit = rt12_repeat(",\"k\":{\".read\":\"'x'.matches(/^", "a?", 600U, "$/)\"}");
+  char *unit = rt12_repeat(",\"k\":{\".read\":\"'x'.matches(/^", "a?", 450U, "$/)\"}");
   size_t unit_len = strlen(unit);
   char *file = (char *)malloc(unit_len * 3U + 64U);
   CHECK(file != NULL);
-  size_t at = (size_t)sprintf(file, "{\"rules\":{\"j\":{}");
+  size_t at = (size_t)snprintf(file, 64U, "{\"rules\":{\"j\":{}");
   for (int i = 0; i < 3; i++) {
     memcpy(file + at, unit, unit_len);
     file[at + 2U] = (char)('k' + i);

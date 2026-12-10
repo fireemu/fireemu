@@ -76,6 +76,13 @@ def main():
         ("long word in group x1, 4M", "^(" + "a" * 4100000 + "){1}$"),
         ("many small groups", "^" + "(a|b)" * 4990 + "$"),
         ("many small groups floating", "(a|b){0,2}" * 800),
+        # RTDB-12bの検証役が見つけた、ソートが重い形（全域クラスの回数指定の入れ子）。
+        ("nested counts .{1,20}{5,570}", ".{1,20}{5,570}$"),
+        ("nested counts .{1,50}{5,570}", ".{1,50}{5,570}$"),
+        ("nested counts .{1,1000}{5,570}", ".{1,1000}{5,570}$"),
+        ("nested counts a{1,1000}{5,570}", "a{1,1000}{5,570}$"),
+        ("nested counts .{1,50}{5,300}", ".{1,50}{5,300}$"),
+        ("nested counts [^a]{1,50}{5,570}", "[^a]{1,50}{5,570}$"),
     ]
     # One file with many costly literals: the steps are counted over the whole load.
     many = ",".join('"k%d":{".read":%s}' % (i, json.dumps("'x'.matches(/\\w{%d}/)" % (2000 + i))) for i in range(200))

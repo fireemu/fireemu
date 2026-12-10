@@ -8,6 +8,7 @@
 #
 #   sh verification/rtdb-rules/run-oracle.sh <作業用ディレクトリ> [参照実装のチェックアウト]
 #
+# FEMU_ORACLE_MODE=diff でオラクルの全項目（make diff-testと同じ）を流す（既定はrtdb-rules）。
 # FEMU_RTDB_RULES_SCALE（件数の倍率）、FEMU_RTDB_RULES_SEED（乱数の種）、FEMU_RTDB_RULES_TEXTS=1（拒否の文言ごとの件数）。
 set -eu
 cd "$(dirname "$0")/../.."
@@ -21,4 +22,4 @@ rm -rf "$work/tree/tools/diff-oracle/src"
 cp -R "$root/tools/diff-oracle/src" "$work/tree/tools/diff-oracle/src"
 cp "$root/tools/diff-oracle/Cargo.toml" "$root/tools/diff-oracle/Cargo.lock" "$work/tree/tools/diff-oracle/"
 ln -sfn "$reference" "$work/firebase-emulator"
-CARGO_TARGET_DIR="$work/target" cargo run --release --manifest-path "$work/tree/tools/diff-oracle/Cargo.toml" -- rtdb-rules "$root/build/femu_cli"
+CARGO_TARGET_DIR="$work/target" cargo run --release --manifest-path "$work/tree/tools/diff-oracle/Cargo.toml" -- "${FEMU_ORACLE_MODE:-rtdb-rules}" "$root/build/femu_cli"
