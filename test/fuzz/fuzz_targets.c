@@ -626,6 +626,66 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_RTDB_REGEX)
+#include "../rtdb12b/femu_rtdb_regex_probe.h"
+#include "../rtdb12b/femu_rtdb_java21_case.c"
+#include "../rtdb12b/femu_rtdb_regex_admission.c"
+#include "../rtdb12b/femu_rtdb_regex_admission_dfa.c"
+/* RTDBのRulesの正規表現リテラルの受け入れ判定: 先頭1バイトがフラグ（bit0が`/i`）、残りがパターン。
+   製品の判定（rt12b_admit経由のfemu_rtdb_rules_regex_admit）と、テスト専用の第2実装（test/rtdb12b）に同じ入力を掛け、
+   答えが一致すること（どちらかが自前の上限で止まった場合は、製品が受理していないこと）を確かめる。
+   第2実装については、既定の上限と小さい上限の両方で判定し、作業量とメモリが上限に収まること、同じ入力は同じ答えに
+   なること、小さい上限が答えを変えるなら必ず「上限超過」になること（拒否が受理に化けない）も確かめる。 */
+#define RT12B_FUZZ_PRODUCT_STEPS 20000000U
+#define RT12B_FUZZ_SECOND_WORK (1ULL << 24)
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size == 0U) return 0;
+  bool ci = (data[0] & 1U) != 0U;
+  const uint8_t *pattern = data + 1;
+  size_t len = size - 1U;
+
+  /* Lowered bounds on both sides keep one input under the fuzzer's 10 s timeout under ASan (at the full bounds,
+     the product takes seconds of native CPU on nested counts of wide classes and the second implementation more);
+     a lowered bound only turns an answer into its bound's refusal, which the comparison below allows. The full
+     bounds are measured by verification/rtdb-12b/measure_regex_bounds.py and asked by the differential oracle. */
+  femu_rtdb_rules_regex_debug_max_work(RT12B_FUZZ_PRODUCT_STEPS);
+  const femu_rtdb_regex_admission_limits_t bounds = {RT12B_FUZZ_SECOND_WORK, FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES};
+  femu_rtdb_regex_admission_t full, again, small;
+  femu_rtdb_err_t err = femu_rtdb_regex_admission_check(pattern, len, ci, &bounds, &full);
+  FUZZ_REQUIRE((err == FEMU_RTDB_OK) == (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM));
+  FUZZ_REQUIRE(full.kind <= FEMU_RTDB_REGEX_UNCHECKED_OOM);
+  FUZZ_REQUIRE(full.message == femu_rtdb_regex_admission_message(full.kind));
+  FUZZ_REQUIRE((full.kind == FEMU_RTDB_REGEX_ADMITTED) == (full.message == NULL));
+  FUZZ_REQUIRE(full.work <= RT12B_FUZZ_SECOND_WORK);
+  FUZZ_REQUIRE(full.peak_bytes <= FEMU_RTDB_REGEX_DEFAULT_MAX_BYTES);
+
+  (void)femu_rtdb_regex_admission_check(pattern, len, ci, &bounds, &again);
+  if (full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && again.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    FUZZ_REQUIRE(again.kind == full.kind && again.work == full.work && again.peak_bytes == full.peak_bytes);
+  }
+
+  femu_rtdb_regex_admission_limits_t limits = {.max_work = 1U + ((uint64_t)(data[0] >> 1) << 9), .max_bytes = (size_t)1U << 20};
+  (void)femu_rtdb_regex_admission_check(pattern, len, ci, &limits, &small);
+  FUZZ_REQUIRE(small.work <= limits.max_work && small.peak_bytes <= limits.max_bytes);
+  if (small.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM && full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    FUZZ_REQUIRE(small.kind == full.kind || small.kind == FEMU_RTDB_REGEX_REFUSED_LIMIT);
+  }
+
+  rt12b_answer_t product = rt12b_admit(pattern, len, ci);
+  FUZZ_REQUIRE(product != RT12B_UNKNOWN);
+  if (product != RT12B_OOM && full.kind != FEMU_RTDB_REGEX_UNCHECKED_OOM) {
+    switch (full.kind) {
+      case FEMU_RTDB_REGEX_ADMITTED: FUZZ_REQUIRE(product == RT12B_OK || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_RESOURCE: FUZZ_REQUIRE(product == RT12B_RESOURCE || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_CASE_RANGE: FUZZ_REQUIRE(product == RT12B_CASE_RANGE || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_GRAMMAR: FUZZ_REQUIRE(product == RT12B_GRAMMAR || product == RT12B_LIMIT); break;
+      case FEMU_RTDB_REGEX_REFUSED_ENCODING: FUZZ_REQUIRE(product == RT12B_ENCODING); break;
+      default: break; /* 第2実装の上限: 比べる答えが無い */
+    }
+  }
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_PS_REGISTRY)
 #include "femu_arena.h"
 #include "femu_ps_pb_delivery.h"

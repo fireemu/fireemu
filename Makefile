@@ -196,6 +196,7 @@ FUZZ_TARGETS := json http1 h2_grpc grpc_dispatch re2 cel functions ws
 FUZZ_TARGETS += pubsub
 FUZZ_TARGETS += ps_pb
 FUZZ_TARGETS += pwhash
+FUZZ_TARGETS += rtdb_regex
 FUZZ_TARGETS += ps_registry
 FUZZ_TARGETS += ps_delivery
 FUZZ_TARGETS += rtdb_json
