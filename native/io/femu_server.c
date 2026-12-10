@@ -23,6 +23,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
 #include "femu_control_sessions.h"
+#include "femu_firestore_admin.h"
 #include "femu_product_port.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
@@ -1689,12 +1690,22 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                       ka);
       return;
     }
+    /* `{project}` loads the `(default)` database's rules; `{project}/databases/{database}` loads that database's own
+     * (reference `rest/mod.rs` 1025-1041), for an id production could create. */
+    femu_slice_t sr_database = rp.segment_count == 6U ? rp.segments[5] : femu_slice_from_cstr("(default)");
+    if (!femu_fs_database_id_creatable(sr_database)) {
+      send_http1_json(srv, c, 400U, "Bad Request",
+                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"the project of a securityRules "
+                      "load must be named, and a database as projects/{project}/databases/{database}\"}}",
+                      ka);
+      return;
+    }
     uint16_t st_code = 500U;
     const char *st_reason = "Internal Server Error";
     const char *st_ct = "application/json";
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
-    (void)femu_services_handle_put_rules(
-        &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    (void)femu_services_handle_put_database_rules(
+        &srv->services, sr_database, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
     if (st_code == 200U) {
       /* The emulator route answers an empty object on success (reference `rest/mod.rs`). */
       rbody = femu_slice_from_cstr("{}");

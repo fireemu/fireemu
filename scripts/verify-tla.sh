@@ -181,5 +181,10 @@ schedule_tlc SessionAuthStores "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SessionAuthStores fallback NoCrossSession
 schedule_tlc_violation SessionAuthStores no_bump_restore NoStaleEpoch
 schedule_tlc_violation SessionAuthStores serial_reuse NoStaleEpoch
+# Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
+schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
+schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
