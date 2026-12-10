@@ -15,6 +15,13 @@
 #include "femu_ps_push.h"
 #include "femu_ps_registry.h"
 
+/* A peer that closed early must not raise SIGPIPE (macOS sets SO_NOSIGPIPE on the socket instead). */
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SEND_FLAGS 0
+#endif
+
 /* The push backoff of one subscription incarnation (`PushBackoff`). */
 typedef struct {
   uint8_t *name;
@@ -256,7 +263,7 @@ static step_t advance_request(worker_t *w, uint64_t now_ms) {
     w->connected = true;
   }
   while (w->sent < w->request.len) {
-    ssize_t n = send(w->fd, w->request.ptr + w->sent, w->request.len - w->sent, 0);
+    ssize_t n = send(w->fd, w->request.ptr + w->sent, w->request.len - w->sent, SEND_FLAGS);
     if (n > 0) {
       w->sent += (size_t)n;
       continue;
