@@ -28,7 +28,8 @@
   X(test_rtdb_12b_deep_nesting)            \
   X(test_rtdb_12b_limits)                  \
   X(test_rtdb_12b_oom)                     \
-  X(test_rtdb_12b_golden)
+  X(test_rtdb_12b_golden)                  \
+  X(test_rtdb_12b_product_regressions)
 
 /* --- Helpers --- */
 
@@ -973,5 +974,40 @@ static FEMU_TEST_NOINLINE void test_rtdb_12b_golden(void) {
           "on %zu literals)\n", rows, product_limited[0], product_limited[1], second_limited, rx_product_limited);
   CHECK(rows >= 3000U && ci_rows >= 500U);
   CHECK(kinds[0] >= 1000U && kinds[1] >= 100U && kinds[2] >= 5U && kinds[3] >= 20U);
+  CHECK(rx_failures == 0U);
+}
+
+/* --- test/data/rtdb/regex-admission-regress.golden: literals a version of the product once answered wrongly --- */
+
+/* At the product's full bounds: exactly the reference's answer (no bound of its own on these). */
+static FEMU_TEST_NOINLINE void test_rtdb_12b_product_regressions(void) {
+  FILE *fp = rt1_open_corpus("regex-admission-regress.golden");
+  static char line[1 << 14];
+  static uint8_t pattern[1 << 13];
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    size_t len = strlen(line);
+    while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) line[--len] = '\0';
+    if (len == 0U || line[0] == '#') continue;
+    char *cols[4];
+    CHECK(split_tsv_cols(line, cols, 4U) == 3U);
+    size_t hex_len = strlen(cols[0]), plen = 0U;
+    CHECK(hex_len % 2U == 0U && hex_len / 2U <= sizeof(pattern));
+    for (size_t i = 0U; i < hex_len; i += 2U) {
+      unsigned byte = 0U;
+      CHECK(sscanf(cols[0] + i, "%2x", &byte) == 1);
+      pattern[plen++] = (uint8_t)byte;
+    }
+    bool ci = strcmp(cols[1], "1") == 0;
+    rt12b_answer_t got = rt12b_admit(pattern, plen, ci);
+    if (strcmp(rt12b_name(got), cols[2]) != 0) {
+      fprintf(stderr, "rtdb-12b regression row %zu: /%.*s/%s: the reference answers %s, the product %s\n", rows,
+              (int)plen, (const char *)pattern, ci ? "i" : "", cols[2], rt12b_name(got));
+      rx_failures++;
+    }
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows == 7U);
   CHECK(rx_failures == 0U);
 }

@@ -13,3 +13,4 @@ test_rtdb_12b_deep_nesting
 test_rtdb_12b_limits
 test_rtdb_12b_oom
 test_rtdb_12b_golden
+test_rtdb_12b_product_regressions
