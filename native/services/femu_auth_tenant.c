@@ -543,13 +543,31 @@ static void tn_epoch_text(const femu_services_t *svc, uint64_t incarnation, femu
   memcpy(msg, kLabel, sizeof(kLabel));
   femu_tx_pack_u64_be(msg + sizeof(kLabel), svc->auth_session_epoch);
   femu_tx_pack_u64_be(msg + sizeof(kLabel) + 8U, incarnation);
-  if (tenant.len > 0U) memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + tenant.len), mac);
+  size_t scope_len = tenant.len;
+  if (tenant.len > 0U) {
+    memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
+  } else {
+    /* The project: every wipe of its accounts is another epoch. With none it is the epoch it always was. A tenant's
+     * message is told apart by its incarnation, which is never the project's zero. */
+    uint64_t wipes = auth_project_wipe_count(&svc->auth_store);
+    if (wipes > 0ULL) {
+      femu_tx_pack_u64_be(msg + sizeof(kLabel) + 16U, wipes);
+      scope_len = 8U;
+    }
+  }
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + scope_len), mac);
   for (size_t i = 0U; i < 32U; i++) {
     out[2U * i] = kHex[mac[i] >> 4];
     out[2U * i + 1U] = kHex[mac[i] & 15U];
   }
   out[64] = '\0';
+}
+
+uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store) {
+  femu_slice_t stored;
+  uint64_t count = 0ULL;
+  if (!femu_btree_get(project_store, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), &stored) || !tn_parse_u64(stored, &count, NULL)) return 0ULL;
+  return count;
 }
 
 void auth_session_epoch_text(const femu_services_t *svc, char out[65]) {
@@ -604,7 +622,7 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
     return auth_reply_oom(arena, AUTH_OUT);
   }
   char next[24];
-  int n = snprintf(next, sizeof(next), "%" PRIu64, seq + 1ULL);
+  int n = snprintf(next, sizeof(next), "%" PRIu64, (uint64_t)(seq + 1ULL));
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
   if (!tn_store_record(&staged, id, seq, doc, arena) ||
@@ -705,7 +723,8 @@ typedef enum {
   TN_ROUTE_END_USER,      /* v1/accounts:*, v2/accounts/mfa*, the legacy relying party */
   TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
-  TN_ROUTE_CLIENT_CONFIG  /* v2/passwordPolicy, v2/recaptchaConfig */
+  TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
+  TN_ROUTE_TENANT_IDP     /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] (strict) */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -732,6 +751,16 @@ static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tena
     for (size_t i = a + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
     out_rp->segment_count = n - 2U;
     return TN_ROUTE_TENANT_PATH;
+  }
+  /* A tenant's provider configurations (OIDC and default IdPs, `admin/` prefixed or not): the path without its
+   * tenant, run in the tenant's store. */
+  size_t v = a < n && tn_is(s[a], "admin") ? a + 1U : a;
+  if (n >= v + 6U && tn_is(s[v], "v2") && tn_is(s[v + 1U], "projects") && (n == v + 6U || n == v + 7U) && tn_is(s[v + 3U], "tenants") &&
+      (tn_is(s[v + 5U], "oauthIdpConfigs") || tn_is(s[v + 5U], "defaultSupportedIdpConfigs")) && rp->custom_method.len == 0U) {
+    *out_tenant = s[v + 4U];
+    for (size_t i = v + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
+    out_rp->segment_count = n - 2U;
+    return TN_ROUTE_TENANT_IDP;
   }
   if (tn_is(s[a], "v1") && tn_is(s[a + 1U], "accounts") && n == a + 2U) return TN_ROUTE_END_USER;
   if (a == 1U && n == 4U && tn_is(s[1], "v2") && tn_is(s[2], "accounts")) return TN_ROUTE_END_USER;
@@ -969,7 +998,6 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const char **out_content_type,
                        femu_slice_t *out_body) {
   (void)default_project_id;
-  (void)admin_bypass;
   (void)now;
   memset(scope, 0, sizeof(*scope));
   g_tenant.active = false;
@@ -977,6 +1005,21 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
+  if (route == TN_ROUTE_TENANT_IDP) {
+    /* Served under strict only, and only to the owner (any other caller gets the route's own refusal, which says
+     * nothing of the tenant): the named tenant must exist. */
+    if (!strict) return false;
+    scope->rp = *rp;
+    if (!admin_bypass) return false;
+    uint64_t inc;
+    const femu_json_val_t *doc;
+    if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
+      return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
+    }
+    (void)tn_classify(rp, &path_tenant, &scope->rp);
+    if (!tn_install(svc, path_tenant, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
 
   femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
   femu_json_val_t body;
@@ -1077,6 +1120,13 @@ bool auth_tenant_enter(femu_services_t *svc,
     if (denial != NULL) {
       return secure_token && strict ? auth_config_reply_v2(arena, 400U, denial, AUTH_OUT) : auth_reply_invalid(arena, denial, AUTH_OUT);
     }
+  }
+  /* A disabled tenant refuses its administrators' lookups too (identity_toolkit.rs 4956-4964). Only the
+   * administrator is told so: any other caller gets the route's own refusal, which says nothing of the tenant. */
+  if (strict && admin_bypass && (route == TN_ROUTE_TENANT_PATH || route == TN_ROUTE_PROJECT_ADMIN) &&
+      tn_method_is(tn_method(&scope->rp), "lookup") && tn_is(scope->rp.segments[scope->rp.segment_count - 1U], "accounts")) {
+    const femu_json_val_t *jdisable = femu_json_object_get(doc, femu_slice_from_cstr("disableAuth"));
+    if (jdisable != NULL && jdisable->kind == FEMU_JSON_BOOL && jdisable->u.bool_val) return auth_reply_invalid(arena, "TENANT_DISABLED", AUTH_OUT);
   }
   if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
   return false;

@@ -18,7 +18,9 @@
  *                                         bit 1 letter-or-number, bit 2 label value char, bit 3 Debug escapes it
  *   DBG <text>                            Rust `{:?}` of the string -> OK <escaped>
  *   PBGEN / PBDEC                         the protobuf codec (femu_ps_pb_diff.c)
- *   REG <op> ...                          the registry (femu_ps_registry_diff.c) */
+ *   REG <op> ...                          the registry (femu_ps_registry_diff.c)
+ *   DLV <op> ...                          publish and delivery on that registry (femu_ps_delivery_diff.c)
+ *   DLT <op> ...                          dead-letter forwarding on that registry (femu_ps_dead_letter_diff.c) */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -29,6 +31,14 @@ int femu_ps_diff_main(FILE *in, FILE *out);
 bool femu_ps_pb_diff_handle(FILE *out, char **fields, size_t nf);
 /* Handles one registry command; false when the request is not understood. */
 bool femu_ps_registry_diff_handle(FILE *out, char **fields, size_t nf);
+/* The registry of the `REG` commands (NULL before `REG NEW`). */
+struct femu_ps_registry *femu_ps_registry_diff_registry(void);
+/* Handles one delivery command; false when the request is not understood. */
+bool femu_ps_delivery_diff_handle(FILE *out, char **fields, size_t nf);
+/* Handles one dead-letter command; false when the request is not understood. */
+bool femu_ps_dead_letter_diff_handle(FILE *out, char **fields, size_t nf);
+/* Releases the transfers the dead-letter commands remembered. */
+void femu_ps_dead_letter_diff_end(void);
 /* Frees the registry the commands worked on. */
 void femu_ps_registry_diff_end(void);
 

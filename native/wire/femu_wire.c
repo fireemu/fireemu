@@ -963,11 +963,11 @@ bool femu_http1_format_response(femu_arena_t *arena,
     dst[pos++] = '\n';
   }
   for (size_t i = 0U; i < extra_count; i++) {
-    memcpy(dst + pos, extra_headers[i].name.ptr, extra_headers[i].name.len);
+    if (extra_headers[i].name.len > 0U) memcpy(dst + pos, extra_headers[i].name.ptr, extra_headers[i].name.len);
     pos += extra_headers[i].name.len;
     dst[pos++] = ':';
     dst[pos++] = ' ';
-    memcpy(dst + pos, extra_headers[i].value.ptr, extra_headers[i].value.len);
+    if (extra_headers[i].value.len > 0U) memcpy(dst + pos, extra_headers[i].value.ptr, extra_headers[i].value.len);
     pos += extra_headers[i].value.len;
     dst[pos++] = '\r';
     dst[pos++] = '\n';
