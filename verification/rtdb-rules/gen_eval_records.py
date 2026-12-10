@@ -24,6 +24,7 @@ Escapes as in gen_load_records.py: `\\\\`, `\\t`, `\\n`, `\\r` and `\\xHH`.
 """
 
 import json
+import unicodedata
 import os
 import sys
 
@@ -58,7 +59,7 @@ def main():
             if row.get("fireemu") is not None and row.get("fireemu_current") != "official":
                 assert row["fireemu"] == "denies" and expected == 1, row
                 mark = "denies"
-            elif "matches" in row["expr"]:
+            elif "matches" in "".join(c for c in row["expr"] if unicodedata.category(c) != "Cf"):
                 mark = "matches"
             rules = '{"rules":{"t":{".read":' + stringify(row["expr"]) + "}}}"
             index_on = "\n".join(row.get("indexOn") or [])

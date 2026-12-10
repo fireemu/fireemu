@@ -795,6 +795,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_priority_paths(void) {
   p = rt13_path("/b/.priority");
   CHECK(femu_rtdb_rules_can_write(rules, tree, tree, &p, 1U, &who));
   femu_rtdb_rules_free(rules);
+  rt13_tree_free(tree);
   /* `data.child('.priority')` is the priority as a leaf; `getPriority()` keeps an integer written to the
      `.priority` path a Long (equal to its number, no number to `+`). */
   CHECK(rt13_reads("data.child('.priority').val() == 7"));
@@ -882,8 +883,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_identity(void) {
     }
   }
   /* The parent of the root is an error, negated or not. */
-  femu_rtdb_rules_t *rules = rt13_rule_at_t(".write", "!(root.parent() == null)");
+  femu_rtdb_rules_t *rules = rt13_rule_at_t(".write", "!root.parent().exists()");
   CHECK(!femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who));
+  femu_rtdb_rules_free(rules);
+  rules = rt13_rule_at_t(".write", "root.parent().exists()");
+  CHECK(!femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who));
+  femu_rtdb_rules_free(rules);
+  rules = rt13_rule_at_t(".write", "!data.parent().parent().exists()");
+  CHECK(!femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who));
+  femu_rtdb_rules_free(rules);
+  rules = rt13_rule_at_t(".write", "data.parent().child('t').exists() == data.exists()");
+  CHECK(femu_rtdb_rules_can_write(rules, before, after, &t, 1U, &who));
   femu_rtdb_rules_free(rules);
   rt13_tree_free(before);
   rt13_tree_free(after);
@@ -1161,7 +1171,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_hostile(void) {
   /* The wildcard binds the key as it is. */
   femu_rtdb_rules_t *rules = rt13_load("{\"rules\":{\"$k\":{\".read\":\"$k.length == 3 && $k.contains('\\u00e9')\"}}}");
   femu_rtdb_requester_t who = rt13_who(NULL, 0);
-  femu_rtdb_path_t p = rt13_path("/a\xc3\xa9");
+  femu_rtdb_path_t p = rt13_path("/ab\xc3\xa9");
   CHECK(femu_rtdb_rules_can_read(rules, NULL, &p, NULL, FEMU_RTDB_READ_GET, &who));
   p = rt13_path("/abc");
   CHECK(!femu_rtdb_rules_can_read(rules, NULL, &p, NULL, FEMU_RTDB_READ_GET, &who));
