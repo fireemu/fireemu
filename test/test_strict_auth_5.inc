@@ -33,7 +33,8 @@
   X(test_strict_auth_5_default_idp_configs) \
   X(test_strict_auth_5_link_edges) \
   X(test_strict_auth_5_second_factor_edges) \
-  X(test_strict_auth_5_default_idp_edges)
+  X(test_strict_auth_5_default_idp_edges) \
+  X(test_strict_auth_5_oidc_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2453,5 +2454,99 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
   CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.last"), "", "")));
   CHECK(sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.n0999"), "", "") == 200U);
   CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.last", kSa5Oidc) == 200U);
+  sac_close(&e);
+}
+
+static uint16_t sa5_oidc_create(sac_env_t *e, const char *id, const char *body) {
+  return sac_owner(e, "POST", sa5_idp_path(e, NULL, NULL), sa5_fmt(e, "oauthIdpConfigId=%s", id), body);
+}
+
+static bool sa5_oidc_invalid(sac_env_t *e, uint16_t st) {
+  return sat_v2_refusal(e, st, 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT");
+}
+
+/* The edges of the OIDC collection its mutation left open (`valid_provider_id`, `valid_url`, `parse_response_type`,
+   `paged_provider_list`, `patch_oidc`): the ID's length and characters at each range's ends, the issuer's scheme
+   and host characters, a member's bound and control characters at its end, a `token` response type of the wrong
+   type, a custom method on the path, the page size's digits and clamps over 1000 configurations, page ends, and a
+   mask with a trailing comma. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  char long_id[160];
+  memcpy(long_id, "oidc.", 5U);
+  memset(long_id + 5, 'a', 123U);
+  long_id[128] = '\0';
+  const char *const valid[] = {"oidc.a", "oidc.AZaz09._-", "oidc.Z", "oidc.0", "oidc.9", long_id};
+  for (size_t i = 0U; i < sizeof(valid) / sizeof(valid[0]); i++) {
+    uint16_t st = sa5_oidc_create(&e, valid[i], kSa5Oidc);
+    if (st != 200U) fprintf(stderr, "valid OIDC ID %s: %u\n", valid[i], (unsigned)st);
+    CHECK(st == 200U);
+  }
+  long_id[128] = 'a';
+  long_id[129] = '\0';
+  static const char *const kInvalid[] = {"oidc", "oidc.a%60", "oidc.a%7B", "oidc.a%40", "oidc.a%5B", "oidc.a%2F", "oidc.a:", "oidc.ab%21"};
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) CHECK(sa5_oidc_create(&e, kInvalid[i], kSa5Oidc) == 400U);
+  CHECK(sa5_oidc_create(&e, long_id, kSa5Oidc) == 400U);
+  /* A custom method is another route. */
+  {
+    femu_http1_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr("GET");
+    req.path_raw = femu_slice_from_cstr(sa5_idp_path(&e, NULL, "oidc.a:x"));
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    req.header_count = 1U;
+    uint16_t st = 500U;
+    const char *rsn = NULL, *ct = NULL;
+    bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct, e.c.xh,
+                                                 &e.c.xhc, &e.c.body);
+    CHECK(!answered || st != 200U);
+  }
+  /* The issuer: https and a host of visible characters at creation; http also on a patch. */
+  static const char *const kBadIssuers[] = {"https://", "https://a b", "https://a ", "https://a\\u001f", "ftp://a", "https:/a"};
+  for (size_t i = 0U; i < sizeof(kBadIssuers) / sizeof(kBadIssuers[0]); i++) {
+    uint16_t st = sa5_oidc_create(&e, "oidc.iss", sa5_fmt(&e, "{\"clientId\":\"c\",\"issuer\":\"%s\"}", kBadIssuers[i]));
+    CHECK(st == 400U && sac_has(&e, "INVALID_ISSUER"));
+  }
+  CHECK(sa5_oidc_create(&e, "oidc.iss", "{\"clientId\":\"c\",\"issuer\":\"https://a!b\"}") == 200U);
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://h\"}") == 200U &&
+        sac_has(&e, "\"issuer\":\"http://h\""));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://\"}")));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http:/h\"}")));
+  /* Members: 4096 bytes taken, 4097 not; a control character at the end refused; a space taken. */
+  char *text = (char *)femu_arena_alloc(&e.arena, 4098U);
+  CHECK(text != NULL);
+  memset(text, 'd', 4097U);
+  text[4096] = '\0';
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", sa5_fmt(&e, "{\"displayName\":\"%s\"}", text)) == 200U);
+  text[4096] = 'd';
+  text[4097] = '\0';
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", sa5_fmt(&e, "{\"displayName\":\"%s\"}", text))));
+  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName", "{\"displayName\":\"ab\\u001f\"}")));
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=displayName,", "{\"displayName\":\"a b\"}") == 200U &&
+        sac_has(&e, "\"displayName\":\"a b\""));
+  /* `responseType.token` of the wrong type. */
+  CHECK(sa5_oidc_invalid(&e, sa5_oidc_create(&e, "oidc.tok", "{\"clientId\":\"c\",\"issuer\":\"https://a\",\"responseType\":{\"idToken\":true,\"token\":\"x\"}}")));
+  /* Pages: two on a page, a token naming the last. */
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U && sac_has(&e, "},{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.AZaz09._-\"") &&
+        sac_has(&e, "\"nextPageToken\":\"oidc.AZaz09._-\""));
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.iss", "") == 200U && sac_body_is(&e, "{}"));
+  /* Up to 1000: the page size's clamp and digits. */
+  for (int i = 0; i < 993; i++) CHECK(sa5_oidc_create(&e, sa5_fmt(&e, "oidc.m%04d", i), kSa5Oidc) == 200U);
+  static const struct {
+    const char *size;
+    bool more;
+    size_t items;
+  } kSizes[] = {{"999", true, 999U}, {"1000", false, 1000U}, {"1001", false, 1000U}, {"0", true, 1U}, {"1", true, 1U},
+                {"0000000000000000002", true, 2U}, {"00000000000000000002", true, 20U}, {"2/", true, 20U}, {"2:", true, 20U}, {"", true, 20U}};
+  for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "pageSize=%s", kSizes[i].size), "") == 200U);
+    size_t items = 0U;
+    for (const char *p = sa2_cstr(&e.arena, e.c.body); (p = strstr(p, "\"name\":")) != NULL; p++) items++;
+    if (items != kSizes[i].items || sac_has(&e, "nextPageToken") != kSizes[i].more) {
+      fprintf(stderr, "pageSize=%s: %zu items\n", kSizes[i].size, items);
+    }
+    CHECK(items == kSizes[i].items && sac_has(&e, "nextPageToken") == kSizes[i].more);
+  }
   sac_close(&e);
 }
