@@ -450,14 +450,17 @@ static FEMU_TEST_NOINLINE void test_ps_5_strict_metadata(void) {
     femu_ps_registry_free(reg);
   }
 
-  /* The source's own attributes travel along; one of the reserved names is overwritten, not duplicated. */
+  /* The source's own attributes travel along; every reserved name a publisher forged is overwritten, not duplicated. */
   femu_ps_registry_t *reg = ps5_iam_fixture_at(0);
   ps5_grant_both(reg, PS5_SOURCE, PS5_DEAD, PS5_MEMBER);
-  femu_ps_attr_t attrs[2] = {{ps2_s("zeta"), ps2_s("1")},
-                             {ps2_s("CloudPubSubDeadLetterSourceDeliveryCount"), ps2_s("forged")}};
+  femu_ps_attr_t attrs[5] = {{ps2_s("zeta"), ps2_s("1")},
+                             {ps2_s("CloudPubSubDeadLetterSourceDeliveryCount"), ps2_s("forged")},
+                             {ps2_s("CloudPubSubDeadLetterSourceSubscription"), ps2_s("forged")},
+                             {ps2_s("CloudPubSubDeadLetterSourceSubscriptionProject"), ps2_s("forged")},
+                             {ps2_s("CloudPubSubDeadLetterSourceTopicPublishTime"), ps2_s("forged")}};
   femu_ps_message_t m = ps4_message("own");
   m.attrs = attrs;
-  m.attr_count = 2U;
+  m.attr_count = 5U;
   m.ordering_key = ps2_s("k");
   PS3_OK(femu_ps_publish(reg, ps2_s(PS5_SOURCE_TOPIC), &m, 1U, 0, NULL, &err));
   femu_ps_pull_result_t first = ps5_pull(reg, PS5_SOURCE, 10U, ps5_ns(0), NULL);
@@ -480,6 +483,9 @@ static FEMU_TEST_NOINLINE void test_ps_5_strict_metadata(void) {
   for (size_t i = 0U; i < 2U; i++) {
     const femu_ps_stored_t *copy = result.received[i].message;
     CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceDeliveryCount", "5"));
+    CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceSubscription", "source"));
+    CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceSubscriptionProject", "demo-model"));
+    CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceTopicPublishTime", "1970-01-01T00:00:00+00:00"));
     if (ps2_slice_is(copy->message.data, "own")) {
       CHECK(copy->message.attr_count == 5U && ps5_attr_is(copy, "zeta", "1"));
       CHECK(ps2_slice_is(copy->message.ordering_key, "k"));
@@ -653,6 +659,40 @@ static FEMU_TEST_NOINLINE void test_ps_5_project_numbers(void) {
   CHECK(femu_ps_project_number(reg, ps2_s("a"), &number) && ps2_slice_is(number, "1"));
   /* A later pair for the same project wins (`BTreeMap::from`). */
   CHECK(femu_ps_project_number(reg, ps2_s("b"), &number) && ps2_slice_is(number, "3"));
+  /* Zeros after the first digit are digits like any other. */
+  femu_ps_project_number_t zeros[2] = {{ps2_s("a"), ps2_s("100")}, {ps2_s("b"), ps2_s("90000000000000000000")}};
+  PS3_OK(femu_ps_set_project_numbers(reg, zeros, 2U, &err));
+  CHECK(femu_ps_project_number(reg, ps2_s("a"), &number) && ps2_slice_is(number, "100"));
+  /* An earlier pair of a project is replaced before validation, so its bad number is never looked at
+     (state.rs:316 validates the map). */
+  femu_ps_project_number_t shadowed[3] = {{ps2_s("a"), ps2_s("0bad")}, {ps2_s("a"), ps2_s("x")}, {ps2_s("a"), ps2_s("7")}};
+  PS3_OK(femu_ps_set_project_numbers(reg, shadowed, 3U, &err));
+  CHECK(femu_ps_project_number(reg, ps2_s("a"), &number) && ps2_slice_is(number, "7"));
+  /* Projects that are prefixes of one another, and neighbours one byte apart, in a list long enough that the sort is
+     not an insertion sort; each later duplicate wins wherever it sits. */
+  static const char *const kProjects[] = {"proj-b", "proj", "proj-a", "proj-c", "proj-ab", "proj-b", "pro",
+                                          "proj-a", "proj-d", "proj", "proj-c", "proj-b"};
+  enum { kPairs = sizeof(kProjects) / sizeof(kProjects[0]) };
+  femu_ps_project_number_t mixed[kPairs];
+  char digits[kPairs][4];
+  for (size_t i = 0U; i < kPairs; i++) {
+    snprintf(digits[i], sizeof(digits[i]), "%zu", i + 1U);
+    mixed[i].project = ps2_s(kProjects[i]);
+    mixed[i].number = ps2_s(digits[i]);
+  }
+  PS3_OK(femu_ps_set_project_numbers(reg, mixed, kPairs, &err));
+  for (size_t i = 0U; i < kPairs; i++) {
+    size_t last = i;
+    for (size_t j = i + 1U; j < kPairs; j++) {
+      if (strcmp(kProjects[j], kProjects[i]) == 0) last = j;
+    }
+    CHECK(femu_ps_project_number(reg, ps2_s(kProjects[i]), &number) && ps2_slice_is(number, digits[last]));
+  }
+  static const char *const kAbsent[] = {"p", "proj-", "proj-aa", "proj-e", "proj-0", "q"};
+  for (size_t i = 0U; i < sizeof(kAbsent) / sizeof(kAbsent[0]); i++) {
+    CHECK(!femu_ps_project_number(reg, ps2_s(kAbsent[i]), &number));
+  }
+  PS3_OK(femu_ps_set_project_numbers(reg, pairs, 3U, &err));
   CHECK(!femu_ps_project_number(reg, ps2_s("c"), &number));
   CHECK(!femu_ps_project_number(reg, ps2_s(""), &number));
 
@@ -770,6 +810,23 @@ static FEMU_TEST_NOINLINE void test_ps_5_revoked_before_publish(void) {
 
 /* `can_commit_dead_letter`: the reservation must be this exact record of this subscription with this destination. */
 static FEMU_TEST_NOINLINE void test_ps_5_commit_refusals(void) {
+  {
+    femu_ps_registry_t *missing = femu_ps_registry_new();
+    CHECK(missing != NULL);
+    femu_ps_pull_request_t request;
+    memset(&request, 0, sizeof(request));
+    request.max = 1U;
+    femu_ps_pull_result_t none;
+    femu_ps_pull_result_init(&none);
+    size_t forwarded = 99U;
+    femu_ps_error_t failed;
+    femu_ps_error_init(&failed);
+    CHECK(!femu_ps_pull_forwarding(missing, ps2_s(PS5_SOURCE), &request, ps5_ns(0), &none, &forwarded, &failed));
+    CHECK(failed.code == FEMU_PS_NOT_FOUND && forwarded == 0U);
+    femu_ps_error_reset(&failed);
+    femu_ps_pull_result_free(&none);
+    femu_ps_registry_free(missing);
+  }
   static const char *const kAbsent = "dead-letter forwarding authority is absent";
   enum { R_SUB_DELETED, R_SUB_RECREATED, R_TOPIC_CHANGED, R_POLICY_REMOVED, R_COMPLETED, R_OTHER_RECORD, R_FOREIGN_SUB,
          R_RESUMED, R_COUNT };
@@ -1336,6 +1393,34 @@ static FEMU_TEST_NOINLINE void test_ps_5_stale_copies(void) {
   femu_ps_buf_init(&fp);
   femu_ps_sub_debug_fingerprint(sub.state, &fp);
   femu_ps_buf_free(&fp);
+  ps4_sub_free(&sub);
+
+  /* Eight entries fill the first array exactly; a revocation visits them and nothing past them (ASan watches the
+     slot after the last). The reservation goes back with its attempts. */
+  ps4_sub_init(&sub);
+  sub.config.has_dead_letter_policy = true;
+  sub.config.dead_letter_topic = ps2_s("projects/demo-app/topics/dead");
+  sub.config.max_delivery_attempts = 5U;
+  static const char *const kIds[8] = {"m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"};
+  for (size_t i = 0U; i < 8U; i++) ps4_enqueue(&sub, kIds[i], "x", 100);
+  for (uint32_t a = 1U; a <= 5U; a++) {
+    ps4_pull_one(&sub, ps4_at(100), "m0", a, ack);
+    ps4_modify(&sub, ack, 0U, ps4_at(100));
+  }
+  r = ps4_sub_pull(&sub, 0U, ps4_at(100));
+  femu_ps_pull_result_free(&r);
+  r = ps4_sub_pull(&sub, 1U, ps4_at(100));
+  CHECK(r.dead_letter_count == 1U && ps2_slice_is(r.dead_lettered[0]->message_id, "m0"));
+  CHECK(r.received_count == 1U && ps2_slice_is(r.received[0].message->message_id, "m1"));
+  femu_ps_pull_result_free(&r);
+  CHECK(femu_ps_sub_entry_count(sub.state) == 8U && femu_ps_sub_pending_forward_count(sub.state) == 1U);
+  femu_ps_pull_options_t revoked = ps4_options(&sub, 1U);
+  revoked.forwarding_authorized = false;
+  femu_ps_pull_result_init(&r);
+  PS3_OK(femu_ps_sub_pull(sub.state, &sub.config, ps4_at(100), &revoked, &r, &err));
+  CHECK(r.received_count == 1U && ps2_slice_is(r.received[0].message->message_id, "m0"));
+  CHECK(r.received[0].delivery_attempt == 6U && femu_ps_sub_pending_forward_count(sub.state) == 0U);
+  femu_ps_pull_result_free(&r);
   ps4_sub_free(&sub);
 }
 

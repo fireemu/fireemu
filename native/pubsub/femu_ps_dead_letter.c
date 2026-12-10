@@ -300,13 +300,15 @@ size_t femu_ps_dead_letter_publish_time(int64_t publish_nanos, char out[FEMU_PS_
   int n = snprintf(out, FEMU_PS_DEAD_LETTER_TIME_MAX + 1U, "%04lld-%02u-%02uT%02lld:%02lld:%02lld", (long long)year,
                    (unsigned)month, (unsigned)day, (long long)(of_day / 3600LL), (long long)(of_day % 3600LL / 60LL),
                    (long long)(of_day % 60LL));
-  size_t len = n > 0 ? (size_t)n : 0U;
+  /* Every int64 instant lies in the years 1677..2262, so the text is always 19 bytes: snprintf neither fails nor
+   * truncates here, and the fraction adds at most 10. */
+  size_t len = (size_t)n;
   uint32_t digits = femu_ps_fraction_digits((uint32_t)nanos);
   if (digits > 0U) {
     uint32_t value = (uint32_t)nanos;
     for (uint32_t i = digits; i < 9U; i++) value /= 10U;
     n = snprintf(out + len, FEMU_PS_DEAD_LETTER_TIME_MAX + 1U - len, ".%0*u", (int)digits, (unsigned)value);
-    len += n > 0 ? (size_t)n : 0U;
+    len += (size_t)n;
   }
   memcpy(out + len, "+00:00", 7U);
   return len + 6U;
@@ -353,7 +355,7 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
     char published[FEMU_PS_DEAD_LETTER_TIME_MAX + 1U];
     size_t published_len = femu_ps_dead_letter_publish_time(forward->message->publish_nanos, published);
     femu_slice_t values[4] = {subscription, project,
-                              femu_slice_from_bytes((const uint8_t *)attempts, n > 0 ? (size_t)n : 0U),
+                              femu_slice_from_bytes((const uint8_t *)attempts, (size_t)n), /* 1..10 digits */
                               femu_slice_from_bytes((const uint8_t *)published, published_len)};
     for (size_t i = 0U; i < 4U; i++) {
       attrs[kept].key = femu_slice_from_bytes((const uint8_t *)kSourceAttributes[i], strlen(kSourceAttributes[i]));
