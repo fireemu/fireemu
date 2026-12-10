@@ -2315,6 +2315,29 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_limit_wording_edges(void)
     CHECK(sf4_fields_case(&c, k_names[i].json_name, f, 400U, want));
   }
 
+  /* A bytes payload over the limit is named like a string. */
+  {
+    enum { BCAP = 1500000 };
+    char *b = (char *)malloc(BCAP);
+    CHECK(b != NULL);
+    size_t n = sf4_appendf(b, BCAP, 0U, "{\"b\":{\"bytesValue\":\"");
+    n = sf4_fill(b, BCAP, n, 'A', 1048488U / 3U * 4U); /* 1,048,488 zero bytes */
+    (void)sf4_appendf(b, BCAP, n, "\"}}");
+    CHECK(sf4_fields_case(&c, "bytes over the limit", b, 400U, "\"The value of property \\\"b\\\" is longer than 1048487 bytes.\""));
+    free(b);
+  }
+  /* A nested key of 1,500 bytes is a valid name: its implied path is what passes 1,500 bytes (1,501 is refused while
+   * the request is decoded, test_strict_firestore_4_value_limit_refusals). */
+  {
+    size_t n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"");
+    n = sf4_fill(f, CAP, n, 'k', 1500U);
+    (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}");
+    size_t w = sf4_appendf(want, 4096U, 0U, "\"Property m.");
+    w = sf4_fill(want, 4096U, w, 'k', 400U - 9U - 2U);
+    (void)sf4_appendf(want, 4096U, w, "\"");
+    CHECK(sf4_fields_case(&c, "nested key of 1500 bytes", f, 400U, want));
+  }
+
   /* Two keys whose paths both pass 1,500 bytes: the smaller key is reported. */
   static const char *const k_orders[][2] = {{"c", "b"}, {"bb", "b"}, {"b", "bb"}};
   for (size_t i = 0U; i < sizeof(k_orders) / sizeof(k_orders[0]); i++) {
