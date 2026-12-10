@@ -54,3 +54,29 @@ void proof_rtdb_keys_after(void) {
     assert(before == skip + k);
   }
 }
+
+/* The write tree's merge sort (static in femu_rtdb_update.c), over buffers of exactly `count` items (five: the last
+ * block is short at every width): it stays inside them (the request arena would hide a write one past the end from
+ * ASan), and it sorts stably, every item once. */
+#define SORT_N 5U
+
+void proof_rtdb_merge_sort(void) {
+  group_t groups[SORT_N];
+  size_t items[SORT_N], spare[SORT_N];
+  for (size_t i = 0U; i < SORT_N; i++) {
+    groups[i].first = nondet_size();
+    __CPROVER_assume(groups[i].first < 3U); /* ties are what stability is about */
+    items[i] = i;
+  }
+  merge_sort(items, spare, SORT_N, SORT_GROUPS, groups);
+  for (size_t i = 0U; i + 1U < SORT_N; i++) {
+    assert(items[i] < SORT_N && items[i + 1U] < SORT_N);
+    assert(groups[items[i]].first <= groups[items[i + 1U]].first);
+    if (groups[items[i]].first == groups[items[i + 1U]].first) assert(items[i] < items[i + 1U]);
+  }
+  for (size_t v = 0U; v < SORT_N; v++) {
+    size_t seen = 0U;
+    for (size_t i = 0U; i < SORT_N; i++) seen += items[i] == v ? 1U : 0U;
+    assert(seen == 1U);
+  }
+}

@@ -102,17 +102,31 @@ static int entry_cmp(const gather_t *g, size_t a, size_t b) {
   return da == db ? 0 : (da < db ? -1 : 1);
 }
 
-/* A stable bottom-up merge sort of `items` by `less_or_equal`. */
-typedef bool (*le_fn)(const void *ctx, size_t a, size_t b);
+typedef struct {
+  size_t lo, hi, first; /* the range of sorted entries below one child, and its first rank */
+} group_t;
 
-static void merge_sort(size_t *items, size_t *spare, size_t count, le_fn le, const void *ctx) {
+/* What a merge sort orders: entries by `entry_cmp` (`ctx` a gather_t), or groups by their first rank (`ctx` the
+ * group_t array). A kind rather than a function pointer, so the CBMC harness sorts one order without the other. */
+typedef enum { SORT_ENTRIES, SORT_GROUPS } sort_kind_t;
+
+static bool sort_le(sort_kind_t kind, const void *ctx, size_t a, size_t b) {
+  if (kind == SORT_ENTRIES) {
+    return entry_cmp((const gather_t *)ctx, a, b) <= 0;
+  }
+  const group_t *groups = (const group_t *)ctx;
+  return groups[a].first <= groups[b].first;
+}
+
+/* A stable bottom-up merge sort of `items` (`spare` holds as many) by `sort_le`. */
+static void merge_sort(size_t *items, size_t *spare, size_t count, sort_kind_t kind, const void *ctx) {
   for (size_t width = 1U; width < count; width *= 2U) {
     for (size_t lo = 0U; lo < count; lo += 2U * width) {
       size_t mid = lo + width < count ? lo + width : count;
       size_t hi = lo + 2U * width < count ? lo + 2U * width : count;
       size_t i = lo, j = mid, at = lo;
       while (i < mid || j < hi) {
-        if (j >= hi || (i < mid && le(ctx, items[i], items[j]))) {
+        if (j >= hi || (i < mid && sort_le(kind, ctx, items[i], items[j]))) {
           spare[at++] = items[i++];
         } else {
           spare[at++] = items[j++];
@@ -121,17 +135,6 @@ static void merge_sort(size_t *items, size_t *spare, size_t count, le_fn le, con
     }
     memcpy(items, spare, count * sizeof(*items));
   }
-}
-
-static bool entry_le(const void *ctx, size_t a, size_t b) { return entry_cmp((const gather_t *)ctx, a, b) <= 0; }
-
-typedef struct {
-  size_t lo, hi, first; /* the range of sorted entries below one child, and its first rank */
-} group_t;
-
-static bool group_le(const void *ctx, size_t a, size_t b) {
-  const group_t *groups = (const group_t *)ctx;
-  return groups[a].first <= groups[b].first;
 }
 
 /* Fills `node` from the sorted entries `idx[lo..hi)`, which share their first `depth` keys. */
@@ -180,7 +183,7 @@ static bool gather(const gather_t *g, const size_t *idx, size_t lo, size_t hi, s
     j = end;
   }
   /* The children in the order the gathering made them, then in the order of a map of their keys. */
-  merge_sort(by_first, by_first + groups_count, groups_count, group_le, groups);
+  merge_sort(by_first, by_first + groups_count, groups_count, SORT_GROUPS, groups);
   for (size_t k = 0U; k < groups_count; k++) {
     names[k] = g->keys[idx[groups[by_first[k]].lo]][depth];
   }
@@ -216,7 +219,7 @@ bool femu_rtdb_write_tree(const femu_slice_t *raw, const femu_slice_t *const *ke
   }
   gather_t g = {keys, depths, rank, arena};
   /* `idx` holds the entries in map order, so equal paths keep it through the stable sort. */
-  merge_sort(idx, idx + count, count, entry_le, &g);
+  merge_sort(idx, idx + count, count, SORT_ENTRIES, &g);
   return gather(&g, idx, 0U, count, 0U, root);
 }
 
