@@ -2002,8 +2002,6 @@ static bool load_stored_doc(const femu_cow_btree_t *store,
 /* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
 #define FEMU_FS_MAX_VALUE_BYTES 1048487U
 #define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
-/* Largest charged document name the strict profile writes (reference `index_usage.rs`). */
-#define FEMU_FS_MAX_NAME_ENTRY_BYTES 4644U
 /* Longest field path, in the bytes of its segments joined by dots (reference `field_path.rs`). */
 #define FEMU_FS_MAX_PATH_BYTES 1500U
 
@@ -2126,6 +2124,10 @@ static uint64_t fs_value_size(const femu_value_t *v, uint32_t depth) {
   }
   return 0U;
 }
+
+uint64_t femu_fs_document_name_size(femu_slice_t name) { return fs_name_size(name); }
+
+uint64_t femu_fs_field_value_size(const femu_value_t *value) { return fs_value_size(value, 0U); }
 
 /* Document size = name size + 32 + the fields map's size. */
 static bool fs_document_within_size_limit(femu_slice_t doc_name, const femu_value_t *fields_map) {
@@ -2733,15 +2735,46 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
       }
     }
   }
-  /* The index accounting follows the document's own checks (reference `index_usage.rs`
-   * `DOCUMENT_NAME_ENTRY_BYTES`): production wrote a document whose name is charged 4,644 bytes and refused 4,645
-   * with this text, even for an empty document. The entries of the fields are not priced here. */
-  if (text == NULL && whole_document && fs_name_size(doc_name) > FEMU_FS_MAX_NAME_ENTRY_BYTES) {
-    text = "Index entry is too large.";
-  }
   if (text == NULL) return false;
   (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, text);
   return true;
+}
+
+/* The index accounting that follows the document's own checks (reference `store.rs` `commit`:
+ * `document_index_usage_with_known_size` after `validate_document`): under the strict profile, the create charge of
+ * `doc_name` holding `fields` against the indexes its database plans with at `now` (`*out_charge`), or production's
+ * refusal. The emulator profile charges nothing (`*out_charge` 0). */
+static femu_svc_err_t fs_index_charge(femu_services_t *svc, femu_slice_t doc_name, const femu_value_t *fields,
+                                      femu_i128_t now, femu_arena_t *arena, uint64_t *out_charge) {
+  *out_charge = 0U;
+  femu_doc_path_view_t vw;
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK) {
+    return FEMU_SVC_OK;
+  }
+  femu_fs_index_set_t set;
+  if (!femu_fs_admin_planning_set(svc, vw.project_id, vw.database_id, now, arena, &set)) return FEMU_SVC_ERR_OOM;
+  femu_fs_index_usage_t usage;
+  bool oom = false;
+  const char *text = femu_fs_document_index_usage(&set, doc_name, fields, arena, &usage, &oom);
+  if (oom) return FEMU_SVC_ERR_OOM;
+  if (text != NULL) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, text);
+  *out_charge = usage.charged_bytes;
+  return FEMU_SVC_OK;
+}
+
+/* `delete_transaction_check` (strict only): deleting the stored `doc_name` holding `fields` over `route`. */
+static femu_svc_err_t fs_delete_charge(femu_services_t *svc, femu_slice_t doc_name, const femu_value_t *fields,
+                                       femu_fs_write_route_t route, femu_i128_t now, femu_arena_t *arena) {
+  femu_doc_path_view_t vw;
+  if (svc->profile.kind != FEMU_PROFILE_STRICT || femu_firestore_parse_document_path(doc_name, &vw) != FEMU_PATH_OK) {
+    return FEMU_SVC_OK;
+  }
+  femu_fs_index_set_t set;
+  if (!femu_fs_admin_planning_set(svc, vw.project_id, vw.database_id, now, arena, &set)) return FEMU_SVC_ERR_OOM;
+  bool oom = false;
+  const char *text = femu_fs_delete_transaction_refusal(&set, doc_name, fields, route, arena, &oom);
+  if (oom) return FEMU_SVC_ERR_OOM;
+  return text != NULL ? fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, text) : FEMU_SVC_OK;
 }
 
 /* `femu_firestore_parse_document_path` for a name a request gave: a refusal leaves production's text for it (when
@@ -3006,6 +3039,9 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
       !fs_document_within_size_limit(doc_name, fields_map)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
+  uint64_t charge = 0U;
+  femu_svc_err_t cerr = fs_index_charge(svc, doc_name, fields_map, now, arena, &charge);
+  if (cerr != FEMU_SVC_OK) return cerr;
   bool exists = false;
   femu_fs_doc_t cur;
   if (!load_stored_doc(svc->firestore_store, doc_name, arena, &exists, &cur)) {
@@ -3127,6 +3163,9 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
       !fs_document_within_size_limit(doc_name, &merged)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
+  uint64_t charge = 0U;
+  femu_svc_err_t cerr = fs_index_charge(svc, doc_name, &merged, now, arena, &charge);
+  if (cerr != FEMU_SVC_OK) return cerr;
 
   femu_i128_t commit_ns = next_firestore_commit_ns(svc, now);
   femu_timestamp_t ts = i128_to_ts(commit_ns);
@@ -3255,6 +3294,10 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
   }
 
   femu_svc_err_t perr = check_precond(precond, exists, cur.update_time, false, true);
+  if (perr == FEMU_SVC_OK && exists) {
+    /* A delete is priced per route (reference `store.rs`, `delete_transaction_check`): this is DeleteDocument. */
+    perr = fs_delete_charge(svc, doc_name, &cur.fields_map, FEMU_FS_ROUTE_DELETE_DOCUMENT, now, arena);
+  }
   if (perr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
     return perr;
@@ -8584,6 +8627,7 @@ typedef struct {
   femu_fs_doc_t after_doc;
   femu_slice_t doc_name;
   bool changed; /* This write altered the stored document (drives trigger staging) */
+  uint64_t charge; /* The create charge of the document this write leaves (strict; 0 for a delete or a verify) */
 } fs_staged_write_t;
 
 /* Exact stored-value equality (`store.rs:4860-4868`):
@@ -8671,7 +8715,10 @@ static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t er
   return err;
 }
 
+/* `route` is the RPC the writes came through: production prices deletes per route and sums a commit's documents
+ * (reference `index_usage.rs` `WriteRoute`). */
 static femu_svc_err_t stage_write_batch(femu_services_t *svc,
+                                        femu_fs_write_route_t route,
                                         femu_slice_t proj,
                                         femu_slice_t db,
                                         const fs_write_op_t *ops,
@@ -8860,6 +8907,16 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       staged[i].is_delete = true;
       staged[i].omit_update_time = true;
       staged[i].rule_method = FEMU_CEL_METHOD_DELETE;
+      /* A delete of what the batch holds is priced per route once its precondition holds (reference `store.rs`
+       * `commit`: `delete_transaction_check` on the working copy). */
+      femu_svc_err_t derr = perr == FEMU_SVC_OK && staged[i].had_existing
+                                ? fs_delete_charge(svc, op->doc_name, &staged[i].before_doc.fields_map, route, now, arena)
+                                : FEMU_SVC_OK;
+      if (derr != FEMU_SVC_OK) {
+        femu_btree_destroy(out_final_tree);
+        if (derr != FEMU_SVC_ERR_OOM && tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+        return derr;
+      }
       if (staged[i].had_existing) {
         if (femu_btree_remove(out_final_tree, op->doc_name, NULL) != FEMU_STORE_OK) {
           femu_btree_destroy(out_final_tree);
@@ -8927,6 +8984,12 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
+      femu_svc_err_t cerr = fs_index_charge(svc, op->doc_name, &merged, now, arena, &staged[i].charge);
+      if (cerr != FEMU_SVC_OK) {
+        femu_btree_destroy(out_final_tree);
+        if (cerr != FEMU_SVC_ERR_OOM && tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+        return cerr;
+      }
 
       staged[i].rule_method =
           ((op->has_precond && ((op->precond.has_exists && op->precond.exists) ||
@@ -8952,6 +9015,25 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         }
         actual_mut = true;
       }
+    }
+  }
+
+  /* Production prices a commit, not each document (reference `check_commit_charge`): the create charges of the
+   * documents the batch leaves written, each counted once by its last write (a verify leaves it as it was). Every
+   * route here sums (`sums_commit_charges`); the managed chunks it exempts are not staged through this function. */
+  {
+    uint64_t total = 0U;
+    for (size_t i = 0U; i < wcnt; i++) {
+      bool last = !staged[i].is_verify;
+      for (size_t k = i + 1U; k < wcnt && last; k++) {
+        if (!staged[k].is_verify && femu_slice_eq(staged[k].doc_name, staged[i].doc_name)) last = false;
+      }
+      if (last) total = femu_fs_charge_add(total, staged[i].charge);
+    }
+    if (femu_fs_commit_charge(total) != FEMU_FS_CHARGE_OK) {
+      femu_btree_destroy(out_final_tree);
+      if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, FEMU_FS_TRANSACTION_TOO_BIG_TEXT);
     }
   }
 
@@ -10647,7 +10729,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_i128_t commit_ns = now;
     bool has_mut = false;
     femu_tx_entry_t *matched_tx = NULL;
-    femu_svc_err_t werr = stage_write_batch(svc, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
+    femu_svc_err_t werr = stage_write_batch(svc, FEMU_FS_ROUTE_BATCH_WRITE, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
                                             &has_mut, &matched_tx);
     /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
@@ -12989,7 +13071,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_i128_t commit_ns = now;
       bool has_mut = false;
       femu_tx_entry_t *matched_tx = NULL;
-      femu_svc_err_t serr = stage_write_batch(svc,
+      femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT,
                                               proj,
                                               db,
                                               ops,
@@ -15948,7 +16030,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     femu_i128_t commit_ns = now;
     bool has_mut = false;
     femu_tx_entry_t *matched_tx = NULL;
-    femu_svc_err_t serr = stage_write_batch(svc,
+    femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT,
                                             proj,
                                             db,
                                             ops,
@@ -16938,7 +17020,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   bool has_mut = false;
   femu_tx_entry_t *unused_tx = NULL;
   if (wcnt > 0U) {
-    femu_svc_err_t serr = stage_write_batch(svc,
+    femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_WRITE_STREAM,
                                             proj,
                                             db,
                                             ops,
