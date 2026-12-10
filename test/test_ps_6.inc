@@ -167,6 +167,109 @@ static void test_ps_6_kernels(void) {
   femu_ps_stored_release(twin);
   for (size_t i = 0U; i < 40U; i++) femu_ps_stored_release(records[i]);
   femu_ps_id_table_free(&table);
+
+  /* Random inserts and removals against a plain model: removal must keep every id of a probe run reachable,
+   * including runs that wrap past the end of the table. */
+  femu_ps_stored_t *pool[24];
+  for (size_t i = 0U; i < 24U; i++) {
+    char id[8];
+    snprintf(id, sizeof(id), "r%zu", i);
+    pool[i] = femu_ps_stored_new(&m, ps2_s(id), 0);
+    CHECK(pool[i] != NULL);
+  }
+  femu_ps_id_table_init(&table, false);
+  bool present[24] = {false};
+  size_t live = 0U;
+  uint64_t state = 0x9e3779b97f4a7c15ULL;
+  for (size_t step = 0U; step < 6000U; step++) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    size_t k = (size_t)(state >> 33) % 24U;
+    if ((state >> 20) % 3U != 0U) {
+      CHECK(femu_ps_id_table_reserve(&table, 1U));
+      femu_ps_id_slot_t *slot = femu_ps_id_table_insert(&table, pool[k]);
+      if (!present[k]) {
+        CHECK(slot->value == 0U);
+        slot->value = k + 100U;
+        present[k] = true;
+        live++;
+      }
+    } else if (present[k]) {
+      femu_ps_id_table_remove(&table, femu_ps_id_table_find(&table, pool[k]->message_id));
+      present[k] = false;
+      live--;
+    }
+    CHECK(table.count == live);
+    for (size_t i = 0U; i < 24U; i++) {
+      femu_ps_id_slot_t *slot = femu_ps_id_table_find(&table, pool[i]->message_id);
+      CHECK((slot != NULL) == present[i]);
+      if (slot != NULL) CHECK(slot->value == i + 100U && slot->owner == pool[i]);
+    }
+  }
+  femu_ps_id_table_free(&table);
+
+  /* Probe runs that wrap: ids whose FNV-1a hash (the table's) puts them at slots 14, 15 and 0 of a 16-slot table,
+   * with at most 8 live so the table keeps 16 slots. */
+  femu_ps_stored_t *wrap[12];
+  size_t found[3] = {0U, 0U, 0U};
+  size_t nwrap = 0U;
+  for (unsigned candidate = 0U; nwrap < 12U && candidate < 100000U; candidate++) {
+    char id[12];
+    snprintf(id, sizeof(id), "w%u", candidate);
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0U; id[i] != '\0'; i++) {
+      hash ^= (uint8_t)id[i];
+      hash *= 1099511628211ULL;
+    }
+    size_t home = (size_t)(hash & 15U);
+    size_t cls = home == 14U ? 0U : home == 15U ? 1U : home == 0U ? 2U : 3U;
+    if (cls == 3U || found[cls] == 4U) continue;
+    found[cls]++;
+    wrap[nwrap] = femu_ps_stored_new(&m, ps2_s(id), 0);
+    CHECK(wrap[nwrap] != NULL);
+    nwrap++;
+  }
+  CHECK(nwrap == 12U);
+  femu_ps_id_table_init(&table, false);
+  bool in[12] = {false};
+  live = 0U;
+  for (size_t step = 0U; step < 6000U; step++) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    size_t k = (size_t)(state >> 33) % 12U;
+    if (!in[k] && live < 8U) {
+      CHECK(femu_ps_id_table_reserve(&table, 1U));
+      femu_ps_id_table_insert(&table, wrap[k])->value = k + 1U;
+      in[k] = true;
+      live++;
+    } else if (in[k]) {
+      femu_ps_id_table_remove(&table, femu_ps_id_table_find(&table, wrap[k]->message_id));
+      in[k] = false;
+      live--;
+    }
+    CHECK(table.cap == 16U && table.count == live);
+    for (size_t i = 0U; i < 12U; i++) {
+      femu_ps_id_slot_t *slot = femu_ps_id_table_find(&table, wrap[i]->message_id);
+      CHECK((slot != NULL) == in[i]);
+      if (slot != NULL) CHECK(slot->value == i + 1U);
+    }
+  }
+  femu_ps_id_table_free(&table);
+  for (size_t i = 0U; i < 12U; i++) femu_ps_stored_release(wrap[i]);
+
+  /* A capture grows to hold a batch larger than twice what it has. */
+  femu_ps_snap_capture_t capture;
+  femu_ps_snap_capture_init(&capture);
+  CHECK(femu_ps_snap_capture_reserve(&capture, 8U));
+  for (size_t i = 0U; i < 8U; i++) femu_ps_snap_capture_push(&capture, pool[i], i % 2U == 0U);
+  CHECK(femu_ps_snap_capture_reserve(&capture, 9U));
+  CHECK(capture.cap >= 17U);
+  for (size_t i = 8U; i < 17U; i++) femu_ps_snap_capture_push(&capture, pool[i], false);
+  CHECK(capture.count == 17U);
+  for (size_t i = 0U; i < 24U; i++) {
+    CHECK(femu_ps_snap_capture_retained(&capture, pool[i]->message_id) == (i < 17U));
+    CHECK(femu_ps_snap_capture_unacked(&capture, pool[i]->message_id) == (i < 8U && i % 2U == 0U));
+  }
+  femu_ps_snap_capture_free(&capture);
+  for (size_t i = 0U; i < 24U; i++) femu_ps_stored_release(pool[i]);
 }
 
 /* --- Seek to a time --- */
