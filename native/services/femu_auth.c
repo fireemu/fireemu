@@ -2340,8 +2340,8 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
   (void)femu_sbuf_puts(&pb, "{\"iss\":\"" FEMU_AUTH_LEGACY_TOKEN_ISSUER "\",\"aud\":");
   (void)femu_sbuf_put_json_str(&pb, project);
   char times[96];
-  int tn = snprintf(times, sizeof(times), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"user_id\":", iat,
-                    iat + FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS);
+  int tn = snprintf(times, sizeof(times), ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"user_id\":", (int64_t)iat,
+                    (int64_t)(iat + FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS));
   (void)femu_sbuf_put(&pb, times, (size_t)tn);
   (void)femu_sbuf_put_json_str(&pb, u->uid);
   (void)femu_sbuf_puts(&pb, ",\"sign_in_provider\":");
@@ -3588,7 +3588,7 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
    * read from the project's side as well (`auth_session_epoch_text`), where the tenant's store is not at hand. */
   if (auth_tenant_current().len == 0U) {
     char count[24];
-    int n = snprintf(count, sizeof(count), "%" PRIu64, auth_project_wipe_count(&svc->auth_store) + 1ULL);
+    int n = snprintf(count, sizeof(count), "%" PRIu64, (uint64_t)(auth_project_wipe_count(&svc->auth_store) + 1ULL));
     femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)count, (size_t)n));
     if (text.ptr == NULL || femu_btree_upsert(&empty_auth, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), text, NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&empty_auth);
