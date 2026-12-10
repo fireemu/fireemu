@@ -31,7 +31,7 @@ uint32_t femu_ps_index_capacity(uint32_t outstanding)
 {
   uint32_t capacity = 8U;
   while (capacity < outstanding * 2U)
-    _invariant(capacity >= 8 && capacity <= 262144U && outstanding <= 100000U)
+    _invariant(outstanding <= 100000U && (capacity == 8U || capacity == 16U || capacity == 32U || capacity == 64U || capacity == 128U || capacity == 256U || capacity == 512U || capacity == 1024U || capacity == 2048U || capacity == 4096U || capacity == 8192U || capacity == 16384U || capacity == 32768U || capacity == 65536U || capacity == 131072U || capacity == 262144U))
   {
     capacity = capacity * 2U;
   }

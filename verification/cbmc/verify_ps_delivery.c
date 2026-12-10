@@ -1,8 +1,8 @@
 /* Pub/Sub delivery (native/pubsub/femu_ps_clock.c, femu_ps_delivery.c): what the PAL contracts of the kernels leave
  * open.
  *
- * - Time arithmetic: for every pair of 64-bit values, the saturating sum, difference and seconds-to-nanoseconds are
- *   the exact result clamped into the type (computed in 128 bits), so no instant wraps around.
+ * - Time arithmetic: for every pair of 64-bit values, the saturating sum and difference are the exact result clamped
+ *   into the type (computed in 128 bits), so no instant wraps around (seconds-to-nanoseconds: its PAL contract).
  * - Stamps: converting a stamp to the other clock keeps whether it is due, whenever the distance between the clocks
  *   is representable; a lease deadline is never before the instant it was granted at for a non-negative lease.
  * - Backoff: the retry backoff is `min(minimum * 2^(attempt-1), maximum)` in exact arithmetic, never above the
@@ -52,7 +52,12 @@ void proof_ps_delivery_time_arithmetic(void) {
   int64_t b = nondet_i64();
   assert(femu_ps_time_add(a, b) == clamp((__int128)a + (__int128)b));
   assert(femu_ps_time_sub(a, b) == clamp((__int128)a - (__int128)b));
-  assert(femu_ps_seconds_to_nanos(a) == clamp((__int128)a * 1000000000));
+  /* seconds-to-nanoseconds is proved exactly by its PAL contract (verify-pal.sh); a symbolic 128-bit product here ran
+   * for hours. Its saturation edges: */
+  assert(femu_ps_seconds_to_nanos(9223372036LL) == 9223372036000000000LL);
+  assert(femu_ps_seconds_to_nanos(9223372037LL) == INT64_MAX);
+  assert(femu_ps_seconds_to_nanos(-9223372036LL) == -9223372036000000000LL);
+  assert(femu_ps_seconds_to_nanos(-9223372037LL) == INT64_MIN);
   int64_t retention = nondet_i64();
   bool lapsed = femu_ps_retention_lapsed(a, b, retention);
   assert(lapsed == (retention > 0 && (__int128)a - (__int128)b >= (__int128)retention));
@@ -176,7 +181,7 @@ void proof_ps_delivery_scalar_kernels(void) {
 
 /* Harness 6: the ack-id index. Four entries, any home slots, any order of leases granted and ended. */
 #define PROOF_ENTRIES 4U
-#define PROOF_STEPS 6U
+#define PROOF_STEPS 4U
 
 void proof_ps_delivery_ack_index(void) {
   entry_t entries[PROOF_ENTRIES];

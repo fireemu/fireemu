@@ -3749,5 +3749,6 @@ static FEMU_TEST_NOINLINE void test_ps_4_ps3_leftovers(void) {
     CHECK(ok == kPaths[i].ok);
     if (!ok) CHECK(ps3_err_is(&err, FEMU_PS_INVALID_ARGUMENT, "only the labels field can be updated"));
     femu_ps_error_reset(&err);
+    ps2_end();
   }
 }
