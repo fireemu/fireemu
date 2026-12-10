@@ -1883,10 +1883,20 @@ typedef struct {
   size_t binding_count;
 } scope_t;
 
+#ifdef CBMC_RTDB_RULES_ABSTRACT_RUN
+/* verification/cbmc/verify_rtdb_rules_eval.c: the result of each rule, chosen by the harness, so that the proof of
+ * the cascades does not have to unroll the expression evaluator (covered by the recorded tests and the fuzz target). */
+bool cbmc_rtdb_rules_result(const femu_rtdb_rules_rule_t *rule, uint32_t at_depth);
+#endif
+
 /* Whether `rule` is true at the location `at` (the first `at_len` bytes of joined keys, `at_depth` of them). */
 static bool run(const femu_rtdb_rules_rule_t *rule, const scope_t *scope, const uint8_t *at, size_t at_len,
                 uint32_t at_depth) {
   if (rule->nodes == NULL || rule->root == FEMU_RTDB_RULES_NONE) return false;
+#ifdef CBMC_RTDB_RULES_ABSTRACT_RUN
+  (void)scope, (void)at, (void)at_len;
+  return cbmc_rtdb_rules_result(rule, at_depth);
+#endif
   eval_t ev;
   memset(&ev, 0, sizeof(ev));
   if (!femu_arena_init_bounded(&ev.arena, 4096U, EVAL_ARENA_MAX_BYTES)) return false;
