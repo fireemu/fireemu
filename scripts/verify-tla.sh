@@ -151,6 +151,12 @@ schedule_tlc PubsubHeldPull "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubHeldPull keep_after_close NoLeaseToAbsent
 schedule_tlc_violation PubsubHeldPull keep_after_answer NoLeaseToAbsent
 schedule_tlc_violation PubsubHeldPull late_deadline WaitingWithinDeadline
+# Pub/SubのStreamingPull（native/pubsub/femu_ps_port.c）: フロー制御、出力の予算と受け付け、閉じたストリーム、リースの期限。約1080万状態（8並列で約2分）。リースの状態機械そのものはPubsubLease。
+schedule_tlc PubsubStreamingPull "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubStreamingPull ignore_outstanding FlowControl
+schedule_tlc_violation PubsubStreamingPull forget_retained FlowControl
+schedule_tlc_violation PubsubStreamingPull lease_before_admit LeasedIsQueuedOrRead
+schedule_tlc_violation PubsubStreamingPull deliver_after_close ClosedTakesNothing
 # Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
