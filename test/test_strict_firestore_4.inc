@@ -17,6 +17,7 @@
   X(test_strict_firestore_4_rules_before_preconditions) \
   X(test_strict_firestore_4_document_name_refusals) \
   X(test_strict_firestore_4_value_limit_refusals) \
+  X(test_strict_firestore_4_limit_wording_edges) \
   X(test_strict_firestore_4_update_mask_path_bytes) \
   X(test_strict_firestore_4_batch_write_texts) \
   X(test_strict_firestore_4_index_link_shapes) \
@@ -2272,6 +2273,93 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
   free(f);
 }
 
+/* --- The edges of the limit wordings --- */
+
+/* `raw` escaped as a JSON string's contents. */
+static void sf4_json_escape(const char *raw, char *out, size_t cap) {
+  size_t n = 0U;
+  for (const char *p = raw; *p != '\0' && n + 2U < cap; p++) {
+    if (*p == '"' || *p == '\\') out[n++] = '\\';
+    out[n++] = *p;
+  }
+  out[n] = '\0';
+}
+
+/* Reference `fireemu-core-firestore/src/store.rs` `validate_value` / `field_value_too_long` with the property's
+ * canonical field path (`field_path.rs`: a segment is plain when `[A-Za-z_][A-Za-z0-9_]*`, otherwise backticked with
+ * a backslash before each backtick and backslash), every character class at its edges; `check_stored_field_paths`
+ * reporting the first implied path in key byte order (a key before a longer one it starts, `b` before `c`) however
+ * the request orders the map; and `decode.rs` `observed_document_path_error`: the length check comes after the depth
+ * check, so 100 collections over 6144 bytes are worded by length, and a name is quoted back up to 8192 bytes. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_limit_wording_edges(void) {
+  enum { CAP = 1200000 };
+  char *f = (char *)malloc(CAP);
+  char *want = (char *)malloc(4096U);
+  CHECK(f != NULL && want != NULL);
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  static const struct {
+    const char *json_name, *rendered;
+  } k_names[] = {
+      {"a", "a"},       {"z", "z"},       {"A", "A"},     {"Z", "Z"},       {"_", "_"},       {"a0", "a0"},
+      {"a9", "a9"},     {"Za_9", "Za_9"}, {"`", "`\\``"}, {"{", "`{`"},     {"@", "`@`"},     {"[", "`[`"},
+      {"a/", "`a/`"},   {"a:", "`a:`"},   {"0", "`0`"},   {"9a", "`9a`"},   {"a\\\\b", "`a\\\\b`"},
+  };
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    size_t n = sf4_appendf(f, CAP, 0U, "{");
+    n = sf4_string_field(f, CAP, n, k_names[i].json_name, 1048488U);
+    (void)sf4_appendf(f, CAP, n, "}");
+    char rendered[64];
+    sf4_json_escape(k_names[i].rendered, rendered, sizeof(rendered));
+    snprintf(want, 4096U, "\"The value of property \\\"%s\\\" is longer than 1048487 bytes.\"", rendered);
+    CHECK(sf4_fields_case(&c, k_names[i].json_name, f, 400U, want));
+  }
+
+  /* Two keys whose paths both pass 1,500 bytes: the smaller key is reported. */
+  static const char *const k_orders[][2] = {{"c", "b"}, {"bb", "b"}, {"b", "bb"}};
+  for (size_t i = 0U; i < sizeof(k_orders) / sizeof(k_orders[0]); i++) {
+    size_t n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"mapValue\":{\"fields\":{");
+    for (size_t k = 0U; k < 2U; k++) {
+      n = sf4_appendf(f, CAP, n, "%s\"%s\":{\"mapValue\":{\"fields\":{\"", k == 0U ? "" : ",", k_orders[i][k]);
+      n = sf4_fill(f, CAP, n, 'q', 1497U);
+      n = sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}");
+    }
+    (void)sf4_appendf(f, CAP, n, "}}}}");
+    size_t w = sf4_appendf(want, 4096U, 0U, "\"Property a.b.");
+    w = sf4_fill(want, 4096U, w, 'q', 400U - 9U - 4U);
+    (void)sf4_appendf(want, 4096U, w, "\"");
+    CHECK(sf4_fields_case(&c, k_orders[i][0], f, 400U, want));
+  }
+
+  /* 100 collections (the most allowed) whose name is charged over 6144 bytes: the length is the fault. */
+  char *rel = (char *)malloc(20000U);
+  CHECK(rel != NULL);
+  size_t n = 0U;
+  for (int i = 0; i < 100; i++) {
+    n = sf4_appendf(rel, 20000U, n, "%sc/", i == 0 ? "" : "/");
+    n = sf4_fill(rel, 20000U, n, 'd', i < 4 ? 1500U : 1U);
+  }
+  CHECK(sf4_name_case(&c, rel, 400U, "The document name is longer than 6144 bytes."));
+  /* An odd name of 8192 bytes is quoted back; 8193 is not. */
+  size_t prefix = strlen(SF4_NAME);
+  for (size_t extra = 0U; extra <= 1U; extra++) {
+    n = 0U;
+    for (int i = 0; i < 5; i++) {
+      n = sf4_appendf(rel, 20000U, n, "c/");
+      n = sf4_fill(rel, 20000U, n, 'd', 1500U);
+      n = sf4_appendf(rel, 20000U, n, "/");
+    }
+    n = sf4_fill(rel, 20000U, n, 'c', 8192U + extra - prefix - n);
+    CHECK(prefix + n == 8192U + extra);
+    snprintf(want, 4096U, "lacks \\\"/\\\" at index %zu.", prefix + n);
+    CHECK(sf4_name_case(&c, rel, 400U, extra == 0U ? want : NULL));
+  }
+  free(rel);
+  sf_close(&c);
+  free(want);
+  free(f);
+}
+
 /* --- The bytes of an update mask's path --- */
 
 /* A commit and a batchWrite of one write of `c/mask<label>` under the update mask `path` (JSON-escaped), as the
@@ -2892,7 +2980,8 @@ static uint16_t sf4_rest_as(sf_ctx_t *c, const char *method, const char *path, c
 /* Reference adapter-grpc `rest/mod.rs` `transcoded_method` and `front_end_refusal` (2552-2586) with
  * `production_status.rs` `credentials_missing` (333-356): a bearer value that is no JWT is refused on REST with an
  * `ErrorInfo` (no domain) naming `firestore.googleapis.com` and the gRPC method the route transcodes to; a document
- * read is `GetOrListDocuments`, an action outside the transcoded list carries no detail. Every other refusal (an
+ * read is `GetOrListDocuments`, an action outside the transcoded list (an empty one after a trailing `:` too) carries
+ * no detail. Every other refusal (an
  * invalid JWT) is unchanged. fs-rules `refusals/credentials#malformed-bearer-rest`. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_rest_credentials_missing(void) {
   static const struct {
@@ -2912,7 +3001,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rest_credentials_missing(
       {"POST", ":runAggregationQuery", "{}", "RunAggregationQuery"},
       {"POST", ":listCollectionIds", "{}", "ListCollectionIds"},
       {"POST", ":partitionQuery", "{}", "PartitionQuery"},
+      {"POST", ":executePipeline", "{}", "ExecutePipeline"},
       {"POST", "/c/d:listCollectionIds", "{}", "ListCollectionIds"},
+      {"POST", "/c/d:", "{}", NULL},
       {"POST", ":listen", "{}", NULL},
       {"POST", "/c/d:x", "{}", NULL},
       {"GET", "/c/d:runQuery", "", NULL},
