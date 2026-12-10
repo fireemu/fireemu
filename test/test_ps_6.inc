@@ -890,4 +890,154 @@ static void test_ps_6_clear(void) {
 
 /* --- PICT --- */
 
-static void test_ps_6_pict(void) {}
+/* --- PICT (verification/pict/pubsub-seek.pict) --- */
+
+typedef struct {
+  int target;       /* 0: time 0 s, 1: time 150 s, 2: time 300 s, 3: snapshot */
+  int subscription; /* 0: plain, 1: ordered, 2: filtered, 3: dead-letter */
+  int entry;        /* 0: available, 1: leased, 2: acked, 3: reserved */
+  bool later;
+} ps6_row_t;
+
+static int ps6_index(const char *value, const char *const *names, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(value, names[i]) == 0) return (int)i;
+  }
+  return -1;
+}
+
+static bool ps6_parse_row(char **f, size_t nf, ps6_row_t *row) {
+  static const char *const kTargets[4] = {"time-start", "time-middle", "time-end", "snapshot"};
+  static const char *const kSubs[4] = {"plain", "ordered", "filtered", "dead-letter"};
+  static const char *const kEntries[4] = {"available", "leased", "acked", "reserved"};
+  if (nf != 4U) return false;
+  row->target = ps6_index(f[0], kTargets, 4U);
+  row->subscription = ps6_index(f[1], kSubs, 4U);
+  row->entry = ps6_index(f[2], kEntries, 4U);
+  row->later = strcmp(f[3], "published") == 0;
+  return row->target >= 0 && row->subscription >= 0 && row->entry >= 0 && (row->later || strcmp(f[3], "none") == 0);
+}
+
+static void ps6_publish_keyed(femu_ps_registry_t *reg, const char *data, const char *kind, const char *key,
+                              int64_t seconds) {
+  femu_ps_message_t m = ps4_message(data);
+  femu_ps_attr_t attr = {ps2_s("kind"), ps2_s(kind)};
+  m.attrs = &attr;
+  m.attr_count = 1U;
+  m.ordering_key = ps2_s(key);
+  PS3_OK(femu_ps_publish(reg, ps2_s(PS6_T), &m, 1U, seconds * PS6_SEC, NULL, &err));
+}
+
+static void ps6_run_row(const ps6_row_t *row) {
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  PS3_OK(ps3_create_topic(reg, PS6_T, &err));
+  femu_ps_subscription_config_t c = ps3_config(PS6_SRC, PS6_T);
+  c.enable_message_ordering = row->subscription == 1;
+  if (row->subscription == 2) c.filter = ps2_s("attributes.kind = \"keep\"");
+  if (row->subscription == 3) {
+    c.has_dead_letter_policy = true;
+    c.dead_letter_topic = ps2_s(PS6_DEAD);
+    c.max_delivery_attempts = 5U;
+    PS3_OK(ps3_create_topic(reg, PS6_DEAD, &err));
+  }
+  PS3_OK(femu_ps_registry_create_subscription(reg, &c, &err));
+  /* The destination disappears, so a reservation stays pending. */
+  if (row->subscription == 3) PS3_OK(femu_ps_registry_delete_topic(reg, ps2_s(PS6_DEAD), &err));
+  ps6_publish_keyed(reg, "m1", "keep", "k", 100);
+  ps6_publish_keyed(reg, "m2", "drop", "", 200);
+
+  /* What happens to m1 first. */
+  int64_t now = 210;
+  char held_ack[FEMU_PS_ACK_ID_LEN + 1U] = "";
+  femu_ps_stored_t *held_forward = NULL;
+  if (row->entry == 1 || row->entry == 2) {
+    femu_ps_pull_result_t r = ps6_pull(reg, PS6_SRC, 1U, ps6_at(now));
+    CHECK(r.received_count == 1U);
+    if (r.received_count == 1U) memcpy(held_ack, r.received[0].ack_id, sizeof(held_ack));
+    femu_ps_pull_result_free(&r);
+    if (row->entry == 2) CHECK(ps6_ack(reg, PS6_SRC, held_ack) == 1U);
+  } else if (row->entry == 3) {
+    for (int i = 0; i < 5; i++) {
+      femu_ps_pull_result_t r = ps6_pull(reg, PS6_SRC, 1U, ps6_at(now));
+      CHECK(r.received_count == 1U && r.received[0].delivery_attempt == (uint32_t)i + 1U);
+      femu_ps_pull_result_free(&r);
+      now += 11;
+    }
+    femu_ps_pull_result_t r = ps6_pull(reg, PS6_SRC, 1U, ps6_at(now));
+    CHECK(r.dead_letter_count == 1U);
+    if (r.dead_letter_count == 1U) held_forward = femu_ps_stored_retain(r.dead_lettered[0]);
+    femu_ps_pull_result_free(&r);
+  }
+  if (row->target == 3) PS3_OK(ps6_snapshot(reg, PS6_SNAP, PS6_SRC, now, &err));
+  if (row->later) ps6_publish_keyed(reg, "m3", "keep", "k", 400);
+
+  static const int64_t kTimes[3] = {0, 150, 300};
+  if (row->target == 3) {
+    PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_SRC), ps2_s(PS6_SNAP), ps6_at(500), &err));
+  } else {
+    PS3_OK(femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), kTimes[row->target] * PS6_SEC, ps6_at(500), &err));
+  }
+  femu_ps_sub_ref_t ref;
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s(PS6_SRC), &ref));
+  CHECK(femu_ps_sub_pending_forward_count(ref.state) == 0U);
+  if (row->entry == 1) CHECK(ps6_ack(reg, PS6_SRC, held_ack) == 0U);
+  if (held_forward != NULL) {
+    ps6_late_commit_refused(reg, held_forward, 500);
+    femu_ps_stored_release(held_forward);
+  }
+
+  /* The replay: m1 unless the seek is past it (or the snapshot saw it acknowledged), m2 unless the filter excludes it
+   * or the seek is past it, and m3 whenever it was published. */
+  bool m1 = row->target == 0 || (row->target == 3 && row->entry != 2);
+  bool m2 = row->subscription != 2 && (row->target <= 1 || row->target == 3);
+  char expected[16] = "";
+  if (m1) strcat(expected, "m1,");
+  if (m2) strcat(expected, "m2,");
+  if (row->later) strcat(expected, "m3,");
+  if (expected[0] != '\0') expected[strlen(expected) - 1U] = '\0';
+  femu_ps_pull_result_t r = ps6_pull(reg, PS6_SRC, 10U, ps6_at(500));
+  char got[16] = "";
+  for (size_t i = 0U; i < r.received_count && i < 3U; i++) {
+    femu_slice_t data = r.received[i].message->message.data;
+    if (i > 0U) strcat(got, ",");
+    strncat(got, (const char *)data.ptr, data.len);
+    /* A fresh budget: the first attempt again. */
+    CHECK(r.received[i].delivery_attempt == 1U);
+  }
+  femu_ps_pull_result_free(&r);
+  if (strcmp(got, expected) != 0) {
+    fprintf(stderr, "ps6 pict row %d/%d/%d/%d: expected [%s], got [%s]\n", row->target, row->subscription, row->entry,
+            (int)row->later, expected, got);
+  }
+  CHECK(strcmp(got, expected) == 0);
+  femu_ps_registry_free(reg);
+}
+
+static void test_ps_6_pict(void) {
+  static const char *const kFiles[2] = {"verification/pict/pubsub-seek.tsv", "verification/pict/pubsub-seek.seed.tsv"};
+  for (size_t file = 0U; file < 2U; file++) {
+    FILE *fp = fopen(kFiles[file], "r");
+    CHECK(fp != NULL);
+    if (fp == NULL) continue;
+    char line[256];
+    size_t rows = 0U;
+    bool header = true;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+      line[strcspn(line, "\r\n")] = '\0';
+      if (header) {
+        header = false;
+        continue;
+      }
+      if (line[0] == '\0') continue;
+      char *fields[6];
+      size_t nf = ps2_split_tabs(line, fields, 6U);
+      ps6_row_t row;
+      CHECK(ps6_parse_row(fields, nf, &row));
+      ps6_run_row(&row);
+      rows++;
+    }
+    fclose(fp);
+    CHECK(rows >= (file == 0U ? 20U : 9U));
+  }
+}
