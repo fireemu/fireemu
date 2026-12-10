@@ -7560,7 +7560,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     }
   }
   if (!has_name) return se_plain_status(c, 400U);
-  if (name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
+  /* The official emulator drops one leading `/` of an uploaded name; production keeps `/x` and `x` apart (recorded,
+   * STORAGE-RULES-S9; reference `gcs_upload` `strip_leading`), and so does strict. */
+  if (!c->strict && name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;

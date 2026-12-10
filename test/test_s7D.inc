@@ -14,6 +14,7 @@
   X(test_s7d_s9_replay_emulator) \
   X(test_s7d_s9_load_only) \
   X(test_s7d_s9_names_apart_strict) \
+  X(test_s7d_s9_names_apart_leading_slash) \
   X(test_s7d_s9_leading_slash_strip) \
   X(test_s7d_s9_empty_segment_names) \
   X(test_s7d_s9_empty_segment_prefixes) \
@@ -21,6 +22,7 @@
   X(test_s7d_s9_recorded_list_shapes) \
   X(test_s7d_s9_path_refusal_exact) \
   X(test_s7d_s9_routes_refuse_empty_segment) \
+  X(test_s7d_s9_routes_leading_slash_untouched) \
   X(test_s7d_s9_routes_serve_well_formed_name) \
   X(test_s7d_s9_prefix_refused_over_listing) \
   X(test_s7d_s9_page_hides_hidden_entries) \
@@ -767,7 +769,7 @@ static bool s7d_gcs_media_is(s2_env_t *s, const char *name, const char *want) {
 
 /* Ports `the_strict_profile_keeps_names_that_differ_by_a_leading_or_trailing_slash_apart`
  * (storage_s9_replay.rs:545) without its leading-slash name: `a/x`, `a/x/` and `a//x` are three objects under strict.
- * The leading-slash half is `test_s7d_gap_names_apart_leading_slash`. */
+ * The leading-slash half is `test_s7d_s9_names_apart_leading_slash`. */
 static FEMU_TEST_NOINLINE void test_s7d_s9_names_apart_strict(void) {
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);
@@ -780,13 +782,10 @@ static FEMU_TEST_NOINLINE void test_s7d_s9_names_apart_strict(void) {
   s2_close(&s);
 }
 
-/* GAP of `the_strict_profile_keeps_names_that_differ_by_a_leading_or_trailing_slash_apart`
- * (storage_s9_replay.rs:545): under strict the reference keeps `/a/x` and `a/x` apart (the JSON API upload strips a
- * leading `/` only in the emulator profile, storage.rs:7330-7337, recorded in STORAGE-RULES-S9); this build strips
- * one leading `/` of an uploaded name in both profiles (native/services/femu_storage.c:7527, `se_gcs_upload`), so
- * `/a/x` overwrites `a/x`. Not registered. */
-static FEMU_TEST_NOINLINE void test_s7d_gap_names_apart_leading_slash(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7d_gap_names_apart_leading_slash(void) {
+/* Ports the leading-slash half of `the_strict_profile_keeps_names_that_differ_by_a_leading_or_trailing_slash_apart`
+ * (storage_s9_replay.rs:545): under strict `/a/x` and `a/x` are two objects (the JSON API upload strips a leading `/`
+ * only in the emulator profile, reference storage.rs:7326-7336, recorded in STORAGE-RULES-S9). */
+static FEMU_TEST_NOINLINE void test_s7d_s9_names_apart_leading_slash(void) {
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);
   CHECK(s7d_put(&s, "a/x", "plain") == 200U);
@@ -1077,15 +1076,12 @@ static void s7d_routes_refuse(bool leading_gap) {
 }
 
 /* Ports `every_v0_route_that_takes_an_object_name_refuses_an_empty_segment_before_the_rules` (storage_s9_replay.rs:1007)
- * except the read-back of the strict `/p/pub/x` (`test_s7d_gap_routes_leading_slash_untouched`). */
+ * except the read-back of the strict `/p/pub/x` (`test_s7d_s9_routes_leading_slash_untouched`). */
 static FEMU_TEST_NOINLINE void test_s7d_s9_routes_refuse_empty_segment(void) { s7d_routes_refuse(false); }
 
-/* GAP of the same test: under strict the reference keeps the object `/p/pub/x` apart from `p/pub/x` (storage.rs:7330-7337),
- * so after a refused route it still reads `original` under the name `/p/pub/x`. This build strips the leading `/` of an
- * uploaded name in both profiles (native/services/femu_storage.c:7527), stores `p/pub/x`, and answers 404 for the media
- * read of `/p/pub/x`. The refusals themselves are the reference's. Not registered. */
-static FEMU_TEST_NOINLINE void test_s7d_gap_routes_leading_slash_untouched(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7d_gap_routes_leading_slash_untouched(void) { s7d_routes_refuse(true); }
+/* The strict half of the same test: the reference keeps the object `/p/pub/x` apart from `p/pub/x` (storage.rs:7326-7336),
+ * so after a refused route it still reads `original` under the name `/p/pub/x`. */
+static FEMU_TEST_NOINLINE void test_s7d_s9_routes_leading_slash_untouched(void) { s7d_routes_refuse(true); }
 
 /* Ports `the_v0_write_routes_still_serve_a_well_formed_name` (storage_s9_replay.rs:1047): a name with single slashes is
  * not the path refusal on any of the 13 routes. */
