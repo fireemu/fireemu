@@ -47,13 +47,22 @@
 bool femu_ps_dead_letter_exhausted(bool has_limit, uint32_t attempt, uint32_t limit)
   _ensures(return == (has_limit && attempt >= limit));
 /* The number of fraction digits the strict publish-time attribute keeps for `nanos` (state.rs:452): nine minus the
- * trailing zeros, and none for a whole second. */
+ * trailing zeros, and none for a whole second. The contract is complete: d digits exactly when 10^(9-d) divides the
+ * count (every dropped digit is 0) and 10^(10-d) does not (the last kept digit is not). */
 uint32_t femu_ps_fraction_digits(uint32_t nanos)
   _requires(nanos < 1000000000U)
   _ensures(return <= 9U)
   _ensures(nanos == 0U ==> return == 0U)
   _ensures(nanos != 0U ==> return >= 1U)
-  _ensures(nanos % 10U != 0U ==> return == 9U);
+  _ensures(nanos % 10U != 0U ==> return == 9U)
+  _ensures((nanos % 10U == 0U && nanos % 100U != 0U) ==> return == 8U)
+  _ensures((nanos % 100U == 0U && nanos % 1000U != 0U) ==> return == 7U)
+  _ensures((nanos % 1000U == 0U && nanos % 10000U != 0U) ==> return == 6U)
+  _ensures((nanos % 10000U == 0U && nanos % 100000U != 0U) ==> return == 5U)
+  _ensures((nanos % 100000U == 0U && nanos % 1000000U != 0U) ==> return == 4U)
+  _ensures((nanos % 1000000U == 0U && nanos % 10000000U != 0U) ==> return == 3U)
+  _ensures((nanos % 10000000U == 0U && nanos % 100000000U != 0U) ==> return == 2U)
+  _ensures((nanos % 100000000U == 0U && nanos != 0U) ==> return == 1U);
 /* Whether `number` is a positive decimal string of at most twenty digits without a leading zero (state.rs:320). */
 bool femu_ps_project_number_ok(_array const uint8_t *number, size_t len)
   _requires(number._length == len)

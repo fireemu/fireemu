@@ -18,6 +18,14 @@ uint32_t femu_ps_fraction_digits(uint32_t nanos)
   _ensures(nanos == 0U ==> return == 0U)
   _ensures(nanos != 0U ==> return >= 1U)
   _ensures(nanos % 10U != 0U ==> return == 9U)
+  _ensures((nanos % 10U == 0U && nanos % 100U != 0U) ==> return == 8U)
+  _ensures((nanos % 100U == 0U && nanos % 1000U != 0U) ==> return == 7U)
+  _ensures((nanos % 1000U == 0U && nanos % 10000U != 0U) ==> return == 6U)
+  _ensures((nanos % 10000U == 0U && nanos % 100000U != 0U) ==> return == 5U)
+  _ensures((nanos % 100000U == 0U && nanos % 1000000U != 0U) ==> return == 4U)
+  _ensures((nanos % 1000000U == 0U && nanos % 10000000U != 0U) ==> return == 3U)
+  _ensures((nanos % 10000000U == 0U && nanos % 100000000U != 0U) ==> return == 2U)
+  _ensures((nanos % 100000000U == 0U && nanos != 0U) ==> return == 1U)
 {
   if (nanos == 0U) return 0U;
   if (nanos % 100000000U == 0U) return 1U;
