@@ -11,6 +11,7 @@
   X(test_fs_webchannel_form_decode) \
   X(test_fs_webchannel_framing) \
   X(test_fs_webchannel_handshake) \
+  X(test_fs_webchannel_session_identity) \
   X(test_fs_webchannel_unknown_session) \
   X(test_fs_webchannel_terminate) \
   X(test_fs_webchannel_isolation) \
@@ -18,6 +19,7 @@
   X(test_fs_webchannel_backchannel) \
   X(test_fs_webchannel_session_limits) \
   X(test_fs_webchannel_idle_purge) \
+  X(test_fs_webchannel_error_envelope) \
   X(test_fs_webchannel_terminal_delivery) \
   X(test_fs_webchannel_pict_rows) \
   X(test_fs_webchannel_server_body_limits)
@@ -72,11 +74,30 @@ typedef struct {
   size_t count;
   char maps[32][128];
   size_t closed;
+  /* What the session handed to the stream at the last map: its kind, project and authorization. */
+  femu_wc_kind_t kind;
+  char project[64];
+  char authorization[64];
+  /* The refusal of a `"fail"` map: INVALID_ARGUMENT "refused by the test stream" unless set. */
+  uint32_t fail_code;
+  const char *fail_message;
 } fswc_stream_t;
+
+static void fswc_copy_slice(char *dst, size_t cap, femu_slice_t s) {
+  size_t n = s.len < cap - 1U ? s.len : cap - 1U;
+  if (n > 0U) memcpy(dst, s.ptr, n);
+  dst[n] = '\0';
+}
 
 static bool fswc_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t json, uint64_t now_ms,
                          uint32_t *code, const char **message) {
   fswc_stream_t *st = (fswc_stream_t *)ctx;
+  st->kind = femu_wc_session_kind(s);
+  fswc_copy_slice(st->project, sizeof(st->project), femu_wc_session_project(s));
+  fswc_copy_slice(st->authorization, sizeof(st->authorization), femu_wc_session_authorization(s));
+  /* The stream's own state survives between maps of one session. */
+  if (femu_wc_session_stream_state(s) != NULL) CHECK(femu_wc_session_stream_state(s) == (void *)st);
+  femu_wc_session_set_stream_state(s, st);
   if (st->count < 32U) {
     size_t n = json.len < 127U ? json.len : 127U;
     memcpy(st->maps[st->count], json.ptr, n);
@@ -84,8 +105,8 @@ static bool fswc_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, fe
   }
   st->count++;
   if (json.len >= 6U && memmem(json.ptr, json.len, "\"fail\"", 6U) != NULL) {
-    *code = FEMU_GRPC_INVALID_ARGUMENT;
-    *message = "refused by the test stream";
+    *code = st->fail_message != NULL ? st->fail_code : FEMU_GRPC_INVALID_ARGUMENT;
+    *message = st->fail_message != NULL ? st->fail_message : "refused by the test stream";
     return false;
   }
   char payload[192];
@@ -350,6 +371,77 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_handshake(void) {
     CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 0U);
     fswc_close(&t);
   }
+}
+
+/* --- What a session carries to its stream: kind, project and the init headers' authorization (1560-1588; the
+ * streams of slices 2-3 judge the token from it exactly as the gRPC path does). --- */
+
+/* A handshake with an `Authorization` HTTP header; the stream fixture records what the session hands over. */
+static void fswc_open_with(fswc_t *t, femu_wc_kind_t kind, const char *query, const char *body, const char *origin,
+                           const char *authorization) {
+  femu_wc_request_t r;
+  memset(&r, 0, sizeof(r));
+  r.kind = kind;
+  r.method = femu_slice_from_cstr("POST");
+  r.query = femu_slice_from_cstr(query);
+  r.body = femu_slice_from_cstr(body);
+  r.origin = femu_slice_from_cstr(origin != NULL ? origin : "");
+  r.authorization = femu_slice_from_cstr(authorization != NULL ? authorization : "");
+  femu_wc_handle(t->hub, &r, t->now, NULL, 7U, true, &t->arena, &t->reply);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_session_identity(void) {
+  static const char kMap[] = "count=1&ofs=0&req0___data__=%7B%7D";
+  fswc_t t;
+  fswc_open(&t, true, true);
+  /* The HTTP header alone. */
+  fswc_open_with(&t, FEMU_WC_LISTEN, FSWC_DB "&RID=1", kMap, NULL, "Bearer from-http");
+  CHECK(t.reply.status == 200U && t.stream.kind == FEMU_WC_LISTEN);
+  CHECK(strcmp(t.stream.project, "demo-wc") == 0 && strcmp(t.stream.authorization, "Bearer from-http") == 0);
+  /* The body's `headers` block wins over the HTTP header; the name is case-insensitive, the value trimmed, and the
+   * last line of the block wins. */
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1",
+                 "headers=X-Other%3A1%0D%0AAUTHORIZATION%3A%20Bearer%20first%0D%0Aauthorization%3A%09Bearer%20body%20"
+                 "%0D%0A&count=1&ofs=0&req0___data__=%7B%7D",
+                 NULL, "Bearer from-http");
+  CHECK(t.reply.status == 200U && t.stream.kind == FEMU_WC_WRITE);
+  CHECK(strcmp(t.stream.authorization, "Bearer body") == 0);
+  /* `$httpHeaders` in the query wins over both. */
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1&%24httpHeaders=Authorization%3ABearer%20query%0D%0A",
+                 "headers=Authorization%3ABearer%20body&count=1&ofs=0&req0___data__=%7B%7D", NULL, "Bearer from-http");
+  CHECK(t.reply.status == 200U && strcmp(t.stream.authorization, "Bearer query") == 0);
+  /* A block without an authorization line leaves the HTTP header. */
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1", "headers=X-Other%3A1&count=1&ofs=0&req0___data__=%7B%7D", NULL,
+                 "Bearer from-http");
+  CHECK(t.reply.status == 200U && strcmp(t.stream.authorization, "Bearer from-http") == 0);
+  /* A database outside `projects/` names no project. */
+  fswc_open_with(&t, FEMU_WC_WRITE, "database=elsewhere&VER=8&RID=1", kMap, NULL, NULL);
+  CHECK(t.reply.status == 200U && strcmp(t.stream.project, "") == 0 && strcmp(t.stream.authorization, "") == 0);
+  fswc_open_with(&t, FEMU_WC_WRITE, "database=projects%2Fonly&VER=8&RID=1", kMap, NULL, NULL);
+  CHECK(t.reply.status == 200U && strcmp(t.stream.project, "only") == 0);
+  CHECK(femu_wc_session_count(t.hub) == 6U);
+  /* The bounds: an authorization of exactly 8192 bytes and an origin of exactly 256 open; one more byte does not. */
+  char *big = malloc(FEMU_WC_MAX_AUTHORIZATION_BYTES + 2U);
+  CHECK(big != NULL);
+  memset(big, 'a', FEMU_WC_MAX_AUTHORIZATION_BYTES + 1U);
+  big[FEMU_WC_MAX_AUTHORIZATION_BYTES] = '\0';
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1", kMap, NULL, big);
+  CHECK(t.reply.status == 200U && femu_wc_session_count(t.hub) == 7U);
+  big[FEMU_WC_MAX_AUTHORIZATION_BYTES] = 'a';
+  big[FEMU_WC_MAX_AUTHORIZATION_BYTES + 1U] = '\0';
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1", kMap, NULL, big);
+  CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 7U);
+  free(big);
+  char origin[FEMU_WC_MAX_ORIGIN_BYTES + 2U];
+  memset(origin, 'o', sizeof(origin));
+  origin[FEMU_WC_MAX_ORIGIN_BYTES] = '\0';
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1", kMap, origin, NULL);
+  CHECK(t.reply.status == 200U && femu_wc_session_count(t.hub) == 8U);
+  origin[FEMU_WC_MAX_ORIGIN_BYTES] = 'o';
+  origin[FEMU_WC_MAX_ORIGIN_BYTES + 1U] = '\0';
+  fswc_open_with(&t, FEMU_WC_WRITE, FSWC_DB "&RID=1", kMap, origin, NULL);
+  CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 8U);
+  fswc_close(&t);
 }
 
 /* --- Unknown sessions and terminate (`tests/webchannel.rs` 2281, 2432) --- */
@@ -688,6 +780,47 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_idle_purge(void) {
   femu_wc_tick(t.hub, t.now);
   CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 2U);
   fswc_close(&t);
+}
+
+/* A stream's refusal reaches the client as `{"error":{...}}` (2661 `error_chunk`, `google_rpc`): the gRPC code is
+ * mapped to its HTTP status and name, an unknown code reads as UNKNOWN, and the message is JSON-escaped (a quote, a
+ * backslash and control characters cannot break out of the string). */
+static void fswc_fail_case(uint32_t code, const char *message, const char *expected) {
+  fswc_t t;
+  fswc_open(&t, false, true);
+  t.stream.fail_code = code;
+  t.stream.fail_message = message;
+  char sid[40];
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=1&ofs=0&req0___data__=%22fail%22", NULL, sid);
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=1", &t);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 200U);
+  CHECK(fswc_body_has(&t, expected));
+  fswc_close(&t);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_error_envelope(void) {
+  fswc_fail_case(FEMU_GRPC_UNAUTHENTICATED, "no token",
+                 "[1,[{\"error\":{\"code\":401,\"message\":\"no token\",\"status\":\"UNAUTHENTICATED\"}}]]");
+  fswc_fail_case(FEMU_GRPC_PERMISSION_DENIED, "denied",
+                 "[1,[{\"error\":{\"code\":403,\"message\":\"denied\",\"status\":\"PERMISSION_DENIED\"}}]]");
+  fswc_fail_case(FEMU_GRPC_NOT_FOUND, "gone", "{\"code\":404,\"message\":\"gone\",\"status\":\"NOT_FOUND\"}");
+  fswc_fail_case(FEMU_GRPC_ABORTED, "retry", "{\"code\":409,\"message\":\"retry\",\"status\":\"ABORTED\"}");
+  fswc_fail_case(FEMU_GRPC_RESOURCE_EXHAUSTED, "full",
+                 "{\"code\":429,\"message\":\"full\",\"status\":\"RESOURCE_EXHAUSTED\"}");
+  fswc_fail_case(FEMU_GRPC_UNAVAILABLE, "down", "{\"code\":503,\"message\":\"down\",\"status\":\"UNAVAILABLE\"}");
+  fswc_fail_case(4U, "late", "{\"code\":504,\"message\":\"late\",\"status\":\"DEADLINE_EXCEEDED\"}");
+  fswc_fail_case(2U, "what", "{\"code\":500,\"message\":\"what\",\"status\":\"UNKNOWN\"}");
+  fswc_fail_case(15U, "lost", "{\"code\":500,\"message\":\"lost\",\"status\":\"DATA_LOSS\"}");
+  fswc_fail_case(FEMU_GRPC_ALREADY_EXISTS, "dup", "{\"code\":409,\"message\":\"dup\",\"status\":\"ALREADY_EXISTS\"}");
+  fswc_fail_case(FEMU_GRPC_OUT_OF_RANGE, "far", "{\"code\":400,\"message\":\"far\",\"status\":\"OUT_OF_RANGE\"}");
+  fswc_fail_case(FEMU_GRPC_UNIMPLEMENTED, "no", "{\"code\":501,\"message\":\"no\",\"status\":\"UNIMPLEMENTED\"}");
+  fswc_fail_case(FEMU_GRPC_CANCELLED, "stop", "{\"code\":499,\"message\":\"stop\",\"status\":\"CANCELLED\"}");
+  fswc_fail_case(FEMU_GRPC_FAILED_PRECONDITION, "pre",
+                 "{\"code\":400,\"message\":\"pre\",\"status\":\"FAILED_PRECONDITION\"}");
+  fswc_fail_case(FEMU_GRPC_INTERNAL, "oops", "{\"code\":500,\"message\":\"oops\",\"status\":\"INTERNAL\"}");
+  fswc_fail_case(16U + 1U, "odd", "{\"code\":500,\"message\":\"odd\",\"status\":\"UNKNOWN\"}");
+  fswc_fail_case(FEMU_GRPC_INVALID_ARGUMENT, "a \"q\" \\ b\n\x01",
+                 "\"message\":\"a \\\"q\\\" \\\\ b\\u000a\\u0001\",\"status\":\"INVALID_ARGUMENT\"");
 }
 
 /* A stream that ended keeps its last array for delivery: acknowledging it ends the session; unacknowledged, it is
