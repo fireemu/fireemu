@@ -26,6 +26,8 @@
 
 Caching: every layer stores a success stamp keyed by the SHA-256 of the tool version, flags, the preprocessed or generated input, and the verification scripts themselves. The registration block of each script (`# femu-registry-begin` to `# femu-registry-end`) is left out of the script hash, because every entry's own key already holds its arguments and inputs: adding or removing one proof keeps the other proofs' stamps (measured 2026-12-09: a registration-only change used to re-run every layer, PAL 281 s, CBMC 333 s and TLA+ 171 s; it now replays them from cache in about 8 s). Failures are never cached, a failed preprocessing step aborts instead of producing a key, and interrupting a script terminates its solver processes.
 
+CBMC 6.11 miscompiles one shape: a pointer to a member array of a struct-array element chosen by a symbolic index, read through at a symbolic index (`const uint8_t *a = e[k].id; a[j]`), is rewritten to `e[0].id[k * sizeof(entry) + j]` and reads an unconstrained byte. It yields both spurious counterexamples and missed bugs, and no CBMC flag avoids it (found 2026-12-10 in the Pub/Sub ack-index harness, which now stores its entries in a flat byte array and catches four planted mutants). `bash verification/cbmc/tools/run_prog.sh [out-dir]` runs every registered harness with `--program-only` (no SAT, about 80 s with 4 jobs) and scans the result for the shape; it exits 1 and prints the places if any harness has it. Run it after adding or changing a harness. On 2026-12-10 all 59 harnesses scanned clean; the 15-line reproduction and the pre-fix ack-index harness are detected.
+
 ## Realtime Database unit 1 (`native/rtdb/`: keys, paths, numbers, push ids, server values, limits)
 
 | Layer | Scope | What is and is not shown |
