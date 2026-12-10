@@ -68,6 +68,8 @@ const char *femu_sessions_project(const femu_session_registry_t *reg, femu_slice
 /* The registered project an API key was declared for (`NULL`: none; the default project's keys are the
  * configuration's). For the Auth routes that will serve a session's project. */
 const char *femu_sessions_project_of_api_key(const femu_session_registry_t *reg, femu_slice_t key);
+/* Whether a session serves `project` (the default one included). */
+bool femu_sessions_has_project(const femu_session_registry_t *reg, femu_slice_t project);
 /* The project a bucket belongs to (reference `Tenancy::project_of_bucket`): a conventional name
  * (`{p}.appspot.com`, `{p}.firebasestorage.app`) of the default or a registered project names that project, a bucket
  * a session declared names its project, anything else is the default project's. */

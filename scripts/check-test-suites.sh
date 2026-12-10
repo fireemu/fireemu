@@ -1,4 +1,6 @@
 #!/bin/sh
+# sortとcommを、言語設定によらず同じ順で比べる（日本語のLinuxでは順が変わる）。
+export LC_ALL=C
 # test/suites/*.suiteが、test/test_main.cの全スイートをちょうど1回ずつ含むことを確かめる。
 # tmtcのファイル別テスト選択はこのファイル群だけを実行するので、漏れたスイートは変異の判定に使われなくなる。
 # 使い方: sh scripts/check-test-suites.sh [テストバイナリ]（既定はbuild/test_main）

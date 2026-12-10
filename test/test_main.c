@@ -35,6 +35,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
+#include "femu_control_sessions.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
@@ -22294,8 +22295,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   rs[2].value = femu_slice_from_cstr("2");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("cdef")) == 403U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-status", hv, sizeof(hv)), "final") == 0);
-  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 403U);
-  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Forbidden")));
+  /* A chunk (even an empty one) into the refused session is the bare 400 (official emulator
+   * `continueResumableUpload`: `UploadNotActiveError`; reference `append_upload_owned`: `UploadFinalized`). */
+  CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 3U, femu_slice_from_cstr("")) == 400U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   rs[1].value = femu_slice_from_cstr("query");
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", uq, rs, 2U, femu_slice_from_cstr("")) == 200U);
   CHECK(strcmp(sp_header(&w, "x-goog-upload-size-received", hv, sizeof(hv)), "6") == 0);
@@ -25227,6 +25230,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_auth_tenants.inc"
 #include "test_strict_auth_3.inc"
 #include "test_strict_auth_4.inc"
+#include "test_strict_auth_5.inc"
 #include "test_strict_firestore.inc"
 #include "test_strict_firestore_2.inc"
 #include "test_strict_firestore_3.inc"
@@ -25242,6 +25246,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_ps_1.inc"
 #include "test_ps_2.inc"
 #include "test_ps_3.inc"
+#include "test_ps_4.inc"
 #include "test_rtdb_1.inc"
 #include "test_rtdb_2.inc"
 #include "test_rtdb_3.inc"
@@ -25249,6 +25254,13 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
 #include "test_wiring_1.inc"
+#include "test_strict_storage_6.inc"
+#include "test_strict_storage_7.inc"
+#include "test_s7C.inc"
+#include "test_s7A.inc"
+#include "test_s7B.inc"
+#include "test_s7D.inc"
+#include "test_auth_body_scope.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
@@ -25394,6 +25406,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_AUTH_TENANTS(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_3(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_4(X) \
+  FEMU_TEST_SUITES_STRICT_AUTH_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_2(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_3(X) \
@@ -25406,13 +25419,21 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_PS_1(X) \
   FEMU_TEST_SUITES_PS_2(X) \
   FEMU_TEST_SUITES_PS_3(X) \
+  FEMU_TEST_SUITES_PS_4(X) \
   FEMU_TEST_SUITES_RTDB_1(X) \
   FEMU_TEST_SUITES_RTDB_2(X) \
   FEMU_TEST_SUITES_RTDB_3(X) \
   FEMU_TEST_SUITES_INFRA_S3(X) \
   FEMU_TEST_SUITES_RTDB_4(X) \
   FEMU_TEST_SUITES_RTDB_5(X) \
-  FEMU_TEST_SUITES_WIRING_1(X)
+  FEMU_TEST_SUITES_WIRING_1(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_7(X) \
+  FEMU_TEST_SUITES_S7C(X) \
+  FEMU_TEST_SUITES_S7A(X) \
+  FEMU_TEST_SUITES_S7B(X) \
+  FEMU_TEST_SUITES_S7D(X) \
+  FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X)
 
 typedef struct {
   const char *name;

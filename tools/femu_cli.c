@@ -1955,7 +1955,7 @@ int main(int argc, char **argv) {
           sch.tz_offset_sec = off_sec;
           int64_t next_ms = 0;
           if (femu_fn_schedule_next_after(&sch, after_sec * 1000LL, &next_ms)) {
-            printf("OK\t%" PRId64 "\n", next_ms / 1000LL);
+            printf("OK\t%" PRId64 "\n", (int64_t)(next_ms / 1000LL));
           } else {
             printf("NONE\n");
           }
@@ -1983,7 +1983,7 @@ int main(int argc, char **argv) {
           printf("OK\t");
           for (uint32_t i = 0U; i < cnt; i++) {
             if (i > 0U) putchar(',');
-            printf("%" PRId64, runs[i] / 1000LL);
+            printf("%" PRId64, (int64_t)(runs[i] / 1000LL));
           }
           putchar('\n');
           free(runs);
@@ -2027,7 +2027,7 @@ int main(int argc, char **argv) {
           printf("OK\t");
           for (uint32_t i = 0U; i < cnt; i++) {
             if (i > 0U) putchar(',');
-            printf("%" PRId64, runs[i] / 1000LL);
+            printf("%" PRId64, (int64_t)(runs[i] / 1000LL));
           }
           putchar('\n');
           free(runs);

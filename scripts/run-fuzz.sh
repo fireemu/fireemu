@@ -17,6 +17,7 @@ TARGETS="$TARGETS pubsub"
 TARGETS="$TARGETS ps_pb"
 TARGETS="$TARGETS pwhash"
 TARGETS="$TARGETS ps_registry"
+TARGETS="$TARGETS ps_delivery"
 TARGETS="$TARGETS rtdb_json"
 TARGETS="$TARGETS rtdb_rest"
 CPPFLAGS=$(make -pn 2>/dev/null | sed -n 's/^CPPFLAGS = //p' | head -n 1)
