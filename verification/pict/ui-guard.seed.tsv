@@ -1,0 +1,14 @@
+method	area	host	origin	token	target
+GET	page	localhost	none	none	plain
+GET	api_config	loopback_ip	loopback	right	plain
+GET	api_config	localhost	none	right	plain
+GET	asset	localhost	none	none	plain
+GET	root	localhost	none	none	plain
+OPTIONS	api_config	localhost	loopback	right	plain
+GET	api_config	localhost	foreign	right	plain
+GET	api_config	suffix_localhost	none	right	plain
+GET	api_config	localhost	none	query_only	plain
+GET	page	localhost	null	none	plain
+GET	api_hosting	ipv6	loopback	right	plain
+GET	api_config	localhost	none	right	control
+GET	page	repeated	none	none	plain
