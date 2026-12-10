@@ -34,7 +34,8 @@
   X(test_strict_auth_5_link_edges) \
   X(test_strict_auth_5_second_factor_edges) \
   X(test_strict_auth_5_default_idp_edges) \
-  X(test_strict_auth_5_oidc_edges)
+  X(test_strict_auth_5_oidc_edges) \
+  X(test_strict_auth_5_session_project_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2548,5 +2549,48 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
     }
     CHECK(items == kSizes[i].items && sac_has(&e, "nextPageToken") == kSizes[i].more);
   }
+  sac_close(&e);
+}
+
+/* The edges of the session project's store its mutation left open: the `admin/v2` path selects the project as the
+   `v1` path does; the project's own configuration, once changed, is not overwritten by the daemon's on the next
+   request; and a store past the first growth of the write-back still drops a deleted account and keeps the rest. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project_edges(void) {
+  static const char kOtherAdmin[] = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other/defaultSupportedIdpConfigs";
+  static const char kOtherConfig[] = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other/config";
+  static const char kOtherDelete[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:delete";
+  static const char kOtherLookup[] = "/identitytoolkit.googleapis.com/v1/projects/demo-other/accounts:lookup";
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  femu_session_registry_t *reg = sa5_other_session();
+  e.svc.profile.auth_sessions = reg;
+  /* `admin/v2/projects/demo-other/...` is the session's. */
+  CHECK(sac_owner(&e, "POST", kOtherAdmin, "idpId=github.com", "{}") == 200U);
+  CHECK(sac_owner(&e, "GET", sa5_fmt(&e, "%s/github.com", kOtherAdmin), "", "") == 200U);
+  CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "github.com"), "", "")));
+  /* The session's configuration is its own and stays. */
+  CHECK(sac_owner(&e, "PATCH", kOtherConfig, "updateMask=signIn.email.enabled", "{\"signIn\":{\"email\":{\"enabled\":false}}}") == 200U);
+  const char *sign_up = "{\"email\":\"off@example.com\",\"password\":\"password123\"}";
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U);
+  CHECK(sa5_ok(&e, sac_client(&e, "signUp", sign_up)));
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL, sign_up) == 400U);
+  CHECK(sac_owner(&e, "PATCH", kOtherConfig, "updateMask=signIn.email.enabled", "{\"signIn\":{\"email\":{\"enabled\":true}}}") == 200U);
+  /* Twenty accounts, one deleted. */
+  for (int i = 0; i < 20; i++) {
+    CHECK(sa5_ok(&e, sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=other-key", NULL,
+                             sa5_fmt(&e, "{\"email\":\"far%02d@example.com\",\"password\":\"password123\"}", i))));
+  }
+  CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far07@example.com\"]}") == 200U);
+  const char *uid = sa5_field(&e, "localId");
+  CHECK(uid[0] != '\0');
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kOtherDelete, sa5_fmt(&e, "{\"localId\":\"%s\"}", uid))));
+  CHECK(sac_owner_post(&e, kOtherLookup, "{\"email\":[\"far07@example.com\"]}") == 200U && !sac_has(&e, "far07"));
+  for (int i = 0; i < 20; i++) {
+    if (i == 7) continue;
+    CHECK(sac_owner_post(&e, kOtherLookup, sa5_fmt(&e, "{\"email\":[\"far%02d@example.com\"]}", i)) == 200U &&
+          sac_has(&e, sa5_fmt(&e, "far%02d@example.com", i)));
+  }
+  e.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(reg);
   sac_close(&e);
 }
