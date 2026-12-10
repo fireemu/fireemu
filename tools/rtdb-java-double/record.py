@@ -24,60 +24,74 @@ def from_bits(bits: int) -> float:
 
 
 def exact_ties() -> list[float]:
-    """10^7未満の正規化数で、正確な10進展開がちょうど18桁で5で終わるもの（17桁の候補2つが同じだけ近い）。
+    """10^7未満の正規化数で、正確な10進展開がちょうど17桁か18桁で5で終わり、最短がそれより1桁短いもの
+    （最短の候補2つが同じだけ近い）。
 
-    m * 2^-k の展開は m * 5^k の桁なので、m * 5^k が18桁になる奇数mを小さい順に試す。
+    m * 2^-k の展開は m * 5^k の桁なので、m * 5^k がその桁数になる奇数mを小さい順に試す。
     """
-    plain: list[float] = []
-    small: list[float] = []
-    for k in range(1, 60):
-        p = 5**k
-        low = -(-(10**17) // p)
-        for m in range(low | 1, min(10**18 // p, low + 4000), 2):
-            x = math.ldexp(m, -k)
-            if x < sys.float_info.min or x >= 1e7 or m * p >= 10**18:
-                continue
-            if len(repr(x).split("e")[0].replace(".", "").strip("0")) != 17:
-                continue
-            (plain if x >= 1e-3 else small).append(x)
-    return plain[:12] + plain[-12:] + small[:12] + small[-12:]
+    found: list[float] = []
+    for length in (18, 17):
+        plain: list[float] = []
+        small: list[float] = []
+        for k in range(1, 60):
+            p = 5**k
+            low = -(-(10 ** (length - 1)) // p)
+            for m in range(low | 1, min(10**length // p, low + 4000), 2):
+                x = math.ldexp(m, -k)
+                if x < sys.float_info.min or x >= 1e7 or m * p >= 10**length:
+                    continue
+                if len(repr(x).split("e")[0].replace(".", "").strip("0")) != length - 1:
+                    continue
+                (plain if x >= 1e-3 else small).append(x)
+        found += plain[:12] + plain[-12:] + small[:12] + small[-12:]
+    return found
 
 
 def inputs() -> list[str]:
     rng = random.Random(20261210)
-    values: list[float] = []
+    # 手で選んだ境界値は正と負の両方を必ず記録する。
+    fixed: list[float] = []
+    values: list[float] = fixed
     # 手で選んだ値: 同じだけ近い17桁の候補が2つ、通常表記の端、2^53の隣。
     values += [1000000000000000.25, 1000000000000000.75, -1000000000000000.25, 1e23, 2e-3, 5.0, 9007199254740993.5]
     values += [0.001, math.nextafter(0.001, 0.0), 1e7, math.nextafter(1e7, 0.0), 1.7976931348623157e308]
     # 17桁の非正規化数（負も）。
     values += [s * from_bits(b) for b in (2**52 - 1, 2**52 - 60, 2**51 + 12345) for s in (1.0, -1.0)]
-    # 通常表記の帯と10^-3未満の帯で、同じだけ近い17桁の候補が2つある値（正と負）。
+    # 通常表記の帯と10^-3未満の帯で、同じだけ近い最短の候補が2つある値（正と負）。
     values += [s * v for v in exact_ties() for s in (1.0, -1.0)]
     # 最小の非正規化数の近く（1桁で足りるが、Javaは2桁で最も近いものを書く）。
     values += [from_bits(k) for k in range(1, 64)]
     values += [from_bits(k) for k in (100, 101, 1000, 1001, 2**20, 2**30, 2**40, 2**52 - 1, 2**52)]
+    # ここからは符号を乱数で選ぶ。
+    values = []
     # 10の累乗とその隣（指数表記と通常表記の境目を含む）。
     for e in range(-323, 309):
         v = float(f"1e{e}")
         values += [v, math.nextafter(v, 0.0), math.nextafter(v, math.inf)]
     # 2の累乗。
     values += [math.ldexp(1.0, e) for e in range(-1074, 1024)]
+    # 正規化数の2の累乗の両隣（丸め区間が上下で非対称になる境目）。
+    for e in range(-1022, 1024):
+        v = math.ldexp(1.0, e)
+        values += [math.nextafter(v, 0.0), math.nextafter(v, math.inf)]
     # 17桁の候補が2つ同じだけ近い値（1000000000000000.25など）が多い帯。
     for _ in range(400):
         values.append(1e15 + rng.randrange(0, 8 * 10**15) * 0.125)
         values.append(math.ldexp(rng.randrange(2**52, 2**53), rng.randrange(-60, 60)))
     # ビット列の乱数。
-    while len(values) < 6000:
+    while len(values) < 10000:
         v = from_bits(rng.getrandbits(64))
         if math.isfinite(v) and v != 0.0:
             values.append(v)
+    fixed_magnitudes = {abs(v) for v in fixed}
     seen: set[float] = set()
     out: list[str] = []
-    for v in values:
+    for v in fixed + values:
         if v == 0.0 or not math.isfinite(v):
             continue
         v = abs(v)
-        for signed in (v, -v) if rng.random() < 0.2 else (v,):
+        both = v in fixed_magnitudes or rng.random() < 0.2
+        for signed in (v, -v) if both else (v,):
             if signed not in seen:
                 seen.add(signed)
                 out.append(repr(signed))

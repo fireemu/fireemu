@@ -343,7 +343,7 @@ fn doubles_read_back_as_the_official_emulator_writes_them() {
         }
         checked += 1;
     }
-    assert!(checked > 7000, "{checked} rows");
+    assert!(checked > 12000, "{checked} rows");
     assert!(
         wrong.is_empty(),
         "{} of {checked}:\n{}",
@@ -399,7 +399,7 @@ fn the_recorded_doubles_cover_every_pict_row() {
     let mut kinds = std::collections::HashSet::new();
     let rows = include_str!("fixtures/java-double-official-emulator-4.11.2.tsv");
     for line in rows.lines().filter(|line| !line.starts_with('#')) {
-        let (sent, official) = line.split_once('\t').expect("two columns");
+        let (sent, _official) = line.split_once('\t').expect("two columns");
         let value: f64 = sent.parse().expect("a double");
         let magnitude = value.abs();
         let shortest = digits_of(&format!("{magnitude:e}"));
@@ -408,7 +408,10 @@ fn the_recorded_doubles_cover_every_pict_row() {
             17 => "seventeen",
             _ => "few",
         };
-        let tie = if digits == "seventeen" && digits_of(official) != shortest {
+        // Two shortest decimals are as near when the exact value has one significant digit more,
+        // a 5 (`{:.800e}` prints the exact expansion of any double).
+        let exact = digits_of(&format!("{magnitude:.800e}"));
+        let tie = if exact.len() == shortest.len() + 1 && exact.ends_with('5') {
             "even_tie"
         } else {
             "none"
@@ -439,5 +442,35 @@ fn the_recorded_doubles_cover_every_pict_row() {
         missing.is_empty(),
         "no recorded double for:\n{}",
         missing.join("\n")
+    );
+}
+
+/// Every double one digit reads back to (the double nearest `d`e`n` for each digit and
+/// exponent): Java writes the nearest two-digit decimal, which always reads back, and it is the
+/// single digit and a zero but for eight subnormal doubles (Java's texts, JDK 21).
+#[test]
+fn one_digit_doubles_take_the_nearest_two_digits_java_takes() {
+    let mut other_than_a_zero = Vec::new();
+    for exponent in -325..=308 {
+        for digit in 1..=9 {
+            let value: f64 = format!("{digit}e{exponent}").parse().unwrap();
+            if value == 0.0 || value.is_infinite() || format!("{value:e}").contains('.') {
+                continue;
+            }
+            let text = java_double(value);
+            assert_eq!(text.parse::<f64>(), Ok(value), "{text} reads back");
+            let mantissa = text.split('E').next().unwrap();
+            if !mantissa.ends_with(".0") && !mantissa.starts_with("0.") {
+                other_than_a_zero.push(text);
+            }
+        }
+    }
+    other_than_a_zero.dedup();
+    assert_eq!(
+        other_than_a_zero,
+        [
+            "4.9E-324", "9.9E-324", "4.9E-323", "5.9E-323", "6.9E-323", "7.9E-323", "8.9E-323",
+            "9.9E-323"
+        ]
     );
 }

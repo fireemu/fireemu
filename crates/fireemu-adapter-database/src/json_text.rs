@@ -340,8 +340,9 @@ fn write_object(
 
 /// A double as Java's `Double.toString` writes it (JDK 19 and later, the JREs firebase-tools
 /// runs the emulator on): of the shortest decimals that read back to the same double the
-/// nearest, the one with an even last digit when two are as near, and at least two digits,
-/// the nearest two-digit decimal when one digit would do (`4.9E-324`, not `5.0E-324`); in
+/// nearest, the one with an even last digit when two are as near; when one digit would do,
+/// the nearest of the one- and two-digit decimals that read back (`4.9E-324`, not
+/// `5.0E-324`, while `0.002` stays one digit); in
 /// plain notation for magnitudes in [10^-3, 10^7) and as `d.dddE±n` otherwise, always with a
 /// digit after the point.
 pub fn java_double(value: f64) -> String {
@@ -363,9 +364,7 @@ pub fn java_double(value: f64) -> String {
     let magnitude = value.abs();
     let (mut digits, mut exponent) = shortest_digits(magnitude);
     if digits.len() == 1 {
-        if let Some(two) = nearest_two_digits(magnitude) {
-            (digits, exponent) = two;
-        }
+        (digits, exponent) = nearest_two_digits(magnitude);
     }
     let sign = if value < 0.0 { "-" } else { "" };
     if (1e-3..1e7).contains(&magnitude) {
@@ -393,7 +392,8 @@ pub fn java_double(value: f64) -> String {
 }
 
 /// The shortest digits that read back to `magnitude` (finite and above zero), the nearest of
-/// them and the even one of two as near, as `serde_json`'s writer (Ryu) finds them; and the
+/// them and the even one of two as near, as `serde_json`'s writer (`zmij` since 1.0.157,
+/// Ryu before) finds them; and the
 /// decimal exponent of the first digit. Rust's `{:e}` takes the upper of two as near
 /// (`1.0000000000000003E15` for 1000000000000000.25, where Java writes `...02E15`).
 fn shortest_digits(magnitude: f64) -> (String, i32) {
@@ -410,18 +410,18 @@ fn shortest_digits(magnitude: f64) -> (String, i32) {
     (digits.to_owned(), exponent)
 }
 
-/// When one digit reads back to `magnitude`, the two-digit decimal nearest it and its
-/// exponent, if that reads back too and is not the single digit and a zero: only the smallest
-/// doubles are far enough apart for that (`4.9E-324` and `9.9E-324`).
-fn nearest_two_digits(magnitude: f64) -> Option<(String, i32)> {
+/// When one digit reads back to `magnitude`, the nearer of it and the two-digit decimals, as
+/// digits without a trailing zero and the exponent of the first: the two-digit decimal nearest
+/// the double (`{:.1e}` rounds correctly), which is the single digit and a zero but for the
+/// smallest doubles (`4.9E-324` and `9.9E-324`). The nearest two-digit decimal always reads
+/// back where one digit does; `one_digit_doubles_take_the_nearest_two_digits_java_takes`
+/// checks it for every double one digit reads back to.
+fn nearest_two_digits(magnitude: f64) -> (String, i32) {
     let two = format!("{magnitude:.1e}");
-    if two.parse::<f64>() != Ok(magnitude) {
-        return None;
-    }
-    let (mantissa, exponent) = two.split_once('e')?;
+    let (mantissa, exponent) = two.split_once('e').unwrap_or((&two, "0"));
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    if digits.ends_with('0') {
-        return None;
-    }
-    Some((digits, exponent.parse().ok()?))
+    (
+        digits.trim_end_matches('0').to_owned(),
+        exponent.parse().unwrap_or(0),
+    )
 }
