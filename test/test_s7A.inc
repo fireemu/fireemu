@@ -40,7 +40,8 @@
   X(test_s7a_boundary_bytes_multipart_is_refused) \
   X(test_s7a_media_answer_has_bytes_and_cors)   \
   X(test_s7a_copy_into_another_session)         \
-  X(test_s7a_rewrite_source_precondition)
+  X(test_s7a_rewrite_source_precondition)       \
+  X(test_s7a_strict_null_request_metadata)
 
 static int g_s7a_strict;
 
@@ -898,7 +899,7 @@ static FEMU_TEST_NOINLINE void test_s7a_null_request_metadata(void) {
   s2_env_t strict, emulator;
   s5_open(&strict, true, S7A_NULL_META_RULES);
   s5_open(&emulator, false, S7A_NULL_META_RULES);
-  /* The strict 403 is `test_s7a_gap_null_request_metadata`: this build never makes the metadata null. */
+  /* The strict 403 is `test_s7a_strict_null_request_metadata`. */
   S7A_STATUS(s7a_anonymous_media(&emulator, "plain.txt"), 200U);
   s2_env_t *both[2] = {&strict, &emulator};
   for (size_t i = 0U; i < 2U; i++) {
@@ -915,7 +916,7 @@ static FEMU_TEST_NOINLINE void test_s7a_null_request_metadata(void) {
       s5_open(&fresh, i == 0U, S7A_NULL_META_RULES);
       const char *session = s7a_fb_start(&fresh, k_sessions[k].name, k_sessions[k].start, NULL);
       if (k == 0U && i == 0U) {
-        s2_close(&fresh); /* strict, `{}`: `test_s7a_gap_null_request_metadata_resumable` */
+        s2_close(&fresh); /* strict, `{}`: `test_s7a_strict_null_request_metadata` */
         continue;
       }
       S7A_STATUS(s7a_fb_cmd(&fresh, session, NULL, "upload, finalize", "0", "hello"), 200U);
@@ -986,29 +987,29 @@ static FEMU_TEST_NOINLINE void test_s7a_millisecond_times(void) {
   }
 }
 
-/* GAP, not registered. Under strict the reference evaluates an upload with no custom metadata against
-   `request.resource.metadata == null` (storage.rs:2378-2399: the media upload of `plain.txt` is 403 and leaves nothing
-   behind; the emulator profile keeps the official empty map). This build builds `request.resource.metadata` as a map
-   in both profiles, empty when there is no custom metadata (`se_cel_resource`, femu_storage.c:3996-4000), so the rule
-   `!("owner" in request.resource.metadata)` passes and the upload is 200. */
-static FEMU_TEST_NOINLINE void test_s7a_gap_null_request_metadata(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_null_request_metadata(void) {
+/* Ports the strict half of `an_upload_without_custom_metadata_has_null_request_metadata_only_in_the_strict_profile`
+   (storage.rs:2378-2399) and of the resumable `finalize(.., b"{}")` case (storage.rs:3509); reference
+   `incoming_rules_value` with `null_empty_metadata` (storage.rs 2503-2572, recorded stage 3 v9
+   `incoming-upload-simple-metadata-true`). Under strict an upload whose custom metadata is empty shows the rules
+   `request.resource.metadata == null`, so `"owner" in request.resource.metadata` fails and denies: the media upload
+   and a resumable session started with `{}` are 403 and leave nothing behind. An upload with custom metadata still
+   shows the map (allowed), a metadata update still sees a map, and the emulator profile keeps the official empty
+   map (`test_s7a_null_request_metadata`). */
+static FEMU_TEST_NOINLINE void test_s7a_strict_null_request_metadata(void) {
   s2_env_t strict;
   s5_open(&strict, true, S7A_NULL_META_RULES);
   S7A_STATUS(s7a_anonymous_media(&strict, "plain.txt"), 403U);
   CHECK(s5_req(&strict, "GET", S7A_FB "/o/plain.txt", S5_NONE, "") == 404U);
+  const char *session = s7a_fb_start(&strict, "r.txt", "{}", NULL);
+  S7A_STATUS(s7a_fb_cmd(&strict, session, NULL, "upload, finalize", "0", "hello"), 403U);
+  CHECK(s5_req(&strict, "GET", S7A_FB "/o/r.txt", S5_NONE, "") == 404U);
+  /* Custom metadata without the key: the map is there and the rule allows. */
+  session = s7a_fb_start(&strict, "m.txt", "{\"metadata\":{\"team\":\"x\"}}", NULL);
+  S7A_STATUS(s7a_fb_cmd(&strict, session, NULL, "upload, finalize", "0", "hello"), 200U);
+  /* With the key the rule denies, as before. */
+  session = s7a_fb_start(&strict, "o.txt", "{\"metadata\":{\"owner\":\"x\"}}", NULL);
+  S7A_STATUS(s7a_fb_cmd(&strict, session, NULL, "upload, finalize", "0", "hello"), 403U);
   s2_close(&strict);
-}
-
-/* GAP, not registered. The same for a resumable session finalized under strict with a start body of `{}` (storage.rs:3509,
-   `finalize(TokenAcceptance::Verified, "r.txt", b"{}")` is 403); this build answers 200 (same decider, femu_storage.c:3996). */
-static FEMU_TEST_NOINLINE void test_s7a_gap_null_request_metadata_resumable(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_null_request_metadata_resumable(void) {
-  s2_env_t s;
-  s5_open(&s, true, S7A_NULL_META_RULES);
-  const char *session = s7a_fb_start(&s, "r.txt", "{}", NULL);
-  S7A_STATUS(s7a_fb_cmd(&s, session, NULL, "upload, finalize", "0", "hello"), 403U);
-  s2_close(&s);
 }
 
 /* GAP, not registered. `PUT //internal/setRules` and `PUT ///internal/setRules//` are 501 in the reference under strict

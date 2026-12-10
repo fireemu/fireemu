@@ -3941,8 +3941,11 @@ static void se_cel_time(femu_cel_val_t *v, femu_slice_t rfc3339) {
 }
 
 /* `resource` / `request.resource` as the reference hands them to the rules runtime: `crc32c` is
- * the decimal checksum, `metadata` is always a map and never shows the download tokens. */
-static bool se_cel_resource(const se_obj_meta_t *m, femu_arena_t *arena, femu_cel_val_t *out_map) {
+ * the decimal checksum, `metadata` never shows the download tokens. `metadata` is a map, except that
+ * `null_empty_metadata` makes an empty one `null` (reference `incoming_rules_value`: production's shape for an upload
+ * without custom metadata under strict, recorded stage 3 v9 `incoming-upload-simple-metadata-true`). */
+static bool se_cel_resource(const se_obj_meta_t *m, bool null_empty_metadata, femu_arena_t *arena,
+                            femu_cel_val_t *out_map) {
   enum { K_FIELDS = 16 };
   femu_cel_kv_t *ents = (femu_cel_kv_t *)femu_arena_alloc(arena, K_FIELDS * sizeof(femu_cel_kv_t));
   femu_cel_val_t *vs = (femu_cel_val_t *)femu_arena_alloc(arena, K_FIELDS * sizeof(femu_cel_val_t));
@@ -3996,9 +3999,13 @@ static bool se_cel_resource(const se_obj_meta_t *m, femu_arena_t *arena, femu_ce
       mc++;
     }
   }
-  vs[15].kind = FEMU_CEL_VAL_MAP;
-  vs[15].u.map_v.entries = ments;
-  vs[15].u.map_v.count = mc;
+  if (null_empty_metadata && mc == 0U) {
+    vs[15].kind = FEMU_CEL_VAL_NULL;
+  } else {
+    vs[15].kind = FEMU_CEL_VAL_MAP;
+    vs[15].u.map_v.entries = ments;
+    vs[15].u.map_v.count = mc;
+  }
 
   static const char *const k_names[K_FIELDS] = {
       "name", "bucket", "generation", "metageneration", "size", "timeCreated", "updated", "md5Hash",
@@ -5006,8 +5013,10 @@ static bool se_authorize(se_ctx_t *c,
     (void)se_fb_denied(c, method);
     return false;
   }
-  if ((existing != NULL && !se_cel_resource(existing, c->arena, &existing_cel)) ||
-      (incoming != NULL && !se_cel_resource(incoming, c->arena, &incoming_cel)) ||
+  /* Only an upload's `request.resource` (a create) shows empty custom metadata as `null`, and only under strict. */
+  bool null_empty_metadata = c->strict && method == FEMU_CEL_METHOD_CREATE;
+  if ((existing != NULL && !se_cel_resource(existing, false, c->arena, &existing_cel)) ||
+      (incoming != NULL && !se_cel_resource(incoming, null_empty_metadata, c->arena, &incoming_cel)) ||
       !femu_services_eval_storage_rules(c->svc, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
                                         &c->auth, c->now, existing != NULL, existing != NULL ? &existing_cel : NULL,
                                         incoming != NULL || method == FEMU_CEL_METHOD_DELETE, incoming != NULL,
