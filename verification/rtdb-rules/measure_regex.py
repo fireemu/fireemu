@@ -83,6 +83,7 @@ def main():
         ("nested counts a{1,1000}{5,570}", "a{1,1000}{5,570}$"),
         ("nested counts .{1,50}{5,300}", ".{1,50}{5,300}$"),
         ("nested counts [^a]{1,50}{5,570}", "[^a]{1,50}{5,570}$"),
+        ("ignore-case wide class chain", "^" + "[\u00c0-\ufffe]" * 2000 + "$"),
         ("many big nodes", "^" + "|".join("(a?){%d}" % (4900 + i) for i in range(20)) + "$"),
         ("long optional chain 4990", "^" + "a?" * 4990 + "$"),
     ]
