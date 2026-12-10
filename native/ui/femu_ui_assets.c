@@ -110,7 +110,7 @@ bool femu_ui_render_index(const femu_ui_bundle_file_t *files, size_t count, femu
   static const char k_close[] = ";</script>";
   size_t total = page.len + sizeof(k_open1) - 1U + nonce.len + sizeof(k_open2) - 1U + config_json.len + 5U * lt +
                  sizeof(k_close) - 1U;
-  ui_out_t o = {(uint8_t *)femu_arena_alloc(arena, total > 0U ? total : 1U), 0U, total};
+  ui_out_t o = {(uint8_t *)femu_arena_alloc(arena, total), 0U, total};
   if (o.buf == NULL) return false;
   /* The first `</head>`, or the front of the page. */
   size_t at = 0U;

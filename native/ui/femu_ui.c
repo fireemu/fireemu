@@ -496,15 +496,13 @@ static void reply_static(femu_server_t *srv, femu_conn_ref_t conn, bool ka, cons
 
 static bool conn_eq(femu_conn_ref_t a, femu_conn_ref_t b) { return a.index == b.index && a.gen == b.gen; }
 
+/* An active forward always holds its connection (`fwd_start` sets it before anything can release it). */
 static void fwd_release(femu_server_t *srv, ui_fwd_t *f) {
-  if (f->fd >= 0) {
-    femu_event_loop_del(&srv->loop, f->fd);
-    close(f->fd);
-  }
+  femu_event_loop_del(&srv->loop, f->fd);
+  close(f->fd);
   free(f->out);
   free(f->in);
   memset(f, 0, sizeof(*f));
-  f->fd = -1;
 }
 
 /* A forwarded request: `target` is the path (and query) on the destination port; `auth` the whole `Authorization`
@@ -612,7 +610,8 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
     if (buf[i] < '0' || buf[i] > '9') return false;
     status = status * 10U + (unsigned)(buf[i] - '0');
   }
-  if (status < 100U || status > 599U) return false;
+  /* A final answer: an interim (1xx) one cannot be relayed as the page's answer. */
+  if (status < 200U || status > 599U) return false;
   a->status = (uint16_t)status;
   size_t line = 0U;
   while (line < end && !(buf[line] == '\r' && buf[line + 1U] == '\n')) line++;
@@ -806,28 +805,21 @@ static void finish_config(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a)
   } else if (f->kind == UI_FWD_CONFIG) {
     reply_json(srv, f->conn, f->keep_alive, 200U, femu_slice_from_bytes((const uint8_t *)cfg.p, cfg.len), false);
   } else {
+    /* The arena grows to the page; the first chunk is only a starting size. */
     femu_slice_t page;
     femu_arena_t pa;
-    if (!femu_arena_init(&pa, cfg.len * 6U + 65536U + 4096U)) {
+    if (!femu_arena_init(&pa, 65536U)) {
       reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
     } else {
-      size_t index_len = 0U;
-      for (size_t i = 0U; i < femu_ui_bundle_file_count; i++) {
-        if (strcmp(femu_ui_bundle_files[i].path, "index.html") == 0) index_len = femu_ui_bundle_files[i].len;
-      }
-      femu_arena_destroy(&pa);
-      if (!femu_arena_init(&pa, cfg.len * 6U + index_len + 4096U)) {
+      if (!femu_ui_render_index(femu_ui_bundle_files, femu_ui_bundle_file_count,
+                                femu_slice_from_bytes((const uint8_t *)cfg.p, cfg.len), femu_slice_from_cstr(f->nonce),
+                                &pa, &page)) {
         reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
-      } else if (!femu_ui_render_index(femu_ui_bundle_files, femu_ui_bundle_file_count,
-                                       femu_slice_from_bytes((const uint8_t *)cfg.p, cfg.len),
-                                       femu_slice_from_cstr(f->nonce), &pa, &page)) {
-        reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
-        femu_arena_destroy(&pa);
       } else {
         reply_static(srv, f->conn, f->keep_alive, "text/html; charset=utf-8", "no-cache", f->nonce,
                      f->head ? femu_slice_from_bytes(NULL, 0U) : page);
-        femu_arena_destroy(&pa);
       }
+      femu_arena_destroy(&pa);
     }
   }
   buf_free(&cfg);
@@ -860,7 +852,10 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
   (void)femu_product_reply(srv, f->conn, a->status, a->reason, content_type, h, n, a->body, f->keep_alive);
 }
 
+/* The reply below can close the page's connection at once (`Connection: close`), and `ui_on_close` releases the
+ * forwards of a closed connection: the forward leaves the table first so it is released here only. */
 static void fwd_finish(femu_server_t *srv, ui_fwd_t *f) {
+  f->active = false;
   ui_answer_t a;
   bool parsed = parse_answer(f->in, f->in_len, &a);
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
@@ -874,6 +869,7 @@ static void fwd_finish(femu_server_t *srv, ui_fwd_t *f) {
 }
 
 static void fwd_fail(femu_server_t *srv, ui_fwd_t *f, const char *message) {
+  f->active = false; /* as in fwd_finish */
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, NULL);
   } else {
@@ -1430,10 +1426,7 @@ static femu_product_verdict_t ui_on_request(femu_server_t *srv, void *vctx, femu
 
 static void *ui_create(femu_server_t *srv) {
   (void)srv;
-  ui_ctx_t *ctx = (ui_ctx_t *)calloc(1U, sizeof(ui_ctx_t));
-  if (ctx == NULL) return NULL;
-  for (size_t i = 0U; i < FEMU_UI_MAX_FORWARDS; i++) ctx->fwd[i].fd = -1;
-  return ctx;
+  return calloc(1U, sizeof(ui_ctx_t));
 }
 
 /* The server is going away: its event loop is torn down with it, so the descriptors are only closed. */
@@ -1443,7 +1436,7 @@ static void ui_destroy(void *vctx) {
   for (size_t i = 0U; i < FEMU_UI_MAX_FORWARDS; i++) {
     ui_fwd_t *f = &ctx->fwd[i];
     if (!f->active) continue;
-    if (f->fd >= 0) close(f->fd);
+    close(f->fd);
     free(f->out);
     free(f->in);
   }

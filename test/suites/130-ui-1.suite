@@ -26,3 +26,14 @@ test_ui_1_hold_expiry
 test_ui_1_page_closes
 test_ui_1_watch_slots
 test_ui_1_answer_bound
+test_ui_1_answer_edges
+test_ui_1_request_edges
+test_ui_1_body_bounds
+test_ui_1_large_upload
+test_ui_1_bucket_names
+test_ui_1_session_list
+test_ui_1_query_escapes
+test_ui_1_all_slots
+test_ui_1_destroy_held
+test_ui_1_guard_names
+test_ui_1_asset_edges

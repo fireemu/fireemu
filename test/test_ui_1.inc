@@ -38,7 +38,18 @@
   X(test_ui_1_hold_expiry)        \
   X(test_ui_1_page_closes)        \
   X(test_ui_1_watch_slots)        \
-  X(test_ui_1_answer_bound)
+  X(test_ui_1_answer_bound)        \
+  X(test_ui_1_answer_edges)       \
+  X(test_ui_1_request_edges)      \
+  X(test_ui_1_body_bounds)        \
+  X(test_ui_1_large_upload)       \
+  X(test_ui_1_bucket_names)       \
+  X(test_ui_1_session_list)       \
+  X(test_ui_1_query_escapes)      \
+  X(test_ui_1_all_slots)          \
+  X(test_ui_1_destroy_held)       \
+  X(test_ui_1_guard_names)        \
+  X(test_ui_1_asset_edges)
 
 /* --- A daemon with the UI port --- */
 
@@ -1223,7 +1234,7 @@ static int ui1_fake_listen(uint16_t *port) {
   a.sin_family = AF_INET;
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   a.sin_port = 0;
-  CHECK(bind(fd, (const struct sockaddr *)&a, (socklen_t)sizeof(a)) == 0 && listen(fd, 8) == 0);
+  CHECK(bind(fd, (const struct sockaddr *)&a, (socklen_t)sizeof(a)) == 0 && listen(fd, 128) == 0);
   socklen_t al = (socklen_t)sizeof(a);
   CHECK(getsockname(fd, (struct sockaddr *)&a, &al) == 0);
   CHECK(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0);
@@ -1288,7 +1299,7 @@ static void ui1_fake_exchange(femu_server_t *srv, int lfd, const char *req, size
 /* An API request through the fake port: the page's headers plus `extra` lines. */
 static void ui1_fake_api(femu_server_t *srv, int lfd, const char *method, const char *target, const char *extra,
                          const char *body, const char *answer) {
-  static char req[8192];
+  static char req[FEMU_UI_MAX_JSON_BODY_BYTES + 8192U];
   size_t blen = body != NULL ? strlen(body) : 0U;
   int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost:4000\r\nConnection: close\r\n%s%sContent-Length: %zu\r\n\r\n%s",
                    method, target, ui1_token(srv), extra != NULL ? extra : "", blen, body != NULL ? body : "");
@@ -1321,7 +1332,6 @@ static FEMU_TEST_NOINLINE void test_ui_1_relay_json(void) {
            "GET /v1/projects/demo-ui/databases/(default)/documents/users/alice?mask.fieldPaths=n HTTP/1.1\r\nHost: "
            "127.0.0.1:%u\r\nConnection: close\r\nAuthorization: Bearer owner\r\nContent-Length: 0\r\n\r\n",
            (unsigned)fake);
-  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
   CHECK(strcmp(g_ui1_seen, want) == 0);
   /* A body travels as JSON; an empty POST becomes `{}`, an empty DELETE stays empty. */
   ui1_fake_api(&srv, lfd, "PATCH", UI1_DOCS "/users/alice", "Content-Type: text/plain\r\n", "{\"fields\":{}}",
@@ -1385,7 +1395,6 @@ static FEMU_TEST_NOINLINE void test_ui_1_relay_storage(void) {
            "close\r\nAuthorization: Bearer owner\r\nContent-Type: text/plain\r\nContent-Range: bytes */5\r\nRange: "
            "bytes=0-1\r\nX-Upload-Content-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
            (unsigned)fake);
-  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
   CHECK(strcmp(g_ui1_seen, want) == 0);
   /* A download: attachment, the port's disposition dropped. */
   ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/download/storage/v1/b/demo-ui.appspot.com/o/a.txt?alt=media", NULL,
@@ -1523,7 +1532,6 @@ static FEMU_TEST_NOINLINE void test_ui_1_relay_control(void) {
            "POST /emulator/v1/projects/demo-ui/apps/a/debugTokens?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: "
            "close\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"t\":1}",
            (unsigned)fake, srv.control_token);
-  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
   CHECK(strcmp(g_ui1_seen, want) == 0);
   ui1_fake_api(&srv, lfd, "DELETE", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens/t", NULL, NULL, k_ok);
   CHECK(strstr(g_ui1_seen, "Content-Type") == NULL);
@@ -1827,4 +1835,480 @@ static FEMU_TEST_NOINLINE void test_ui_1_answer_bound(void) {
   CHECK(strncmp(g_ui1_resp, "HTTP/1.1 200 OK\r\n", 17U) == 0);
   close(lfd);
   femu_server_destroy(&srv);
+}
+
+/* --- Edges of the answers, the requests and the tables --- */
+
+/* Status lines and lengths at their bounds: what reads and what is a 502. */
+static FEMU_TEST_NOINLINE void test_ui_1_answer_edges(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  static const char k_unreadable[] =
+      "{\"error\":{\"code\":502,\"message\":\"BAD_GATEWAY : the destination port did not answer\"}}";
+  static const struct {
+    const char *answer;
+    const char *line;
+  } k_read[] = {
+      {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 200 OK\r\n"},             /* the lowest status */
+      {"HTTP/1.1 599 Odd\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 599 Odd\r\n"},          /* the highest */
+      {"HTTP/1.1 299 X\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 299 X\r\n"},              /* a one-letter reason */
+      {"HTTP/1.1 200\r\n\r\n{}", "HTTP/1.1 200 "},                                         /* the shortest line */
+      {"HTTP/1.1 201 \r\n\r\n{}", "HTTP/1.1 201 "},                                        /* an empty reason */
+  };
+  for (size_t i = 0U; i < sizeof(k_read) / sizeof(k_read[0]); i++) {
+    ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, k_read[i].answer);
+    if (strncmp(g_ui1_resp, k_read[i].line, strlen(k_read[i].line)) != 0) fprintf(stderr, "read %zu: %.80s\n", i, g_ui1_resp);
+    CHECK(strncmp(g_ui1_resp, k_read[i].line, strlen(k_read[i].line)) == 0 && strcmp(ui1_body(g_ui1_resp), "{}") == 0);
+  }
+  /* A length spelled with a character next to the digits, with the body that length would name if it were read. */
+  char colon_len[96], slash_len[96];
+  snprintf(colon_len, sizeof(colon_len), "HTTP/1.1 200 OK\r\nContent-Length: 1:\r\n\r\n%020d", 0);
+  snprintf(slash_len, sizeof(slash_len), "HTTP/1.1 200 OK\r\nContent-Length: 2/\r\n\r\n%019d", 0);
+  const char *const k_bad[] = {
+      "HTTP/1.1 199 OK\r\n\r\n",                                       /* interim, not an answer */
+      "HTTP/1.1 100 Continue\r\n\r\n",
+      "HTTP/1.1 2/0 OK\r\n\r\n",                                       /* `/` before the digits */
+      "HTTP/1.1 2:0 OK\r\n\r\n",                                       /* `:` after them */
+      "HTTP/1.1 200X\r\n\r\n",                                         /* no space before the reason */
+      "HTTP/1.1 200 O\x1fK\r\n\r\n",                                   /* the last control character */
+      "HTTP/1.1 200 OK\r\nContent-Length: 0000000000002\r\n\r\n{}",    /* thirteen digits, small */
+      colon_len,
+      slash_len,
+      "HTTP/1.1 200 OK\r\nX-A: bcd",                                   /* cut inside a header */
+  };
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, k_bad[i]);
+    if (!ui1_is(g_ui1_resp, 502U, k_unreadable)) fprintf(stderr, "bad %zu\n", i);
+    CHECK(ui1_is(g_ui1_resp, 502U, k_unreadable));
+  }
+  /* Storage keeps the port's headers: an empty value stays empty, an empty type is none, the type up to 255 bytes. */
+  char v[300];
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL,
+               "HTTP/1.1 200 OK\r\nX-Empty: \r\nContent-Type: \r\nContent-Length: 0\r\n\r\n");
+  CHECK(ui1_status(g_ui1_resp) == 200U);
+  CHECK(ui1_header(g_ui1_resp, "x-empty", v, sizeof(v)) && strcmp(v, "") == 0);
+  CHECK(!ui1_header(g_ui1_resp, "content-type", v, sizeof(v)));
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL,
+               "HTTP/1.1 200 OK\r\nContent-Type: x\r\nContent-Length: 0\r\n\r\n");
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "x") == 0);
+  static char typed[600];
+  char type[260];
+  memset(type, 't', sizeof(type));
+  type[255] = '\0';
+  snprintf(typed, sizeof(typed), "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: 0\r\n\r\n", type);
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL, typed);
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, type) == 0);
+  type[255] = 't';
+  type[256] = '\0';
+  snprintf(typed, sizeof(typed), "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: 0\r\n\r\n", type);
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL, typed);
+  CHECK(ui1_status(g_ui1_resp) == 200U && !ui1_header(g_ui1_resp, "content-type", v, sizeof(v)));
+  /* An answer that arrives one byte at a time. */
+  int peer = -1;
+  int fd = ui1_held(&srv, lfd, UI1_DOCS "/users/a", &peer);
+  static const char k_slow[] = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+  for (size_t i = 0U; i < sizeof(k_slow) - 1U; i++) {
+    CHECK(write(peer, k_slow + i, 1U) == 1);
+    for (int s = 0; s < 3; s++) (void)femu_server_step(&srv, 0);
+  }
+  close(peer);
+  ui1_read_answer(&srv, fd);
+  close(fd);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"a\":1}"));
+  /* A port nobody listens on. */
+  close(lfd);
+  ui1_api(&srv, "GET", UI1_DOCS "/users/a", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 502U,
+               "{\"error\":{\"code\":502,\"message\":\"BAD_GATEWAY : the destination port refused the connection\"}}"));
+  femu_server_destroy(&srv);
+}
+
+/* What the fronts send: a one-character query, a one-byte body under the JSON type. */
+static FEMU_TEST_NOINLINE void test_ui_1_request_edges(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  static const char k_ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a?x", NULL, NULL, k_ok);
+  CHECK(strncmp(g_ui1_seen, "GET /v1/projects/demo-ui/databases/(default)/documents/users/a?x HTTP/1.1\r\n",
+                strlen("GET /v1/projects/demo-ui/databases/(default)/documents/users/a?x HTTP/1.1\r\n")) == 0);
+  ui1_fake_api(&srv, lfd, "PATCH", UI1_DOCS "/users/a", NULL, "1", k_ok);
+  CHECK(strstr(g_ui1_seen, "\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n1") != NULL);
+  close(lfd);
+  femu_server_destroy(&srv);
+
+  /* App Check's debug-token routes: the same, and the JSON bound (exactly the bound is sent, one byte more is 413). */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  cfg.appcheck_config_json =
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"appId\":\"1:123:web:abc\",\"projectId\":\"demo-ui\","
+      "\"projectNumber\":\"123\"}]}}";
+  femu_ui_enable(&cfg, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  lfd = ui1_fake_listen(&fake);
+  srv.bound_http_port = fake;
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens", NULL, "1", k_ok);
+  CHECK(strstr(g_ui1_seen, "\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n1") != NULL);
+  static char big[FEMU_UI_MAX_JSON_BODY_BYTES + 2U];
+  memset(big, 'x', sizeof(big) - 1U);
+  big[FEMU_UI_MAX_JSON_BODY_BYTES] = '\0';
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens", NULL, big, k_ok);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+  big[FEMU_UI_MAX_JSON_BODY_BYTES] = 'x';
+  big[FEMU_UI_MAX_JSON_BODY_BYTES + 1U] = '\0';
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens", NULL, big, k_ok);
+  CHECK(ui1_is(g_ui1_resp, 413U, "{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}"));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* The JSON bound on the other routes that read a body: one byte over is 413. */
+static FEMU_TEST_NOINLINE void test_ui_1_body_bounds(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char big[FEMU_UI_MAX_JSON_BODY_BYTES + 2U];
+  memset(big, ' ', sizeof(big) - 1U);
+  big[0] = '{';
+  big[FEMU_UI_MAX_JSON_BODY_BYTES] = '}';
+  big[FEMU_UI_MAX_JSON_BODY_BYTES + 1U] = '\0';
+  ui1_api(&srv, "PATCH", UI1_DOCS "/a/b", big, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 413U, "{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}"));
+  ui1_api(&srv, "POST", "/ui/api/remoteconfig/v1/projects/demo-ui/remoteConfig", big, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 413U, "{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}"));
+  big[FEMU_UI_MAX_JSON_BODY_BYTES - 1U] = '}';
+  big[FEMU_UI_MAX_JSON_BODY_BYTES] = '\0';
+  ui1_api(&srv, "POST", "/ui/api/remoteconfig/v1/projects/demo-ui/remoteConfig", big, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 503U);
+  femu_server_destroy(&srv);
+}
+
+/* A large upload leaves in several writes and arrives whole. */
+static FEMU_TEST_NOINLINE void test_ui_1_large_upload(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  const size_t body_len = 8U * 1024U * 1024U;
+  char head[512];
+  int hn = snprintf(head, sizeof(head),
+                    "POST /ui/api/storage/upload/storage/v1/b/x/o?name=big HTTP/1.1\r\nHost: localhost\r\nConnection: "
+                    "close\r\n%sContent-Length: %zu\r\n\r\n",
+                    ui1_token(&srv), body_len);
+  static char chunk[65536];
+  memset(chunk, 'b', sizeof(chunk));
+  int fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  int peer = -1;
+  size_t sent = 0U, total = (size_t)hn + body_len, seen = 0U, got = 0U, expect = 0U;
+  bool answered = false;
+  static char seen_head[2048];
+  for (long spin = 0; spin < 400000L; spin++) {
+    (void)femu_server_step(&srv, 0);
+    if (sent < total) {
+      ssize_t w = sent < (size_t)hn ? write(fd, head + sent, (size_t)hn - sent)
+                                    : write(fd, chunk, total - sent < sizeof(chunk) ? total - sent : sizeof(chunk));
+      if (w > 0) sent += (size_t)w;
+    }
+    if (peer < 0) {
+      peer = accept(lfd, NULL, NULL);
+      if (peer >= 0) CHECK(fcntl(peer, F_SETFL, fcntl(peer, F_GETFL, 0) | O_NONBLOCK) == 0);
+    } else if (!answered) {
+      char b[65536];
+      ssize_t r = read(peer, b, sizeof(b));
+      if (r > 0) {
+        if (seen < sizeof(seen_head) - 1U) {
+          size_t keep = sizeof(seen_head) - 1U - seen < (size_t)r ? sizeof(seen_head) - 1U - seen : (size_t)r;
+          memcpy(seen_head + seen, b, keep);
+          seen_head[seen + keep] = '\0';
+        }
+        seen += (size_t)r;
+        const char *e = strstr(seen_head, "\r\n\r\n");
+        if (e != NULL && expect == 0U) expect = (size_t)(e + 4 - seen_head) + body_len;
+        if (expect != 0U && seen >= expect) {
+          static const char k_ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+          CHECK(write(peer, k_ok, sizeof(k_ok) - 1U) == (ssize_t)(sizeof(k_ok) - 1U));
+          close(peer);
+          answered = true;
+        }
+      }
+    }
+    ssize_t r = read(fd, g_ui1_resp + got, sizeof(g_ui1_resp) - 1U - got);
+    if (r > 0) got += (size_t)r;
+    if (r == 0) break;
+  }
+  g_ui1_resp[got] = '\0';
+  close(fd);
+  CHECK(answered && seen == expect);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Buckets: a project name too long for any project names none, wherever it stands in the query; `xproject=` is
+   another parameter; a one-letter project is named as it is. */
+static FEMU_TEST_NOINLINE void test_ui_1_bucket_names(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  char target[700], longname[300];
+  memset(longname, 'a', sizeof(longname) - 1U);
+  longname[sizeof(longname) - 1U] = '\0';
+  static const char k_none[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns the project\"}}";
+  snprintf(target, sizeof(target), "/ui/api/storage/buckets?project=%s", longname);
+  ui1_api(&srv, "GET", target, NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_none));
+  snprintf(target, sizeof(target), "/ui/api/storage/buckets?a=1&project=%s", longname);
+  ui1_api(&srv, "GET", target, NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 404U, k_none));
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_http_port = fake;
+  snprintf(target, sizeof(target), "/ui/api/storage/buckets?xproject=%s", longname);
+  ui1_fake_api(&srv, lfd, "GET", target, NULL, NULL, "junk");
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"name\":\"demo-ui.appspot.com\""));
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets?project=x", NULL, NULL, "junk");
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns project \\\"x\\\"\"}}"));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Sessions: at most 64 (the first 64 of the answer), sorted by name as bytes, a shorter name first on a tie. */
+static void ui1_sessions_answer(char *out, size_t cap, size_t count, const char *extra) {
+  static char body[8192];
+  size_t at = (size_t)snprintf(body, sizeof(body), "{\"sessions\":[%s", extra);
+  for (size_t i = 0U; i < count; i++) {
+    at += (size_t)snprintf(body + at, sizeof(body) - at, "%s{\"name\":\"s%02zu\",\"project\":\"p\"}",
+                           i > 0U || extra[0] != '\0' ? "," : "", i);
+  }
+  at += (size_t)snprintf(body + at, sizeof(body) - at, "]}");
+  snprintf(out, cap, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n%s", at, body);
+}
+
+static FEMU_TEST_NOINLINE void test_ui_1_session_list(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_http_port = fake;
+  static char answer[9000];
+  ui1_sessions_answer(answer, sizeof(answer), 64U, "");
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, answer);
+  CHECK(ui1_has(g_ui1_resp, 200U, "{\"name\":\"s00\",\"project\":\"p\"},{\"name\":\"s01\""));
+  CHECK(strstr(g_ui1_resp, "{\"name\":\"s63\",\"project\":\"p\"}]") != NULL);
+  ui1_sessions_answer(answer, sizeof(answer), 65U, "");
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, answer);
+  if (strstr(g_ui1_resp, "s64") != NULL || strstr(g_ui1_resp, "{\"name\":\"s63\",\"project\":\"p\"}]") == NULL) {
+    fprintf(stderr, "got [%.400s]\n", strstr(g_ui1_resp, "sessions") != NULL ? strstr(g_ui1_resp, "sessions") : g_ui1_resp);
+  }
+  CHECK(strstr(g_ui1_resp, "{\"name\":\"s63\",\"project\":\"p\"}]") != NULL && strstr(g_ui1_resp, "s64") == NULL);
+  ui1_sessions_answer(answer, sizeof(answer), 0U,
+                      "{\"name\":\"b\",\"project\":\"pb\"},{\"name\":\"ab\",\"project\":\"pab\"},{\"name\":\"a\",\"project\":"
+                      "\"pa\"}");
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, answer);
+  CHECK(ui1_has(g_ui1_resp, 200U,
+                "\"sessions\":[{\"name\":\"a\",\"project\":\"pa\"},{\"name\":\"ab\",\"project\":\"pab\"},{\"name\":\"b\","
+                "\"project\":\"pb\"}]"));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Query values: escapes at the edges of the hexadecimal digits, and the longest value kept (255 bytes). */
+static void ui1_watch_ready(femu_server_t *srv, const char *query, char *buf, size_t cap) {
+  static char req[1200];
+  int n = snprintf(req, sizeof(req), "GET /ui/api/firestore/watch?%s HTTP/1.1\r\nHost: localhost\r\n%s\r\n", query,
+                   ui1_token(srv));
+  int fd = m7_connect_loopback(femu_ui_bound_port(srv));
+  m7_send_all(srv, fd, req, (size_t)n);
+  (void)ui1_read_until(srv, fd, buf, cap, 0U, "event: ready\n");
+  close(fd);
+}
+
+static FEMU_TEST_NOINLINE void test_ui_1_query_escapes(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char buf[4096];
+  ui1_watch_ready(&srv, "project=%2:%2g%2@%2G%G1%1G%41%4a%4A%4f%4F%30%39", buf, sizeof(buf));
+  CHECK(strstr(buf, "\"project\":\"%2:%2g%2@%2G%G1%1GAJJOO09\"") != NULL);
+  ui1_watch_ready(&srv, "project=%2`", buf, sizeof(buf));
+  CHECK(strstr(buf, "\"project\":\"%2`\"") != NULL);
+  char q[400], want[400];
+  char name[300];
+  memset(name, 'q', sizeof(name));
+  name[255] = '\0';
+  snprintf(q, sizeof(q), "project=%s", name);
+  ui1_watch_ready(&srv, q, buf, sizeof(buf));
+  snprintf(want, sizeof(want), "\"project\":\"%s\"}", name);
+  CHECK(strstr(buf, want) != NULL);
+  name[255] = 'q';
+  name[256] = '\0';
+  snprintf(q, sizeof(q), "project=%s", name);
+  ui1_watch_ready(&srv, q, buf, sizeof(buf));
+  CHECK(strstr(buf, "\"project\":\"demo-ui\"}") != NULL);
+  femu_server_destroy(&srv);
+}
+
+/* Every slot at once: 64 forwards are all sent; closing one page releases its own forward only; closing the rest
+   releases them all. 64 streams all get `ready` and a write's `resync`; once closed, 64 more open. */
+static FEMU_TEST_NOINLINE void test_ui_1_all_slots(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  enum { N = (int)FEMU_UI_MAX_FORWARDS };
+  int pages[N], peers[N];
+  char req[512];
+  int n = snprintf(req, sizeof(req), "GET %s/users/a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n", UI1_DOCS,
+                   ui1_token(&srv));
+  for (int i = 0; i < N; i++) {
+    pages[i] = m7_connect_loopback(femu_ui_bound_port(&srv));
+    m7_send_all(&srv, pages[i], req, (size_t)n);
+    peers[i] = -1;
+  }
+  int accepted = 0;
+  for (int spin = 0; spin < 4000 && accepted < N; spin++) {
+    (void)femu_server_step(&srv, 1);
+    int p = accept(lfd, NULL, NULL);
+    if (p >= 0) {
+      CHECK(fcntl(p, F_SETFL, fcntl(p, F_GETFL, 0) | O_NONBLOCK) == 0);
+      peers[accepted++] = p;
+    }
+  }
+  CHECK(accepted == N);
+  /* Every forwarded request arrives whole. */
+  for (int i = 0; i < N; i++) {
+    char b[1024];
+    size_t len = 0U;
+    for (int spin = 0; spin < 2000 && !ui1_request_whole(b, len); spin++) {
+      (void)femu_server_step(&srv, 0);
+      ssize_t r = read(peers[i], b + len, sizeof(b) - 1U - len);
+      if (r > 0) len += (size_t)r;
+      b[len] = '\0';
+    }
+    CHECK(len > 0U && ui1_request_whole(b, len));
+  }
+  /* Which page a peer belongs to is not known; closing the first page closes exactly one peer. */
+  close(pages[0]);
+  for (int s = 0; s < 50; s++) (void)femu_server_step(&srv, 1);
+  int closed = -1, open_count = 0;
+  for (int i = 0; i < N; i++) {
+    char b[16];
+    ssize_t r = read(peers[i], b, sizeof(b));
+    if (r == 0) {
+      CHECK(closed < 0);
+      closed = i;
+    } else {
+      CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+      open_count++;
+    }
+  }
+  CHECK(closed >= 0 && open_count == N - 1);
+  for (int i = 1; i < N; i++) close(pages[i]);
+  for (int i = 0; i < N; i++) {
+    if (i != closed) CHECK(ui1_peer_closed(&srv, peers[i]));
+    close(peers[i]);
+  }
+  close(lfd);
+
+  /* Streams. */
+  n = snprintf(req, sizeof(req), "GET /ui/api/firestore/watch HTTP/1.1\r\nHost: localhost\r\n%s\r\n", ui1_token(&srv));
+  static char bufs[FEMU_UI_MAX_STREAMS][2048];
+  size_t lens[FEMU_UI_MAX_STREAMS];
+  for (int round = 0; round < 2; round++) {
+    for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS; i++) {
+      pages[i] = m7_connect_loopback(femu_ui_bound_port(&srv));
+      m7_send_all(&srv, pages[i], req, (size_t)n);
+      lens[i] = ui1_read_until(&srv, pages[i], bufs[i], sizeof(bufs[i]), 0U, "event: ready\n");
+      CHECK(strstr(bufs[i], "event: ready\n") != NULL);
+    }
+    if (round == 0) {
+      /* Nothing happens without a write. */
+      for (int s = 0; s < 20; s++) (void)femu_server_step(&srv, 1);
+      for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS; i++) {
+        char b[64];
+        ssize_t r = read(pages[i], b, sizeof(b));
+        CHECK(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+      }
+      /* A write (the counter every committed write moves; test_ui_1_firestore_watch writes through the API) reaches
+         every stream. */
+      srv.services.mutation_seq++;
+      for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS; i++) {
+        (void)ui1_read_until(&srv, pages[i], bufs[i], sizeof(bufs[i]), lens[i], "event: resync\n");
+        CHECK(strstr(bufs[i], "event: resync\n") != NULL);
+      }
+    }
+    for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS; i++) close(pages[i]);
+    for (int s = 0; s < 50; s++) (void)femu_server_step(&srv, 1);
+  }
+  femu_server_destroy(&srv);
+}
+
+/* The server going away with a request still held: its forward is closed and freed (test-leaks sees the rest). */
+static FEMU_TEST_NOINLINE void test_ui_1_destroy_held(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  int peer = -1;
+  int fd = ui1_held(&srv, lfd, UI1_DOCS "/users/a", &peer);
+  femu_server_destroy(&srv);
+  char b[16];
+  CHECK(read(peer, b, sizeof(b)) == 0);
+  close(peer);
+  close(fd);
+  close(lfd);
+}
+
+/* The guard's header names are matched whole and without regard to case; the token is compared whole, an empty
+   token admits nothing. */
+static FEMU_TEST_NOINLINE void test_ui_1_guard_names(void) {
+  uint16_t st = 0U;
+  const char *upper[] = {"HOST: localhost", "AUTHORIZATION: Bearer 0123456789abcdef"};
+  CHECK(ui1_guard("GET", "/ui/api/config", "", upper, 2U, &st) == NULL && st == 0U);
+  const char *near[] = {"Host: localhost", "Authorizatiox: Bearer 0123456789abcdef"};
+  CHECK(ui1_guard("GET", "/ui/api/config", "", near, 2U, &st) != NULL && st == 403U);
+  const char *empty[] = {"Host: localhost", "Authorization: Bearer "};
+  (void)ui1_guard("GET", "/ui/api/config", "", empty, 2U, &st);
+  CHECK(femu_ui_guard(femu_slice_from_cstr(""), &g_ui1_req_parsed, &st) != NULL && st == 403U);
+  const char *one[] = {"Host: localhost", "Authorization: Bearer x"};
+  (void)ui1_guard("GET", "/ui/api/config", "", one, 2U, &st);
+  CHECK(femu_ui_guard(femu_slice_from_cstr("x"), &g_ui1_req_parsed, &st) == NULL && st == 0U);
+  CHECK(femu_ui_guard(femu_slice_from_cstr("y"), &g_ui1_req_parsed, &st) != NULL && st == 403U);
+}
+
+/* The asset table: every bundled file resolves to itself (the last one too), a one-letter name has its type, a name
+   that is only an extension has none, and the configuration goes before a `</head>` that ends the page. */
+static FEMU_TEST_NOINLINE void test_ui_1_asset_edges(void) {
+  for (size_t i = 0U; i < femu_ui_bundle_file_count; i++) {
+    const char *p = femu_ui_bundle_files[i].path;
+    if (strcmp(p, "index.html") == 0 || strcmp(p, "fireemu-ui.json") == 0) continue;
+    size_t idx = 999U;
+    CHECK(femu_ui_asset_resolve(femu_slice_from_cstr(p), femu_ui_bundle_files, femu_ui_bundle_file_count, &idx) ==
+              FEMU_UI_ASSET_FILE &&
+          idx == i);
+  }
+  static const femu_ui_bundle_file_t k_two[] = {{"index.html", (const uint8_t *)"x</head>", 8U},
+                                                {"a.js", (const uint8_t *)"js", 2U}};
+  size_t idx = 999U;
+  CHECK(femu_ui_asset_resolve(femu_slice_from_cstr("a.js"), k_two, 2U, &idx) == FEMU_UI_ASSET_FILE && idx == 1U);
+  CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr("a.js")), femu_ui_content_type(femu_slice_from_cstr("app.js"))) ==
+        0);
+  CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr("a.js")), "application/octet-stream") != 0);
+  /* Reference `rsplit('.').next()`: `.js` is a script, a name without a dot is its own extension. */
+  CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr(".js")), femu_ui_content_type(femu_slice_from_cstr("app.js"))) ==
+        0);
+  CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr("xjs")), "application/octet-stream") == 0);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 64U));
+  femu_slice_t out;
+  CHECK(femu_ui_render_index(k_two, 2U, femu_slice_from_cstr("<"), femu_slice_from_cstr("n"), &arena, &out));
+  static const char k_want[] = "x<script nonce=\"n\">window.__FIREEMU__ = \\u003c;</script></head>";
+  CHECK(out.len == sizeof(k_want) - 1U && memcmp(out.ptr, k_want, out.len) == 0);
+  femu_arena_destroy(&arena);
 }
