@@ -550,9 +550,8 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   if (!femu_auth_tenant_stage_replacement(svc, &name, &auth_next)) return FEMU_STORE_ERR_OOM;
   (void)femu_btree_restore(&svc->auth_store, name);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
-  svc->auth_session_epoch++; /* ID tokens issued before a restore stop verifying (store.rs `restore_into`) */
-  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
-  femu_auth_retire_session_key(svc);
+  /* The session key is process state and stays (store.rs `restore_into` 6403-6405); the project's store has no
+   * lifecycle epoch to move on (store.rs 7009-7021, 6413 maps `None` to `None`). */
   (void)femu_btree_restore(&svc->storage_store, name);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = svc->snap_uid_seq[slot];
@@ -621,9 +620,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   }
   (void)femu_btree_reset_state(&svc->auth_store);
   femu_btree_adopt_fork(&svc->auth_store, &auth_next);
-  svc->auth_session_epoch++; /* ID tokens issued before a reset stop verifying (store.rs `clear`) */
-  void femu_auth_retire_session_key(femu_services_t *svc); /* femu_auth_session.c */
-  femu_auth_retire_session_key(svc);
+  /* The session key stays, and the project's store has no lifecycle epoch to move on (store.rs `clear` 2246-2248). */
   (void)femu_btree_reset_state(&svc->storage_store);
   femu_storage_clear_uploads(svc);
   svc->next_uid_seq = 1ULL;
@@ -5871,9 +5868,8 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at = 0, issued_at = 0, auth_time = 0;
   bool expired = false;
-  /* A project token of an earlier session epoch (before a reset or a restore) is not this session's
-   * (`WrongSessionEpoch`, judged before the expiry), and a tenant's token must name a tenant the project made (one
-   * that exists, or was deleted in this run) and that tenant's epoch (`WrongTenant`). */
+  /* A tenant's token must name a tenant the project made (one that exists, or that left in this run), judged before
+   * the expiry (`WrongTenant`). No session epoch is judged: the project's store has none (store.rs 7009-7021). */
   if (verified && femu_bearer_unsigned_claims_refused(svc, claims, arena)) verified = false;
   if (verified) {
     if (!fs_claim_i64(claims, "exp", &exp_at)) {

@@ -1164,17 +1164,6 @@ static bool issue_user_tokens(const femu_services_t *svc,
       (void)femu_sbuf_puts(&pb, ",\"tenant\":");
       (void)femu_sbuf_put_json_str(&pb, tenant);
     }
-    /* Strict: the session epoch the token was issued in (`IdTokenClaims`, `firebase.fireemu_session_epoch`). A reset
-     * or a restore starts another, and the token is refused from then on. The emulator profile's tokens keep their
-     * shape and carry none. Neither does a signed token: its claims are production's, and a reset or a restore
-     * retires the key that signed it instead (`femu_services_reset_all`, `femu_services_restore`). */
-    if (strict && !svc->profile.id_token_signing_session_rsa) {
-      char session_epoch[65];
-      auth_session_epoch_text(svc, session_epoch);
-      (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
-      (void)femu_sbuf_put(&pb, session_epoch, 64U);
-      (void)femu_sbuf_put_byte(&pb, '"');
-    }
     (void)femu_sbuf_put_byte(&pb, '}');
   }
   char tbuf[96];
@@ -2255,8 +2244,6 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   femu_slice_t tenant = auth_tenant_current();
   bool token_names_tenant = jtenant != NULL && jtenant->kind == FEMU_JSON_STRING;
   if (tenant.len > 0U ? !(token_names_tenant && femu_slice_eq(jtenant->u.str_val, tenant)) : token_names_tenant) return false;
-  /* The epoch it was issued in is still the session's (`WrongSessionEpoch`): no reset or restore since. */
-  if (!auth_session_epoch_holds(svc, &claims)) return false;
   double exp_at;
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
@@ -2311,8 +2298,8 @@ static bool auth_claim_i64(const femu_json_val_t *claims, const char *name, int6
  *    restore undo with the store; the emulator profile never issues one;
  *  - a tenant honours none, and the project none that names a tenant (the reference checks the store's tenant only;
  *    a tenant's token for a local ID the project also has would otherwise be the project account's);
- *  - unsigned, it names the session epoch at the top level as an ID token does under `firebase`; signed, a reset or a
- *    restore retires the key. */
+ *  - it names no session epoch, as an ID token names none: the project's store has no lifecycle epoch (store.rs
+ *    7009-7021, `legacy_token_payload` 1828-1839 writes `lifecycle_epoch_claim()`, which is then `None`). */
 #define FEMU_AUTH_LEGACY_TOKEN_ISSUER "https://identitytoolkit.google.com/"
 #define FEMU_AUTH_LEGACY_TOKEN_TTL_SECONDS 1209600LL
 static const char kAuthLegacyIssuedKey[] = "legacy/issued";
@@ -2365,13 +2352,6 @@ static bool auth_issue_legacy_token(const femu_services_t *svc,
     (void)femu_sbuf_puts(&pb, ",\"tenant\":");
     (void)femu_sbuf_put_json_str(&pb, tenant);
   }
-  if (!svc->profile.id_token_signing_session_rsa) {
-    char session_epoch[65];
-    auth_session_epoch_text(svc, session_epoch);
-    (void)femu_sbuf_puts(&pb, ",\"fireemu_session_epoch\":\"");
-    (void)femu_sbuf_put(&pb, session_epoch, 64U);
-    (void)femu_sbuf_put_byte(&pb, '"');
-  }
   (void)femu_sbuf_put_byte(&pb, '}');
   femu_slice_t payload;
   return femu_sbuf_finish_arena(&pb, &payload) && auth_encode_session_jwt(svc, false, payload, arena, out_token);
@@ -2384,7 +2364,7 @@ static bool auth_claims_are_legacy(const femu_json_val_t *claims) {
 }
 
 /* The account a legacy token names (`verify_legacy_token`): this session's signature mode, the legacy issuer in a
- * store that issued one, no tenant on either side, the session epoch, this project's audience, not 300 seconds past
+ * store that issued one, no tenant on either side, this project's audience, not 300 seconds past
  * a whole-number `exp`, a whole-number `iat` not in the future, an existing (USER_NOT_FOUND), enabled (USER_DISABLED)
  * account whose `validSince` the `iat` is not before (TOKEN_EXPIRED). Anything else is INVALID_ID_TOKEN. */
 static bool auth_verify_legacy_token(const femu_services_t *svc,
@@ -2400,12 +2380,6 @@ static bool auth_verify_legacy_token(const femu_services_t *svc,
   if (svc->profile.kind != FEMU_PROFILE_STRICT || !auth_decode_session_jwt(svc, tok, arena, &claims)) return false;
   if (!auth_claims_are_legacy(&claims) || !femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthLegacyIssuedKey), &issued)) return false;
   if (auth_tenant_current().len > 0U || femu_json_object_get(&claims, femu_slice_from_cstr("tenant")) != NULL) return false;
-  if (!svc->profile.id_token_signing_session_rsa) {
-    char want[65];
-    auth_session_epoch_text(svc, want);
-    femu_slice_t got = auth_json_str_member(&claims, "fireemu_session_epoch");
-    if (got.ptr == NULL || !femu_ct_slice_eq(got, femu_slice_from_bytes((const uint8_t *)want, 64U))) return false;
-  }
   femu_slice_t aud = auth_json_str_member(&claims, "aud");
   if (aud.ptr == NULL || !femu_slice_eq(aud, project)) return false;
   int64_t exp_at = 0, iat = 0;
@@ -2482,7 +2456,6 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
   if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
-  if (!auth_session_epoch_holds(svc, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
   if (!auth_claim_i64(&claims, "exp", &exp_at) || now_secs >= exp_at) return false;
@@ -3582,18 +3555,6 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
   if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena)) {
     femu_btree_destroy(&empty_auth);
     return false;
-  }
-  /* The project's wipe starts another session epoch (`clear`, store.rs 2246-2248): an unsigned strict token issued
-   * before it names the old one. A tenant's wipe, which runs in the tenant's store, records nothing: its epoch is
-   * read from the project's side as well (`auth_session_epoch_text`), where the tenant's store is not at hand. */
-  if (auth_tenant_current().len == 0U) {
-    char count[24];
-    int n = snprintf(count, sizeof(count), "%" PRIu64, auth_project_wipe_count(&svc->auth_store) + 1ULL);
-    femu_slice_t text = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)count, (size_t)n));
-    if (text.ptr == NULL || femu_btree_upsert(&empty_auth, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), text, NULL) != FEMU_STORE_OK) {
-      femu_btree_destroy(&empty_auth);
-      return false;
-    }
   }
   femu_btree_adopt_fork(&svc->auth_store, &empty_auth);
   return true;

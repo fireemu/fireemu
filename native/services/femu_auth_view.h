@@ -2,8 +2,8 @@
 #define FEMU_AUTH_VIEW_H
 
 /* What the surfaces outside Auth may read of Auth's state while they judge an ID token (Firestore and Cloud Storage,
- * through `femu_bearer.h`): whether a tenant exists, whether an account exists and is disabled, whether a token names
- * the session epoch it was issued in, and the session's signing key. Nothing here writes to the Auth store, and
+ * through `femu_bearer.h`): whether a tenant exists or left in this run, whether an account exists and is disabled,
+ * and the session's signing key. Nothing here writes to the Auth store, and
  * nothing returns key material, a password hash or a token.
  *
  * The tenants live in the project's Auth store (`femu_auth_tenant.c`: `tenant/<id>`, `tgone/<id>` and the tenant's
@@ -35,11 +35,8 @@ femu_auth_view_account_t femu_auth_view_account(const femu_services_t *svc,
                                                 femu_arena_t *arena);
 
 /* `femu_auth_token_tenant_admitted`: whether the claims' `firebase.tenant` may stand for Firestore (no claim, one that
- * is no string, or an empty one; or a tenant that exists or was deleted in this run, whose epoch the token names). */
+ * is no string, or an empty one; or a tenant that exists or was deleted in this run). */
 bool femu_auth_view_tenant_claim_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
-
-/* `auth_session_epoch_holds` for the project: whether the claims name the session epoch the project is in. */
-bool femu_auth_view_project_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);
 
 /* Draws the session's signing key when it has none yet (`auth_session_key_ensure`). */
 bool femu_auth_view_session_key_ensure(femu_services_t *svc);

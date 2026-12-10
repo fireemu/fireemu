@@ -17,11 +17,11 @@
    - チェックポイントの時点で持っていたリフレッシュトークンは通る（世代が同じ。参照も同じ名前空間の復元では保つ）。
      チェックポイントの後に発行されたリフレッシュトークンも、アカウントが残っていれば通る（参照は通さない。
      C版のトークンは状態を持たないMACなので区別できない。参照との差として残っている）。
-   - リセット・復元より前に発行されたIDトークンは通らない。strictのIDトークンはセッションの期（epoch、
-     firebase.fireemu_session_epoch）を持ち、リセットと復元のたびに期が進む（femu_services_t.auth_session_epoch）。
-     署名するセッション（auth.idTokenSigning: session-rsa）のトークンはクレームを本番と同じに保つので期を持たず、
-     リセットと復元のたびに署名鍵を捨てて引き直す（femu_auth_retire_session_key）。期が進むことと同じに写す。
-     Epochs = FALSE は期を見ない設計（修正前の実装、emulatorプロファイル）の比較用。
+   - リセット・復元より前に発行されたIDトークンも、テナントが生き返ってアカウントがあれば通る。参照実装の既定
+     プロジェクトの店はライフサイクルの期を持たず（store.rs 7009-7021）、テナントの期は親が持つときだけなので
+     （8285-8311）、トークンは期を持たない。署名鍵はプロセスの状態でリセットでも復元でも変わらない（6403-6405）。
+     Epochs = TRUE は期を書いて比べる以前の設計（8e47e68、参照と違う）の比較用。その判定の両方向の一致は
+     TokenEpochAgreement で確かめる。
    履歴の書き込みはメモリ確保に失敗しうる。実装（femu_auth_tenant_stage_replacement）は置き換え後の店を先に作り、
    履歴まで書けたときだけ差し替えるので、失敗は何も変えない（ReplaceFails）。Atomic = FALSE は店を先に置き換えて
    から履歴を書く設計（修正前の実装）の比較用で、失敗すると履歴のない店が残る。 *)
@@ -122,8 +122,8 @@ Refresh(i, n, u) ==
   /\ accepted' = accepted \cup {<<i, n, reg[i], u>>}
   /\ UNCHANGED <<reg, gone, seq, accounts, refresh, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* IDトークンの利用（lookup など）: verify_id_token_uid は firebase.tenant = 現在のテナントの id と、セッションの期
-   （発行時の期 e = 現在の期。auth_session_epoch_holds、femu_auth_token_tenant_admitted）を見る。
+(* IDトークンの利用（lookup など）: verify_id_token_uid は firebase.tenant = 現在のテナントの id を見る
+   （Epochs = TRUE の比較用の設計だけが、発行時の期 e = 現在の期も見る）。
    世代は見ない（トークンに世代はない）。店に uid のアカウントがあれば受理。 *)
 UseIdToken(i, n, u, e) ==
   /\ <<i, n, u, e>> \in idtok
@@ -209,7 +209,8 @@ IncarnationsUnique ==
 (* id は二度と配られない: 生きている id は削除済みでも消えた id でもない。 *)
 IdsNeverReused == \A i \in Ids : reg[i] # 0 => (gone[i] = {} /\ ~past[i])
 
-(* リセット・復元より前に発行されたIDトークンは、その後は通らない（発行時の期 = 受理時の期）。 *)
+(* 以前の設計（Epochs = TRUE）の性質: リセット・復元より前に発行されたIDトークンは、その後は通らない。
+   参照実装はこれを持たないので、どの cfg も検査しない（記録として残す）。 *)
 IdTokensOfThisEpoch == \A x \in acceptedId : x[1] = x[2]
 
 (* 世代は二度と配られない（used と dup は検査用の記録で、リセット・復元でも消えない）。同じ世代が配り直されると、

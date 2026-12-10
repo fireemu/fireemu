@@ -149,9 +149,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_restore_keeps_tenant_history(v
   CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, sa2_refresh_body(&e, gone_rt)), "TENANT_DELETED"));
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, late_tok, NULL)) == 400U);
   CHECK(sa2_token(&e, sa2_refresh_body(&e, late_rt)) == 400U);
-  /* The revived tenant is the checkpoint's incarnation: the refresh token the checkpoint held works again. Its ID
-     token does not: a restore starts another session epoch (test_strict_auth_4_restore_revives_tenant). */
-  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, kept_tok, NULL)), "INVALID_ID_TOKEN"));
+  /* The revived tenant is the checkpoint's incarnation: the refresh token the checkpoint held works again, and so
+     does its ID token, as the tenant names no lifecycle epoch (test_strict_auth_4_restore_revives_tenant). */
+  CHECK(sac_client(&e, "lookup", sat_token_body(&e, kept_tok, NULL)) == 200U);
   CHECK(sa2_token(&e, sa2_refresh_body(&e, kept_rt)) == 200U);
   sac_close(&e);
 }

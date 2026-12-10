@@ -447,8 +447,6 @@ typedef struct {
   bool auth_session_key_ready;
   femu_rsa2048_key_t auth_session_key;
   char auth_session_kid[41];
-  /* Counts the resets and restores of the Auth store; an ID token names the epoch it was issued in. */
-  uint64_t auth_session_epoch;
 
   /* The Firestore Admin catalog (`femu_firestore_admin.h`): created on first use, freed by `femu_services_destroy`. */
   struct femu_fs_admin *fs_admin;

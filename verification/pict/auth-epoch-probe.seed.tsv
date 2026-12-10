@@ -1,0 +1,5 @@
+Profile	Signing	Scope	Op	Account
+strict	signed	default	reset	recreate
+emulator	signed	default	reset	gone
+strict	signed	session	reset	recreate
+emulator	signed	session	reset	gone

@@ -1,0 +1,4 @@
+# Auth strict 6: リセット・復元の前に発行したトークンの答え（参照daemonとの差分プローブの既定プロジェクト・既定テナントの行）と、拒否が緩まないこと（test/test_strict_auth_6.inc）。
+test_strict_auth_6_probe_rows
+test_strict_auth_6_probe_pict
+test_strict_auth_6_refusals_kept

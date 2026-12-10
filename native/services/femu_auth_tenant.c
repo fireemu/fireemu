@@ -530,68 +530,6 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   return ok;
 }
 
-/* --- The Session Epoch (store.rs `AuthLifecycleEpoch`, jwt.rs `validate_token_claims`) --- */
-
-/* The epoch of a scope as an ID token names it: 64 hex digits that neither repeat across a reset or a restore
- * (`svc->auth_session_epoch` counts them and never goes back) nor between the project and a tenant or two
- * incarnations of a tenant. `incarnation` and `tenant` are the scope's (incarnation 0 and no tenant: the project). */
-static void tn_epoch_text(const femu_services_t *svc, uint64_t incarnation, femu_slice_t tenant, char out[65]) {
-  static const char kLabel[] = "femu-session-epoch";
-  static const char kHex[] = "0123456789abcdef";
-  uint8_t msg[sizeof(kLabel) + 16U + TN_ID_MAX];
-  uint8_t mac[32];
-  memcpy(msg, kLabel, sizeof(kLabel));
-  femu_tx_pack_u64_be(msg + sizeof(kLabel), svc->auth_session_epoch);
-  femu_tx_pack_u64_be(msg + sizeof(kLabel) + 8U, incarnation);
-  size_t scope_len = tenant.len;
-  if (tenant.len > 0U) {
-    memcpy(msg + sizeof(kLabel) + 16U, tenant.ptr, tenant.len);
-  } else {
-    /* The project: every wipe of its accounts is another epoch. With none it is the epoch it always was. A tenant's
-     * message is told apart by its incarnation, which is never the project's zero. */
-    uint64_t wipes = auth_project_wipe_count(&svc->auth_store);
-    if (wipes > 0ULL) {
-      femu_tx_pack_u64_be(msg + sizeof(kLabel) + 16U, wipes);
-      scope_len = 8U;
-    }
-  }
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, sizeof(kLabel) + 16U + scope_len), mac);
-  for (size_t i = 0U; i < 32U; i++) {
-    out[2U * i] = kHex[mac[i] >> 4];
-    out[2U * i + 1U] = kHex[mac[i] & 15U];
-  }
-  out[64] = '\0';
-}
-
-uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store) {
-  femu_slice_t stored;
-  uint64_t count = 0ULL;
-  if (!femu_btree_get(project_store, femu_slice_from_cstr(FEMU_AUTH_WIPE_COUNT_KEY), &stored) || !tn_parse_u64(stored, &count, NULL)) return 0ULL;
-  return count;
-}
-
-void auth_session_epoch_text(const femu_services_t *svc, char out[65]) {
-  tn_epoch_text(svc, auth_tenant_current_incarnation(), auth_tenant_current(), out);
-}
-
-/* Whether `claims` name the epoch `want`. A token without the claim was not issued here: strict refuses it, the
- * emulator profile takes it as the official emulator takes any unsigned token. */
-static bool tn_epoch_claim_holds(const femu_services_t *svc, const femu_json_val_t *claims, const char want[65]) {
-  const femu_json_val_t *fb = claims != NULL && claims->kind == FEMU_JSON_OBJECT ? femu_json_object_get(claims, femu_slice_from_cstr("firebase")) : NULL;
-  const femu_json_val_t *got = fb != NULL && fb->kind == FEMU_JSON_OBJECT ? femu_json_object_get(fb, femu_slice_from_cstr("fireemu_session_epoch")) : NULL;
-  /* A signed token carries no claim: a reset or a restore retires the key that signed it (`femu_services_reset_all`). */
-  if (got == NULL) return svc->profile.kind != FEMU_PROFILE_STRICT || svc->profile.id_token_signing_session_rsa;
-  if (got->kind != FEMU_JSON_STRING || got->u.str_val.len != 64U) return false;
-  uint8_t diff = 0U;
-  for (size_t i = 0U; i < 64U; i++) diff |= (uint8_t)(got->u.str_val.ptr[i] ^ (uint8_t)want[i]);
-  return diff == 0U;
-}
-
-bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims) {
-  char want[65];
-  auth_session_epoch_text(svc, want);
-  return tn_epoch_claim_holds(svc, claims, want);
-}
 
 /* Draws the next sequence number and the ID of a new tenant (a taken or deleted ID moves on to the next one). */
 static bool tn_new_id(const femu_cow_btree_t *store, const femu_json_val_t *display, femu_arena_t *arena, femu_slice_t *out_id,
@@ -1141,11 +1079,13 @@ bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json
   if (t->kind != FEMU_JSON_STRING) return false;
   if (t->u.str_val.len == 0U) return true;
   uint64_t inc;
-  if (!tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL) && !tn_gone(&svc->auth_store, t->u.str_val, arena, &inc)) return false;
-  /* The epoch the tenant's tokens carry: a reset or a restore since started another, so a token from before
-   * either, and one of another incarnation of the name, is refused (`verify_firestore_rules_token_of_removed_tenant`:
-   * a deleted tenant's token stands only while the project's epoch is the one it was deleted in). */
-  char want[65];
-  tn_epoch_text(svc, inc, t->u.str_val, want);
-  return tn_epoch_claim_holds(svc, claims, want);
+  /* A tenant that exists, or that left in this run, deleted or taken away by a reset or a restore: Firestore checks
+   * the token of a tenant that is not live against the project (rules.rs 960-1016, `removed_tenant`;
+   * `verify_firestore_rules_token_of_removed_tenant`, observed 200 after a reset). A name this project never gave
+   * out stays refused here (the reference reads it the same way; this build keeps the refusal, see the ledger). The
+   * project's store, and so each of its tenants, has no lifecycle epoch (store.rs 7009-7021 gives the default
+   * project's store none, and a tenant has one only when its parent does, 8285-8311), so the token names none to
+   * compare (`validate_token_claims` 1418-1430 compares only `Some(expected)`). */
+  return tn_load(&svc->auth_store, t->u.str_val, arena, &inc, NULL) || tn_gone(&svc->auth_store, t->u.str_val, arena, &inc) ||
+         tn_past(&svc->auth_store, t->u.str_val);
 }
