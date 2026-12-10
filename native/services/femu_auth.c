@@ -6327,6 +6327,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
  * server.rs 55 `MAX_BODY_BYTES`); a Firestore document holds up to 1 MiB, so its writes must not meet Auth's 413. No
  * Auth route has `databases` in that place. */
 static bool auth_path_is_firestore_documents(const femu_rest_path_t *rp) {
+  // tmt:ignore[integer-threshold] the slots past the segment count are zeroed, so a fifth one never reads 'documents'
   return rp->segment_count >= 6U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("v1")) &&
          femu_slice_eq(rp->segments[1], femu_slice_from_cstr("projects")) &&
          femu_slice_eq(rp->segments[3], femu_slice_from_cstr("databases")) &&
