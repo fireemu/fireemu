@@ -16,7 +16,9 @@
   X(test_s7b_gap_no_rules_notice_once_per_bucket) \
   X(test_s7b_gap_firebase_delete_length) \
   X(test_s7b_gap_emulator_json_delete_length) \
-  X(test_s7b_gap_emulator_parent_list)
+  X(test_s7b_gap_emulator_parent_list) \
+  X(test_s7b_gap_emulator_xml_put) \
+  X(test_s7b_gap_emulator_xml_put_collisions)
 #else
 #define S7B_GAP_SUITES(X)
 #endif
@@ -53,6 +55,16 @@
   X(test_s7b_rules_list_firestore_budget) \
   X(test_s7b_rules_list_proof_independent_of_names) \
   X(test_s7b_rules_denial_answer) \
+  X(test_s7b_signed_xml_put_header_spellings_strict) \
+  X(test_s7b_signed_xml_put_header_spelling_pict_strict) \
+  X(test_s7b_signed_xml_put_colliding_parameters_strict) \
+  X(test_s7b_signed_xml_get_repeated_lifetime_strict) \
+  X(test_s7b_signed_xml_get_repeated_lifetime_emulator) \
+  X(test_s7b_signed_xml_put_decision_table_strict) \
+  X(test_s7b_signed_xml_put_does_not_capture_api_routes) \
+  X(test_s7b_path_segment_takes_two_hex_digits) \
+  X(test_s7b_path_segment_decodes_to_the_named_object) \
+  X(test_s7b_signed_xml_put_pict_cases) \
   S7B_GAP_SUITES(X)
 
 #define S7B_BUCKET "demo-app.appspot.com"
@@ -1908,4 +1920,742 @@ static FEMU_TEST_NOINLINE void test_s7b_rules_denial_answer(void) {
   s2_close(&s);
 }
 
-/* @@END@@ */
+/* --- Signed XML PUT tables (storage.rs:11568-13046) --- */
+
+/* The reference's `Refusal` (status, XML `<Code>`, `<ParameterName>`; a 200 has no body). */
+typedef struct {
+  uint16_t status;
+  const char *code, *param;
+} s7b_refusal_t;
+
+/* The spellings of the `X-Goog-SignedHeaders` parameter (storage.rs:11933-11975): the canonical name, a lowercase one, a
+   mixed-case one and the canonical one with its first letter percent-encoded. */
+#define S7B_CANONICAL "X-Goog-SignedHeaders"
+#define S7B_LOWER "x-goog-signedheaders"
+#define S7B_MIXED "X-Goog-SIGNEDHEADERS"
+#define S7B_ENCODED "%58-Goog-SignedHeaders"
+#define S7B_NAMES "content-type;host"
+#define S7B_RANGE_NAME "x-goog-content-length-range"
+
+typedef struct {
+  const char *label;
+  size_t count;
+  const char *key[2];
+  const char *value[2];
+} s7b_spelling_t;
+
+static const s7b_spelling_t k_s7b_spellings[] = {
+    {"canonical-names", 1U, {S7B_CANONICAL}, {S7B_NAMES}},
+    {"lower-names", 1U, {S7B_LOWER}, {S7B_NAMES}},
+    {"mixed-names", 1U, {S7B_MIXED}, {S7B_NAMES}},
+    {"canonical-names+mixed-host", 2U, {S7B_CANONICAL, S7B_MIXED}, {S7B_NAMES, "host"}},
+    {"canonical-host+lower-names", 2U, {S7B_CANONICAL, S7B_LOWER}, {"host", S7B_NAMES}},
+    {"lower-empty", 1U, {S7B_LOWER}, {""}},
+    {"canonical-empty", 1U, {S7B_CANONICAL}, {""}},
+    {"canonical-host+lower-empty", 2U, {S7B_CANONICAL, S7B_LOWER}, {"host", ""}},
+    {"mixed-empty", 1U, {S7B_MIXED}, {""}},
+    {"repeat-names-then-host", 2U, {S7B_CANONICAL, S7B_CANONICAL}, {S7B_NAMES, "host"}},
+    {"repeat-host-then-names", 2U, {S7B_CANONICAL, S7B_CANONICAL}, {"host", S7B_NAMES}},
+    {"encoded-key-host-after-names", 2U, {S7B_CANONICAL, S7B_ENCODED}, {S7B_NAMES, "host"}},
+    {"encoded-key-names-after-host", 2U, {S7B_CANONICAL, S7B_ENCODED}, {"host", S7B_NAMES}},
+    {"lower-range-then-canonical-names", 2U, {S7B_LOWER, S7B_CANONICAL}, {"host;" S7B_RANGE_NAME, S7B_NAMES}},
+    {"canonical-names+lower-range", 2U, {S7B_CANONICAL, S7B_LOWER}, {S7B_NAMES, "host;" S7B_RANGE_NAME}},
+};
+
+static const s7b_spelling_t *s7b_spelling(const char *label) {
+  for (size_t i = 0U; i < sizeof(k_s7b_spellings) / sizeof(k_s7b_spellings[0]); i++) {
+    if (strcmp(k_s7b_spellings[i].label, label) == 0) return &k_s7b_spellings[i];
+  }
+  CHECK(!"unknown spelling");
+  return &k_s7b_spellings[0];
+}
+
+/* `key` with `%XX` escapes decoded (the reference's `decode_key`). */
+static void s7b_decode_key(const char *key, char *out, size_t cap) {
+  size_t at = 0U;
+  for (size_t i = 0U; key[i] != '\0' && at + 1U < cap; i++) {
+    if (key[i] == '%' && key[i + 1U] != '\0' && key[i + 2U] != '\0') {
+      char hex[3] = {key[i + 1U], key[i + 2U], '\0'};
+      out[at++] = (char)strtol(hex, NULL, 16);
+      i += 2U;
+    } else {
+      out[at++] = key[i];
+    }
+  }
+  out[at] = '\0';
+}
+
+/* Whether `list` (names split on `;`) has an empty name, `name`, or any name. */
+static bool s7b_list_has(const char *list, const char *name) {
+  size_t want = strlen(name);
+  const char *p = list;
+  for (;;) {
+    const char *end = strchr(p, ';');
+    size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
+    if (len == want && memcmp(p, name, want) == 0) return true;
+    if (end == NULL) return false;
+    p = end + 1;
+  }
+}
+
+static bool s7b_list_has_empty(const char *list) {
+  if (list[0] == '\0' || list[0] == ';') return true;
+  for (const char *p = list; *p != '\0'; p++) {
+    if (*p == ';' && (p[1] == ';' || p[1] == '\0')) return true;
+  }
+  return false;
+}
+
+/* The reference's `signed_header_verdict` (storage.rs:11996): what the signed-header lists of a request decide. The
+   strict profile holds the request to every spelling's list, the emulator profile to the last list under the canonical
+   decoded name only; lists are read in the byte order of the decoded parameter names and in query order within one name.
+   Status 200: no refusal. */
+static s7b_refusal_t s7b_header_verdict(bool strict, const s7b_spelling_t *sp, bool content_type, bool range_sent) {
+  size_t order[2] = {0U, 1U};
+  char decoded[2][64];
+  for (size_t i = 0U; i < sp->count; i++) s7b_decode_key(sp->key[i], decoded[i], sizeof(decoded[i]));
+  if (sp->count == 2U && strcmp(decoded[0], decoded[1]) > 0) {
+    order[0] = 1U;
+    order[1] = 0U;
+  }
+  const char *considered[2];
+  size_t used = 0U;
+  for (size_t n = 0U; n < sp->count; n++) {
+    if (strict) {
+      considered[used++] = sp->value[order[n]];
+    } else if (strcmp(decoded[order[n]], S7B_CANONICAL) == 0) {
+      considered[0] = sp->value[order[n]];
+      used = 1U;
+    }
+  }
+  for (size_t n = 0U; n < used; n++) {
+    if (s7b_list_has_empty(considered[n])) return (s7b_refusal_t){400U, "InvalidArgument", NULL};
+    if (!content_type && s7b_list_has(considered[n], "content-type")) {
+      return (s7b_refusal_t){400U, "MalformedSecurityHeader", "content-type"};
+    }
+    if (!range_sent && s7b_list_has(considered[n], S7B_RANGE_NAME)) {
+      return (s7b_refusal_t){400U, "MalformedSecurityHeader", S7B_RANGE_NAME};
+    }
+  }
+  if (strict && range_sent) {
+    for (size_t n = 0U; n < used; n++) {
+      if (!s7b_list_has(considered[n], S7B_RANGE_NAME)) return (s7b_refusal_t){400U, "MalformedSecurityHeader", S7B_RANGE_NAME};
+    }
+  }
+  return (s7b_refusal_t){200U, NULL, NULL};
+}
+
+static bool s7b_body_has(const char *needle) {
+  size_t n = strlen(needle);
+  for (size_t i = 0U; i + n <= g_s2.body.len; i++) {
+    if (memcmp(g_s2.body.ptr + i, needle, n) == 0) return true;
+  }
+  return false;
+}
+
+/* The query of a V4 signed URL as the reference's `spelled_query` writes it. `url`: valid, expired or no-signature. */
+static void s7b_spelled_query(char *out, size_t cap, const char *url, const s7b_spelling_t *sp) {
+  bool expired = strcmp(url, "expired") == 0;
+  size_t at = (size_t)snprintf(out, cap,
+                               "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%%40demo-app.iam.gserviceaccount.com"
+                               "%%2F20260829%%2Fauto%%2Fstorage%%2Fgoog4_request&X-Goog-Date=%s&X-Goog-Expires=%s",
+                               expired ? "20260829T110000Z" : "20260829T120000Z", expired ? "1" : "3600");
+  for (size_t i = 0U; i < sp->count; i++) {
+    at += (size_t)snprintf(out + at, cap - at, "&%s=", sp->key[i]);
+    for (const char *p = sp->value[i]; *p != '\0'; p++) {
+      if (*p == ';') {
+        at += (size_t)snprintf(out + at, cap - at, "%%3B");
+      } else {
+        out[at++] = *p;
+      }
+    }
+    out[at] = '\0';
+  }
+  if (strcmp(url, "no-signature") != 0) (void)snprintf(out + at, cap - at, "&X-Goog-Signature=0123abcd0123abcd");
+}
+
+/* The reference's `assert_refusal_matches` (storage.rs:12031) over the last answer. */
+static bool s7b_refusal_matches(const char *label, s7b_refusal_t want) {
+  bool ok = g_s2.status == want.status;
+  if (ok && want.status == 200U) ok = g_s2.body.len == 0U;
+  if (ok && want.status != 200U) {
+    char needle[128];
+    snprintf(needle, sizeof(needle), "<Code>%s</Code>", want.code);
+    ok = s7b_body_has(needle);
+    if (ok && want.param != NULL) {
+      snprintf(needle, sizeof(needle), "<ParameterName>%s</ParameterName>", want.param);
+      ok = s7b_body_has(needle);
+    } else if (ok) {
+      ok = !s7b_body_has("<ParameterName>");
+    }
+  }
+  if (!ok) {
+    fprintf(stderr, "%s: want %u %s %s, got %u: %.*s\n", label, want.status, want.code != NULL ? want.code : "",
+            want.param != NULL ? want.param : "", g_s2.status, (int)(g_s2.body.len < 300U ? g_s2.body.len : 300U),
+            (const char *)g_s2.body.ptr);
+  }
+  return ok;
+}
+
+/* The request headers of a signed PUT case: content-type when `content_type`, the range header with `range` (may be NULL),
+   and no `Authorization`. */
+static size_t s7b_put_headers(s2_hdr_t *out, bool content_type, const char *range) {
+  size_t n = 0U;
+  out[n++] = (s2_hdr_t){"authorization", NULL};
+  if (content_type) out[n++] = (s2_hdr_t){"content-type", "image/png"};
+  if (range != NULL) out[n++] = (s2_hdr_t){S7B_RANGE_NAME, range};
+  return n;
+}
+
+/* Opens a strict environment holding `obj.png` = "old" put through the plain valid URL; the profile is then switched to the
+   emulator one when `strict` is false (the C emulator profile keeps the official emulator's 501 for an XML PUT). */
+static void s7b_xml_open(s2_env_t *s, bool strict, bool seed) {
+  s2_open(s, false, SS_ALLOW_ALL);
+  if (seed) {
+    char target[640], query[512];
+    s7b_spelled_query(query, sizeof(query), "valid", s7b_spelling("canonical-names"));
+    snprintf(target, sizeof(target), "/" SS_BUCKET "/obj.png?%s", query);
+    s2_hdr_t h[3];
+    size_t n = s7b_put_headers(h, true, NULL);
+    CHECK(s2_put(s, target, h, n, "old") == 200U);
+  }
+  if (!strict) femu_profile_set(&s->e.svc.profile, FEMU_PROFILE_EMULATOR);
+}
+
+/* The object `obj.png` as its owner reads it: the status, and whether its bytes are `want`. */
+static uint16_t s7b_stored(s2_env_t *s, const char *want, bool *same) {
+  s2_answer_t saved = g_s2;
+  femu_profile_t before = s->e.svc.profile;
+  femu_profile_set(&s->e.svc.profile, FEMU_PROFILE_STRICT);
+  uint16_t status = s2_send(s, "GET", "/" SS_BUCKET "/obj.png", NULL, 0U);
+  *same = want != NULL && s2_body_is(want);
+  s->e.svc.profile = before;
+  g_s2 = saved;
+  return status;
+}
+
+/* The reference's `spelled_put_case` (storage.rs:12093): puts `new!` over `old` (when seeded) with the spelled URL and
+   checks the verdict and that the object holds the new bytes exactly when the request was accepted. */
+static void s7b_spelled_put_case(const char *label, bool strict, const char *url, const s7b_spelling_t *sp, bool content_type,
+                                 bool range_sent, s7b_refusal_t want) {
+  s2_env_t s;
+  s7b_xml_open(&s, strict, true);
+  s2_hdr_t h[3];
+  size_t n = s7b_put_headers(h, content_type, range_sent ? "0,10" : NULL);
+  char target[640], query[512];
+  s7b_spelled_query(query, sizeof(query), url, sp);
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/obj.png?%s", query);
+  (void)s2_put(&s, target, h, n, "new!");
+  CHECK(s7b_refusal_matches(label, want));
+  bool same = false;
+  CHECK(s7b_stored(&s, want.status == 200U ? "new!" : "old", &same) == 200U);
+  CHECK(same);
+  s2_close(&s);
+}
+
+/* The reference's `url_verdict` (storage.rs:12174). */
+static s7b_refusal_t s7b_url_verdict(bool strict, const char *url) {
+  if (strcmp(url, "expired") == 0) return (s7b_refusal_t){400U, "ExpiredToken", NULL};
+  if (strcmp(url, "no-signature") == 0 && strict) return (s7b_refusal_t){400U, "MissingSecurityHeader", NULL};
+  return (s7b_refusal_t){200U, NULL, NULL};
+}
+
+/* One row of the header-spelling tables: the profile, the URL state, the spelling, whether a content type and a range
+   header are sent, and the verdict (a code of NULL with 200: accepted; status 0: derive it as the PICT test does). */
+typedef struct {
+  const char *spelling;
+  bool strict;
+  const char *url;
+  bool content_type;
+  s7b_refusal_t want;
+} s7b_spelled_row_t;
+
+#define S7B_MALFORMED_CT {400U, "MalformedSecurityHeader", "content-type"}
+#define S7B_EMPTY_LIST {400U, "InvalidArgument", NULL}
+#define S7B_OK {200U, NULL, NULL}
+
+static const s7b_spelled_row_t k_s7b_spelled_rows[] = {
+    {"canonical-names+mixed-host", true, "valid", false, S7B_MALFORMED_CT},
+    {"canonical-names+mixed-host", false, "valid", false, S7B_MALFORMED_CT},
+    {"canonical-host+lower-names", true, "valid", false, S7B_MALFORMED_CT},
+    {"lower-range-then-canonical-names", true, "valid", false, S7B_MALFORMED_CT},
+    {"lower-range-then-canonical-names", false, "valid", false, S7B_MALFORMED_CT},
+    {"repeat-names-then-host", true, "valid", false, S7B_MALFORMED_CT},
+    {"repeat-names-then-host", false, "valid", false, S7B_OK},
+    {"repeat-host-then-names", true, "valid", false, S7B_MALFORMED_CT},
+    {"repeat-host-then-names", false, "valid", false, S7B_MALFORMED_CT},
+    {"encoded-key-host-after-names", true, "valid", false, S7B_MALFORMED_CT},
+    {"encoded-key-host-after-names", false, "valid", false, S7B_OK},
+    {"encoded-key-names-after-host", true, "valid", false, S7B_MALFORMED_CT},
+    {"encoded-key-names-after-host", false, "valid", false, S7B_MALFORMED_CT},
+    {"canonical-names+lower-range", true, "valid", false, S7B_MALFORMED_CT},
+    {"canonical-names+lower-range", false, "valid", false, S7B_MALFORMED_CT},
+    {"canonical-host+lower-names", false, "valid", false, S7B_OK},
+    {"lower-names", false, "valid", false, S7B_OK},
+    {"mixed-names", false, "valid", false, S7B_OK},
+    {"lower-empty", false, "valid", true, S7B_OK},
+    {"canonical-host+lower-empty", false, "valid", true, S7B_OK},
+    {"lower-empty", true, "valid", true, S7B_EMPTY_LIST},
+    {"canonical-empty", false, "valid", true, S7B_EMPTY_LIST},
+};
+
+/* Ports `signed_xml_put_header_spellings_never_loosen_strict_or_tighten_the_emulator` (storage.rs:12181), the strict rows
+   (M1: a second, laxer spelling of the signed-header parameter must not hide a requirement; byte order of the parameter
+   names decides which refusal is named). The emulator rows are `test_s7b_gap_emulator_xml_put`. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_header_spellings_strict(void) {
+  for (size_t i = 0U; i < sizeof(k_s7b_spelled_rows) / sizeof(k_s7b_spelled_rows[0]); i++) {
+    const s7b_spelled_row_t *r = &k_s7b_spelled_rows[i];
+    if (!r->strict) continue;
+    s7b_spelled_put_case(r->spelling, true, r->url, s7b_spelling(r->spelling), r->content_type, false, r->want);
+  }
+}
+
+/* One row of `header-spelling.pict` (storage.rs:12534). */
+typedef struct {
+  bool strict;
+  const char *url, *spelling;
+  bool content_type, range_sent;
+} s7b_pict_row_t;
+
+static const s7b_pict_row_t k_s7b_pict_rows[] = {
+    {true, "valid", "canonical-names+mixed-host", false, false},
+    {false, "valid", "lower-names", false, false},
+    {false, "valid", "lower-empty", true, false},
+    {true, "valid", "lower-empty", true, false},
+    {true, "valid", "canonical-names", true, true},
+    {false, "valid", "canonical-names", true, true},
+    {false, "valid", "canonical-names", false, false},
+    {false, "valid", "canonical-host+lower-names", false, false},
+    {true, "valid", "canonical-host+lower-names", false, false},
+    {true, "no-signature", "lower-names", true, false},
+    {true, "expired", "canonical-names+mixed-host", false, false},
+    {false, "valid", "canonical-empty", true, false},
+    {false, "valid", "mixed-names", false, false},
+    {true, "valid", "canonical-names+lower-range", false, false},
+    {false, "valid", "canonical-names+lower-range", false, false},
+    {true, "valid", "canonical-names+lower-range", true, false},
+    {true, "valid", "repeat-names-then-host", false, false},
+    {false, "valid", "repeat-names-then-host", false, false},
+    {true, "valid", "repeat-host-then-names", false, false},
+    {false, "valid", "repeat-host-then-names", false, false},
+    {true, "valid", "encoded-key-host-after-names", false, false},
+    {false, "valid", "encoded-key-host-after-names", false, false},
+    {true, "valid", "encoded-key-names-after-host", false, false},
+    {false, "valid", "encoded-key-names-after-host", false, false},
+    {true, "valid", "repeat-names-then-host", true, true},
+    {true, "valid", "lower-range-then-canonical-names", false, false},
+    {false, "valid", "lower-range-then-canonical-names", false, false},
+    {false, "valid", "lower-range-then-canonical-names", true, false},
+    {false, "no-signature", "canonical-host+lower-names", false, true},
+    {false, "expired", "canonical-host+lower-empty", true, true},
+    {true, "expired", "canonical-host+lower-names", true, true},
+    {true, "valid", "canonical-host+lower-empty", false, false},
+    {true, "no-signature", "encoded-key-names-after-host", true, true},
+    {true, "expired", "mixed-names", true, true},
+    {true, "no-signature", "canonical-names", true, true},
+    {true, "expired", "lower-names", false, true},
+    {true, "expired", "encoded-key-names-after-host", false, true},
+    {false, "no-signature", "mixed-names", false, false},
+    {true, "no-signature", "canonical-empty", false, true},
+    {true, "no-signature", "encoded-key-host-after-names", true, true},
+    {false, "expired", "repeat-names-then-host", false, true},
+    {false, "no-signature", "repeat-host-then-names", true, true},
+    {false, "no-signature", "canonical-host+lower-empty", true, false},
+    {true, "expired", "lower-range-then-canonical-names", true, true},
+    {true, "expired", "canonical-names+lower-range", true, true},
+    {true, "no-signature", "lower-empty", false, true},
+    {false, "expired", "canonical-empty", true, true},
+    {false, "expired", "mixed-empty", false, false},
+    {true, "expired", "repeat-host-then-names", false, true},
+    {true, "valid", "mixed-empty", true, true},
+    {false, "no-signature", "canonical-names+mixed-host", true, true},
+    {false, "no-signature", "mixed-empty", false, true},
+    {false, "expired", "lower-empty", false, false},
+    {true, "no-signature", "repeat-names-then-host", true, false},
+    {false, "expired", "encoded-key-host-after-names", false, true},
+    {false, "no-signature", "lower-range-then-canonical-names", true, true},
+    {true, "no-signature", "canonical-names+lower-range", true, false},
+    {false, "expired", "canonical-names", false, true},
+};
+
+static s7b_refusal_t s7b_pict_verdict(const s7b_pict_row_t *r) {
+  s7b_refusal_t url = s7b_url_verdict(r->strict, r->url);
+  if (url.status != 200U) return url;
+  return s7b_header_verdict(r->strict, s7b_spelling(r->spelling), r->content_type, r->range_sent);
+}
+
+/* Ports `signed_xml_put_header_spelling_pict_cases` (storage.rs:12534), the strict rows of the 58 PICT rows (the emulator
+   rows are `test_s7b_gap_emulator_xml_put`). */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_header_spelling_pict_strict(void) {
+  CHECK(sizeof(k_s7b_pict_rows) / sizeof(k_s7b_pict_rows[0]) == 58U);
+  for (size_t i = 0U; i < sizeof(k_s7b_pict_rows) / sizeof(k_s7b_pict_rows[0]); i++) {
+    const s7b_pict_row_t *r = &k_s7b_pict_rows[i];
+    if (!r->strict) continue;
+    char label[160];
+    snprintf(label, sizeof(label), "strict %s %s content-type=%d range=%d", r->url, r->spelling, r->content_type, r->range_sent);
+    s7b_spelled_put_case(label, true, r->url, s7b_spelling(r->spelling), r->content_type, r->range_sent, s7b_pict_verdict(r));
+  }
+}
+
+/* GAP of every emulator-profile row of `signed_xml_put_header_spellings_never_loosen_strict_or_tighten_the_emulator`
+   (storage.rs:12181-12290), `signed_xml_put_header_spelling_pict_cases` (12534-12840, the "emulator" rows),
+   `signed_xml_put_colliding_signing_parameters_are_refused_in_strict_only` (12315, the emulator answers) and the
+   `strict = false` half of `signed_xml_put_decision_table_is_a_regression_table_over_every_factor` (12864). Request: a signed XML PUT of a V4 URL
+   to the emulator profile. Reference: the emulator profile admits and stores it (200), reading the canonical signed-header
+   list only. C: 501 for every signed XML PUT; `se_fallthrough` (native/services/femu_storage.c:8133, :8143) keeps the
+   official emulator's refusal of an XML upload outside the strict profile, as the existing port of the production-body
+   test records (test_strict_storage_2.inc `test_strict_storage2_xml_put_refusals`). */
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_xml_put(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_xml_put(void) {
+  for (size_t i = 0U; i < sizeof(k_s7b_spelled_rows) / sizeof(k_s7b_spelled_rows[0]); i++) {
+    const s7b_spelled_row_t *r = &k_s7b_spelled_rows[i];
+    if (r->strict) continue;
+    s7b_spelled_put_case(r->spelling, false, r->url, s7b_spelling(r->spelling), r->content_type, false, r->want);
+  }
+  for (size_t i = 0U; i < sizeof(k_s7b_pict_rows) / sizeof(k_s7b_pict_rows[0]); i++) {
+    const s7b_pict_row_t *r = &k_s7b_pict_rows[i];
+    if (r->strict) continue;
+    s7b_spelled_put_case("emulator pict", false, r->url, s7b_spelling(r->spelling), r->content_type, r->range_sent,
+                         s7b_pict_verdict(r));
+  }
+}
+
+/* The query prefix of the colliding-parameter cases (storage.rs:12320-12327). */
+#define S7B_COLL_BASE                                                                                                    \
+  "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%40demo-app.iam.gserviceaccount.com%2F20260829%2Fauto%2F" \
+  "storage%2Fgoog4_request&X-Goog-SignedHeaders=content-type%3Bhost"
+#define S7B_COLL_OLD "X-Goog-Date=20260829T090000Z"
+#define S7B_COLL_FRESH "X-Goog-Date=20260829T120000Z"
+#define S7B_COLL_DAY "X-Goog-Date=20260829T110000Z"
+#define S7B_COLL_SIG "X-Goog-Signature=ab"
+
+/* Ports `signed_xml_put_colliding_signing_parameters_are_refused_in_strict_only` (storage.rs:12315), the strict answers:
+   a value of `X-Goog-Date`, `X-Goog-Expires` or the legacy `Expires` that differs between occurrences (or between two
+   spellings, or a percent-encoded key) is an `InvalidArgument`; identical repeats and any repeat or respelling of the
+   signature are accepted; the object holds the new bytes exactly when the request was accepted. The emulator answers are
+   `test_s7b_gap_emulator_xml_put_collisions`. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_colliding_parameters_strict(void) {
+  static const struct {
+    const char *label, *query;
+    bool accepted;
+  } k_cases[] = {
+      {"baseline", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&" S7B_COLL_SIG, true},
+      {"identical repeat", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&X-Goog-Expires=3600&" S7B_COLL_SIG, true},
+      {"expires, short then long", S7B_COLL_BASE "&" S7B_COLL_DAY "&X-Goog-Expires=1&X-Goog-Expires=7200&" S7B_COLL_SIG, false},
+      {"expires, long then short", S7B_COLL_BASE "&" S7B_COLL_DAY "&X-Goog-Expires=7200&X-Goog-Expires=1&" S7B_COLL_SIG, false},
+      {"expires, two spellings, short first",
+       S7B_COLL_BASE "&" S7B_COLL_DAY "&X-Goog-Expires=1&x-goog-expires=7200&" S7B_COLL_SIG, false},
+      {"expires, two spellings, short last",
+       S7B_COLL_BASE "&" S7B_COLL_DAY "&x-goog-expires=1&X-Goog-Expires=7200&" S7B_COLL_SIG, false},
+      {"expires, encoded key", S7B_COLL_BASE "&" S7B_COLL_DAY "&X-Goog-Expires=7200&%58-Goog-Expires=1&" S7B_COLL_SIG, false},
+      {"date, old then fresh", S7B_COLL_BASE "&" S7B_COLL_OLD "&" S7B_COLL_FRESH "&X-Goog-Expires=7200&" S7B_COLL_SIG, false},
+      {"date, fresh then old", S7B_COLL_BASE "&" S7B_COLL_FRESH "&" S7B_COLL_OLD "&X-Goog-Expires=7200&" S7B_COLL_SIG, false},
+      {"date, two spellings",
+       S7B_COLL_BASE "&" S7B_COLL_OLD "&x-goog-date=20260829T120000Z&X-Goog-Expires=7200&" S7B_COLL_SIG, false},
+      {"signature twice", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&" S7B_COLL_SIG "&X-Goog-Signature=cd", true},
+      {"signature lowercase", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&x-goog-signature=ab", true},
+      {"signature encoded key", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&%58-Goog-Signature=ab", true},
+      {"signature empty", S7B_COLL_BASE "&" S7B_COLL_FRESH "&X-Goog-Expires=3600&X-Goog-Signature=", true},
+      {"legacy expires, past then future", "GoogleAccessId=signer&Signature=ab&Expires=1000000000&Expires=4000000000", false},
+      {"legacy expires, future then past", "GoogleAccessId=signer&Signature=ab&Expires=4000000000&Expires=1000000000", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    s2_env_t s;
+    s7b_xml_open(&s, true, true);
+    char target[768];
+    snprintf(target, sizeof(target), "/" SS_BUCKET "/obj.png?%s", k_cases[i].query);
+    s2_hdr_t h[3];
+    size_t n = s7b_put_headers(h, true, NULL);
+    (void)s2_put(&s, target, h, n, "new!");
+    s7b_refusal_t want = k_cases[i].accepted ? (s7b_refusal_t)S7B_OK : (s7b_refusal_t){400U, "InvalidArgument", NULL};
+    CHECK(s7b_refusal_matches(k_cases[i].label, want));
+    bool same = false;
+    CHECK(s7b_stored(&s, k_cases[i].accepted ? "new!" : "old", &same) == 200U);
+    CHECK(same);
+    s2_close(&s);
+  }
+}
+
+/* GAP of the emulator answers of `signed_xml_put_colliding_signing_parameters_are_refused_in_strict_only` (storage.rs:12315,
+   the third column of its table: the emulator profile reads the query map as before, so `expires, short then long` is
+   accepted and `expires, long then short` is an `ExpiredToken`). Request: the signed XML PUT of a V4 URL with
+   `X-Goog-Expires=1&X-Goog-Expires=7200` to the emulator profile. Reference: 200 (the object holds `new!`). C: 501
+   (`se_fallthrough`, native/services/femu_storage.c:8133 and :8143). */
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_xml_put_collisions(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_xml_put_collisions(void) {
+  s2_env_t s;
+  s7b_xml_open(&s, false, true);
+  char target[768];
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/obj.png?%s",
+           S7B_COLL_BASE "&" S7B_COLL_DAY "&X-Goog-Expires=1&X-Goog-Expires=7200&" S7B_COLL_SIG);
+  s2_hdr_t h[3];
+  size_t n = s7b_put_headers(h, true, NULL);
+  CHECK(s2_put(&s, target, h, n, "new!") == 200U);
+  s2_close(&s);
+}
+
+/* Ports `signed_xml_get_with_a_repeated_lifetime_is_refused_in_strict_only` (storage.rs:12485), the strict half: a signed
+   XML GET whose query repeats `X-Goog-Expires` with differing values (1 and 7200) is `400 InvalidArgument`. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_get_repeated_lifetime_strict(void) {
+  s2_env_t s;
+  s7b_xml_open(&s, true, false);
+  s2_hdr_t put[3];
+  size_t n = s7b_put_headers(put, true, NULL);
+  char target[768], query[512];
+  s7b_spelled_query(query, sizeof(query), "valid", s7b_spelling("canonical-names"));
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/get.png?%s", query);
+  CHECK(s2_put(&s, target, put, n, "data") == 200U);
+  static const char k_query[] =
+      "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=signer%40demo-app.iam.gserviceaccount.com%2F20260829%2Fauto%2F"
+      "storage%2Fgoog4_request&X-Goog-SignedHeaders=host&X-Goog-Date=20260829T110000Z&X-Goog-Expires=1&X-Goog-Expires=7200"
+      "&X-Goog-Signature=ab";
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/get.png?%s", k_query);
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 400U);
+  CHECK(s7b_body_has("<Code>InvalidArgument</Code>"));
+  s2_close(&s);
+}
+
+/* Ports `signed_xml_get_with_a_repeated_lifetime_is_refused_in_strict_only` (storage.rs:12485), the `strict=false` row of
+   `[(true, 400), (false, 200)]`: the emulator profile reads the query map as before, so the same signed XML GET is a 200 with
+   the object's bytes. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_get_repeated_lifetime_emulator(void) {
+  s2_env_t s;
+  s7b_xml_open(&s, true, false);
+  s2_hdr_t put[3];
+  size_t n = s7b_put_headers(put, true, NULL);
+  char target[768], query[512];
+  s7b_spelled_query(query, sizeof(query), "valid", s7b_spelling("canonical-names"));
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/get.png?%s", query);
+  CHECK(s2_put(&s, target, put, n, "data") == 200U);
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  snprintf(target, sizeof(target), "/" SS_BUCKET "/get.png?%s",
+           "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-SignedHeaders=host&X-Goog-Date=20260829T110000Z&X-Goog-Expires=1"
+           "&X-Goog-Expires=7200&X-Goog-Signature=ab");
+  CHECK(s2_send(&s, "GET", target, k_s2_anonymous, 1U) == 200U);
+  CHECK(s2_body_is("data"));
+  s2_close(&s);
+}
+
+typedef enum { S7B_URL_VALID, S7B_URL_EXPIRED, S7B_URL_V4_NO_SIG, S7B_URL_PARTIAL_NO_SIG, S7B_URL_ANON } s7b_url_t;
+
+/* Ports `signed_xml_put_decision_table_is_a_regression_table_over_every_factor` (storage.rs:12864), the strict half: the
+   cross of five URL states, three signed-header states with their spellings, a content type present or not and five range
+   cases (360 combinations of the 720; the emulator half is `test_s7b_gap_emulator_xml_put`) against the reference's
+   decision list. Each case starts with no `obj.png`, and the object is stored exactly when the request was accepted. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_decision_table_strict(void) {
+  static const char *const k_ranges[] = {NULL, "0,10", "0,3", "5,8", "bad"};
+  static const char *const k_range_names[] = {"absent", "ok", "too-large-body", "too-small-body", "malformed"};
+  s2_env_t s;
+  s7b_xml_open(&s, true, false);
+  size_t checked = 0U;
+  for (int url = S7B_URL_VALID; url <= S7B_URL_ANON; url++) {
+    for (int signed_kind = 0; signed_kind < 3; signed_kind++) { /* all, no range, absent */
+      if ((url == S7B_URL_ANON && signed_kind != 2) || (url == S7B_URL_V4_NO_SIG && signed_kind == 2)) continue;
+      const char *names = signed_kind == 0 ? "content-type;host;" S7B_RANGE_NAME : signed_kind == 1 ? "content-type;host" : "";
+      s7b_spelling_t spellings[4] = {
+          {"canonical", 1U, {S7B_CANONICAL}, {names}},
+          {"lower", 1U, {S7B_LOWER}, {names}},
+          {"canonical+mixed-host", 2U, {S7B_CANONICAL, S7B_MIXED}, {names, "host"}},
+          {"canonical-host+lower", 2U, {S7B_CANONICAL, S7B_LOWER}, {"host", names}},
+      };
+      size_t spelling_count = signed_kind == 2 ? 1U : 4U;
+      if (signed_kind == 2) spellings[0].count = 0U;
+      for (size_t sp = 0U; sp < spelling_count; sp++) {
+        for (int content_type = 1; content_type >= 0; content_type--) {
+          for (size_t r = 0U; r < 5U; r++) {
+            (void)s2_send(&s, "DELETE", "/" SS_BUCKET "/obj.png", NULL, 0U);
+            char query[768];
+            size_t at = 0U;
+            query[0] = '\0';
+            if (url != S7B_URL_ANON) {
+              at += (size_t)snprintf(query + at, sizeof(query) - at, "X-Goog-Date=%s&X-Goog-Expires=%s",
+                                     url == S7B_URL_EXPIRED ? "20260829T110000Z" : "20260829T120000Z",
+                                     url == S7B_URL_EXPIRED ? "1" : "3600");
+            }
+            if (url == S7B_URL_V4_NO_SIG || url == S7B_URL_PARTIAL_NO_SIG) {
+              at += (size_t)snprintf(query + at, sizeof(query) - at, "&X-Goog-Algorithm=GOOG4-RSA-SHA256");
+            }
+            if (url == S7B_URL_V4_NO_SIG) {
+              at += (size_t)snprintf(query + at, sizeof(query) - at,
+                                     "&X-Goog-Credential=signer%%40demo-app.iam.gserviceaccount.com%%2F20260829%%2Fauto%%2F"
+                                     "storage%%2Fgoog4_request");
+            }
+            for (size_t k = 0U; k < spellings[sp].count; k++) {
+              at += (size_t)snprintf(query + at, sizeof(query) - at, "&%s=", spellings[sp].key[k]);
+              for (const char *p = spellings[sp].value[k]; *p != '\0'; p++) {
+                if (*p == ';') {
+                  at += (size_t)snprintf(query + at, sizeof(query) - at, "%%3B");
+                } else {
+                  query[at++] = *p;
+                  query[at] = '\0';
+                }
+              }
+            }
+            if (url == S7B_URL_VALID || url == S7B_URL_EXPIRED) {
+              (void)snprintf(query + at, sizeof(query) - at, "&X-Goog-Signature=0123abcd");
+            }
+            char target[1024];
+            snprintf(target, sizeof(target), "/" SS_BUCKET "/obj.png?%s", query[0] == '&' ? query + 1 : query);
+            s2_hdr_t h[3];
+            size_t n = s7b_put_headers(h, content_type != 0, k_ranges[r]);
+            (void)s2_put(&s, target, h, n, "\x89PNG");
+            s7b_refusal_t want;
+            if (url == S7B_URL_EXPIRED) {
+              want = (s7b_refusal_t){400U, "ExpiredToken", NULL};
+            } else if (url == S7B_URL_ANON || url == S7B_URL_PARTIAL_NO_SIG) {
+              want = (s7b_refusal_t){403U, "AccessDenied", NULL};
+            } else if (url == S7B_URL_V4_NO_SIG) {
+              want = (s7b_refusal_t){400U, "MissingSecurityHeader", NULL};
+            } else {
+              want = s7b_header_verdict(true, &spellings[sp], content_type != 0, r != 0U);
+              if (want.status == 200U) {
+                if (r == 2U) want = (s7b_refusal_t){400U, "EntityTooLarge", NULL};
+                if (r == 3U) want = (s7b_refusal_t){400U, "EntityTooSmall", NULL};
+                if (r == 4U) want = (s7b_refusal_t){400U, "InvalidArgument", NULL};
+              }
+            }
+            char label[256];
+            snprintf(label, sizeof(label), "url=%d signed=%d spelling=%zu content_type=%d range=%s", url, signed_kind, sp,
+                     content_type, k_range_names[r]);
+            CHECK(s7b_refusal_matches(label, want));
+            s2_answer_t saved = g_s2;
+            CHECK((s2_send(&s, "GET", "/" SS_BUCKET "/obj.png", NULL, 0U) == 200U) == (want.status == 200U));
+            g_s2 = saved;
+            checked++;
+          }
+        }
+      }
+    }
+  }
+  CHECK(checked == 360U);
+  s2_close(&s);
+}
+
+/* Ports `signed_xml_put_does_not_capture_unknown_api_routes` (storage.rs:13027): a PUT to an unknown path under the API
+   prefixes is a 501, not an object named by the path. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_does_not_capture_api_routes(void) {
+  s2_env_t s;
+  s2_open(&s, false, NULL);
+  static const char *const k_paths[] = {"/v0/unknown/path", "/storage/v1/unknown/path", "/upload/storage/v1/unknown/path"};
+  for (size_t i = 0U; i < 3U; i++) {
+    CHECK(s2_put(&s, k_paths[i], k_s2_anonymous, 1U, "data") == 501U);
+  }
+  s2_close(&s);
+}
+
+/* Ports `a_storage_path_segment_takes_two_hexadecimal_digits_per_escape` (storage.rs:13047): in a path segment an escape is
+   two ASCII hexadecimal digits and nothing else, so `%+f`, `%zz`, a short `%2`, a bare `%` and a byte that is not UTF-8
+   (`%FF`) are refused 400 on the Firebase, JSON API and XML spellings; `a%2Bb`, a literal plus and `a%0fb` still route
+   (the object is missing: 404). */
+static FEMU_TEST_NOINLINE void test_s7b_path_segment_takes_two_hex_digits(void) {
+  s2_env_t s;
+  s2_open(&s, false, NULL);
+  static const char *const k_malformed[] = {"a%+fb", "a%zzb", "a%2", "a%", "a%FFb"};
+  static const char *const k_wellformed[] = {"a%2Bb", "a+b", "a%0fb"};
+  static const char *const k_shapes[] = {"/v0/b/" SS_BUCKET "/o/%s", "/storage/v1/b/" SS_BUCKET "/o/%s", "/" SS_BUCKET "/%s"};
+  for (int pass = 0; pass < 2; pass++) {
+    size_t count = pass == 0 ? 5U : 3U;
+    for (size_t i = 0U; i < count; i++) {
+      for (size_t shape = 0U; shape < 3U; shape++) {
+        char path[256];
+        snprintf(path, sizeof(path), k_shapes[shape], pass == 0 ? k_malformed[i] : k_wellformed[i]);
+        uint16_t got = s2_send(&s, "GET", path, NULL, 0U);
+        if (got != (pass == 0 ? 400U : 404U)) fprintf(stderr, "%s: got %u\n", path, got);
+        CHECK(got == (pass == 0 ? 400U : 404U));
+      }
+    }
+  }
+  s2_close(&s);
+}
+
+/* Ports `a_storage_path_segment_decodes_to_the_object_it_names` (storage.rs:13076): objects `a+b`, `a b` and the literal
+   name `a%2Bb` are distinct, and each comes back by the path that spells it: `%2B` and a literal `+` are a plus (not a
+   space as in a query string), `%20` a space, `%252B` the literal `%2B`; an escape is decoded exactly once. */
+static FEMU_TEST_NOINLINE void test_s7b_path_segment_decodes_to_the_named_object(void) {
+  s2_env_t s;
+  s2_open(&s, false, NULL);
+  static const struct {
+    const char *query_name, *content;
+  } k_objects[] = {{"a%2Bb", "plus"}, {"a%20b", "space"}, {"a%252Bb", "escape-left-alone"}};
+  static const s2_hdr_t k_text[] = {{"content-type", "text/plain"}};
+  for (size_t i = 0U; i < 3U; i++) {
+    char target[256];
+    snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=%s", k_objects[i].query_name);
+    CHECK(s2_send_body(&s, S2_START, "POST", target, k_text, 1U, k_objects[i].content, strlen(k_objects[i].content)) == 200U);
+  }
+  static const struct {
+    const char *spelling, *want;
+  } k_reads[] = {{"a%2Bb", "plus"}, {"a%2bb", "plus"}, {"a+b", "plus"}, {"a%20b", "space"}, {"a%252Bb", "escape-left-alone"}};
+  for (size_t i = 0U; i < 5U; i++) {
+    char path[256];
+    snprintf(path, sizeof(path), "/storage/v1/b/" SS_BUCKET "/o/%s?alt=media", k_reads[i].spelling);
+    CHECK(s2_send(&s, "GET", path, NULL, 0U) == 200U);
+    CHECK(s2_body_is(k_reads[i].want));
+    snprintf(path, sizeof(path), "/" SS_BUCKET "/%s", k_reads[i].spelling);
+    CHECK(s2_send(&s, "GET", path, NULL, 0U) == 200U);
+    CHECK(s2_body_is(k_reads[i].want));
+  }
+  s2_close(&s);
+}
+
+
+/* Ports `signed_xml_put_pict_cases` (storage.rs:11568): the 16 rows of the coverage ledger's four-factor PICT model (the
+   signature state, the range header, an existing object, an encoded name) over a plain signed XML PUT with no signed-header
+   list. The reference runs them on the verified-token profile, which is the C strict profile. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_pict_cases(void) {
+  static const struct {
+    const char *signature, *range;
+    bool existing, encoded;
+  } k_cases[] = {
+      {"valid", "boundary", false, true},     {"valid", "outside", true, false},   {"valid", "malformed", true, true},
+      {"expired", "boundary", true, false},   {"valid", "absent", false, false},   {"malformed", "boundary", true, false},
+      {"malformed", "absent", false, true},   {"absent", "absent", true, true},    {"absent", "outside", false, false},
+      {"malformed", "malformed", false, false}, {"expired", "absent", false, true}, {"expired", "malformed", true, false},
+      {"expired", "outside", true, true},     {"malformed", "outside", true, false}, {"absent", "malformed", false, true},
+      {"absent", "boundary", false, true},
+  };
+  static const char k_valid[] = "X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600";
+  for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    s2_env_t s;
+    s2_open(&s, false, NULL);
+    const char *name = k_cases[i].encoded ? "dir%2Fimage" : "image";
+    char path[256], target[512];
+    snprintf(path, sizeof(path), "/" SS_BUCKET "/%s", name);
+    if (k_cases[i].existing) {
+      snprintf(target, sizeof(target), "%s?%s", path, k_valid);
+      CHECK(s2_put(&s, target, k_s2_anonymous, 1U, "old") == 200U);
+    }
+    const char *query = strcmp(k_cases[i].signature, "valid") == 0     ? k_valid
+                        : strcmp(k_cases[i].signature, "expired") == 0 ? "X-Goog-Signature=test&X-Goog-Date=20260829T100000Z&X-Goog-Expires=60"
+                        : strcmp(k_cases[i].signature, "malformed") == 0 ? "X-Goog-Signature=test&X-Goog-Date=bad&X-Goog-Expires=60"
+                                                                          : "";
+    const char *range = strcmp(k_cases[i].range, "boundary") == 0  ? "4,4"
+                        : strcmp(k_cases[i].range, "outside") == 0 ? "0,3"
+                        : strcmp(k_cases[i].range, "malformed") == 0 ? "bad"
+                                                                      : NULL;
+    s2_hdr_t h[2];
+    size_t n = 0U;
+    h[n++] = (s2_hdr_t){"authorization", NULL};
+    if (range != NULL) h[n++] = (s2_hdr_t){S7B_RANGE_NAME, range};
+    snprintf(target, sizeof(target), "%s?%s", path, query);
+    uint16_t got = s2_put(&s, target, h, n, "data");
+    uint16_t want = strcmp(k_cases[i].signature, "absent") == 0 ? 403U
+                    : strcmp(k_cases[i].signature, "valid") != 0 || strcmp(k_cases[i].range, "outside") == 0 ||
+                            strcmp(k_cases[i].range, "malformed") == 0
+                        ? 400U
+                        : 200U;
+    if (got != want) fprintf(stderr, "%s %s existing=%d encoded=%d: want %u, got %u\n", k_cases[i].signature, k_cases[i].range, k_cases[i].existing, k_cases[i].encoded, want, got);
+    CHECK(got == want);
+    snprintf(target, sizeof(target), "%s?%s", path, k_valid);
+    uint16_t read = s2_send(&s, "GET", target, k_s2_anonymous, 1U);
+    if (want == 200U) {
+      CHECK(read == 200U && s2_body_is("data"));
+    } else if (k_cases[i].existing) {
+      CHECK(read == 200U && s2_body_is("old"));
+    } else {
+      CHECK(read == 404U);
+    }
+    s2_close(&s);
+  }
+}
+
