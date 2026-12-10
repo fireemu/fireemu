@@ -2036,7 +2036,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
     CHECK(n < 4627U);
     n = sf4_fill(rel, CAP, n, 'e', 4627U - n);
     CHECK(strlen(rel) == 4627U);
-    CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    /* Written empty, as recorded: a field's entries would add the parent's name too and pass the entry limit
+     * (`index_usage.rs`, test_strict_firestore_6). */
+    {
+      size_t cap = strlen(rel) + 256U;
+      char *body = (char *)malloc(cap);
+      CHECK(body != NULL);
+      snprintf(body, cap, "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "%s\",\"fields\":{}}}]}", rel);
+      femu_slice_t rb;
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == 200U);
+      free(body);
+    }
+    CHECK(sf4_name_rpc(&c, false, rel, 200U, NULL));
     (void)sf4_fill(rel, CAP, n, 'e', 1U);
     CHECK(sf4_name_rpc(&c, false, rel, 200U, NULL));
     CHECK(sf4_name_rpc(&c, true, rel, strict ? 400U : 200U, SF4_WORDED("\"Index entry is too large.\"")));

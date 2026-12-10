@@ -25250,6 +25250,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_functions.inc"
 #include "test_mut_firestore.inc"
 #include "test_strict_firestore_5.inc"
+#include "test_strict_firestore_6.inc"
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
 #include "test_ps_1.inc"
@@ -25262,8 +25263,11 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_1.inc"
 #include "test_rtdb_2.inc"
 #include "test_rtdb_3.inc"
+#include "test_rtdb_12b.inc"
+#include "test_rtdb_12.inc"
 #include "test_infra_s3.inc"
 #include "test_rtdb_4.inc"
+#include "test_rtdb_5.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
@@ -25426,6 +25430,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_FIRESTORE_3(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_4(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
+  FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \
@@ -25444,6 +25449,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_RTDB_3(X) \
   FEMU_TEST_SUITES_INFRA_S3(X) \
   FEMU_TEST_SUITES_RTDB_4(X) \
+  FEMU_TEST_SUITES_RTDB_5(X) \
   FEMU_TEST_SUITES_WIRING_1(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
@@ -25454,7 +25460,9 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_S7B(X) \
   FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X) \
-  FEMU_TEST_SUITES_UI_1(X)
+  FEMU_TEST_SUITES_UI_1(X) \
+  FEMU_TEST_SUITES_RTDB_12(X) \
+  FEMU_TEST_SUITES_RTDB_12B(X)
 
 typedef struct {
   const char *name;

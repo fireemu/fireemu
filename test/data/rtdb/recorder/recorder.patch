@@ -1,0 +1,212 @@
+diff -ruN crates/fireemu-adapter-database/src/access.rs crates/fireemu-adapter-database/src/access.rs
+--- crates/fireemu-adapter-database/src/access.rs	2026-11-22 11:47:09
++++ crates/fireemu-adapter-database/src/access.rs	2026-12-10 03:13:53
+@@ -477,6 +477,7 @@
+         text: &str,
+         now: i64,
+     ) -> Result<Vec<(u64, SseEvent)>, RulesError> {
++        crate::rec::mark(self.rec_id(), "X\trules");
+         // The emulator profile reads a regular expression's `\W`, `\D` and escaped letters as the
+         // official emulator does; the strict profile keeps them errors (production has not
+         // answered them).
+diff -ruN crates/fireemu-adapter-database/src/lib.rs crates/fireemu-adapter-database/src/lib.rs
+--- crates/fireemu-adapter-database/src/lib.rs	2026-12-07 18:33:50
++++ crates/fireemu-adapter-database/src/lib.rs	2026-12-10 03:13:53
+@@ -6,6 +6,8 @@
+ //! [`server`] runs it behind hyper and delivers the streaming events.
+ 
+ mod access;
++#[allow(missing_docs)]
++mod rec;
+ pub mod body_text;
+ pub mod changes;
+ pub mod json_parse;
+diff -ruN crates/fireemu-adapter-database/src/rec.rs crates/fireemu-adapter-database/src/rec.rs
+--- crates/fireemu-adapter-database/src/rec.rs	1970-01-01 09:00:00
++++ crates/fireemu-adapter-database/src/rec.rs	2026-12-10 03:14:01
+@@ -0,0 +1,108 @@
++//! Records every REST request and answer (a patched copy for making test tables).
++#![allow(clippy::all, clippy::pedantic)]
++use std::io::Write;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Mutex;
++
++use crate::rest::{HttpRequest, HttpResponse, RestOptions, RulesMode};
++
++static NEXT: AtomicU64 = AtomicU64::new(1);
++static OUT: Mutex<Option<std::fs::File>> = Mutex::new(None);
++const BIG: usize = 16 * 1024;
++
++fn hex(bytes: &[u8]) -> String {
++    if bytes.is_empty() {
++        return "-".to_owned();
++    }
++    let mut s = String::with_capacity(bytes.len() * 2);
++    for b in bytes {
++        s.push_str(&format!("{b:02x}"));
++    }
++    s
++}
++
++fn line(text: String) {
++    let Ok(path) = std::env::var("RTDB_REC") else {
++        return;
++    };
++    let mut out = OUT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    if out.is_none() {
++        *out = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
++    }
++    if let Some(file) = out.as_mut() {
++        let _ = writeln!(file, "{text}");
++    }
++}
++
++pub(crate) fn new_db(options: &RestOptions, seed: u64) -> u64 {
++    let id = NEXT.fetch_add(1, Ordering::SeqCst);
++    let thread = std::thread::current();
++    let exe = std::env::current_exe()
++        .ok()
++        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
++        .unwrap_or_default();
++    let exe = exe.rsplit_once('-').map_or(exe.clone(), |(stem, _)| stem.to_owned());
++    let name = format!("{exe}::{}", thread.name().unwrap_or("?"));
++    line(format!(
++        "D\t{pid}.{id}\t{name}\t{seed}\t{ns}\t{rules}\t{strict}\t{verifier}\t{inspect}\t{shapes}\t{d}\t{p}\t{s}",
++        pid = std::process::id(),
++        ns = hex(options.default_namespace.as_bytes()),
++        rules = if options.rules == RulesMode::AllowAll { "A" } else { "D" },
++        strict = u8::from(options.credentials.strict),
++        verifier = u8::from(options.credentials.id_tokens.is_some()),
++        inspect = u8::from(options.inspect_needs_owner),
++        shapes = u8::from(options.production_shapes),
++        d = options.limits.max_depth,
++        p = options.limits.max_path_bytes,
++        s = options.limits.max_string_bytes,
++    ));
++    id
++}
++
++pub(crate) fn index(id: u64, namespace: &str, path: &str, spec: &str) {
++    line(format!(
++        "I\t{}.{id}\t{}\t{}\t{}",
++        std::process::id(),
++        hex(namespace.as_bytes()),
++        hex(path.as_bytes()),
++        hex(spec.as_bytes())
++    ));
++}
++
++pub(crate) fn mark(id: u64, what: &str) {
++    let (kind, rest) = what.split_once('\t').unwrap_or((what, ""));
++    line(format!("{kind}\t{}.{id}\t{rest}", std::process::id()));
++}
++
++pub(crate) fn request(id: u64, request: &HttpRequest, now: i64, remote: bool) {
++    if request.body.len() > BIG || request.target.len() > BIG {
++        mark(id, "B");
++        return;
++    }
++    let mut text = format!(
++        "Q\t{}.{id}\t{now}\t{}\t{}\t{}\t{}",
++        std::process::id(),
++        if remote { "R" } else { "L" },
++        hex(request.method.as_bytes()),
++        hex(request.target.as_bytes()),
++        request.headers.len()
++    );
++    for (name, value) in &request.headers {
++        text.push_str(&format!("\t{}\t{}", hex(name.as_bytes()), hex(value.as_bytes())));
++    }
++    text.push_str(&format!("\t{}", hex(&request.body)));
++    line(text);
++}
++
++pub(crate) fn response(id: u64, response: &HttpResponse) {
++    if response.body.len() > BIG {
++        mark(id, "B");
++        return;
++    }
++    let mut text = format!("A\t{}.{id}\t{}\t{}", std::process::id(), response.status, response.headers.len());
++    for (name, value) in &response.headers {
++        text.push_str(&format!("\t{}\t{}", hex(name.as_bytes()), hex(value.as_bytes())));
++    }
++    text.push_str(&format!("\t{}", hex(&response.body)));
++    line(text);
++}
+diff -ruN crates/fireemu-adapter-database/src/rest.rs crates/fireemu-adapter-database/src/rest.rs
+--- crates/fireemu-adapter-database/src/rest.rs	2026-12-07 18:33:50
++++ crates/fireemu-adapter-database/src/rest.rs	2026-12-10 03:13:53
+@@ -348,6 +348,8 @@
+ /// Every namespace of one emulator.
+ #[derive(Debug)]
+ pub struct Database {
++    rec_id: u64,
++    rec_in: bool,
+     options: RestOptions,
+     change_sink: Option<std::sync::Arc<dyn crate::changes::ChangeSink>>,
+     next_change: u64,
+@@ -505,7 +507,10 @@
+ 
+     /// An empty database; push ids draw their randomness from `seed`.
+     pub fn new(options: RestOptions, seed: u64) -> Self {
++        let rec_id = crate::rec::new_db(&options, seed);
+         Self {
++            rec_id,
++            rec_in: false,
+             options,
+             change_sink: None,
+             next_change: 1,
+@@ -615,6 +620,7 @@
+     /// Declares the index `.indexOn: spec` at `path` of `namespace` (a child path, or
+     /// `.value`). The rules (RTDB-03) will declare them; tests declare them directly.
+     pub fn declare_index(&mut self, namespace: &str, path: &Path, spec: &str) {
++        crate::rec::index(self.rec_id, namespace, &path.to_string(), spec);
+         self.indexes
+             .entry(namespace.to_owned())
+             .or_default()
+@@ -807,6 +813,24 @@
+         now_millis: i64,
+         peer: Peer,
+     ) -> Handled {
++        let raw = request.request();
++        crate::rec::request(self.rec_id, raw, now_millis, peer == Peer::Remote);
++        self.rec_in = true;
++        let handled = self.handle_from_inner(request, now_millis, peer);
++        self.rec_in = false;
++        match &handled {
++            Handled::Response { response, .. } => crate::rec::response(self.rec_id, response),
++            Handled::Stream { .. } => crate::rec::mark(self.rec_id, "S"),
++        }
++        handled
++    }
++
++    fn handle_from_inner(
++        &mut self,
++        request: ParsedRequest<'_>,
++        now_millis: i64,
++        peer: Peer,
++    ) -> Handled {
+         let ParsedRequest {
+             request,
+             body: parsed,
+@@ -1197,6 +1221,9 @@
+     }
+ 
+     fn namespace(&mut self, name: &str) -> &mut Namespace {
++        if !self.rec_in {
++            crate::rec::mark(self.rec_id, "X\ttree");
++        }
+         let limits = self.options.limits;
+         self.namespaces
+             .entry(name.to_owned())
+@@ -1825,6 +1852,10 @@
+     /// The number of realtime listens.
+     pub fn listen_count(&self) -> usize {
+         self.listens.len()
++    }
++
++    pub(crate) fn rec_id(&self) -> u64 {
++        self.rec_id
+     }
+ 
+     /// The tree of `namespace`, created empty on first use.

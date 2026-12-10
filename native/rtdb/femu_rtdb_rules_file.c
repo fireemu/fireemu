@@ -1,0 +1,1328 @@
+/* Reading a Realtime Database rules file (`database.rules.json`, or the body of `PUT /.settings/rules.json`) into the
+ * rules tree, with the official emulator's error texts and places (fireemu-adapter-database/src/rules_file.rs), and
+ * the compile order and diagnostics of fireemu-core-database/src/rules/mod.rs:549-674.
+ *
+ * Reading recurses once per level of nesting (at most FEMU_RTDB_RULES_MAX_LEVEL_DEPTH) and the expression parser
+ * once per level of an expression; both run on a thread with a stack sized for those bounds. */
+
+#include "femu_rtdb_rules.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* The stack of the thread that reads and checks a rules file (the reference gives its own 256 MiB). */
+#define RULES_STACK_BYTES ((size_t)64U * 1024U * 1024U)
+
+/* --- Allocation, with the test hook --- */
+
+static size_t g_fail_at;
+static size_t g_allocs;
+
+void femu_rtdb_rules_debug_fail_at(size_t n) {
+  g_fail_at = n;
+  g_allocs = 0U;
+}
+
+size_t femu_rtdb_rules_debug_allocs(void) { return g_allocs; }
+
+static bool alloc_allowed(void) {
+  g_allocs++;
+  return g_fail_at == 0U || g_allocs != g_fail_at;
+}
+
+void *femu_rtdb_rules_alloc(size_t size) { return alloc_allowed() ? malloc(size > 0U ? size : 1U) : NULL; }
+
+void *femu_rtdb_rules_realloc(void *ptr, size_t size) {
+  return alloc_allowed() ? realloc(ptr, size > 0U ? size : 1U) : NULL;
+}
+
+/* Everything a loaded file keeps, freed together. */
+typedef struct {
+  void **blocks;
+  size_t count;
+  size_t cap;
+} owner_t;
+
+/* Hands `block` to the owner; frees it and answers NULL when it cannot be recorded (or is NULL already). */
+static void *own(owner_t *owner, void *block) {
+  if (block == NULL) return NULL;
+  if (owner->count == owner->cap) {
+    size_t cap = owner->cap == 0U ? 64U : owner->cap * 2U;
+    void **grown = (void **)femu_rtdb_rules_realloc(owner->blocks, cap * sizeof(*grown));
+    if (grown == NULL) {
+      free(block);
+      return NULL;
+    }
+    owner->blocks = grown;
+    owner->cap = cap;
+  }
+  owner->blocks[owner->count++] = block;
+  return block;
+}
+
+static void *own_alloc(owner_t *owner, size_t size) { return own(owner, femu_rtdb_rules_alloc(size)); }
+
+static void *own_zeroed(owner_t *owner, size_t size) {
+  void *block = own_alloc(owner, size);
+  if (block != NULL) memset(block, 0, size);
+  return block;
+}
+
+/* --- Text --- */
+
+static bool is_continuation(uint8_t b) { return (b & 0xC0U) == 0x80U; }
+
+/* Decodes one scalar value of `text` at `*at`, or U+FFFD for a maximal sequence that is not UTF-8 (as
+ * `String::from_utf8_lossy` reads it); `*at` moves past what was read. */
+static uint32_t decode_lossy(const uint8_t *text, size_t len, size_t *at) {
+  size_t i = *at;
+  uint8_t b0 = text[i];
+  if (b0 < 0x80U) {
+    *at = i + 1U;
+    return b0;
+  }
+  uint8_t lo = 0x80U, hi = 0xBFU;
+  size_t width;
+  uint32_t cp;
+  if (b0 >= 0xC2U && b0 <= 0xDFU) {
+    width = 2U;
+    cp = b0 & 0x1FU;
+  } else if (b0 >= 0xE0U && b0 <= 0xEFU) {
+    width = 3U;
+    cp = b0 & 0x0FU;
+    if (b0 == 0xE0U) lo = 0xA0U;
+    if (b0 == 0xEDU) hi = 0x9FU;
+  } else if (b0 >= 0xF0U && b0 <= 0xF4U) {
+    width = 4U;
+    cp = b0 & 0x07U;
+    if (b0 == 0xF0U) lo = 0x90U;
+    if (b0 == 0xF4U) hi = 0x8FU;
+  } else {
+    *at = i + 1U;
+    return 0xFFFDU;
+  }
+  for (size_t k = 1U; k < width; k++) {
+    if (i + k >= len || (k == 1U ? (text[i + k] < lo || text[i + k] > hi) : !is_continuation(text[i + k]))) {
+      *at = i + k;
+      return 0xFFFDU;
+    }
+    cp = (cp << 6) | (text[i + k] & 0x3FU);
+  }
+  *at = i + width;
+  return cp;
+}
+
+static size_t utf8_len(uint32_t cp) { return cp < 0x80U ? 1U : cp < 0x800U ? 2U : cp < 0x10000U ? 3U : 4U; }
+
+static size_t utf8_put(uint8_t *out, uint32_t cp) {
+  if (cp < 0x80U) {
+    out[0] = (uint8_t)cp;
+    return 1U;
+  }
+  if (cp < 0x800U) {
+    out[0] = (uint8_t)(0xC0U | (cp >> 6));
+    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 2U;
+  }
+  if (cp < 0x10000U) {
+    out[0] = (uint8_t)(0xE0U | (cp >> 12));
+    out[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 3U;
+  }
+  out[0] = (uint8_t)(0xF0U | (cp >> 18));
+  out[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+  out[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+  return 4U;
+}
+
+/* `char::is_whitespace`: the Unicode White_Space property. */
+static bool is_whitespace(uint32_t c) {
+  return (c >= 0x09U && c <= 0x0DU) || c == 0x20U || c == 0x85U || c == 0xA0U || c == 0x1680U ||
+         (c >= 0x2000U && c <= 0x200AU) || c == 0x2028U || c == 0x2029U || c == 0x202FU || c == 0x205FU ||
+         c == 0x3000U;
+}
+
+static bool is_ascii_control(uint32_t c) { return c < 0x20U || c == 0x7FU; }
+
+/* --- Reader --- */
+
+typedef struct {
+  size_t index;
+  uint32_t unit;
+} lone_surrogate_t;
+
+/* A JSON string read from the rules file. */
+typedef struct {
+  uint32_t *text; /* the decoded text, U+FFFD for a surrogate written alone */
+  size_t len;
+  size_t cap;
+  femu_rtdb_rules_place_t *places; /* the place of each character of `text`, and of the closing quote */
+  size_t place_cap;
+  femu_rtdb_rules_second_unit_t *second_units;
+  size_t second_count;
+  size_t second_cap;
+  lone_surrogate_t *lone; /* the index in `text` and the UTF-16 unit of each surrogate written alone */
+  size_t lone_count;
+  size_t lone_cap;
+} json_string_t;
+
+typedef struct {
+  const uint32_t *chars;
+  size_t n;
+  size_t at;
+  size_t line;
+  size_t column;
+  size_t units; /* the UTF-16 units read so far */
+  size_t depth; /* how many levels the one being read is nested in */
+  owner_t *owner;
+  uint64_t seed; /* of the sibling sets */
+  bool failed;
+  bool oom;
+  femu_rtdb_rules_error_t *error;
+} reader_t;
+
+static uint32_t clamp_u32(size_t value) { return value > UINT32_MAX ? UINT32_MAX : (uint32_t)value; }
+
+static femu_rtdb_rules_error_t *new_error(owner_t *owner, size_t line, size_t column, const char *message,
+                                          size_t len) {
+  femu_rtdb_rules_error_t *error = (femu_rtdb_rules_error_t *)own_zeroed(owner, sizeof(*error));
+  char *text = (char *)own_alloc(owner, len + 1U);
+  if (error == NULL || text == NULL) return NULL;
+  if (len > 0U) memcpy(text, message, len);
+  text[len] = '\0';
+  error->line = clamp_u32(line);
+  error->column = clamp_u32(column);
+  error->message = text;
+  error->message_len = len;
+  return error;
+}
+
+static void fail_oom(reader_t *r) {
+  r->failed = true;
+  r->oom = true;
+}
+
+/* Refuses the file at `line`:`column`. Always false. */
+static bool fail_bytes(reader_t *r, size_t line, size_t column, const char *message, size_t len) {
+  if (r->failed) return false;
+  r->failed = true;
+  r->error = new_error(r->owner, line, column, message, len);
+  if (r->error == NULL) r->oom = true;
+  return false;
+}
+
+static bool fail_at(reader_t *r, size_t line, size_t column, const char *message) {
+  return fail_bytes(r, line, column, message, strlen(message));
+}
+
+static bool fail_here(reader_t *r, const char *message) { return fail_at(r, r->line, r->column, message); }
+
+static bool has(const reader_t *r) { return r->at < r->n; }
+
+/* Whether the character at the reader's place is `c`. */
+static bool at_char(const reader_t *r, uint32_t c) { return r->at < r->n && r->chars[r->at] == c; }
+
+static void bump(reader_t *r) {
+  if (!has(r)) return;
+  uint32_t c = r->chars[r->at++];
+  uint32_t units = femu_rtdb_rules_utf16_len(c);
+  r->units += units;
+  if (c == '\n') {
+    r->line++;
+    r->column = 1U;
+  } else {
+    /* Columns count UTF-16 units, as the official emulator (Java) counts them. */
+    r->column += units;
+  }
+}
+
+/* Skips white space and comments. */
+static bool skip_space(reader_t *r) {
+  for (;;) {
+    if (!has(r)) return true;
+    uint32_t c = r->chars[r->at];
+    if (is_whitespace(c)) {
+      bump(r);
+    } else if (c != '/') {
+      return true;
+    } else if (r->at + 1U < r->n && r->chars[r->at + 1U] == '/') {
+      while (has(r) && r->chars[r->at] != '\n') bump(r);
+    } else if (r->at + 1U < r->n && r->chars[r->at + 1U] == '*') {
+      bump(r);
+      bump(r);
+      for (;;) {
+        if (!has(r)) return fail_here(r, "Unexpected EOF.");
+        if (r->chars[r->at] == '*' && r->at + 1U < r->n && r->chars[r->at + 1U] == '/') {
+          bump(r);
+          bump(r);
+          break;
+        }
+        bump(r);
+      }
+    } else {
+      bump(r);
+      return fail_here(r, "Expected '/' or '*'.");
+    }
+  }
+}
+
+/* At the start of a file that is not an object: a word must spell `true`, `false` or `null` (by its first letter),
+ * or it is refused where it stops matching; the place stays at the start for what follows. */
+static bool check_literal(reader_t *r) {
+  if (!has(r)) return true;
+  uint32_t first = r->chars[r->at];
+  if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z'))) return true;
+  const char *word = first == 't' ? "true" : first == 'f' ? "false" : first == 'n' ? "null" : NULL;
+  if (word == NULL) return fail_here(r, "Parse error.");
+  for (size_t i = 0U; word[i] != '\0'; i++) {
+    if (r->at + i >= r->n) return fail_at(r, r->line, r->column + i, "Unexpected EOF.");
+    if (r->chars[r->at + i] != (uint32_t)(unsigned char)word[i]) {
+      return fail_at(r, r->line, r->column + i, "Parse error.");
+    }
+  }
+  return true;
+}
+
+static bool read_colon(reader_t *r) {
+  if (!skip_space(r)) return false;
+  if (!at_char(r, ':')) return fail_here(r, "Expected ':'.");
+  bump(r);
+  return skip_space(r);
+}
+
+static void string_free(json_string_t *s) {
+  free(s->text);
+  free(s->places);
+  free(s->second_units);
+  free(s->lone);
+  memset(s, 0, sizeof(*s));
+}
+
+/* Grows the array `*items` of `size`-byte entries to hold one more than `count`. */
+static bool grow(reader_t *r, void **items, size_t *cap, size_t count, size_t size) {
+  if (count < *cap) return true;
+  size_t wanted = *cap == 0U ? 16U : *cap * 2U;
+  void *grown = femu_rtdb_rules_realloc(*items, wanted * size);
+  if (grown == NULL) {
+    fail_oom(r);
+    return false;
+  }
+  *items = grown;
+  *cap = wanted;
+  return true;
+}
+
+static bool string_push(reader_t *r, json_string_t *s, uint32_t c, femu_rtdb_rules_place_t place) {
+  if (!grow(r, (void **)&s->text, &s->cap, s->len, sizeof(*s->text)) ||
+      !grow(r, (void **)&s->places, &s->place_cap, s->len + 1U, sizeof(*s->places))) {
+    return false;
+  }
+  s->text[s->len] = c;
+  s->places[s->len] = place;
+  s->len++;
+  return true;
+}
+
+/* The four hex digits of a JSON `\uXXXX` escape, the reader on its `u`; refused at the first one that is not. The
+ * reader stops on the last digit. `quiet` leaves the refusal unrecorded. */
+static bool read_unit_escape(reader_t *r, bool quiet, uint32_t *out) {
+  uint32_t value = 0U;
+  for (int i = 0; i < 4; i++) {
+    bump(r);
+    uint32_t digit = has(r) ? femu_rtdb_rules_hex_value(r->chars[r->at]) : 16U;
+    if (digit >= 16U) return quiet ? false : fail_here(r, "Parse error.");
+    value = value * 16U + digit;
+  }
+  *out = value;
+  return true;
+}
+
+/* A JSON string, with the place of each decoded character (and of the closing quote).
+ *
+ * The places count along the line the string starts on, whatever the string holds: the official emulator places a
+ * character of an expression by its distance from the start of the string in the file, so a raw line terminator
+ * inside the string is one more column and does not start a line. */
+static bool read_string(reader_t *r, json_string_t *s) {
+  memset(s, 0, sizeof(*s));
+  bump(r);
+  size_t line0 = r->line, column0 = r->column, units0 = r->units;
+#define FLAT_PLACE(reader) \
+  ((femu_rtdb_rules_place_t){clamp_u32(line0), clamp_u32(column0 + ((reader)->units - units0))})
+  for (;;) {
+    femu_rtdb_rules_place_t place = FLAT_PLACE(r);
+    if (!has(r)) return fail_here(r, "Unexpected EOF.");
+    uint32_t c = r->chars[r->at];
+    if (c == '"') {
+      if (!grow(r, (void **)&s->places, &s->place_cap, s->len, sizeof(*s->places))) return false;
+      s->places[s->len] = place;
+      bump(r);
+      return true;
+    }
+    if (c != '\\') {
+      bump(r);
+      if (!string_push(r, s, c, place)) return false;
+      continue;
+    }
+    bump(r);
+    /* An escaped character is placed where its escape ends. */
+    place = FLAT_PLACE(r);
+    if (!has(r)) return fail_here(r, "Unexpected EOF.");
+    uint32_t decoded = r->chars[r->at];
+    if (decoded == 'n') {
+      decoded = '\n';
+    } else if (decoded == 't') {
+      decoded = '\t';
+    } else if (decoded == 'r') {
+      decoded = '\r';
+    } else if (decoded == 'b') {
+      decoded = 0x8U;
+    } else if (decoded == 'f') {
+      decoded = 0xCU;
+    } else if (decoded == 'u') {
+      uint32_t high;
+      if (!read_unit_escape(r, false, &high)) return false;
+      place = FLAT_PLACE(r);
+      decoded = high;
+      if (high >= 0xD800U && high <= 0xDBFFU) {
+        /* A high surrogate escape followed by a low one is one character (two UTF-16 units, as Java reads them);
+         * its second unit is placed where the second escape ends. */
+        size_t saved_at = r->at, saved_line = r->line, saved_column = r->column, saved_units = r->units;
+        uint32_t low = 0U;
+        bool paired = false;
+        bump(r);
+        if (at_char(r, '\\') && r->at + 1U < r->n && r->chars[r->at + 1U] == 'u') {
+          bump(r);
+          paired = read_unit_escape(r, true, &low) && low >= 0xDC00U && low <= 0xDFFFU;
+        }
+        if (paired) {
+          if (!grow(r, (void **)&s->second_units, &s->second_cap, s->second_count, sizeof(*s->second_units))) {
+            return false;
+          }
+          s->second_units[s->second_count].index = clamp_u32(s->len);
+          s->second_units[s->second_count].place = FLAT_PLACE(r);
+          s->second_count++;
+          decoded = femu_rtdb_rules_surrogate_pair(high, low);
+        } else {
+          r->at = saved_at;
+          r->line = saved_line;
+          r->column = saved_column;
+          r->units = saved_units;
+        }
+      }
+      if (decoded >= 0xD800U && decoded <= 0xDFFFU) {
+        /* A string of scalar values cannot hold a surrogate: U+FFFD stands in, and the unit is kept to tell it from
+         * the others. */
+        if (!grow(r, (void **)&s->lone, &s->lone_cap, s->lone_count, sizeof(*s->lone))) return false;
+        s->lone[s->lone_count].index = s->len;
+        s->lone[s->lone_count].unit = decoded;
+        s->lone_count++;
+        decoded = 0xFFFDU;
+      }
+    }
+    bump(r);
+    if (!string_push(r, s, decoded, place)) return false;
+  }
+#undef FLAT_PLACE
+}
+
+/* The UTF-8 of `len` scalar values, NUL-terminated and owned by the file; with `lone`, each surrogate written alone
+ * is spelled as itself (three bytes), which tells two keys apart that both read as U+FFFD. */
+static uint8_t *encode_text(reader_t *r, const uint32_t *text, size_t len, const lone_surrogate_t *lone,
+                            size_t lone_count, size_t extra, size_t *out_len) {
+  size_t bytes = 0U;
+  for (size_t i = 0U; i < len; i++) bytes += utf8_len(text[i]);
+  uint8_t *out = (uint8_t *)own_alloc(r->owner, bytes + extra + 1U);
+  if (out == NULL) {
+    fail_oom(r);
+    return NULL;
+  }
+  size_t at = 0U, next_lone = 0U;
+  for (size_t i = 0U; i < len; i++) {
+    uint32_t cp = text[i];
+    if (next_lone < lone_count && lone[next_lone].index == i) cp = lone[next_lone++].unit;
+    at += utf8_put(out + at, cp);
+  }
+  out[at] = 0U;
+  *out_len = at;
+  return out;
+}
+
+/* Refuses with `prefix`, the bytes of `name` and `suffix`. Always false. */
+static bool fail_named(reader_t *r, size_t line, size_t column, const char *prefix, const uint8_t *name, size_t len,
+                       const char *suffix) {
+  size_t prefix_len = strlen(prefix), suffix_len = strlen(suffix);
+  char *message = (char *)femu_rtdb_rules_alloc(prefix_len + len + suffix_len + 1U);
+  if (message == NULL) {
+    fail_oom(r);
+    return false;
+  }
+  memcpy(message, prefix, prefix_len);
+  if (len > 0U) memcpy(message + prefix_len, name, len);
+  memcpy(message + prefix_len + len, suffix, suffix_len);
+  (void)fail_bytes(r, line, column, message, prefix_len + len + suffix_len);
+  free(message);
+  return false;
+}
+
+/* --- Rules --- */
+
+/* The place of the expression error `error` in the rules file (rules/mod.rs:53). */
+static femu_rtdb_rules_place_t locate(const femu_rtdb_rules_rule_t *rule, const femu_rtdb_rules_expr_error_t *error) {
+  femu_rtdb_rules_place_t place = rule->places[error->at <= rule->text_len ? error->at : rule->text_len];
+  if (!error->second_unit) return place;
+  for (uint32_t i = 0U; i < rule->second_unit_count; i++) {
+    if (rule->second_units[i].index == error->at) return rule->second_units[i].place;
+  }
+  place.column = femu_rtdb_rules_column_advance(place.column, 1U);
+  return place;
+}
+
+/* Makes the rule of an expression the file spells as `text` (taken over), and parses it: the official emulator parses
+ * each expression as it reads it, so the first syntax error in the file is the only one it reports. */
+static femu_rtdb_rules_rule_t *make_rule(reader_t *r, femu_rtdb_rules_kind_t kind, json_string_t *s,
+                                         femu_rtdb_rules_place_t anchor) {
+  femu_rtdb_rules_rule_t *rule = (femu_rtdb_rules_rule_t *)own_zeroed(r->owner, sizeof(*rule));
+  /* (An empty expression still has a text to point at.) */
+  uint32_t *text = s->text != NULL ? s->text : (uint32_t *)femu_rtdb_rules_alloc(sizeof(*text));
+  s->text = NULL;
+  text = (uint32_t *)own(r->owner, text);
+  femu_rtdb_rules_place_t *places = (femu_rtdb_rules_place_t *)own(r->owner, s->places);
+  s->places = NULL;
+  femu_rtdb_rules_second_unit_t *second = s->second_units;
+  s->second_units = NULL;
+  if (second != NULL) second = (femu_rtdb_rules_second_unit_t *)own(r->owner, second);
+  if (rule == NULL || text == NULL || places == NULL || (second == NULL && s->second_count != 0U)) {
+    fail_oom(r);
+    return NULL;
+  }
+  rule->kind = (uint8_t)kind;
+  rule->text = text;
+  rule->text_len = clamp_u32(s->len);
+  rule->places = places;
+  rule->second_units = second;
+  rule->second_unit_count = clamp_u32(s->second_count);
+  rule->anchor = anchor;
+  rule->root = FEMU_RTDB_RULES_NONE;
+  femu_rtdb_rules_parsed_t parsed;
+  femu_rtdb_rules_parse(rule->text, rule->text_len, &parsed);
+  if (parsed.status != FEMU_RTDB_OK) {
+    fail_oom(r);
+    return NULL;
+  }
+  if (parsed.error.message != NULL) {
+    femu_rtdb_rules_place_t place = locate(rule, &parsed.error);
+    (void)fail_bytes(r, place.line, place.column, parsed.error.message, parsed.error.message_len);
+    free(parsed.error.message);
+    return NULL;
+  }
+  /* (`own` frees what it cannot record, so each block is handed over exactly once.) */
+  rule->nodes = (femu_rtdb_rules_expr_t *)own(r->owner, parsed.nodes);
+  rule->pool = parsed.pool != NULL ? (uint8_t *)own(r->owner, parsed.pool) : (uint8_t *)own_alloc(r->owner, 1U);
+  if (rule->nodes == NULL || rule->pool == NULL) {
+    fail_oom(r);
+    return NULL;
+  }
+  rule->node_count = parsed.node_count;
+  rule->root = parsed.root;
+  rule->pool_len = parsed.pool_len;
+  return rule;
+}
+
+#define INVALID_RULE "Invalid rule expression.  Expected 'true', 'false', or an expression string."
+
+/* A rule value: `true`, `false` or an expression string. Anything else is refused at its start, without reading it;
+ * a word is refused where it stops spelling `true`, `false` or `null`. */
+static femu_rtdb_rules_rule_t *read_rule_value(reader_t *r, femu_rtdb_rules_kind_t kind) {
+  size_t line = r->line, column = r->column;
+  json_string_t s;
+  memset(&s, 0, sizeof(s));
+  if (!has(r)) {
+    fail_here(r, "Unexpected EOF.");
+    return NULL;
+  }
+  uint32_t c = r->chars[r->at];
+  if (c == '"') {
+    femu_rtdb_rules_rule_t *rule = NULL;
+    if (read_string(r, &s)) {
+      rule = make_rule(r, kind, &s, (femu_rtdb_rules_place_t){clamp_u32(line), clamp_u32(column + 1U)});
+    }
+    string_free(&s);
+    return rule;
+  }
+  const char *word = c == 't' ? "true" : c == 'f' ? "false" : c == 'n' ? "null" : NULL;
+  if (word == NULL) {
+    if (c == '}' || c == ',') {
+      fail_here(r, "Missing value.");
+    } else {
+      fail_at(r, line, column, INVALID_RULE);
+    }
+    return NULL;
+  }
+  for (size_t i = 0U; word[i] != '\0'; i++) {
+    if (!has(r)) {
+      fail_here(r, "Unexpected EOF.");
+      return NULL;
+    }
+    if (r->chars[r->at] != (uint32_t)(unsigned char)word[i]) {
+      fail_here(r, "Parse error.");
+      return NULL;
+    }
+    bump(r);
+  }
+  if (c == 'n') {
+    fail_at(r, line, column, INVALID_RULE);
+    return NULL;
+  }
+  femu_rtdb_rules_place_t anchor = {clamp_u32(line), clamp_u32(column)};
+  size_t len = strlen(word);
+  for (size_t i = 0U; i < len; i++) {
+    femu_rtdb_rules_place_t place = {anchor.line, clamp_u32(column + i)};
+    if (!string_push(r, &s, (uint32_t)(unsigned char)word[i], place)) {
+      string_free(&s);
+      return NULL;
+    }
+  }
+  s.places[len] = (femu_rtdb_rules_place_t){anchor.line, clamp_u32(column + len)};
+  femu_rtdb_rules_rule_t *rule = make_rule(r, kind, &s, anchor);
+  string_free(&s);
+  return rule;
+}
+
+/* --- `.indexOn` --- */
+
+static bool bytes_equal(const uint8_t *a, size_t a_len, const char *b) {
+  size_t b_len = strlen(b);
+  return a_len == b_len && memcmp(a, b, b_len) == 0;
+}
+
+static bool index_segment_forbidden(uint8_t b) {
+  return b == '.' || b == '$' || b == '#' || b == '[' || b == ']' || b < 0x20U || b == 0x7FU;
+}
+
+/* Whether the official emulator takes `name` in `.indexOn`: `.value` and `.key`, or a path whose segments are keys
+ * (none of `.$#[]` or an ASCII control character), the last of which may be `.priority`; empty segments are
+ * dropped. */
+static bool valid_index_name(const uint8_t *name, size_t len) {
+  if (bytes_equal(name, len, ".value") || bytes_equal(name, len, ".key")) return true;
+  /* The last segment that is not empty. */
+  size_t last_end = len;
+  while (last_end > 0U && name[last_end - 1U] == '/') last_end--;
+  size_t last_start = last_end;
+  while (last_start > 0U && name[last_start - 1U] != '/') last_start--;
+  size_t check_end = bytes_equal(name + last_start, last_end - last_start, ".priority") ? last_start : len;
+  for (size_t i = 0U; i < check_end; i++) {
+    if (index_segment_forbidden(name[i])) return false;
+  }
+  return true;
+}
+
+/* An index name of `.indexOn`, refused where its string starts unless the official emulator takes it. */
+static bool read_index_name(reader_t *r, femu_rtdb_rules_name_t *out) {
+  size_t line = r->line, column = r->column;
+  json_string_t s;
+  if (!read_string(r, &s)) {
+    string_free(&s);
+    return false;
+  }
+  out->text = encode_text(r, s.text, s.len, NULL, 0U, 0U, &out->len);
+  /* (A surrogate written alone cannot be encoded in the path, so the name is refused.) */
+  bool valid = out->text != NULL && s.lone_count == 0U && valid_index_name(out->text, out->len);
+  string_free(&s);
+  if (out->text == NULL) return false;
+  if (valid) return true;
+  return fail_named(r, line, column, "Invalid key: ", out->text, out->len,
+                    ". Index must be either .value or declared on a valid path");
+}
+
+static bool index_push(reader_t *r, femu_rtdb_rules_name_t **names, size_t *count, size_t *cap) {
+  if (!grow(r, (void **)names, cap, *count, sizeof(**names))) return false;
+  if (!read_index_name(r, &(*names)[*count])) return false;
+  (*count)++;
+  return true;
+}
+
+/* `.indexOn`: a string, or an array of strings. */
+static bool read_index_on(reader_t *r, femu_rtdb_rules_level_t *level) {
+  femu_rtdb_rules_name_t *names = NULL;
+  size_t count = 0U, cap = 0U;
+  bool ok = false;
+  if (at_char(r, '"')) {
+    ok = index_push(r, &names, &count, &cap);
+  } else if (at_char(r, '[')) {
+    bump(r);
+    for (;;) {
+      if (!skip_space(r)) break;
+      if (!has(r)) {
+        fail_here(r, "Unexpected EOF.");
+        break;
+      }
+      uint32_t c = r->chars[r->at];
+      if (c == ']') {
+        bump(r);
+        ok = true;
+        break;
+      }
+      if (c == ',') {
+        bump(r);
+      } else if (c == '"') {
+        if (!index_push(r, &names, &count, &cap)) break;
+      } else {
+        fail_here(r, "Invalid indexOn expression. Expected ']'");
+        break;
+      }
+    }
+  } else {
+    fail_here(r, "Invalid indexOn expression. Must be either a string or an array of strings");
+  }
+  if (!ok) {
+    free(names);
+    return false;
+  }
+  level->index_on = names != NULL ? (femu_rtdb_rules_name_t *)own(r->owner, names) : NULL;
+  if (names != NULL && level->index_on == NULL) {
+    fail_oom(r);
+    return false;
+  }
+  level->index_on_count = count;
+  return true;
+}
+
+/* --- Levels --- */
+
+#define INVALID_KEY "String can't contain \".\", \"#\", \"$\", \"/\", \"[\", or \"]\""
+
+/* Whether `key` may name a rules child: not empty, none of `.#$/[]`, and no ASCII control character. */
+static bool valid_key(const uint32_t *key, size_t len) {
+  if (len == 0U) return false;
+  for (size_t i = 0U; i < len; i++) {
+    uint32_t c = key[i];
+    if (c == '.' || c == '#' || c == '$' || c == '/' || c == '[' || c == ']' || is_ascii_control(c)) return false;
+  }
+  return true;
+}
+
+/* A child being collected: what tells it apart in Java (`identity`: the key with its lone surrogates). */
+typedef struct {
+  uint8_t *identity;
+  size_t identity_len;
+  femu_rtdb_rules_child_t child;
+} sibling_t;
+
+/* The children of a level read so far. `slots` is an open-addressing set of indices into `items` (0 is empty). */
+typedef struct {
+  sibling_t *items;
+  size_t count;
+  size_t cap;
+  uint32_t *slots;
+  size_t slot_count;
+  bool has_wildcard;
+  size_t wildcard;
+} siblings_t;
+
+static uint64_t hash_bytes(uint64_t seed, const uint8_t *bytes, size_t len) {
+  uint64_t h = 0xCBF29CE484222325ULL ^ seed;
+  for (size_t i = 0U; i < len; i++) {
+    h ^= bytes[i];
+    h *= 0x100000001B3ULL;
+  }
+  h ^= h >> 32;
+  return h;
+}
+
+static void siblings_place(siblings_t *set, uint64_t seed, size_t index) {
+  size_t mask = set->slot_count - 1U;
+  size_t slot = (size_t)hash_bytes(seed, set->items[index].identity, set->items[index].identity_len) & mask;
+  while (set->slots[slot] != 0U) slot = (slot + 1U) & mask;
+  set->slots[slot] = (uint32_t)(index + 1U);
+}
+
+/* Whether a sibling with this identity was read already. */
+static bool siblings_seen(const siblings_t *set, uint64_t seed, const uint8_t *identity, size_t len) {
+  if (set->slot_count == 0U) return false;
+  size_t mask = set->slot_count - 1U;
+  size_t slot = (size_t)hash_bytes(seed, identity, len) & mask;
+  while (set->slots[slot] != 0U) {
+    const sibling_t *other = &set->items[set->slots[slot] - 1U];
+    if (other->identity_len == len && memcmp(other->identity, identity, len) == 0) return true;
+    slot = (slot + 1U) & mask;
+  }
+  return false;
+}
+
+static bool siblings_insert(reader_t *r, siblings_t *set, const sibling_t *item) {
+  if (!grow(r, (void **)&set->items, &set->cap, set->count, sizeof(*set->items))) return false;
+  if ((set->count + 1U) * 2U > set->slot_count) {
+    size_t wanted = set->slot_count == 0U ? 16U : set->slot_count * 2U;
+    uint32_t *slots = (uint32_t *)femu_rtdb_rules_alloc(wanted * sizeof(*slots));
+    if (slots == NULL) {
+      fail_oom(r);
+      return false;
+    }
+    memset(slots, 0, wanted * sizeof(*slots));
+    free(set->slots);
+    set->slots = slots;
+    set->slot_count = wanted;
+    for (size_t i = 0U; i < set->count; i++) siblings_place(set, r->seed, i);
+  }
+  set->items[set->count] = *item;
+  siblings_place(set, r->seed, set->count);
+  set->count++;
+  return true;
+}
+
+/* Adds the child `key` of the level, read up to `end_line`:`end_column` (its closing brace, where its key is
+ * checked). */
+static bool siblings_add(reader_t *r, siblings_t *set, const json_string_t *key, femu_rtdb_rules_level_t *level,
+                         size_t end_line, size_t end_column) {
+  bool wildcard = key->len > 0U && key->text[0] == '$';
+  sibling_t item;
+  memset(&item, 0, sizeof(item));
+  /* (Room for the suffix of a key that holds a lone surrogate: a NUL and a number.) */
+  item.child.key = encode_text(r, key->text, key->len, NULL, 0U, 24U, &item.child.key_len);
+  if (item.child.key == NULL) return false;
+  if (wildcard ? !valid_key(key->text + 1U, key->len - 1U) : !valid_key(key->text, key->len)) {
+    return fail_at(r, end_line, end_column, INVALID_KEY);
+  }
+  if (wildcard && set->has_wildcard) {
+    const femu_rtdb_rules_child_t *other = &set->items[set->wildcard].child;
+    size_t len = other->key_len + item.child.key_len + 8U;
+    uint8_t *names = (uint8_t *)femu_rtdb_rules_alloc(len);
+    if (names == NULL) {
+      fail_oom(r);
+      return false;
+    }
+    memcpy(names, other->key, other->key_len);
+    memcpy(names + other->key_len, "' and '", 7U);
+    memcpy(names + other->key_len + 7U, item.child.key, item.child.key_len);
+    (void)fail_named(r, end_line, end_column, "Cannot have multiple default rules ('", names,
+                     other->key_len + 7U + item.child.key_len, "').");
+    free(names);
+    return false;
+  }
+  item.identity = encode_text(r, key->text, key->len, key->lone, key->lone_count, 0U, &item.identity_len);
+  if (item.identity == NULL) return false;
+  if (siblings_seen(set, r->seed, item.identity, item.identity_len)) {
+    return fail_named(r, end_line, end_column, "'", item.child.key, item.child.key_len, "' occurs multiple times.");
+  }
+  item.child.wildcard = wildcard;
+  item.child.level = level;
+  if (key->lone_count != 0U && !wildcard) {
+    /* A named child with a lone surrogate in its key matches no path (a path holds no surrogate on its own); it is
+     * kept under a key no path can spell, so its rules are still read and checked, and two of them stay two. */
+    item.child.unmatchable = true;
+    int written = snprintf((char *)item.child.key + item.child.key_len + 1U, 23U, "%zu", set->count);
+    item.child.key_len += 1U + (size_t)written;
+  }
+  if (wildcard) {
+    set->has_wildcard = true;
+    set->wildcard = set->count;
+  }
+  return siblings_insert(r, set, &item);
+}
+
+static int compare_children(const void *a, const void *b) {
+  const femu_rtdb_rules_child_t *x = (const femu_rtdb_rules_child_t *)a;
+  const femu_rtdb_rules_child_t *y = (const femu_rtdb_rules_child_t *)b;
+  size_t shared = x->key_len < y->key_len ? x->key_len : y->key_len;
+  int order = shared == 0U ? 0 : memcmp(x->key, y->key, shared);
+  if (order != 0) return order;
+  return x->key_len < y->key_len ? -1 : x->key_len > y->key_len ? 1 : 0;
+}
+
+/* Moves the collected children into the level, in the order of their keys' bytes (the reference keeps them in a
+ * `BTreeMap<String, _>`). */
+static bool siblings_finish(reader_t *r, siblings_t *set, femu_rtdb_rules_level_t *level) {
+  level->wildcard_index = SIZE_MAX;
+  if (set->count == 0U) return true;
+  femu_rtdb_rules_child_t *children =
+      (femu_rtdb_rules_child_t *)own_alloc(r->owner, set->count * sizeof(*children));
+  if (children == NULL) {
+    fail_oom(r);
+    return false;
+  }
+  for (size_t i = 0U; i < set->count; i++) children[i] = set->items[i].child;
+  qsort(children, set->count, sizeof(*children), compare_children);
+  for (size_t i = 0U; i < set->count; i++) {
+    if (children[i].wildcard) level->wildcard_index = i;
+  }
+  level->children = children;
+  level->child_count = set->count;
+  return true;
+}
+
+static femu_rtdb_rules_level_t *read_level(reader_t *r);
+
+static bool read_level_body(reader_t *r, femu_rtdb_rules_level_t *level, siblings_t *set) {
+  if (!at_char(r, '{')) return fail_here(r, has(r) ? "Expected '{'." : "Unexpected EOF.");
+  bump(r);
+  bool index_on = false;
+  for (;;) {
+    if (!skip_space(r)) return false;
+    if (!has(r)) return fail_here(r, "Unexpected EOF.");
+    uint32_t c = r->chars[r->at];
+    if (c == '}') {
+      bump(r);
+      return true;
+    }
+    if (c == ',') {
+      bump(r);
+      continue;
+    }
+    if (c != '"') return fail_here(r, "Parse error.");
+    size_t key_line = r->line, key_column = r->column;
+    json_string_t key;
+    bool ok = read_string(r, &key);
+    if (ok && key.len == 0U) ok = fail_at(r, key_line, key_column, "Unexpected empty string.");
+    size_t name_len = 0U;
+    uint8_t *name = ok ? encode_text(r, key.text, key.len, NULL, 0U, 0U, &name_len) : NULL;
+    ok = ok && name != NULL;
+    bool is_read = ok && bytes_equal(name, name_len, ".read");
+    bool is_write = ok && bytes_equal(name, name_len, ".write");
+    bool is_validate = ok && bytes_equal(name, name_len, ".validate");
+    bool is_index = ok && bytes_equal(name, name_len, ".indexOn");
+    /* A repeated rule or `.indexOn` is refused where its key starts. */
+    if (ok && ((is_read && level->read != NULL) || (is_write && level->write != NULL) ||
+               (is_validate && level->validate != NULL))) {
+      ok = fail_named(r, key_line, key_column, "Cannot have multiple '", name, name_len, "' rules.");
+    }
+    if (ok && is_index && index_on) ok = fail_at(r, key_line, key_column, "Cannot have multiple '.indexOn' keys.");
+    if (is_index) index_on = true;
+    ok = ok && read_colon(r);
+    if (ok && is_read) {
+      ok = (level->read = read_rule_value(r, FEMU_RTDB_RULES_KIND_READ)) != NULL;
+    } else if (ok && is_write) {
+      ok = (level->write = read_rule_value(r, FEMU_RTDB_RULES_KIND_WRITE)) != NULL;
+    } else if (ok && is_validate) {
+      ok = (level->validate = read_rule_value(r, FEMU_RTDB_RULES_KIND_VALIDATE)) != NULL;
+    } else if (ok && is_index) {
+      ok = read_index_on(r, level);
+    } else if (ok) {
+      femu_rtdb_rules_level_t *child = read_level(r);
+      /* The key is checked once its level is read, at its closing brace. */
+      ok = child != NULL && siblings_add(r, set, &key, child, r->line, r->column - 1U);
+    }
+    string_free(&key);
+    if (!ok) return false;
+    /* A member is followed by a comma or the closing brace. */
+    if (!skip_space(r)) return false;
+    if (!has(r)) return fail_here(r, "Unexpected EOF.");
+    if (r->chars[r->at] != ',' && r->chars[r->at] != '}') return fail_here(r, "Expected ',' or '}'.");
+  }
+}
+
+/* One level of the rules: an object. Past the depth bound the file is refused, so a deep file never exhausts the
+ * stack (the text is the reference's, provisional there). */
+static femu_rtdb_rules_level_t *read_level(reader_t *r) {
+  femu_rtdb_rules_level_t *level = (femu_rtdb_rules_level_t *)own_zeroed(r->owner, sizeof(*level));
+  if (level == NULL) {
+    fail_oom(r);
+    return NULL;
+  }
+  level->wildcard_index = SIZE_MAX;
+  siblings_t set;
+  memset(&set, 0, sizeof(set));
+  r->depth++;
+  bool ok = r->depth > FEMU_RTDB_RULES_MAX_LEVEL_DEPTH ? fail_here(r, "Parse error.") : read_level_body(r, level, &set);
+  r->depth--;
+  ok = ok && siblings_finish(r, &set, level);
+  free(set.items);
+  free(set.slots);
+  return ok ? level : NULL;
+}
+
+/* `read` (rules_file.rs:55): the whole file into its tree, every expression parsed. */
+static femu_rtdb_rules_level_t *read_file(reader_t *r) {
+  if (!skip_space(r)) return NULL;
+  if (!at_char(r, '{')) {
+    if (check_literal(r)) fail_here(r, "Expected '{'.");
+    return NULL;
+  }
+  bump(r);
+  if (!skip_space(r)) return NULL;
+  size_t key_line = r->line, key_column = r->column;
+  bool is_rules = false;
+  if (at_char(r, '"')) {
+    json_string_t key;
+    bool ok = read_string(r, &key);
+    static const uint32_t kRules[5] = {'r', 'u', 'l', 'e', 's'};
+    is_rules = ok && key.len == 5U && memcmp(key.text, kRules, sizeof(kRules)) == 0;
+    string_free(&key);
+    if (!ok) return NULL;
+  }
+  if (!is_rules) {
+    fail_at(r, key_line, key_column, "Expected 'rules' property.");
+    return NULL;
+  }
+  if (!read_colon(r)) return NULL;
+  femu_rtdb_rules_level_t *root = read_level(r);
+  if (root == NULL || !skip_space(r)) return NULL;
+  if (!has(r)) {
+    fail_here(r, "Unexpected EOF.");
+    return NULL;
+  }
+  if (r->chars[r->at] == ',') {
+    bump(r);
+    if (!skip_space(r)) return NULL;
+    if (!at_char(r, '}')) {
+      fail_here(r, "Expected '}'.");
+      return NULL;
+    }
+  } else if (r->chars[r->at] != '}') {
+    fail_here(r, "Expected '}'.");
+    return NULL;
+  }
+  bump(r);
+  if (!skip_space(r)) return NULL;
+  if (has(r)) {
+    fail_here(r, "Parse error.");
+    return NULL;
+  }
+  return root;
+}
+
+/* --- Compile and diagnostics --- */
+
+typedef struct {
+  owner_t *owner;
+  femu_rtdb_rules_name_t *wildcards; /* the `$names` in scope, outermost first */
+  size_t wildcard_count;
+  femu_rtdb_rules_error_t *first; /* the first check error in compile order */
+  bool oom;
+} compiler_t;
+
+static void compile_rule(compiler_t *c, femu_rtdb_rules_rule_t *rule) {
+  if (rule == NULL || c->oom) return;
+  femu_rtdb_rules_expr_error_t error;
+  if (femu_rtdb_rules_check(rule, c->wildcards, c->wildcard_count, &error) != FEMU_RTDB_OK) {
+    c->oom = true;
+    return;
+  }
+  if (error.message == NULL) return;
+  femu_rtdb_rules_place_t place = locate(rule, &error);
+  rule->check_error = new_error(c->owner, place.line, place.column, error.message, error.message_len);
+  free(error.message);
+  if (rule->check_error == NULL) {
+    c->oom = true;
+  } else if (c->first == NULL) {
+    c->first = rule->check_error;
+  }
+}
+
+/* Checks every rule below `level` in the reference's compile order: a level's read, write and validate, then its
+ * children by key, a wildcard's name in scope below it (rules/mod.rs:585-604). */
+static void compile_level(compiler_t *c, femu_rtdb_rules_level_t *level) {
+  compile_rule(c, level->read);
+  compile_rule(c, level->write);
+  compile_rule(c, level->validate);
+  for (size_t i = 0U; i < level->child_count && !c->oom; i++) {
+    const femu_rtdb_rules_child_t *child = &level->children[i];
+    if (child->wildcard) {
+      c->wildcards[c->wildcard_count].text = child->key;
+      c->wildcards[c->wildcard_count].len = child->key_len;
+      c->wildcard_count++;
+    }
+    compile_level(c, child->level);
+    if (child->wildcard) c->wildcard_count--;
+  }
+}
+
+typedef struct {
+  femu_rtdb_rules_error_t **items;
+  size_t count;
+  size_t cap;
+} error_list_t;
+
+/* How much of a rules tree the diagnostics have covered, against their bounds. */
+typedef struct {
+  size_t checked;
+  size_t visited;
+  size_t found;
+  bool oom;
+} diagnostic_counts_t;
+
+static bool list_push(error_list_t *list, femu_rtdb_rules_error_t *error, diagnostic_counts_t *counts) {
+  if (list->count == list->cap) {
+    size_t cap = list->cap == 0U ? 8U : list->cap * 2U;
+    femu_rtdb_rules_error_t **grown =
+        (femu_rtdb_rules_error_t **)femu_rtdb_rules_realloc(list->items, cap * sizeof(*grown));
+    if (grown == NULL) {
+      counts->oom = true;
+      return false;
+    }
+    list->items = grown;
+    list->cap = cap;
+  }
+  list->items[list->count++] = error;
+  return true;
+}
+
+static bool place_before(const femu_rtdb_rules_error_t *a, const femu_rtdb_rules_error_t *b) {
+  return a->line < b->line || (a->line == b->line && a->column < b->column);
+}
+
+/* Collects the errors of every expression below `level` into `errors`, in the official emulator's order: a level's
+ * `.read`, `.write` and `.validate`, then its named children in the order the file gives them, then its wildcard
+ * child. Answers whether a bound stopped it (rules/mod.rs:620-674). */
+static bool collect_diagnostics(const femu_rtdb_rules_level_t *level, error_list_t *errors,
+                                diagnostic_counts_t *counts) {
+  if (counts->visited == FEMU_RTDB_RULES_DIAG_MAX_NODES) return true;
+  counts->visited++;
+  const femu_rtdb_rules_rule_t *rules[3] = {level->read, level->write, level->validate};
+  for (size_t i = 0U; i < 3U; i++) {
+    if (rules[i] == NULL) continue;
+    if (counts->checked == FEMU_RTDB_RULES_DIAG_MAX_EXPRESSIONS || counts->found == FEMU_RTDB_RULES_DIAG_MAX_ERRORS) {
+      return true;
+    }
+    counts->checked++;
+    if (rules[i]->check_error != NULL) {
+      if (!list_push(errors, rules[i]->check_error, counts)) return true;
+      counts->found++;
+    }
+  }
+  /* The tree keeps its children by key; a child's errors all lie within its own text, so any of them places it among
+   * its siblings in the file. At most FEMU_RTDB_RULES_DIAG_MAX_ERRORS groups hold an error. */
+  error_list_t named[FEMU_RTDB_RULES_DIAG_MAX_ERRORS + 1U];
+  size_t named_count = 0U;
+  error_list_t wildcard = {NULL, 0U, 0U};
+  bool truncated = false;
+  for (size_t i = 0U; i < level->child_count && !counts->oom; i++) {
+    error_list_t found = {NULL, 0U, 0U};
+    truncated = collect_diagnostics(level->children[i].level, &found, counts);
+    if (level->children[i].wildcard) {
+      free(wildcard.items);
+      wildcard = found;
+    } else if (found.count != 0U && named_count < FEMU_RTDB_RULES_DIAG_MAX_ERRORS + 1U) {
+      /* Kept sorted by the place of the first error, a later group after an equal earlier one. */
+      size_t at = named_count++;
+      while (at > 0U && place_before(found.items[0], named[at - 1U].items[0])) {
+        named[at] = named[at - 1U];
+        at--;
+      }
+      named[at] = found;
+    } else {
+      free(found.items);
+    }
+    if (truncated) break;
+  }
+  for (size_t g = 0U; g < named_count; g++) {
+    for (size_t i = 0U; i < named[g].count && !counts->oom; i++) (void)list_push(errors, named[g].items[i], counts);
+    free(named[g].items);
+  }
+  for (size_t i = 0U; i < wildcard.count && !counts->oom; i++) (void)list_push(errors, wildcard.items[i], counts);
+  free(wildcard.items);
+  return truncated || counts->oom;
+}
+
+/* --- The public surface --- */
+
+typedef struct {
+  const uint8_t *text;
+  size_t len;
+  femu_rtdb_rules_t *rules;
+} load_job_t;
+
+static void set_oom(femu_rtdb_rules_t *rules) {
+  rules->status = FEMU_RTDB_ERR_OOM;
+  rules->ok = false;
+  rules->root = NULL;
+  rules->error = NULL;
+  rules->diagnostics = NULL;
+  rules->diagnostic_count = 0U;
+  rules->diagnostics_truncated = false;
+}
+
+static uint64_t sibling_seed(void) {
+  /* Unpredictable enough that a file cannot be built to collide in the sibling sets: the address space layout and
+   * the clock. The seed never changes what is accepted. */
+  uint64_t seed = (uint64_t)(uintptr_t)&seed;
+  seed ^= (uint64_t)clock() * 0x9E3779B97F4A7C15ULL;
+  seed ^= (uint64_t)time(NULL) << 20;
+  return seed;
+}
+
+static void load_on_this_stack(load_job_t *job) {
+  femu_rtdb_rules_t *rules = job->rules;
+  owner_t *owner = (owner_t *)rules->owner;
+  femu_rtdb_rules_regex_begin_load();
+  if (job->len > FEMU_RTDB_RULES_MAX_BYTES) {
+    rules->error = new_error(owner, 1U, 1U, FEMU_RTDB_RULES_TOO_LARGE_TEXT, strlen(FEMU_RTDB_RULES_TOO_LARGE_TEXT));
+    if (rules->error == NULL) set_oom(rules);
+    return;
+  }
+  uint32_t *chars = (uint32_t *)femu_rtdb_rules_alloc((job->len + 1U) * sizeof(*chars));
+  if (chars == NULL) {
+    set_oom(rules);
+    return;
+  }
+  size_t n = 0U;
+  for (size_t at = 0U; at < job->len;) chars[n++] = decode_lossy(job->text, job->len, &at);
+  reader_t reader;
+  memset(&reader, 0, sizeof(reader));
+  reader.chars = chars;
+  reader.n = n;
+  reader.line = 1U;
+  reader.column = 1U;
+  reader.owner = owner;
+  reader.seed = sibling_seed();
+  femu_rtdb_rules_level_t *root = read_file(&reader);
+  free(chars);
+  if (reader.oom || (root == NULL && reader.error == NULL)) {
+    set_oom(rules);
+    return;
+  }
+  if (root == NULL) {
+    rules->error = reader.error;
+    return;
+  }
+  rules->root = root;
+  compiler_t compiler;
+  memset(&compiler, 0, sizeof(compiler));
+  compiler.owner = owner;
+  compiler.wildcards = (femu_rtdb_rules_name_t *)femu_rtdb_rules_alloc((FEMU_RTDB_RULES_MAX_LEVEL_DEPTH + 1U) *
+                                                                        sizeof(*compiler.wildcards));
+  if (compiler.wildcards == NULL) {
+    set_oom(rules);
+    return;
+  }
+  compile_level(&compiler, root);
+  free(compiler.wildcards);
+  if (compiler.oom) {
+    set_oom(rules);
+    return;
+  }
+  if (compiler.first == NULL) {
+    rules->ok = true;
+    return;
+  }
+  rules->error = compiler.first;
+  error_list_t errors = {NULL, 0U, 0U};
+  diagnostic_counts_t counts = {0U, 0U, 0U, false};
+  bool truncated = collect_diagnostics(root, &errors, &counts);
+  if (counts.oom) {
+    free(errors.items);
+    set_oom(rules);
+    return;
+  }
+  if (errors.items != NULL && own(owner, errors.items) == NULL) {
+    set_oom(rules);
+    return;
+  }
+  rules->diagnostics = errors.items;
+  rules->diagnostic_count = errors.count;
+  rules->diagnostics_truncated = truncated;
+}
+
+static void *load_thread(void *arg) {
+  load_on_this_stack((load_job_t *)arg);
+  return NULL;
+}
+
+femu_rtdb_rules_t *femu_rtdb_rules_load(const uint8_t *text, size_t len) {
+  femu_rtdb_rules_t *rules = (femu_rtdb_rules_t *)femu_rtdb_rules_alloc(sizeof(*rules));
+  owner_t *owner = (owner_t *)femu_rtdb_rules_alloc(sizeof(*owner));
+  if (rules == NULL || owner == NULL) {
+    free(rules);
+    free(owner);
+    return NULL;
+  }
+  memset(rules, 0, sizeof(*rules));
+  memset(owner, 0, sizeof(*owner));
+  rules->owner = owner;
+  load_job_t job = {text, len, rules};
+  pthread_attr_t attr;
+  pthread_t thread;
+  bool started = false;
+  if (pthread_attr_init(&attr) == 0) {
+    if (pthread_attr_setstacksize(&attr, RULES_STACK_BYTES) == 0 &&
+        pthread_create(&thread, &attr, load_thread, &job) == 0) {
+      started = pthread_join(thread, NULL) == 0;
+    }
+    pthread_attr_destroy(&attr);
+  }
+  /* A file that could not be read on its own stack is refused, never read on the caller's. */
+  if (!started) set_oom(rules);
+  return rules;
+}
+
+void femu_rtdb_rules_free(femu_rtdb_rules_t *rules) {
+  if (rules == NULL) return;
+  owner_t *owner = (owner_t *)rules->owner;
+  for (size_t i = 0U; i < owner->count; i++) free(owner->blocks[i]);
+  free(owner->blocks);
+  free(owner);
+  free(rules);
+}
+
+static size_t detail_put(char *out, size_t at, const femu_rtdb_rules_error_t *error) {
+  char place[32];
+  int place_len = snprintf(place, sizeof(place), "%u:%u: ", (unsigned)error->line, (unsigned)error->column);
+  if (out != NULL) {
+    memcpy(out + at, place, (size_t)place_len);
+    memcpy(out + at + (size_t)place_len, error->message, error->message_len);
+    out[at + (size_t)place_len + error->message_len] = '\n';
+  }
+  return at + (size_t)place_len + error->message_len + 1U;
+}
+
+bool femu_rtdb_rules_error_detail(const femu_rtdb_rules_t *rules, char **out, size_t *out_len) {
+  static const char kTruncated[] = "Additional diagnostics were truncated.\n";
+  *out = NULL;
+  *out_len = 0U;
+  if (rules == NULL || rules->status != FEMU_RTDB_OK || rules->ok || rules->error == NULL) return false;
+  char *text = NULL;
+  size_t len = 0U;
+  /* Sized first, then written. */
+  for (int pass = 0; pass < 2; pass++) {
+    size_t at = 0U;
+    if (rules->diagnostic_count == 0U) {
+      at = detail_put(text, at, rules->error);
+    } else {
+      for (size_t i = 0U; i < rules->diagnostic_count; i++) at = detail_put(text, at, rules->diagnostics[i]);
+    }
+    if (rules->diagnostics_truncated) {
+      if (text != NULL) memcpy(text + at, kTruncated, sizeof(kTruncated) - 1U);
+      at += sizeof(kTruncated) - 1U;
+    }
+    if (pass == 0) {
+      len = at;
+      text = (char *)femu_rtdb_rules_alloc(len + 1U);
+      if (text == NULL) return false;
+    }
+  }
+  text[len] = '\0';
+  *out = text;
+  *out_len = len;
+  return true;
+}
+
+const femu_rtdb_rules_level_t *femu_rtdb_rules_descend(const femu_rtdb_rules_level_t *level, const uint8_t *key,
+                                                       size_t key_len, const femu_rtdb_rules_child_t **out_wildcard) {
+  if (out_wildcard != NULL) *out_wildcard = NULL;
+  if (level == NULL) return NULL;
+  size_t lo = 0U, hi = level->child_count;
+  femu_rtdb_rules_child_t wanted;
+  memset(&wanted, 0, sizeof(wanted));
+  wanted.key = (uint8_t *)(uintptr_t)key;
+  wanted.key_len = key_len;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    int order = compare_children(&level->children[mid], &wanted);
+    if (order < 0) {
+      lo = mid + 1U;
+    } else if (order > 0) {
+      hi = mid;
+    } else {
+      /* (A wildcard's `$name` and a key that holds a lone surrogate are never the key of a path.) */
+      if (level->children[mid].wildcard || level->children[mid].unmatchable) break;
+      return level->children[mid].level;
+    }
+  }
+  if (level->wildcard_index == SIZE_MAX) return NULL;
+  if (out_wildcard != NULL) *out_wildcard = &level->children[level->wildcard_index];
+  return level->children[level->wildcard_index].level;
+}

@@ -1,0 +1,13 @@
+# Production's index accounting on the Firestore write paths (reference index_usage.rs; native/services/femu_fs_index.c,
+# femu_fs_index_charge.h, and the callers in femu_services.c). Each row writes or deletes one prepared document (two for
+# commit_sum) through one surface; test_strict_firestore_6_index_charge_pict runs every row and checks the status, the
+# text and what the store holds afterwards. Only the strict profile refuses.
+# The seed rows are the recorded R10 refusals (each route's delete minimum, the create pair, the entry count and size,
+# the commit sum) and the all-default row.
+Profile: strict, emulator
+Surface: commit, batch_write, patch, create, rest_delete
+Charge: fits, entry_too_large, too_many_entries, create_budget, name_guard, commit_sum, delete_minimum, delete_below
+
+IF [Charge] IN {"delete_minimum", "delete_below"} THEN [Surface] IN {"commit", "batch_write", "rest_delete"};
+IF [Surface] = "rest_delete" THEN [Charge] IN {"delete_minimum", "delete_below"};
+IF [Charge] = "commit_sum" THEN [Surface] IN {"commit", "batch_write"};
