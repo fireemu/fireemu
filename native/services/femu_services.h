@@ -613,6 +613,28 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
                                              femu_map_entry_t **out_agg_entries,
                                              size_t *out_agg_count);
 
+/* --- PartitionQuery's sampler and query shape (reference adapter-grpc `partition.rs`) --- */
+
+/* Whether the sampler picks the document at `relative_path` (`collection/document/...`) as a partition point. */
+bool femu_fs_partition_is_sample(femu_slice_t relative_path);
+
+/* The cursors for `count` over `names` (document resource names, in key order): the `count` samples first in the
+ * sampler's priority order, as indexes into `names` in key order (`partition.rs` partition_cursors). Names that do
+ * not parse are skipped. */
+femu_svc_err_t femu_fs_partition_cursors(const femu_slice_t *names,
+                                         size_t name_count,
+                                         size_t count,
+                                         femu_arena_t *arena,
+                                         size_t **out_idx,
+                                         size_t *out_n);
+
+/* What the reference answers for a parsed query's shape (`partition.rs` check_query, then the order and filter check
+ * of `local.rs`): a refusal (its text), or NULL with `*out_split` saying whether the query is split at all.
+ * `production_refusals` (the strict profile) adds the refusal of a projection. */
+const char *femu_fs_partition_check_query(const femu_structured_query_t *sq,
+                                          bool production_refusals,
+                                          bool *out_split);
+
 /* --- Auth & Storage Programmatic Helpers + HTTP/1.1 & gRPC Dispatchers --- */
 
 /* Verify `Authorization: Bearer <jwt_or_owner>` header into `femu_cel_auth_t` (`*out_is_admin_bypass = true` for `"Bearer owner"`) */

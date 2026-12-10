@@ -10029,24 +10029,27 @@ static int fs_size_cmp(const void *a, const void *b) {
   return x < y ? -1 : (x > y ? 1 : 0);
 }
 
-/* The cursors for `count` over `docs` (in key order): indexes into `docs`, in key order. */
-static femu_svc_err_t fs_partition_cursors(const femu_fs_doc_t *docs,
-                                           size_t doc_count,
-                                           size_t count,
-                                           femu_arena_t *arena,
-                                           size_t **out_idx,
-                                           size_t *out_n) {
+bool femu_fs_partition_is_sample(femu_slice_t relative_path) {
+  return fs_partition_key_hash("sample", relative_path) % FS_PARTITION_SAMPLE_ONE_IN == 0U;
+}
+
+femu_svc_err_t femu_fs_partition_cursors(const femu_slice_t *names,
+                                         size_t name_count,
+                                         size_t count,
+                                         femu_arena_t *arena,
+                                         size_t **out_idx,
+                                         size_t *out_n) {
   *out_idx = NULL;
   *out_n = 0U;
-  if (doc_count == 0U || count == 0U) return FEMU_SVC_OK;
+  if (name_count == 0U || count == 0U) return FEMU_SVC_OK;
   fs_partition_sample_t *samples =
-      (fs_partition_sample_t *)femu_arena_alloc(arena, doc_count * sizeof(fs_partition_sample_t));
+      (fs_partition_sample_t *)femu_arena_alloc(arena, name_count * sizeof(fs_partition_sample_t));
   if (samples == NULL) return FEMU_SVC_ERR_OOM;
   size_t n = 0U;
-  for (size_t i = 0U; i < doc_count; i++) {
+  for (size_t i = 0U; i < name_count; i++) {
     femu_doc_path_view_t vw;
-    if (femu_firestore_parse_document_path(docs[i].name, &vw) != FEMU_PATH_OK) continue;
-    if (fs_partition_key_hash("sample", vw.relative_path) % FS_PARTITION_SAMPLE_ONE_IN != 0U) continue;
+    if (femu_firestore_parse_document_path(names[i], &vw) != FEMU_PATH_OK) continue;
+    if (!femu_fs_partition_is_sample(vw.relative_path)) continue;
     samples[n].priority = fs_partition_key_hash("priority", vw.relative_path);
     samples[n].index = i;
     n++;
@@ -10063,15 +10066,16 @@ static femu_svc_err_t fs_partition_cursors(const femu_fs_doc_t *docs,
   return FEMU_SVC_OK;
 }
 
-/* What the reference answers for a parsed query's shape (`partition.rs` check_query, then the
- * order and filter check of `local.rs`): a refusal (its text), or NULL with `*out_split` saying
- * whether the query is split at all (not a kindless group, nor one without an explicit order). */
-static const char *fs_partition_check_query(const femu_structured_query_t *sq, bool *out_split) {
+const char *femu_fs_partition_check_query(const femu_structured_query_t *sq,
+                                          bool production_refusals,
+                                          bool *out_split) {
   *out_split = false;
   if (sq->collection_id.len == 0U && sq->all_descendants) return NULL;
   if (!sq->all_descendants) return "Query must select all descendant collections.";
   if (sq->has_limit) return "Query limit is not supported.";
   if (sq->offset != 0U) return "Query offset is not supported.";
+  /* Only production refuses a projection: the emulator profile adds no rejection. */
+  if (production_refusals && sq->select_present) return "Property masks are not supported.";
   if (sq->start_at.present) return "Query start cursors are not supported.";
   if (sq->end_at.present) return "Query end cursors are not supported.";
   if (sq->order_count == 0U) return NULL;
@@ -10140,12 +10144,141 @@ static bool fs_partition_token_parse(femu_slice_t tok, uint64_t *version, uint64
   return fs_partition_token_u64(tok, &pos, ':', index) && pos == tok.len;
 }
 
+/* A PartitionQuery request, decoded from either transport. */
+typedef struct {
+  femu_slice_t parent_rel; /* Empty: the database root; anything else is an ancestor query */
+  bool has_query;
+  int64_t count;
+  femu_slice_t page_token;
+  int64_t page_size;
+  bool has_read_time;
+  femu_i128_t read_time;
+} fs_partition_req_t;
+
+/* One page of cursors: document names in key order, and the token of the next page (empty on the last). */
+typedef struct {
+  const femu_slice_t *names;
+  size_t name_count;
+  char next_token[96];
+  size_t next_token_len;
+} fs_partition_page_t;
+
+/* `local.rs` partition_query's refusals that come before the query is read, in its order: an ancestor parent, no
+ * query, a count that is not positive, a negative page size. Their texts are production's. */
+static const char *fs_partition_precheck(const fs_partition_req_t *req) {
+  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
+  if (req->parent_rel.len > 0U) return "Ancestor queries are not supported.";
+  if (!req->has_query) return "Query is required.";
+  if (req->count <= 0) return "Partition count must be greater than zero.";
+  if (req->page_size < 0) return "Page size must be nonnegative.";
+  return NULL;
+}
+
+/* The rest of `local.rs` partition_query, shared by REST and gRPC: the query's shape, the page token, the version the
+ * cuts are computed at, and the page. On a refusal with production's own text, returns INVALID_ARGUMENT (or
+ * UNIMPLEMENTED for findNearest) with `*out_refusal` set; any other failure leaves it NULL. */
+static femu_svc_err_t fs_partition_page(femu_services_t *svc,
+                                        femu_slice_t proj,
+                                        femu_slice_t db,
+                                        const fs_partition_req_t *req,
+                                        const femu_structured_query_t *sq,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        fs_partition_page_t *out,
+                                        const char **out_refusal) {
+  memset(out, 0, sizeof(*out));
+  *out_refusal = NULL;
+  if (sq->find_nearest.present) {
+    *out_refusal = "PartitionQuery does not support findNearest";
+    return FEMU_SVC_ERR_UNIMPLEMENTED;
+  }
+  bool split = false;
+  *out_refusal = femu_fs_partition_check_query(sq, svc->profile.kind == FEMU_PROFILE_STRICT, &split);
+  if (*out_refusal != NULL) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+
+  uint64_t fingerprint = fs_partition_fingerprint(svc, proj, db, sq->collection_id, (size_t)req->count,
+                                                  req->has_read_time, req->read_time);
+  bool has_token_version = false;
+  uint64_t token_version = 0U;
+  uint64_t start = 0U;
+  if (req->page_token.len > 0U) {
+    uint64_t bound = 0U;
+    if (!fs_partition_token_parse(req->page_token, &token_version, &bound, &start)) {
+      *out_refusal = "invalid page token";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    if (bound != fs_partition_token_bound(fingerprint, token_version)) {
+      *out_refusal = "Invalid page token.";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    has_token_version = true;
+  }
+  /* The version the cuts are computed at: the token's, else the read time asked for, else now. */
+  femu_i128_t version_ns;
+  const femu_cow_btree_t *rtree = svc->firestore_store;
+  if (has_token_version) {
+    version_ns.hi = 0;
+    version_ns.lo = token_version;
+    if (femu_i128_cmp(version_ns, eff_firestore_now(svc, now)) > 0) {
+      *out_refusal = "Invalid page token.";
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) return rerr;
+  } else if (req->has_read_time) {
+    version_ns = req->read_time;
+    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
+    if (rerr != FEMU_SVC_OK) return rerr;
+  } else {
+    version_ns = observe_firestore_read_ns(svc, now);
+  }
+  if (version_ns.hi != 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+
+  size_t *cuts = NULL;
+  size_t cut_count = 0U;
+  femu_slice_t *names = NULL;
+  if (split) {
+    femu_fs_doc_t *docs = NULL;
+    size_t dcnt = 0U;
+    femu_svc_err_t qerr =
+        femu_fs_run_query_ex(svc, proj, db, sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
+    if (qerr != FEMU_SVC_OK) return qerr;
+    names = (femu_slice_t *)femu_arena_alloc(arena, (dcnt > 0U ? dcnt : 1U) * sizeof(femu_slice_t));
+    if (names == NULL) return FEMU_SVC_ERR_OOM;
+    for (size_t i = 0U; i < dcnt; i++) names[i] = docs[i].name;
+    femu_svc_err_t perr = femu_fs_partition_cursors(names, dcnt, (size_t)req->count, arena, &cuts, &cut_count);
+    if (perr != FEMU_SVC_OK) return perr;
+  }
+  if (start > (uint64_t)cut_count) {
+    *out_refusal = "invalid page_token";
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  size_t page = req->page_size > 0 ? (size_t)req->page_size : (cut_count > 0U ? cut_count : 1U);
+  size_t end = (size_t)start + page;
+  // tmt:ignore[comparison-boundary,comparison-margin] a page is at least one, so end == start only on overflow; end == cut_count is clipped to itself
+  if (end > cut_count || end < (size_t)start) end = cut_count;
+  if (end > (size_t)start) {
+    femu_slice_t *page_names = (femu_slice_t *)femu_arena_alloc(arena, (end - (size_t)start) * sizeof(femu_slice_t));
+    if (page_names == NULL) return FEMU_SVC_ERR_OOM;
+    for (size_t i = (size_t)start; i < end; i++) page_names[i - (size_t)start] = names[cuts[i]];
+    out->names = page_names;
+    out->name_count = end - (size_t)start;
+  }
+  if (end < cut_count) {
+    int n = snprintf(out->next_token, sizeof(out->next_token), "%llu:%llu:%zu", (unsigned long long)version_ns.lo,
+                     (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
+    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of three numbers always writes some
+    out->next_token_len = n > 0 ? (size_t)n : 0U;
+  }
+  return FEMU_SVC_OK;
+}
+
 #define FS_PARTITION_REFUSE(msg)                                                                              \
   return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", (msg), out_status, out_reason, \
                         out_content_type, out_body)
 
-/* REST `:partitionQuery` on `parent_rel` (empty: the database root; anything else is an ancestor
- * query, which is refused). */
+/* REST `:partitionQuery` on `parent_rel` (`rest/mod.rs` partition_query: the body is read whole, then
+ * `local.rs` partition_query runs). */
 static bool rest_partition_query(femu_services_t *svc,
                                  femu_slice_t proj,
                                  femu_slice_t db,
@@ -10174,122 +10307,70 @@ static bool rest_partition_query(femu_services_t *svc,
   if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, &sq)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
+  fs_partition_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.parent_rel = parent_rel;
+  req.has_query = true;
+  req.page_token = femu_slice_from_cstr("");
+  req.read_time = femu_i128_from_sec_nanos(0, 0U);
   /* `partitionCount`: an int64, as a string or a number; absent is 0. */
-  int64_t count = 0;
   const femu_json_val_t *jcount = femu_json_object_get(&jbody, femu_slice_from_cstr("partitionCount"));
   if (jcount != NULL) {
     bool ok = false;
     if (jcount->kind == FEMU_JSON_STRING) {
-      ok = parse_i64_decimal_slice(jcount->u.str_val, &count);
+      ok = parse_i64_decimal_slice(jcount->u.str_val, &req.count);
     } else if (jcount->kind == FEMU_JSON_INT64) {
-      count = jcount->u.int64_val;
+      req.count = jcount->u.int64_val;
       ok = true;
     }
     if (!ok) FS_PARTITION_REFUSE("partitionCount must be an integer");
   }
-  femu_slice_t page_token = femu_slice_from_cstr("");
   const femu_json_val_t *jtok = femu_json_object_get(&jbody, femu_slice_from_cstr("pageToken"));
   if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
     if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-    page_token = jtok->u.str_val;
+    req.page_token = jtok->u.str_val;
   }
-  int64_t page_size = 0;
-  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &page_size)) {
+  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &req.page_size)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
-  bool has_read_time = false;
-  femu_i128_t read_time = femu_i128_from_sec_nanos(0, 0U);
   const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
   if (jrt != NULL && jrt->kind != FEMU_JSON_NULL) {
-    if (jrt->kind != FEMU_JSON_STRING || femu_parse_rfc3339(jrt->u.str_val, &read_time, NULL) != FEMU_CLOCK_OK) {
+    if (jrt->kind != FEMU_JSON_STRING ||
+        femu_parse_rfc3339(jrt->u.str_val, &req.read_time, NULL) != FEMU_CLOCK_OK) {
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
-    has_read_time = true;
+    req.has_read_time = true;
   }
 
-  /* The checks of `local.rs` partition_query, in its order. */
-  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
-  if (parent_rel.len > 0U) FS_PARTITION_REFUSE("Ancestor queries are not supported.");
-  if (count <= 0) FS_PARTITION_REFUSE("Partition count must be greater than zero.");
-  if (page_size < 0) FS_PARTITION_REFUSE("Page size must be nonnegative.");
-  if (sq.find_nearest.present) {
-    return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", "PartitionQuery does not support findNearest",
-                          out_status, out_reason, out_content_type, out_body);
-  }
-  bool split = false;
-  const char *refusal = fs_partition_check_query(&sq, &split);
+  const char *refusal = fs_partition_precheck(&req);
   if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
-
-  uint64_t fingerprint =
-      fs_partition_fingerprint(svc, proj, db, sq.collection_id, (size_t)count, has_read_time, read_time);
-  bool has_token_version = false;
-  uint64_t token_version = 0U;
-  uint64_t start = 0U;
-  if (page_token.len > 0U) {
-    uint64_t bound = 0U;
-    if (!fs_partition_token_parse(page_token, &token_version, &bound, &start)) {
-      FS_PARTITION_REFUSE("invalid page token");
-    }
-    if (bound != fs_partition_token_bound(fingerprint, token_version)) FS_PARTITION_REFUSE("Invalid page token.");
-    has_token_version = true;
+  fs_partition_page_t page;
+  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  if (refusal != NULL && err == FEMU_SVC_ERR_UNIMPLEMENTED) {
+    return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", refusal, out_status, out_reason,
+                          out_content_type, out_body);
   }
-  /* The version the cuts are computed at: the token's, else the read time asked for, else now. */
-  femu_i128_t version_ns;
-  const femu_cow_btree_t *rtree = svc->firestore_store;
-  if (has_token_version) {
-    version_ns.hi = 0;
-    version_ns.lo = token_version;
-    if (femu_i128_cmp(version_ns, eff_firestore_now(svc, now)) > 0) FS_PARTITION_REFUSE("Invalid page token.");
-    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
-    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
-  } else if (has_read_time) {
-    version_ns = read_time;
-    femu_svc_err_t rerr = resolve_read_time_tree(svc, version_ns, now, &rtree);
-    if (rerr != FEMU_SVC_OK) FS_LIST_FAIL(rerr);
-  } else {
-    version_ns = observe_firestore_read_ns(svc, now);
-  }
-  if (version_ns.hi != 0) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-
-  size_t *cuts = NULL;
-  size_t cut_count = 0U;
-  femu_fs_doc_t *docs = NULL;
-  if (split) {
-    size_t dcnt = 0U;
-    femu_svc_err_t qerr =
-        femu_fs_run_query_ex(svc, proj, db, &sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
-    if (qerr != FEMU_SVC_OK) FS_LIST_FAIL(qerr);
-    femu_svc_err_t perr = fs_partition_cursors(docs, dcnt, (size_t)count, arena, &cuts, &cut_count);
-    if (perr != FEMU_SVC_OK) FS_LIST_FAIL(perr);
-  }
-  if (start > (uint64_t)cut_count) FS_PARTITION_REFUSE("invalid page_token");
-  size_t page = page_size > 0 ? (size_t)page_size : (cut_count > 0U ? cut_count : 1U);
-  size_t end = (size_t)start + page;
-  // tmt:ignore[comparison-boundary,comparison-margin] a page is at least one, so end == start only on overflow; end == cut_count is clipped to itself
-  if (end > cut_count || end < (size_t)start) end = cut_count;
+  if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
+  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
 
   /* proto3 JSON: an empty list and a false `before` are left out. */
   svc_buf_t rb;
   sbuf_init(&rb, arena, 128U);
   (void)sbuf_put_byte(&rb, '{');
-  if (end > (size_t)start) {
+  if (page.name_count > 0U) {
     (void)sbuf_puts(&rb, "\"partitions\":[");
-    for (size_t i = (size_t)start; i < end; i++) {
-      if (i > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+    for (size_t i = 0U; i < page.name_count; i++) {
+      if (i > 0U) (void)sbuf_put_byte(&rb, ',');
       (void)sbuf_puts(&rb, "{\"values\":[{\"referenceValue\":");
-      (void)sbuf_put_json_str(&rb, docs[cuts[i]].name);
+      (void)sbuf_put_json_str(&rb, page.names[i]);
       (void)sbuf_puts(&rb, "}]}");
     }
     (void)sbuf_put_byte(&rb, ']');
   }
-  if (end < cut_count) {
-    char next[96];
-    int n = snprintf(next, sizeof(next), "%llu:%llu:%zu", (unsigned long long)version_ns.lo,
-                     (unsigned long long)fs_partition_token_bound(fingerprint, version_ns.lo), end);
-    if (end > (size_t)start) (void)sbuf_put_byte(&rb, ',');
+  if (page.next_token_len > 0U) {
+    if (page.name_count > 0U) (void)sbuf_put_byte(&rb, ',');
     (void)sbuf_puts(&rb, "\"nextPageToken\":");
-    // tmt:ignore[comparison-boundary,integer-threshold] snprintf of three numbers always writes some
-    (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)next, n > 0 ? (size_t)n : 0U));
+    (void)sbuf_put_json_str(&rb, femu_slice_from_bytes((const uint8_t *)page.next_token, page.next_token_len));
   }
   (void)sbuf_put_byte(&rb, '}');
   if (!sbuf_finish_arena(&rb, out_body)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
@@ -14687,6 +14768,109 @@ static void grpc_list_collection_ids(femu_services_t *svc,
   grpc_reply(&msg, arena, out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len);
 }
 
+/* `PartitionQuery` (`1: parent, 2: structured_query, 3: partition_count, 4: page_token, 5: page_size,
+ * 6: read_time`): the request is decoded, then only the owner may call it while a ruleset is loaded (`service.rs`
+ * partition_query), then `local.rs` partition_query runs as for REST (`fs_partition_precheck`, the query, then
+ * `fs_partition_page`). */
+static void grpc_partition_query(femu_services_t *svc,
+                                 femu_slice_t pb_req,
+                                 bool admin_bypass,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 uint32_t *out_grpc_status,
+                                 const char **out_grpc_msg,
+                                 uint8_t **out_framed_heap,
+                                 size_t *out_framed_len) {
+  femu_slice_t parent = femu_slice_from_cstr("");
+  femu_slice_t sq_pb = femu_slice_from_cstr("");
+  fs_partition_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.page_token = femu_slice_from_cstr("");
+  req.read_time = femu_i128_from_sec_nanos(0, 0U);
+  uint32_t pos = 0U;
+  while (pos < pb_req.len) {
+    grpc_pb_field_t f;
+    bool ok = grpc_pb_next_field(pb_req, &pos, &f);
+    if (ok && f.number >= 1U && f.number <= 6U) {
+      ok = f.wire_type == (f.number == 3U || f.number == 5U ? 0U : 2U);
+      if (ok && f.number == 1U) parent = f.bytes;
+      if (ok && f.number == 2U) {
+        req.has_query = true;
+        sq_pb = f.bytes;
+      }
+      if (ok && f.number == 3U) req.count = (int64_t)f.varint;
+      if (ok && f.number == 4U) req.page_token = f.bytes;
+      if (ok && f.number == 5U) req.page_size = grpc_pb_int32(f.varint);
+      if (ok && f.number == 6U) {
+        femu_timestamp_t ts = {0};
+        ok = pb_parse_timestamp_msg(f.bytes, &ts);
+        req.has_read_time = ok;
+        req.read_time = femu_i128_from_sec_nanos(ts.seconds, ts.nanos);
+      }
+    }
+    if (!ok) {
+      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+      *out_grpc_msg = "Malformed PartitionQueryRequest";
+      return;
+    }
+  }
+  if (fs_owner_only_refuses(svc, admin_bypass)) {
+    grpc_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_status, out_grpc_msg);
+    return;
+  }
+  femu_slice_t proj, db;
+  if (!parse_parent_resource_name(parent, &proj, &db, &req.parent_rel)) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = "Invalid parent";
+    return;
+  }
+  const char *refusal = fs_partition_precheck(&req);
+  if (refusal != NULL) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = refusal;
+    return;
+  }
+  femu_structured_query_t sq;
+  s_fs_decode_detail = NULL;
+  if (!pb_parse_structured_query_msg(sq_pb, req.parent_rel, arena, &sq)) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT && s_fs_decode_detail != NULL
+                        ? s_fs_decode_detail
+                        : "Invalid PartitionQueryRequest";
+    return;
+  }
+  fs_partition_page_t page;
+  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  if (refusal != NULL) {
+    *out_grpc_status = err == FEMU_SVC_ERR_UNIMPLEMENTED ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = refusal;
+    return;
+  }
+  if (err != FEMU_SVC_OK) {
+    grpc_fail(svc, err, out_grpc_status, out_grpc_msg);
+    return;
+  }
+
+  /* `PartitionQueryResponse { 1: repeated Cursor partitions, 2: next_page_token }`, each cursor
+   * `{ 1: values [{ 5: reference_value }] }` with `before` false (left out). */
+  svc_buf_t msg;
+  sbuf_init(&msg, arena, 128U);
+  for (size_t i = 0U; i < page.name_count; i++) {
+    svc_buf_t value, cursor;
+    sbuf_init(&value, arena, page.names[i].len + 8U);
+    (void)sbuf_put_tag_len(&value, 5U, page.names[i].len);
+    (void)sbuf_put(&value, page.names[i].ptr, page.names[i].len);
+    sbuf_init(&cursor, arena, page.names[i].len + 16U);
+    fs_pb_put_msg(&cursor, 1U, &value);
+    fs_pb_put_msg(&msg, 1U, &cursor);
+  }
+  if (page.next_token_len > 0U) {
+    (void)sbuf_put_tag_len(&msg, 2U, page.next_token_len);
+    (void)sbuf_put(&msg, (const uint8_t *)page.next_token, page.next_token_len);
+  }
+  grpc_reply(&msg, arena, out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len);
+}
+
 /* `ListDocuments` (`1: parent, 2: collection_id, 3: page_size, 4: page_token, 6: order_by,
  * 7: mask, 8: transaction, 10: read_time, 12: show_missing`): a `list` query the rules judge. */
 static void grpc_list_documents(femu_services_t *svc,
@@ -16243,6 +16427,11 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ListCollectionIds"))) {
     grpc_list_collection_ids(svc, pb_req, admin_bypass, now, arena, out_grpc_status, out_grpc_msg, out_framed_heap,
                              out_framed_len);
+    return true;
+  }
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("PartitionQuery"))) {
+    grpc_partition_query(svc, pb_req, admin_bypass, now, arena, out_grpc_status, out_grpc_msg, out_framed_heap,
+                         out_framed_len);
     return true;
   }
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ListDocuments"))) {
