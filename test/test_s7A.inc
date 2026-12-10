@@ -40,6 +40,7 @@
   X(test_s7a_boundary_bytes_multipart_is_refused) \
   X(test_s7a_media_answer_has_bytes_and_cors)   \
   X(test_s7a_copy_into_another_session)         \
+  X(test_s7a_copy_counts_only_the_request_headers) \
   X(test_s7a_rewrite_source_precondition)       \
   X(test_s7a_strict_null_request_metadata)
 
@@ -1560,6 +1561,32 @@ static FEMU_TEST_NOINLINE void test_s7a_copy_into_another_session(void) {
     }
     s2_close(&s);
   }
+}
+
+/* The owner credential of a cross-project copy is judged on the request's headers only: an entry past `header_count`
+   (left over in the parser's array) is not a second `Authorization`. */
+static FEMU_TEST_NOINLINE void test_s7a_copy_counts_only_the_request_headers(void) {
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  s.e.svc.storage_bucket_project = s7a_bucket_project;
+  S7A_STATUS(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=src.txt&uploadType=media",
+                    S5_HDRS({"content-type", "text/plain"}), "hello"), 200U);
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("POST");
+  req.path_raw = femu_slice_from_cstr(S7A_B "/o/src.txt/copyTo/b/demo-b.appspot.com/o/owner.txt");
+  req.query_raw = femu_slice_from_cstr("");
+  req.body = femu_slice_from_cstr("");
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Host"), femu_slice_from_cstr("127.0.0.1:9199")};
+  req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  req.headers[2] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+  req.header_count = 2U;
+  const char *reason = NULL;
+  memset(&g_s2, 0, sizeof(g_s2));
+  CHECK(femu_storage_serve_http1(&s.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(S2_START, 0U),
+                                 &s.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, 40U, &g_s2.n, &g_s2.body));
+  S7A_STATUS(g_s2.status, 200U);
+  s2_close(&s);
 }
 
 #define S7A_OWNED_RULES                                                                                          \
