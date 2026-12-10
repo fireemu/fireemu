@@ -32,7 +32,8 @@
   X(test_strict_auth_5_query_edges) \
   X(test_strict_auth_5_default_idp_configs) \
   X(test_strict_auth_5_link_edges) \
-  X(test_strict_auth_5_second_factor_edges)
+  X(test_strict_auth_5_second_factor_edges) \
+  X(test_strict_auth_5_default_idp_edges)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2380,5 +2381,68 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_second_factor_edges(void) {
   uint16_t st = sa5_v2(&e, kSa5MfaSignInFinalize,
                        "{\"mfaPendingCredential\":\"not-a-credential\",\"phoneVerificationInfo\":{\"sessionInfo\":\"s\",\"code\":\"123456\"}}");
   CHECK(st == 400U && !sac_has(&e, kSa5SmsOff));
+  sac_close(&e);
+}
+
+static bool sa5_didp_create(sac_env_t *e, const char *id) {
+  return sac_owner(e, "POST", sa5_didp_path(e, NULL, NULL), sa5_fmt(e, "idpId=%s", id), "{}") == 200U;
+}
+
+/* The edges of the default IdP collection its mutation left open: the ID's characters at each range's ends; an
+   `appleSignInConfig` of 4096 bytes as written and one of 4097; the list in creation order whatever the IDs' order,
+   past the first growth of the scan, its page ends and a token naming the last; a mask with a trailing comma and
+   one a character short of `appleSignInConfig`; 1000 configurations and a refused 1001st. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  static const char *const kValid[] = {"A", "Z", "a", "z", "0", "9", "Az09._-"};
+  for (size_t i = 0U; i < sizeof(kValid) / sizeof(kValid[0]); i++) CHECK(sa5_didp_create(&e, kValid[i]));
+  static const char *const kInvalid[] = {"a%40b", "a%5Bb", "a%60b", "a%7Bb", "a%2Fb", "a:b", "ab%21", "%40"};
+  for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) {
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), sa5_fmt(&e, "idpId=%s", kInvalid[i]), "{}"), 400U,
+                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+  }
+  /* The list: creation order, not the IDs' order. */
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=3", "") == 200U &&
+        sac_body_is(&e, "{\"defaultSupportedIdpConfigs\":[{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/A\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/Z\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/a\"}],\"nextPageToken\":\"a\"}"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=0&pageSize=2", "") == 200U &&
+        sac_body_is(&e, "{\"defaultSupportedIdpConfigs\":[{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/9\"},"
+                        "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/Az09._-\"}]}"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageToken=Az09._-", "") == 200U && sac_body_is(&e, "{}"));
+  /* Past sixteen, still in creation order. */
+  for (int i = 30; i > 10; i--) CHECK(sa5_didp_create(&e, sa5_fmt(&e, "g%02d", i)));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=1000", "") == 200U);
+  const char *body = sa2_cstr(&e.arena, e.c.body);
+  const char *at = strstr(body, "/Az09._-\"");
+  for (int i = 30; i > 10 && at != NULL; i--) at = strstr(at, sa5_fmt(&e, "/g%02d\"", i));
+  CHECK(at != NULL && strstr(body, "nextPageToken") == NULL);
+  /* `appleSignInConfig` as written: 4096 bytes taken, 4097 not. */
+  char *filler = (char *)femu_arena_alloc(&e.arena, 4097U);
+  CHECK(filler != NULL);
+  memset(filler, 'x', 4096U);
+  filler[4088] = '\0';
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "A"), "updateMask=appleSignInConfig", sa5_fmt(&e, "{\"appleSignInConfig\":{\"k\":\"%s\"}}", filler)) == 200U &&
+        sac_has(&e, "\"appleSignInConfig\":{\"k\":\"xxx"));
+  filler[4088] = 'x';
+  filler[4089] = '\0';
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfig",
+                                     sa5_fmt(&e, "{\"appleSignInConfig\":{\"k\":\"%s\"}}", filler)), 400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "Z"), "", "") == 200U && !sac_has(&e, "appleSignInConfig"));
+  /* Masks. */
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=enabled,clientId,", "{\"enabled\":true,\"clientId\":\"c\"}") == 200U &&
+        sac_has(&e, "\"enabled\":true,\"clientId\":\"c\""));
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfi", "{}"), 400U, "INVALID_ARGUMENT",
+                       "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "Z"), "updateMask=appleSignInConfig", "{\"appleSignInConfig\":{}}") == 200U &&
+        sac_has(&e, "\"appleSignInConfig\":{}"));
+  /* 1000 in the scope; the 1001st is refused and not made. */
+  for (int i = 27; i < 1000; i++) CHECK(sa5_didp_create(&e, sa5_fmt(&e, "n%04d", i)));
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=last", "{}"), 400U,
+                       "QUOTA_EXCEEDED : too many provider configurations", "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "last"), "", "") == 404U);
+  CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "n0999"), "", "") == 200U);
+  CHECK(sa5_didp_create(&e, "last"));
   sac_close(&e);
 }
