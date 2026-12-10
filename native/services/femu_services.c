@@ -554,8 +554,8 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
     femu_btree_destroy(&auth_next);
     return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
   }
-  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_AUTH, &svc->auth_store, &auth_next) ||
-      !femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
+  /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */
+  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
     femu_btree_destroy(&auth_next);
     femu_btree_destroy(&storage_next);
     return FEMU_STORE_ERR_OOM;
@@ -615,8 +615,8 @@ bool femu_services_reset_all(femu_services_t *svc) {
   if (!femu_auth_tenant_stage_replacement(svc, NULL, &auth_next)) return false;
   /* The named sessions of the control API keep what they own (`Scope::AllExcept`), staged with the rest. */
   femu_btree_init(&storage_next);
-  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_AUTH, &svc->auth_store, &auth_next) ||
-      !femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
+  /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */
+  if (!femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next)) {
     femu_btree_destroy(&auth_next);
     femu_btree_destroy(&storage_next);
     return false;

@@ -12,7 +12,7 @@ struct femu_session_snap {
   char name[FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U];
   size_t name_len;
   char clock[64];
-  femu_cow_btree_t trees[3]; /* views of the Auth, Cloud Storage and Firestore trees when it was captured */
+  femu_cow_btree_t trees[3]; /* views of the session's Auth store and of the Cloud Storage and Firestore trees */
   uint64_t bytes;
 };
 
@@ -166,7 +166,7 @@ static bool sel_project_key(const scope_sel_t *sel, femu_slice_t key, const char
 }
 
 static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
-  if (sel->tree == FEMU_SESSION_TREE_AUTH) return sel_project_key(sel, key, "pj/", 3U); /* femu_auth_project.c */
+  if (sel->tree == FEMU_SESSION_TREE_AUTH) return true; /* the session's own store (`femu_sessions_auth_store`) */
   if (sel->tree == FEMU_SESSION_TREE_FIRESTORE) return sel_project_key(sel, key, "projects/", 9U);
   /* Cloud Storage: `<family>/<bucket>[/...]`, the bucket's project (`project_of_bucket`). */
   size_t slash = 0U;
@@ -210,8 +210,8 @@ static bool scope_keys_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   return true;
 }
 
-/* The keys of `tree` the selection holds (into the arena). The Auth and Firestore selections of one project scan its
- * range only. */
+/* The keys of `tree` the selection holds (into the arena). The Firestore selection of one project scans its range
+ * only. */
 static bool scope_collect(const femu_cow_btree_t *tree, const scope_sel_t *sel, femu_arena_t *arena, scope_keys_t *out) {
   memset(out, 0, sizeof(*out));
   out->sel = sel;
@@ -219,7 +219,7 @@ static bool scope_collect(const femu_cow_btree_t *tree, const scope_sel_t *sel, 
   if (tree == NULL) return true;
   femu_range_bound_t from = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
   femu_range_bound_t to = from;
-  const char *family = sel->tree == FEMU_SESSION_TREE_AUTH ? "pj/" : sel->tree == FEMU_SESSION_TREE_FIRESTORE ? "projects/" : NULL;
+  const char *family = sel->tree == FEMU_SESSION_TREE_FIRESTORE ? "projects/" : NULL;
   uint8_t lo[16U + FEMU_SESSION_ID_MAX], hi[16U + FEMU_SESSION_ID_MAX];
   if (family != NULL && sel->project.len > 0U && sel->project.len <= FEMU_SESSION_ID_MAX) {
     size_t f = strlen(family);
@@ -254,29 +254,73 @@ static bool scope_replace(const femu_cow_btree_t *from, femu_cow_btree_t *into, 
   return true;
 }
 
-static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_tree_t t) {
-  return t == FEMU_SESSION_TREE_AUTH ? &svc->auth_store : t == FEMU_SESSION_TREE_STORAGE ? &svc->storage_store : svc->firestore_store;
+/* The tree that holds the session's part: its own Auth store, the daemon's Cloud Storage and Firestore trees. */
+static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t project, femu_session_tree_t t) {
+  if (t == FEMU_SESSION_TREE_AUTH) return femu_sessions_auth_store(reg, project);
+  return t == FEMU_SESSION_TREE_STORAGE ? &svc->storage_store : svc->firestore_store;
 }
 
-/* Makes the session's part of the three live trees what it is in `views` (`NULL`: nothing), all or none. */
-static bool scope_put_back(femu_services_t *svc, const femu_session_registry_t *reg, femu_slice_t project, const femu_cow_btree_t *views) {
+/* Whether a session reset keeps the Auth key `key`: the project's configuration (`cfg/...`, `femu_auth_config.c`)
+ * and its OIDC and default IdP providers (`femu_auth_providers.c`, `femu_auth_default_idps.c`), as store.rs `clear`
+ * keeps the config. The multi-factor configuration goes back to the declared seed when the profile declares one
+ * (`restore_mfa_seed`; an absent `cfg/mfa` reads as the seed). Accounts, tokens, codes and tenants go. */
+static bool scope_reset_keeps(const femu_services_t *svc, femu_slice_t key) {
+  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/"};
+  static const char *const kKeys[] = {"oidcseq", "didpseq"};
+  if (femu_slice_eq(key, femu_slice_from_cstr("cfg/mfa"))) {
+    return femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
+  }
+  for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
+    if (starts_with(key, kPrefixes[i], strlen(kPrefixes[i]))) return true;
+  }
+  for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
+    if (femu_slice_eq(key, femu_slice_from_cstr(kKeys[i]))) return true;
+  }
+  return false;
+}
+
+/* `staged` (a fork of the session's Auth store) with what a reset drops removed. */
+static bool scope_reset_auth(const femu_services_t *svc, femu_cow_btree_t *staged, femu_arena_t *arena) {
+  scope_sel_t all = {FEMU_SESSION_TREE_AUTH, NULL, femu_slice_from_bytes(NULL, 0U)};
+  scope_keys_t keys;
+  if (!scope_collect(staged, &all, arena, &keys)) return false;
+  for (size_t i = 0U; i < keys.count; i++) {
+    if (!scope_reset_keeps(svc, keys.keys[i]) && femu_btree_remove(staged, keys.keys[i], NULL) != FEMU_STORE_OK) return false;
+  }
+  return true;
+}
+
+typedef enum { SCOPE_RESET, SCOPE_RESTORE, SCOPE_REMOVE } scope_change_t;
+
+/* Makes the session's part of the three trees what `change` says, all or none: emptied but for the Auth
+ * configuration (`SCOPE_RESET`), what it is in `views` (`SCOPE_RESTORE`), or emptied (`SCOPE_REMOVE`, whose Auth
+ * store goes with the session's row). */
+static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t project, scope_change_t change,
+                           const femu_cow_btree_t *views) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   femu_cow_btree_t staged[3];
   bool forked[3] = {false, false, false};
   bool ok = true;
   for (size_t t = 0U; t < 3U; t++) {
-    femu_cow_btree_t *live = scope_live(svc, (femu_session_tree_t)t);
+    femu_cow_btree_t *live = scope_live(svc, reg, project, (femu_session_tree_t)t);
     if (live == NULL) continue;
+    if (t == FEMU_SESSION_TREE_AUTH) {
+      if (change == SCOPE_REMOVE) continue;
+      femu_btree_fork_view(change == SCOPE_RESTORE ? &views[t] : live, &staged[t]);
+      forked[t] = true;
+      ok = ok && (change == SCOPE_RESTORE || scope_reset_auth(svc, &staged[t], &arena));
+      continue;
+    }
     femu_btree_fork_view(live, &staged[t]);
     forked[t] = true;
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
-    ok = ok && scope_replace(views != NULL ? &views[t] : NULL, &staged[t], &sel, &arena);
+    ok = ok && scope_replace(change == SCOPE_RESTORE ? &views[t] : NULL, &staged[t], &sel, &arena);
   }
   for (size_t t = 0U; t < 3U; t++) {
     if (!forked[t]) continue;
     if (ok) {
-      femu_btree_adopt_fork(scope_live(svc, (femu_session_tree_t)t), &staged[t]);
+      femu_btree_adopt_fork(scope_live(svc, reg, project, (femu_session_tree_t)t), &staged[t]);
     } else {
       femu_btree_destroy(&staged[t]);
     }
@@ -302,7 +346,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
-  if (!scope_put_back(svc, reg, project, NULL)) return 500U;
+  if (!scope_put_back(svc, reg, project, SCOPE_RESET, NULL)) return 500U;
   (void)femu_sessions_advance(reg, session);
   return 200U;
 }
@@ -363,7 +407,7 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
   }
   bool ok = true;
   for (size_t t = 0U; t < 3U; t++) {
-    const femu_cow_btree_t *live = scope_live(svc, (femu_session_tree_t)t);
+    const femu_cow_btree_t *live = scope_live(svc, reg, project, (femu_session_tree_t)t);
     if (live == NULL) {
       femu_btree_init(&snap->trees[t]);
       continue;
@@ -402,7 +446,7 @@ uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_
   size_t at = snap_find(snaps, name, &found);
   if (!found) return 404U;
   const femu_session_snap_t *snap = snaps->items[at];
-  if (!scope_put_back(svc, reg, project, snap->trees)) return 500U;
+  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) return 500U;
   (void)femu_sessions_advance(reg, session);
   if (out_clock != NULL) *out_clock = snap->clock;
   return 200U;
@@ -428,7 +472,7 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
-  if (!scope_put_back(svc, reg, project, NULL)) return 500U;
+  if (!scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) return 500U;
   return femu_sessions_remove(reg, session);
 }
 
@@ -440,7 +484,8 @@ const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_
 
 bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *next) {
   const femu_session_registry_t *reg = scope_registry(svc);
-  if (reg == NULL || femu_sessions_count(reg) < 2U || live == NULL) return true;
+  /* The named sessions' Auth stores are their rows', not in the daemon's tree: nothing to carry. */
+  if (reg == NULL || femu_sessions_count(reg) < 2U || live == NULL || kind == FEMU_SESSION_TREE_AUTH) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   scope_sel_t sel = {kind, reg, femu_slice_from_bytes(NULL, 0U)};

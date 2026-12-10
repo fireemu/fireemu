@@ -76,6 +76,10 @@ const char *femu_sessions_project_at(const femu_session_registry_t *reg, size_t 
 bool femu_sessions_named_serial(const femu_session_registry_t *reg, femu_slice_t project, uint64_t *out_serial);
 /* Draws the next daemon-wide serial for the named session `name`; `false`: no such named session. */
 bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name);
+/* The Auth store of the named session (not the default one) serving `project` (`NULL`: none serves it), keys as the
+ * daemon's own store has them. Owned by the session's row and released with it: a caller holds it for one call only
+ * (a registration or removal moves the rows), and takes a `femu_btree_fork_view` of it to keep it longer. */
+femu_cow_btree_t *femu_sessions_auth_store(femu_session_registry_t *reg, femu_slice_t project);
 /* The snapshots of the named session `name` (`NULL`: no such named session). Released with the session. */
 femu_session_snapshots_t *femu_sessions_snapshots(femu_session_registry_t *reg, femu_slice_t name);
 /* The project of session `name` (`NULL`: no such session). */

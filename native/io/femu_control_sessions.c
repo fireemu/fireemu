@@ -23,6 +23,9 @@ typedef struct {
    * session is registered and at each reset and restore (`femu_session_scope.h`). */
   uint64_t serial;
   femu_session_snapshots_t snapshots;
+  /* The Auth store of a named session (empty for the default one, whose store is the daemon's): a request for the
+   * project and a verification of its tokens work on a fork view of it (`femu_auth_project.c`). */
+  femu_cow_btree_t auth;
 } session_t;
 
 struct femu_session_registry {
@@ -49,6 +52,7 @@ static void session_release(session_t *s) {
   free_strings(s->buckets, s->bucket_count);
   free_strings(s->api_keys, s->api_key_count);
   femu_session_snapshots_clear(&s->snapshots);
+  femu_btree_destroy(&s->auth); /* a fork view a verification still holds keeps its nodes */
   memset(s, 0, sizeof(*s));
 }
 
@@ -61,6 +65,7 @@ femu_session_registry_t *femu_sessions_create(const char *default_project, bool 
   reg->require_demo_prefix = require_demo_prefix;
   memcpy(reg->rows[0].name, k_default_session, sizeof(k_default_session));
   memcpy(reg->rows[0].project, reg->default_project, n + 1U);
+  femu_btree_init(&reg->rows[0].auth);
   reg->count = 1U;
   return reg;
 }
@@ -121,6 +126,12 @@ bool femu_sessions_advance(femu_session_registry_t *reg, femu_slice_t name) {
   if (s == NULL) return false;
   s->serial = ++reg->last_serial;
   return true;
+}
+
+femu_cow_btree_t *femu_sessions_auth_store(femu_session_registry_t *reg, femu_slice_t project) {
+  if (femu_slice_eq(project, femu_slice_from_cstr(reg->default_project))) return NULL;
+  session_t *s = (session_t *)(uintptr_t)find_project(reg, project);
+  return s != NULL ? &s->auth : NULL;
 }
 
 femu_session_snapshots_t *femu_sessions_snapshots(femu_session_registry_t *reg, femu_slice_t name) {
@@ -342,6 +353,7 @@ uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_requ
   memset(&row, 0, sizeof(row));
   memcpy(row.name, name.ptr, name.len);
   memcpy(row.project, project.ptr, project.len);
+  femu_btree_init(&row.auth);
   if (!copy_sorted_set(request->buckets, request->bucket_count, &row.buckets, &row.bucket_count) ||
       !copy_sorted_set(request->api_keys, request->api_key_count, &row.api_keys, &row.api_key_count)) {
     session_release(&row);

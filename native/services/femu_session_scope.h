@@ -71,8 +71,10 @@ typedef struct {
 } femu_session_store_scope_t;
 
 /* Installs the Auth store of `project` in `svc->auth_store` when it is a registered session other than the daemon's
- * (`scope->active`); otherwise leaves the daemon's. Only for reading: `femu_session_store_leave` discards whatever
- * was written. `false` when out of memory (nothing installed). */
+ * (`scope->active`); otherwise leaves the daemon's. The store is a fork view of the one the session's row owns: it
+ * copies nothing of the session, so a verification costs the same whatever the session holds, and the nodes it reads
+ * stay alive until `femu_session_store_leave` even when the session is reset, restored or removed meanwhile. Only for
+ * reading: `femu_session_store_leave` discards whatever was written. `false` when out of memory (nothing installed). */
 bool femu_session_store_enter(femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_session_store_scope_t *scope);
 void femu_session_store_leave(femu_services_t *svc, femu_session_store_scope_t *scope);
 
@@ -83,7 +85,9 @@ bool femu_session_is_named(const femu_services_t *svc, femu_slice_t project);
  * Each answers an HTTP status: 200, 404 (no such session or snapshot), 400 (a name that is no snapshot name, or the
  * daemon's session, whose routes are the server's), 429 (the budget), 500 (out of memory: nothing changed). */
 
-/* `POST /v1/sessions/{s}/reset`: wipes what the session owns and moves its epoch on. Its snapshots stay. */
+/* `POST /v1/sessions/{s}/reset`: wipes the session's data and moves its epoch on. Its Auth configuration stays
+ * (store.rs `clear` 2222-2248 keeps it; `apply_project_reset` 7621-7690 puts the declared multi-factor seed back and
+ * drops the tenants), and so do its snapshots. */
 uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session);
 
 /* `POST /v1/sessions/{s}/snapshots`: captures the session's state as `name`, replacing one of that name.
