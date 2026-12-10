@@ -450,6 +450,11 @@ bool auth_project_enter(femu_services_t *svc,
                         femu_arena_t *arena,
                         auth_project_scope_t *scope);
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
+/* A fork view of the store the named session serving `project` owns (`femu_sessions_auth_store`), with the daemon's
+ * configuration added when the store is still empty, in `*out`: it allocates no node unless it adds that
+ * configuration, so its cost does not grow with the session. `false` when no named session serves `project` or out
+ * of memory (`*out` is then empty). The caller destroys or adopts `*out`. */
+bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out);
 /* Whether a registered session declared API key `key`. */
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
@@ -463,28 +468,15 @@ bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *t
 bool femu_auth_tenant_keep_history(femu_services_t *svc, femu_cow_btree_t *before);
 /* The store that replaces the project's at a reset (`checkpoint` NULL) or a restore, with that history in it, built
  * before anything is replaced; `false` leaves the service as it was. Published with `femu_btree_adopt_fork`. */
-/* Strict: retires the key the session signs its tokens with (a reset or a restore); the next request draws another. */
-void femu_auth_retire_session_key(femu_services_t *svc);
 bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next);
-/* The session epoch of the running scope (the project, or the tenant the request is in) as an ID token names it in
- * `firebase.fireemu_session_epoch`: 64 hex digits and a NUL. A reset and a restore start another epoch. */
-void auth_session_epoch_text(const femu_services_t *svc, char out[65]);
-/* How many times the project's accounts were wiped (`DELETE /emulator/v1/projects/{p}/accounts`) since the store was
- * last replaced, as the project store records it under FEMU_AUTH_WIPE_COUNT_KEY: each wipe is another epoch of the
- * project (store.rs `clear`: `lifecycle_epoch = epoch.next()`). Zero when none is recorded. */
-#define FEMU_AUTH_WIPE_COUNT_KEY "epoch/wipes"
-uint64_t auth_project_wipe_count(const femu_cow_btree_t *project_store);
-/* Whether an ID token's claims name the running scope's epoch (jwt.rs `validate_token_claims`, WrongSessionEpoch).
- * A token without the claim is refused under strict and taken as a foreign unsigned token by the emulator profile. */
-bool auth_session_epoch_holds(const femu_services_t *svc, const femu_json_val_t *claims);
 /* The refresh token without its tenant prefix: `true` with `*out` the inner token when the prefix names the running
  * tenant, or when there is neither prefix nor tenant; `false` otherwise. */
 bool auth_tenant_strip_refresh_prefix(femu_slice_t token, femu_arena_t *arena, femu_slice_t *out);
 
 /* Whether an ID token's `firebase.tenant` claim may stand for Firestore and Storage Rules (jwt.rs
  * `validate_token_claims` with `TenantRule::Store`, `verify_firestore_rules_token_of_removed_tenant`): no claim or an
- * empty one, or a tenant of this project that exists or was deleted in this run. A tenant never made, or a claim
- * that is not a string, is refused. */
+ * empty one, or a tenant of this project that exists or left in this run (deleted, or taken away by a reset or a
+ * restore). A tenant never made, or a claim that is not a string, is refused. */
 bool femu_auth_token_tenant_admitted(const femu_services_t *svc, const femu_json_val_t *claims, femu_arena_t *arena);
 
 /* A tenant's stored document written by a create (`current` NULL) or an update: `true` when the request was answered

@@ -18,10 +18,21 @@ TLA_ID=$({ cat "$tla_bin"; if [ -f "$tla_jar" ]; then cat "$tla_jar"; fi; } | fe
 TLC_WORKERS_LIGHT=${FEMU_TLC_WORKERS:-2}
 TLC_WORKERS_HEAVY=${FEMU_TLC_WORKERS_HEAVY:-auto}
 
+# TLCは標準モジュール（Naturals.tlaなど）をJavaの一時ディレクトリへ書き出して読む。モデルを並列に走らせると、
+# 別の実行が書き直している途中のファイルを読み、"Module-Table lookup failure"で落ちることがあった
+# （2026-12-10に2回、TokenEpochAgreementなど）。実行ごとに別の一時ディレクトリを使う。macOSのJavaはTMPDIRを
+# 見ないので、java.io.tmpdirで渡す。
+tlc() {
+  tmp="$FEMU_SCRATCH/jtmp-$1"
+  shift
+  mkdir -p "$tmp"
+  JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
+}
+
 run_tlc() {
   name=$1
   workers=$2
-  out=$("$tla_bin" -workers "$workers" -metadir "$FEMU_SCRATCH/meta-$name" \
+  out=$(tlc "$name" -workers "$workers" -metadir "$FEMU_SCRATCH/meta-$name" \
     -config "verification/tla/$name.cfg" "verification/tla/$name.tla" 2>&1) || {
     printf '%s\n' "$out"
     return 1
@@ -49,7 +60,7 @@ run_tlc_expect_violation() {
   name=$1
   variant=$2
   invariant=$3
-  out=$("$tla_bin" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
+  out=$(tlc "$name-$variant" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
     -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || true
   if ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
     printf '%s\n' "$out"
@@ -110,18 +121,24 @@ schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbTreeUpdate no_fork NoPartialState
 # リセット・復元で連番と削除の記録を引き継がない設計（修正前のfemu_services_reset_all）は世代を配り直す（古いリフレッシュトークンが通る）。
 schedule_tlc_violation TenantLifecycle forget NoIncarnationReuse
-# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。期を見ない設計はリセット・復元より前のIDトークンを通す。
+# 履歴を書く前に店を置き換える設計（修正前）は、書き込みの失敗で同じく世代を配り直す。
 schedule_tlc_violation TenantLifecycle torn NoIncarnationReuse
-schedule_tlc_violation TenantLifecycle no_epoch IdTokensOfThisEpoch
 # 到達可能性: 削除したテナントが復元で生き返る列がある（NeverRevivedは破れる）。
 schedule_tlc_violation TenantLifecycle revive NeverRevived
 # Firestoreの複合インデックスの判定とAdminインデックスの作成・構築・削除（native/services/femu_fs_index.c）。
 schedule_tlc IndexGate "$TLC_WORKERS_LIGHT"
-# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。期・テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る。
+# strictのレガシートークンの発行と失効（native/services/femu_auth.c の auth_verify_legacy_token）。テナント・validSinceの検査を1つずつ外した変種はどれも不変条件を破る（期は参照と同じく持たない）。
 schedule_tlc LegacyTokenLifecycle "$TLC_WORKERS_LIGHT"
-schedule_tlc_violation LegacyTokenLifecycle no_epoch EarlierAccountsRefused
 schedule_tlc_violation LegacyTokenLifecycle no_tenant TenantTokensRefused
 schedule_tlc_violation LegacyTokenLifecycle no_valid_since RevokedTokensRefused
+# リセット・復元の前に発行したIDトークンの判定が参照実装と両方向で一致すること（native/services/femu_auth.c、femu_bearer.c、femu_auth_tenant.c）。期を書いて比べる設計は参照が受理するトークンを拒否し、Storageがアカウントを読まない設計は参照が拒否するトークンを受理する。
+schedule_tlc TokenEpochAgreement "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TokenEpochAgreement epoch NoStricterThanRef
+schedule_tlc_violation TokenEpochAgreement loose NoLooserThanRef
+# strictのimportで1つのメールアドレスを複数のアカウントが持つときの索引（native/services/femu_auth.c の auth_email_owners）。持ち主の集合・作成順・lookupの持ち主・パスワードのサインイン先・EMAIL_EXISTSの判定が参照実装の2つの索引と一致する。それまでの持ち主を記録しない変種は持ち主を1人失い、いまの持ち主の鍵だけで判定する変種はEMAIL_EXISTSを返し損ねる。
+schedule_tlc EmailOwners "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation EmailOwners no_previous OwnersAgree
+schedule_tlc_violation EmailOwners active_only TakenAgrees
 # Pub/Subのレジストリ（native/pubsub/femu_ps_registry.c）: トピック削除と購読の切り離し、スナップショットの世代、IAMのetag比較更新、ページトークンの記憶。
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
@@ -152,5 +169,22 @@ schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce
 schedule_tlc_violation PubsubDeadLetter no_hold HoldWhileReserved
 schedule_tlc_violation PubsubDeadLetter no_recheck ForwardedAuthorized
 schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
+# Pub/Subのスナップショットとシーク（native/pubsub/femu_ps_snapshot.c、femu_ps_delivery.c、femu_ps_publish.c）: 保持バイトの勘定と上限、準備と確定の間のスナップショット作成、シーク前のack IDと転送の無効化。約330万状態。
+schedule_tlc PubsubSeek "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubSeek seek_keeps_leases NoStaleEffect
+schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted
+schedule_tlc_violation PubsubSeek commit_ignores_snapshots CapturesLater
+schedule_tlc_violation PubsubSeek commit_by_id NoStaleEffect
+schedule_tlc_violation PubsubSeek release_shared_always RetainedExact
+# 名前付きセッションのAuthストアと期（native/services/femu_session_scope.c、femu_auth_project.c）: 別セッションのストアで検証しない、reset・restore・削除の前の期のトークンを受理しない。約76万状態。
+schedule_tlc SessionAuthStores "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SessionAuthStores fallback NoCrossSession
+schedule_tlc_violation SessionAuthStores no_bump_restore NoStaleEpoch
+schedule_tlc_violation SessionAuthStores serial_reuse NoStaleEpoch
+# Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
+schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
+schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

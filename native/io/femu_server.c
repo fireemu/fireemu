@@ -23,6 +23,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
 #include "femu_control_sessions.h"
+#include "femu_firestore_admin.h"
 #include "femu_product_port.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
@@ -1024,7 +1025,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     /* The services go first: theirs is the only step that can fail (out of memory while Auth stages the store that
      * replaces the project's), and it fails before it changes anything. Nothing of the server's own is touched until
      * it has succeeded, so a reset is whole or did not happen; the steps after it only release and cannot fail. */
-    if (!femu_services_reset_all(&srv->services)) {
+    /* The named sessions keep their documents (`Scope::AllExcept`): staged before anything changes. */
+    femu_cow_btree_t fs_next;
+    femu_btree_init(&fs_next);
+    if (!femu_session_scope_carry_named(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_next) ||
+        !femu_services_reset_all(&srv->services)) {
+      femu_btree_destroy(&fs_next);
       send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
@@ -1037,6 +1043,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       srv->snap_clock_valid[i] = false;
     }
     (void)femu_btree_reset_state(&srv->store);
+    femu_btree_adopt_fork(&srv->store, &fs_next);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
@@ -1185,13 +1192,22 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
        * stages the store that replaces the project's) and then has changed nothing. The server's own store is
        * restored only after it, from a checkpoint and a name already found valid above, which cannot fail; so a
        * restore is whole or did not happen. */
-      if (femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+      /* The named sessions keep their documents as they are now (`Scope::AllExcept`), staged first. */
+      femu_cow_btree_t fs_next;
+      bool fs_staged = femu_session_scope_stage_tree(&srv->store, &sname, &fs_next);
+      if (fs_staged && !femu_session_scope_carry_named(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_next)) {
+        femu_btree_destroy(&fs_next);
+        fs_staged = false;
+      }
+      if (!fs_staged || femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+        if (fs_staged) femu_btree_destroy(&fs_next);
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
       /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
       (void)femu_btree_restore(&srv->store, sname);
+      femu_btree_adopt_fork(&srv->store, &fs_next);
       bool wait_for_fn = true;
       if (req->body.len > 0U) {
         femu_json_val_t jrb;
@@ -1674,12 +1690,22 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                       ka);
       return;
     }
+    /* `{project}` loads the `(default)` database's rules; `{project}/databases/{database}` loads that database's own
+     * (reference `rest/mod.rs` 1025-1041), for an id production could create. */
+    femu_slice_t sr_database = rp.segment_count == 6U ? rp.segments[5] : femu_slice_from_cstr("(default)");
+    if (!femu_fs_database_id_creatable(sr_database)) {
+      send_http1_json(srv, c, 400U, "Bad Request",
+                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"the project of a securityRules "
+                      "load must be named, and a database as projects/{project}/databases/{database}\"}}",
+                      ka);
+      return;
+    }
     uint16_t st_code = 500U;
     const char *st_reason = "Internal Server Error";
     const char *st_ct = "application/json";
     femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
-    (void)femu_services_handle_put_rules(
-        &srv->services, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
+    (void)femu_services_handle_put_database_rules(
+        &srv->services, sr_database, req->body, &srv->scratch_arena, &st_code, &st_reason, &st_ct, &rbody);
     if (st_code == 200U) {
       /* The emulator route answers an empty object on success (reference `rest/mod.rs`). */
       rbody = femu_slice_from_cstr("{}");

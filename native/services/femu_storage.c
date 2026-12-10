@@ -1,6 +1,7 @@
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
+#include "femu_session_scope.h"
 #include "femu_storage_production.h"
 #include "femu_storage_quota.h"
 #include "femu_storage_config.h"
@@ -4506,8 +4507,9 @@ static bool se_adopt_claims(se_ctx_t *c, const femu_json_val_t *token_claims) {
  *      profile;
  *   2. another project's audience is a plain 403 under strict;
  *   3. a token that names a tenant is judged against that tenant, which must exist now (`unknown tenant`);
- *   4. the claims (issuer, audience, the tenant's or the project's session epoch, expiry with no allowance, the
- *      times) and the account of that store (known, not disabled; revoked refresh tokens are honoured);
+ *   4. the claims (issuer, audience, a named session's lifecycle epoch, expiry with no allowance, the times) and the
+ *      account of that store (known, not disabled; revoked refresh tokens are honoured). Steps 3 and 4 read the store
+ *      of the bucket's project (`store_for`): a named session's own, the daemon's for its own buckets;
  *   5. failing 4, an unsigned session that allows unsigned ID tokens still takes the SDK's mock token, in its exact
  *      shape only, for this project and a subject.
  * Any other refusal is 401 with the reference's reason. The token is never written to the answer.
@@ -4524,26 +4526,36 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
     return se_refuse_token(c, &verified);
   }
   femu_slice_t owner = se_owner_project(c);
-  bool own_project = femu_slice_eq(owner, svc->project_id);
   bool foreign = se_foreign_audience(&verified.claims, owner);
   if (c->strict && foreign) {
     (void)se_prod_err(c, 403U, "Permission denied.");
     return false;
   }
-  if (femu_bearer_route_storage_tenant(svc, foreign, own_project, c->arena, &verified) != FEMU_BEARER_OK) {
+  /* The tenant, the claims and the account are judged against the store of the bucket's project (`store_for`): the
+   * daemon's for its own buckets, a named session's own for its buckets, and none for any other project's (no token
+   * is verified there: the daemon's accounts never stand in for another project's). */
+  bool has_store = femu_slice_eq(owner, svc->project_id) || femu_session_is_named(svc, owner);
+  femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
+  femu_session_store_scope_t store;
+  if (!femu_session_store_enter(scoped, owner, c->arena, &store)) {
+    verified.verdict = FEMU_BEARER_MALFORMED;
     return se_refuse_token(c, &verified);
   }
-  if (own_project) {
-    femu_bearer_policy_t policy = {svc->project_id, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
+  verdict = femu_bearer_route_storage_tenant(svc, foreign, has_store, c->arena, &verified);
+  if (verdict != FEMU_BEARER_OK) {
+    femu_session_store_leave(scoped, &store);
+    return se_refuse_token(c, &verified);
+  }
+  if (has_store) {
+    femu_bearer_policy_t policy = {owner, femu_services_i128_to_ts(c->now).seconds, 0, c->strict};
     verdict = femu_bearer_check_claims(svc, &policy, c->arena, &verified);
     if (verdict == FEMU_BEARER_OK) verdict = femu_bearer_check_account(svc, c->arena, &verified);
   } else {
-    /* Another session's project: this build keeps no Auth store for it (`store_for` finds none), so no token is
-     * verified there. */
     verified.actual = owner;
     verified.verdict = FEMU_BEARER_NO_STORE;
     verdict = FEMU_BEARER_NO_STORE;
   }
+  femu_session_store_leave(scoped, &store);
   bool mock = verdict != FEMU_BEARER_OK && !signs && svc->profile.auth_allow_unsigned_id_tokens &&
               femu_bearer_is_sdk_mock_token(tok, c->arena);
   if (verdict == FEMU_BEARER_OK || mock) {
@@ -4561,11 +4573,18 @@ static bool se_route_mock_tenant(se_ctx_t *c, femu_slice_t tok) {
   femu_bearer_result_t decoded;
   if (femu_bearer_decode_unsigned(tok, c->arena, &decoded) != FEMU_BEARER_OK) return true;
   femu_slice_t owner = se_owner_project(c);
-  if (femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(&decoded.claims, owner), femu_slice_eq(owner, c->svc->project_id),
-                                       c->arena, &decoded) == FEMU_BEARER_OK) {
-    return true;
+  /* The bucket's project's tenants (`store_for`). */
+  femu_services_t *scoped = (femu_services_t *)(uintptr_t)c->svc;
+  femu_session_store_scope_t store;
+  if (!femu_session_store_enter(scoped, owner, c->arena, &store)) {
+    decoded.verdict = FEMU_BEARER_MALFORMED;
+    return se_refuse_token(c, &decoded);
   }
-  return se_refuse_token(c, &decoded);
+  bool has_store = femu_slice_eq(owner, c->svc->project_id) || femu_session_is_named(c->svc, owner);
+  femu_bearer_verdict_t routed =
+      femu_bearer_route_storage_tenant(c->svc, se_foreign_audience(&decoded.claims, owner), has_store, c->arena, &decoded);
+  femu_session_store_leave(scoped, &store);
+  return routed == FEMU_BEARER_OK ? true : se_refuse_token(c, &decoded);
 }
 
 /* Resolves the caller from an `Authorization` value. `Bearer owner` is the owner; a token the Auth

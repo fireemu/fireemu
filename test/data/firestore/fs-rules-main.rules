@@ -1,0 +1,837 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /fsr-marker/{label} {
+      allow get: if label == 'main-fb56cb607aad';
+    }
+
+    match /fsr-own/{uid}/items/{item} {
+      allow get, list: if request.auth != null && request.auth.uid == uid;
+    }
+    match /fsr-own/{uid}/items/{item} {
+      allow create: if request.auth != null && request.auth.uid == uid && request.resource.data.owner == request.auth.uid;
+    }
+    match /fsr-null/{d} {
+      allow get: if request.auth == null;
+    }
+    match /fsr-any/{d} {
+      allow get: if request.auth != null;
+    }
+    match /fsr-open/{d} {
+      allow read: if true;
+    }
+    match /fsr-claim/auth-null {
+      allow get: if request.auth == null;
+    }
+    match /fsr-claim/auth-present {
+      allow get: if request.auth != null;
+    }
+    match /fsr-claim/uid-is-sub {
+      allow get: if request.auth.uid == request.auth.token.sub;
+    }
+    match /fsr-claim/uid-is-user-id {
+      allow get: if request.auth.uid == request.auth.token.user_id;
+    }
+    match /fsr-claim/uid-string {
+      allow get: if request.auth.uid is string;
+    }
+    match /fsr-claim/uid-custom-shape {
+      allow get: if request.auth.uid.matches('fsr-[0-9]+-custom');
+    }
+    match /fsr-claim/token-map {
+      allow get: if request.auth.token is map;
+    }
+    match /fsr-claim/keys-known {
+      allow get: if request.auth.token.keys().hasOnly(['iss','aud','auth_time','user_id','sub','iat','exp','email','email_verified','phone_number','name','picture','firebase','role','level','ratio','flags','tags','tier']);
+    }
+    match /fsr-claim/firebase-keys-known {
+      allow get: if request.auth.token.firebase.keys().hasOnly(['identities','sign_in_provider','tenant']);
+    }
+    match /fsr-claim/has-iss {
+      allow get: if 'iss' in request.auth.token;
+    }
+    match /fsr-claim/has-aud {
+      allow get: if 'aud' in request.auth.token;
+    }
+    match /fsr-claim/has-auth-time {
+      allow get: if 'auth_time' in request.auth.token;
+    }
+    match /fsr-claim/has-user-id {
+      allow get: if 'user_id' in request.auth.token;
+    }
+    match /fsr-claim/has-sub {
+      allow get: if 'sub' in request.auth.token;
+    }
+    match /fsr-claim/has-iat {
+      allow get: if 'iat' in request.auth.token;
+    }
+    match /fsr-claim/has-exp {
+      allow get: if 'exp' in request.auth.token;
+    }
+    match /fsr-claim/has-email {
+      allow get: if 'email' in request.auth.token;
+    }
+    match /fsr-claim/has-email-verified {
+      allow get: if 'email_verified' in request.auth.token;
+    }
+    match /fsr-claim/has-phone-number {
+      allow get: if 'phone_number' in request.auth.token;
+    }
+    match /fsr-claim/has-name {
+      allow get: if 'name' in request.auth.token;
+    }
+    match /fsr-claim/has-picture {
+      allow get: if 'picture' in request.auth.token;
+    }
+    match /fsr-claim/has-firebase {
+      allow get: if 'firebase' in request.auth.token;
+    }
+    match /fsr-claim/has-role {
+      allow get: if 'role' in request.auth.token;
+    }
+    match /fsr-claim/has-level {
+      allow get: if 'level' in request.auth.token;
+    }
+    match /fsr-claim/has-ratio {
+      allow get: if 'ratio' in request.auth.token;
+    }
+    match /fsr-claim/has-flags {
+      allow get: if 'flags' in request.auth.token;
+    }
+    match /fsr-claim/has-tags {
+      allow get: if 'tags' in request.auth.token;
+    }
+    match /fsr-claim/has-tier {
+      allow get: if 'tier' in request.auth.token;
+    }
+    match /fsr-claim/firebase-has-identities {
+      allow get: if 'identities' in request.auth.token.firebase;
+    }
+    match /fsr-claim/firebase-has-sign-in-provider {
+      allow get: if 'sign_in_provider' in request.auth.token.firebase;
+    }
+    match /fsr-claim/firebase-has-tenant {
+      allow get: if 'tenant' in request.auth.token.firebase;
+    }
+    match /fsr-claim/size-leq-8 {
+      allow get: if request.auth.token.size() <= 8;
+    }
+    match /fsr-claim/size-leq-9 {
+      allow get: if request.auth.token.size() <= 9;
+    }
+    match /fsr-claim/size-leq-10 {
+      allow get: if request.auth.token.size() <= 10;
+    }
+    match /fsr-claim/size-leq-11 {
+      allow get: if request.auth.token.size() <= 11;
+    }
+    match /fsr-claim/size-leq-12 {
+      allow get: if request.auth.token.size() <= 12;
+    }
+    match /fsr-claim/size-leq-13 {
+      allow get: if request.auth.token.size() <= 13;
+    }
+    match /fsr-claim/size-leq-14 {
+      allow get: if request.auth.token.size() <= 14;
+    }
+    match /fsr-claim/aud-project {
+      allow get: if request.auth.token.aud == 'fireemu-oracle-idp';
+    }
+    match /fsr-claim/iss-project {
+      allow get: if request.auth.token.iss == 'https://securetoken.google.com/fireemu-oracle-idp';
+    }
+    match /fsr-claim/iat-int {
+      allow get: if request.auth.token.iat is int;
+    }
+    match /fsr-claim/exp-int {
+      allow get: if request.auth.token.exp is int;
+    }
+    match /fsr-claim/auth-time-int {
+      allow get: if request.auth.token.auth_time is int;
+    }
+    match /fsr-claim/lifetime-3600 {
+      allow get: if request.auth.token.exp - request.auth.token.iat == 3600;
+    }
+    match /fsr-claim/auth-time-not-after-iat {
+      allow get: if request.auth.token.auth_time <= request.auth.token.iat;
+    }
+    match /fsr-claim/iat-before-request {
+      allow get: if timestamp.value(request.auth.token.iat * 1000) <= request.time;
+    }
+    match /fsr-claim/exp-after-request {
+      allow get: if timestamp.value(request.auth.token.exp * 1000) > request.time;
+    }
+    match /fsr-claim/email-shape {
+      allow get: if request.auth.token.email.matches('fsr-[0-9]+-[a-z]+@example[.]com');
+    }
+    match /fsr-claim/email-verified-true {
+      allow get: if request.auth.token.email_verified == true;
+    }
+    match /fsr-claim/email-verified-false {
+      allow get: if request.auth.token.email_verified == false;
+    }
+    match /fsr-claim/email-verified-bool {
+      allow get: if request.auth.token.email_verified is bool;
+    }
+    match /fsr-claim/phone-number {
+      allow get: if request.auth.token.phone_number == '+16505550105';
+    }
+    match /fsr-claim/name {
+      allow get: if request.auth.token.name == 'Fsr A';
+    }
+    match /fsr-claim/picture {
+      allow get: if request.auth.token.picture == 'https://example.com/fsr-a.png';
+    }
+    match /fsr-claim/provider-password {
+      allow get: if request.auth.token.firebase.sign_in_provider == 'password';
+    }
+    match /fsr-claim/provider-anonymous {
+      allow get: if request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+    match /fsr-claim/provider-phone {
+      allow get: if request.auth.token.firebase.sign_in_provider == 'phone';
+    }
+    match /fsr-claim/provider-custom {
+      allow get: if request.auth.token.firebase.sign_in_provider == 'custom';
+    }
+    match /fsr-claim/identities-map {
+      allow get: if request.auth.token.firebase.identities is map;
+    }
+    match /fsr-claim/identities-empty {
+      allow get: if request.auth.token.firebase.identities.size() == 0;
+    }
+    match /fsr-claim/identities-email-only {
+      allow get: if request.auth.token.firebase.identities.keys().hasOnly(['email']);
+    }
+    match /fsr-claim/identities-phone-only {
+      allow get: if request.auth.token.firebase.identities.keys().hasOnly(['phone']);
+    }
+    match /fsr-claim/identities-email-is-token-email {
+      allow get: if request.auth.token.firebase.identities.email == [request.auth.token.email];
+    }
+    match /fsr-claim/identities-phone-is-token-phone {
+      allow get: if request.auth.token.firebase.identities.phone == [request.auth.token.phone_number];
+    }
+    match /fsr-claim/tenant-shape {
+      allow get: if request.auth.token.firebase.tenant.matches('fsr-tenant-[a-z0-9]+');
+    }
+    match /fsr-claim/tenant-suffix-4 {
+      allow get: if request.auth.token.firebase.tenant.matches('fsr-tenant-[a-z0-9]{4}');
+    }
+    match /fsr-claim/tenant-suffix-5 {
+      allow get: if request.auth.token.firebase.tenant.matches('fsr-tenant-[a-z0-9]{5}');
+    }
+    match /fsr-claim/tenant-suffix-6 {
+      allow get: if request.auth.token.firebase.tenant.matches('fsr-tenant-[a-z0-9]{6}');
+    }
+    match /fsr-claim/tenant-suffix-digits {
+      allow get: if request.auth.token.firebase.tenant.matches('fsr-tenant-[0-9]+');
+    }
+    match /fsr-claim/tenant-absent {
+      allow get: if !('tenant' in request.auth.token.firebase);
+    }
+    match /fsr-claim/claim-role-editor {
+      allow get: if request.auth.token.role == 'editor';
+    }
+    match /fsr-claim/claim-level-int {
+      allow get: if request.auth.token.level is int && request.auth.token.level == 3;
+    }
+    match /fsr-claim/claim-ratio-float {
+      allow get: if request.auth.token.ratio is float && request.auth.token.ratio == 0.5;
+    }
+    match /fsr-claim/claim-flags-map {
+      allow get: if request.auth.token.flags is map && request.auth.token.flags.beta == true;
+    }
+    match /fsr-claim/claim-tags-list {
+      allow get: if request.auth.token.tags is list && request.auth.token.tags == ['x', 'y'];
+    }
+    match /fsr-claim/claim-role-admin {
+      allow get: if request.auth.token.role == 'admin';
+    }
+    match /fsr-claim/claim-tier-int {
+      allow get: if request.auth.token.tier is int && request.auth.token.tier == 2;
+    }
+    match /fsr-claim/claim-role-late {
+      allow get: if request.auth.token.role == 'late';
+    }
+    match /fsr-tenant/{d} {
+      allow get: if request.auth != null && request.auth.token.firebase.tenant is string;
+    }
+
+    match /fsr-res/create-shape {
+      allow create: if request.resource.data.keys().hasOnly(['n', 's']) && request.resource.data.n is int && request.resource.data.s is string;
+    }
+    match /fsr-res/create-resource-null {
+      allow create: if resource == null;
+    }
+    match /fsr-res/create-id {
+      allow create: if request.resource.id == 'create-id';
+    }
+    match /fsr-res/create-name {
+      allow create: if request.resource.__name__ == path('/databases/' + database + '/documents/fsr-res/create-name');
+    }
+    match /fsr-res/create-name-path {
+      allow create: if request.resource.__name__ == /databases/$(database)/documents/fsr-res/create-name-path;
+    }
+    match /fsr-res/create-method {
+      allow create: if request.method == 'create';
+    }
+    match /fsr-res/create-request-path {
+      allow create: if request.path == /databases/$(database)/documents/fsr-res/create-request-path;
+    }
+    match /fsr-res/create-time-is-request-time {
+      allow create: if request.resource.data.t == request.time;
+    }
+    match /fsr-res/create-time-type {
+      allow create: if request.time is timestamp;
+    }
+    match /fsr-res/create-size {
+      allow create: if request.resource.data.size() == 2;
+    }
+    match /fsr-res/update-merged {
+      allow update: if request.resource.data.a == 1 && request.resource.data.b == 2;
+    }
+    match /fsr-res/update-resource {
+      allow update: if resource.data.a == 1 && resource.data.keys().hasOnly(['a']);
+    }
+    match /fsr-res/update-diff {
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['b']);
+    }
+    match /fsr-res/update-diff-changed {
+      allow update: if request.resource.data.diff(resource.data).changedKeys().size() == 1;
+    }
+    match /fsr-res/update-method {
+      allow update: if request.method == 'update';
+    }
+    match /fsr-res/update-set-replaces {
+      allow update: if request.resource.data.keys().hasOnly(['b']);
+    }
+    match /fsr-res/update-increment {
+      allow update: if request.resource.data.a == resource.data.a + 5;
+    }
+    match /fsr-res/update-server-time {
+      allow update: if request.resource.data.t == request.time;
+    }
+    match /fsr-res/update-array-union {
+      allow update: if request.resource.data.list == ['x', 'y'];
+    }
+    match /fsr-res/update-remove-field {
+      allow update: if !('a' in request.resource.data);
+    }
+    match /fsr-res/delete-resource {
+      allow delete: if resource.data.a == 1;
+    }
+    match /fsr-res/delete-missing {
+      allow delete: if resource == null;
+    }
+    match /fsr-res/delete-method {
+      allow delete: if request.method == 'delete';
+    }
+    match /fsr-res/delete-no-request-resource {
+      allow delete: if request.resource == null;
+    }
+    match /fsr-res/get-resource {
+      allow get: if resource.data.a == 1;
+    }
+    match /fsr-res/get-missing-resource-null {
+      allow get: if resource == null;
+    }
+    match /fsr-res/get-method {
+      allow get: if request.method == 'get';
+    }
+    match /fsr-res/get-resource-id {
+      allow get: if resource.id == 'get-resource-id';
+    }
+    match /fsr-res/get-name-type {
+      allow get: if resource.__name__ is path;
+    }
+    match /fsr-res/get-request-resource-null {
+      allow get: if request.resource == null;
+    }
+    match /fsr-res/get-request-resource-absent {
+      allow get: if !('resource' in request);
+    }
+    match /fsr-res/delete-request-resource-in {
+      allow delete: if 'resource' in request;
+    }
+    match /fsr-res/create-shape-ctl {
+      allow create: if request.resource.data.keys().hasOnly(['n', 's']) && request.resource.data.n is int && request.resource.data.s is string;
+    }
+    match /fsr-res/create-shape-by-create {
+      allow create: if request.resource.data.keys().hasOnly(['n', 's']) && request.resource.data.n is int && request.resource.data.s is string;
+    }
+    match /fsr-res/create-time-ctl {
+      allow create: if request.resource.data.t == request.time;
+    }
+    match /fsr-res/create-size-ctl {
+      allow create: if request.resource.data.size() == 2;
+    }
+    match /fsr-res/create-method-by-patch {
+      allow create: if request.method == 'create';
+    }
+    match /fsr-res/update-diff-changed-same {
+      allow update: if request.resource.data.diff(resource.data).changedKeys().size() == 1;
+    }
+    match /fsr-acc/get-present {
+      allow get: if get(/databases/$(database)/documents/fsr-acc-src/present).data.n == 1;
+    }
+    match /fsr-acc/get-missing {
+      allow get: if get(/databases/$(database)/documents/fsr-acc-src/missing).data.n == 1;
+    }
+    match /fsr-acc/get-missing-is-null {
+      allow get: if get(/databases/$(database)/documents/fsr-acc-src/missing) == null;
+    }
+    match /fsr-acc/exists-present {
+      allow get: if exists(/databases/$(database)/documents/fsr-acc-src/present);
+    }
+    match /fsr-acc/exists-missing {
+      allow get: if !exists(/databases/$(database)/documents/fsr-acc-src/missing);
+    }
+    match /fsr-acc/get-string-path {
+      allow get: if get(path('/databases/' + database + '/documents/fsr-acc-src/present')).data.n == 1;
+    }
+    match /fsr-acc/get-id {
+      allow get: if get(/databases/$(database)/documents/fsr-acc-src/present).id == 'present';
+    }
+    match /fsr-acc/get-after-in-read {
+      allow get: if getAfter(/databases/$(database)/documents/fsr-acc-src/present).data.n == 1;
+    }
+    match /fsr-acc/exists-after-in-read {
+      allow get: if existsAfter(/databases/$(database)/documents/fsr-acc-src/present);
+    }
+    match /fsr-acc/write-exists {
+      allow create: if exists(/databases/$(database)/documents/fsr-acc-src/present);
+    }
+    match /fsr-acc/write-get-after-partner {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc-partner/p1).data.owner == request.auth.uid;
+    }
+    match /fsr-acc/write-get-after-partner-in-transaction {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc-partner/p5).data.owner == request.auth.uid;
+    }
+    match /fsr-acc/write-get-before-partner {
+      allow create: if get(/databases/$(database)/documents/fsr-acc-partner/p2).data.owner == request.auth.uid;
+    }
+    match /fsr-acc/write-exists-after-partner {
+      allow create: if existsAfter(/databases/$(database)/documents/fsr-acc-partner/p3);
+    }
+    match /fsr-acc/write-exists-after-deleted {
+      allow create: if !existsAfter(/databases/$(database)/documents/fsr-acc-src/doomed);
+    }
+    match /fsr-acc/write-exists-before-deleted {
+      allow create: if exists(/databases/$(database)/documents/fsr-acc-src/doomed);
+    }
+    match /fsr-acc/write-get-after-self {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc/write-get-after-self).data.n == 7;
+    }
+    match /fsr-acc/write-get-after-updated {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc-src/present).data.n == 2;
+    }
+    match /fsr-acc/write-get-before-updated {
+      allow create: if get(/databases/$(database)/documents/fsr-acc-src/present).data.n == 1;
+    }
+    match /fsr-acc/write-get-after-partner-ctl {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc-partner/p1).data.owner == request.auth.uid;
+    }
+    match /fsr-acc/write-exists-after-partner-ctl {
+      allow create: if existsAfter(/databases/$(database)/documents/fsr-acc-partner/p3);
+    }
+    match /fsr-acc/write-get-after-self-ctl {
+      allow create: if getAfter(/databases/$(database)/documents/fsr-acc/write-get-after-self).data.n == 7;
+    }
+    match /fsr-res/update-merged {
+      allow get: if true;
+    }
+    match /fsr-acc-partner/{d} {
+      allow create: if request.resource.data.owner == request.auth.uid;
+    }
+    match /fsr-acc-src/{d} {
+      allow update, delete: if request.auth != null;
+    }
+    match /fsr-at/{d} {
+      allow get, update: if request.auth != null && resource.data.owner == request.auth.uid;
+    }
+    match /fsr-at/{d} {
+      allow create: if request.auth != null && request.resource.data.owner == request.auth.uid;
+    }
+
+    match /fsr-q/{d} {
+      allow list: if request.auth != null && resource.data.owner == request.auth.uid;
+    }
+    match /fsr-q/{d} {
+      allow get: if true;
+    }
+    match /fsr-ql/{d} {
+      allow list: if request.query.limit <= 2;
+    }
+    match /fsr-qo/{d} {
+      allow list: if request.query.offset == 0;
+    }
+    match /fsr-qo2/{d} {
+      allow list: if request.query.offset <= 1;
+    }
+    match /fsr-qob/{d} {
+      allow list: if request.query.orderBy == null;
+    }
+    match /fsr-qp/{d} {
+      allow list: if resource.data.public == true;
+    }
+    match /fsr-qget/{d} {
+      allow get: if true;
+    }
+    match /fsr-qid/{d} {
+      allow list: if d == 'one';
+    }
+    match /{path=**}/fsr-cg/{d} {
+      allow list: if request.auth != null && resource.data.owner == request.auth.uid;
+    }
+    match /fsr-cgx/{x}/fsr-cgn/{d} {
+      allow list: if true;
+    }
+    match /fsr-qlim/{d} {
+      allow list: if request.query.limit == null;
+    }
+    match /fsr-b/get-10 {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-b/get-11 {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1;
+    }
+    match /fsr-b/same-path-11 {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1;
+    }
+    match /fsr-b/exists-10 {
+      allow get: if exists(/databases/$(database)/documents/fsr-bd/d0) && exists(/databases/$(database)/documents/fsr-bd/d1) && exists(/databases/$(database)/documents/fsr-bd/d2) && exists(/databases/$(database)/documents/fsr-bd/d3) && exists(/databases/$(database)/documents/fsr-bd/d4) && exists(/databases/$(database)/documents/fsr-bd/d5) && exists(/databases/$(database)/documents/fsr-bd/d6) && exists(/databases/$(database)/documents/fsr-bd/d7) && exists(/databases/$(database)/documents/fsr-bd/d8) && exists(/databases/$(database)/documents/fsr-bd/d9);
+    }
+    match /fsr-b/exists-11 {
+      allow get: if exists(/databases/$(database)/documents/fsr-bd/d0) && exists(/databases/$(database)/documents/fsr-bd/d1) && exists(/databases/$(database)/documents/fsr-bd/d2) && exists(/databases/$(database)/documents/fsr-bd/d3) && exists(/databases/$(database)/documents/fsr-bd/d4) && exists(/databases/$(database)/documents/fsr-bd/d5) && exists(/databases/$(database)/documents/fsr-bd/d6) && exists(/databases/$(database)/documents/fsr-bd/d7) && exists(/databases/$(database)/documents/fsr-bd/d8) && exists(/databases/$(database)/documents/fsr-bd/d9) && exists(/databases/$(database)/documents/fsr-bd/d10);
+    }
+    match /fsr-b/get-and-exists-same-path {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && exists(/databases/$(database)/documents/fsr-bd/d0);
+    }
+    match /fsr-b/read-6-a {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1;
+    }
+    match /fsr-b/read-6-b {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1;
+    }
+    match /fsr-b/read-6-c {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1;
+    }
+    match /fsr-b/read-7-d {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d21).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d22).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d23).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d24).data.n == 1;
+    }
+    match /fsr-b/read-6-shared {
+      allow get: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1;
+    }
+    match /fsr-b/write-10 {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-b/write-11 {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1;
+    }
+    match /fsr-b/write-get-and-get-after-same-path {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && getAfter(/databases/$(database)/documents/fsr-bd/d0).data.n == 1;
+    }
+    match /fsr-b/pair-10-a {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-b/pair-10-b {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1;
+    }
+    match /fsr-b/c7-a {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1;
+    }
+    match /fsr-b/c7-b {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1;
+    }
+    match /fsr-b/c7-c {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1;
+    }
+    match /fsr-b/s7-a {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1;
+    }
+    match /fsr-b/s7-b {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1;
+    }
+    match /fsr-b/s7-c {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1;
+    }
+    match /fsr-b/bw7-a {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1;
+    }
+    match /fsr-b/bw7-b {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1;
+    }
+    match /fsr-b/bw7-c {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1;
+    }
+    match /fsr-b/g7-a {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1;
+    }
+    match /fsr-b/g7-b {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1;
+    }
+    match /fsr-b/g7-c {
+      allow create: if get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1;
+    }
+    match /fsr-bl/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-bl11/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1;
+    }
+    match /fsr-qs-map/{d} {
+      allow list: if request.query is map;
+    }
+    match /fsr-qs-keys/{d} {
+      allow list: if request.query.keys().hasOnly(['limit', 'offset', 'orderBy']);
+    }
+    match /fsr-qs-keys-all/{d} {
+      allow list: if request.query.keys().hasAll(['limit', 'offset', 'orderBy']);
+    }
+    match /fsr-qs-order-in/{d} {
+      allow list: if 'orderBy' in request.query;
+    }
+    match /fsr-qs-order-map/{d} {
+      allow list: if request.query.orderBy is map;
+    }
+    match /fsr-qs-order-list/{d} {
+      allow list: if request.query.orderBy is list;
+    }
+    match /fsr-qs-order-string/{d} {
+      allow list: if request.query.orderBy is string;
+    }
+    match /fsr-qs-order-empty/{d} {
+      allow list: if request.query.orderBy.size() == 0;
+    }
+    match /fsr-qs-order-n-asc/{d} {
+      allow list: if request.query.orderBy.n == 'ASC';
+    }
+    match /fsr-qs-order-name/{d} {
+      allow list: if request.query.orderBy.size() == 1;
+    }
+    match /fsr-qs-limit-int/{d} {
+      allow list: if request.query.limit is int;
+    }
+    match /fsr-qs-offset-int/{d} {
+      allow list: if request.query.offset is int;
+    }
+    match /fsr-qs-offset-zero/{d} {
+      allow list: if request.query.offset == 0;
+    }
+    match /fsr-lb10/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-lbd10/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1;
+    }
+    match /fsr-lb11/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1;
+    }
+    match /fsr-lbd11/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1;
+    }
+    match /fsr-lb15/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1;
+    }
+    match /fsr-lbd15/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1;
+    }
+    match /fsr-lb20/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1;
+    }
+    match /fsr-lbd20/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1;
+    }
+    match /fsr-lb21/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1;
+    }
+    match /fsr-lbd21/{d} {
+      allow list: if get(/databases/$(database)/documents/fsr-bd/d0).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d1).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d2).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d3).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d4).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d5).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d6).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d7).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d8).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d9).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d10).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d11).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d12).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d13).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d14).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d15).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d16).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d17).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d18).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d19).data.n == 1 && get(/databases/$(database)/documents/fsr-bd/d20).data.n == 1;
+    }
+
+    function cc0() { return cc1(); }
+    function cc1() { return cc2(); }
+    function cc2() { return cc3(); }
+    function cc3() { return cc4(); }
+    function cc4() { return cc5(); }
+    function cc5() { return cc6(); }
+    function cc6() { return cc7(); }
+    function cc7() { return cc8(); }
+    function cc8() { return cc9(); }
+    function cc9() { return cc10(); }
+    function cc10() { return cc11(); }
+    function cc11() { return cc12(); }
+    function cc12() { return cc13(); }
+    function cc13() { return cc14(); }
+    function cc14() { return cc15(); }
+    function cc15() { return cc16(); }
+    function cc16() { return cc17(); }
+    function cc17() { return cc18(); }
+    function cc18() { return cc19(); }
+    function cc19() { return true; }
+    match /fsr-rt/terms-100 {
+      allow get: if ((((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))));
+    }
+    match /fsr-rt/terms-250 {
+      allow get: if (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))));
+    }
+    match /fsr-rt/terms-333 {
+      allow get: if ((((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))) && (((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))));
+    }
+    match /fsr-rt/terms-334 {
+      allow get: if ((((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))) && (((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))));
+    }
+    match /fsr-rt/terms-335 {
+      allow get: if ((((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))) && (((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))))) && ((((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))) && (((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true))))) && ((((true && true) && (true && (true && true))) && ((true && true) && (true && (true && true)))) && (((true && true) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))))))));
+    }
+    match /fsr-rt/terms-400 {
+      allow get: if ((((((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && (true && (true && true)))) && (((true && (true && true)) && (true && (true && true))) && ((true && (true && true)) && ((true && true) && (true && true)))))))));
+    }
+    match /fsr-rt/terms-500 {
+      allow get: if ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))));
+    }
+    match /fsr-rt/terms-501 {
+      allow get: if ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))));
+    }
+    match /fsr-rt/terms-999 {
+      allow get: if (((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) && ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))));
+    }
+    match /fsr-rt/terms-1000 {
+      allow get: if (((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) && ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))));
+    }
+    match /fsr-rt/terms-1001 {
+      allow get: if (((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) && ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))));
+    }
+    match /fsr-rt/terms-2000 {
+      allow get: if ((((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) && ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))))) && (((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) && ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))))));
+    }
+    match /fsr-rt/call-chain-20 {
+      allow get: if cc0();
+    }
+    match /fsr-rt/true-then-error {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-error {
+      allow get: if get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1;
+    }
+    match /fsr-rt/error-then-true {
+      allow get: if get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1;
+    }
+    match /fsr-rt/error-then-true {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-budget {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-budget {
+      allow get: if exists(/databases/$(database)/documents/fsr-rt-src/m0) || exists(/databases/$(database)/documents/fsr-rt-src/m1) || exists(/databases/$(database)/documents/fsr-rt-src/m2) || exists(/databases/$(database)/documents/fsr-rt-src/m3) || exists(/databases/$(database)/documents/fsr-rt-src/m4) || exists(/databases/$(database)/documents/fsr-rt-src/m5) || exists(/databases/$(database)/documents/fsr-rt-src/m6) || exists(/databases/$(database)/documents/fsr-rt-src/m7) || exists(/databases/$(database)/documents/fsr-rt-src/m8) || exists(/databases/$(database)/documents/fsr-rt-src/m9) || exists(/databases/$(database)/documents/fsr-rt-src/m10);
+    }
+    match /fsr-rt/true-then-bad-regex {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-bad-regex {
+      allow get: if 'a'.matches(resource.data.pattern);
+    }
+    match /fsr-rt/true-then-get-after {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-get-after {
+      allow get: if getAfter(/databases/$(database)/documents/fsr-rt-src/present).data.n == 1;
+    }
+    match /fsr-rt/budget-then-true {
+      allow get: if exists(/databases/$(database)/documents/fsr-rt-src/m0) || exists(/databases/$(database)/documents/fsr-rt-src/m1) || exists(/databases/$(database)/documents/fsr-rt-src/m2) || exists(/databases/$(database)/documents/fsr-rt-src/m3) || exists(/databases/$(database)/documents/fsr-rt-src/m4) || exists(/databases/$(database)/documents/fsr-rt-src/m5) || exists(/databases/$(database)/documents/fsr-rt-src/m6) || exists(/databases/$(database)/documents/fsr-rt-src/m7) || exists(/databases/$(database)/documents/fsr-rt-src/m8) || exists(/databases/$(database)/documents/fsr-rt-src/m9) || exists(/databases/$(database)/documents/fsr-rt-src/m10);
+    }
+    match /fsr-rt/budget-then-true {
+      allow get: if true;
+    }
+    match /fsr-rt/bad-regex-then-true {
+      allow get: if 'a'.matches(resource.data.pattern);
+    }
+    match /fsr-rt/bad-regex-then-true {
+      allow get: if true;
+    }
+    match /fsr-rt/terms-500-then-true {
+      allow get: if ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))));
+    }
+    match /fsr-rt/terms-500-then-true {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-terms-500 {
+      allow get: if true;
+    }
+    match /fsr-rt/true-then-terms-500 {
+      allow get: if ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))));
+    }
+    match /fsr-rt/terms-500-or-true {
+      allow get: if ((((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))))) && (((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))) && ((((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && ((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))))) && (((((true && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))) && (((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true)))) && ((((true && true) && (true && true)) && ((true && true) && (true && true))) && (((true && true) && (true && true)) && ((true && true) && (true && true))))))))) || true;
+    }
+    match /fsr-rt/error-or-true {
+      allow get: if get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1 || true;
+    }
+    match /fsr-rt/true-or-error {
+      allow get: if true || get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1;
+    }
+    match /fsr-rt/error-and-false {
+      allow get: if !(get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1 && false);
+    }
+    match /fsr-rt/false-and-error {
+      allow get: if !(false && get(/databases/$(database)/documents/fsr-rt-src/missing).data.n == 1);
+    }
+    match /fsr-rt/missing-member {
+      allow get: if resource.data.nosuch == 1;
+    }
+    match /fsr-rt/missing-member-default {
+      allow get: if resource.data.get('nosuch', 0) == 0;
+    }
+    match /fsr-rt/missing-member-in {
+      allow get: if !('nosuch' in resource.data);
+    }
+    match /fsr-rt/bad-regex-dynamic {
+      allow get: if 'a'.matches(resource.data.pattern);
+    }
+    match /fsr-rt/int-overflow {
+      allow get: if 9223372036854775807 + 1 > 0;
+    }
+    match /fsr-rt/int-division {
+      allow get: if 7 / 2 == 3;
+    }
+    match /fsr-rt/float-division {
+      allow get: if 7.0 / 2 == 3.5;
+    }
+    match /fsr-rt/int-float-equality {
+      allow get: if 1 == 1.0;
+    }
+    match /fsr-rt/math-is-infinite {
+      allow get: if math.isInfinite(1.0) == false;
+    }
+    match /fsr-rt/debug-returns-value {
+      allow get: if debug(true);
+    }
+    match /fsr-rt/unknown-function-runtime {
+      allow get: if nosuch(1);
+    }
+    match /fsr-rt/exists-after-runtime-read {
+      allow get: if existsAfter(/databases/$(database)/documents/fsr-rt-src/present);
+    }
+    match /fsr-rt/null-comparison {
+      allow get: if resource.data.nullField == null;
+    }
+    match /fsr-rt/string-size-bytes {
+      allow get: if 'é'.size() == 1;
+    }
+    match /fsr-rt/timestamp-date {
+      allow get: if request.time.date() is timestamp;
+    }
+    match /fsr-rt/duration-value {
+      allow get: if duration.value(1, 's') == duration.value(1000, 'ms');
+    }
+
+    match /fsr-pub/{d} {
+      allow get: if request.auth != null;
+    }
+    match /fsr-pub-open/{d} {
+      allow get: if true;
+    }
+  }
+}

@@ -1,0 +1,9 @@
+Profile	Signing	Scope	Op	Account
+strict	signed	project	reset	recreate
+emulator	unsigned	project	restore	gone
+strict	unsigned	tenant	reset	gone
+emulator	signed	tenant	restore	recreate
+strict	signed	project	recreate_session	recreate
+emulator	unsigned	tenant	reset	recreate
+strict	signed	tenant	restore	gone
+emulator	unsigned	tenant	recreate_session	gone

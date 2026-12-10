@@ -9,7 +9,8 @@
 #   - 使ってよいのは日中だけ（利用者の決定）。FEMU_REMOTE_FROM（既定9）時から FEMU_REMOTE_UNTIL（既定20）時まで。
 #     終わりの時刻を過ぎたら実行を止める（timeoutで残り時間を上限にする）。開始時刻より前、または終わりまで
 #     FEMU_REMOTE_MIN_MINUTES（既定30）分を切っていたら始めず、終了コード75を返す（呼び出し側はMacで流す）。
-#   - Ubuntu側はsystemd-runのscopeでメモリ上限（FEMU_REMOTE_MEM、既定24G）とswapなしで走らせる。
+#   - Ubuntu側は、枠を取った後のビルドとtmtcを、systemd-runのscopeでメモリ上限（FEMU_REMOTE_MEM、既定24G）と
+#     swapなしで走らせる（run-mutation.shのFEMU_MUT_MEMORY_MAX）。枠待ちの間はscopeに入らない。
 #     Ubuntu側の枠は FEMU_REMOTE_SLOTS（既定2）本。1本が-j 16で走る。Ubuntu機は利用者のほかの作業（vitest、
 #     Firebaseエミュレータ、ブラウザ）と共有なので、load averageが48を超えている間は始めずに待つ。
 #   - Ubuntu機に届かないときは終了コード75（Macで流す）。
@@ -54,17 +55,58 @@ for a in "$@"; do
 done
 
 name=$(basename "$(pwd)")
-remote_dir="work/femu-offload/trees/$name"
-ssh -o BatchMode=yes "$host" "mkdir -p '$remote_dir'"
+# 同じworktreeから同時に流すと、向こうの作業場所とbuild/を取り合う（2026-12-10）。作業場所ごとに持ち主の印
+# （.femu-remote-lock/owner、中身はMac側のホスト名とPID）を置き、使用中なら<名前>-2、-3…を使う。印は終わったら消す。
+# 持ち主のPIDがMacで生きていなければ印を取り直す。
+me="$(hostname -s):$$"
+lock=.femu-remote-lock
+remote_dir=""
+i=1
+while [ "$i" -le 8 ]; do
+  cand="work/femu-offload/trees/$name"
+  [ "$i" -gt 1 ] && cand="$cand-$i"
+  # mkdirで原子的に取る。取れなければ持ち主を読み、Macで死んでいれば消して取り直す。
+  if ssh -o BatchMode=yes "$host" "mkdir -p '$cand' && mkdir '$cand/$lock' 2>/dev/null && echo '$me' > '$cand/$lock/owner'"; then
+    remote_dir=$cand
+    break
+  fi
+  holder=$(ssh -o BatchMode=yes "$host" "cat '$cand/$lock/owner' 2>/dev/null" || true)
+  if [ "${holder%%:*}" = "$(hostname -s)" ] && ! kill -0 "${holder##*:}" 2>/dev/null; then
+    ssh -o BatchMode=yes "$host" "rm -rf '$cand/$lock'"
+    continue
+  fi
+  i=$((i + 1))
+done
+if [ -z "$remote_dir" ]; then
+  echo "run-mutation-remote: 同じworktreeの遠隔実行が8本使用中。Macで流すこと" >&2
+  exit 75
+fi
+release_remote() {
+  ssh -o BatchMode=yes "$host" "rm -rf '$remote_dir/$lock'" 2>/dev/null || true
+}
+# 手元の実行を止めても、sshを切るだけでは向こうの実行は止まらない（2026-12-10）。向こうのtimeoutのPID（プロセス
+# グループの長。GNU timeoutは自分をグループの長にし、子孫は同じグループに入る）にTERMを送ってから印を消す。
+stop_remote() {
+  ssh -o BatchMode=yes "$host" "p=\$(cat '$remote_dir/$lock/pid' 2>/dev/null) && [ -n \"\$p\" ] && kill -TERM -- -\$p" 2>/dev/null || true
+  [ -n "${ssh_pid:-}" ] && kill "$ssh_pid" 2>/dev/null || true
+}
+trap release_remote EXIT
+trap 'stop_remote; release_remote; trap - EXIT; exit 130' INT
+trap 'stop_remote; release_remote; trap - EXIT; exit 143' TERM
 # 作業ツリーをそのまま送る（未コミットの変更も含む）。.gitignoreの対象、build/、docs.local/、.gitは送らない。
-# 向こうのbuild/は残すので、2回目からは差分ビルドになる。
-rsync -a --delete --exclude=/build/ --exclude=/docs.local/ --exclude=/.git --exclude=/mut-out.json \
+# 向こうのbuild/は残すので、2回目からは差分ビルドになる。更新時刻は写さず、中身が変わったファイルだけを送る
+# （--checksum）。Macの更新時刻を写すと、前回の遠隔ビルドより前に手元で直したファイルがビルドより古く見え、
+# makeが組み直さずに古いバイナリで判定していた（2026-12-10、RTDB-12）。送ったファイルは向こうの今の時刻になる。
+rsync -rlpD --checksum --delete --exclude=/build/ --exclude=/docs.local/ --exclude=/.git --exclude=/mut-out.json --exclude=/.femu-remote-lock \
   --filter=':- .gitignore' ./ "$host:$remote_dir/"
 
 secs=$(( left * 60 ))
 echo "run-mutation-remote: ${host}:${remote_dir} で実行する（上限${left}分、メモリ${mem}）" >&2
 rc=0
-ssh -o BatchMode=yes "$host" "cd '$remote_dir' && export PATH=\$HOME/work/femu-offload/tmtc-src/build:\$PATH TMT_REAL_CC=/usr/bin/clang FEMU_MUT_SLOT_DIR=\$HOME/work/femu-offload/slots FEMU_MUT_SLOTS=$slots FEMU_MUT_MAX_LOAD=48 && rm -f mut-out.json && timeout --signal=TERM --kill-after=60 $secs systemd-run --user --scope -q -p MemoryMax=$mem -p MemorySwapMax=0 sh scripts/run-mutation.sh -j 16 $args" || rc=$?
+# 前面のsshを待つ間はTERMの処理が遅れるので、裏で走らせてwaitで待つ（waitはシグナルで抜ける）。
+ssh -n -o BatchMode=yes "$host" "cd '$remote_dir' && export PATH=\$HOME/work/femu-offload/tmtc-src/build:\$PATH TMT_REAL_CC=/usr/bin/clang FEMU_MUT_SLOT_DIR=\$HOME/work/femu-offload/slots FEMU_MUT_SLOTS=$slots FEMU_MUT_MAX_LOAD=48 && rm -f mut-out.json && echo \$\$ > '$lock/pid' && FEMU_MUT_MEMORY_MAX=$mem exec timeout --signal=TERM --kill-after=60 $secs sh scripts/run-mutation.sh -j 16 $args" &
+ssh_pid=$!
+wait "$ssh_pid" || rc=$?
 if [ -n "$out" ]; then
   if scp -q "$host:$remote_dir/mut-out.json" "$out" 2>/dev/null; then
     echo "run-mutation-remote: 結果を $out に持ち帰った" >&2

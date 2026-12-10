@@ -1,0 +1,14 @@
+# Pub/Sub PS-6: a seek of one subscription (native/pubsub/femu_ps_snapshot.c, femu_ps_delivery.c; reference:
+# crates/fireemu-core-pubsub/src/state.rs:2005-2040,2660-2700, subscription.rs:1226-1330). Three messages: m1 (kind=keep,
+# key k) at 100 s, m2 (kind=drop) at 200 s, and m3 (kind=keep, key k) at 400 s when Later publishes it after the
+# snapshot was taken. Entry is what happened to m1 before: still available, leased (the client keeps the ack id),
+# acknowledged, or reserved for the dead-letter topic after five lapsed leases (its destination is missing). Target
+# is the seek: to 0 s, to 150 s, to 300 s, or to a snapshot of the subscription taken after Entry. test_ps_6_pict
+# (test/test_ps_6.inc) runs each row: the replayed messages in publish order with a fresh delivery attempt, the old
+# ack id acknowledging nothing, and the superseded transfer refused.
+Target: time-start, time-middle, time-end, snapshot
+Subscription: plain, ordered, filtered, dead-letter
+Entry: available, leased, acked, reserved
+Later: none, published
+
+IF [Entry] = "reserved" THEN [Subscription] = "dead-letter";

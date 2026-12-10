@@ -1622,6 +1622,108 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   free(after);
   free(target_copy);
   femu_rtdb_db_destroy(db);
+#elif defined(FEMU_FUZZ_TARGET_UI_PATH)
+#include "femu_ui.h"
+#include "femu_ui_assets.h"
+
+/* The Emulator UI's path rules (native/ui): the static-file classification against an independent restatement of
+   the reference `resolve_with`, the embedded table never answering a name with `..` or the configuration file, the
+   forwarded-path rule against a decode-then-split restatement, and the page rendering never letting `<` of the
+   configuration through. */
+static bool uip_has_dotdot(const uint8_t *p, size_t n) {
+  for (size_t i = 0U; i + 1U < n; i++) {
+    if (p[i] == '.' && p[i + 1U] == '.') return true;
+  }
+  return false;
+}
+
+static int uip_hex(uint8_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* Decodes the whole path first, then looks for a `.` or `..` segment. */
+static bool uip_forward_oracle(const uint8_t *p, size_t n) {
+  uint8_t *d = malloc(n + 1U);
+  FUZZ_REQUIRE(d != NULL);
+  size_t m = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (p[i] == '%' && i + 2U < n && uip_hex(p[i + 1U]) >= 0 && uip_hex(p[i + 2U]) >= 0) {
+      d[m++] = (uint8_t)(uip_hex(p[i + 1U]) * 16 + uip_hex(p[i + 2U]));
+      i += 2U;
+    } else {
+      d[m++] = p[i];
+    }
+  }
+  bool ok = true;
+  size_t start = 0U;
+  for (size_t i = 0U; i <= m; i++) {
+    if (i < m && d[i] != '/') continue;
+    size_t len = i - start;
+    if ((len == 1U && d[start] == '.') || (len == 2U && d[start] == '.' && d[start + 1U] == '.')) ok = false;
+    start = i + 1U;
+  }
+  free(d);
+  return ok;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size > 8192U) return 0;
+  /* Classification. */
+  size_t off = 0U;
+  femu_ui_path_class_t cls = femu_ui_path_classify(data, size, &off);
+  FUZZ_REQUIRE(off <= size);
+  for (size_t i = 0U; i < off; i++) FUZZ_REQUIRE(data[i] == '/');
+  FUZZ_REQUIRE(off == size || data[off] != '/');
+  const uint8_t *rel = data + off;
+  size_t rlen = size - off;
+  bool is_index = rlen == 0U || (rlen == 10U && memcmp(rel, "index.html", 10U) == 0);
+  bool refused = !is_index && ((rlen == 15U && memcmp(rel, "fireemu-ui.json", 15U) == 0) || uip_has_dotdot(rel, rlen));
+  size_t last = 0U;
+  for (size_t i = 0U; i < rlen; i++) {
+    if (rel[i] == '/') last = i + 1U;
+  }
+  bool dotted = memchr(rel + last, '.', rlen - last) != NULL;
+  femu_ui_path_class_t want = is_index ? FEMU_UI_PATH_INDEX
+                              : refused ? FEMU_UI_PATH_REFUSED
+                              : dotted  ? FEMU_UI_PATH_FILE_ONLY
+                                        : FEMU_UI_PATH_FILE_OR_ROUTE;
+  FUZZ_REQUIRE(cls == want);
+  /* Resolution against the embedded bundle. */
+  size_t index = (size_t)-1;
+  femu_ui_asset_kind_t kind =
+      femu_ui_asset_resolve(femu_slice_from_bytes(data, size), femu_ui_bundle_files, femu_ui_bundle_file_count, &index);
+  if (kind == FEMU_UI_ASSET_FILE) {
+    FUZZ_REQUIRE(index < femu_ui_bundle_file_count);
+    const char *name = femu_ui_bundle_files[index].path;
+    FUZZ_REQUIRE(strlen(name) == rlen && memcmp(name, rel, rlen) == 0);
+    FUZZ_REQUIRE(!uip_has_dotdot(rel, rlen) && strcmp(name, "fireemu-ui.json") != 0);
+    FUZZ_REQUIRE(femu_ui_content_type(femu_slice_from_cstr(name)) != NULL);
+  } else if (kind == FEMU_UI_ASSET_INDEX) {
+    FUZZ_REQUIRE(cls == FEMU_UI_PATH_INDEX || cls == FEMU_UI_PATH_FILE_OR_ROUTE);
+  } else {
+    FUZZ_REQUIRE(cls == FEMU_UI_PATH_REFUSED || cls == FEMU_UI_PATH_FILE_ONLY);
+  }
+  /* The forwarded-path rule. */
+  FUZZ_REQUIRE(femu_ui_forward_path_ok(femu_slice_from_bytes(data, size)) == uip_forward_oracle(data, size));
+  /* The browser checks never read past the input. */
+  femu_slice_t whole = femu_slice_from_bytes(data, size);
+  bool controls = femu_ui_has_control_chars(whole);
+  if (femu_ui_host_is_local(whole)) FUZZ_REQUIRE(!controls);
+  /* The page: the input as the configuration text. */
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, size * 6U + 4096U)) return 0;
+  femu_slice_t page;
+  static const femu_ui_bundle_file_t k_page[1] = {
+      {"index.html", (const uint8_t *)"<html><head></head></html>", 26U}};
+  FUZZ_REQUIRE(femu_ui_render_index(k_page, 1U, whole, femu_slice_from_cstr("00"), &arena, &page));
+  size_t lt = 0U;
+  for (size_t i = 0U; i < page.len; i++) lt += page.ptr[i] == '<' ? 1U : 0U;
+  /* The page's own tags (`<html>`, `<head>`, `</head>`, `</html>`) and the script's two. */
+  FUZZ_REQUIRE(lt == 6U);
+  femu_arena_destroy(&arena);
   return 0;
 }
 
