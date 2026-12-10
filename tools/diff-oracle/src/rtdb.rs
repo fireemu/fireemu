@@ -2742,8 +2742,11 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     }
     sections.push(("literals at the guard", cases.len()));
     let mut rng = Rng(0x7265_6765_7831_3262);
-    // The reference takes seconds and gigabytes for some of these; FEMU_RTDB_REGEX_RANDOM asks for more of them.
-    let random: usize = std::env::var("FEMU_RTDB_REGEX_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(30_000);
+    // The reference takes seconds and gigabytes for some of these, and the product up to its bound of 100,000,000
+    // steps (seconds) for others, so `make diff-test` asks 3,000 (the ones test/data/rtdb/regex-admission.golden also
+    // holds). FEMU_RTDB_REGEX_RANDOM=30000 asks the full set of the verification (with FEMU_RTDB_REGEX_ANSWERS, the
+    // reference's answers are kept between runs).
+    let random: usize = std::env::var("FEMU_RTDB_REGEX_RANDOM").ok().and_then(|n| n.parse().ok()).unwrap_or(3_000);
     for i in 0..random {
         push(&mut cases, regex_random(&mut rng));
         if i == 2999 {
