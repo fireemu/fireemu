@@ -19,6 +19,7 @@
   X(test_ui_1_static_assets)      \
   X(test_ui_1_guard)              \
   X(test_ui_1_guard_unit)         \
+  X(test_ui_1_guard_pict)         \
   X(test_ui_1_firestore_front)    \
   X(test_ui_1_auth_front)         \
   X(test_ui_1_storage_front)      \
@@ -574,6 +575,94 @@ static const char *ui1_guard(const char *method, const char *path, const char *q
   r->header_count = header_count;
   *status = 0U;
   return femu_ui_guard(femu_slice_from_cstr("0123456789abcdef"), r, status);
+}
+
+/* The browser policy over the pairwise table `verification/pict/ui-guard.tsv`, through the port: the expected answer
+   follows the reference's order (a target the HTTP parser refuses, a preflight, the Origin, the Host, then the
+   route and, under /ui/api, the token). A refused answer never carries the control token. */
+static FEMU_TEST_NOINLINE void test_ui_1_guard_pict(void) {
+  static const char *const k_methods[] = {"GET", "POST", "OPTIONS"};
+  static const char *const k_areas[] = {"root", "page", "asset", "api_config", "api_hosting"};
+  static const char *const k_hosts[] = {"loopback_ip", "localhost", "ipv6", "suffix_localhost", "foreign", "missing",
+                                        "repeated"};
+  static const char *const k_host_lines[] = {"Host: 127.0.0.1:4000\r\n", "Host: localhost:4000\r\n", "Host: [::1]:4000\r\n",
+                                             "Host: foo.localhost:4000\r\n", "Host: attacker.example\r\n", "",
+                                             "Host: localhost\r\nHost: localhost\r\n"};
+  static const char *const k_origins[] = {"none", "loopback", "foreign", "null", "repeated"};
+  static const char *const k_origin_lines[] = {"", "Origin: http://localhost:4000\r\n", "Origin: https://evil.example\r\n",
+                                               "Origin: null\r\n",
+                                               "Origin: http://localhost:4000\r\nOrigin: http://localhost:4000\r\n"};
+  static const char *const k_tokens[] = {"right", "none", "wrong", "lower_scheme", "query_only"};
+  static const char *const k_targets[] = {"plain", "control"};
+  const char *asset = NULL;
+  for (size_t i = 0U; i < femu_ui_bundle_file_count && asset == NULL; i++) {
+    if (strcmp(femu_ui_bundle_files[i].path, "index.html") != 0) asset = femu_ui_bundle_files[i].path;
+  }
+  CHECK(asset != NULL);
+  femu_server_t srv;
+  ui1_start(&srv);
+  FILE *fp = fopen("verification/pict/ui-guard.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256];
+  char *cols[8];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U, admitted = 0U;
+  static char req[4096];
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (line[0] == '\n' || line[0] == '\0') continue;
+    CHECK(split_tsv_cols(line, cols, 8U) == 6U);
+    int method = s3_pick(cols[0], k_methods, 3U), area = s3_pick(cols[1], k_areas, 5U);
+    int host = s3_pick(cols[2], k_hosts, 7U), origin = s3_pick(cols[3], k_origins, 5U);
+    int token = s3_pick(cols[4], k_tokens, 5U), target = s3_pick(cols[5], k_targets, 2U);
+    CHECK(method >= 0 && area >= 0 && host >= 0 && origin >= 0 && token >= 0 && target >= 0);
+    rows++;
+    char path[256];
+    switch (area) {
+      case 0: snprintf(path, sizeof(path), "/"); break;
+      case 1: snprintf(path, sizeof(path), "/ui/settings"); break;
+      case 2: snprintf(path, sizeof(path), "/ui/%s", asset); break;
+      case 3: snprintf(path, sizeof(path), "/ui/api/config"); break;
+      default: snprintf(path, sizeof(path), "/ui/api/hosting"); break;
+    }
+    char query[160] = "";
+    if (token == 4) snprintf(query, sizeof(query), "?token=%s", srv.control_token);
+    if (target == 1) snprintf(query + strlen(query), sizeof(query) - strlen(query), "%sx=a\x01" "b", token == 4 ? "&" : "?");
+    char auth[160] = "";
+    if (token == 0) snprintf(auth, sizeof(auth), "Authorization: Bearer %s\r\n", srv.control_token);
+    if (token == 2) snprintf(auth, sizeof(auth), "Authorization: Bearer %064d\r\n", 0);
+    if (token == 3) snprintf(auth, sizeof(auth), "Authorization: bearer %s\r\n", srv.control_token);
+    int n = snprintf(req, sizeof(req), "%s %s%s HTTP/1.1\r\n%s%s%sConnection: close\r\nContent-Length: 0\r\n\r\n",
+                     k_methods[method], path, query, k_host_lines[host], k_origin_lines[origin], auth);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    ui1_exchange(&srv, femu_ui_bound_port(&srv), (const uint8_t *)req, (size_t)n, UI1_RESP);
+    unsigned want;
+    bool get = method == 0;
+    /* The shared HTTP/1.1 parser refuses a request without Host as malformed (RFC 9112 3.2) before the port's
+       guards; the reference's server leaves it to the guard (403). Both refuse. */
+    if (target == 1 || host == 5) {
+      want = 400U;
+    } else if (method == 2 || origin >= 2 || host >= 3) {
+      want = 403U;
+    } else if (area == 0) {
+      want = get ? 302U : 404U;
+    } else if (area <= 2) {
+      want = get ? 200U : 405U;
+    } else if (token != 0) {
+      want = 403U;
+    } else {
+      want = get ? 200U : 405U;
+    }
+    unsigned got = ui1_status(g_ui1_resp);
+    if (got != want) fprintf(stderr, "ui-guard row %zu (%s %s %s %s %s %s): want %u got %.300s\n", rows, cols[0], cols[1],
+                             cols[2], cols[3], cols[4], cols[5], want, g_ui1_resp);
+    CHECK(got == want);
+    bool reveals = want == 200U && (area == 1 || area == 3);
+    if (!reveals) CHECK(strstr(g_ui1_resp, srv.control_token) == NULL);
+    if (want != 400U && want != 403U) admitted++;
+  }
+  fclose(fp);
+  CHECK(rows >= 40U && admitted > 0U);
+  femu_server_destroy(&srv);
 }
 
 static FEMU_TEST_NOINLINE void test_ui_1_guard_unit(void) {
