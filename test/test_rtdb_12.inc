@@ -961,8 +961,8 @@ static void test_rtdb_12_lexical_edges(void) {
   rt12_expect_dump("{\"rules\":{\"\xF0""\x90""\x80""\x80""\":{\".read\":true}}}", "{\"\\xF0\\x90\\x80\\x80\":{.read=true}}");
   rt12_expect_dump("{\"rules\":{\"\\ud800\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBD\\x000\":{.read=true}}");
   rt12_expect_dump("{\"rules\":{\"\\ud800x\":{\".read\":true}}}", "{!\"\\xEF\\xBF\\xBDx\\x000\":{.read=true}}");
-  /* String escapes decode as JavaScript's do: the six letters, `\\x` and `\\u` with their digits (or the letter
-     itself when the digits are short), legacy octal up to \\377, anything else as itself. */
+  /* String escapes decode as JavaScript's do: the six letters, `\x` and `\u` with their digits (or the letter
+     itself when the digits are short), legacy octal up to \377, anything else as itself. */
   rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\n\\\\t\\\\r\\\\b\\\\f\\\\v' == auth.uid\"}}", "{.read=(== @0:B s:\"\\x0A\\x09\\x0D\\x08\\x0C\\x0B\" (.uid @18:SNBJE v:auth))}");
   rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\x41\\\\u0042\\\\x4g\\\\u12' == auth.uid\"}}", "{.read=(== @0:B s:\"ABx4gu12\" (.uid @24:SNBJE v:auth))}");
   rt12_expect_dump("{\"rules\":{\".read\":\"'\\\\x' == auth.uid\"}}", "{.read=(== @0:B s:\"x\" (.uid @8:SNBJE v:auth))}");
