@@ -26,7 +26,14 @@
   X(test_s7d_s9_page_hides_hidden_entries) \
   X(test_s7d_s9_max_results_zero_same_answer) \
   X(test_s7d_s9_max_results_zero_continues) \
-  X(test_s7d_s9_paging_model)
+  X(test_s7d_s9_paging_model) \
+  X(test_s7d_idt_strict_admits_mock) \
+  X(test_s7d_idt_strict_refuses_without_setting) \
+  X(test_s7d_idt_tampered_rs256) \
+  X(test_s7d_idt_foreign_project) \
+  X(test_s7d_idt_emulator_profile) \
+  X(test_s7d_idt_near_misses) \
+  X(test_s7d_idt_unknown_tenant)
 
 #define S7D_BUCKET "demo-app.appspot.com"
 
@@ -1367,3 +1374,228 @@ static FEMU_TEST_NOINLINE void test_s7d_s9_paging_model(void) { s7d_paging_model
  * `list-pub-delim` row (`test_s7d_gap_s9_rows`). Not registered. */
 static FEMU_TEST_NOINLINE void test_s7d_gap_paging_folded_entry(void) __attribute__((unused));
 static FEMU_TEST_NOINLINE void test_s7d_gap_paging_folded_entry(void) { s7d_paging_model(true); }
+
+/* --- storage_unsigned_id_tokens.rs --- */
+
+/* Each user reads only under their own uid, so the decision depends on the token's claims. */
+#define S7D_OWNER_RULES \
+  "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /users/{uid}/{path=**} { allow read: if request.auth != null && request.auth.uid == uid; } } }"
+
+/* A port in the given profile with `auth.allowUnsignedIdTokens` set as asked (`state`, storage_unsigned_id_tokens.rs:25). */
+static void s7d_idt_open(s2_env_t *s, bool strict, bool allow_unsigned) {
+  s5_open(s, strict, S7D_OWNER_RULES);
+  s->e.svc.profile.auth_allow_unsigned_id_tokens = allow_unsigned;
+  /* The project the tokens' audience and issuer are judged against (`StorageState::project`). */
+  s->e.svc.project_id = femu_slice_from_cstr("demo-app");
+}
+
+/* `token` (storage_unsigned_id_tokens.rs:57): the unpadded Base64url of the header and the payload, then `signature`
+ * as given. */
+static const char *s7d_token(s2_env_t *s, const char *header, const char *payload, const char *signature) {
+  femu_slice_t h64, p64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(header), &s->e.arena, &h64) == FEMU_CRYPTO_OK);
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload), &s->e.arena, &p64) == FEMU_CRYPTO_OK);
+  size_t cap = h64.len + p64.len + strlen(signature) + 4U;
+  char *out = (char *)femu_arena_alloc(&s->e.arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "%.*s.%.*s.%s", (int)h64.len, (const char *)h64.ptr, (int)p64.len, (const char *)p64.ptr, signature);
+  return out;
+}
+
+static const char *s7d_mock_payload(s2_env_t *s, const char *sub, const char *project) {
+  char *out = (char *)femu_arena_alloc(&s->e.arena, 512U);
+  CHECK(out != NULL);
+  snprintf(out, 512U,
+           "{\"iss\":\"https://securetoken.google.com/%s\",\"aud\":\"%s\",\"iat\":0,\"exp\":3600,\"auth_time\":0,\"sub\":\"%s\","
+           "\"user_id\":\"%s\",\"firebase\":{\"sign_in_provider\":\"custom\",\"identities\":{}}}",
+           project, project, sub, sub);
+  return out;
+}
+
+#define S7D_MOCK_HEADER "{\"alg\":\"none\",\"type\":\"JWT\"}"
+
+/* What `createMockUserToken` (`@firebase/util`) sends for `authenticatedContext(sub)`. */
+static const char *s7d_mock_user_token(s2_env_t *s, const char *sub) {
+  return s7d_token(s, S7D_MOCK_HEADER, s7d_mock_payload(s, sub, "demo-app"), "");
+}
+
+static const char *s7d_tampered_rs256(s2_env_t *s, const char *sub) {
+  femu_slice_t sig;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("not a signature"), &s->e.arena, &sig) == FEMU_CRYPTO_OK);
+  char *text = (char *)femu_arena_alloc(&s->e.arena, sig.len + 1U);
+  CHECK(text != NULL);
+  memcpy(text, sig.ptr, sig.len);
+  text[sig.len] = '\0';
+  return s7d_token(s, "{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"JWT\"}", s7d_mock_payload(s, sub, "demo-app"), text);
+}
+
+/* `Scheme token`. */
+static const char *s7d_scheme(s2_env_t *s, const char *scheme, const char *token) {
+  size_t cap = strlen(scheme) + strlen(token) + 2U;
+  char *out = (char *)femu_arena_alloc(&s->e.arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "%s %s", scheme, token);
+  return out;
+}
+
+/* `read` (storage_unsigned_id_tokens.rs:90): a metadata read of a missing object under `users/<owner>/`: 404 when the rule
+ * admits the caller, 403 when it does not, 401 when the credential is refused. The body stays in `g_s2`. */
+static uint16_t s7d_idt_read(s2_env_t *s, const char *owner, const char *authorization) {
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" SS_BUCKET "/o/users%%2F%s%%2Fa.txt", owner);
+  return s5_req(s, "GET", target, S5_HDRS({"authorization", authorization}), "");
+}
+
+/* Ports `strict_with_the_setting_admits_the_mock_token_on_both_schemes` (storage_unsigned_id_tokens.rs:108). */
+static FEMU_TEST_NOINLINE void test_s7d_idt_strict_admits_mock(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, true, true);
+  static const char *const k_schemes[] = {"Firebase", "Bearer"};
+  for (size_t i = 0U; i < 2U; i++) {
+    const char *credential = s7d_scheme(&s, k_schemes[i], s7d_mock_user_token(&s, "alice"));
+    CHECK(s7d_idt_read(&s, "alice", credential) == 404U);
+    /* Still an identity: another user's path is denied by the rule, in production's bytes. */
+    CHECK(s7d_idt_read(&s, "bob", credential) == 403U);
+    CHECK(femu_slice_eq(g_s2.body, femu_slice_from_cstr("{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}")));
+  }
+  s2_close(&s);
+}
+
+/* Ports `strict_without_the_setting_refuses_with_todays_response` (storage_unsigned_id_tokens.rs:125): the mock token is
+ * refused with a 401 in the Google error envelope (`UNAUTHENTICATED`, `invalid ID token: ...`). The exact reason is
+ * `test_s7d_gap_idt_strict_reason`. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_strict_refuses_without_setting(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, true, false);
+  CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_mock_user_token(&s, "alice"))) == 401U);
+  CHECK(s3_at(s3_body(&s), "error.code") != NULL && s3_at(s3_body(&s), "error.code")->u.int64_val == 401);
+  CHECK(strncmp(s7d_str(&s, "error.message"), "invalid ID token: ", 18U) == 0);
+  CHECK(strcmp(s7d_str(&s, "error.status"), "UNAUTHENTICATED") == 0);
+  s2_close(&s);
+}
+
+/* GAP of the same test: the reference's body is exactly
+ * `{"error":{"code":401,"message":"invalid ID token: token expired","status":"UNAUTHENTICATED"}}` in the two-space
+ * layout (the mock token's `exp` is 3600, long past; `validate_token_claims` reads the session epoch only while session
+ * isolation is active, jwt.rs:1423-1431, so it reaches the expiry at 1437). This build reads the project's session epoch
+ * first (`femu_bearer_check_claims`, native/services/femu_bearer.c:200-203) and answers
+ * `invalid ID token: fireemu session epoch does not match`. Not registered. */
+static FEMU_TEST_NOINLINE void test_s7d_gap_idt_strict_reason(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7d_gap_idt_strict_reason(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, true, false);
+  CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_mock_user_token(&s, "alice"))) == 401U);
+  CHECK(femu_slice_eq(g_s2.body, femu_slice_from_cstr("{\n  \"error\": {\n    \"code\": 401,\n    \"message\": \"invalid ID token: token expired\",\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}")));
+  s2_close(&s);
+}
+
+/* Ports `a_tampered_rs256_token_is_refused_whatever_the_setting` (storage_unsigned_id_tokens.rs:137): 401 under strict,
+ * an anonymous caller (403) in the emulator profile, with the setting on or off. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_tampered_rs256(void) {
+  for (int allow = 0; allow < 2; allow++) {
+    s2_env_t s;
+    s7d_idt_open(&s, true, allow != 0);
+    CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_tampered_rs256(&s, "alice"))) == 401U);
+    s2_close(&s);
+    s7d_idt_open(&s, false, allow != 0);
+    CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_tampered_rs256(&s, "alice"))) == 403U);
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_mock_token_of_another_project_keeps_the_strict_refusal` (storage_unsigned_id_tokens.rs:161): a mock token
+ * minted for another project keeps production's 403 under strict. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_foreign_project(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, true, true);
+  const char *foreign = s7d_token(&s, S7D_MOCK_HEADER, s7d_mock_payload(&s, "alice", "demo-other"), "");
+  CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", foreign)) == 403U);
+  CHECK(sp_body_has(&(sp_world_t){.body = g_s2.body}, "Permission denied."));
+  s2_close(&s);
+}
+
+/* Ports `the_emulator_profile_is_unchanged_and_the_setting_can_refuse` (storage_unsigned_id_tokens.rs:179), its first
+ * half: with the setting on, the emulator profile takes the mock token (404 for the user's own path, 403 for another's).
+ * The setting off is `test_s7d_gap_idt_emulator_setting_refuses`. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_emulator_profile(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, false, true);
+  const char *credential = s7d_scheme(&s, "Firebase", s7d_mock_user_token(&s, "alice"));
+  CHECK(s7d_idt_read(&s, "alice", credential) == 404U);
+  CHECK(s7d_idt_read(&s, "bob", credential) == 403U);
+  s2_close(&s);
+}
+
+/* GAP of the same test, second half: with `auth.allowUnsignedIdTokens` false the reference's emulator profile refuses
+ * the mock token (401: `RulesTokenPolicy::new(token_acceptance, allow_unsigned_id_tokens)`, storage.rs:2787). This
+ * build's emulator profile takes an unsigned token as a mock user whatever the setting (`se_resolve_principal`,
+ * native/services/femu_storage.c:4569-4640, reads no `auth_allow_unsigned_id_tokens`; only the strict path does, in
+ * `se_resolve_verified_principal` at 4540) and answers 404. Not registered. */
+static FEMU_TEST_NOINLINE void test_s7d_gap_idt_emulator_setting_refuses(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7d_gap_idt_emulator_setting_refuses(void) {
+  s2_env_t s;
+  s7d_idt_open(&s, false, false);
+  CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_mock_user_token(&s, "alice"))) == 401U);
+  s2_close(&s);
+}
+
+/* Ports `strict_near_misses_get_the_same_answer_whatever_the_setting` (storage_unsigned_id_tokens.rs:191): tokens next to
+ * the unsigned shape that count as signed get, under strict, the same answer with the setting on as with it off, and
+ * none is admitted as its claimed user. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_near_misses(void) {
+  s2_env_t allowing, refusing;
+  s7d_idt_open(&allowing, true, true);
+  s7d_idt_open(&refusing, true, false);
+  const char *payload = s7d_mock_payload(&allowing, "alice", "demo-app");
+  femu_slice_t padded;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"type\":\"JWT\"}"), &allowing.e.arena, &padded) == FEMU_CRYPTO_OK);
+  femu_slice_t payload64;
+  CHECK(femu_base64url_encode(femu_slice_from_cstr(payload), &allowing.e.arena, &payload64) == FEMU_CRYPTO_OK);
+  char padded_token[1024], four_segments[1024];
+  snprintf(padded_token, sizeof(padded_token), "%.*s=.%.*s.", (int)padded.len, (const char *)padded.ptr, (int)payload64.len, (const char *)payload64.ptr);
+  snprintf(four_segments, sizeof(four_segments), "%s.", s7d_mock_user_token(&allowing, "alice"));
+  const struct {
+    const char *name, *token;
+  } k_near[] = {
+      {"alg None", s7d_token(&allowing, "{\"alg\":\"None\",\"type\":\"JWT\"}", payload, "")},
+      {"alg NONE", s7d_token(&allowing, "{\"alg\":\"NONE\"}", payload, "")},
+      {"none with a signature", s7d_token(&allowing, "{\"alg\":\"none\",\"type\":\"JWT\"}", payload, "c2ln")},
+      {"RS256 without a signature", s7d_token(&allowing, "{\"alg\":\"RS256\"}", payload, "")},
+      {"no alg", s7d_token(&allowing, "{\"type\":\"JWT\"}", payload, "")},
+      {"header not an object", s7d_token(&allowing, "\"none\"", payload, "")},
+      {"padded header", padded_token},
+      {"four segments", four_segments},
+  };
+  for (size_t i = 0U; i < sizeof(k_near) / sizeof(k_near[0]); i++) {
+    const char *credential = s7d_scheme(&allowing, "Firebase", k_near[i].token);
+    uint16_t with = s7d_idt_read(&allowing, "alice", credential);
+    char with_body[2048];
+    size_t with_len = g_s2.body.len < sizeof(with_body) ? g_s2.body.len : sizeof(with_body);
+    memcpy(with_body, g_s2.body.ptr, with_len);
+    uint16_t without = s7d_idt_read(&refusing, "alice", credential);
+    if (with != without) fprintf(stderr, "%s: setting on %u, off %u\n", k_near[i].name, with, without);
+    CHECK(with == without);
+    CHECK(g_s2.body.len == with_len && memcmp(with_body, g_s2.body.ptr, with_len) == 0);
+    if (with == 404U) fprintf(stderr, "%s was admitted as alice\n", k_near[i].name);
+    CHECK(with != 404U);
+  }
+  s2_close(&allowing);
+  s2_close(&refusing);
+}
+
+/* Ports `a_mock_token_of_an_unknown_tenant_is_refused_whatever_the_setting` (storage_unsigned_id_tokens.rs:230): a mock
+ * token that names a tenant is checked against the tenant registry before the setting is consulted, so an unknown
+ * tenant is 401 `unknown tenant` with the setting on or off. */
+static FEMU_TEST_NOINLINE void test_s7d_idt_unknown_tenant(void) {
+  for (int allow = 1; allow >= 0; allow--) {
+    s2_env_t s;
+    s7d_idt_open(&s, true, allow != 0);
+    const char *tenant_mock = s7d_token(&s, S7D_MOCK_HEADER,
+                                        "{\"iss\":\"https://securetoken.google.com/demo-app\",\"aud\":\"demo-app\",\"iat\":0,"
+                                        "\"exp\":3600,\"auth_time\":0,\"sub\":\"alice\",\"firebase\":{\"tenant\":\"tenant-x\"}}",
+                                        "");
+    CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", tenant_mock)) == 401U);
+    CHECK(sp_body_has(&(sp_world_t){.body = g_s2.body}, "unknown tenant"));
+    s2_close(&s);
+  }
+}
