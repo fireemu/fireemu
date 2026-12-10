@@ -90,7 +90,11 @@ void proof_rtdb_rules_unit_escape(void) {
     __CPROVER_assume(chars[i] <= 0x10FFFFU);
   }
   chars[0] = 'u';
-  owner_t owner = {NULL, 0U, 0U};
+  /* The owner's list is a fixed array (a refusal records two blocks): growing it through realloc would put pointers
+     in a dynamic object written at a symbolic index, a shape CBMC 6.11 may convert wrongly
+     (verification/cbmc/tools/run_prog.sh). */
+  void *slots[4];
+  owner_t owner = {slots, 0U, 4U};
   reader_t r;
   memset(&r, 0, sizeof(r));
   r.chars = chars;
@@ -128,6 +132,4 @@ void proof_rtdb_rules_unit_escape(void) {
     assert(r.failed && (r.oom || (r.error != NULL && r.error->line == line0 && r.error->column == column0 + units)));
     assert(r.oom || strcmp(r.error->message, "Parse error.") == 0);
   }
-  for (size_t i = 0U; i < owner.count; i++) free(owner.blocks[i]);
-  free(owner.blocks);
 }
