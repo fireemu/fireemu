@@ -35,6 +35,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
+#include "femu_control_sessions.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
@@ -25229,6 +25230,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_auth_tenants.inc"
 #include "test_strict_auth_3.inc"
 #include "test_strict_auth_4.inc"
+#include "test_strict_auth_5.inc"
 #include "test_strict_firestore.inc"
 #include "test_strict_firestore_2.inc"
 #include "test_strict_firestore_3.inc"
@@ -25403,6 +25405,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_AUTH_TENANTS(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_3(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_4(X) \
+  FEMU_TEST_SUITES_STRICT_AUTH_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_2(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_3(X) \

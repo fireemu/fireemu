@@ -157,6 +157,9 @@ typedef struct {
   const femu_slice_t *auth_api_keys; /* `auth.apiKeys`: none declared accepts any key */
   size_t auth_api_key_count;
   bool id_token_signing_session_rsa; /* `auth.idTokenSigning`: `session-rsa` (true) or `unsigned-emulator` */
+  /* The control API's session registry (`femu_session_registry_t`, native/io), set by the server once it exists;
+   * Auth serves a registered project from its own store and takes its API keys (`femu_auth_project.c`). */
+  const void *auth_sessions;
   const femu_profile_signer_key_t *auth_custom_token_signers; /* `auth.customTokenSigners` */
   size_t auth_custom_token_signer_count;
 
