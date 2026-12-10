@@ -176,5 +176,10 @@ schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted
 schedule_tlc_violation PubsubSeek commit_ignores_snapshots CapturesLater
 schedule_tlc_violation PubsubSeek commit_by_id NoStaleEffect
 schedule_tlc_violation PubsubSeek release_shared_always RetainedExact
+# Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
+schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
+schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
