@@ -1305,13 +1305,13 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   ps7_spin(&srv, fd, &rx);
   CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL));
   CHECK(!ps7_grpc_ended(&rx, 11U, &status, &count, NULL));
+  CHECK(femu_ps_port_waiting_pulls(&srv) == 2U);
   g_ps7_now += 1U;
-  /* One turn of the reactor: both answers come from the same tick. */
+  /* One turn of the reactor (one tick) settles both; the answers may take more turns to be written out. */
   (void)femu_server_step(&srv, 1);
-  for (int i = 0; i < 50; i++) {
-    ssize_t r = read(fd, rx.raw + rx.len, sizeof(rx.raw) - rx.len);
-    if (r > 0) rx.len += (size_t)r;
-  }
+  CHECK(femu_ps_port_waiting_pulls(&srv) == 0U);
+  fws_pump(&srv, fd, &rx, 11U, 0U, 2000);
+  fws_pump(&srv, fd, &rx, 9U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 9U, &status, &count, &first) && status == 0 && count == 1U && first == 0U);
   CHECK(ps7_grpc_ended(&rx, 11U, &status, &count, &first) && status == 0 && count == 1U && first == 0U);
 

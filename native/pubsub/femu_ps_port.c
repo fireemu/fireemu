@@ -140,6 +140,15 @@ femu_ps_pusher_t *femu_ps_port_pusher(femu_server_t *srv) {
   return NULL;
 }
 
+size_t femu_ps_port_waiting_pulls(femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) {
+      return ((ps_port_t *)srv->product_ctx[i])->pull_count;
+    }
+  }
+  return 0U;
+}
+
 static const char *reason_of(uint16_t status) {
   switch (status) {
     case 200U: return "OK";
