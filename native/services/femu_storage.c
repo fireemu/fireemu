@@ -7017,6 +7017,26 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   return se_reply_gcs_object(c, &m);
 }
 
+/* The project that owns `bucket` (`project_of_bucket`): the session registry's answer, or this service's project. */
+static femu_slice_t se_project_of_bucket(const se_ctx_t *c, femu_slice_t bucket) {
+  const femu_services_t *svc = c->svc;
+  if (svc->storage_bucket_project == NULL) return svc->project_id;
+  const char *owner = svc->storage_bucket_project(svc->storage_bucket_project_ctx, bucket);
+  return owner != NULL ? femu_slice_from_cstr(owner) : svc->project_id;
+}
+
+/* A copy into a bucket of another project crosses a tenancy boundary only with the owner credential, in both
+ * profiles (reference `dispatch` 4168-4179: `json_api_authenticated`). A repeated `Authorization` reads as none. */
+static bool se_copy_crosses_projects_refused(se_ctx_t *c, femu_slice_t src_bucket, femu_slice_t dst_bucket) {
+  if (femu_slice_eq(se_project_of_bucket(c, src_bucket), se_project_of_bucket(c, dst_bucket))) return false;
+  size_t auth_count = 0U;
+  for (size_t i = 0U; i < c->req->header_count; i++) auth_count += ascii_ieq_cstr(c->req->headers[i].name, "authorization") ? 1U : 0U;
+  femu_slice_t presented = femu_slice_from_cstr("");
+  if (auth_count == 1U && se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner")) return false;
+  (void)se_gcs_err(c, 403U, femu_slice_from_cstr("the destination bucket belongs to another project"), "forbidden");
+  return true;
+}
+
 static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t src_bucket,
                         femu_slice_t src_name,
@@ -7027,6 +7047,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   bool found = false, has_source_gen = false;
   uint64_t source_gen = 0ULL;
   femu_slice_t ct;
+  if (se_copy_crosses_projects_refused(c, src_bucket, dst_bucket)) return true;
   /* Production answers a copyTo with no body and the recorded `text/plain` type 400 `Parse Error` (reference
    * `gcs_copy`, V4-MD-copy); the official emulator copies. */
   if (c->strict && !rewrite && c->req->body.len == 0U && se_hdr(c, "content-type", &ct) && se_is_recorded_text_plain(ct)) {

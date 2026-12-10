@@ -38,7 +38,8 @@
   X(test_s7a_rules_firestore_read_cache_and_bound) \
   X(test_s7a_worker_project_resumable_audience) \
   X(test_s7a_boundary_bytes_multipart_is_refused) \
-  X(test_s7a_media_answer_has_bytes_and_cors)
+  X(test_s7a_media_answer_has_bytes_and_cors)   \
+  X(test_s7a_copy_into_another_session)
 
 static int g_s7a_strict;
 
@@ -1489,29 +1490,51 @@ static const char *s7a_bucket_project(const void *ctx, femu_slice_t bucket) {
   return s7a_slice_has(bucket, "demo-b") ? "demo-b" : NULL;
 }
 
-/* GAP, not registered: `a_copy_into_another_session_needs_the_owner_credential_or_the_capability` (storage.rs:5343). A
-   `copyTo` into a bucket another project owns is 403 with the message `the destination bucket belongs to another project`
-   for no credential, a bearer that is not the owner credential and a wrong `Basic` capability, and 200 for the owner
-   credential (the reference also takes the right capability, which this build has no concept of: no capability in
-   native/services/femu_storage.c). This build copies across the buckets of other projects whatever the credential: it
-   answers 200 to all of them (the destination bucket is never compared with the source's owner in the copy route;
-   `storage_bucket_project` is read only by `se_owner_project`, femu_storage.c:4467). */
-static FEMU_TEST_NOINLINE void test_s7a_gap_copy_into_another_session(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_copy_into_another_session(void) {
-  s2_env_t s;
-  s5_open(&s, true, SS_ALLOW_ALL);
-  s.e.svc.storage_bucket_project = s7a_bucket_project;
-  S7A_STATUS(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=src.txt&uploadType=media",
-                    S5_HDRS({"content-type", "text/plain"}), "hello"), 200U);
-  static const char *const k_auth[] = {NULL, "Bearer user", "Basic ZmlyZWVtdTp3cm9uZw==", "Bearer owner"};
-  static const uint16_t k_want[] = {403U, 403U, 403U, 200U};
-  for (size_t i = 0U; i < 4U; i++) {
-    char target[200];
-    snprintf(target, sizeof(target), S7A_B "/o/src.txt/copyTo/b/demo-b.appspot.com/o/c%zu.txt", i);
-    S7A_STATUS(s5_req(&s, "POST", target, S5_HDRS({"authorization", k_auth[i]}), ""), k_want[i]);
-    if (k_want[i] == 403U) CHECK(s7a_slice_has(g_s2.body, "the destination bucket belongs to another project"));
+/* Ports `a_copy_into_another_session_needs_the_owner_credential_or_the_capability` (storage.rs:5343; reference
+   `dispatch` 4168-4179). A `copyTo` or `rewriteTo` into a bucket another project owns is a tenancy boundary: only the
+   owner credential crosses it, in both profiles. No credential, a bearer that is not the owner credential, a wrong
+   `Basic` capability (this build has no capability at all), a repeated owner header, and a value with a control
+   character or of great length are 403 `forbidden` with the message `the destination bucket belongs to another
+   project`, and nothing is written there. A copy within the source's project needs no credential, as before. */
+static FEMU_TEST_NOINLINE void test_s7a_copy_into_another_session(void) {
+  static char long_auth[4200];
+  memset(long_auth, 'a', sizeof(long_auth) - 1U);
+  memcpy(long_auth, "Bearer owner", 12U);
+  long_auth[sizeof(long_auth) - 1U] = '\0';
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    s.e.svc.storage_bucket_project = s7a_bucket_project;
+    S7A_STATUS(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=src.txt&uploadType=media",
+                      S5_HDRS({"content-type", "text/plain"}), "hello"), 200U);
+    static const char *const k_denied[] = {NULL, "Bearer user", "Basic ZmlyZWVtdTp3cm9uZw==", "Bearer owner\x01",
+                                           "Bearer ownerx", "bearer owner"};
+    static const char *const k_verbs[] = {"copyTo", "rewriteTo"};
+    for (size_t v = 0U; v < 2U; v++) {
+      for (size_t i = 0U; i < sizeof(k_denied) / sizeof(k_denied[0]) + 1U; i++) {
+        const char *auth = i < sizeof(k_denied) / sizeof(k_denied[0]) ? k_denied[i] : long_auth;
+        char target[200], read[200];
+        snprintf(target, sizeof(target), S7A_B "/o/src.txt/%s/b/demo-b.appspot.com/o/d%zu-%zu.txt", k_verbs[v], v, i);
+        snprintf(read, sizeof(read), "/storage/v1/b/demo-b.appspot.com/o/d%zu-%zu.txt", v, i);
+        S7A_STATUS(s5_req(&s, "POST", target, S5_HDRS({"authorization", auth}), ""), 403U);
+        CHECK(s7a_slice_has(g_s2.body, "the destination bucket belongs to another project"));
+        CHECK(s7a_slice_has(g_s2.body, "\"forbidden\""));
+        S7A_STATUS(s5_req(&s, "GET", read, S5_HDRS({"authorization", "Bearer owner"}), ""), 404U);
+      }
+      /* Two `Authorization` headers read as none: never the owner. */
+      char target[200];
+      snprintf(target, sizeof(target), S7A_B "/o/src.txt/%s/b/demo-b.appspot.com/o/twice.txt", k_verbs[v]);
+      S7A_STATUS(s5_req(&s, "POST", target, S5_HDRS({"authorization", "Bearer owner"}, {"authorization", "Bearer owner"}),
+                        ""),
+                 403U);
+      /* The owner credential crosses; a copy within the project needs none. */
+      snprintf(target, sizeof(target), S7A_B "/o/src.txt/%s/b/demo-b.appspot.com/o/owner.txt", k_verbs[v]);
+      S7A_STATUS(s5_req(&s, "POST", target, S5_HDRS({"authorization", "Bearer owner"}), ""), 200U);
+      snprintf(target, sizeof(target), S7A_B "/o/src.txt/%s/b/" SS_BUCKET "/o/same%zu.txt", k_verbs[v], v);
+      S7A_STATUS(s5_req(&s, "POST", target, S5_NONE, ""), 200U);
+    }
+    s2_close(&s);
   }
-  s2_close(&s);
 }
 
 #define S7A_OWNED_RULES                                                                                          \
