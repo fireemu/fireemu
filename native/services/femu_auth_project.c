@@ -37,7 +37,7 @@ static bool pj_range(femu_arena_t *arena, femu_slice_t project, femu_slice_t *lo
   uint8_t *b = (uint8_t *)femu_arena_alloc(arena, p + project.len + 1U);
   if (a == NULL || b == NULL) return false;
   memcpy(a, kDataPrefix, p);
-  memcpy(a + p, project.ptr, project.len);
+  if (project.len > 0U) memcpy(a + p, project.ptr, project.len);
   memcpy(b, a, p + project.len);
   a[p + project.len] = (uint8_t)'/';
   b[p + project.len] = (uint8_t)'0';

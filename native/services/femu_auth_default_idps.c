@@ -170,7 +170,7 @@ static femu_slice_t didp_key(femu_arena_t *arena, femu_slice_t id) {
   uint8_t *k = (uint8_t *)femu_arena_alloc(arena, p + id.len);
   if (k == NULL) return femu_slice_from_bytes(NULL, 0U);
   memcpy(k, kDidpPrefix, p);
-  memcpy(k + p, id.ptr, id.len);
+  if (id.len > 0U) memcpy(k + p, id.ptr, id.len);
   return femu_slice_from_bytes(k, p + id.len);
 }
 

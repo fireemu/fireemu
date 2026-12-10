@@ -35,7 +35,8 @@
   X(test_strict_auth_5_second_factor_edges) \
   X(test_strict_auth_5_default_idp_edges) \
   X(test_strict_auth_5_oidc_edges) \
-  X(test_strict_auth_5_session_project_edges)
+  X(test_strict_auth_5_session_project_edges) \
+  X(test_strict_auth_5_session_key_lifecycle)
 
 static const char kSa5Accounts[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts";
 static const char kSa5Update[] = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
@@ -2593,4 +2594,98 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project_edges(void) {
   e.svc.profile.auth_sessions = NULL;
   femu_sessions_destroy(reg);
   sac_close(&e);
+}
+
+/* --- The session key through a reset or a restore --- */
+
+/* One Storage read of `/v0/b/p1.appspot.com/o/sk.txt` with `Bearer <token>`. */
+static uint16_t sa5_storage_read(sac_env_t *e, const char *token) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/v0/b/p1.appspot.com/o/sk.txt");
+  const char *authz = sa5_fmt(e, "Bearer %s", token);
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(authz)};
+  req.header_count = 1U;
+  const char *reason = NULL, *ct = NULL;
+  femu_http_header_t xh[40];
+  size_t xhc = 0U;
+  uint16_t st = 0U;
+  femu_slice_t body;
+  CHECK(femu_storage_serve_http1(&e->svc, &req, femu_slice_from_cstr("p1"), e->c.now, &e->arena, &st, &reason, &ct, xh, 40U, &xhc, &body));
+  return st;
+}
+
+/* A signing session (`auth.idTokenSigning: session-rsa`) retires its key at a reset and at a restore in either
+   profile, so a token signed before stops verifying on Firestore and Storage, as the reference refuses it (daemon.rs
+   2420 gives every store its lifecycle epoch; jwt.rs `validate_token_claims` 1429 `WrongSessionEpoch`, and with a
+   signer `mock_fallback` 1117-1149 offers no unsigned path). The account signs in again and its new token stands.
+   An emulator session that does not sign keeps the official emulator's unsigned tokens as before. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
+  for (int cfg = 0; cfg < 8; cfg++) {
+    bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0, restore = (cfg & 4) != 0;
+    sac_env_t e;
+    sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    e.svc.project_id = femu_slice_from_cstr("p1");
+    e.svc.profile.auth_project_numbers = kSa2ProjectNumbers;
+    e.svc.profile.auth_project_number_count = 1U;
+    e.svc.profile.id_token_signing_session_rsa = signing;
+    CHECK(femu_services_set_rules(&e.svc,
+                                  femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{p=**} "
+                                                       "{ allow read: if request.auth != null && request.auth.uid == 'sk1'; } }"),
+                                  NULL, NULL) == FEMU_CEL_OK);
+    CHECK(femu_services_set_storage_rules(&e.svc,
+                                          femu_slice_from_cstr("rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n"
+                                                               "    match /{all=**} { allow read: if request.auth != null && request.auth.uid == 'sk1'; }\n  }\n}\n"),
+                                          NULL, NULL) == FEMU_CEL_OK);
+    if (restore) CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp-sk")) == FEMU_STORE_OK);
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U);
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
+    const char *before = sa2_member(&e, "idToken");
+    if (restore) {
+      CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp-sk")) == FEMU_STORE_OK);
+    } else {
+      CHECK(femu_services_reset_all(&e.svc));
+    }
+    /* The document, the object and the account exist after either. */
+    CHECK(sac_req(&e, "PATCH", "/v1/projects/p1/databases/(default)/documents/c/sk", "", "Bearer owner", "{\"fields\":{}}") == 200U);
+    {
+      femu_http1_req_t req;
+      memset(&req, 0, sizeof(req));
+      req.method = femu_slice_from_cstr("POST");
+      req.path_raw = femu_slice_from_cstr("/v0/b/p1.appspot.com/o");
+      req.query_raw = femu_slice_from_cstr("name=sk.txt");
+      req.body = femu_slice_from_cstr("x");
+      req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+      req.header_count = 1U;
+      const char *reason = NULL, *ct = NULL;
+      femu_http_header_t xh[40];
+      size_t xhc = 0U;
+      uint16_t st = 0U;
+      femu_slice_t body;
+      CHECK(femu_storage_serve_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &reason, &ct, xh, 40U, &xhc, &body) &&
+            st == 200U);
+    }
+    if (!restore) {
+      CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U);
+    } else {
+      CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"sk1\",\"email\":\"sk1@example.com\",\"password\":\"password123\"}") == 200U ||
+            sac_has(&e, "DUPLICATE_LOCAL_ID"));
+    }
+    uint16_t doc = sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", before), "");
+    uint16_t obj = sa5_storage_read(&e, before);
+    if (signing || strict) {
+      if (doc == 200U || obj == 200U) fprintf(stderr, "session key cfg %d: doc %u object %u\n", cfg, doc, obj);
+      CHECK(doc != 200U && obj != 200U);
+    } else {
+      /* The emulator's unsigned token is a mock token, as the official emulator reads it. */
+      CHECK(doc == 200U && obj == 200U);
+    }
+    /* A new sign-in's token stands. */
+    CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
+    const char *after = sa2_member(&e, "idToken");
+    CHECK(sac_req(&e, "GET", "/v1/projects/p1/databases/(default)/documents/c/sk", "", sa5_fmt(&e, "Bearer %s", after), "") == 200U);
+    CHECK(sa5_storage_read(&e, after) == 200U);
+    sac_close(&e);
+  }
 }
