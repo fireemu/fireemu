@@ -463,7 +463,7 @@ static femu_fs_database_ruleset_t *fs_db_ruleset_find(const femu_services_t *svc
 }
 
 static void fs_db_ruleset_clear(femu_fs_database_ruleset_t *e) {
-  if (e->rules != NULL) femu_cel_destroy(e->rules);
+  femu_cel_destroy(e->rules); /* NULL is a no-op */
   free(e->source);
   memset(e, 0, sizeof(*e));
 }
@@ -503,18 +503,17 @@ static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
   return FEMU_CEL_OK;
 }
 
-/* Puts the compiled ruleset in `database`'s entry (made when missing); false, with nothing changed, when the id is not
- * a named database's or the table is full. */
+/* A valid named database id (at most 63 bytes, `fs_database_id_is_valid`) fits an entry's name. */
+_Static_assert(FEMU_FS_DATABASE_ID_MAX > 63U, "a database id fits femu_fs_database_ruleset_t.database");
+
+/* Puts the compiled ruleset in the entry of `database`, a valid named database id (made when missing); false, with
+ * nothing changed, when the table is full. */
 static bool fs_db_ruleset_store(femu_services_t *svc,
                                 femu_slice_t database,
                                 bool declare,
                                 femu_cel_ruleset_t *rules,
                                 char *source,
                                 size_t source_len) {
-  if (fs_is_default_database(database) || !fs_database_id_is_valid(database) ||
-      database.len >= FEMU_FS_DATABASE_ID_MAX) {
-    return false;
-  }
   femu_fs_database_ruleset_t *e = fs_db_ruleset_find(svc, database);
   if (e == NULL) {
     if (svc->fs_db_ruleset_count >= FEMU_FS_MAX_DATABASE_RULESETS) return false;
@@ -523,7 +522,7 @@ static bool fs_db_ruleset_store(femu_services_t *svc,
     memcpy(e->database, database.ptr, database.len);
     e->database_len = (uint8_t)database.len;
   }
-  if (e->rules != NULL) femu_cel_destroy(e->rules);
+  femu_cel_destroy(e->rules);
   free(e->source);
   e->declared = e->declared || declare;
   e->rules = rules;
@@ -540,7 +539,7 @@ static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
                                              uint32_t *out_col) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
   if (fs_is_default_database(database)) return femu_services_set_rules(svc, rules_source, out_line, out_col);
-  if (!fs_database_id_is_valid(database) || database.len >= FEMU_FS_DATABASE_ID_MAX) return FEMU_CEL_ERR_SYNTAX;
+  if (!fs_database_id_is_valid(database)) return FEMU_CEL_ERR_SYNTAX;
   /* Only a declaration names a database without rules; a load at run time must compile. */
   if (rules_source.len == 0U && !declare) return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *rules = NULL;
@@ -548,7 +547,7 @@ static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
   femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col);
   if (err != FEMU_CEL_OK) return err;
   if (!fs_db_ruleset_store(svc, database, declare, rules, source, rules_source.len)) {
-    if (rules != NULL) femu_cel_destroy(rules);
+    femu_cel_destroy(rules);
     free(source);
     return FEMU_CEL_ERR_OOM;
   }
