@@ -450,6 +450,11 @@ bool auth_project_enter(femu_services_t *svc,
                         femu_arena_t *arena,
                         auth_project_scope_t *scope);
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena);
+/* A fork view of the store the named session serving `project` owns (`femu_sessions_auth_store`), with the daemon's
+ * configuration added when the store is still empty, in `*out`: it allocates no node unless it adds that
+ * configuration, so its cost does not grow with the session. `false` when no named session serves `project` or out
+ * of memory (`*out` is then empty). The caller destroys or adopts `*out`. */
+bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out);
 /* Whether a registered session declared API key `key`. */
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */

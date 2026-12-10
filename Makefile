@@ -46,6 +46,7 @@ SERVICES_SRCS += native/services/femu_auth_import.c
 SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
 SERVICES_SRCS += native/services/femu_auth_project.c
+SERVICES_SRCS += native/services/femu_session_scope.c
 SERVICES_SRCS += native/services/femu_auth_default_idps.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
