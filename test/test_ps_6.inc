@@ -22,6 +22,8 @@
   X(test_ps_6_prepared_publication)        \
   X(test_ps_6_alloc_failure)               \
   X(test_ps_6_clear)                       \
+  X(test_ps_6_seek_order_and_bounds)       \
+  X(test_ps_6_update_recharges)            \
   X(test_ps_6_pict)
 
 /* --- Shared helpers --- */
@@ -992,6 +994,131 @@ static void test_ps_6_clear(void) {
 }
 
 /* --- PICT --- */
+
+/* --- Where a seek to a snapshot puts what it restores, and its retention bounds --- */
+
+#define PS6_KEEPER "projects/p/subscriptions/keeper"
+
+/* A registry where the snapshot `PS6_SNAP` of `PS6_KEEPER` (filter kind=keep) holds "a1" (published at 100 s,
+ * unacknowledged), and `PS6_RPL` (created after "a1") holds "x" (kind=drop, published at `x_seconds`), which the
+ * keeper never saw. The snapshot is taken at 500 s, after "x" although `x_seconds` may be later (times are explicit). */
+static femu_ps_registry_t *ps6_two_logs(int64_t x_seconds) {
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  PS3_OK(ps3_create_topic(reg, PS6_T, &err));
+  femu_ps_subscription_config_t keeper = ps3_config(PS6_KEEPER, PS6_T);
+  keeper.filter = ps2_s("attributes.kind = \"keep\"");
+  PS3_OK(femu_ps_registry_create_subscription(reg, &keeper, &err));
+  ps6_publish(reg, PS6_T, "a1", "keep", 100);
+  PS3_OK(ps3_create_sub(reg, PS6_RPL, PS6_T, &err));
+  ps6_publish(reg, PS6_T, "x", "drop", x_seconds);
+  PS3_OK(ps6_snapshot(reg, PS6_SNAP, PS6_KEEPER, 500, &err));
+  return reg;
+}
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+/* The `bytes=` the fingerprint of `sub` reports, i.e. the log's retained bytes. */
+static unsigned long long ps6_log_bytes(femu_ps_registry_t *reg, const char *sub) {
+  femu_ps_sub_ref_t ref;
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s(sub), &ref));
+  femu_ps_buf_t fp;
+  femu_ps_buf_init(&fp);
+  femu_ps_sub_debug_fingerprint(ref.state, &fp);
+  char text[256];
+  size_t n = fp.len < sizeof(text) - 1U ? fp.len : sizeof(text) - 1U;
+  if (n > 0U) memcpy(text, fp.ptr, n);
+  text[n] = '\0';
+  const char *at = strstr(text, "bytes=");
+  unsigned long long bytes = at != NULL ? strtoull(at + 6, NULL, 10) : ULLONG_MAX;
+  femu_ps_buf_free(&fp);
+  return bytes;
+}
+#endif
+
+static void test_ps_6_seek_order_and_bounds(void) {
+  /* subscription.rs:1271-1286,1332-1345: the restored messages go before the first entry the snapshot does not hold
+   * that was published at or after its creation, and such entries replay; older ones are acknowledged. */
+  static const int64_t kTimes[3] = {600, 500, 499};
+  static const char *const kExpected[3] = {"a1,x", "a1,x", "a1"};
+  for (size_t v = 0U; v < 3U; v++) {
+    femu_ps_registry_t *reg = ps6_two_logs(kTimes[v]);
+    PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(700), &err));
+    CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(700), kExpected[v]));
+    femu_ps_registry_free(reg);
+  }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* subscription.rs:1300-1328: a log at its byte bound makes room by dropping its acknowledged entries, and the
+   * retained bytes are counted again from what is left. */
+  femu_ps_registry_t *reg = ps6_two_logs(200);
+  femu_ps_snapshot_t view;
+  const femu_ps_snap_capture_t *capture = NULL;
+  PS3_OK(femu_ps_registry_snapshot_capture(reg, ps2_s(PS6_SNAP), 500 * PS6_SEC, &view, &capture, &err));
+  CHECK(capture->count == 1U);
+  uint64_t restored = capture->messages[0]->bytes;
+  femu_ps_pull_result_t x = ps6_pull(reg, PS6_RPL, 10U, ps6_at(510));
+  CHECK(x.received_count == 1U);
+  CHECK(ps6_ack(reg, PS6_RPL, x.received[0].ack_id) == 1U);
+  femu_ps_pull_result_free(&x);
+  femu_ps_sub_ref_t ref;
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s(PS6_RPL), &ref));
+  femu_ps_sub_debug_set_retained_bytes(ref.state, 1073741824ULL - restored + 1U);
+  PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(700), &err));
+  CHECK(ps6_log_bytes(reg, PS6_RPL) == restored);
+  CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(700), "a1"));
+  femu_ps_registry_free(reg);
+
+  /* Without an acknowledged entry nothing makes room: refused, and the log is unchanged. */
+  reg = ps6_two_logs(200);
+  x = ps6_pull(reg, PS6_RPL, 10U, ps6_at(510));
+  CHECK(x.received_count == 1U);
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s(PS6_RPL), &ref));
+  femu_ps_sub_debug_set_retained_bytes(ref.state, 1073741824ULL - restored + 1U);
+  femu_ps_buf_t before;
+  femu_ps_buf_init(&before);
+  femu_ps_sub_debug_fingerprint(ref.state, &before);
+  PS3_FAILS(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(700), &err),
+            FEMU_PS_RESOURCE_EXHAUSTED,
+            "subscription projects/p/subscriptions/replay-sub cannot restore the snapshot within its retention bounds");
+  femu_ps_buf_t after;
+  femu_ps_buf_init(&after);
+  femu_ps_sub_debug_fingerprint(ref.state, &after);
+  CHECK(before.len == after.len && memcmp(before.ptr, after.ptr, before.len) == 0);
+  femu_ps_buf_free(&before);
+  femu_ps_buf_free(&after);
+  /* One byte less and it fits without dropping anything; the lease ends with the seek. */
+  femu_ps_sub_debug_set_retained_bytes(ref.state, 1073741824ULL - restored);
+  PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(700), &err));
+  CHECK(ps6_ack(reg, PS6_RPL, x.received[0].ack_id) == 0U);
+  femu_ps_pull_result_free(&x);
+  CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(700), "a1"));
+  femu_ps_registry_free(reg);
+#endif
+}
+
+/* --- Updating a snapshot's labels re-charges them --- */
+
+static void test_ps_6_update_recharges(void) {
+  /* state.rs:1975-1990: the previous bytes are released (saturating) and the new ones charged. */
+  femu_ps_registry_t *reg = ps6_registry();
+  PS3_OK(ps6_snapshot(reg, PS6_SNAP, PS6_SRC, 100, &err));
+  uint64_t base = femu_ps_snapshot_retained_bytes(reg);
+  femu_ps_snapshot_t updated;
+  femu_ps_attr_t label = {ps2_s("k"), ps2_s("vv")};
+  PS3_OK(femu_ps_registry_update_snapshot(reg, ps2_s(PS6_SNAP), &label, 1U, 100 * PS6_SEC, &updated, &err));
+  uint64_t labelled = femu_ps_snapshot_retained_bytes(reg);
+  CHECK(labelled == base + (88U + 1U) + (88U + 2U));
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* Retained bytes one above and one below what the snapshot holds: the rest is kept, or saturates at zero. */
+  femu_ps_snapshot_debug_set_retained_bytes(reg, labelled + 1U);
+  PS3_OK(femu_ps_registry_update_snapshot(reg, ps2_s(PS6_SNAP), NULL, 0U, 100 * PS6_SEC, &updated, &err));
+  CHECK(femu_ps_snapshot_retained_bytes(reg) == base + 1U);
+  femu_ps_snapshot_debug_set_retained_bytes(reg, base - 1U);
+  PS3_OK(femu_ps_registry_update_snapshot(reg, ps2_s(PS6_SNAP), &label, 1U, 100 * PS6_SEC, &updated, &err));
+  CHECK(femu_ps_snapshot_retained_bytes(reg) == labelled);
+#endif
+  femu_ps_registry_free(reg);
+}
 
 /* --- PICT (verification/pict/pubsub-seek.pict) --- */
 

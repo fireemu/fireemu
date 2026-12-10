@@ -12,4 +12,6 @@ test_ps_6_names
 test_ps_6_prepared_publication
 test_ps_6_alloc_failure
 test_ps_6_clear
+test_ps_6_seek_order_and_bounds
+test_ps_6_update_recharges
 test_ps_6_pict
