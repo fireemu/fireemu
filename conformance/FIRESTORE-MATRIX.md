@@ -254,7 +254,7 @@ own answer (marked below).
 | commit-after-a-phantom-row | 200 | OK | commit(1 results) |
 | begin-read-only | 200 | OK | object(transaction) |
 | read-only-commit-with-writes | 400 | INVALID_ARGUMENT | `Cannot modify entities in a read-only transaction.` |
-| read-only-commit-without-writes (divergence) | 200 | OK | object() |
+| read-only-commit-without-writes | 200 | OK | object() |
 | begin-rolled-back | 200 | OK | object(transaction) |
 | rollback | 200 | OK | object() |
 | commit-after-rollback | 409 | ABORTED | `The referenced transaction has expired or is no longer valid.` |

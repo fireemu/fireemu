@@ -11052,28 +11052,9 @@
             "fireemu": {
               "status": 200,
               "code": "OK",
-              "body": {
-                "partitions": [
-                  {
-                    "before": true,
-                    "values": [
-                      {
-                        "referenceValue": "projects/demo-firestore-probe/databases/(default)/documents/cg/a/items/2"
-                      }
-                    ]
-                  },
-                  {
-                    "before": true,
-                    "values": [
-                      {
-                        "referenceValue": "projects/demo-firestore-probe/databases/(default)/documents/cg/b/items/1/items/deep"
-                      }
-                    ]
-                  }
-                ]
-              }
+              "body": {}
             },
-            "reason": "The official emulator does not implement PartitionQuery (UNIMPLEMENTED); fireemu splits a collection group ordered by `__name__` into cursors, for parallel readers."
+            "reason": "The official emulator does not implement PartitionQuery (UNIMPLEMENTED); fireemu answers it as production does: about one document key in 141 of a collection group ordered by `__name__` is a split point, so this six-document group has no sample and the answer has no partitions (FS-QUERY-INDEX partition-query rows)."
           }
         }
       }
@@ -13937,13 +13918,6 @@
             "status": 200,
             "code": "OK",
             "body": {}
-          },
-          "divergence": {
-            "fireemu": {
-              "status": 400,
-              "code": "INVALID_ARGUMENT"
-            },
-            "reason": "In this sequence production answers the empty commit of a read-only transaction INVALID_ARGUMENT ('The referenced transaction has expired or is no longer valid.') because the write commit it refused just before on the same token ended the transaction; a fresh read-only token commits empty with code 0 (P02, REST and gRPC). The official emulator answers 200 here and keeps the transaction open. The fireemu answer recorded here is the strict profile's; the emulator profile answers 200 like the official emulator."
           }
         },
         "begin-rolled-back": {

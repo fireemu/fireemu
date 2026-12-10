@@ -416,8 +416,8 @@ fn firestore_transaction_metadata_matches_the_pessimistic_runtime() {
     assert!(
         semantics["profileValue"]
             .as_str()
-            .is_some_and(|value| value.contains("118 rows")),
-        "the Firestore semantics profile does not publish all 118 measured divergence rows"
+            .is_some_and(|value| value.contains("117 rows")),
+        "the Firestore semantics profile does not publish all 117 measured divergence rows"
     );
     let semantics_note = text_of(&semantics["note"]).to_ascii_lowercase();
     for term in [

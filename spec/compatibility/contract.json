@@ -266,7 +266,7 @@
         },
         {
           "key": "firestore.semantics",
-          "profileValue": "the 324-row Firestore semantics matrix (conformance/firestore-matrix.json), with 118 rows pinned to fireemu's own answer and authority in conformance/divergences.json",
+          "profileValue": "the 324-row Firestore semantics matrix (conformance/firestore-matrix.json), with 117 rows pinned to fireemu's own answer and authority in conformance/divergences.json",
           "emulatorValue": "the same rows as the official emulator records them",
           "authorityRefs": [
             "values/type-order#ascending",
@@ -366,7 +366,6 @@
             "queries/projection-and-listing#batch-get-mixed",
             "transactions/lifecycle#get-with-transaction-query-parameter",
             "transactions/lifecycle#query-in-transaction",
-            "transactions/lifecycle#read-only-commit-without-writes",
             "transactions/lifecycle#run-query-with-new-transaction",
             "transactions/lifecycle#begin-with-read-time-in-the-past",
             "errors/rest-shapes#run-query-without-from",

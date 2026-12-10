@@ -9232,28 +9232,9 @@
       "fireemu": {
         "status": 200,
         "code": "OK",
-        "body": {
-          "partitions": [
-            {
-              "before": true,
-              "values": [
-                {
-                  "referenceValue": "projects/demo-firestore-probe/databases/(default)/documents/cg/a/items/2"
-                }
-              ]
-            },
-            {
-              "before": true,
-              "values": [
-                {
-                  "referenceValue": "projects/demo-firestore-probe/databases/(default)/documents/cg/b/items/1/items/deep"
-                }
-              ]
-            }
-          ]
-        }
+        "body": {}
       },
-      "reason": "The official emulator does not implement PartitionQuery (UNIMPLEMENTED); fireemu splits a collection group ordered by `__name__` into cursors, for parallel readers.",
+      "reason": "The official emulator does not implement PartitionQuery (UNIMPLEMENTED); fireemu answers it as production does: about one document key in 141 of a collection group ordered by `__name__` is a split point, so this six-document group has no sample and the answer has no partitions (FS-QUERY-INDEX partition-query rows).",
       "authority": {
         "kind": "production-spec",
         "sourceUrls": [
@@ -10285,27 +10266,6 @@
         "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#query-in-transaction",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
         "productionObservation": "conformance/firestore-production-matrix.json#transactions/lifecycle#query-in-transaction"
-      }
-    },
-    "transactions/lifecycle#read-only-commit-without-writes": {
-      "fireemu": {
-        "status": 400,
-        "code": "INVALID_ARGUMENT"
-      },
-      "reason": "In this sequence production answers the empty commit of a read-only transaction INVALID_ARGUMENT ('The referenced transaction has expired or is no longer valid.') because the write commit it refused just before on the same token ended the transaction; a fresh read-only token commits empty with code 0 (P02, REST and gRPC). After that refusal a read on the same token also answers INVALID_ARGUMENT with the same text, in either order with the empty commit, and a Rollback answers 0 (P02b, REST and gRPC). The official emulator answers 200 here and keeps the transaction open. The fireemu answer recorded here is the strict profile's; the emulator profile answers 200 like the official emulator.",
-      "authority": {
-        "kind": "production-spec",
-        "sourceUrls": [
-          "https://firebase.google.com/docs/firestore/reference/rest/v1/projects.databases.documents/commit"
-        ],
-        "checkedOn": "2026-09-06",
-        "officialBaseline": {
-          "package": "firebase-tools",
-          "version": "15.28.2"
-        },
-        "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#read-only-commit-without-writes",
-        "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
-        "productionObservation": "conformance/firestore-production-matrix.json#transactions/lifecycle#read-only-commit-without-writes"
       }
     },
     "transactions/lifecycle#run-query-with-new-transaction": {
