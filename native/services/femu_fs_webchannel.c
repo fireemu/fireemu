@@ -504,14 +504,12 @@ static femu_wc_reply_t error_chunk(wc_status_t st, femu_arena_t *arena) {
 
 /* --- Outbound arrays --- */
 
-static bool push_array(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t payload);
-
-/* `[<aid>,<payload>]` (955 `push`): refused once the stream ended or past a bound. */
+/* `[<aid>,<payload>]` (955 `push`): refused once the stream ended or past a bound (the array's bytes, the session's
+ * and the hub's unacknowledged bytes, the session's array count). */
 static bool push_array(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t payload) {
   if (s->stream_ended || s->terminated || s->next_aid == UINT64_MAX) return false;
   uint64_t aid = s->next_aid + 1U;
   size_t digits = femu_wc_decimal_digits(aid);
-  if (payload.len > FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES) return false;
   size_t len = 1U + digits + 1U + payload.len + 1U;
   if (len > FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES || s->retained_bytes + len > FEMU_WC_MAX_UNACKNOWLEDGED_BYTES ||
       s->out_count >= FEMU_WC_MAX_QUEUED_ARRAYS ||
@@ -617,24 +615,22 @@ static bool acknowledge(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t aid, 
   return true;
 }
 
-/* Completes the held back channel when it has something to answer (2307 `backchannel_loop`, one batch per
- * response): pending arrays, or the end of an acknowledged stream. */
+/* Completes the held back channel with the pending arrays (2307 `backchannel_loop`, one batch per response). */
 static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s) {
   if (!s->held) return;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return;
   femu_wc_reply_t r;
   size_t first = 0U, count = 0U, units = 0U;
-  if (pending_batch(s, s->held_cursor, &first, &count, &units)) {
-    if (batch_reply(s, first, count, &arena, &r)) send_held(hub, s, &r);
-  } else if (s->stream_ended && s->acknowledged_aid >= s->terminal_aid && !s->terminated) {
-    if (noop_reply(s->held_cursor, &arena, &r)) send_held(hub, s, &r);
-    terminate_session(hub, s);
+  if (pending_batch(s, s->held_cursor, &first, &count, &units) && batch_reply(s, first, count, &arena, &r)) {
+    send_held(hub, s, &r);
   }
   femu_arena_destroy(&arena);
 }
 
-/* The stream ended (1353 `end_stream`): its last array stays for delivery until acknowledged or expired. */
+/* The stream ended (1353 `end_stream`): its last array stays for delivery until acknowledged or expired. When the
+ * client already acknowledged everything, the session ends now; a held back channel is answered with a no-op first
+ * (the reference wakes it and its loop does the same). */
 static void end_stream(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms) {
   if (!s->stream_ended) {
     s->stream_ended = true;
@@ -643,7 +639,14 @@ static void end_stream(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms
   }
   close_stream(hub, s);
   clear_maps(s);
-  if (s->acknowledged_aid >= s->terminal_aid && !s->held) terminate_session(hub, s);
+  if (s->acknowledged_aid < s->terminal_aid) return;
+  femu_arena_t arena;
+  femu_wc_reply_t r;
+  if (s->held && femu_arena_init(&arena, 256U)) {
+    if (noop_reply(s->held_cursor, &arena, &r)) send_held(hub, s, &r);
+    femu_arena_destroy(&arena);
+  }
+  terminate_session(hub, s);
 }
 
 bool femu_wc_session_push(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t payload, uint64_t now_ms) {
@@ -853,30 +856,34 @@ static bool request_sid(const femu_wc_request_t *req, femu_arena_t *arena, femu_
   return query_get(req, "SID", arena, sid) && sid->len > 0U && !femu_slice_eq(*sid, femu_slice_from_cstr("null"));
 }
 
-/* `Name:Value\r\n...` lines of the init header block, the last `authorization` (1560-1588). */
+/* Rust's `str::trim` on ASCII: space, tab, LF, VT, FF, CR. */
+static bool is_trim_space(uint8_t c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+
+static femu_slice_t trim(femu_slice_t s) {
+  size_t a = 0U, b = s.len;
+  while (a < b && is_trim_space(s.ptr[a])) a++;
+  while (b > a && is_trim_space(s.ptr[b - 1U])) b--;
+  return femu_slice_from_bytes(s.ptr + a, b - a);
+}
+
+/* 1560 `parse_header_block`: lines split at `\r\n`, each cut at its first `:`, name and value trimmed; the value of
+ * the last `authorization` line (the name compared without case), as 1581 `init_header` reads it. */
 static bool header_block_authorization(femu_slice_t block, femu_slice_t *out) {
   bool found = false;
-  size_t at = 0U;
-  while (at <= block.len) {
-    size_t end = at;
-    while (end + 1U < block.len && !(block.ptr[end] == '\r' && block.ptr[end + 1U] == '\n')) end++;
-    if (end + 1U >= block.len) end = block.len;
-    size_t colon = at;
+  size_t start = 0U;
+  while (start <= block.len) {
+    size_t end = start;
+    while (end < block.len && !(block.ptr[end] == '\r' && end + 1U < block.len && block.ptr[end + 1U] == '\n')) end++;
+    size_t colon = start;
     while (colon < end && block.ptr[colon] != ':') colon++;
     if (colon < end) {
-      femu_slice_t name = femu_slice_from_bytes(block.ptr + at, colon - at);
-      femu_slice_t value = femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U);
-      while (name.len > 0U && (name.ptr[0] == ' ' || name.ptr[0] == '\t')) name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
-      while (name.len > 0U && (name.ptr[name.len - 1U] == ' ' || name.ptr[name.len - 1U] == '\t')) name.len--;
-      while (value.len > 0U && (value.ptr[0] == ' ' || value.ptr[0] == '\t')) value = femu_slice_from_bytes(value.ptr + 1U, value.len - 1U);
-      while (value.len > 0U && (value.ptr[value.len - 1U] == ' ' || value.ptr[value.len - 1U] == '\t')) value.len--;
+      femu_slice_t name = trim(femu_slice_from_bytes(block.ptr + start, colon - start));
       if (name.len == 13U && strncasecmp((const char *)name.ptr, "authorization", 13U) == 0) {
-        *out = value;
+        *out = trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
         found = true;
       }
     }
-    if (end >= block.len) break;
-    at = end + 2U;
+    start = end + 2U;
   }
   return found;
 }
@@ -941,18 +948,12 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
     *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
-  /* Init headers travel in the body (`headers=`) or the query (`$httpHeaders`); the HTTP header is the fallback. */
+  /* 1948: init headers travel in the body (`headers=`) and the query (`$httpHeaders`), read in that order, the last
+   * `authorization` winning; the HTTP header is the fallback. */
   femu_slice_t authorization = req->authorization;
   femu_slice_t block;
+  if (f->has_headers && form_decode(f->headers, arena, &block)) (void)header_block_authorization(block, &authorization);
   if (query_get(req, "$httpHeaders", arena, &block)) (void)header_block_authorization(block, &authorization);
-  if (f->has_headers && form_decode(f->headers, arena, &block)) {
-    femu_slice_t from_body;
-    if (header_block_authorization(block, &from_body)) {
-      femu_slice_t from_query;
-      bool in_query = query_get(req, "$httpHeaders", arena, &block) && header_block_authorization(block, &from_query);
-      authorization = in_query ? from_query : from_body;
-    }
-  }
   if (req->origin.len > FEMU_WC_MAX_ORIGIN_BYTES || authorization.len > FEMU_WC_MAX_AUTHORIZATION_BYTES) {
     *reply = text_reply(400U, "Bad Request", "channel request headers too large");
     return;
@@ -1082,11 +1083,7 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
     if (!batch_reply(s, first, count, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
-  if (s->stream_ended && s->acknowledged_aid >= s->terminal_aid) {
-    if (!noop_reply(acked, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
-    terminate_session(hub, s);
-    return;
-  }
+  /* (An ended stream whose last array was acknowledged ended the session in `acknowledge` above.) */
   s->held = true;
   s->held_conn = conn;
   s->held_conn_gen = conn_gen;
