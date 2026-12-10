@@ -16,5 +16,7 @@ extern const femu_product_ops_t femu_ps_product_ops;
 
 /* The Pub/Sub service of a running server (NULL when the port is not open). For tests. */
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv);
+/* How many strict gRPC Pulls are waiting for a message or their deadline. For tests. */
+size_t femu_ps_port_waiting_pulls(femu_server_t *srv);
 
 #endif
