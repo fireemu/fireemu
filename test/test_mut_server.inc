@@ -256,7 +256,8 @@ static bool ms_has(const uint8_t *hay, size_t len, const char *needle) {
 
 /* A request field that fills its stream buffer but for the terminator is taken; one byte more is refused with
  * INVALID_ARGUMENT "Header too long". Each pair is (fits, one over) for `:method` (16), `:path` (256),
- * `content-type` (128) and `authorization` (1024). */
+ * `content-type` (128) and `authorization` (8192, gRPC's default metadata size: an RS256 session token with its
+ * `fireemu_session_epoch` claim is longer than 1 KiB, and production takes it). */
 static FEMU_TEST_NOINLINE void test_mut_server_h2_header_limits(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -266,13 +267,13 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_header_limits(void) {
   femu_server_t srv;
   CHECK(femu_server_init(&srv, &cfg));
   static const char kCommit[] = "/google.firestore.v1.Firestore/Commit";
-  static uint8_t frames[16384], in[65536];
-  static uint8_t val[1100];
+  static uint8_t frames[32768], in[65536];
+  static uint8_t val[8300];
   size_t fp = 0U;
   for (size_t c = 0U; c < 8U; c++) {
     size_t field = c / 2U;
-    size_t len = (field == 0U ? 15U : field == 1U ? 255U : field == 2U ? 127U : 1023U) + (c % 2U);
-    uint8_t hb[2048];
+    size_t len = (field == 0U ? 15U : field == 1U ? 255U : field == 2U ? 127U : 8191U) + (c % 2U);
+    static uint8_t hb[8400];
     size_t b = 0U;
     /* :method */
     if (field == 0U) {
