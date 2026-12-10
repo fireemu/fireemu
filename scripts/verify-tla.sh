@@ -163,6 +163,24 @@ schedule_tlc_violation PubsubLease modify_ignores_state AckedStaysAcked
 schedule_tlc_violation PubsubLease expire_early ExclusiveLease
 schedule_tlc_violation PubsubLease partial_fanout AllOrNothing
 schedule_tlc_violation PubsubLease keep_uniform UniformIsShared
+# Pub/Subの待つstrict Pull（native/pubsub/femu_ps_port.c、RESTの保留とgRPCのPullストリーム）: 1度だけ答える、去ったクライアントや答え済みのPullにリースしない、期限で必ず答える。約1.5万状態。
+schedule_tlc PubsubHeldPull "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubHeldPull keep_after_close NoLeaseToAbsent
+schedule_tlc_violation PubsubHeldPull keep_after_answer NoLeaseToAbsent
+schedule_tlc_violation PubsubHeldPull late_deadline WaitingWithinDeadline
+# Pub/SubのStreamingPull（native/pubsub/femu_ps_port.c）: フロー制御、出力の予算と受け付け、閉じたストリーム、リースの期限。約1080万状態（8並列で約2分）。リースの状態機械そのものはPubsubLease。
+schedule_tlc PubsubStreamingPull "$TLC_WORKERS_HEAVY"
+schedule_tlc_violation PubsubStreamingPull ignore_outstanding FlowControl
+schedule_tlc_violation PubsubStreamingPull forget_retained FlowControl
+schedule_tlc_violation PubsubStreamingPull lease_before_admit LeasedIsQueuedOrRead
+schedule_tlc_violation PubsubStreamingPull deliver_after_close ClosedTakesNothing
+# Pub/Subのpush配送（native/pubsub/femu_ps_pusher.c）: 購読ごとに1つ・全体で上限までのワーカー、バックオフ中は送らない、失敗で残りを返す、削除された世代は触らない。削除後に作り直した購読（配信状態が同じ番地に来ることがある）へ古いワーカーが送らない。約114万状態。
+schedule_tlc PubsubPush "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubPush two_workers OneWorker
+schedule_tlc_violation PubsubPush no_cap WorkerCap
+schedule_tlc_violation PubsubPush keep_rest NoStrandedLease
+schedule_tlc_violation PubsubPush ignore_backoff NoSendWhileHeld
+schedule_tlc_violation PubsubPush by_address NoStaleSend
 # Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce

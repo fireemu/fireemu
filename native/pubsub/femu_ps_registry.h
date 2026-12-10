@@ -394,6 +394,10 @@ typedef struct {
   const femu_ps_subscription_config_t *config;
   const femu_ps_filter_t *filter; /* NULL: matches everything */
   struct femu_ps_sub_state *state;
+  /* Which creation this is: every subscription created gets the next one, never given out again (not across a
+   * reset either), so a deleted subscription and one created after it under the same name (whose `state` may sit at
+   * the same address) are told apart. Hold this, not `state`, across calls. */
+  uint64_t generation;
   bool attached; /* still a member of its topic's set (false once that topic was deleted) */
   bool function_owned;
 } femu_ps_sub_ref_t;

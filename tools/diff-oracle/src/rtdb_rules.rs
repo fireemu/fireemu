@@ -493,7 +493,7 @@ fn recorded_rules() -> Vec<String> {
     table.lines().filter_map(|line| unescape(line.split('\t').nth(4)?)).collect()
 }
 
-fn ask_c(c_cli: &str, cases: &[Vec<u8>]) -> Vec<String> {
+fn ask_c_one(c_cli: &str, cases: &[Vec<u8>]) -> Vec<String> {
     let mut child = Command::new(c_cli)
         .arg("diff-rtdb")
         .stdin(Stdio::piped())
@@ -511,6 +511,40 @@ fn ask_c(c_cli: &str, cases: &[Vec<u8>]) -> Vec<String> {
     writer.join().unwrap();
     assert!(out.status.success(), "femu_cli diff-rtdb failed on the rules lines: {:?}", out.status);
     BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect()
+}
+
+/// How many workers ask each side (`FEMU_RTDB_RULES_JOBS`, default the machine's parallelism, at most 16). Every
+/// case is answered on its own, so the answers and their order do not depend on it.
+fn jobs() -> usize {
+    let default = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    std::env::var("FEMU_RTDB_RULES_JOBS").ok().and_then(|s| s.parse().ok()).filter(|&n: &usize| n >= 1).unwrap_or(default)
+}
+
+/// Splits the cases into `jobs()` interleaved parts (case i goes to part i mod jobs), so that the expensive kinds,
+/// which sit together in the list, are shared out; `answer` answers one part in its order, and the answers are put
+/// back in the order of the cases.
+fn interleaved<F>(cases: &[Vec<u8>], answer: F) -> Vec<String>
+where
+    F: Fn(&[Vec<u8>]) -> Vec<String> + Sync,
+{
+    let n = jobs().min(cases.len()).max(1);
+    let parts: Vec<Vec<Vec<u8>>> = (0..n).map(|j| cases.iter().skip(j).step_by(n).cloned().collect()).collect();
+    let answers: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = parts.iter().map(|part| scope.spawn(|| answer(part))).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut iters: Vec<_> = answers.into_iter().map(Vec::into_iter).collect();
+    (0..cases.len()).map(|i| iters[i % n].next().expect("an answer for every case")).collect()
+}
+
+/// The C answers, from `jobs()` processes.
+fn ask_c(c_cli: &str, cases: &[Vec<u8>]) -> Vec<String> {
+    interleaved(cases, |part| ask_c_one(c_cli, part))
+}
+
+/// The reference's answers, from `jobs()` threads.
+fn ask_reference(cases: &[Vec<u8>]) -> Vec<String> {
+    interleaved(cases, |part| part.iter().map(|c| reference(c)).collect())
 }
 
 fn unhex(text: &str) -> String {
@@ -572,6 +606,7 @@ pub fn run_diff_rtdb_rules(c_cli: &str) {
 
     let answers = ask_c(c_cli, &cases);
     assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} rules lines", answers.len(), cases.len());
+    let wants = ask_reference(&cases);
     let (mut loaded, mut refused, mut undecided, mut loose, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut kind = 0;
     let mut texts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -579,7 +614,7 @@ pub fn run_diff_rtdb_rules(c_cli: &str) {
         while index >= kinds[kind].1 {
             kind += 1;
         }
-        let want = reference(case);
+        let want = &wants[index];
         if want == "ok" {
             loaded += 1;
         } else {
@@ -590,7 +625,7 @@ pub fn run_diff_rtdb_rules(c_cli: &str) {
             let class: String = message.split(['\'', '"']).next().unwrap().chars().take(48).collect();
             *texts.entry(class).or_default() += 1;
         }
-        if *got == want {
+        if got == want {
             continue;
         }
         let shown = String::from_utf8_lossy(case);
