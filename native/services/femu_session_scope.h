@@ -6,12 +6,14 @@
  * `session_route` 1892-2060, `reset_session` 2063-2100, `snapshot_route` 2870-3060).
  *
  * A session registered for project p (not the daemon's) owns:
- *   - its Auth store: the keys `pj/<p>/` of the Auth tree (`femu_auth_project.c`), its tenants included;
+ *   - its Auth store: a tree of its own that the registry's row holds (`femu_sessions_auth_store`), its tenants
+ *     included, as the reference gives each session its own `AuthStore`;
  *   - its Firestore documents: the keys `projects/<p>/` of the Firestore tree;
  *   - its Cloud Storage objects: the keys `obj/`, `ver/` and `bkt/` of the buckets the registry gives to p.
- * A reset of the session wipes those and nothing else; its snapshots hold views of the three trees and a restore
- * puts back those ranges only; deleting the session wipes them and drops its snapshots. The daemon's reset and
- * restore keep every named session's ranges as they are (the reference's `Scope::AllExcept`).
+ * A reset of the session wipes its data and nothing else (its Auth configuration stays); its snapshots hold views of
+ * its Auth store and of the two other trees, and a restore puts back those only; deleting the session wipes them and
+ * drops its snapshots and its Auth store. The daemon's reset and restore keep every named session's part as it is
+ * (the reference's `Scope::AllExcept`); its Auth store is not in the daemon's tree at all.
  *
  * The lifecycle epoch (reference store.rs `AuthLifecycleEpoch` 1290-1311, `register_session` 7803-7880, `clear`
  * 2222-2248, `restore_into` 6409-6413): every registration, reset and restore of a named session draws the next value
