@@ -2391,7 +2391,7 @@ static bool sa5_didp_create(sac_env_t *e, const char *id) {
 /* The edges of the default IdP collection its mutation left open: the ID's characters at each range's ends; an
    `appleSignInConfig` of 4096 bytes as written and one of 4097; the list in creation order whatever the IDs' order,
    past the first growth of the scan, its page ends and a token naming the last; a mask with a trailing comma and
-   one a character short of `appleSignInConfig`; 1000 configurations and a refused 1001st. */
+   one a character short of `appleSignInConfig`; 1000 configurations and a refused 1001st, in each collection. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
   sac_env_t e;
   sat_open(&e, SAC_STRICT);
@@ -2444,5 +2444,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
   CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "last"), "", "") == 404U);
   CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "n0999"), "", "") == 200U);
   CHECK(sa5_didp_create(&e, "last"));
+  /* The OIDC collection's bound is the same, and counted apart. */
+  for (int i = 0; i < 1000; i++) {
+    CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "oauthIdpConfigId=oidc.n%04d", i), kSa5Oidc) == 200U);
+  }
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.last", kSa5Oidc), 400U,
+                       "QUOTA_EXCEEDED : too many provider configurations", "INVALID_ARGUMENT"));
+  CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.last"), "", "")));
+  CHECK(sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.n0999"), "", "") == 200U);
+  CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.last", kSa5Oidc) == 200U);
   sac_close(&e);
 }
