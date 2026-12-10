@@ -58,6 +58,8 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_ps_dead_letter.h"
+
 /* --- Small helpers --- */
 
 static bool fail_oom(femu_ps_error_t *err) {
@@ -745,7 +747,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
     for (size_t i = state->first_unacked; i < state->count && !unkeyed_only; i++) {
       const entry_t *entry = &state->entries[i];
       unkeyed_only = entry->stored->message.ordering_key.len == 0U && entry_deliverable(entry, times) &&
-                     (!has_limit || entry->attempt < limit);
+                     !femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit);
     }
   }
 
@@ -764,7 +766,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
       continue;
     }
     /* A message that used its whole attempt budget is forwarded rather than delivered again. */
-    if (has_limit && entry->attempt >= limit) {
+    if (femu_ps_dead_letter_exhausted(has_limit, entry->attempt, limit)) {
       if (keyed) {
         bool emitted = key_set_has(&keys, key, KEY_EMITTED);
         key_set_add(&keys, key, KEY_BLOCKED);
