@@ -376,6 +376,21 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email(void) {
   CHECK(a6_import(&e, NULL, "m5", "many@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
   CHECK(a6_import(&e, NULL, "m6", "many@example.com", NULL) == 200U && sac_body_is(&e, kSa3Imported));
   CHECK(strcmp(a6_owners(&e, NULL, "many@example.com"), "nopw,k,m3,m4,m5,m6,") == 0);
+  /* The answer is one well-formed list: each account once, separated by one comma, also when named by its uid as
+     well (more accounts than the request names). */
+  CHECK(sac_owner_post(&e, kSa3Lookup, "{\"localId\":[\"m5\"],\"email\":[\"many@example.com\"]}") == 200U);
+  {
+    const char *text = sa2_cstr(&e.arena, e.c.body);
+    femu_json_val_t parsed;
+    CHECK(femu_json_parse(femu_slice_from_cstr(text), &e.arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
+    CHECK(users != NULL && users->kind == FEMU_JSON_ARRAY && users->u.array_val.count == 6U);
+    size_t n = 0U;
+    for (const char *p = strstr(text, "\"localId\":\"m5\""); p != NULL; p = strstr(p + 1, "\"localId\":\"m5\"")) n++;
+    CHECK(n == 1U);
+    CHECK(strstr(text, "[,") == NULL && strstr(text, ",,") == NULL && strstr(text, "}{") == NULL);
+  }
+  CHECK(strcmp(a6_owners(&e, NULL, "many@example.com"), "nopw,k,m3,m4,m5,m6,") == 0);
   CHECK(a6_password_sign_in(&e, NULL, "many@example.com", "password111", &uid) == 200U && strcmp(uid, "k") == 0);
   CHECK(a6_password_sign_in(&e, NULL, "many@example.com", "password333", &uid) == 400U && uid == NULL);
   sac_close(&e);
