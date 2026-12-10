@@ -19,6 +19,9 @@
   X(test_rtdb_5_server)             \
   X(test_rtdb_5_limits)             \
   X(test_rtdb_5_kernels)            \
+  X(test_rtdb_5_request_table)      \
+  X(test_rtdb_5_edges_trace)        \
+  X(test_rtdb_5_route_edges)        \
   X(test_rtdb_5_out_of_memory)
 
 #define RT5_NOW 1792408481564LL
@@ -279,6 +282,25 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_pict_trace(void) {
   CHECK(stats.sequences_cut == 0U);
   CHECK(stats.mismatched == 0U);
   CHECK(stats.compared == stats.requests);
+  CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
+}
+
+/* The boundaries mutation testing found unpinned (valueless and empty query pairs, the `.json`, `.inspect` and
+   `.settings` routes, case folding of option values and methods, integer limits, bounds with a key, arrays and shallow
+   pages from a query, attachment names, `Bearer` lengths, opaque and JWT `auth=` alphabets, Accept, malformed
+   escapes, long index specs), each in the emulator, strict and locked profiles: the reference's answers were recorded
+   by test/data/rtdb/recorder/edges_rest.rs (test/data/rtdb/rest-edges.trace). Every request is compared, streams
+   aside (they wait for RTDB-7). */
+static FEMU_TEST_NOINLINE void test_rtdb_5_edges_trace(void) {
+  rt5_trace_stats_t stats;
+  rt5_replay_trace("rest-edges.trace", &stats);
+  if (getenv("FEMU_RTDB5_VERBOSE") != NULL || stats.mismatched != 0U) {
+    fprintf(stderr, "rest-edges.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched\n",
+            stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched);
+  }
+  CHECK(stats.sequences == 2082U && stats.sequences_cut == 9U);
+  CHECK(stats.requests == 6237U && stats.compared == 6228U);
+  CHECK(stats.mismatched == 0U);
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 }
 
@@ -843,6 +865,9 @@ static unsigned rt5_status_of(const char *resp) {
   return sscanf(resp, "HTTP/1.1 %u ", &status) == 1 ? status : 0U;
 }
 
+/* The daemon's project when not NULL (else `demo-test`). */
+static const char *g_rt5_project = NULL;
+
 /* A daemon with the database port open, in `kind` (and productionExact when `exact`); `signing`: the session signs
    its ID tokens. */
 static void rt5_daemon(femu_server_t *srv, femu_profile_t *p, femu_profile_kind_t kind, bool exact, bool signing) {
@@ -853,6 +878,7 @@ static void rt5_daemon(femu_server_t *srv, femu_profile_t *p, femu_profile_kind_
   p->id_token_signing_session_rsa = signing;
   s3_config(&cfg, true, false);
   cfg.profile = p;
+  if (g_rt5_project != NULL) cfg.project_id = g_rt5_project;
   CHECK(femu_server_init(srv, &cfg));
   CHECK(srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0U);
 }
@@ -975,6 +1001,77 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
                               sizeof(resp))) == 200U);
   CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", "Authorization: Bearer owner\r\n", resp, sizeof(resp)) == 200U);
   femu_server_destroy(&srv);
+}
+
+/* The namespace route at its boundaries (namespace.rs `route`, `host_label`, `validate`, `project_of`), and the port's
+   own routing: the realtime paths, one Content-Type, and the project of a one-letter project's default instance. */
+static bool rt5_route(const char *ns, const char *host, const char *fallback, size_t cap, const char *want) {
+  uint8_t out[300];
+  size_t len = 0U;
+  CHECK(cap <= sizeof(out));
+  bool ok = femu_rtdb_namespace_route(ns != NULL, femu_slice_from_cstr(ns != NULL ? ns : ""), host != NULL,
+                                      femu_slice_from_cstr(host != NULL ? host : ""), femu_slice_from_cstr(fallback), out,
+                                      cap, &len);
+  if (want == NULL) return !ok;
+  return ok && len == strlen(want) && (len == 0U || memcmp(out, want, len) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_route_edges(void) {
+  CHECK(rt5_route("Z", NULL, "dflt", 64U, "z"));
+  CHECK(rt5_route("AzZ-9", NULL, "dflt", 64U, "azz-9"));
+  CHECK(rt5_route("@a", NULL, "dflt", 64U, NULL));
+  CHECK(rt5_route("a[", NULL, "dflt", 64U, NULL));
+  CHECK(rt5_route(NULL, "[::ffff:1.2.3.4]:9000", "dflt", 64U, "dflt")); /* an IPv6 literal, dots or not */
+  CHECK(rt5_route(NULL, ":a.b", "dflt", 64U, "dflt"));                    /* the name before the last colon is empty */
+  CHECK(rt5_route(NULL, ".", "dflt", 64U, NULL));                         /* an empty first label is refused */
+  CHECK(rt5_route(NULL, ".:80", "dflt", 64U, NULL));
+  CHECK(rt5_route(NULL, "a.", "dflt", 64U, "a"));
+  CHECK(rt5_route(NULL, "9.9", "dflt", 64U, "dflt")); /* all digits: an address */
+  CHECK(rt5_route(NULL, "0.0:1", "dflt", 64U, "dflt"));
+  CHECK(rt5_route(NULL, "1/.2", "dflt", 64U, NULL));
+  CHECK(rt5_route(NULL, "1:.2:80", "dflt", 64U, NULL));
+  CHECK(rt5_route(NULL, "1.2.", "dflt", 64U, "1")); /* an empty part: a name */
+  CHECK(rt5_route(NULL, "Abc.firebaseio.com", "dflt", 64U, "abc"));
+  CHECK(rt5_route(NULL, "localhost:9000", "dflt", 64U, "dflt"));
+  CHECK(rt5_route(NULL, "", "dflt", 64U, "dflt"));
+  CHECK(rt5_route(NULL, NULL, "dflt", 4U, "dflt")); /* the default at the capacity, and one past it */
+  CHECK(rt5_route(NULL, NULL, "dflt", 3U, NULL));
+  CHECK(rt5_route(NULL, NULL, "", 0U, ""));
+  CHECK(rt5_route("abcd", NULL, "x", 4U, "abcd"));
+  CHECK(rt5_route("abcde", NULL, "x", 4U, NULL));
+  CHECK(femu_slice_eq(femu_rtdb_namespace_project(femu_slice_from_cstr("x-default-rtdb")), femu_slice_from_cstr("x")));
+  CHECK(femu_slice_eq(femu_rtdb_namespace_project(femu_slice_from_cstr("-default-rtdb")), femu_slice_from_cstr("-default-rtdb")));
+  CHECK(femu_slice_eq(femu_rtdb_namespace_project(femu_slice_from_cstr("default-rtdb")), femu_slice_from_cstr("default-rtdb")));
+  CHECK(femu_slice_eq(femu_rtdb_namespace_project(femu_slice_from_cstr("x-default-rtdbx")), femu_slice_from_cstr("x-default-rtdbx")));
+
+  static char resp[65536], target[8192], token[4096];
+  femu_server_t srv;
+  femu_profile_t p;
+  rt5_daemon(&srv, &p, FEMU_PROFILE_EMULATOR, false, false);
+  static const char *const k_paths[] = {"/.ws", "/.lp", "/.wx", "/.ws/", "/.l"};
+  for (size_t i = 0U; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+    snprintf(target, sizeof(target), "%s?v=5&ns=demo-test", k_paths[i]);
+    CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 400U);
+    CHECK((strstr(resp, "RTDB-7") != NULL) == (i < 2U));
+  }
+  CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", NULL, resp, sizeof(resp)) == 200U);
+  const char *ct = strstr(resp, "Content-Type: ");
+  CHECK(ct != NULL && strstr(ct + 1, "Content-Type: ") == NULL);
+  CHECK(strncmp(ct, "Content-Type: application/json; charset=utf-8\r\n", 47U) == 0);
+  femu_server_destroy(&srv);
+
+  /* Strict, project `x`: `x-default-rtdb` is the project's default instance, so its own ID tokens name a user there. */
+  g_rt5_project = "x";
+  rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, false);
+  rt5_sign_up(&srv, token, sizeof(token));
+  snprintf(target, sizeof(target), "/a.json?ns=x-default-rtdb&auth=%s", token);
+  CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
+  snprintf(target, sizeof(target), "/a.json?ns=y-default-rtdb&auth=%s", token);
+  CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 401U);
+  snprintf(target, sizeof(target), "/a.json?ns=x&auth=%s", token);
+  CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
+  femu_server_destroy(&srv);
+  g_rt5_project = NULL;
 }
 
 /* --- Limits: at the limit and one past it --- */
@@ -1436,6 +1533,61 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_kernels(void) {
     CHECK(femu_rtdb_access_administers(access, true) == (access == FEMU_RTDB_ACCESS_OWNER || access == FEMU_RTDB_ACCESS_ADMIN));
   }
   femu_arena_destroy(&arena);
+}
+
+/* The reference's `duration_nanos` and `percent_decode` over a generated table (test/data/rtdb/request-table.tsv,
+   written by test/data/rtdb/recorder/request_table.rs): Java's whitespace and trim, units, decimal and hexadecimal
+   lengths, the range, and the lossy UTF-8 of every byte, pair and sequence boundary. */
+static size_t rt5_hex_bytes(const char *hex, uint8_t *out, size_t cap) {
+  if (strcmp(hex, "-") == 0) return 0U;
+  size_t n = strlen(hex) / 2U;
+  CHECK(n <= cap);
+  for (size_t i = 0U; i < n; i++) {
+    char two[3] = {hex[2U * i], hex[2U * i + 1U], '\0'};
+    out[i] = (uint8_t)strtoul(two, NULL, 16);
+  }
+  return n;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_request_table(void) {
+  FILE *fp = rt1_open_corpus("request-table.tsv");
+  static char line[4096];
+  static uint8_t in[1024], want[1024];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 64U * 1024U));
+  size_t durations = 0U, decodes = 0U, differ = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\n")] = '\0';
+    char *cols[4];
+    size_t n = rt5_split(line, cols, 4U);
+    CHECK(n == 3U || n == 4U);
+    size_t in_len = rt5_hex_bytes(cols[1], in, sizeof(in));
+    if (cols[0][0] == 'D') {
+      int64_t nanos = 0;
+      femu_rtdb_duration_err_t err = femu_rtdb_duration_nanos(in, in_len, &nanos);
+      bool same = strcmp(cols[2], "OK") == 0 ? (err == FEMU_RTDB_DURATION_OK && nanos == strtoll(cols[3], NULL, 10))
+                  : strcmp(cols[2], "RANGE") == 0 ? err == FEMU_RTDB_DURATION_RANGE
+                                                 : err == FEMU_RTDB_DURATION_FORMAT;
+      if (!same) {
+        differ++;
+        if (differ < 10U) fprintf(stderr, "request-table: duration %s: want %s %s, got %d %lld\n", cols[1], cols[2], cols[3], (int)err, (long long)nanos);
+      }
+      durations++;
+    } else {
+      size_t want_len = rt5_hex_bytes(cols[2], want, sizeof(want));
+      femu_slice_t got;
+      CHECK(femu_rtdb_percent_decode(in, in_len, false, &arena, &got));
+      if (got.len != want_len || (want_len > 0U && memcmp(got.ptr, want, want_len) != 0)) {
+        differ++;
+        if (differ < 10U) fprintf(stderr, "request-table: decode %s: want %s\n", cols[1], cols[2]);
+      }
+      decodes++;
+    }
+  }
+  fclose(fp);
+  femu_arena_destroy(&arena);
+  CHECK(differ == 0U);
+  CHECK(durations == 6817U && decodes == 36109U);
 }
 
 /* --- Running out of memory: an answer every time, and no half-made state --- */

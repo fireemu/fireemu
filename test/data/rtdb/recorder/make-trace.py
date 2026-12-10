@@ -12,6 +12,10 @@ import sys
 OPEN_RULES = b'{"rules":{".read":true,".write":true}}'
 
 
+def unhex(hexed):
+    return b'' if hexed == '-' else bytes.fromhex(hexed)
+
+
 def esc(hexed):
     raw = b'' if hexed == '-' else bytes.fromhex(hexed)
     out = []
@@ -61,10 +65,10 @@ def main():
                 elif kind == 'Q':
                     n = int(s[6])
                     fields = [s[2], s[3], esc(s[4]), esc(s[5]), s[6]] + [esc(x) for x in s[7:7 + 2 * n]] + [esc(s[7 + 2 * n])]
-                    body = b'' if s[7 + 2 * n] == '-' else bytes.fromhex(s[7 + 2 * n])
-                    target = bytes.fromhex(s[5])
+                    body = unhex(s[7 + 2 * n])
+                    target = unhex(s[5])
                     # A load of the open rules: Q, X rules, A 200.
-                    if (bytes.fromhex(s[4]) == b'PUT' and b'.settings/rules.json' in target and body == OPEN_RULES
+                    if (unhex(s[4]) == b'PUT' and b'.settings/rules.json' in target and body == OPEN_RULES
                             and i + 2 < len(steps) and steps[i + 1][0] == 'X' and steps[i + 1][2] == 'rules'
                             and steps[i + 2][0] == 'A' and steps[i + 2][2] == '200'):
                         out.write('R\n')
