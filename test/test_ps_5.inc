@@ -688,6 +688,25 @@ static FEMU_TEST_NOINLINE void test_ps_5_project_numbers(void) {
     }
     CHECK(femu_ps_project_number(reg, ps2_s(kProjects[i]), &number) && ps2_slice_is(number, digits[last]));
   }
+  /* Adjacent duplicates in a reversed list, the earlier of each with a bad number: the sort must keep every pair in
+     input order however far it moves them, or a bad number would be the one kept and validated. */
+  enum { kRuns = 48 };
+  femu_ps_project_number_t reversed[2 * kRuns];
+  char names[kRuns][8];
+  char goods[kRuns][4];
+  for (size_t i = 0U; i < kRuns; i++) {
+    snprintf(names[i], sizeof(names[i]), "pr-%02zu", kRuns - 1U - i);
+    snprintf(goods[i], sizeof(goods[i]), "%zu", i + 1U);
+    reversed[2U * i].project = ps2_s(names[i]);
+    reversed[2U * i].number = ps2_s("0bad");
+    reversed[2U * i + 1U].project = ps2_s(names[i]);
+    reversed[2U * i + 1U].number = ps2_s(goods[i]);
+  }
+  PS3_OK(femu_ps_set_project_numbers(reg, reversed, 2U * kRuns, &err));
+  for (size_t i = 0U; i < kRuns; i++) {
+    CHECK(femu_ps_project_number(reg, ps2_s(names[i]), &number) && ps2_slice_is(number, goods[i]));
+  }
+  PS3_OK(femu_ps_set_project_numbers(reg, mixed, kPairs, &err));
   static const char *const kAbsent[] = {"p", "proj-", "proj-aa", "proj-e", "proj-0", "q"};
   for (size_t i = 0U; i < sizeof(kAbsent) / sizeof(kAbsent[0]); i++) {
     CHECK(!femu_ps_project_number(reg, ps2_s(kAbsent[i]), &number));
