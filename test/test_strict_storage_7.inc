@@ -27,6 +27,7 @@
   X(test_strict_storage7_quota_data_port)    \
   X(test_strict_storage7_denied_session_chunk) \
   X(test_strict_storage7_cancelled_query)      \
+  X(test_strict_storage7_data_port_finalize_memory) \
   X(test_strict_storage7_quota_matrix)
 
 #include "femu_storage_quota.h"
@@ -675,6 +676,60 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_data_port(void) {
     CHECK(s7_data(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=two.bin", NULL, "2") == 402U);
     CHECK(s7_total(&s) == 1U);
     s2_close(&s);
+  }
+}
+
+/* The data port's resumable finalize under every arena size from 512 bytes up: an answer of 500 (out of memory), like
+   the bound's 402, leaves the session as it was, so the same finalize succeeds once there is room; any other answer
+   ends it. Both dialects (the Firebase `upload, finalize` command and the JSON API's last `PUT`). */
+static FEMU_TEST_NOINLINE void test_strict_storage7_data_port_finalize_memory(void) {
+  for (int json = 0; json < 2; json++) {
+    size_t failures = 0U, successes = 0U;
+    for (size_t cap = 512U; cap <= 32U * 1024U; cap += 256U) {
+      s2_env_t s;
+      s7_open(&s, true, 64U);
+      char session[256];
+      static const char *const k_fb_start[] = {"x-goog-upload-protocol", "resumable", "x-goog-upload-command", "start", NULL};
+      if (json != 0) {
+        CHECK(s7_data(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=r.bin", NULL, "") == 200U);
+      } else {
+        CHECK(s7_data(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=r.bin", k_fb_start, "") == 200U);
+      }
+      const char *url = s2_header(json != 0 ? "location" : "x-goog-upload-url");
+      if (url == NULL) url = s2_header("Location");
+      CHECK(url != NULL);
+      const char *path = url != NULL ? strstr(url, json != 0 ? "/upload/" : "/v0/") : NULL;
+      CHECK(path != NULL);
+      snprintf(session, sizeof(session), "%s", path != NULL ? path : "/missing");
+      static const char *const k_fb_upload[] = {"x-goog-upload-command", "upload", "x-goog-upload-offset", "0", NULL};
+      static const char *const k_fb_final[] = {"x-goog-upload-command", "upload, finalize", "x-goog-upload-offset", "2", NULL};
+      static const char *const k_json_first[] = {"content-range", "bytes 0-1/*", NULL};
+      static const char *const k_json_last[] = {"content-range", "bytes 2-3/4", NULL};
+      CHECK(s7_data(&s, json != 0 ? "PUT" : "POST", session, json != 0 ? k_json_first : k_fb_upload, "ab") ==
+            (json != 0 ? 308U : 200U));
+      femu_arena_t saved = s.e.arena;
+      femu_arena_t small;
+      CHECK(femu_arena_init_bounded(&small, cap, cap));
+      s.e.arena = small;
+      uint16_t st = s7_data(&s, json != 0 ? "PUT" : "POST", session, json != 0 ? k_json_last : k_fb_final, "cd");
+      small = s.e.arena;
+      s.e.arena = saved;
+      femu_arena_destroy(&small);
+      if (st == 200U) {
+        successes++;
+        CHECK(s7_size_is(&s, SS_BUCKET, "r.bin", 4U));
+      } else {
+        failures++;
+        CHECK(st >= 500U);
+        CHECK(s7_absent(&s, SS_BUCKET, "r.bin"));
+        /* The session is still open at its offset: the same finalize now succeeds. */
+        CHECK(s7_data(&s, json != 0 ? "PUT" : "POST", session, json != 0 ? k_json_last : k_fb_final, "cd") == 200U);
+        CHECK(s7_size_is(&s, SS_BUCKET, "r.bin", 4U));
+      }
+      s2_close(&s);
+    }
+    CHECK(failures > 0U);
+    CHECK(successes > 0U);
   }
 }
 
