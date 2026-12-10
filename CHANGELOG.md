@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Realtime Database: a floating-point number is written in answers, exports and event streams as the official emulator (run on JDK 21, as firebase-tools requires) writes it with Java's `Double.toString`: where two shortest decimals are as near the double, the one with the even last digit (`1000000000000000.25` reads back as `1.0000000000000002E15`, not `...03E15`), and where one digit would do, the nearest of the one- and two-digit decimals (`5e-324` as `4.9E-324`, not `5.0E-324`). The texts read back to the same doubles as before. 12,327 numbers recorded from the official emulator are checked in as a fixture.
+
 ## [0.79.2] - 2026-12-08
 
 ### Fixed

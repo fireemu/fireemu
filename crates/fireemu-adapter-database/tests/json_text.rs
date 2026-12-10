@@ -458,6 +458,14 @@ fn one_digit_doubles_take_the_nearest_two_digits_java_takes() {
             }
             let text = java_double(value);
             assert_eq!(text.parse::<f64>(), Ok(value), "{text} reads back");
+            // The whole text: plain as Rust's `{:?}` writes the one digit, otherwise the nearest
+            // two digits (`{:.1e}` rounds correctly).
+            let want = if (1e-3..1e7).contains(&value) {
+                format!("{value:?}")
+            } else {
+                format!("{value:.1e}").replace('e', "E")
+            };
+            assert_eq!(text, want, "{digit}e{exponent}");
             let mantissa = text.split('E').next().unwrap();
             if !mantissa.ends_with(".0") && !mantissa.starts_with("0.") {
                 other_than_a_zero.push(text);
