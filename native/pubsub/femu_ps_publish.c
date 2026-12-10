@@ -1,4 +1,5 @@
 #include "femu_ps_delivery.h"
+#include "femu_ps_dead_letter.h"
 
 /* The publish and deliver half of `PubSubState` (state.rs:2041-2705) over the registry of PS-3: publication in two
  * steps (prepare, commit), and pull, acknowledge and deadline changes by subscription name. */
@@ -385,8 +386,9 @@ bool femu_ps_pull(femu_ps_registry_t *reg, femu_slice_t subscription, const femu
   femu_ps_pull_options_t options;
   memset(&options, 0, sizeof(options));
   options.max = request->max;
-  /* Whether the dead-letter grants are in place is PS-5's question; without IAM enforcement they always are. */
-  options.forwarding_authorized = ref.config->has_dead_letter_policy;
+  /* state.rs:2501: the policy limits the attempts only while forwarding is authorized. */
+  options.forwarding_authorized = ref.config->has_dead_letter_policy &&
+                                  femu_ps_dead_letter_authorized(reg, subscription, ref.config->dead_letter_topic);
   options.separate_unkeyed = request->separate_unkeyed;
   options.has_ack_deadline = request->has_ack_deadline;
   options.ack_deadline_nanos = request->ack_deadline_nanos;
