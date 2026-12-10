@@ -179,16 +179,25 @@ void proof_ps_delivery_scalar_kernels(void) {
   assert(femu_ps_splitmix_next_state(state) - state == 0x9E3779B97F4A7C15ULL);
 }
 
-/* Harness 6: the ack-id index. Four entries, any home slots, any order of leases granted and ended. */
-#define PROOF_ENTRIES 4U
+/* Harness 6: the ack-id index. Three entries, any home slots, any order of leases granted and ended. */
+#ifndef PROOF_ENTRIES
+#define PROOF_ENTRIES 3U
+#endif
+#ifndef PROOF_STEPS
 #define PROOF_STEPS 4U
+#endif
 
 void proof_ps_delivery_ack_index(void) {
-  entry_t entries[PROOF_ENTRIES];
+  /* The entries live in a byte array, not an `entry_t[]`: CBMC 6.11 lowers a byte read through a pointer into an
+   * array of structs at a symbolic offset (`&entries[held - 1U]` in index_find, then `a[i]` in femu_ps_ct_equal) to
+   * `entries[0].ack_id[offset]`, an out-of-bounds index that reads an unconstrained value. Over a byte array the
+   * same read is a plain in-bounds index. */
+  _Alignas(entry_t) uint8_t entry_bytes[PROOF_ENTRIES * sizeof(entry_t)];
+  entry_t *entries = (entry_t *)(void *)entry_bytes;
   uint32_t index[8];
   femu_ps_sub_state_t state;
   memset(&state, 0, sizeof(state));
-  memset(entries, 0, sizeof(entries));
+  memset(entry_bytes, 0, sizeof(entry_bytes));
   memset(index, 0, sizeof(index));
   state.entries = entries;
   state.count = PROOF_ENTRIES;

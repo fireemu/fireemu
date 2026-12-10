@@ -3173,6 +3173,10 @@ static bool ps4_same(const femu_ps_buf_t *a, const femu_ps_buf_t *b) {
   return a->len == b->len && (a->len == 0U || memcmp(a->ptr, b->ptr, a->len) == 0);
 }
 
+/* With `ps4_alloc_full` set, the logs of the topic's subscriptions are full to their capacity of eight and one more
+ * subscription of the topic comes last in registry order, so a publication must grow every log before it appends. */
+static bool ps4_alloc_full = false;
+
 /* Three subscriptions on the topic (one filtered, one with a backlog and a lease), one elsewhere. */
 static femu_ps_registry_t *ps4_alloc_fixture(void) {
   femu_ps_registry_debug_fail_at(0U);
@@ -3191,6 +3195,16 @@ static femu_ps_registry_t *ps4_alloc_fixture(void) {
   backlog[1].attrs = &keep;
   backlog[1].attr_count = 1U;
   PS3_OK(femu_ps_publish(reg, ps2_s(PS3_T), backlog, 3U, ps4_s(100), NULL, &err));
+  if (ps4_alloc_full) {
+    PS3_OK(ps3_create_sub(reg, "projects/p/subscriptions/s-9", PS3_T, &err));
+    femu_ps_message_t more[5] = {ps4_message("b4"), ps4_message("b5"), ps4_message("b6"), ps4_message("b7"),
+                                 ps4_message("b8")};
+    for (size_t i = 0U; i < 5U; i++) more[i].attrs = &keep, more[i].attr_count = 1U;
+    PS3_OK(femu_ps_publish(reg, ps2_s(PS3_T), more, 5U, ps4_s(100), NULL, &err));
+    femu_ps_message_t fill[3] = {ps4_message("f1"), ps4_message("f2"), ps4_message("f3")};
+    for (size_t i = 0U; i < 3U; i++) fill[i].attrs = &keep, fill[i].attr_count = 1U;
+    PS3_OK(femu_ps_publish(reg, ps2_s(PS3_T), fill, 3U, ps4_s(100), NULL, &err));
+  }
   char ack[FEMU_PS_ACK_ID_LEN + 1U];
   ps4_pull1(reg, PS4_S2, ps4_at(100), ack);
   return reg;
@@ -3237,7 +3251,8 @@ static bool ps4_op_pull(femu_ps_registry_t *reg, femu_ps_error_t *err) {
   femu_ps_pull_result_t result;
   femu_ps_pull_result_init(&result);
   bool ok = femu_ps_pull(reg, ps2_s(PS3_S), &request, ps4_at(100), &result, err);
-  CHECK(ok ? result.received_count == 3U : (result.received_count == 0U && result.dead_letter_count == 0U));
+  size_t expected = ps4_alloc_full ? 10U : 3U;
+  CHECK(ok ? result.received_count == expected : (result.received_count == 0U && result.dead_letter_count == 0U));
   femu_ps_pull_result_free(&result);
   return ok;
 }
@@ -3247,7 +3262,9 @@ static FEMU_TEST_NOINLINE void test_ps_4_alloc_failure(void) {
     ps4_alloc_op_t op;
     size_t min_allocs;
   } kOps[] = {{ps4_op_publish, 5U}, {ps4_op_publish_ids, 4U}, {ps4_op_prepare_commit, 3U}, {ps4_op_pull, 2U}};
-  for (size_t k = 0U; k < sizeof(kOps) / sizeof(kOps[0]); k++) {
+  for (size_t run = 0U; run < 2U * sizeof(kOps) / sizeof(kOps[0]); run++) {
+    size_t k = run % (sizeof(kOps) / sizeof(kOps[0]));
+    ps4_alloc_full = run >= sizeof(kOps) / sizeof(kOps[0]);
     femu_ps_registry_t *reg = ps4_alloc_fixture();
     femu_ps_buf_t before;
     femu_ps_buf_init(&before);
@@ -3292,6 +3309,8 @@ static FEMU_TEST_NOINLINE void test_ps_4_alloc_failure(void) {
     femu_ps_buf_free(&before);
     femu_ps_buf_free(&after);
   }
+
+  ps4_alloc_full = false;
 
   /* Acknowledging, changing a deadline, expiring and reading never allocate, so they cannot fail half-way. */
   femu_ps_registry_t *reg = ps4_alloc_fixture();
@@ -3764,6 +3783,27 @@ static void ps4_enqueue_at(ps4_sub_t *sub, const char *id, int64_t publish_nanos
   femu_ps_stored_release(stored);
 }
 
+/* An admission that records the candidates it was shown. */
+typedef struct {
+  char ids[64];
+  size_t count;
+} ps4_seen_t;
+
+static bool ps4_admit_record(void *ctx, femu_ps_stored_t *const *candidates, size_t count) {
+  ps4_seen_t *seen = ctx;
+  size_t at = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    femu_slice_t id = candidates[i]->message_id;
+    CHECK(at + id.len + 2U < sizeof(seen->ids));
+    if (i > 0U) seen->ids[at++] = ',';
+    memcpy(seen->ids + at, id.ptr, id.len);
+    at += id.len;
+  }
+  seen->ids[at] = '\0';
+  seen->count = count;
+  return true;
+}
+
 static FEMU_TEST_NOINLINE void test_ps_4_mutation_gaps(void) {
   /* Backoff: a 1 ns maximum is a positive bound, and a backoff one below the maximum still doubles up to it. */
   CHECK(femu_ps_retry_backoff(1, 1, 1U) == 1 && femu_ps_retry_backoff(1, 1, 5U) == 1);
@@ -3928,6 +3968,24 @@ static FEMU_TEST_NOINLINE void test_ps_4_mutation_gaps(void) {
   CHECK(femu_ps_sub_outstanding_count(sub.state) == 0U);
   ps4_pull_expect(&sub, 10U, ps4_at(100), "m4", NULL);
   CHECK(ps4_ack1(&sub, "ack-4") == 1U && femu_ps_sub_outstanding_count(sub.state) == 0U);
+  ps4_sub_free(&sub);
+
+  /* The admission sees every candidate of the batch, the last one too, in delivery order. */
+  ps4_sub_init(&sub);
+  ps4_enqueue(&sub, "m1", "x", 100);
+  ps4_enqueue(&sub, "m2", "x", 100);
+  ps4_enqueue(&sub, "m3", "x", 100);
+  {
+    ps4_seen_t seen = {"", 0U};
+    femu_ps_pull_options_t options = ps4_options(&sub, 10U);
+    options.admit = ps4_admit_record;
+    options.admit_ctx = &seen;
+    femu_ps_pull_result_t result;
+    femu_ps_pull_result_init(&result);
+    PS3_OK(femu_ps_sub_pull(sub.state, &sub.config, ps4_at(100), &options, &result, &err));
+    CHECK(seen.count == 3U && strcmp(seen.ids, "m1,m2,m3") == 0 && ps4_ids_are(&result, "m1,m2,m3"));
+    femu_ps_pull_result_free(&result);
+  }
   ps4_sub_free(&sub);
 
   /* The oldest unacknowledged publish time and the earliest available instant, with the later entry one
