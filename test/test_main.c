@@ -25256,6 +25256,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_s7C.inc"
 #include "test_s7A.inc"
 #include "test_s7B.inc"
+#include "test_s7D.inc"
 #include "test_auth_body_scope.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
@@ -25426,6 +25427,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_S7C(X) \
   FEMU_TEST_SUITES_S7A(X) \
   FEMU_TEST_SUITES_S7B(X) \
+  FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X)
 
 typedef struct {
