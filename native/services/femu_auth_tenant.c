@@ -604,7 +604,7 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
     return auth_reply_oom(arena, AUTH_OUT);
   }
   char next[24];
-  int n = snprintf(next, sizeof(next), "%" PRIu64, seq + 1ULL);
+  int n = snprintf(next, sizeof(next), "%" PRIu64, (uint64_t)(seq + 1ULL));
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
   if (!tn_store_record(&staged, id, seq, doc, arena) ||

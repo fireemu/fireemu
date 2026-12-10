@@ -7244,7 +7244,7 @@ static bool se_bucket_resource_json(se_ctx_t *c, femu_slice_t bucket, const femu
   (void)femu_sbuf_puts(&b, ubla);
   (void)femu_sbuf_puts(&b, "},\"publicAccessPrevention\":\"inherited\"}");
   __int128 nanos = femu_i128_to_native(c->now);
-  (void)snprintf(num, sizeof(num), "%" PRIu64, nanos > 0 ? (uint64_t)nanos : 0ULL);
+  (void)snprintf(num, sizeof(num), "%" PRIu64, (uint64_t)(nanos > 0 ? (uint64_t)nanos : 0ULL));
   se_put_field(&b, "generation", femu_slice_from_cstr(num));
   (void)femu_sbuf_puts(&b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
   (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(now_ms));

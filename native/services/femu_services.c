@@ -5250,8 +5250,8 @@ static void fs_explain_put_json(svc_buf_t *b, const fs_explain_metrics_t *m) {
       int n = snprintf(tmp, sizeof(tmp), "\"resultsReturned\":\"%" PRId64 "\",", m->results_returned);
       (void)sbuf_put(b, tmp, (size_t)n);
     }
-    int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", m->duration_ns / 1000000000ULL,
-                     m->duration_ns % 1000000000ULL);
+    int n = snprintf(tmp, sizeof(tmp), "\"executionDuration\":\"%" PRIu64 ".%09" PRIu64 "s\"", (uint64_t)(m->duration_ns / 1000000000ULL),
+                     (uint64_t)(m->duration_ns % 1000000000ULL));
     (void)sbuf_put(b, tmp, (size_t)n);
     if (m->reads > 0U) fs_explain_put_u64(b, "readOperations", m->reads, false);
     if (m->has_debug) {

@@ -161,7 +161,7 @@ static bool ps3_names_are(const femu_ps_names_t *names, const char *expected) {
     if (i > 0U) femu_ps_buf_bytes(&b, ",", 1U);
     femu_ps_buf_slice(&b, names->items[i]);
   }
-  bool ok = !b.failed && b.len == strlen(expected) && memcmp(b.ptr, expected, b.len) == 0;
+  bool ok = !b.failed && b.len == strlen(expected) && (b.len == 0U || memcmp(b.ptr, expected, b.len) == 0);
   if (!ok) fprintf(stderr, "ps3: expected names [%s]\n          got [%.*s]\n", expected, (int)b.len, b.ptr);
   femu_ps_buf_free(&b);
   return ok;
@@ -203,7 +203,7 @@ static bool ps3_human_is(femu_ps_duration_t d, const char *expected) {
   femu_ps_buf_t b;
   femu_ps_buf_init(&b);
   femu_ps_human_duration(&b, d);
-  bool ok = !b.failed && b.len == strlen(expected) && memcmp(b.ptr, expected, b.len) == 0;
+  bool ok = !b.failed && b.len == strlen(expected) && (b.len == 0U || memcmp(b.ptr, expected, b.len) == 0);
   if (!ok) fprintf(stderr, "ps3: expected duration [%s] got [%.*s]\n", expected, (int)b.len, b.ptr);
   femu_ps_buf_free(&b);
   return ok;
