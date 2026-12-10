@@ -28,7 +28,13 @@
   X(test_ui_1_forward_path)       \
   X(test_ui_1_bodies)             \
   X(test_ui_1_firestore_watch)    \
-  X(test_ui_1_cli)
+  X(test_ui_1_cli)                \
+  X(test_ui_1_relay_json)         \
+  X(test_ui_1_relay_storage)      \
+  X(test_ui_1_relay_bad_answers)  \
+  X(test_ui_1_relay_control)      \
+  X(test_ui_1_sessions_view)      \
+  X(test_ui_1_query_values)
 
 /* --- A daemon with the UI port --- */
 
@@ -1200,4 +1206,414 @@ static FEMU_TEST_NOINLINE void test_ui_1_cli(void) {
   CHECK(ui1_cli_names_ui("auto"));
   CHECK(!ui1_cli_names_ui("0"));
   CHECK(!ui1_cli_names_ui(NULL));
+}
+
+/* --- The fronts against a port this test plays --- */
+
+/* A loopback listener the test answers by hand; the UI is pointed at it by rewriting the bound port it forwards to. */
+static int ui1_fake_listen(uint16_t *port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = 0;
+  CHECK(bind(fd, (const struct sockaddr *)&a, (socklen_t)sizeof(a)) == 0 && listen(fd, 8) == 0);
+  socklen_t al = (socklen_t)sizeof(a);
+  CHECK(getsockname(fd, (struct sockaddr *)&a, &al) == 0);
+  CHECK(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0);
+  *port = ntohs(a.sin_port);
+  return fd;
+}
+
+/* What the fake port saw of the last forwarded request. */
+static char g_ui1_seen[600000];
+
+/* Whether `seen` holds a whole request (head and the body its Content-Length names). */
+static bool ui1_request_whole(const char *seen, size_t len) {
+  const char *end = strstr(seen, "\r\n\r\n");
+  if (end == NULL) return false;
+  const char *cl = strcasestr(seen, "\r\ncontent-length:");
+  size_t want = cl != NULL && cl < end ? (size_t)strtoul(cl + 17, NULL, 10) : 0U;
+  return len >= (size_t)(end + 4 - seen) + want;
+}
+
+/* Sends `req` to the UI, answers the one forwarded request it makes to `lfd` with `answer` (closing at once when
+   `answer` is NULL), and returns what the UI answered. */
+static void ui1_fake_exchange(femu_server_t *srv, int lfd, const char *req, size_t req_len, const char *answer,
+                              size_t answer_len) {
+  int fd = m7_connect_loopback(femu_ui_bound_port(srv));
+  int peer = -1;
+  size_t sent = 0U, got = 0U, seen = 0U;
+  bool answered = false;
+  g_ui1_seen[0] = '\0';
+  for (int spin = 0; spin < 20000; spin++) {
+    (void)femu_server_step(srv, 1);
+    if (sent < req_len) {
+      ssize_t w = write(fd, req + sent, req_len - sent);
+      if (w > 0) sent += (size_t)w;
+    }
+    if (peer < 0) {
+      peer = accept(lfd, NULL, NULL);
+      if (peer >= 0) CHECK(fcntl(peer, F_SETFL, fcntl(peer, F_GETFL, 0) | O_NONBLOCK) == 0);
+    }
+    if (peer >= 0 && !answered) {
+      ssize_t r = read(peer, g_ui1_seen + seen, sizeof(g_ui1_seen) - 1U - seen);
+      if (r > 0) seen += (size_t)r;
+      g_ui1_seen[seen] = '\0';
+      if (ui1_request_whole(g_ui1_seen, seen)) {
+        size_t off = 0U;
+        while (answer != NULL && off < answer_len) {
+          ssize_t w = write(peer, answer + off, answer_len - off);
+          if (w > 0) off += (size_t)w;
+        }
+        close(peer);
+        answered = true;
+      }
+    }
+    ssize_t r = read(fd, g_ui1_resp + got, sizeof(g_ui1_resp) - 1U - got);
+    if (r > 0) got += (size_t)r;
+    if (r == 0) break;
+  }
+  if (peer >= 0 && !answered) close(peer);
+  close(fd);
+  g_ui1_resp[got] = '\0';
+}
+
+/* An API request through the fake port: the page's headers plus `extra` lines. */
+static void ui1_fake_api(femu_server_t *srv, int lfd, const char *method, const char *target, const char *extra,
+                         const char *body, const char *answer) {
+  static char req[8192];
+  size_t blen = body != NULL ? strlen(body) : 0U;
+  int n = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost:4000\r\nConnection: close\r\n%s%sContent-Length: %zu\r\n\r\n%s",
+                   method, target, ui1_token(srv), extra != NULL ? extra : "", blen, body != NULL ? body : "");
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  ui1_fake_exchange(srv, lfd, req, (size_t)n, answer, answer != NULL ? strlen(answer) : 0U);
+}
+
+/* The JSON fronts (reference `UiResponse::json`): the port's status and reason, its body under the JSON type with
+   nosniff, none of its other headers; the request carries the owner credential and nothing of the page's. */
+static FEMU_TEST_NOINLINE void test_ui_1_relay_json(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  uint16_t data_port = srv.bound_firestore_port;
+  srv.bound_firestore_port = fake;
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/alice?mask.fieldPaths=n",
+               "Origin: http://localhost:4000\r\nCookie: sid=1\r\nX-Evil: 1\r\nContent-Type: text/plain\r\n", NULL,
+               "HTTP/1.1 418 I'm a teapot\r\nContent-Type: text/html\r\nX-Custom: 1\r\nCache-Control: max-age=9\r\n"
+               "Content-Length: 2\r\n\r\n{}");
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 418 I'm a teapot\r\n", 27U) == 0);
+  CHECK(strcmp(ui1_body(g_ui1_resp), "{}") == 0);
+  char v[128];
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "application/json; charset=utf-8") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  CHECK(!ui1_header(g_ui1_resp, "x-custom", v, sizeof(v)) && !ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)));
+  /* The forwarded request: exactly these lines. */
+  char want[512];
+  snprintf(want, sizeof(want),
+           "GET /v1/projects/demo-ui/databases/(default)/documents/users/alice?mask.fieldPaths=n HTTP/1.1\r\nHost: "
+           "127.0.0.1:%u\r\nConnection: close\r\nAuthorization: Bearer owner\r\nContent-Length: 0\r\n\r\n",
+           (unsigned)fake);
+  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
+  CHECK(strcmp(g_ui1_seen, want) == 0);
+  /* A body travels as JSON; an empty POST becomes `{}`, an empty DELETE stays empty. */
+  ui1_fake_api(&srv, lfd, "PATCH", UI1_DOCS "/users/alice", "Content-Type: text/plain\r\n", "{\"fields\":{}}",
+               "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  CHECK(strstr(g_ui1_seen, "\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"fields\":{}}") != NULL);
+  CHECK(strstr(g_ui1_seen, "text/plain") == NULL);
+  ui1_fake_api(&srv, lfd, "POST", UI1_DOCS ":listCollectionIds", NULL, NULL, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  CHECK(strstr(g_ui1_seen, "\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") != NULL);
+  ui1_fake_api(&srv, lfd, "DELETE", UI1_DOCS "/users/alice", NULL, NULL, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  CHECK(strstr(g_ui1_seen, "Content-Type") == NULL && strstr(g_ui1_seen, "\r\nContent-Length: 0\r\n\r\n") != NULL);
+  /* An answer without a length runs to the end of the connection; one with a reason of its own keeps it. */
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, "HTTP/1.1 404 Gone Away\r\n\r\n{\"x\":1}");
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 404 Gone Away\r\n", 24U) == 0 && strcmp(ui1_body(g_ui1_resp), "{\"x\":1}") == 0);
+  /* A length shorter than what follows: the body ends at the length. */
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL,
+               "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n{}}trailing");
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}}"));
+  /* Auth: the same credential, the Auth listener named as the Host (its action links). */
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/auth/emulator/v1/projects/demo-ui/accounts:batchGet", NULL, "{}",
+               "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+  snprintf(want, sizeof(want),
+           "POST /emulator/v1/projects/demo-ui/accounts:batchGet HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: "
+           "close\r\nAuthorization: Bearer owner\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+           (unsigned)srv.bound_http_port);
+  CHECK(strcmp(g_ui1_seen, want) == 0);
+  srv.bound_firestore_port = data_port;
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Storage (reference `storage`): the port's own headers except framing, connection, CORS and its nosniff; a download
+   is an attachment whatever the port said; only the Storage request headers travel. */
+static FEMU_TEST_NOINLINE void test_ui_1_relay_storage(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  static const char k_answer[] =
+      "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nUpgrade: h2c\r\nDate: Mon, 01 Jan 2024 "
+      "00:00:00 GMT\r\nAccess-Control-Allow-Origin: *\r\nACCESS-CONTROL-EXPOSE-HEADERS: x\r\nX-Content-Type-Options: "
+      "off\r\nCache-Control: private\r\nX-Goog-Generation: 5\r\nContent-Disposition: inline\r\nContent-Type: "
+      "text/html\r\nContent-Length: 5\r\n\r\nhello";
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/a.txt?alt=json",
+               "Range: bytes=0-1\r\nContent-Range: bytes */5\r\nX-Upload-Content-Type: text/plain\r\nContent-Type: "
+               "text/plain\r\nX-Goog-Meta-A: 1\r\nOrigin: http://localhost:4000\r\n",
+               NULL, k_answer);
+  char v[128];
+  CHECK(ui1_is(g_ui1_resp, 200U, "hello"));
+  CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "text/html") == 0);
+  CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "private") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-goog-generation", v, sizeof(v)) && strcmp(v, "5") == 0);
+  CHECK(ui1_header(g_ui1_resp, "content-disposition", v, sizeof(v)) && strcmp(v, "inline") == 0);
+  CHECK(ui1_header(g_ui1_resp, "x-content-type-options", v, sizeof(v)) && strcmp(v, "nosniff") == 0);
+  CHECK(strstr(g_ui1_resp, "keep-alive") == NULL && strstr(g_ui1_resp, "Keep-Alive") == NULL);
+  CHECK(strstr(g_ui1_resp, "h2c") == NULL && strstr(g_ui1_resp, "2024") == NULL);
+  CHECK(strcasestr(g_ui1_resp, "access-control-") == NULL && strstr(g_ui1_resp, "off") == NULL);
+  char want[640];
+  snprintf(want, sizeof(want),
+           "GET /storage/v1/b/demo-ui.appspot.com/o/a.txt?alt=json HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: "
+           "close\r\nAuthorization: Bearer owner\r\nContent-Type: text/plain\r\nContent-Range: bytes */5\r\nRange: "
+           "bytes=0-1\r\nX-Upload-Content-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
+           (unsigned)fake);
+  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
+  CHECK(strcmp(g_ui1_seen, want) == 0);
+  /* A download: attachment, the port's disposition dropped. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/download/storage/v1/b/demo-ui.appspot.com/o/a.txt?alt=media", NULL,
+               NULL, k_answer);
+  CHECK(ui1_is(g_ui1_resp, 200U, "hello"));
+  CHECK(ui1_header(g_ui1_resp, "content-disposition", v, sizeof(v)) && strcmp(v, "attachment") == 0);
+  CHECK(strstr(g_ui1_resp, "inline") == NULL);
+  /* A body is sent as it came; no type stays no type. */
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/storage/upload/storage/v1/b/demo-ui.appspot.com/o?name=b", NULL, "raw",
+               "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  CHECK(strstr(g_ui1_seen, "\r\nContent-Length: 3\r\n\r\nraw") != NULL && strstr(g_ui1_seen, "Content-Type") == NULL);
+  ui1_fake_api(&srv, lfd, "DELETE", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/b", NULL, NULL,
+               "HTTP/1.1 204 No Content\r\n\r\n");
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 204 No Content\r\n", 25U) == 0);
+  CHECK(!ui1_header(g_ui1_resp, "content-type", v, sizeof(v)));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* An answer the front cannot read is a 502, never relayed in part; a port that refuses the connection too. */
+static FEMU_TEST_NOINLINE void test_ui_1_relay_bad_answers(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_firestore_port = fake;
+  static const char k_unreadable[] =
+      "{\"error\":{\"code\":502,\"message\":\"BAD_GATEWAY : the destination port did not answer\"}}";
+  char long_reason[160];
+  snprintf(long_reason, sizeof(long_reason), "HTTP/1.1 200 %064d\r\nContent-Length: 0\r\n\r\n", 0);
+  const char *const bad[] = {
+      "",                                                                  /* closed at once */
+      "garbage\r\n\r\n",                                                   /* not a status line */
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",                          /* no end of the head */
+      "HTTP/2.0 200 OK\r\n\r\n",                                           /* another version */
+      "HTTP/1.1 2x0 OK\r\n\r\n",                                           /* not a number */
+      "HTTP/1.1 099 OK\r\n\r\n",                                           /* below 100 */
+      "HTTP/1.1 600 OK\r\n\r\n",                                           /* above 599 */
+      "HTTP/1.1 200OK\r\n\r\n",                                            /* no space after the code */
+      "HTTP/1.1  200 OK\r\n\r\n",                                          /* the code not where it belongs */
+      "HTTP/1.1 200 O\x01K\r\n\r\n",                                       /* a control character in the reason */
+      "HTTP/1.1 200 O\x7fK\r\n\r\n",                                       /* DEL in the reason */
+      long_reason,                                                         /* a reason too long to keep */
+      "HTTP/1.1 200 OK\r\nNoColon\r\n\r\n",                                /* a header without a colon */
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",     /* chunked */
+      "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}",                     /* shorter than its length */
+      "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n",                       /* an empty length */
+      "HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\n{}",                    /* not digits */
+      "HTTP/1.1 200 OK\r\nContent-Length: 1234567890123\r\n\r\n",          /* thirteen digits */
+  };
+  for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, bad[i]);
+    if (!ui1_is(g_ui1_resp, 502U, k_unreadable)) fprintf(stderr, "bad answer %zu\n", i);
+    CHECK(ui1_is(g_ui1_resp, 502U, k_unreadable));
+  }
+  /* What does read: the longest reason kept, twelve digits of length, a reason-less status line, spaces in values. */
+  char reason63[160];
+  snprintf(reason63, sizeof(reason63), "HTTP/1.1 200 %063d\r\nContent-Length: 2\r\n\r\n{}", 0);
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, reason63);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL,
+               "HTTP/1.1 200 OK\r\nContent-Length:  000000000002 \r\n\r\n{}");
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+  ui1_fake_api(&srv, lfd, "GET", UI1_DOCS "/users/a", NULL, NULL, "HTTP/1.1 201\r\nContent-Length: 2\r\n\r\n{}");
+  CHECK(strncmp(g_ui1_resp, "HTTP/1.1 201 ", 13U) == 0 && strcmp(ui1_body(g_ui1_resp), "{}") == 0);
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/storage/v1/b/x/o", NULL, NULL,
+               "HTTP/1.1 200 OK\r\nX-A:\t spaced \t\r\nContent-Length: 0\r\n\r\n");
+  char v[64];
+  CHECK(ui1_header(g_ui1_resp, "x-a", v, sizeof(v)) && strcmp(v, "spaced") == 0);
+  /* A port nobody listens on. */
+  close(lfd);
+  ui1_api(&srv, "GET", UI1_DOCS "/users/a", NULL, UI1_RESP);
+  CHECK(ui1_status(g_ui1_resp) == 502U && strstr(g_ui1_resp, "BAD_GATEWAY : ") != NULL);
+  femu_server_destroy(&srv);
+}
+
+/* The control front (reference `control`): the control token as the credential, no-store on the diagnostics routes
+   (reference `control::is_no_store_path`), the cache left alone elsewhere. */
+static FEMU_TEST_NOINLINE void test_ui_1_relay_control(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  uint16_t http_port = srv.bound_http_port;
+  srv.bound_http_port = fake;
+  static const char k_ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+  static const char *const k_no_store[] = {
+      "v1/firestore/missingIndexes",           "v1/sessions/s/appCheck/observations",
+      "v1/sessions/s/resources",               "v1/sessions/s/resources:assertQuiescent",
+      "v1/sessions/s/rules/requests",          "v1/sessions/s/rules/replay",
+      "v1/sessions/s/rules/diagnostics",       "v1/sessions/s/rules/diagnostics:clear",
+      "v1/sessions/s/firestore/missingIndexes", "v1/sessions/s/functions/history",
+      "v1/sessions/s/functions/logs"};
+  char target[160], v[64];
+  for (size_t i = 0U; i < sizeof(k_no_store) / sizeof(k_no_store[0]); i++) {
+    snprintf(target, sizeof(target), "/ui/api/control/%s?x=1", k_no_store[i]);
+    ui1_fake_api(&srv, lfd, "GET", target, NULL, NULL, k_ok);
+    CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+    CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-store") == 0);
+  }
+  static const char *const k_cached[] = {"v1/sessions", "v1/firestore/missingIndexesx", "v1/sessionsx/resources",
+                                         "v1/x/resources", "health/ready", "v1/sessions/s/clock"};
+  for (size_t i = 0U; i < sizeof(k_cached) / sizeof(k_cached[0]); i++) {
+    snprintf(target, sizeof(target), "/ui/api/control/%s", k_cached[i]);
+    ui1_fake_api(&srv, lfd, "GET", target, NULL, NULL, k_ok);
+    CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+    CHECK(!ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)));
+  }
+  char want[400];
+  snprintf(want, sizeof(want),
+           "GET /health/ready HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nAuthorization: Bearer %s\r\n"
+           "Content-Length: 0\r\n\r\n",
+           (unsigned)fake, srv.control_token);
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/control/health/ready", NULL, NULL, k_ok);
+  CHECK(strcmp(g_ui1_seen, want) == 0);
+  srv.bound_http_port = http_port;
+  close(lfd);
+  femu_server_destroy(&srv);
+
+  /* App Check's debug tokens: the control port's `/emulator/v1/...` with the token, no-store, the query kept. */
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ui";
+  cfg.appcheck_config_json =
+      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"appId\":\"1:123:web:abc\",\"projectId\":\"demo-ui\","
+      "\"projectNumber\":\"123\"}]}}";
+  femu_ui_enable(&cfg, 0U);
+  CHECK(femu_server_init(&srv, &cfg));
+  lfd = ui1_fake_listen(&fake);
+  srv.bound_http_port = fake;
+  ui1_fake_api(&srv, lfd, "POST", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens?x=1", NULL, "{\"t\":1}", k_ok);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}"));
+  CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-store") == 0);
+  snprintf(want, sizeof(want),
+           "POST /emulator/v1/projects/demo-ui/apps/a/debugTokens?x=1 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: "
+           "close\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"t\":1}",
+           (unsigned)fake, srv.control_token);
+  if (strcmp(g_ui1_seen, want) != 0) fprintf(stderr, "seen %s\n", g_ui1_seen);
+  CHECK(strcmp(g_ui1_seen, want) == 0);
+  ui1_fake_api(&srv, lfd, "DELETE", "/ui/api/appcheck/projects/demo-ui/apps/a/debugTokens/t", NULL, NULL, k_ok);
+  CHECK(strstr(g_ui1_seen, "Content-Type") == NULL);
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* The page's configuration and the buckets from the session registry's answer (`GET /v1/sessions`): sessions sorted
+   by name, the default session when the answer cannot be read, declared buckets after the conventional ones. */
+static FEMU_TEST_NOINLINE void test_ui_1_sessions_view(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  uint16_t fake = 0U;
+  int lfd = ui1_fake_listen(&fake);
+  srv.bound_http_port = fake;
+  static const char k_sessions[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 219\r\n\r\n"
+      "{\"sessions\":[{\"name\":\"zeta\",\"project\":\"demo-z\",\"buckets\":[\"zb\",7]},{\"name\":\"alpha\","
+      "\"project\":\"demo-a\"},{\"name\":\"al\",\"project\":5},{\"name\":\"alpha2\",\"project\":\"demo-ui\"},"
+      "{\"name\":7,\"project\":\"demo-n\"},{\"project\":\"demo-m\"}]}";
+  CHECK(strlen(strstr(k_sessions, "\r\n\r\n") + 4) == 219U);
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, k_sessions);
+  CHECK(ui1_has(g_ui1_resp, 200U,
+                "\"sessions\":[{\"name\":\"\",\"project\":\"demo-n\"},{\"name\":\"\",\"project\":\"demo-m\"},{\"name\":"
+                "\"al\",\"project\":\"\"},{\"name\":\"alpha\",\"project\":\"demo-a\"},{\"name\":\"alpha2\",\"project\":"
+                "\"demo-ui\"},{\"name\":\"zeta\",\"project\":\"demo-z\"}]"));
+  CHECK(strstr(g_ui1_seen, "GET /v1/sessions HTTP/1.1\r\n") == g_ui1_seen);
+  static const char *const k_unreadable[] = {
+      "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]",
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{",           "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"sessions\":{}}",
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",           "junk"};
+  for (size_t i = 0U; i < sizeof(k_unreadable) / sizeof(k_unreadable[0]); i++) {
+    ui1_fake_api(&srv, lfd, "GET", "/ui/api/config", NULL, NULL, k_unreadable[i]);
+    CHECK(ui1_has(g_ui1_resp, 200U, "\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}]"));
+  }
+  /* The page carries the same, with the nonce of its own CSP. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/", NULL, NULL, k_sessions);
+  CHECK(ui1_has(g_ui1_resp, 200U, "{\"name\":\"zeta\",\"project\":\"demo-z\"}"));
+  char csp[400];
+  CHECK(ui1_header(g_ui1_resp, "content-security-policy", csp, sizeof(csp)));
+  char nonce_attr[64];
+  snprintf(nonce_attr, sizeof(nonce_attr), "nonce=\"%.32s\"", strstr(csp, "'nonce-") + 7);
+  CHECK(strstr(ui1_body(g_ui1_resp), nonce_attr) != NULL);
+  /* HEAD of the page: the head alone. */
+  ui1_fake_api(&srv, lfd, "HEAD", "/ui/", NULL, NULL, k_sessions);
+  CHECK(ui1_status(g_ui1_resp) == 200U && strcmp(ui1_body(g_ui1_resp), "") == 0);
+  /* Buckets: the declared ones of the owning session after the conventional ones; non-strings skipped. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets?project=demo-z", NULL, NULL, k_sessions);
+  CHECK(ui1_is(g_ui1_resp, 200U,
+               "{\"buckets\":[{\"default\":true,\"name\":\"demo-z.appspot.com\",\"project\":\"demo-z\"},{\"default\":"
+               "false,\"name\":\"demo-z.firebasestorage.app\",\"project\":\"demo-z\"},{\"default\":false,\"name\":\"zb\","
+               "\"project\":\"demo-z\"}]}"));
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets", NULL, NULL, k_sessions);
+  CHECK(ui1_has(g_ui1_resp, 200U, "{\"buckets\":[{\"default\":true,\"name\":\"demo-ui.appspot.com\""));
+  /* Without the registry's answer, the default project still owns its buckets; another project none. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets", NULL, NULL, k_unreadable[0]);
+  CHECK(ui1_is(g_ui1_resp, 200U,
+               "{\"buckets\":[{\"default\":true,\"name\":\"demo-ui.appspot.com\",\"project\":\"demo-ui\"},{\"default\":"
+               "false,\"name\":\"demo-ui.firebasestorage.app\",\"project\":\"demo-ui\"}]}"));
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets?project=demo-z", NULL, NULL, k_unreadable[0]);
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns project "
+                                 "\\\"demo-z\\\"\"}}"));
+  /* The project name as Rust's `{:?}` writes it, inside the JSON message. */
+  ui1_fake_api(&srv, lfd, "GET", "/ui/api/storage/buckets?project=a%22b%5Cc%0A%0D%09%00%01%7F", NULL, NULL, k_sessions);
+  CHECK(ui1_is(g_ui1_resp, 404U,
+               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session owns project "
+               "\\\"a\\\\\\\"b\\\\\\\\c\\\\n\\\\r\\\\t\\\\0\\\\u{1}\\\\u{7f}\\\"\"}}"));
+  close(lfd);
+  femu_server_destroy(&srv);
+}
+
+/* Query values (the watch's `project` and `database`) are percent-decoded once and written as JSON strings. */
+static FEMU_TEST_NOINLINE void test_ui_1_query_values(void) {
+  femu_server_t srv;
+  ui1_start(&srv);
+  static char buf[16384];
+  char req[600];
+  int n = snprintf(req, sizeof(req),
+                   "GET /ui/api/firestore/watch?x=1&projectx=no&project=a%%2Bb+c%%zz%%4&database=%%22%%5C%%0A%%0D%%09"
+                   "%%08%%0C%%01%%1F/%%41 HTTP/1.1\r\nHost: localhost\r\n%s\r\n",
+                   ui1_token(&srv));
+  int fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  m7_send_all(&srv, fd, req, (size_t)n);
+  (void)ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+  CHECK(strstr(buf, "event: ready\ndata: {\"database\":\"\\\"\\\\\\n\\r\\t\\b\\f\\u0001\\u001f/A\",\"project\":"
+                    "\"a+b+c%zz%4\"}\n\n") != NULL);
+  close(fd);
+  /* A name with nothing after `=`, and a parameter the query names twice: the first. */
+  n = snprintf(req, sizeof(req), "GET /ui/api/firestore/watch?project=&project=b&database HTTP/1.1\r\nHost: localhost\r\n%s\r\n",
+               ui1_token(&srv));
+  fd = m7_connect_loopback(femu_ui_bound_port(&srv));
+  m7_send_all(&srv, fd, req, (size_t)n);
+  (void)ui1_read_until(&srv, fd, buf, sizeof(buf), 0U, "event: ready\n");
+  CHECK(strstr(buf, "data: {\"database\":\"\",\"project\":\"\"}\n\n") != NULL);
+  close(fd);
+  femu_server_destroy(&srv);
 }

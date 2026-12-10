@@ -16,3 +16,9 @@ test_ui_1_forward_path
 test_ui_1_bodies
 test_ui_1_firestore_watch
 test_ui_1_cli
+test_ui_1_relay_json
+test_ui_1_relay_storage
+test_ui_1_relay_bad_answers
+test_ui_1_relay_control
+test_ui_1_sessions_view
+test_ui_1_query_values

@@ -291,31 +291,21 @@ static bool query_param(femu_slice_t query, const char *name, char *out, size_t 
 
 /* --- Answers --- */
 
+/* The reason phrase of an answer this front makes itself (a relayed answer keeps the one its port wrote). */
 static const char *reason_of(uint16_t status) {
   switch (status) {
     case 200U: return "OK";
-    case 201U: return "Created";
-    case 204U: return "No Content";
-    case 206U: return "Partial Content";
-    case 302U: return "Found";
-    case 304U: return "Not Modified";
-    case 308U: return "Permanent Redirect";
     case 400U: return "Bad Request";
-    case 401U: return "Unauthorized";
     case 403U: return "Forbidden";
     case 404U: return "Not Found";
     case 405U: return "Method Not Allowed";
-    case 409U: return "Conflict";
-    case 412U: return "Precondition Failed";
     case 413U: return "Payload Too Large";
-    case 416U: return "Range Not Satisfiable";
     case 429U: return "Too Many Requests";
     case 500U: return "Internal Server Error";
     case 501U: return "Not Implemented";
     case 502U: return "Bad Gateway";
     case 503U: return "Service Unavailable";
-    case 504U: return "Gateway Timeout";
-    default: return "Status";
+    default: return "Gateway Timeout"; /* 504, the last of them */
   }
 }
 
@@ -604,6 +594,7 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
 /* The parts of an HTTP/1.1 answer read to the end of the connection. */
 typedef struct {
   uint16_t status;
+  char reason[64]; /* the status line's reason phrase */
   femu_http_header_t headers[32];
   size_t header_count;
   femu_slice_t content_type;
@@ -625,6 +616,16 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
   a->status = (uint16_t)status;
   size_t line = 0U;
   while (line < end && !(buf[line] == '\r' && buf[line + 1U] == '\n')) line++;
+  /* `HTTP/1.1 NNN Reason`: the reason as written, when it fits and holds only visible characters. */
+  if (line > 12U && buf[12] != ' ') return false;
+  size_t rlen = line > 13U ? line - 13U : 0U;
+  if (rlen >= sizeof(a->reason)) return false;
+  for (size_t i = 0U; i < rlen; i++) {
+    uint8_t c = buf[13U + i];
+    if (c < 0x20U || c == 0x7FU) return false;
+    a->reason[i] = (char)c;
+  }
+  a->reason[rlen] = '\0';
   bool has_length = false;
   uint64_t length = 0U;
   size_t at = line + 2U;
@@ -719,19 +720,22 @@ static void buf_debug_str(ui_buf_t *b, const char *s, size_t n) {
 static void finish_buckets(femu_server_t *srv, ui_fwd_t *f, const femu_json_val_t *sessions) {
   const femu_json_val_t *list = sessions != NULL ? femu_json_object_get(sessions, femu_slice_from_cstr("sessions")) : NULL;
   femu_slice_t project = femu_slice_from_bytes((const uint8_t *)f->project, f->project_len);
-  const femu_json_val_t *owner = NULL;
+  const femu_json_val_t *owner = NULL; /* the owning session's entry, when the registry answered */
+  bool owned = false;
   if (list != NULL && list->kind == FEMU_JSON_ARRAY) {
-    for (size_t i = 0U; i < list->u.array_val.count && owner == NULL; i++) {
+    for (size_t i = 0U; i < list->u.array_val.count && !owned; i++) {
       const femu_json_val_t *p = femu_json_object_get(&list->u.array_val.items[i], femu_slice_from_cstr("project"));
       if (p != NULL && p->kind == FEMU_JSON_STRING && femu_slice_eq(p->u.str_val, project)) {
         owner = &list->u.array_val.items[i];
+        owned = true;
       }
     }
-  } else if (femu_slice_eq(project, femu_slice_from_cstr(srv->project_id))) {
-    owner = sessions; /* no registry answer: the default project still owns its buckets */
+  } else {
+    /* No registry answer: the default project still owns its buckets (it declared none). */
+    owned = femu_slice_eq(project, femu_slice_from_cstr(srv->project_id));
   }
   ui_buf_t b = {0};
-  if (owner == NULL) {
+  if (!owned) {
     buf_puts(&b, "NOT_FOUND : no session owns project ");
     buf_debug_str(&b, f->project, f->project_len);
     if (!b.oom) reply_error(srv, f->conn, f->keep_alive, 404U, b.p);
@@ -761,8 +765,7 @@ static void finish_buckets(femu_server_t *srv, ui_fwd_t *f, const femu_json_val_
     buf_json_str(&b, project);
     buf_puts(&b, "}");
   }
-  const femu_json_val_t *declared =
-      owner != sessions ? femu_json_object_get(owner, femu_slice_from_cstr("buckets")) : NULL;
+  const femu_json_val_t *declared = owner != NULL ? femu_json_object_get(owner, femu_slice_from_cstr("buckets")) : NULL;
   if (declared != NULL && declared->kind == FEMU_JSON_ARRAY) {
     for (size_t i = 0U; i < declared->u.array_val.count; i++) {
       const femu_json_val_t *d = &declared->u.array_val.items[i];
@@ -835,31 +838,26 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
   bool download = f->kind == UI_FWD_DOWNLOAD;
   femu_http_header_t h[40];
   size_t n = 0U;
-  const char *content_type = NULL;
+  const char *content_type = k_json_type;
   char ct[256];
   if (f->kind == UI_FWD_STORAGE || download) {
-    for (size_t i = 0U; i < a->header_count && n < 34U; i++) {
+    /* Reference `storage`: the port's own headers, a download saved rather than rendered. */
+    for (size_t i = 0U; i < a->header_count; i++) {
       if (relayed_header(a->headers[i].name, download)) h[n++] = a->headers[i];
     }
+    content_type = NULL;
     if (a->content_type.len > 0U && a->content_type.len < sizeof(ct)) {
       memcpy(ct, a->content_type.ptr, a->content_type.len);
       ct[a->content_type.len] = '\0';
       content_type = ct;
     }
     if (download) h[n++] = (femu_http_header_t)UI_HDR("content-disposition", "attachment");
-  } else {
-    /* The JSON fronts answer as the reference's (`UiResponse::json`): the body under the JSON type. */
-    content_type = k_json_type;
-    if (a->content_type.len > 0U && !starts_with(a->content_type, "application/json") &&
-        a->content_type.len < sizeof(ct)) {
-      memcpy(ct, a->content_type.ptr, a->content_type.len);
-      ct[a->content_type.len] = '\0';
-      content_type = ct;
-    }
-    if (f->kind == UI_FWD_JSON_NO_STORE) h[n++] = k_no_store;
+  } else if (f->kind == UI_FWD_JSON_NO_STORE) {
+    /* Reference `UiResponse::json` (and `no_store` on the diagnostics routes): the body under the JSON type. */
+    h[n++] = k_no_store;
   }
   h[n++] = k_nosniff;
-  (void)femu_product_reply(srv, f->conn, a->status, reason_of(a->status), content_type, h, n, a->body, f->keep_alive);
+  (void)femu_product_reply(srv, f->conn, a->status, a->reason, content_type, h, n, a->body, f->keep_alive);
 }
 
 static void fwd_finish(femu_server_t *srv, ui_fwd_t *f) {
@@ -990,7 +988,7 @@ static femu_product_verdict_t refuse_dot_segment(femu_server_t *srv, femu_conn_r
 static femu_slice_t rooted(femu_slice_t path, char *scratch, size_t cap) {
   if (path.len + 1U > cap) return femu_slice_from_bytes(NULL, 0U);
   scratch[0] = '/';
-  memcpy(scratch + 1, path.ptr, path.len);
+  if (path.len > 0U) memcpy(scratch + 1, path.ptr, path.len);
   return femu_slice_from_bytes((const uint8_t *)scratch, path.len + 1U);
 }
 
@@ -1070,7 +1068,7 @@ static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, f
     ui_fwd_t *f = NULL;
     femu_product_verdict_t v = fwd_start(srv, ctx, conn, req, &plan, &f);
     if (f != NULL) {
-      memcpy(f->project, project, project_len);
+      if (project_len > 0U) memcpy(f->project, project, project_len);
       f->project_len = project_len;
       fwd_pump(srv, ctx, f);
     }
@@ -1179,7 +1177,7 @@ static femu_product_verdict_t front_app_check(femu_server_t *srv, ui_ctx_t *ctx,
   static char full[FEMU_HTTP1_MAX_HEADER_BYTES + 64U];
   if (path.len + 13U > sizeof(full)) return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : the path is too long");
   memcpy(full, "/emulator/v1/", 13U);
-  memcpy(full + 13U, path.ptr, path.len);
+  if (path.len > 0U) memcpy(full + 13U, path.ptr, path.len);
   char auth[80];
   snprintf(auth, sizeof(auth), "Bearer %s", srv->control_token);
   ui_fwd_plan_t plan = {UI_FWD_JSON_NO_STORE, srv->bound_http_port, srv->bound_http_port, req->method,
