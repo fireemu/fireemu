@@ -220,6 +220,16 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_unit(void) {
   CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("{\"size\":12}")) == 0U);
   CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("\"size\":\"3\"")) == 3U);
   CHECK(femu_storage_quota_record_size(femu_slice_from_bytes(NULL, 0U)) == 0U);
+  /* A record that ends at the closing quote of a value of two digits. */
+  CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("\"size\":\"12\"")) == 12U);
+  /* The record ends after the digits: the quote beyond it is not the record's. */
+  static const char k_cut[] = "{\"size\":\"12\"}";
+  CHECK(femu_storage_quota_record_size(femu_slice_from_bytes((const uint8_t *)k_cut, 11U)) == 0U);
+  /* The characters on either side of the digits are not digits. */
+  CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("{\"size\":\"/\"}")) == 0U);
+  CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("{\"size\":\":\"}")) == 0U);
+  /* An overflow on the last digit, whatever the wrapped value would be. */
+  CHECK(femu_storage_quota_record_size(femu_slice_from_cstr("{\"size\":\"18446744073709551620\"}")) == 0U);
 
   /* The store's total: live and noncurrent records, nothing else (bucket configurations, keys that only share a
      prefix), saturating. */
@@ -238,6 +248,16 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_unit(void) {
   CHECK(femu_btree_upsert(&t, femu_slice_from_cstr("uid/x"), femu_slice_from_cstr("{\"size\":\"5000\"}"), NULL) == FEMU_STORE_OK);
   CHECK(femu_storage_quota_stored_bytes(&t) == 12U);
   CHECK(femu_storage_quota_key_size(&t, femu_slice_from_cstr("obj/c/a")) == 4U);
+  {
+    /* The sum saturates and stays saturated: a total at the maximum does not wrap with the next record. */
+    femu_cow_btree_t big;
+    femu_btree_init(&big);
+    CHECK(femu_btree_upsert(&big, femu_slice_from_cstr("obj/b/a"), femu_slice_from_cstr("{\"size\":\"18446744073709551615\"}"),
+                            NULL) == FEMU_STORE_OK);
+    CHECK(femu_btree_upsert(&big, femu_slice_from_cstr("obj/b/b"), femu_slice_from_cstr("{\"size\":\"1\"}"), NULL) == FEMU_STORE_OK);
+    CHECK(femu_storage_quota_stored_bytes(&big) == UINT64_MAX);
+    femu_btree_destroy(&big);
+  }
   CHECK(femu_storage_quota_key_size(&t, femu_slice_from_cstr("obj/c/b")) == 0U);
   CHECK(femu_btree_upsert(&t, femu_slice_from_cstr("ver/c/a"), femu_slice_from_cstr("{\"size\":\"18446744073709551615\"}"),
                           NULL) == FEMU_STORE_OK);
@@ -648,6 +668,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_data_port(void) {
     CHECK(s7_data(&s, "POST", session, k_final, "cd") == 200U);
     CHECK(s7_size_is(&s, SS_BUCKET, "f.bin", 4U));
     CHECK(s7_total(&s) == 4U);
+    s2_close(&s);
+    /* The smallest bound, 1, bounds the data port too. */
+    s7_open(&s, strict != 0, 1U);
+    CHECK(s7_data(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=one.bin", NULL, "1") == 200U);
+    CHECK(s7_data(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=two.bin", NULL, "2") == 402U);
+    CHECK(s7_total(&s) == 1U);
     s2_close(&s);
   }
 }
