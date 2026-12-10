@@ -11,6 +11,7 @@
 
 #ifdef FEMU_S7B_RUN_GAPS
 #define S7B_GAP_SUITES(X) \
+  X(test_s7b_gap_chunked_rules_answer_kept) \
   X(test_s7b_gap_no_rules_notice_limit) \
   X(test_s7b_gap_no_rules_notice_once_per_bucket)
 #else
@@ -26,6 +27,13 @@
   X(test_s7b_no_ruleset_denies) \
   X(test_s7b_demo_project_open_without_rules) \
   X(test_s7b_no_ruleset_refusals_keep_their_bytes) \
+  X(test_s7b_signed_token_refusal_order) \
+  X(test_s7b_session_rsa_token_accepted) \
+  X(test_s7b_future_dated_token) \
+  X(test_s7b_emulator_keeps_official_headers) \
+  X(test_s7b_copied_object_owner) \
+  X(test_s7b_strict_origin_reflection) \
+  X(test_s7b_strict_framed_answer_headers) \
   S7B_GAP_SUITES(X)
 
 #define S7B_BUCKET "demo-app.appspot.com"
@@ -239,7 +247,7 @@ static FEMU_TEST_NOINLINE void test_s7b_set_rules_body_limit(void) {
 }
 
 /* One write of `len` bytes of `data` to the non-blocking `fd` while the daemon runs, collecting what it answers into
-   `resp` (`*got` bytes so far). Returns false once the connection is gone. */
+   `resp` (`*got` bytes so far). Returns false once the connection is gone (a write error, EOF or a reset). */
 static bool s7b_pump(s7b_daemon_t *d, int fd, const void *data, size_t len, char *resp, size_t cap, size_t *got) {
   size_t off = 0U;
   for (int spin = 0; spin < 20000 && off < len; spin++) {
@@ -252,24 +260,20 @@ static bool s7b_pump(s7b_daemon_t *d, int fd, const void *data, size_t len, char
     }
     (void)femu_server_step(&d->srv, 0);
     ssize_t r = read(fd, resp + *got, cap - 1U - *got);
-    if (r > 0) *got += (size_t)r;
+    if (r > 0) {
+      *got += (size_t)r;
+    } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+      return false;
+    }
     if (*got > 0U && off < len && spin > 50) return true;
   }
   return off == len;
 }
 
-/* Ports `an_undeclared_set_rules_body_is_cut_off_at_the_control_port_limit` (storage.rs:7341), the declared half and the
-   streaming half. The Rust test pins both ends' socket buffers and measures that the server stops reading; here the
-   server is single-threaded and driven by the test, so what is checked is that the 413 is on the wire while the
-   client is still sending (long before 2 MiB of the 8 MiB body, eight times the bound), that the rules are not
-   replaced, and that the connection ends. The reference's "the rest is read and thrown away" is not asserted: this
-   server closes the connection after the refusal (native/io/femu_server.c sends it with keep-alive off). */
-static FEMU_TEST_NOINLINE void test_s7b_set_rules_chunked_cut_off(void) {
-  static char resp[8192];
+/* An undeclared (chunked) `PUT /internal/setRules` of 16 KiB chunks of blanks, up to 2 MiB (eight times the bound) or
+   until the connection ends. `*sent_chunks` chunks were written, `*got` bytes of answer arrived in `resp`. */
+static void s7b_chunked_rules_put(s7b_daemon_t *d, char *resp, size_t cap, size_t *got, size_t *sent_chunks) {
   static uint8_t chunk[16U * 1024U + 16U];
-  s7b_daemon_t d;
-  s7b_daemon_open(&d, S7B_DENY_ALL);
-
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   CHECK(fd >= 0);
   CHECK(femu_set_nonblocking_cloexec(fd));
@@ -281,35 +285,66 @@ static FEMU_TEST_NOINLINE void test_s7b_set_rules_chunked_cut_off(void) {
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(d.srv.bound_storage_port);
+  addr.sin_port = htons(d->srv.bound_storage_port);
   (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
-
-  size_t got = 0U;
+  *got = 0U;
+  *sent_chunks = 0U;
   static const char k_head[] =
       "PUT /internal/setRules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
       "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-  bool open = s7b_pump(&d, fd, k_head, sizeof(k_head) - 1U, resp, sizeof(resp), &got);
+  bool open = s7b_pump(d, fd, k_head, sizeof(k_head) - 1U, resp, cap, got);
   int hn = snprintf((char *)chunk, 16U, "%x\r\n", 16U * 1024U);
   memset(chunk + hn, ' ', 16U * 1024U);
   memcpy(chunk + hn + 16U * 1024U, "\r\n", 2U);
   size_t chunk_len = (size_t)hn + 16U * 1024U + 2U;
-  size_t sent_chunks = 0U;
-  for (; sent_chunks < 128U && got == 0U && open; sent_chunks++) {
-    open = s7b_pump(&d, fd, chunk, chunk_len, resp, sizeof(resp), &got);
+  for (; *sent_chunks < 128U && *got == 0U && open; (*sent_chunks)++) {
+    open = s7b_pump(d, fd, chunk, chunk_len, resp, cap, got);
   }
-  for (int spin = 0; spin < 200 && got == 0U; spin++) {
-    (void)femu_server_step(&d.srv, 1);
-    ssize_t r = read(fd, resp + got, sizeof(resp) - 1U - got);
-    if (r > 0) got += (size_t)r;
+  for (int spin = 0; spin < 200 && *got == 0U && open; spin++) {
+    (void)femu_server_step(&d->srv, 1);
+    ssize_t r = read(fd, resp + *got, cap - 1U - *got);
+    if (r > 0) *got += (size_t)r;
   }
-  resp[got] = '\0';
-  /* The refusal arrived while the body was still being written, long before the 2 MiB mark. */
-  CHECK(got > 0U && s7b_code(resp) == 413U);
-  CHECK(sent_chunks < 128U);
+  resp[*got] = '\0';
   close(fd);
-  (void)femu_server_step(&d.srv, 0);
+  (void)femu_server_step(&d->srv, 0);
+}
+
+/* Ports `an_undeclared_set_rules_body_is_cut_off_at_the_control_port_limit` (storage.rs:7341), the streaming half (the
+   declared half is `test_s7b_set_rules_body_limit`). The Rust test pins both ends' socket buffers and measures that the
+   server stops reading; here the server is driven by the test, so what is checked is that the server stops reading the
+   body at the bound (the connection ends long before 2 MiB of the 8 MiB body are sent), that an answer that does arrive
+   is the 413, and that the rules are not replaced. That the client always receives the 413 (the reference reads and
+   discards the rest of the body so a reset cannot take the answer away) is `test_s7b_gap_chunked_rules_answer_kept`. */
+static FEMU_TEST_NOINLINE void test_s7b_set_rules_chunked_cut_off(void) {
+  static char resp[8192];
+  s7b_daemon_t d;
+  s7b_daemon_open(&d, S7B_DENY_ALL);
+  size_t got, sent_chunks;
+  s7b_chunked_rules_put(&d, resp, sizeof(resp), &got, &sent_chunks);
+  CHECK(sent_chunks < 128U);
+  if (got > 0U) CHECK(s7b_code(resp) == 413U);
   CHECK(s7b_daemon_anon_upload(&d, "chunked.txt") == 403U);
   femu_server_destroy(&d.srv);
+}
+
+/* GAP of `an_undeclared_set_rules_body_is_cut_off_at_the_control_port_limit` (storage.rs:7341, the 413 answer). Request: a
+   chunked `PUT /internal/setRules` whose body keeps coming past the bound. Reference: the 413 reaches the client while it is
+   still writing (:7424-7439), because the server keeps reading and discarding what follows the refusal (reference
+   `storage_server.rs`; the test's comment at :7341-7348). C: the server answers 413 and closes at once with the client's
+   later chunks unread (native/io/femu_server.c, `ERR_PAYLOAD_TOO_LARGE` branch, `send_http1_slice(..., false)`), so the
+   close can reset the connection and take the 413 with it: about half of the runs here receive no answer at all. */
+static FEMU_TEST_NOINLINE void test_s7b_gap_chunked_rules_answer_kept(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_chunked_rules_answer_kept(void) {
+  static char resp[8192];
+  for (int run = 0; run < 8; run++) {
+    s7b_daemon_t d;
+    s7b_daemon_open(&d, S7B_DENY_ALL);
+    size_t got, sent_chunks;
+    s7b_chunked_rules_put(&d, resp, sizeof(resp), &got, &sent_chunks);
+    CHECK(got > 0U && s7b_code(resp) == 413U);
+    femu_server_destroy(&d.srv);
+  }
 }
 
 /* Ports `the_preflight_of_the_privileged_rules_route_never_admits_put` (storage.rs:7302): the preflight of
@@ -502,6 +537,331 @@ static FEMU_TEST_NOINLINE void test_s7b_gap_no_rules_notice_once_per_bucket(void
   g_s7b_note_count = 0U;
   CHECK(s7b_anon(&s, "demo-app", "GET", "/v0/b/" S7B_BUCKET "/o") == 200U);
   CHECK(g_s7b_note_count == 0U);
+  s2_close(&s);
+}
+
+/* --- Signed ID tokens on Storage (the `w1_` environment: project p1, a session that signs, rules letting only u1 read) --- */
+
+/* One read of the seeded object with the whole `Authorization` value `authz`; the answer's headers go to `hdrs` as
+   `name: value` lines. */
+static uint16_t s7b_w1_read(w1_env_t *x, const char *authz, char *hdrs, size_t cap) {
+  femu_http1_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr(W1_OBJECT);
+  req.query_raw = femu_slice_from_cstr("");
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(authz)};
+  req.header_count = 1U;
+  const char *reason = NULL, *ct = NULL;
+  femu_http_header_t xh[40];
+  size_t xhc = 0U;
+  x->st_status = 0U;
+  CHECK(femu_storage_serve_http1(&x->e.svc, &req, femu_slice_from_cstr("p1"), x->e.c.now, &x->e.arena, &x->st_status, &reason,
+                                 &ct, xh, 40U, &xhc, &x->st_body));
+  size_t at = 0U;
+  hdrs[0] = '\0';
+  if (ct != NULL) at += (size_t)snprintf(hdrs + at, cap - at, "content-type: %s\n", ct);
+  for (size_t i = 0U; i < xhc && at < cap; i++) {
+    at += (size_t)snprintf(hdrs + at, cap - at, "%.*s: %.*s\n", (int)xh[i].name.len, (const char *)xh[i].name.ptr,
+                           (int)xh[i].value.len, (const char *)xh[i].value.ptr);
+  }
+  return x->st_status;
+}
+
+static bool s7b_w1_body_is(const w1_env_t *x, const char *want) {
+  bool ok = x->st_body.len == strlen(want) && memcmp(x->st_body.ptr, want, x->st_body.len) == 0;
+  if (!ok) fprintf(stderr, "body: %.*s\nwant: %s\n", (int)x->st_body.len, (const char *)x->st_body.ptr, want);
+  return ok;
+}
+
+/* The token's claims text with its times moved by `shift` seconds, an audience and a tenant (NULL: none). */
+static const char *s7b_claims(w1_env_t *x, int64_t shift, const char *audience, const char *tenant) {
+  char tenant_member[128] = "";
+  if (tenant != NULL) snprintf(tenant_member, sizeof(tenant_member), ",\"tenant\":\"%s\"", tenant);
+  char *out = (char *)femu_arena_alloc(&x->e.arena, 768U);
+  CHECK(out != NULL);
+  int64_t iat = x->now_s - 10 + shift, exp = iat + 3600;
+  int n = snprintf(out, 768U,
+                   "{\"iss\":\"https://securetoken.google.com/p1\",\"aud\":\"%s\",\"auth_time\":%lld,\"user_id\":\"u1\","
+                   "\"sub\":\"u1\",\"iat\":%lld,\"exp\":%lld,\"firebase\":{\"identities\":{},\"sign_in_provider\":"
+                   "\"password\"%s}}",
+                   audience, (long long)iat, (long long)iat, (long long)exp, tenant_member);
+  CHECK(n > 0 && n < 768);
+  return out;
+}
+
+static const char *s7b_signed(w1_env_t *x, const char *claims) {
+  return w1_authz(x, "Firebase", w1_sign(x, w1_header(x, W1_ALG_RS256, W1_KID_SESSION), claims, W1_SIG_SESSION));
+}
+
+/* The 401 envelope of Storage's own token refusals: strict lays it out as production does, the emulator profile compact. */
+static const char *s7b_401(bool strict, const char *message_json) {
+  static char out[512];
+  if (strict) {
+    snprintf(out, sizeof(out),
+             "{\n  \"error\": {\n    \"code\": 401,\n    \"message\": %s,\n    \"status\": \"UNAUTHENTICATED\"\n  }\n}", message_json);
+  } else {
+    snprintf(out, sizeof(out), "{\"error\":{\"code\":401,\"message\":%s,\"status\":\"UNAUTHENTICATED\"}}", message_json);
+  }
+  return out;
+}
+
+/* Ports `storage_signed_token_refusal_order_and_bodies_are_stable` (storage.rs:7577), both profiles: the order in which
+   an expired, foreign-audience, unknown-tenant or revoked token is judged and the exact bytes of each refusal. Rules and
+   operation differ from the reference (a read of the seeded object under rules that let only u1 read, not an upload
+   under allow-all rules); the token judgment is the same code. The reference's project is `demo-app`, this
+   environment's is `p1`. */
+static FEMU_TEST_NOINLINE void test_s7b_signed_token_refusal_order(void) {
+  static const char *const k_faults[] = {"expired", "foreign-expired", "tenant-expired", "revoked", "revoked-expired"};
+  for (int strict = 1; strict >= 0; strict--) {
+    for (size_t f = 0U; f < 5U; f++) {
+      w1_env_t x;
+      w1_open_with(&x, strict != 0, true);
+      bool expired = strstr(k_faults[f], "expired") != NULL;
+      /* The reference expires the token at `iat - 1`: the whole lifetime ago. */
+      const char *claims = s7b_claims(&x, expired ? -7200 : 0, strncmp(k_faults[f], "foreign", 7U) == 0 ? "demo-other" : "p1",
+                                      strncmp(k_faults[f], "tenant", 6U) == 0 ? "absent" : NULL);
+      if (strncmp(k_faults[f], "revoked", 7U) == 0) {
+        CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts:update", "{\"localId\":\"u1\",\"validSince\":\"1800000000\"}") == 200U);
+      }
+      char hdrs[1024];
+      uint16_t st = s7b_w1_read(&x, s7b_signed(&x, claims), hdrs, sizeof(hdrs));
+      if (strcmp(k_faults[f], "revoked") == 0) {
+        /* A revoked token is still honoured by Storage. */
+        CHECK(st == 200U);
+      } else if (strcmp(k_faults[f], "foreign-expired") == 0 && strict != 0) {
+        CHECK(st == 403U && s7b_w1_body_is(&x, kSsDeniedBody));
+      } else {
+        const char *message = strcmp(k_faults[f], "foreign-expired") == 0 ? "\"invalid ID token: audience demo-other != p1\""
+                              : strcmp(k_faults[f], "tenant-expired") == 0 ? "\"invalid ID token: unknown tenant \\\"absent\\\"\""
+                                                                           : "\"invalid ID token: token expired\"";
+        if (st != 401U) fprintf(stderr, "strict=%d %s answered %u\n", strict, k_faults[f], st);
+        CHECK(st == 401U);
+        CHECK(s7b_w1_body_is(&x, s7b_401(strict != 0, message)));
+      }
+      w1_close(&x);
+    }
+  }
+}
+
+/* Ports `storage_reuses_the_real_session_rsa_signature` (storage.rs:7693), the observable half: a token signed with the
+   session's RSA key is accepted in both profiles. The reference counts the signature verifications of one request
+   (exactly 1) through a counting `IdTokenSigner`; that is `not applicable` here, the build has no signer object and
+   no verification counter (grep `verify_count|verify_calls` over native/ finds nothing). Also covered by
+   `test_wiring_1_issued_tokens`. */
+static FEMU_TEST_NOINLINE void test_s7b_session_rsa_token_accepted(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    w1_env_t x;
+    w1_open_with(&x, strict != 0, true);
+    char hdrs[1024];
+    CHECK(s7b_w1_read(&x, s7b_signed(&x, s7b_claims(&x, 0, "p1", NULL)), hdrs, sizeof(hdrs)) == 200U);
+    w1_close(&x);
+  }
+}
+
+/* Ports `a_future_dated_signed_token_follows_the_profile_on_storage` (storage.rs:7863): a session-RSA token whose `iat`
+   and `auth_time` are in the future is refused in strict with 401 (the headers of an expired token's 401, the message
+   `invalid ID token: malformed token`) and read as its user in the emulator profile. */
+static FEMU_TEST_NOINLINE void test_s7b_future_dated_token(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    w1_env_t x;
+    w1_open_with(&x, strict != 0, true);
+    char future_hdrs[1024], stale_hdrs[1024];
+    uint16_t future = s7b_w1_read(&x, s7b_signed(&x, s7b_claims(&x, 600, "p1", NULL)), future_hdrs, sizeof(future_hdrs));
+    if (strict != 0) {
+      CHECK(future == 401U);
+      CHECK(s7b_w1_body_is(&x, s7b_401(true, "\"invalid ID token: malformed token\"")));
+      uint16_t stale = s7b_w1_read(&x, s7b_signed(&x, s7b_claims(&x, -7200, "p1", NULL)), stale_hdrs, sizeof(stale_hdrs));
+      CHECK(stale == 401U);
+      CHECK(strcmp(future_hdrs, stale_hdrs) == 0);
+    } else {
+      CHECK(future == 200U);
+    }
+    w1_close(&x);
+  }
+}
+
+/* Whether the last answer's `name` header equals `want` without regard to case (NULL: absent). */
+static bool s7b_header_ieq(const char *name, const char *want) {
+  const char *got = s2_header(name);
+  if (want == NULL) return got == NULL;
+  if (got == NULL) {
+    fprintf(stderr, "header %s is absent, want %s\n", name, want);
+    return false;
+  }
+  bool ok = strcasecmp(got, want) == 0;
+  if (!ok) fprintf(stderr, "header %s is \"%s\", want \"%s\"\n", name, got, want);
+  return ok;
+}
+
+/* Whether the last answer's `name` header contains `needle` without regard to case (the reference reads the raw head of
+   the answer and tests `contains`). */
+static bool s7b_header_has(const char *name, const char *needle) {
+  const char *got = s2_header(name);
+  char lower[1536], want[512];
+  if (got == NULL) return false;
+  snprintf(lower, sizeof(lower), "%s", got);
+  snprintf(want, sizeof(want), "%s", needle);
+  s7b_lower(lower);
+  s7b_lower(want);
+  bool ok = strstr(lower, want) != NULL;
+  if (!ok) fprintf(stderr, "header %s is \"%s\", want it to contain \"%s\"\n", name, got, needle);
+  return ok;
+}
+
+/* Ports `the_emulator_profile_keeps_the_official_headers` (storage.rs:8575): the emulator profile's JSON API read has
+   none of strict's framing (no `cache-control`, `expires` or `etag`) and a compact body. */
+static FEMU_TEST_NOINLINE void test_s7b_emulator_keeps_official_headers(void) {
+  s2_env_t s;
+  s5_open(&s, false, S7B_ALLOW_ALL);
+  CHECK(s7b_owner(&s, "demo-app", "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=g.bin", "hello") == 200U);
+  CHECK(s7b_send(&s, "demo-app", "GET", "/storage/v1/b/" S7B_BUCKET "/o/g.bin", S7B_H(S7B_OWNER), "", 0U) == 200U);
+  CHECK(s2_header("cache-control") == NULL && s2_header("expires") == NULL && s2_header("etag") == NULL);
+  CHECK(g_s2.body.len > 2U && memcmp(g_s2.body.ptr, "{\"", 2U) == 0);
+  s2_close(&s);
+}
+
+/* Ports `a_copied_object_names_an_owner_only_under_strict` (storage.rs:8654), both profiles: `copyTo` and `rewriteTo`
+   name an `owner.entity` under strict only (recorded). */
+static FEMU_TEST_NOINLINE void test_s7b_copied_object_owner(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, S7B_ALLOW_ALL);
+    CHECK(s7b_owner(&s, "demo-app", "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=g.bin", "hello") == 200U);
+    CHECK(s7b_send(&s, "demo-app", "POST", "/storage/v1/b/" S7B_BUCKET "/o/g.bin/copyTo/b/" S7B_BUCKET "/o/h.bin", S7B_H(S7B_OWNER),
+                   "", 0U) == 200U);
+    const femu_json_val_t *entity = s3_at(s3_body(&s), "owner.entity");
+    CHECK((entity != NULL && entity->kind == FEMU_JSON_STRING) == (strict != 0));
+    CHECK(s7b_send(&s, "demo-app", "POST", "/storage/v1/b/" S7B_BUCKET "/o/g.bin/rewriteTo/b/" S7B_BUCKET "/o/i.bin",
+                   S7B_H(S7B_OWNER), "", 0U) == 200U);
+    entity = s3_at(s3_body(&s), "resource.owner.entity");
+    CHECK((entity != NULL && entity->kind == FEMU_JSON_STRING) == (strict != 0));
+    s2_close(&s);
+  }
+}
+
+#define S7B_ORIGIN "http://localhost:5173"
+
+/* The last answer reflects the origin: the origin allowed and `Vary` present. A Firebase v0 answer carries no
+   credentials flag and exposes the Firebase upload headers (the reference's `handle` layer). A JSON API answer is the JSON
+   API's own policy (reference `storage_server.rs` 515-540, 820-852, which the C port applies in the same function):
+   credentials allowed, and an expose list of its own that does not name the Firebase upload headers. */
+static bool s7b_reflected(const char *what) {
+  bool json_api = strncmp(what, "JSON API", 8U) == 0;
+  bool ok = s7b_header_ieq("access-control-allow-origin", S7B_ORIGIN) && s2_header("vary") != NULL;
+  if (json_api) {
+    ok = ok && s7b_header_ieq("access-control-allow-credentials", "true") && s2_header("access-control-expose-headers") != NULL;
+  } else {
+    ok = ok && s2_header("access-control-allow-credentials") == NULL;
+    char lower[1024];
+    const char *exposed = s2_header("access-control-expose-headers");
+    snprintf(lower, sizeof(lower), "%s", exposed != NULL ? exposed : "");
+    s7b_lower(lower);
+    static const char *const k_names[] = {"x-goog-upload-status", "x-goog-upload-url", "x-goog-upload-size-received",
+                                          "x-goog-upload-chunk-granularity"};
+    for (size_t i = 0U; ok && i < 4U; i++) ok = strstr(lower, k_names[i]) != NULL;
+  }
+  if (!ok) fprintf(stderr, "not reflected: %s\n", what);
+  return ok;
+}
+
+/* Ports `strict_answers_to_a_browser_origin_carry_the_reflection_and_the_exposed_headers` (storage.rs:8894): without
+   bucket CORS rules strict reflects a browser origin on every answer of the upload and read routes with the exposed
+   headers; without an `Origin` only the v0 JSON answers (finalize, metadata) carry the recorded wildcard. */
+static FEMU_TEST_NOINLINE void test_s7b_strict_origin_reflection(void) {
+  for (int origin = 1; origin >= 0; origin--) {
+    s2_env_t s;
+    s5_open(&s, true, S7B_ALLOW_ALL);
+    const s2_hdr_t o = {"origin", origin != 0 ? S7B_ORIGIN : NULL};
+    const char *session;
+/* The answer just made: reflected with an `Origin`, otherwise only the two v0 JSON answers carry the wildcard. */
+#define S7B_KEEP(label)                                                                                          \
+  do {                                                                                                           \
+    if (origin != 0) {                                                                                           \
+      CHECK(s7b_reflected(label));                                                                               \
+    } else if (strcmp(label, "v0 finalize") == 0 || strcmp(label, "v0 metadata") == 0) {                         \
+      CHECK(s2_header_is("access-control-allow-origin", "*"));                                                   \
+      CHECK(s2_header_is("access-control-expose-headers", "Content-Range, X-Firebase-Storage-XSRF"));            \
+    } else {                                                                                                     \
+      CHECK(s2_header("access-control-allow-origin") == NULL);                                                   \
+    }                                                                                                            \
+  } while (0)
+    CHECK(s5_req(&s, "POST", "/v0/b/" S7B_BUCKET "/o?name=cors.bin",
+                 S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
+                       {"content-type", "application/json"}, o),
+                 "{\"name\":\"cors.bin\",\"contentType\":\"application/octet-stream\"}") == 200U);
+    S7B_KEEP("v0 start");
+    session = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_req(&s, "POST", session,
+                 S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "query"},
+                       {"content-type", "application/json"}, o),
+                 "") == 200U);
+    S7B_KEEP("v0 query");
+    CHECK(s5_req(&s, "POST", session,
+                 S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}, o),
+                 "ab") == 200U);
+    S7B_KEEP("v0 upload chunk");
+    CHECK(s5_req(&s, "POST", session,
+                 S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload, finalize"},
+                       {"x-goog-upload-offset", "2"}, o),
+                 "") == 200U);
+    S7B_KEEP("v0 finalize");
+    CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/cors.bin?alt=media", S7B_H(o), "") == 200U);
+    S7B_KEEP("v0 media");
+    CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/cors.bin", S7B_H(o), "") == 200U);
+    S7B_KEEP("v0 metadata");
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=resumable&name=j.bin",
+                 S7B_H({"content-type", "application/json"}, o), "{}") == 200U);
+    S7B_KEEP("JSON API resumable start");
+    const char *location = s5_session(&s, "location");
+    CHECK(s5_req(&s, "PUT", location, S7B_H({"content-range", "bytes 0-2/6"}, o), "abc") == 308U);
+    S7B_KEEP("JSON API 308");
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/cors.bin", S7B_H(o), "") == 200U);
+    S7B_KEEP("JSON API metadata");
+#undef S7B_KEEP
+    s2_close(&s);
+  }
+}
+
+/* One GET as the owner with an optional `Origin`, in a strict port with no rules (the reference's `state(None)`). */
+static uint16_t s7b_get_with_origin(s2_env_t *s, const char *path, bool origin) {
+  const s2_hdr_t o = {"origin", origin ? S7B_ORIGIN : NULL};
+  return s7b_send(s, "demo-app", "GET", path, S7B_H(S7B_OWNER, o), "", 0U);
+}
+
+/* Ports `the_strict_server_sends_production_headers_on_framed_answers` (storage.rs:9400). The reference runs the real
+   server; here the CORS and `nosniff` decisions are made in `femu_storage_serve_http1` itself (native/services/
+   femu_storage.c:8735-8760), so the same requests are answered in-process. */
+static FEMU_TEST_NOINLINE void test_s7b_strict_framed_answer_headers(void) {
+  s2_env_t s;
+  s5_open(&s, true, NULL);
+  CHECK(s7b_get_with_origin(&s, "/storage/v1/b/" S7B_BUCKET "/o/absent.bin", true) == 404U);
+  CHECK(s7b_header_ieq("access-control-allow-origin", S7B_ORIGIN));
+  CHECK(s7b_header_has("vary", "Origin, X-Origin"));
+  CHECK(s2_header("x-content-type-options") == NULL);
+  CHECK(s7b_header_has("access-control-expose-headers",
+                       "Cache-Control, Content-Length, Content-Type, Date, Expires, Pragma, Server, Transfer-Encoding, Vary, "
+                       "X-GUploader-UploadID, X-Goog-GCS-Base-Ts, X-Google-Trace"));
+  /* Firebase v0 keeps its own CORS defaults independently of JSON API bucket settings. */
+  CHECK(s7b_get_with_origin(&s, "/v0/b/" S7B_BUCKET "/o/absent.bin", true) != 0U);
+  CHECK(s7b_header_ieq("access-control-allow-origin", S7B_ORIGIN));
+  CHECK(s7b_header_has("access-control-expose-headers", "content-type,x-firebase-storage-version"));
+  CHECK(s7b_header_has("x-content-type-options", "nosniff"));
+  /* Without an `Origin` the recorded set stays: the wildcard and its two exposed headers on the v0 JSON answer, no CORS
+     on the JSON API. */
+  CHECK(s7b_get_with_origin(&s, "/v0/b/" S7B_BUCKET "/o/absent.bin", false) != 0U);
+  CHECK(s7b_header_ieq("access-control-allow-origin", "*"));
+  CHECK(s7b_header_has("access-control-expose-headers", "content-range, x-firebase-storage-xsrf"));
+  CHECK(s7b_get_with_origin(&s, "/storage/v1/b/" S7B_BUCKET "/o/absent.bin", false) != 0U);
+  CHECK(s2_cors_count() == 0U);
+  /* The JSON bucket listing has no object-specific expose list, so it uses the shared API defaults. */
+  CHECK(s7b_get_with_origin(&s, "/b", true) == 200U);
+  CHECK(s7b_header_ieq("access-control-allow-origin", S7B_ORIGIN));
+  CHECK(s7b_header_has("access-control-allow-credentials", "true"));
+  CHECK(s7b_header_has("vary", "Origin, X-Origin"));
+  CHECK(s7b_header_has("access-control-expose-headers",
+                       "Cache-Control, Content-Length, Content-Type, Date, Expires, Server, Transfer-Encoding, Vary, "
+                       "X-GUploader-UploadID, X-Goog-GCS-Base-Ts, X-Google-Trace"));
   s2_close(&s);
 }
 
