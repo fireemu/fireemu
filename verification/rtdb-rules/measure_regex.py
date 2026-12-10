@@ -83,6 +83,8 @@ def main():
         ("nested counts a{1,1000}{5,570}", "a{1,1000}{5,570}$"),
         ("nested counts .{1,50}{5,300}", ".{1,50}{5,300}$"),
         ("nested counts [^a]{1,50}{5,570}", "[^a]{1,50}{5,570}$"),
+        ("many big nodes", "^" + "|".join("(a?){%d}" % (4900 + i) for i in range(20)) + "$"),
+        ("long optional chain 4990", "^" + "a?" * 4990 + "$"),
     ]
     # One file with many costly literals: the steps are counted over the whole load.
     many = ",".join('"k%d":{".read":%s}' % (i, json.dumps("'x'.matches(/\\w{%d}/)" % (2000 + i))) for i in range(200))

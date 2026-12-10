@@ -357,7 +357,7 @@ void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]);
 void femu_rtdb_rules_regex_debug_max_work(uint64_t steps);
 #define FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT                                                                  \
   "Illegal regular expression, could not decide whether it determinizes efficiently (too complex: more than " \
-  "250000 automaton states, 1000000 transitions or 100000000 steps)"
+  "250000 automaton states, 1000000 transitions or 160000000 steps)"
 
 /* Allocation through the test hook (shared by the three files). */
 void *femu_rtdb_rules_alloc(size_t size);

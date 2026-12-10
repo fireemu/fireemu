@@ -33,16 +33,16 @@
 /* This file's own bounds (the reference shares rows where this file copies them): past them a literal is refused
  * as undecided. A load runs on the server's one thread, so they are set by how long one load may hold it: the
  * steps are counted over all the literals of one rules file (femu_rtdb_rules_regex_begin_load starts the count),
- * a sort's comparisons count four to a step (ctx_sort), and a file built to reach the bounds costs at most about
- * 2 s of CPU (measure_regex.py worst, under load: 1.8 s for nested counts of wide classes, which took 6 s before
- * sorts were counted) and under 200 MiB, most of it a 4 MB literal word. Every recorded rules file stays far below:
- * the most any of the 84,927 needs is 2,197,942 steps, 5,001 states and 55,316 edges (measure_regex.py table); of
- * the 1,282 hostile and boundary files, a 4,998-unit floating word takes the most, 81,253,910 steps, and still
- * reaches the guard's answer. FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT names
+ * a sort's comparisons count eight to a step (ctx_sort, events_sort), and a file built to reach the bounds costs at
+ * most about 2 s of CPU and under 200 MiB (measure_regex.py worst, under load: 1.8 s for nested counts of wide
+ * classes, which took 6 s before sorts were counted; the 200 MiB is a 4 MB literal word). Every recorded rules file
+ * stays far below: the most any of the 84,927 needs is 2,285,551 steps, 5,001 states and 55,316 edges
+ * (measure_regex.py table); of the 1,282 hostile and boundary files, a 4,998-unit floating word takes the most,
+ * 67,779,068 steps, and still reaches the guard's answer. FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT names
  * these numbers. */
 #define MAX_GRAPH_STATES 250000U
 #define MAX_GRAPH_EDGES 1000000U
-#define MAX_WORK 100000000ULL
+#define MAX_WORK 160000000ULL
 
 typedef enum {
   F_OK = 0,
@@ -107,30 +107,69 @@ static bool spend(ctx_t *ctx, uint64_t steps) {
   return ctx->work <= g_max_work - t_load_work ? true : fail(ctx, F_UNDECIDED);
 }
 
-/* The comparisons of the sort under way on this thread (qsort has no context argument everywhere). */
-static _Thread_local int (*t_sort_cmp)(const void *, const void *);
-static _Thread_local uint64_t t_sort_comparisons;
+static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size);
+static void ctx_free(ctx_t *ctx, void *ptr);
 
-static int counted_cmp(const void *a, const void *b) {
-  t_sort_comparisons++;
-  return t_sort_cmp(a, b);
+/* The end of the ascending run of `items` that starts at `from`, counting the comparisons. */
+static size_t run_end(const unsigned char *items, size_t from, size_t n, size_t size,
+                      int (*cmp)(const void *, const void *), uint64_t *comparisons) {
+  size_t end = from + 1U;
+  while (end < n) {
+    ++*comparisons;
+    if (cmp(items + (end - 1U) * size, items + end * size) > 0) break;
+    end++;
+  }
+  return end;
 }
 
-/* Sorts `n` items of `size` bytes and counts its comparisons as steps, four to a step: the steps are what bounds
- * the time a load holds the thread, a comparison costs about a quarter of a step, and a pattern of wide classes
- * under nested counts spends most of its time sorting (`.{1,50}{5,570}$` took 1.4 billion comparisons, 5.6 s, when
- * sorts were not counted). The sort still runs past the bound; the failure is recorded and the construction stops
- * at its next check. */
+/* Sorts `n` items of `size` bytes (stably, by merging ascending runs) and counts its comparisons against the steps,
+ * eight to a step (measured: a comparison costs about an eighth of the slowest step). The steps are what bounds the
+ * time a load holds the thread, and a pattern of wide classes under nested counts spends most of its time sorting
+ * (`.{1,50}{5,570}$` took 1.4 billion comparisons, 5.6 s, when sorts were not counted). The sort is this file's own
+ * so that the count does not depend on the C library: qsort compares a different number of times on macOS and
+ * glibc, and a literal near the bound would load on one and not the other. A list already in order (most are)
+ * costs one pass. When memory runs out or the bound is passed the failure is recorded and the construction stops at
+ * its next check. */
 static void ctx_sort(ctx_t *ctx, void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
-  if (n < 2U) return;
-  t_sort_cmp = cmp;
-  t_sort_comparisons = 0U;
-  /* Most lists arrive in order already (subsets built in order, edges appended by unit): a pass finds them. */
-  const unsigned char *items = (const unsigned char *)base;
-  size_t i = 1U;
-  while (i < n && counted_cmp(items + (i - 1U) * size, items + i * size) <= 0) i++;
-  if (i < n) qsort(base, n, size, counted_cmp);
-  (void)spend(ctx, (t_sort_comparisons + 3U) / 4U);
+  if (n < 2U || failed(ctx)) return;
+  uint64_t comparisons = 0U;
+  unsigned char *src = (unsigned char *)base;
+  if (run_end(src, 0U, n, size, cmp, &comparisons) == n) {
+    (void)spend(ctx, (comparisons + 7U) / 8U);
+    return;
+  }
+  unsigned char *other = (unsigned char *)ctx_realloc(ctx, NULL, n * size);
+  if (other == NULL) return;
+  unsigned char *dst = other;
+  for (;;) {
+    size_t runs = 0U;
+    for (size_t i = 0U; i < n; runs++) {
+      size_t mid = run_end(src, i, n, size, cmp, &comparisons);
+      size_t end = mid < n ? run_end(src, mid, n, size, cmp, &comparisons) : n;
+      size_t x = i, y = mid, out = i;
+      while (x < mid && y < end) {
+        comparisons++;
+        if (cmp(src + y * size, src + x * size) < 0) {
+          memcpy(dst + out * size, src + y * size, size);
+          y++;
+        } else {
+          memcpy(dst + out * size, src + x * size, size);
+          x++;
+        }
+        out++;
+      }
+      if (x < mid) memcpy(dst + out * size, src + x * size, (mid - x) * size);
+      if (y < end) memcpy(dst + out * size + (mid - x) * size, src + y * size, (end - y) * size);
+      i = end;
+    }
+    unsigned char *swap = src;
+    src = dst;
+    dst = swap;
+    if (runs <= 1U) break;
+  }
+  if (src != (unsigned char *)base) memcpy(base, src, n * size);
+  ctx_free(ctx, other);
+  (void)spend(ctx, (comparisons + 7U) / 8U);
 }
 
 static void *ctx_realloc(ctx_t *ctx, void *ptr, size_t size) {
@@ -657,9 +696,38 @@ typedef struct {
   uint32_t target; /* the state, and in the low bit whether the edge starts */
 } event_t;
 
-static int compare_event(const void *a, const void *b) {
-  const event_t *x = (const event_t *)a, *y = (const event_t *)b;
-  return x->at < y->at ? -1 : x->at > y->at ? 1 : 0;
+/* Puts the events in order of `at` (stably: a radix sort by the three low bytes, `at` being at most 65536). The
+ * subsets of a long word hold thousands of states whose events alternate start and end, which a sort by comparisons
+ * takes log n passes over; this takes three, and skips a byte all the events share. Counted like ctx_sort: an item
+ * moved or counted is a comparison, eight to a step. */
+static void events_sort(ctx_t *ctx, event_t **events, size_t *event_cap, event_t **spare, size_t *spare_cap,
+                        size_t n) {
+  if (n < 2U || failed(ctx)) return;
+  uint64_t work = 0U;
+  size_t i = 1U;
+  while (i < n && (*events)[i - 1U].at <= (*events)[i].at) i++;
+  work += i - 1U;
+  if (i < n && reserve(ctx, spare, spare_cap, n, sizeof(event_t))) {
+    for (unsigned shift = 0U; shift < 24U; shift += 8U) {
+      size_t counts[257];
+      memset(counts, 0, sizeof(counts));
+      for (size_t k = 0U; k < n; k++) counts[(((*events)[k].at >> shift) & 0xFFU) + 1U]++;
+      work += n + 256U;
+      size_t biggest = 0U;
+      for (size_t b = 1U; b <= 256U; b++) biggest = counts[b] > biggest ? counts[b] : biggest;
+      if (biggest == n) continue;
+      for (size_t b = 1U; b <= 256U; b++) counts[b] += counts[b - 1U];
+      for (size_t k = 0U; k < n; k++) (*spare)[counts[((*events)[k].at >> shift) & 0xFFU]++] = (*events)[k];
+      work += n;
+      event_t *swap = *events;
+      *events = *spare;
+      *spare = swap;
+      size_t cap = *event_cap;
+      *event_cap = *spare_cap;
+      *spare_cap = cap;
+    }
+  }
+  (void)spend(ctx, (work + 7U) / 8U);
 }
 
 /* The subset construction under the guard (`Graph::determinize`); nothing when the graph is flagged
@@ -668,8 +736,8 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
   if (g->deterministic) return true;
   walk_t walk;
   memset(&walk, 0, sizeof(walk));
-  event_t *events = NULL;
-  size_t event_cap = 0U;
+  event_t *events = NULL, *spare = NULL;
+  size_t event_cap = 0U, spare_cap = 0U;
   u32s_t active = {NULL, 0U, 0U};
   uint32_t *held = (uint32_t *)ctx_realloc(ctx, NULL, (g->count + 1U) * sizeof(uint32_t));
   bool ok = held != NULL;
@@ -695,7 +763,7 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
     ok = ok && spend(ctx, (uint64_t)event_count + len + 1U);
     if (!ok) break;
     walk.out.states[cursor].accept = accept;
-    ctx_sort(ctx, events, event_count, sizeof(event_t), compare_event);
+    events_sort(ctx, &events, &event_cap, &spare, &spare_cap, event_count);
     /* Between two neighbouring ends of edges the successor is the same: the states held there. */
     active.count = 0U;
     size_t next_event = 0U;
@@ -728,6 +796,7 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
     }
   }
   ctx_free(ctx, events);
+  ctx_free(ctx, spare);
   ctx_free(ctx, held);
   u32s_free(ctx, &active);
   interner_free(ctx, &walk.subsets);
@@ -776,8 +845,26 @@ typedef struct {
   size_t block_count;
   size_t block_cap;
   uint32_t *membership;
+  uint32_t *position; /* of each state in its block's items */
   u32s_t queue;
 } partition_t;
+
+/* Appends `q` to `block`, keeping its membership and position. */
+static bool partition_push(ctx_t *ctx, partition_t *p, uint32_t block, uint32_t q) {
+  p->position[q] = (uint32_t)p->blocks[block].count;
+  if (!u32s_push(ctx, &p->blocks[block], q)) return false;
+  p->membership[q] = block;
+  return true;
+}
+
+/* Takes `q` out of its block in constant time (the last item moves into its place). */
+static void partition_remove(partition_t *p, uint32_t q) {
+  u32s_t *items = &p->blocks[p->membership[q]];
+  uint32_t last = items->items[items->count - 1U];
+  items->items[p->position[q]] = last;
+  p->position[last] = p->position[q];
+  items->count--;
+}
 
 static uint32_t partition_new_block(ctx_t *ctx, partition_t *p) {
   if (!reserve(ctx, &p->blocks, &p->block_cap, p->block_count + 1U, sizeof(u32s_t))) return UINT32_MAX;
@@ -795,7 +882,6 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
   incoming_t *incoming = NULL, *gathered = NULL;
   size_t gathered_cap = 0U, split_cap = 0U;
   split_t *splits = NULL;
-  uint32_t *mark = NULL;
   u32s_t signature = {NULL, 0U, 0U}, rest = {NULL, 0U, 0U};
   interner_t signatures;
   partition_t p;
@@ -837,17 +923,15 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
   }
   ok = ok && spend(ctx, total + n);
   p.membership = ok ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
-  mark = p.membership != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
-  ok = ok && mark != NULL;
-  if (ok) memset(mark, 0, (n + 1U) * sizeof(uint32_t));
+  p.position = p.membership != NULL ? (uint32_t *)ctx_realloc(ctx, NULL, (n + 1U) * sizeof(uint32_t)) : NULL;
+  ok = ok && p.position != NULL;
   /* The states that do not accept (the dead one among them), and those that do. */
   for (int accepting = 0; ok && accepting < 2; accepting++) {
     uint32_t block = UINT32_MAX;
     for (uint32_t q = 0U; ok && q <= dead; q++) {
       if ((q != dead && g->states[q].accept) != (accepting == 1)) continue;
       if (block == UINT32_MAX) block = partition_new_block(ctx, &p);
-      ok = block != UINT32_MAX && u32s_push(ctx, &p.blocks[block], q);
-      if (ok) p.membership[q] = block;
+      ok = block != UINT32_MAX && partition_push(ctx, &p, block, q);
     }
   }
   for (size_t next = 0U; ok && next < p.queue.count; next++) {
@@ -901,14 +985,10 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
         continue;
       }
       /* The block falls apart: one piece per signature, and the states with no edge into the splitter. The
-       * largest piece stays the block; the others are new blocks, and splitters to come. */
-      ok = spend(ctx, (uint64_t)p.blocks[block].count + touched);
-      for (size_t i = start; i < end; i++) mark[splits[i].source] = 1U;
-      rest.count = 0U;
-      for (size_t m = 0U; ok && m < p.blocks[block].count; m++) {
-        if (mark[p.blocks[block].items[m]] == 0U) ok = u32s_push(ctx, &rest, p.blocks[block].items[m]);
-      }
-      for (size_t i = start; i < end; i++) mark[splits[i].source] = 0U;
+       * largest piece stays the block; the others are new blocks, and splitters to come. What it costs is what
+       * moves: the touched states leave the block one by one, and the rest is copied only when it is the smaller
+       * part (scanning the whole block for each split made twenty long optional runs side by side quadratic). */
+      size_t rest_count = p.blocks[block].count - touched;
       size_t largest_start = start, largest_len = 0U;
       for (size_t i = start; i < end;) {
         size_t j = i;
@@ -919,36 +999,33 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
         }
         i = j;
       }
-      bool rest_stays = rest.count > largest_len;
+      bool rest_stays = rest_count > largest_len;
+      ok = spend(ctx, (uint64_t)touched + (rest_stays ? 0U : rest_count) + 1U);
+      for (size_t i = start; i < end; i++) partition_remove(&p, splits[i].source);
+      rest.count = 0U;
+      for (size_t m = 0U; ok && !rest_stays && m < rest_count; m++) {
+        ok = u32s_push(ctx, &rest, p.blocks[block].items[m]);
+      }
       for (size_t i = start; ok && i < end;) {
         size_t j = i;
         while (j < end && splits[j].signature == splits[i].signature) j++;
         if (rest_stays || i != largest_start) {
           uint32_t fresh = partition_new_block(ctx, &p);
           ok = fresh != UINT32_MAX;
-          for (size_t k = i; ok && k < j; k++) {
-            ok = u32s_push(ctx, &p.blocks[fresh], splits[k].source);
-            if (ok) p.membership[splits[k].source] = fresh;
-          }
+          for (size_t k = i; ok && k < j; k++) ok = partition_push(ctx, &p, fresh, splits[k].source);
         }
         i = j;
       }
       if (!ok) break;
-      if (rest_stays) {
-        p.blocks[block].count = 0U;
-        for (size_t m = 0U; ok && m < rest.count; m++) ok = u32s_push(ctx, &p.blocks[block], rest.items[m]);
-      } else {
+      if (!rest_stays) {
         p.blocks[block].count = 0U;
         for (size_t k = largest_start; ok && k < largest_start + largest_len; k++) {
-          ok = u32s_push(ctx, &p.blocks[block], splits[k].source);
+          ok = partition_push(ctx, &p, block, splits[k].source);
         }
         if (ok && rest.count > 0U) {
           uint32_t fresh = partition_new_block(ctx, &p);
           ok = fresh != UINT32_MAX;
-          for (size_t m = 0U; ok && m < rest.count; m++) {
-            ok = u32s_push(ctx, &p.blocks[fresh], rest.items[m]);
-            if (ok) p.membership[rest.items[m]] = fresh;
-          }
+          for (size_t m = 0U; ok && m < rest.count; m++) ok = partition_push(ctx, &p, fresh, rest.items[m]);
         }
       }
       start = end;
@@ -985,7 +1062,7 @@ static bool graph_refine(ctx_t *ctx, graph_t *g) {
   ctx_free(ctx, incoming);
   ctx_free(ctx, gathered);
   ctx_free(ctx, splits);
-  ctx_free(ctx, mark);
+  ctx_free(ctx, p.position);
   ctx_free(ctx, p.membership);
   for (size_t b = 0U; b < p.block_count; b++) u32s_free(ctx, &p.blocks[b]);
   ctx_free(ctx, p.blocks);
