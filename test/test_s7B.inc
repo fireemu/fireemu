@@ -13,7 +13,9 @@
 #define S7B_GAP_SUITES(X) \
   X(test_s7b_gap_chunked_rules_answer_kept) \
   X(test_s7b_gap_no_rules_notice_limit) \
-  X(test_s7b_gap_no_rules_notice_once_per_bucket)
+  X(test_s7b_gap_no_rules_notice_once_per_bucket) \
+  X(test_s7b_gap_firebase_delete_length) \
+  X(test_s7b_gap_emulator_json_delete_length)
 #else
 #define S7B_GAP_SUITES(X)
 #endif
@@ -41,6 +43,9 @@
   X(test_s7b_match_glob_only_in_strict_json_list) \
   X(test_s7b_glob_page_of_a_large_bucket) \
   X(test_s7b_pathological_match_glob) \
+  X(test_s7b_strict_header_sets_by_kind_of_read) \
+  X(test_s7b_strict_partial_answers_checksums) \
+  X(test_s7b_delete_content_lengths_on_the_wire) \
   S7B_GAP_SUITES(X)
 
 #define S7B_BUCKET "demo-app.appspot.com"
@@ -108,10 +113,10 @@ typedef struct {
   femu_server_t srv;
 } s7b_daemon_t;
 
-/* A strict daemon of project demo-app whose Storage port holds `rules`. */
-static void s7b_daemon_open(s7b_daemon_t *d, const char *rules) {
+/* A daemon of project demo-app, strict or the emulator profile, whose Storage port holds `rules`. */
+static void s7b_daemon_open_as(s7b_daemon_t *d, const char *rules, bool strict) {
   femu_profile_init(&d->profile);
-  femu_profile_set(&d->profile, FEMU_PROFILE_STRICT);
+  femu_profile_set(&d->profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
   femu_server_config_t cfg;
   s3_config(&cfg, false, false);
   cfg.project_id = "demo-app";
@@ -121,6 +126,8 @@ static void s7b_daemon_open(s7b_daemon_t *d, const char *rules) {
   d->srv.services.on_storage_note = s6_quiet_note;
   CHECK(femu_services_set_storage_rules(&d->srv.services, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
 }
+
+static void s7b_daemon_open(s7b_daemon_t *d, const char *rules) { s7b_daemon_open_as(d, rules, true); }
 
 /* The status line's code of a raw answer. */
 static unsigned s7b_code(const char *resp) {
@@ -1365,6 +1372,204 @@ static FEMU_TEST_NOINLINE void test_s7b_pathological_match_glob(void) {
     CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/a.txt", S5_NONE, "") == 200U);
   }
   s2_close(&s);
+}
+
+/* The names of the last answer's headers, lower-cased, sorted and joined with commas; `content-type` counts wherever
+   the port put it (the reference's `header_names` reads one header list). */
+static const char *s7b_header_names(void) {
+  static char out[512];
+  char names[48][64];
+  size_t n = 0U;
+  bool has_ct = false;
+  for (size_t i = 0U; i < g_s2.n && n < 47U; i++) {
+    snprintf(names[n], 64U, "%.*s", (int)g_s2.h[i].name.len, (const char *)g_s2.h[i].name.ptr);
+    s7b_lower(names[n]);
+    has_ct = has_ct || strcmp(names[n], "content-type") == 0;
+    n++;
+  }
+  if (!has_ct && g_s2.ct != NULL) snprintf(names[n++], 64U, "content-type");
+  qsort(names, n, 64U, s7b_cmp);
+  size_t at = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i < n; i++) {
+    if (i > 0U && strcmp(names[i], names[i - 1U]) == 0) continue;
+    at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s", at > 0U ? "," : "", names[i]);
+  }
+  return out;
+}
+
+/* A strict (or emulator) port holding `g.bin` ("hello", octet-stream) under allow-all rules: the reference's `seeded_pair`. */
+static void s7b_seeded(s2_env_t *s, bool strict) {
+  s5_open(s, strict, S7B_ALLOW_ALL);
+  CHECK(s7b_send(s, "demo-app", "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=g.bin",
+                 S7B_H(S7B_OWNER, {"content-type", "application/octet-stream"}), "hello", 5U) == 200U);
+}
+
+/* Ports `strict_header_sets_follow_the_kind_of_read` (storage.rs:10694): under strict a JSON API list and a Firebase
+   list carry their own header sets, an owner's v0 media read is no-cache and a download-token read private, and a media
+   read of an absent v0 object is a JSON 404 with CORS and a private cache. */
+static FEMU_TEST_NOINLINE void test_s7b_strict_header_sets_by_kind_of_read(void) {
+  s2_env_t s;
+  s7b_seeded(&s, true);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o", S5_NONE, "") == 200U);
+  CHECK(strcmp(s7b_header_names(), "cache-control,content-type,expires,vary") == 0);
+  CHECK(s2_header_is("cache-control", "private, max-age=0, must-revalidate, no-transform"));
+  CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o", S5_NONE, "") == 200U);
+  CHECK(s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_header_is("access-control-allow-origin", "*"));
+  /* A v0 media read: the owner's is no-cache, a download-token read is private. */
+  CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/g.bin", S5_NONE, "") == 200U);
+  const femu_json_val_t *tokens = s3_at(s3_body(&s), "downloadTokens");
+  CHECK(tokens != NULL && tokens->kind == FEMU_JSON_STRING);
+  char token[128];
+  snprintf(token, sizeof(token), "%.*s", (int)tokens->u.str_val.len, (const char *)tokens->u.str_val.ptr);
+  CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/g.bin?alt=media", S5_NONE, "") == 200U);
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(s2_header("pragma") != NULL);
+  char target[256];
+  snprintf(target, sizeof(target), "/v0/b/" S7B_BUCKET "/o/g.bin?alt=media&token=%s", token);
+  CHECK(s7b_anon(&s, "demo-app", "GET", target) == 200U);
+  CHECK(s2_header_is("cache-control", "private, max-age=0"));
+  CHECK(s2_header("pragma") == NULL);
+  /* A media read of an absent v0 object is a JSON 404 with CORS and a private cache. */
+  CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/absent.bin?alt=media", S5_NONE, "") == 404U);
+  CHECK(s2_header_is("access-control-allow-origin", "*"));
+  CHECK(s2_header_is("cache-control", "private, max-age=0"));
+  s2_close(&s);
+}
+
+/* Ports `strict_partial_answers_carry_the_recorded_checksums` (storage.rs:10765): a partial JSON API answer carries no
+   checksum of the whole object, the empty object's suffix read the checksum of no bytes alone, and the Firebase dialect
+   keeps its checksum. */
+static FEMU_TEST_NOINLINE void test_s7b_strict_partial_answers_checksums(void) {
+  s2_env_t s;
+  s7b_seeded(&s, true);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/g.bin?alt=media", S5_HDRS({"range", "bytes=0-2"}), "") == 206U);
+  CHECK(s2_header_is("content-range", "bytes 0-2/5"));
+  CHECK(s2_header("x-goog-hash") == NULL);
+  CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/g.bin?alt=media", S5_HDRS({"range", "bytes=0-2"}), "") == 206U);
+  const char *hash = s2_header("x-goog-hash");
+  CHECK(hash != NULL && strstr(hash, ", md5=") != NULL);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=e.bin", S5_NONE, "") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/e.bin?alt=media", S5_HDRS({"range", "bytes=-2"}), "") == 206U);
+  CHECK(s2_header_is("x-goog-hash", "crc32c=AAAAAA=="));
+  s2_close(&s);
+}
+
+/* The raw answer's head, lower-cased (the part before the blank line). */
+static const char *s7b_head_of(const char *raw) {
+  static char head[4096];
+  const char *end = strstr(raw, "\r\n\r\n");
+  size_t n = end != NULL ? (size_t)(end - raw) : strlen(raw);
+  if (n >= sizeof(head)) n = sizeof(head) - 1U;
+  memcpy(head, raw, n);
+  head[n] = '\0';
+  s7b_lower(head);
+  return head;
+}
+
+/* The value of the `content-length:` line of a lower-cased head (NULL when there is none). */
+static const char *s7b_length_of(const char *head) {
+  static char value[32];
+  for (const char *line = head; line != NULL && *line != '\0';) {
+    if (strncmp(line, "content-length:", 15U) == 0) {
+      const char *v = line + 15;
+      while (*v == ' ') v++;
+      size_t n = strcspn(v, "\r\n");
+      snprintf(value, sizeof(value), "%.*s", (int)n, v);
+      return value;
+    }
+    const char *next = strstr(line, "\r\n");
+    line = next != NULL ? next + 2 : NULL;
+  }
+  return NULL;
+}
+
+/* Ports `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266), both profiles, over the daemon's real
+   Storage port: the JSON API object delete (both spellings of the route) answers 204 with `Content-Length: 0` and no
+   body; the Firebase delete answers 204 without a body; a missing object is the ordinary 404 with its own length. The strict Firebase delete's length is the gap
+   `test_s7b_gap_firebase_delete_length`, the emulator profile's JSON API delete length
+   `test_s7b_gap_emulator_json_delete_length`. */
+static FEMU_TEST_NOINLINE void test_s7b_delete_content_lengths_on_the_wire(void) {
+  static char resp[8192];
+  for (int strict = 1; strict >= 0; strict--) {
+    s7b_daemon_t d;
+    s7b_daemon_open_as(&d, S7B_ALLOW_ALL, strict != 0);
+    static const char *const k_names[] = {"gone.txt", "gone2.txt", "kept.txt"};
+    for (size_t i = 0U; i < 3U; i++) {
+      char path[160];
+      snprintf(path, sizeof(path), "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=%s", k_names[i]);
+      s7b_to_storage(&d, "POST", path, "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "x", resp, sizeof(resp));
+      CHECK(s7b_code(resp) == 200U);
+    }
+    static const char *const k_json[] = {"/storage/v1/b/" S7B_BUCKET "/o/gone.txt", "/b/" S7B_BUCKET "/o/gone2.txt"};
+    for (size_t i = 0U; i < 2U; i++) {
+      s7b_to_storage(&d, "DELETE", k_json[i], "Authorization: Bearer owner\r\n", NULL, resp, sizeof(resp));
+      const char *head = s7b_head_of(resp);
+      CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
+      /* The emulator profile's length is `test_s7b_gap_emulator_json_delete_length`. */
+      if (strict != 0) CHECK(strstr(head, "content-length: 0") != NULL);
+      const char *end = strstr(resp, "\r\n\r\n");
+      CHECK(end != NULL && end[4] == '\0');
+    }
+    s7b_to_storage(&d, "DELETE", "/v0/b/" S7B_BUCKET "/o/kept.txt", "Authorization: Bearer owner\r\n", NULL, resp, sizeof(resp));
+    const char *head = s7b_head_of(resp);
+    CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
+    const char *length = s7b_length_of(head);
+    /* Under strict the reference also sends `Content-Length: 0` here (`test_s7b_gap_firebase_delete_length`); the emulator
+       profile sends none. */
+    if (strict == 0) CHECK(length == NULL);
+    const char *end = strstr(resp, "\r\n\r\n");
+    CHECK(end != NULL && end[4] == '\0');
+    s7b_to_storage(&d, "DELETE", "/storage/v1/b/" S7B_BUCKET "/o/not-there.txt", "Authorization: Bearer owner\r\n", NULL, resp,
+                   sizeof(resp));
+    head = s7b_head_of(resp);
+    CHECK(strncmp(head, "http/1.1 404", 12U) == 0);
+    length = s7b_length_of(head);
+    CHECK(length == NULL || strcmp(length, "0") != 0);
+    femu_server_destroy(&d.srv);
+  }
+}
+
+/* GAP of `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266, :10328-10345; RECORDED
+   STORAGE-STRICTNESS-OBS run ss-48adbd8e, case F2, in the doc comment :10264). Request: `DELETE /v0/b/<bucket>/o/kept.txt`
+   as the owner, strict profile, over the wire. Reference: `204` with `Content-Length: 0` and no body (the emulator profile
+   sends no length). C: `204` with no `Content-Length` header at all; `se_fb_delete` (native/services/femu_storage.c:5918-5927)
+   replies without the `content-length` header that the JSON API delete (:6957-6958) and the XML-style delete (:8033) set. */
+static FEMU_TEST_NOINLINE void test_s7b_gap_firebase_delete_length(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_firebase_delete_length(void) {
+  static char resp[8192];
+  s7b_daemon_t d;
+  s7b_daemon_open_as(&d, S7B_ALLOW_ALL, true);
+  s7b_to_storage(&d, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=kept.txt",
+                 "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "x", resp, sizeof(resp));
+  CHECK(s7b_code(resp) == 200U);
+  s7b_to_storage(&d, "DELETE", "/v0/b/" S7B_BUCKET "/o/kept.txt", "Authorization: Bearer owner\r\n", NULL, resp, sizeof(resp));
+  const char *head = s7b_head_of(resp);
+  CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
+  const char *length = s7b_length_of(head);
+  CHECK(length != NULL && strcmp(length, "0") == 0);
+  femu_server_destroy(&d.srv);
+}
+
+/* GAP of `object_deletes_send_recorded_content_lengths_on_the_wire` (storage.rs:10266, :10312-10330: "Both profiles send
+   it"). Request: `DELETE /storage/v1/b/<bucket>/o/gone.txt` as the owner, emulator profile, over the wire. Reference: `204`
+   with `Content-Length: 0` and no body. C: `204` with no `Content-Length`; the emulator profile's object delete
+   (`se_gcs_object`, native/services/femu_storage.c:7008-7012) replies without the `content-length` header that the strict
+   handler (`se_gcs_object_strict`, :6957-6958) sets. */
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_json_delete_length(void) __attribute__((unused));
+static FEMU_TEST_NOINLINE void test_s7b_gap_emulator_json_delete_length(void) {
+  static char resp[8192];
+  s7b_daemon_t d;
+  s7b_daemon_open_as(&d, S7B_ALLOW_ALL, false);
+  s7b_to_storage(&d, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=gone.txt",
+                 "Authorization: Bearer owner\r\nContent-Type: text/plain\r\n", "x", resp, sizeof(resp));
+  CHECK(s7b_code(resp) == 200U);
+  s7b_to_storage(&d, "DELETE", "/storage/v1/b/" S7B_BUCKET "/o/gone.txt", "Authorization: Bearer owner\r\n", NULL, resp, sizeof(resp));
+  const char *head = s7b_head_of(resp);
+  CHECK(strncmp(head, "http/1.1 204", 12U) == 0);
+  CHECK(strstr(head, "content-length: 0") != NULL);
+  femu_server_destroy(&d.srv);
 }
 
 /* @@END@@ */
