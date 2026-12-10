@@ -34,6 +34,13 @@
   X(test_s7b_copied_object_owner) \
   X(test_s7b_strict_origin_reflection) \
   X(test_s7b_strict_framed_answer_headers) \
+  X(test_s7b_firebase_list_pages) \
+  X(test_s7b_glob_listing_equals_filtered_pages) \
+  X(test_s7b_glob_page_survives_victim_deletion) \
+  X(test_s7b_glob_prefix_survives_stand_in_deletion) \
+  X(test_s7b_match_glob_only_in_strict_json_list) \
+  X(test_s7b_glob_page_of_a_large_bucket) \
+  X(test_s7b_pathological_match_glob) \
   S7B_GAP_SUITES(X)
 
 #define S7B_BUCKET "demo-app.appspot.com"
@@ -862,6 +869,501 @@ static FEMU_TEST_NOINLINE void test_s7b_strict_framed_answer_headers(void) {
   CHECK(s7b_header_has("access-control-expose-headers",
                        "Cache-Control, Content-Length, Content-Type, Date, Expires, Server, Transfer-Encoding, Vary, "
                        "X-GUploader-UploadID, X-Goog-GCS-Base-Ts, X-Google-Trace"));
+  s2_close(&s);
+}
+
+/* --- Listings --- */
+
+/* `text` with every byte outside the unreserved set as `%XX` (the reference's `percent`, storage.rs:9606). */
+static const char *s7b_pct(s2_env_t *s, const char *text) {
+  size_t n = strlen(text);
+  char *out = (char *)femu_arena_alloc(&s->e.arena, n * 3U + 1U);
+  CHECK(out != NULL);
+  size_t at = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    unsigned char b = (unsigned char)text[i];
+    bool plain = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~';
+    at += (size_t)snprintf(out + at, 4U, plain ? "%c" : "%%%02X", b);
+  }
+  out[at] = '\0';
+  return out;
+}
+
+/* Uploads `name` with a one byte body as the owner (JSON API media upload). */
+static void s7b_put(s2_env_t *s, const char *name) {
+  char target[512];
+  snprintf(target, sizeof(target), "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=%s", s7b_pct(s, name));
+  CHECK(s7b_owner(s, "demo-app", "POST", target, "x") == 200U);
+}
+
+static int s7b_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+typedef struct {
+  char key[64];
+  bool is_item;
+} s7b_entry_t;
+
+/* The entries of a listing as the reference's `list_matching` defines them, written naively over the sorted `names`:
+   those under `prefix` that `keep` accepts, an entry being the name or, with a `delimiter` in the rest of the name, the
+   prefix folded at its first occurrence (each folded prefix once). */
+static size_t s7b_model(char names[][64], size_t count, const char *prefix, const char *delimiter,
+                        bool (*keep)(void *, const char *), void *ctx, s7b_entry_t *out, size_t cap) {
+  size_t n = 0U, plen = strlen(prefix), dlen = strlen(delimiter);
+  for (size_t i = 0U; i < count; i++) {
+    const char *name = names[i];
+    if (strncmp(name, prefix, plen) != 0 || !keep(ctx, name)) continue;
+    const char *cut = dlen > 0U ? strstr(name + plen, delimiter) : NULL;
+    s7b_entry_t e;
+    memset(&e, 0, sizeof(e));
+    if (cut != NULL) {
+      snprintf(e.key, sizeof(e.key), "%.*s", (int)(cut - name) + (int)dlen, name);
+    } else {
+      snprintf(e.key, sizeof(e.key), "%s", name);
+      e.is_item = true;
+    }
+    if (n > 0U && !e.is_item && !out[n - 1U].is_item && strcmp(out[n - 1U].key, e.key) == 0) continue;
+    CHECK(n < cap);
+    out[n++] = e;
+  }
+  return n;
+}
+
+static bool s7b_keep_all(void *ctx, const char *name) {
+  (void)ctx;
+  (void)name;
+  return true;
+}
+
+/* The last answer's `items[].name` and `prefixes[]` as one sorted list of `count` entries in `out`. */
+static size_t s7b_page_entries(s2_env_t *s, char out[][64], size_t cap, size_t *items_count) {
+  size_t n = 0U, items = 0U;
+  const femu_json_val_t *body = s3_body(s);
+  const femu_json_val_t *list = s3_at(body, "items");
+  for (size_t i = 0U; list != NULL && i < list->u.array_val.count; i++, items++) {
+    const femu_json_val_t *name = s3_at(&list->u.array_val.items[i], "name");
+    CHECK(name != NULL && n < cap);
+    snprintf(out[n++], 64U, "%.*s", (int)name->u.str_val.len, (const char *)name->u.str_val.ptr);
+  }
+  list = s3_at(body, "prefixes");
+  for (size_t i = 0U; list != NULL && i < list->u.array_val.count; i++) {
+    CHECK(n < cap);
+    snprintf(out[n++], 64U, "%.*s", (int)list->u.array_val.items[i].u.str_val.len,
+             (const char *)list->u.array_val.items[i].u.str_val.ptr);
+  }
+  if (items_count != NULL) *items_count = items;
+  qsort(out, n, 64U, s7b_cmp);
+  return n;
+}
+
+/* The standard base64 of `text` (production's Firebase page token is the encoded last entry). */
+static const char *s7b_b64(s2_env_t *s, const char *text) {
+  femu_slice_t out;
+  CHECK(femu_base64_std_encode(femu_slice_from_cstr(text), &s->e.arena, &out) == FEMU_CRYPTO_OK);
+  char *copy = (char *)femu_arena_alloc(&s->e.arena, out.len + 1U);
+  CHECK(copy != NULL);
+  memcpy(copy, out.ptr, out.len);
+  copy[out.len] = '\0';
+  return copy;
+}
+
+/* Ports `firebase_list_pages_follow_their_tokens` (storage.rs:9622, a proptest): following `nextPageToken` through the
+   Firebase list gives the single-page listing, items and prefixes in one name order, none twice or missing, at most
+   `maxResults` per page, and every token the base64 of the last entry returned. The reference draws random name sets; this
+   walks 12 deterministic sets (a linear congruential draw of up to 16 names of one to three of the segments
+   a, b, c, dir, dir2, x) over the reference's prefixes, delimiters, page sizes 1 to 4 and both profiles. */
+static FEMU_TEST_NOINLINE void test_s7b_firebase_list_pages(void) {
+  static const char *const k_segments[] = {"a", "b", "c", "dir", "dir2", "x"};
+  static const char *const k_prefixes[] = {"", "a/", "dir/"};
+  static const char *const k_delimiters[] = {"", "/"};
+  uint32_t seed = 12345U;
+  for (int set = 0; set < 12; set++) {
+    static char names[16][64];
+    size_t count = 0U;
+    int draws = set == 0 ? 0 : 1 + (int)(seed % 16U);
+    for (int d = 0; d < draws; d++) {
+      char name[64] = "";
+      seed = seed * 1664525U + 1013904223U;
+      unsigned depth = 1U + (seed >> 24) % 3U;
+      for (unsigned part = 0U; part < depth; part++) {
+        seed = seed * 1664525U + 1013904223U;
+        snprintf(name + strlen(name), sizeof(name) - strlen(name), "%s%s", part > 0U ? "/" : "", k_segments[(seed >> 16) % 6U]);
+      }
+      bool dup = false;
+      for (size_t i = 0U; i < count; i++) dup = dup || strcmp(names[i], name) == 0;
+      if (!dup) snprintf(names[count++], 64U, "%s", name);
+    }
+    qsort(names, count, 64U, s7b_cmp);
+    for (int strict = 1; strict >= 0; strict--) {
+      s2_env_t s;
+      s5_open(&s, strict != 0, S7B_ALLOW_ALL);
+      for (size_t i = 0U; i < count; i++) s7b_put(&s, names[i]);
+      for (size_t p = 0U; p < 3U; p++) {
+        for (size_t dl = 0U; dl < 2U; dl++) {
+          s7b_entry_t expected[16];
+          size_t want = s7b_model(names, count, k_prefixes[p], k_delimiters[dl], s7b_keep_all, NULL, expected, 16U);
+          for (size_t max = 1U; max <= 4U; max++) {
+            char token[128] = "";
+            size_t seen = 0U;
+            bool ended = false;
+            for (size_t round = 0U; round < want + 2U && !ended; round++) {
+              char target[512];
+              snprintf(target, sizeof(target), "/v0/b/" S7B_BUCKET "/o?maxResults=%zu%s%s%s%s%s%s", max,
+                       k_prefixes[p][0] != '\0' ? "&prefix=" : "", k_prefixes[p][0] != '\0' ? s7b_pct(&s, k_prefixes[p]) : "",
+                       k_delimiters[dl][0] != '\0' ? "&delimiter=" : "", k_delimiters[dl][0] != '\0' ? s7b_pct(&s, k_delimiters[dl]) : "",
+                       token[0] != '\0' ? "&pageToken=" : "", token[0] != '\0' ? s7b_pct(&s, token) : "");
+              CHECK(s5_req(&s, "GET", target, S5_NONE, "") == 200U);
+              char page[8][64];
+              size_t got = s7b_page_entries(&s, page, 8U, NULL);
+              CHECK(got <= max);
+              for (size_t i = 0U; i < got; i++) {
+                CHECK(seen + i < want && strcmp(page[i], expected[seen + i].key) == 0);
+              }
+              seen += got;
+              const femu_json_val_t *next = s3_at(s3_body(&s), "nextPageToken");
+              if (next != NULL) {
+                CHECK(next->kind == FEMU_JSON_STRING && got == max);
+                char tok[128];
+                snprintf(tok, sizeof(tok), "%.*s", (int)next->u.str_val.len, (const char *)next->u.str_val.ptr);
+                CHECK(strcmp(tok, s7b_b64(&s, page[got - 1U])) == 0);
+                snprintf(token, sizeof(token), "%s", tok);
+              } else {
+                CHECK(seen == want);
+                ended = true;
+              }
+            }
+            CHECK(ended);
+          }
+        }
+      }
+      s2_close(&s);
+    }
+  }
+}
+
+typedef struct {
+  femu_st_glob_t glob;
+  const char *start, *end;
+} s7b_filter_t;
+
+static bool s7b_keep_filter(void *ctx, const char *name) {
+  s7b_filter_t *f = (s7b_filter_t *)ctx;
+  return femu_st_glob_matches(&f->glob, femu_slice_from_cstr(name)) && (f->start[0] == '\0' || strcmp(name, f->start) >= 0) &&
+         (f->end[0] == '\0' || strcmp(name, f->end) < 0);
+}
+
+/* Ports `a_glob_listing_in_batches_equals_the_filtered_listing_page_by_page` (storage.rs:9715): a strict JSON API listing
+   with `matchGlob` is, page after page, the page the whole listing filtered by the glob gives, for patterns, delimiters,
+   prefixes, offsets and page sizes; a token that names no entry continues at the first entry after it, with or without a
+   glob. The batches the reference reads in are an internal of its scan and have no counterpart here. The reference's
+   expectation is its store's `list_matching`; this one is the naive model `s7b_model` over the same glob matcher. */
+static FEMU_TEST_NOINLINE void test_s7b_glob_listing_equals_filtered_pages(void) {
+  static char names[300][64];
+  size_t count = 0U;
+  static const char *const k_dirs[] = {"a", "b", "dir", "dir2", "z"};
+  for (size_t d = 0U; d < 5U; d++) {
+    for (int leaf = 0; leaf < 40; leaf++) {
+      snprintf(names[count++], 64U, "%s/f%02d.txt", k_dirs[d], leaf);
+      if (leaf % 7 == 0) snprintf(names[count++], 64U, "%s/sub/g%02d.bin", k_dirs[d], leaf);
+    }
+  }
+  snprintf(names[count++], 64U, "top.txt");
+  snprintf(names[count++], 64U, "top2.bin");
+  snprintf(names[count++], 64U, "Z.txt");
+  qsort(names, count, 64U, s7b_cmp);
+  s2_env_t s;
+  s5_open(&s, true, S7B_ALLOW_ALL);
+  for (size_t i = 0U; i < count; i++) s7b_put(&s, names[i]);
+  static const struct {
+    const char *glob, *prefix, *delimiter, *start, *end;
+  } k_rows[] = {{"**", "", "", "", ""},
+                {"**", "", "/", "", ""},
+                {"dir/*", "", "", "", ""},
+                {"*/f0[0-3].txt", "", "/", "", ""},
+                {"{a,b}/**", "", "/", "", ""},
+                {"**.bin", "dir", "/", "", ""},
+                {"dir/**", "dir/", "/", "", ""},
+                {"**/f1?.txt", "", "", "b/", "dir2"},
+                {"nothing*", "", "/", "", ""},
+                {"*", "", "/", "", ""}};
+  static const size_t k_max[] = {1U, 2U, 3U, 7U, 50U, 1000U};
+  for (size_t r = 0U; r < sizeof(k_rows) / sizeof(k_rows[0]); r++) {
+    s7b_filter_t filter;
+    CHECK(femu_st_glob_compile(femu_slice_from_cstr(k_rows[r].glob), &s.e.arena, &filter.glob));
+    filter.start = k_rows[r].start;
+    filter.end = k_rows[r].end;
+    static s7b_entry_t entries[300];
+    size_t want = s7b_model(names, count, k_rows[r].prefix, k_rows[r].delimiter, s7b_keep_filter, &filter, entries, 300U);
+    for (size_t m = 0U; m < 6U; m++) {
+      size_t max = k_max[m], at = 0U;
+      char token[128] = "";
+      for (int round = 0; round < 300; round++) {
+        char target[1024];
+        int len = snprintf(target, sizeof(target), "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%s&maxResults=%zu&prefix=%s&delimiter=%s",
+                           s7b_pct(&s, k_rows[r].glob), max, s7b_pct(&s, k_rows[r].prefix), s7b_pct(&s, k_rows[r].delimiter));
+        if (k_rows[r].start[0] != '\0') len += snprintf(target + len, sizeof(target) - (size_t)len, "&startOffset=%s", s7b_pct(&s, k_rows[r].start));
+        if (k_rows[r].end[0] != '\0') len += snprintf(target + len, sizeof(target) - (size_t)len, "&endOffset=%s", s7b_pct(&s, k_rows[r].end));
+        if (token[0] != '\0') (void)snprintf(target + len, sizeof(target) - (size_t)len, "&pageToken=%s", s7b_pct(&s, token));
+        CHECK(s5_req(&s, "GET", target, S5_NONE, "") == 200U);
+        size_t page_len = want - at < max ? want - at : max;
+        /* Items in order, then prefixes in order, as the answer lays them out. */
+        const femu_json_val_t *body = s3_body(&s);
+        const femu_json_val_t *items = s3_at(body, "items"), *prefixes = s3_at(body, "prefixes");
+        size_t got_items = items != NULL ? items->u.array_val.count : 0U, got_prefixes = prefixes != NULL ? prefixes->u.array_val.count : 0U;
+        size_t want_items = 0U, want_prefixes = 0U;
+        for (size_t i = 0U; i < page_len; i++) {
+          if (entries[at + i].is_item) {
+            CHECK(want_items < got_items);
+            const femu_json_val_t *name = s3_at(&items->u.array_val.items[want_items], "name");
+            CHECK(name != NULL && femu_slice_eq(name->u.str_val, femu_slice_from_cstr(entries[at + i].key)));
+            want_items++;
+          } else {
+            CHECK(want_prefixes < got_prefixes);
+            CHECK(femu_slice_eq(prefixes->u.array_val.items[want_prefixes].u.str_val, femu_slice_from_cstr(entries[at + i].key)));
+            want_prefixes++;
+          }
+        }
+        CHECK(got_items == want_items && got_prefixes == want_prefixes);
+        at += page_len;
+        const femu_json_val_t *next = s3_at(body, "nextPageToken");
+        if (at < want) {
+          CHECK(next != NULL && femu_slice_eq(next->u.str_val, femu_slice_from_cstr(entries[at].key)));
+          snprintf(token, sizeof(token), "%.*s", (int)next->u.str_val.len, (const char *)next->u.str_val.ptr);
+        } else {
+          CHECK(next == NULL);
+          break;
+        }
+      }
+      CHECK(at == want);
+    }
+  }
+  /* A token that names no entry continues at the first entry after it, with or without a glob ("nope" sorts before
+     "top.txt"). */
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=2&pageToken=nope", S5_NONE, "") == 200U);
+  const femu_json_val_t *first = s3_at(s3_body(&s), "items.0.name");
+  CHECK(first != NULL && femu_slice_eq(first->u.str_val, femu_slice_from_cstr("top.txt")));
+  char with_glob[4096];
+  snprintf(with_glob, sizeof(with_glob), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?maxResults=2&pageToken=nope", S5_NONE, "") == 200U);
+  char without_glob[4096];
+  snprintf(without_glob, sizeof(without_glob), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+  CHECK(strcmp(with_glob, without_glob) == 0);
+  s2_close(&s);
+}
+
+/* Ports, as a sequence, `a_glob_listing_keeps_its_token_and_prefixes_while_a_name_of_the_page_is_deleted_and_recreated`
+   (storage.rs:9850). The reference deletes and re-creates one name of the first page on another thread while a reader
+   lists that page 1,000 times, and requires that no page loses its `nextPageToken` and none loses the prefix `d00/`. This
+   build answers a request in one synchronous call (no thread in native/services/femu_storage.c, grep `pthread` finds
+   none), so nothing can change a store while a page is being made; the property that remains observable is checked: with
+   the victim deleted between two reads, and again after it is re-created, the first page keeps its token and its
+   prefix. The concurrent part is `not applicable`. */
+static FEMU_TEST_NOINLINE void test_s7b_glob_page_survives_victim_deletion(void) {
+  static const struct {
+    const char *delimiter, *victim;
+  } k_cases[] = {{"", "a/00005.txt"}, {"/", "d00/f0"}};
+  for (size_t c = 0U; c < 2U; c++) {
+    s2_env_t s;
+    s5_open(&s, true, S7B_ALLOW_ALL);
+    char name[64];
+    if (c == 0U) {
+      for (int n = 0; n < 1500; n++) {
+        snprintf(name, sizeof(name), "a/%05d.txt", n);
+        s7b_put(&s, name);
+      }
+    } else {
+      for (int d = 0; d < 120; d++) {
+        for (int f = 0; f < 3; f++) {
+          snprintf(name, sizeof(name), "d%02d/f%d", d, f);
+          s7b_put(&s, name);
+        }
+      }
+    }
+    char list[160], victim_path[160];
+    snprintf(list, sizeof(list), "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%%2A%%2A&maxResults=10&delimiter=%s",
+             c == 0U ? "" : "%2F");
+    snprintf(victim_path, sizeof(victim_path), "/storage/v1/b/" S7B_BUCKET "/o/%s", s7b_pct(&s, k_cases[c].victim));
+    for (int round = 0; round < 20; round++) {
+      CHECK(s5_req(&s, "DELETE", victim_path, S5_NONE, "") == 204U);
+      for (int after = 0; after < 2; after++) {
+        CHECK(s5_req(&s, "GET", list, S5_NONE, "") == 200U);
+        CHECK(s3_at(s3_body(&s), "nextPageToken") != NULL);
+        if (c == 1U) {
+          const femu_json_val_t *prefixes = s3_at(s3_body(&s), "prefixes");
+          bool found = false;
+          for (size_t i = 0U; prefixes != NULL && i < prefixes->u.array_val.count; i++) {
+            found = found || femu_slice_eq(prefixes->u.array_val.items[i].u.str_val, femu_slice_from_cstr("d00/"));
+          }
+          CHECK(found);
+        }
+        if (after == 0) s7b_put(&s, k_cases[c].victim);
+      }
+    }
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_name_deleted_between_the_scan_and_the_page_neither_ends_the_listing_nor_hides_a_prefix` (storage.rs:9962), the
+   first of its three cases, as a sequence: `a/000` stood for the prefix `a/`; once it is deleted, its 299 siblings keep
+   the prefix listed and the next entry after the page is `z`. The other two cases (and the proptest
+   `a_glob_page_made_during_deletions_is_the_page_before_them_minus_the_deleted_items`, :10003) delete names through a hook
+   between the scan and the page of `glob_page` (reference `storage.rs` `glob_page`'s `between` closure); this build has
+   no scan/page split and no hook (grep `glob_page|between_scan` over native/ finds nothing), so they are `not applicable`. */
+static FEMU_TEST_NOINLINE void test_s7b_glob_prefix_survives_stand_in_deletion(void) {
+  s2_env_t s;
+  s5_open(&s, true, S7B_ALLOW_ALL);
+  char name[64];
+  for (int n = 0; n < 300; n++) {
+    snprintf(name, sizeof(name), "a/%03d", n);
+    s7b_put(&s, name);
+  }
+  s7b_put(&s, "z");
+  CHECK(s5_req(&s, "DELETE", "/storage/v1/b/" S7B_BUCKET "/o/a%2F000", S5_NONE, "") == 204U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&delimiter=%2F&maxResults=1", S5_NONE, "") == 200U);
+
+  const femu_json_val_t *prefixes = s3_at(s3_body(&s), "prefixes");
+  CHECK(prefixes != NULL && prefixes->u.array_val.count == 1U &&
+        femu_slice_eq(prefixes->u.array_val.items[0].u.str_val, femu_slice_from_cstr("a/")));
+  CHECK(s3_str_is(&s, "nextPageToken", "z"));
+  s2_close(&s);
+}
+
+/* The last answer's `items[].name` as a comma list. */
+static const char *s7b_item_names(s2_env_t *s) { return s3_names(s, "items"); }
+
+/* Ports `only_a_strict_json_api_list_with_a_match_glob_is_admitted_through_the_glob_slots` (storage.rs:10038), through what
+   the answer shows. `uses_match_glob` and the two glob handler slots are the reference's concurrency limits and have no
+   counterpart (`not applicable`; this build has no slots, grep `glob_slot` finds none). The decision the predicate stands for
+   is observable: only a strict, Google-fronted `GET` list evaluates `matchGlob` (an invalid pattern is refused there and a valid
+   one filters); the emulator profile ignores the parameter, and a read or a Firebase list that carries it evaluates nothing
+   (no refusal for an invalid pattern, no filter). */
+static FEMU_TEST_NOINLINE void test_s7b_match_glob_only_in_strict_json_list(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, S7B_ALLOW_ALL);
+    s7b_put(&s, "a.txt");
+    s7b_put(&s, "b.bin");
+    /* The strict JSON API list in both spellings of the route filters; an unterminated `[` is refused. */
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A.txt", S5_NONE, "") == 200U);
+    CHECK(strcmp(s7b_item_names(&s), strict != 0 ? "a.txt" : "a.txt,b.bin") == 0);
+    CHECK(s5_req(&s, "GET", "/b/" S7B_BUCKET "/o?prefix=a&matchGlob=a.txt", S5_NONE, "") == 200U);
+    CHECK(strcmp(s7b_item_names(&s), "a.txt") == 0);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%5B", S5_NONE, "") == (strict != 0 ? 400U : 200U));
+    /* No `matchGlob`: nothing is evaluated. */
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?prefix=a", S5_NONE, "") == 200U);
+    CHECK(strcmp(s7b_item_names(&s), "a.txt") == 0);
+    /* A Firebase list, an object read and a bucket resource read (not refused for the pattern, whatever it answers) that
+       carry it evaluate nothing. */
+    CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o?matchGlob=%5B", S5_NONE, "") == 200U);
+    CHECK(strcmp(s7b_item_names(&s), "a.txt,b.bin") == 0);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/a.txt?matchGlob=%5B", S5_NONE, "") == 200U);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "?matchGlob=%5B", S5_NONE, "") != 400U);
+    /* A `POST` carrying it (an upload) is not a list. */
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" S7B_BUCKET "/o?uploadType=media&name=c.txt&matchGlob=%5B", S5_NONE, "x") == 200U);
+    s2_close(&s);
+  }
+}
+
+/* Ports `a_glob_page_reads_and_keeps_a_bounded_part_of_a_large_bucket` (storage.rs:10075), the answers only: `glob_scan`,
+   `GLOB_BATCH`, `GlobQuery` and the scan's `until` are the reference's internals and are `not applicable`. Over 20,000 names
+   under `a/`: a page of 10 is the first ten items and a token naming the eleventh; with a delimiter every name folds into
+   the one prefix `a/` and no token; a token starts the page at that entry; a glob nothing matches answers nothing. */
+static FEMU_TEST_NOINLINE void test_s7b_glob_page_of_a_large_bucket(void) {
+  s2_env_t s;
+  s5_open(&s, true, S7B_ALLOW_ALL);
+  char name[64];
+  for (int n = 0; n < 20000; n++) {
+    snprintf(name, sizeof(name), "a/%05d.txt", n);
+    s7b_put(&s, name);
+  }
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=10", S5_NONE, "") == 200U);
+  CHECK(strcmp(s7b_item_names(&s),
+               "a/00000.txt,a/00001.txt,a/00002.txt,a/00003.txt,a/00004.txt,a/00005.txt,a/00006.txt,a/00007.txt,a/00008.txt,"
+               "a/00009.txt") == 0);
+  CHECK(s3_str_is(&s, "nextPageToken", "a/00010.txt"));
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=10&delimiter=%2F", S5_NONE, "") == 200U);
+  CHECK(s3_at(s3_body(&s), "items") == NULL && s3_names_are(&s, "prefixes", "a/") && s3_at(s3_body(&s), "nextPageToken") == NULL);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=10&pageToken=a%2F10000.txt", S5_NONE, "") == 200U);
+  CHECK(strncmp(s7b_item_names(&s), "a/10000.txt,a/10001.txt", 23U) == 0);
+  CHECK(s3_str_is(&s, "nextPageToken", "a/10010.txt"));
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=nothing%2A&maxResults=10", S5_NONE, "") == 200U);
+  CHECK(s3_at(s3_body(&s), "items") == NULL && s3_at(s3_body(&s), "nextPageToken") == NULL);
+  s2_close(&s);
+}
+
+/* The percent-encoding of every byte of `text` into the static `out` (the reference's `encode`). */
+static const char *s7b_pct_all(const char *text, char *out, size_t cap) {
+  size_t at = 0U;
+  for (const char *p = text; *p != '\0'; p++) {
+    CHECK(at + 4U <= cap);
+    at += (size_t)snprintf(out + at, 4U, "%%%02X", (unsigned char)*p);
+  }
+  out[at] = '\0';
+  return out;
+}
+
+/* Ports `a_pathological_match_glob_neither_overflows_the_stack_nor_blocks_other_requests` (storage.rs:10366), the
+   answers: strict refuses a pattern over 1024 bytes and an unterminated `[` or `{` (400, recorded), and the closed hostile
+   shapes within the cap are answered 200 (and a plain read after each is still served). The reference's thread with a 2 MiB
+   stack, and the check that a concurrent read is not held up, are `not applicable` (no threads here); that the matcher
+   neither recurses nor blows up is `test_strict_storage3_glob_pathological`-style by construction (its program is run as a
+   state set, native/services/femu_storage_glob.h). */
+static FEMU_TEST_NOINLINE void test_s7b_pathological_match_glob(void) {
+  s2_env_t s;
+  s5_open(&s, true, S7B_ALLOW_ALL);
+  s7b_put(&s, "a.txt");
+  s7b_put(&s, "b.txt");
+  s7b_put(&s, "dir/c.txt");
+  static char pattern[100000], encoded[300000], target[301000];
+  static const struct {
+    int kind;
+    size_t reps;
+    uint16_t status;
+  } k_patterns[] = {{0, 40U, 400U},    /* "{" x 40 */
+                    {1, 2000U, 400U},  /* "{,}" x 2000 + "z" */
+                    {2, 2000U, 400U},  /* "**" + "*a" x 2000 */
+                    {3, 30000U, 400U}, /* "{a," x 30000 */
+                    {1, 300U, 200U},   /* "{,}" x 300 + "z" */
+                    {2, 500U, 200U},   /* "**" + "*a" x 500 */
+                    {4, 170U, 200U},   /* "{a," x 170 + "x" + "}" x 170 */
+                    {5, 500U, 200U},   /* "\[" x 500 */
+                    {6, 30000U, 400U}}; /* "[" x 30000 */
+  for (size_t i = 0U; i < sizeof(k_patterns) / sizeof(k_patterns[0]); i++) {
+    size_t at = 0U;
+    pattern[0] = '\0';
+    switch (k_patterns[i].kind) {
+      case 0:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) pattern[at++] = '{';
+        break;
+      case 1:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) at += (size_t)snprintf(pattern + at, 4U, "{,}");
+        pattern[at++] = 'z';
+        break;
+      case 2:
+        at += (size_t)snprintf(pattern + at, 3U, "**");
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) at += (size_t)snprintf(pattern + at, 3U, "*a");
+        break;
+      case 3:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) at += (size_t)snprintf(pattern + at, 4U, "{a,");
+        break;
+      case 4:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) at += (size_t)snprintf(pattern + at, 4U, "{a,");
+        pattern[at++] = 'x';
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) pattern[at++] = '}';
+        break;
+      case 5:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) at += (size_t)snprintf(pattern + at, 3U, "\\[");
+        break;
+      default:
+        for (size_t r = 0U; r < k_patterns[i].reps; r++) pattern[at++] = '[';
+        break;
+    }
+    pattern[at] = '\0';
+    snprintf(target, sizeof(target), "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%s", s7b_pct_all(pattern, encoded, sizeof(encoded)));
+    uint16_t status = s5_req(&s, "GET", target, S5_NONE, "");
+    if (status != k_patterns[i].status) fprintf(stderr, "pattern %zu (%zu bytes) answered %u\n", i, at, status);
+    CHECK(status == k_patterns[i].status);
+    CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/a.txt", S5_NONE, "") == 200U);
+  }
   s2_close(&s);
 }
 
