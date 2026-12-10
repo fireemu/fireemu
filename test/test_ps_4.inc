@@ -3855,12 +3855,18 @@ static FEMU_TEST_NOINLINE void test_ps_4_mutation_gaps(void) {
                            femu_slice_from_bytes((const uint8_t *)kBuffer + 2, 2U),
                            femu_slice_from_bytes((const uint8_t *)kBuffer + 2, 1U)};
     femu_ps_message_t ms[3] = {ps4_message("1"), ps4_message("2"), ps4_message("3")};
-    femu_ps_error_t e;
-    femu_ps_error_init(&e);
-    CHECK(!femu_ps_publish_with_message_ids(reg, ps2_s(PS3_T), ms, ids, 3U, ps4_s(100), NULL, &e));
-    CHECK(ps3_err_is(&e, FEMU_PS_INVALID_ARGUMENT,
-                     "a message identifier must be non-empty and unique within one publication"));
-    femu_ps_error_reset(&e);
+    /* Every order of the three: a comparison that read past the one-byte ids would order them inconsistently and,
+       for some orders, sort the two "m" apart. */
+    static const size_t kOrders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    for (size_t k = 0U; k < 6U; k++) {
+      femu_slice_t ordered[3] = {ids[kOrders[k][0]], ids[kOrders[k][1]], ids[kOrders[k][2]]};
+      femu_ps_error_t e;
+      femu_ps_error_init(&e);
+      CHECK(!femu_ps_publish_with_message_ids(reg, ps2_s(PS3_T), ms, ordered, 3U, ps4_s(100), NULL, &e));
+      CHECK(ps3_err_is(&e, FEMU_PS_INVALID_ARGUMENT,
+                       "a message identifier must be non-empty and unique within one publication"));
+      femu_ps_error_reset(&e);
+    }
     /* Without the second "m" they are distinct. */
     PS3_OK(femu_ps_publish_with_message_ids(reg, ps2_s(PS3_T), ms, ids, 2U, ps4_s(100), NULL, &err));
     CHECK(ps4_entries(reg, PS3_S) == 2U);
@@ -3968,6 +3974,48 @@ static FEMU_TEST_NOINLINE void test_ps_4_mutation_gaps(void) {
   CHECK(femu_ps_sub_outstanding_count(sub.state) == 0U);
   ps4_pull_expect(&sub, 10U, ps4_at(100), "m4", NULL);
   CHECK(ps4_ack1(&sub, "ack-4") == 1U && femu_ps_sub_outstanding_count(sub.state) == 0U);
+  ps4_sub_free(&sub);
+
+  /* A reclaim leaves stale copies of moved and dropped entries past the live count. An acknowledged copy there does
+     not count as reclaimable room: at the byte bound with nothing acknowledged, the enqueue is refused. */
+  ps4_sub_init(&sub);
+  ps4_enqueue(&sub, "m1", "x", 100);
+  ps4_enqueue(&sub, "m2", "x", 100);
+  ps4_enqueue(&sub, "m3", "x", 100);
+  ps4_pull_expect(&sub, 3U, ps4_at(100), "m1,m2,m3", NULL);
+  CHECK(ps4_ack1(&sub, "ack-2") == 1U && ps4_ack1(&sub, "ack-3") == 1U);
+  femu_ps_sub_debug_set_retained_bytes(sub.state, FEMU_PS_MAX_RETAINED_BYTES_PER_SUB);
+  ps4_enqueue(&sub, "m4", "x", 100);
+  CHECK(femu_ps_sub_entry_count(sub.state) == 2U);
+  femu_ps_sub_debug_set_retained_bytes(sub.state, FEMU_PS_MAX_RETAINED_BYTES_PER_SUB);
+  {
+    femu_ps_message_t m5 = ps4_message("x");
+    femu_ps_stored_t *stored = femu_ps_stored_new(&m5, ps2_s("m5"), ps4_s(100));
+    CHECK(stored != NULL);
+    PS3_FAILS(femu_ps_sub_enqueue(sub.state, &sub.config, stored, ps4_at(100), &err), FEMU_PS_RESOURCE_EXHAUSTED,
+              "subscription " PS4_SUB_NAME " retains the maximum of 1073741824 message bytes");
+    femu_ps_stored_release(stored);
+  }
+  CHECK(femu_ps_sub_entry_count(sub.state) == 2U);
+  ps4_sub_free(&sub);
+
+  /* A stale outstanding copy past the live count keeps its old deadline; expiring it must not touch the live lease
+     whose deadline was extended. */
+  ps4_sub_init(&sub);
+  ps4_enqueue(&sub, "m1", "x", 100);
+  ps4_enqueue(&sub, "m2", "x", 100);
+  ps4_enqueue(&sub, "m3", "x", 100);
+  ps4_enqueue(&sub, "m4", "x", 100);
+  ps4_pull_expect(&sub, 4U, ps4_at(100), "m1,m2,m3,m4", NULL);
+  CHECK(ps4_ack1(&sub, "ack-1") == 1U && ps4_ack1(&sub, "ack-2") == 1U);
+  femu_ps_sub_debug_set_retained_bytes(sub.state, FEMU_PS_MAX_RETAINED_BYTES_PER_SUB);
+  ps4_enqueue(&sub, "m5", "x", 100);
+  CHECK(femu_ps_sub_entry_count(sub.state) == 3U && femu_ps_sub_outstanding_count(sub.state) == 2U);
+  ps4_modify(&sub, "ack-4", 100U, ps4_at(100));
+  femu_ps_sub_expire_deadlines(sub.state, &sub.config, ps4_at(150));
+  CHECK(femu_ps_sub_outstanding_count(sub.state) == 1U && femu_ps_sub_is_outstanding(sub.state, ps2_s("ack-4")));
+  CHECK(!femu_ps_sub_is_outstanding(sub.state, ps2_s("ack-3")));
+  ps4_pull_expect(&sub, 10U, ps4_at(150), "m3,m5", NULL);
   ps4_sub_free(&sub);
 
   /* The admission sees every candidate of the batch, the last one too, in delivery order. */
