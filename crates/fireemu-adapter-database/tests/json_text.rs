@@ -326,3 +326,223 @@ fn a_namespace_belongs_to_the_project_it_names() {
     assert_eq!(project_of("demo-other"), "demo-other");
     assert_eq!(project_of("-default-rtdb"), "-default-rtdb");
 }
+
+/// Every row of `fixtures/java-double-official-emulator-4.11.2.tsv` (the official emulator on
+/// loopback under JDK 21, 2026-12-11, written by `tools/rtdb-java-double/record.py`): the number
+/// PUT as the body and the number GET answers, read and written through the same path as REST.
+#[test]
+fn doubles_read_back_as_the_official_emulator_writes_them() {
+    let rows = include_str!("fixtures/java-double-official-emulator-4.11.2.tsv");
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for line in rows.lines().filter(|line| !line.starts_with('#')) {
+        let (sent, want) = line.split_once('\t').expect("two columns");
+        let got = get(&stored(sent), Format::Plain, Style::Compact);
+        if got != want {
+            wrong.push(format!("{sent}: want {want}, got {got}"));
+        }
+        checked += 1;
+    }
+    assert!(checked > 12000, "{checked} rows");
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The two ways the shortest digits alone are not Java's: a double one digit would do is
+/// written with the nearest two digits, and of two decimals as near the even one is taken.
+#[test]
+fn java_writes_two_digits_at_least_and_breaks_ties_to_even() {
+    let cases = [
+        (f64::from_bits(1), "4.9E-324"),
+        (-f64::from_bits(1), "-4.9E-324"),
+        (f64::from_bits(2), "9.9E-324"),
+        (f64::from_bits(3), "1.5E-323"),
+        (f64::from_bits(4), "2.0E-323"),
+        (f64::from_bits(5), "2.5E-323"),
+        (f64::from_bits(8), "4.0E-323"),
+        (f64::from_bits(20), "9.9E-323"),
+        (1e-323, "9.9E-324"),
+        (1e23, "1.0E23"),
+        // 1e15 + 0.25 lies halfway between ...0.2 and ...0.3; 1e15 + 0.75 between ...0.7 and ...0.8.
+        (1e15 + 0.25, "1.0000000000000002E15"),
+        (-(1e15 + 0.25), "-1.0000000000000002E15"),
+        (1e15 + 0.75, "1.0000000000000008E15"),
+        (2e-3, "0.002"),
+        (5.0, "5.0"),
+    ];
+    for (value, text) in cases {
+        assert_eq!(java_double(value), text, "{value:e}");
+    }
+}
+
+/// Every row of the PICT table `fixtures/java-double.pict.tsv` (sign, layout, length of the
+/// shortest digits, a tie between two decimals as near, subnormal or not) has at least one
+/// recorded double of that kind in the official emulator's table, which the test above checks.
+#[test]
+fn the_recorded_doubles_cover_every_pict_row() {
+    let digits_of = |text: &str| -> String {
+        let mantissa = text
+            .trim_start_matches('-')
+            .split(['e', 'E'])
+            .next()
+            .unwrap_or("");
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        digits
+            .trim_start_matches('0')
+            .trim_end_matches('0')
+            .to_owned()
+    };
+    let mut kinds = std::collections::HashSet::new();
+    let rows = include_str!("fixtures/java-double-official-emulator-4.11.2.tsv");
+    for line in rows.lines().filter(|line| !line.starts_with('#')) {
+        let (sent, _official) = line.split_once('\t').expect("two columns");
+        let value: f64 = sent.parse().expect("a double");
+        let magnitude = value.abs();
+        let shortest = digits_of(&format!("{magnitude:e}"));
+        let digits = match shortest.len() {
+            1 => "one",
+            17 => "seventeen",
+            _ => "few",
+        };
+        let tie = if shortest_tie(magnitude) {
+            "even_tie"
+        } else {
+            "none"
+        };
+        let layout = if magnitude < 1e-3 {
+            "sci_small"
+        } else if magnitude < 1e7 {
+            "plain"
+        } else {
+            "sci_large"
+        };
+        let sign = if value < 0.0 { "neg" } else { "pos" };
+        let range = if magnitude < f64::MIN_POSITIVE {
+            "subnormal"
+        } else {
+            "normal"
+        };
+        kinds.insert([sign, layout, digits, tie, range].join("\t"));
+    }
+    let table = include_str!("fixtures/java-double.pict.tsv");
+    let missing: Vec<&str> = table
+        .lines()
+        .skip(1)
+        .map(str::trim_end)
+        .filter(|row| !kinds.contains(*row))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no recorded double for:\n{}",
+        missing.join("\n")
+    );
+}
+
+/// Every double one digit reads back to (the double nearest `d`e`n` for each digit and
+/// exponent): Java writes the nearest two-digit decimal, which always reads back, and it is the
+/// single digit and a zero but for eight subnormal doubles (Java's texts, JDK 21).
+#[test]
+fn one_digit_doubles_take_the_nearest_two_digits_java_takes() {
+    let mut seen = std::collections::HashSet::new();
+    let mut other_than_a_zero = Vec::new();
+    for exponent in -325..=308 {
+        for digit in 1..=9 {
+            let value: f64 = format!("{digit}e{exponent}").parse().unwrap();
+            // A digit and an exponent that read back to a double are one digit that does.
+            if value == 0.0 || value.is_infinite() || !seen.insert(value.to_bits()) {
+                continue;
+            }
+            let text = java_double(value);
+            assert_eq!(text.parse::<f64>(), Ok(value), "{text} reads back");
+            // The whole text: plain as Rust's `{:?}` writes the one digit, otherwise the nearest
+            // two digits (`{:.1e}` rounds correctly).
+            let want = if (1e-3..1e7).contains(&value) {
+                format!("{value:?}")
+            } else {
+                format!("{value:.1e}").replace('e', "E")
+            };
+            assert_eq!(text, want, "{digit}e{exponent}");
+            let mantissa = text.split('E').next().unwrap();
+            if !mantissa.ends_with(".0") && !mantissa.starts_with("0.") {
+                other_than_a_zero.push(text);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 5681, "the doubles one digit reads back to");
+    assert_eq!(
+        other_than_a_zero,
+        [
+            "4.9E-324", "9.9E-324", "4.9E-323", "5.9E-323", "6.9E-323", "7.9E-323", "8.9E-323",
+            "9.9E-323"
+        ]
+    );
+}
+
+/// Every line of a table `tools/rtdb-java-double/JavaDoubles.java` writes with a JDK (the bits
+/// of a double and Java's `Double.toString` of it): 3.2 million doubles, too many to check in,
+/// so the table is made when needed (after a `serde_json` update, say) and named by
+/// `JAVA_DOUBLES`. All matched JDK 21 on 2026-12-11.
+#[test]
+#[ignore = "needs a table written by a JDK: see tools/rtdb-java-double/JavaDoubles.java"]
+fn java_double_matches_the_jdk() {
+    let path = std::env::var("JAVA_DOUBLES").expect("JAVA_DOUBLES names the table");
+    let table = std::fs::read_to_string(path).expect("the table reads");
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for line in table.lines() {
+        let (bits, want) = line.split_once('\t').expect("two columns");
+        let value = f64::from_bits(u64::from_str_radix(bits, 16).expect("hex bits"));
+        let got = java_double(value);
+        if got != want {
+            wrong.push(format!("{bits}: want {want}, got {got}"));
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "an empty table");
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(20)].join("\n")
+    );
+}
+
+/// Whether two shortest decimals that read back to `magnitude` are as near it: its exact
+/// expansion (`{:.800e}` prints all of it) has one significant digit more, a 5, and both the
+/// lower and the upper neighbour read back. At a power of two the interval below is half as
+/// wide, so the lower one may be the double below.
+fn shortest_tie(magnitude: f64) -> bool {
+    let shortest = format!("{magnitude:e}");
+    let length = shortest
+        .split('e')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_digit)
+        .count();
+    let exact = format!("{magnitude:.800e}");
+    let (mantissa, exponent) = exact.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("an exponent");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let digits = digits.trim_end_matches('0');
+    if digits.len() != length + 1 || !digits.ends_with('5') {
+        return false;
+    }
+    let lower: u128 = digits[..length].parse().expect("digits");
+    let scale = exponent - i32::try_from(length).expect("a length") + 1;
+    let reads_back = |n: u128| format!("{n}e{scale}").parse::<f64>() == Ok(magnitude);
+    reads_back(lower) && reads_back(lower + 1)
+}
+
+#[test]
+fn a_tie_needs_both_neighbours_to_read_back() {
+    // 2^-24 is exactly 5.9604644775390625e-8, but 5.960464477539062e-8 is the double below.
+    assert!(!shortest_tie(2f64.powi(-24)));
+    assert!(shortest_tie(1e15 + 0.25));
+    assert!(shortest_tie(0.007_814_407_348_632_812));
+    assert!(!shortest_tie(1e15 + 0.125));
+}
