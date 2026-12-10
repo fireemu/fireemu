@@ -24,7 +24,8 @@
   X(test_strict_firestore_4_rules_query_in) \
   X(test_strict_firestore_4_rest_credentials_missing) \
   X(test_strict_firestore_4_rules_list_budget) \
-  X(test_strict_firestore_4_rules_budget_then_true)
+  X(test_strict_firestore_4_rules_budget_then_true) \
+  X(test_strict_firestore_4_rules_query_in_pairwise)
 
 /* --- A text form of index sets, queries and decisions (the corpus's own notation) --- */
 
@@ -3041,4 +3042,69 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_budget_then_true(vo
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/rt/x", "", NULL, NULL, &rb) == 403U);
     sf_close(&c);
   }
+}
+
+/* The pairwise table verification/pict/firestore-rules-query-in.tsv over the `in` proof: candidate list x rule x
+ * caller x profile x companion filter. The expected answer follows the reference's unanimity (a comparison is decided
+ * only when every candidate answers alike), with one recorded difference: `owner is string` over two different strings
+ * is decided by the reference (every candidate is a string) but left unproven here, the refusing side. An empty `in` is
+ * refused before the rules. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in_pairwise(void) {
+  FILE *fp = fopen("verification/pict/firestore-rules-query-in.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    char *col[5];
+    CHECK(sf4_split(line, '\t', col, 5U) == 5U);
+    const char *values = col[0], *rule = col[1], *caller = col[2], *extra = col[4];
+    sf_ctx_t c;
+    sf_open(&c, sf4_is(col[3], "Strict") ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_set_rules(&c.svc,
+                                  femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                                       "/databases/{db}/documents { "
+                                                       "match /EqUid/{d} { allow list: if request.auth != null && "
+                                                       "resource.data.owner == request.auth.uid; } "
+                                                       "match /EqConst/{d} { allow list: if resource.data.owner == 'alice'; } "
+                                                       "match /Either/{d} { allow list: if resource.data.owner == 'alice' || "
+                                                       "resource.data.owner == 'bob'; } "
+                                                       "match /IsString/{d} { allow list: if resource.data.owner is string; } } }"),
+                                  NULL, NULL) == FEMU_CEL_OK);
+    const char *list = sf4_is(values, "One")        ? "{\"stringValue\":\"alice\"}"
+                       : sf4_is(values, "Repeat")   ? "{\"stringValue\":\"alice\"},{\"stringValue\":\"alice\"}"
+                       : sf4_is(values, "Mixed")    ? "{\"stringValue\":\"alice\"},{\"stringValue\":\"bob\"}"
+                       : sf4_is(values, "OtherOne") ? "{\"stringValue\":\"bob\"}"
+                                                    : "";
+    const char *proven = sf4_is(values, "One") || sf4_is(values, "Repeat") ? "alice"
+                         : sf4_is(values, "OtherOne")                      ? "bob"
+                                                                           : NULL;
+    const char *bearer = sf4_is(caller, "Alice") ? sf_user(&c, "alice") : sf4_is(caller, "Bob") ? sf_user(&c, "bob") : NULL;
+    const char *uid = sf4_is(caller, "Alice") ? "alice" : sf4_is(caller, "Bob") ? "bob" : NULL;
+    char in[512], where[1200];
+    (void)sf4_in(in, sizeof(in), "owner", list);
+    if (sf4_is(extra, "None")) {
+      snprintf(where, sizeof(where), "%s", in);
+    } else {
+      snprintf(where, sizeof(where),
+               "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[%s,{\"fieldFilter\":{\"field\":{\"fieldPath\":\"%s\"},"
+               "\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"%s\"}}}]}}",
+               in, sf4_is(extra, "SameEq") ? "owner" : "other", sf4_is(extra, "SameEq") ? "alice" : "z");
+    }
+    bool allowed = false;
+    if (proven != NULL) {
+      if (sf4_is(rule, "EqUid")) allowed = uid != NULL && strcmp(uid, proven) == 0;
+      if (sf4_is(rule, "EqConst")) allowed = strcmp(proven, "alice") == 0;
+      if (sf4_is(rule, "Either") || sf4_is(rule, "IsString")) allowed = true;
+    }
+    uint16_t want = sf4_is(values, "Empty") ? 400U : allowed ? 200U : 403U;
+    uint16_t got = sf4_query(&c, bearer, rule, where);
+    if (got != want) fprintf(stderr, "in row %s %s %s %s %s: %u, want %u\n", values, rule, caller, col[3], extra, got, want);
+    CHECK(got == want);
+    sf_close(&c);
+    rows++;
+  }
+  fclose(fp);
+  CHECK(rows >= 20U);
 }
