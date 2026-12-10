@@ -1691,6 +1691,27 @@ static bool java_alphabetic(uint16_t unit) {
          kFemuRtdbRulesJavaAlphabetic[lo].a <= unit;
 }
 
+/* The last unit of the run of units that are all alphabetic or all not, the run `unit` is in. */
+static uint32_t java_alphabetic_run_end(uint16_t unit) {
+  const size_t count = sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]);
+  size_t lo = 0U, hi = count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    if (kFemuRtdbRulesJavaAlphabetic[mid].b < unit) {
+      lo = mid + 1U;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == count) return 0xFFFFU;
+  if (kFemuRtdbRulesJavaAlphabetic[lo].a > unit) return (uint32_t)kFemuRtdbRulesJavaAlphabetic[lo].a - 1U;
+  uint32_t end = kFemuRtdbRulesJavaAlphabetic[lo].b;
+  while (lo + 1U < count && (uint32_t)kFemuRtdbRulesJavaAlphabetic[lo + 1U].a == end + 1U) {
+    end = kFemuRtdbRulesJavaAlphabetic[++lo].b;
+  }
+  return end;
+}
+
 static uint16_t java_mapped(const femu_rtdb_rules_unit_pair_t *table, size_t count, uint16_t unit) {
   size_t lo = 0U, hi = count;
   while (lo < hi) {
@@ -1731,17 +1752,24 @@ static uint32_t mode_range(reader_t *r, uint16_t lo, uint16_t hi) {
     fail(r->ctx, F_NONTERMINATING);
     return NO_NODE;
   }
+  /* The official emulator walks every unit of the range and closes a part where alphabetic and other units meet,
+   * each part starting at `lo` (as it does). The walk here goes from one such meeting to the next through the
+   * table, so a wide range costs its parts and not its units (2,000 classes of U+00C0 to U+FFFE took 3.5 s). */
   uint32_t result = ast_new(r, A_EMPTY, NO_NODE, NO_NODE);
   bool alphabetic = java_alphabetic(lo);
-  for (uint32_t unit = lo; result != NO_NODE && unit <= hi; unit++) {
-    bool next = java_alphabetic((uint16_t)unit);
-    if (next == alphabetic && unit != hi) continue;
-    uint16_t end = unit == hi ? (uint16_t)unit : (uint16_t)(unit - 1U);
+  uint32_t unit = lo;
+  while (result != NO_NODE) {
+    uint32_t run = java_alphabetic_run_end((uint16_t)unit);
+    uint32_t change = run + 1U;
+    uint16_t end = run >= hi || change == hi ? hi : (uint16_t)run;
+    if (!spend(r->ctx, 1U)) return NO_NODE;
     uint32_t part = alphabetic ? ast_pair(r, A_UNION, ast_range(r, java_lower(lo), java_lower(end)),
                                           ast_range(r, java_upper(lo), java_upper(end)))
                                : ast_range(r, lo, end);
     result = ast_pair(r, A_UNION, result, part);
-    alphabetic = next;
+    if (end == hi) break;
+    alphabetic = !alphabetic;
+    unit = change;
   }
   return result;
 }
