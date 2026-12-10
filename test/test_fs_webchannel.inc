@@ -1,0 +1,1031 @@
+/* The `WebChannel` transport of Firestore's `Listen` and `Write` streams (native/services/femu_fs_webchannel.c).
+   Reference: `crates/fireemu-adapter-grpc/src/webchannel.rs` with its unit tests, `tests/webchannel.rs`,
+   `tests/webchannel_form_decode.rs`, `serve.rs` `channel_call`, and the production recording of
+   `conformance/src/firestore-probe/webchannel-request-bytes.mjs` (R10 `writes/limits/webchannel-request-bytes/<size>`).
+   test/test_main.c includes this file; each suite is listed in FEMU_TEST_SUITES_FS_WEBCHANNEL and in
+   test/suites/49w-fs-webchannel.suite. */
+
+#include "femu_fs_webchannel.h"
+
+#define FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
+  X(test_fs_webchannel_form_decode) \
+  X(test_fs_webchannel_framing) \
+  X(test_fs_webchannel_handshake) \
+  X(test_fs_webchannel_unknown_session) \
+  X(test_fs_webchannel_terminate) \
+  X(test_fs_webchannel_isolation) \
+  X(test_fs_webchannel_forward_and_maps) \
+  X(test_fs_webchannel_backchannel) \
+  X(test_fs_webchannel_session_limits) \
+  X(test_fs_webchannel_idle_purge) \
+  X(test_fs_webchannel_terminal_delivery) \
+  X(test_fs_webchannel_pict_rows) \
+  X(test_fs_webchannel_server_body_limits)
+
+/* --- Fixtures --- */
+
+/* A deterministic entropy source: `0x10, 0x11, ...` with the draw number in the last two bytes, so no two draws
+ * repeat; or a failing one. */
+typedef struct {
+  uint16_t draw;
+  bool fail;
+} fswc_random_t;
+
+static bool fswc_random(void *ctx, uint8_t *out, size_t len) {
+  fswc_random_t *r = (fswc_random_t *)ctx;
+  if (r->fail) return false;
+  for (size_t i = 0U; i < len; i++) out[i] = (uint8_t)(0x10U + i);
+  if (len >= 2U) {
+    out[len - 2U] = (uint8_t)(r->draw >> 8);
+    out[len - 1U] = (uint8_t)r->draw;
+  }
+  r->draw++;
+  return true;
+}
+
+/* What the hub answered on held back channels. */
+typedef struct {
+  size_t count;
+  void *conn[16];
+  uint16_t status[16];
+  char body[16][1024];
+  bool keep_alive[16];
+} fswc_sent_t;
+
+static void fswc_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origin, bool keep_alive,
+                      const femu_wc_reply_t *reply) {
+  (void)conn_gen;
+  (void)origin;
+  fswc_sent_t *s = (fswc_sent_t *)ctx;
+  CHECK(s->count < 16U);
+  size_t i = s->count++;
+  s->conn[i] = conn;
+  s->status[i] = reply->status;
+  s->keep_alive[i] = keep_alive;
+  size_t n = reply->body.len < sizeof(s->body[i]) - 1U ? reply->body.len : sizeof(s->body[i]) - 1U;
+  if (n > 0U) memcpy(s->body[i], reply->body.ptr, n);
+  s->body[i][n] = '\0';
+}
+
+/* A stream that records each delivered map and answers `["echo",<map>]`, or fails on a map holding `"fail"`. */
+typedef struct {
+  size_t count;
+  char maps[32][128];
+  size_t closed;
+} fswc_stream_t;
+
+static bool fswc_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t json, uint64_t now_ms,
+                         uint32_t *code, const char **message) {
+  fswc_stream_t *st = (fswc_stream_t *)ctx;
+  if (st->count < 32U) {
+    size_t n = json.len < 127U ? json.len : 127U;
+    memcpy(st->maps[st->count], json.ptr, n);
+    st->maps[st->count][n] = '\0';
+  }
+  st->count++;
+  if (json.len >= 6U && memmem(json.ptr, json.len, "\"fail\"", 6U) != NULL) {
+    *code = FEMU_GRPC_INVALID_ARGUMENT;
+    *message = "refused by the test stream";
+    return false;
+  }
+  char payload[192];
+  int n = snprintf(payload, sizeof(payload), "[\"echo\",%.*s]", (int)json.len, (const char *)json.ptr);
+  CHECK(n > 0 && (size_t)n < sizeof(payload));
+  (void)femu_wc_session_push(hub, s, femu_slice_from_bytes((const uint8_t *)payload, (size_t)n), now_ms);
+  return true;
+}
+
+static void fswc_closed(void *ctx, femu_wc_session_t *s) {
+  (void)s;
+  ((fswc_stream_t *)ctx)->closed++;
+}
+
+typedef struct {
+  femu_wc_hub_t *hub;
+  fswc_random_t random;
+  fswc_sent_t sent;
+  fswc_stream_t stream;
+  femu_wc_stream_ops_t ops;
+  femu_arena_t arena;
+  femu_wc_reply_t reply;
+  uint64_t now;
+} fswc_t;
+
+static void fswc_open(fswc_t *t, bool strict, bool with_stream) {
+  memset(t, 0, sizeof(*t));
+  t->ops.deliver = fswc_deliver;
+  t->ops.closed = fswc_closed;
+  t->ops.ctx = &t->stream;
+  t->hub = femu_wc_hub_create(strict, fswc_send, &t->sent, fswc_random, &t->random, with_stream ? &t->ops : NULL);
+  CHECK(t->hub != NULL);
+  CHECK(femu_arena_init(&t->arena, 4096U));
+  t->now = 1000U;
+}
+
+static void fswc_close(fswc_t *t) {
+  femu_wc_hub_destroy(t->hub);
+  femu_arena_destroy(&t->arena);
+}
+
+/* Sends one request; the reply is in `t->reply` (and its body NUL-terminated in `t->arena`). */
+static void fswc_req(fswc_t *t, femu_wc_kind_t kind, const char *method, const char *query, const char *body,
+                     const char *origin, void *conn) {
+  femu_wc_request_t r;
+  memset(&r, 0, sizeof(r));
+  r.kind = kind;
+  r.method = femu_slice_from_cstr(method);
+  r.query = femu_slice_from_cstr(query);
+  r.body = femu_slice_from_cstr(body != NULL ? body : "");
+  r.origin = femu_slice_from_cstr(origin != NULL ? origin : "");
+  femu_wc_handle(t->hub, &r, t->now, conn, 7U, true, &t->arena, &t->reply);
+}
+
+static bool fswc_body_is(const fswc_t *t, const char *expected) {
+  return femu_slice_eq(t->reply.body, femu_slice_from_cstr(expected));
+}
+
+static bool fswc_body_has(const fswc_t *t, const char *needle) {
+  return t->reply.body.len > 0U && memmem(t->reply.body.ptr, t->reply.body.len, needle, strlen(needle)) != NULL;
+}
+
+#define FSWC_DB "database=projects%2Fdemo-wc%2Fdatabases%2F(default)&VER=8"
+
+/* Opens a session of `kind` and copies its SID into `sid` (33 bytes). */
+static void fswc_handshake(fswc_t *t, femu_wc_kind_t kind, const char *body, const char *origin, char *sid) {
+  fswc_req(t, kind, "POST", FSWC_DB "&RID=1&CVER=22", body, origin, NULL);
+  CHECK(t->reply.action == FEMU_WC_REPLY_FULL && t->reply.status == 200U);
+  CHECK(t->reply.session_id.len > 0U && t->reply.session_id.len < 33U);
+  memcpy(sid, t->reply.session_id.ptr, t->reply.session_id.len);
+  sid[t->reply.session_id.len] = '\0';
+}
+
+static void fswc_forward(fswc_t *t, femu_wc_kind_t kind, const char *sid, const char *aid, const char *body,
+                         const char *origin) {
+  char q[512];
+  snprintf(q, sizeof(q), "%s" "&RID=2&SID=%s%s%s", FSWC_DB, sid, aid != NULL ? "&AID=" : "", aid != NULL ? aid : "");
+  fswc_req(t, kind, "POST", q, body, origin, NULL);
+}
+
+static void fswc_back(fswc_t *t, femu_wc_kind_t kind, const char *sid, const char *rest, void *conn) {
+  char q[512];
+  snprintf(q, sizeof(q), "%s" "&RID=rpc&SID=%s&TYPE=xmlhttp%s", FSWC_DB, sid, rest);
+  fswc_req(t, kind, "GET", q, NULL, NULL, conn);
+}
+
+/* --- The codec (`webchannel_form_decode.rs`, `webchannel.rs` 1515-1555) --- */
+
+static bool fswc_get_is(const char *form, const char *key, const char *expected) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 256U));
+  femu_slice_t v;
+  bool found = femu_wc_form_get(femu_slice_from_cstr(form), key, &a, &v);
+  bool ok = expected == NULL ? !found : (found && femu_slice_eq(v, femu_slice_from_cstr(expected)));
+  femu_arena_destroy(&a);
+  return ok;
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_form_decode(void) {
+  /* a_signed_escape_stays_literal_in_a_webchannel_form */
+  CHECK(fswc_get_is("v=%+f", "v", "% f"));
+  CHECK(fswc_get_is("v=%+0A", "v", "% 0A"));
+  CHECK(fswc_get_is("v=%zz", "v", "%zz"));
+  CHECK(fswc_get_is("v=%", "v", "%"));
+  CHECK(fswc_get_is("v=%4", "v", "%4"));
+  CHECK(fswc_get_is("v=%FF", "v", "\xEF\xBF\xBD"));
+  CHECK(fswc_get_is("v=a%2Bb+c", "v", "a+b c"));
+  /* a_channel_query_with_a_signed_escape_keeps_it_literal */
+  static const char kQuery[] = "VER=8&database=projects%2Fdemo-app&token=ab%+fcd&k%+1=v";
+  CHECK(fswc_get_is(kQuery, "VER", "8"));
+  CHECK(fswc_get_is(kQuery, "database", "projects/demo-app"));
+  CHECK(fswc_get_is(kQuery, "token", "ab% fcd"));
+  CHECK(fswc_get_is(kQuery, "k% 1", "v"));
+  /* parse_form: empty pairs skipped, a pair without `=` has the empty value, the last duplicate wins, keys decoded. */
+  CHECK(fswc_get_is("&&a=1&&", "a", "1"));
+  CHECK(fswc_get_is("flag", "flag", ""));
+  CHECK(fswc_get_is("a=1&a=2", "a", "2"));
+  CHECK(fswc_get_is("a=1&%61=3", "a", "3"));
+  CHECK(fswc_get_is("a=1&b=2", "c", NULL));
+  CHECK(fswc_get_is("", "a", NULL));
+  CHECK(fswc_get_is("a=x=y", "a", "x=y"));
+  CHECK(fswc_get_is("=v", "", "v"));
+  /* NUL and control characters are data, never terminators. */
+  {
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 64U));
+    femu_slice_t v;
+    CHECK(femu_wc_form_get(femu_slice_from_cstr("a=%00b%0A"), "a", &a, &v));
+    CHECK(v.len == 3U && v.ptr[0] == 0U && v.ptr[1] == 'b' && v.ptr[2] == '\n');
+    static const uint8_t kRawNul[] = {'a', '=', 0U, 'x', '&', 'b', '=', '1'};
+    CHECK(femu_wc_form_get(femu_slice_from_bytes(kRawNul, sizeof(kRawNul)), "a", &a, &v));
+    CHECK(v.len == 2U && v.ptr[0] == 0U && v.ptr[1] == 'x');
+    CHECK(femu_wc_form_get(femu_slice_from_bytes(kRawNul, sizeof(kRawNul)), "b", &a, &v) && v.len == 1U);
+    femu_arena_destroy(&a);
+  }
+  /* The exact channel paths only. */
+  bool listen = false;
+  CHECK(femu_wc_channel_path(femu_slice_from_cstr("/google.firestore.v1.Firestore/Listen/channel"), &listen) && listen);
+  CHECK(femu_wc_channel_path(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write/channel"), &listen) && !listen);
+  CHECK(!femu_wc_channel_path(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write/channel/"), &listen));
+  CHECK(!femu_wc_channel_path(femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit/channel"), &listen));
+  CHECK(!femu_wc_channel_path(femu_slice_from_cstr("/google.firestore.v1.Firestore/Listen/channe"), &listen));
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_framing(void) {
+  /* utf8_counting_matches_utf16_for_each_scalar_width */
+  CHECK(femu_wc_utf16_units((const uint8_t *)"abc", 3U) == 3U);
+  CHECK(femu_wc_utf16_units((const uint8_t *)"\xC3\xA9", 2U) == 1U);
+  CHECK(femu_wc_utf16_units((const uint8_t *)"\xE3\x81\x82", 3U) == 1U);
+  CHECK(femu_wc_utf16_units((const uint8_t *)"\xF0\x9F\x98\x80", 4U) == 2U);
+  CHECK(femu_wc_utf16_units((const uint8_t *)"a\xF0\x9F\x98\x80\xC3\xA9", 7U) == 4U);
+  CHECK(femu_wc_utf16_units(NULL, 0U) == 0U);
+  CHECK(femu_wc_decimal_digits(0U) == 1U && femu_wc_decimal_digits(9U) == 1U && femu_wc_decimal_digits(10U) == 2U);
+  CHECK(femu_wc_decimal_digits(99U) == 2U && femu_wc_decimal_digits(100U) == 3U);
+  CHECK(femu_wc_decimal_digits(UINT64_MAX) == 20U);
+  uint64_t v = 0U;
+  CHECK(femu_wc_parse_u64(femu_slice_from_cstr("0"), &v) && v == 0U);
+  CHECK(femu_wc_parse_u64(femu_slice_from_cstr("+5"), &v) && v == 5U);
+  CHECK(femu_wc_parse_u64(femu_slice_from_cstr("007"), &v) && v == 7U);
+  CHECK(femu_wc_parse_u64(femu_slice_from_cstr("18446744073709551615"), &v) && v == UINT64_MAX);
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr("18446744073709551616"), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr(""), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr("+"), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr("-1"), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr(" 1"), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr("1a"), &v));
+  CHECK(!femu_wc_parse_u64(femu_slice_from_cstr("++1"), &v));
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 64U));
+  femu_slice_t f;
+  CHECK(femu_wc_frame(femu_slice_from_cstr("[0,1,0]"), &a, &f) && femu_slice_eq(f, femu_slice_from_cstr("7\n[0,1,0]")));
+  CHECK(femu_wc_frame(femu_slice_from_cstr("\"\xF0\x9F\x98\x80\""), &a, &f) &&
+        femu_slice_eq(f, femu_slice_from_cstr("4\n\"\xF0\x9F\x98\x80\"")));
+  CHECK(femu_wc_frame(femu_slice_from_cstr(""), &a, &f) && femu_slice_eq(f, femu_slice_from_cstr("0\n")));
+  femu_arena_destroy(&a);
+  CHECK(strlen(femu_wc_strict_unknown_session_body) == 400U);
+  CHECK(strncmp(femu_wc_strict_unknown_session_body, "<!DOCTYPE html>", 15U) == 0);
+  CHECK(strcmp(femu_wc_emulator_unknown_session_body, "Error: Unknown SID") == 0);
+}
+
+/* --- The handshake (`webchannel.rs` 1948-2061, `tests/webchannel.rs` 2459) --- */
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_handshake(void) {
+  static const char kOpen[] = "count=1&ofs=0&req0___data__=%7B%22database%22%3A%22projects%2Fdemo-wc%22%7D";
+  for (int strict = 0; strict < 2; strict++) {
+    for (int kind = 0; kind < 2; kind++) {
+      fswc_t t;
+      fswc_open(&t, strict != 0, true);
+      fswc_req(&t, (femu_wc_kind_t)kind, "POST", FSWC_DB "&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid", kOpen, NULL,
+               NULL);
+      CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 200U);
+      CHECK(strcmp(t.reply.content_type, "text/plain; charset=utf-8") == 0);
+      /* strict Listen: 22 base64url characters of 128 bits; otherwise 32 hexadecimal digits. */
+      bool b64 = strict != 0 && kind == FEMU_WC_LISTEN;
+      char expected_sid[40];
+      if (b64) {
+        uint8_t raw[16];
+        for (size_t i = 0U; i < 14U; i++) raw[i] = (uint8_t)(0x10U + i);
+        raw[14] = 0U;
+        raw[15] = 0U;
+        femu_slice_t enc;
+        CHECK(femu_base64url_encode(femu_slice_from_bytes(raw, 16U), &t.arena, &enc) == FEMU_CRYPTO_OK);
+        CHECK(enc.len == 22U);
+        memcpy(expected_sid, enc.ptr, 22U);
+        expected_sid[22] = '\0';
+      } else {
+        strcpy(expected_sid, "101112131415161718191a1b1c1d0000");
+      }
+      CHECK(femu_slice_eq(t.reply.session_id, femu_slice_from_cstr(expected_sid)));
+      char frame[128], inner[96];
+      snprintf(inner, sizeof(inner), "[[0,[\"c\",\"%s\",\"\",8,%d,30000]]]", expected_sid, b64 ? 15 : 12);
+      snprintf(frame, sizeof(frame), "%zu\n%s", strlen(inner), inner);
+      CHECK(fswc_body_is(&t, frame));
+      /* The first message rides along with the handshake. */
+      CHECK(t.stream.count == 1U && strcmp(t.stream.maps[0], "{\"database\":\"projects/demo-wc\"}") == 0);
+      CHECK(femu_wc_session_count(t.hub) == 1U);
+      fswc_close(&t);
+      CHECK(t.stream.closed == 1U);
+    }
+  }
+  /* a_failed_entropy_draw_refuses_the_session_instead_of_weakening_it */
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    t.random.fail = true;
+    fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", kOpen, NULL, NULL);
+    CHECK(t.reply.status == 500U && t.reply.session_id.len == 0U);
+    CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.count == 0U);
+    fswc_close(&t);
+  }
+  /* A malformed first map: the session is removed and the error chunk answered (HTTP 400, JSON). */
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", "count=1&ofs=0&req0___data__=not-json", NULL, NULL);
+    CHECK(t.reply.status == 400U && strcmp(t.reply.content_type, "application/json; charset=utf-8") == 0);
+    CHECK(fswc_body_has(&t, "\"status\":\"INVALID_ARGUMENT\"") && fswc_body_has(&t, "invalid message JSON"));
+    CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 1U);
+    fswc_close(&t);
+  }
+  /* Without a stream implementation the stream ends at its first map with UNIMPLEMENTED, delivered as array 1; the
+   * session itself opened. */
+  {
+    fswc_t t;
+    fswc_open(&t, true, false);
+    char sid[40];
+    fswc_handshake(&t, FEMU_WC_WRITE, kOpen, NULL, sid);
+    fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=1", (void *)&t);
+    CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 200U);
+    CHECK(fswc_body_has(&t, "[[1,[{\"error\":{\"code\":501,") && fswc_body_has(&t, "\"status\":\"UNIMPLEMENTED\""));
+    fswc_close(&t);
+  }
+  /* An over-long `Origin` or `Authorization` cannot be bound to a session. */
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    char origin[300];
+    memset(origin, 'a', sizeof(origin));
+    memcpy(origin, "http://localhost:", 17U);
+    origin[299] = '\0';
+    fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", kOpen, origin, NULL);
+    CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 0U);
+    fswc_close(&t);
+  }
+}
+
+/* --- Unknown sessions and terminate (`tests/webchannel.rs` 2281, 2432) --- */
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_unknown_session(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    fswc_t t;
+    fswc_open(&t, strict != 0, true);
+    static const char *const kSids[] = {"missing-fireemu-byte-probe", "%00", "a%0Ab", ""};
+    for (size_t i = 0U; i < 4U; i++) {
+      char q[512];
+      snprintf(q, sizeof(q), "%s" "&RID=1&SID=%s&AID=0", FSWC_DB, kSids[i]);
+      fswc_req(&t, FEMU_WC_WRITE, "POST", q, "count=0", NULL, NULL);
+      if (kSids[i][0] == '\0') {
+        /* An empty SID is no SID: a handshake. */
+        CHECK(t.reply.status == 200U);
+        continue;
+      }
+      CHECK(t.reply.status == 400U);
+      if (strict != 0) {
+        CHECK(fswc_body_is(&t, femu_wc_strict_unknown_session_body));
+        CHECK(strcmp(t.reply.content_type, "text/html; charset=UTF-8") == 0);
+      } else {
+        CHECK(fswc_body_is(&t, "Error: Unknown SID"));
+        CHECK(strcmp(t.reply.content_type, "text/plain; charset=utf-8") == 0);
+      }
+      /* A back channel for it is answered the same way. */
+      snprintf(q, sizeof(q), "%s" "&RID=rpc&SID=%s&AID=0&TYPE=xmlhttp", FSWC_DB, kSids[i]);
+      fswc_req(&t, FEMU_WC_WRITE, "GET", q, NULL, NULL, (void *)&t);
+      CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 400U);
+    }
+    /* `SID=null` is no SID either. */
+    fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1&SID=null", "count=0", NULL, NULL);
+    CHECK(t.reply.status == 200U && t.reply.session_id.len > 0U);
+    /* A GET without a session and a method the channel does not take. */
+    fswc_req(&t, FEMU_WC_WRITE, "GET", FSWC_DB "&RID=rpc", NULL, NULL, NULL);
+    CHECK(t.reply.status == 400U && fswc_body_is(&t, "unsupported channel request"));
+    fswc_req(&t, FEMU_WC_WRITE, "PUT", FSWC_DB "&SID=x", NULL, NULL, NULL);
+    CHECK(t.reply.status == 400U && fswc_body_is(&t, "unsupported channel request"));
+    fswc_close(&t);
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_terminate(void) {
+  for (int strict = 0; strict < 2; strict++) {
+    fswc_t t;
+    fswc_open(&t, strict != 0, true);
+    /* terminating_an_unknown_session_follows_the_profile */
+    fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=2&SID=missing-fireemu-terminate-probe&TYPE=terminate", "", NULL,
+             NULL);
+    if (strict != 0) {
+      CHECK(t.reply.status == 400U && fswc_body_is(&t, femu_wc_strict_unknown_session_body));
+    } else {
+      CHECK(t.reply.status == 200U && fswc_body_is(&t, ""));
+    }
+    /* A terminate without a SID is answered 200 empty in both profiles. */
+    fswc_req(&t, FEMU_WC_WRITE, "GET", FSWC_DB "&TYPE=terminate", NULL, NULL, NULL);
+    CHECK(t.reply.status == 200U && fswc_body_is(&t, ""));
+    /* A live session: GET (the image request of an unloading page) ends it; the stream is closed once. */
+    char sid[40];
+    fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+    char q[512];
+    snprintf(q, sizeof(q), "%s" "&RID=4&SID=%s&AID=0&gsessionid=%s&TYPE=terminate", FSWC_DB, sid, sid);
+    fswc_req(&t, FEMU_WC_WRITE, "GET", q, NULL, NULL, NULL);
+    CHECK(t.reply.status == 200U && fswc_body_is(&t, ""));
+    CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 1U);
+    /* The ended session is unknown afterwards: writing to it is refused. */
+    fswc_forward(&t, FEMU_WC_WRITE, sid, "0", "count=1&ofs=1&req0___data__=%7B%7D", NULL);
+    CHECK(t.reply.status == 400U && t.stream.count == 0U);
+    fswc_req(&t, FEMU_WC_WRITE, "POST", q, "", NULL, NULL);
+    CHECK(t.reply.status == (strict != 0 ? 400U : 200U));
+    fswc_close(&t);
+    CHECK(t.stream.closed == 1U);
+  }
+}
+
+/* A session answers only the stream kind and `Origin` that opened it (`webchannel.rs` 1686-1689): a SID presented on
+ * the other channel or from another page reads and writes nothing, and the owner keeps the session. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_isolation(void) {
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char sid[40];
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=1&ofs=0&req0___data__=%7B%22a%22%3A1%7D", "http://localhost:5000", sid);
+  CHECK(t.stream.count == 1U);
+  /* The other kind. */
+  fswc_forward(&t, FEMU_WC_LISTEN, sid, "0", "count=1&ofs=1&req0___data__=%7B%22b%22%3A2%7D", "http://localhost:5000");
+  CHECK(t.reply.status == 400U && fswc_body_is(&t, femu_wc_strict_unknown_session_body));
+  fswc_back(&t, FEMU_WC_LISTEN, sid, "&AID=0&CI=1", (void *)&t);
+  CHECK(t.reply.status == 400U);
+  /* Another origin, and no origin. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "0", "count=1&ofs=1&req0___data__=%7B%22b%22%3A2%7D", "http://localhost:5001");
+  CHECK(t.reply.status == 400U);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "0", "count=1&ofs=1&req0___data__=%7B%22b%22%3A2%7D", NULL);
+  CHECK(t.reply.status == 400U);
+  /* A terminate from elsewhere does not end it. */
+  char q[512];
+  snprintf(q, sizeof(q), "%s" "&SID=%s&TYPE=terminate", FSWC_DB, sid);
+  fswc_req(&t, FEMU_WC_LISTEN, "POST", q, "", "http://localhost:5000", NULL);
+  CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 1U);
+  fswc_req(&t, FEMU_WC_WRITE, "POST", q, "", "http://127.0.0.1:5000", NULL);
+  CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == 1U);
+  CHECK(t.stream.count == 1U);
+  /* A SID that differs in one character, or is a prefix, is another session. */
+  char near[40];
+  strcpy(near, sid);
+  near[0] = near[0] == 'a' ? 'b' : 'a';
+  fswc_forward(&t, FEMU_WC_WRITE, near, "0", "count=0", "http://localhost:5000");
+  CHECK(t.reply.status == 400U);
+  near[0] = sid[0];
+  near[strlen(near) - 1U] = '\0';
+  fswc_forward(&t, FEMU_WC_WRITE, near, "0", "count=0", "http://localhost:5000");
+  CHECK(t.reply.status == 400U);
+  /* The owner still reaches it. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "0", "count=1&ofs=1&req0___data__=%7B%22b%22%3A2%7D", "http://localhost:5000");
+  CHECK(t.reply.status == 200U && t.stream.count == 2U);
+  fswc_close(&t);
+}
+
+/* --- The forward channel (`webchannel.rs` 2063-2090, 2410-2552; `tests/webchannel.rs` 1213, 2323) --- */
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_forward_and_maps(void) {
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char sid[40];
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=1&ofs=0&req0___data__=%5B0%5D", NULL, sid);
+  CHECK(t.stream.count == 1U);
+  /* The answer: no back channel, the last array id (the echo of map 0), 0. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 200U && fswc_body_is(&t, "7\n[0,1,0]"));
+  /* A retried map is ignored; maps arrive in map-id order whatever order the requests carry them in. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=0&req0___data__=%5B0%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 1U);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=2&ofs=2&req0___data__=%5B2%5D&req1___data__=%5B3%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 1U);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=1&req0___data__=%5B1%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 4U);
+  CHECK(strcmp(t.stream.maps[1], "[1]") == 0 && strcmp(t.stream.maps[2], "[2]") == 0 &&
+        strcmp(t.stream.maps[3], "[3]") == 0);
+  CHECK(fswc_body_is(&t, "7\n[0,4,0]"));
+  /* A map the count does not cover, a missing index and a non-canonical index are not maps. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL,
+               "count=2&ofs=4&req0___data__=%5B4%5D&req2___data__=%5B6%5D&req01___data__=%5B5%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 5U);
+  /* count: over 1000 is refused, exactly 1000 is not; a count that is not a number is 0. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1001&ofs=5", NULL);
+  CHECK(t.reply.status == 400U && fswc_body_has(&t, "too many maps in one request"));
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1000&ofs=5", NULL);
+  CHECK(t.reply.status == 200U);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=x&ofs=5&req0___data__=%5B5%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 5U);
+  /* A map id 1000 ahead of the next expected one is buffered; 1001 ahead is refused. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=1006&req0___data__=%5B1006%5D", NULL);
+  CHECK(t.reply.status == 400U && fswc_body_has(&t, "forward channel map id too far ahead"));
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=1005&req0___data__=%5B1005%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 5U);
+  /* a_malformed_forward_map_remains_an_http_transport_error: nothing after it is delivered. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=2&ofs=5&req0___data__=not-json&req1___data__=%5B6%5D", NULL);
+  CHECK(t.reply.status == 400U && fswc_body_has(&t, "invalid message JSON") && t.stream.count == 5U);
+  /* Control characters inside a JSON string are malformed JSON, refused the same way. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=5&req0___data__=%22a%00b%22", NULL);
+  CHECK(t.reply.status == 400U && t.stream.count == 5U);
+  fswc_close(&t);
+}
+
+/* The out-of-order bound at its edge, with a fresh session for each case. */
+static void fswc_map_bound_case(size_t limit, const char *first, int expected_status, size_t expected_delivered) {
+  fswc_t t;
+  char sid[40];
+  fswc_open(&t, true, true);
+  femu_wc_hub_set_map_byte_limit(t.hub, limit);
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, first, NULL);
+  CHECK(t.reply.status == (uint16_t)expected_status && t.stream.count == expected_delivered);
+  fswc_close(&t);
+}
+
+/* --- The back channel (`webchannel.rs` 2092-2170, 2307-2405) --- */
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
+  /* out_of_order_forward_maps_are_bounded_per_session (`admit_buffered_maps`): `[11]` and `[2]` behind gap 0 are 7
+   * bytes, which a bound of 7 keeps and a bound of 6 refuses; the request that fills the gap is not refused for the
+   * bytes it releases. */
+  fswc_map_bound_case(7U, "count=2&ofs=1&req0___data__=%5B11%5D&req1___data__=%5B2%5D", 200, 0U);
+  fswc_map_bound_case(6U, "count=2&ofs=1&req0___data__=%5B11%5D&req1___data__=%5B2%5D", 400, 0U);
+  /* Filling the gap drains everything: nothing stays buffered, so the bound is not in the way. */
+  fswc_map_bound_case(1U, "count=3&ofs=0&req0___data__=%5B0%5D&req1___data__=%5B11%5D&req2___data__=%5B2%5D", 200, 3U);
+
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char sid[40];
+  int conn_a = 0, conn_b = 0;
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=2&ofs=0&req0___data__=%5B0%5D&req1___data__=%22%C3%A9%F0%9F%98%80%22", NULL,
+                 sid);
+  CHECK(t.stream.count == 2U);
+  /* Arrays pending: answered now, both in one chunk counted in UTF-16 units. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=0", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 200U);
+  {
+    const char *inner = "[[1,[\"echo\",[0]]],[2,[\"echo\",\"\xC3\xA9\xF0\x9F\x98\x80\"]]]";
+    char frame[128];
+    snprintf(frame, sizeof(frame), "%zu\n%s", femu_wc_utf16_units((const uint8_t *)inner, strlen(inner)), inner);
+    CHECK(fswc_body_is(&t, frame));
+  }
+  /* Replay: a back channel that acknowledged only 1 gets 2 again, with the same id. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && fswc_body_has(&t, "\n[[2,"));
+  /* The acknowledgement may name only committed arrays. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=0", NULL);
+  CHECK(t.reply.status == 400U && fswc_body_has(&t, "AID acknowledges an array that was not committed"));
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "2", "count=0", NULL);
+  CHECK(t.reply.status == 200U && fswc_body_is(&t, "7\n[0,2,0]"));
+  /* Nothing pending: the request is held; the forward answer says a back channel is attached. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=2&CI=1&TO=5000", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD && t.sent.count == 0U);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "2", "count=0", NULL);
+  CHECK(fswc_body_is(&t, "7\n[1,2,0]"));
+  /* A new array completes the held response at once. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "2", "count=1&ofs=2&req0___data__=%5B2%5D", NULL);
+  CHECK(t.sent.count == 1U && t.sent.conn[0] == &conn_a && t.sent.status[0] == 200U && t.sent.keep_alive[0]);
+  CHECK(strstr(t.sent.body[0], "[[3,[\"echo\",[2]]]]") != NULL);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=0", NULL);
+  CHECK(fswc_body_is(&t, "7\n[0,3,0]"));
+  /* A long poll without data ends with a noop after `TO` (bounded to 1..60 s), not before. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1&TO=5000", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+  t.now += 4999U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 1U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 2U && strcmp(t.sent.body[1], "14\n[[3,[\"noop\"]]]") == 0);
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1&TO=1", &conn_a);
+  t.now += 999U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 2U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 3U);
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1&TO=999999", &conn_a);
+  t.now += 59999U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 3U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 4U);
+  /* A streaming back channel (no `CI=1`) waits for the keep-alive. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3", &conn_a);
+  t.now += FEMU_WC_KEEPALIVE_MS - 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 4U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(t.sent.count == 5U && strcmp(t.sent.body[4], "14\n[[3,[\"noop\"]]]") == 0);
+  /* A newer back channel supersedes the held one: the old response ends empty and can commit nothing. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_a);
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_b);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+  CHECK(t.sent.count == 6U && t.sent.conn[5] == &conn_a && t.sent.status[5] == 200U && t.sent.body[5][0] == '\0');
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=1&ofs=3&req0___data__=%5B3%5D", NULL);
+  CHECK(t.sent.count == 7U && t.sent.conn[6] == &conn_b && strstr(t.sent.body[6], "[[4,") != NULL);
+  /* A closed connection releases its hold: the next array waits for the next back channel. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=4&CI=1", &conn_b);
+  femu_wc_conn_closed(t.hub, &conn_b);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "4", "count=1&ofs=4&req0___data__=%5B4%5D", NULL);
+  CHECK(t.sent.count == 7U && fswc_body_is(&t, "7\n[0,5,0]"));
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=4&CI=1", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && fswc_body_has(&t, "[[5,"));
+  /* Terminating the session answers a held back channel (empty) and forgets it. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=5&CI=1", &conn_b);
+  char q[512];
+  snprintf(q, sizeof(q), "%s" "&SID=%s&TYPE=terminate", FSWC_DB, sid);
+  fswc_req(&t, FEMU_WC_WRITE, "POST", q, "", NULL, NULL);
+  CHECK(t.sent.count == 8U && t.sent.conn[7] == &conn_b && t.sent.body[7][0] == '\0');
+  CHECK(femu_wc_session_count(t.hub) == 0U);
+  fswc_close(&t);
+  /* Destroying the hub with a held back channel answers nothing and leaks nothing. */
+  fswc_open(&t, false, true);
+  fswc_handshake(&t, FEMU_WC_LISTEN, "count=0", NULL, sid);
+  fswc_back(&t, FEMU_WC_LISTEN, sid, "&AID=0&CI=1", &conn_a);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+  fswc_close(&t);
+  CHECK(t.sent.count == 0U);
+}
+
+/* `MAX_SESSIONS`: the 256th session opens, the 257th is refused with 503 and no session is kept for it. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_session_limits(void) {
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char sid[40];
+  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+    fswc_handshake(&t, (femu_wc_kind_t)(i % 2U), "count=0", NULL, sid);
+  }
+  CHECK(femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS);
+  fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", "count=1&ofs=0&req0___data__=%7B%7D", NULL, NULL);
+  CHECK(t.reply.status == 503U && fswc_body_is(&t, "too many channel sessions") && t.reply.session_id.len == 0U);
+  CHECK(femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS && t.stream.count == 0U);
+  /* Ending one frees its place (the last one opened, a Write session: 255 is odd). */
+  char q[512];
+  snprintf(q, sizeof(q), "%s" "&SID=%s&TYPE=terminate", FSWC_DB, sid);
+  fswc_req(&t, FEMU_WC_WRITE, "POST", q, "", NULL, NULL);
+  CHECK(t.reply.status == 200U && femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS - 1U);
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+  fswc_close(&t);
+  CHECK(t.stream.closed == FEMU_WC_MAX_SESSIONS + 1U);
+}
+
+/* `purge_idle`: a session without requests and without a back channel for 120 s is closed; a held back channel keeps
+ * it; every request keeps it. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_idle_purge(void) {
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char idle[40], held[40];
+  int conn = 0;
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, idle);
+  fswc_handshake(&t, FEMU_WC_LISTEN, "count=0", NULL, held);
+  fswc_back(&t, FEMU_WC_LISTEN, held, "&AID=0", &conn);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+  t.now += FEMU_WC_SESSION_IDLE_TTL_MS - 1U;
+  fswc_forward(&t, FEMU_WC_WRITE, idle, NULL, "count=0", NULL); /* touches it */
+  CHECK(t.reply.status == 200U);
+  t.now += FEMU_WC_SESSION_IDLE_TTL_MS - 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(femu_wc_session_count(t.hub) == 2U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(femu_wc_session_count(t.hub) == 1U && t.stream.closed == 1U);
+  fswc_forward(&t, FEMU_WC_WRITE, idle, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 400U);
+  /* The held one (answered by its keep-alives meanwhile) stays while it is attached. */
+  CHECK(t.sent.count >= 1U);
+  fswc_forward(&t, FEMU_WC_LISTEN, held, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 200U);
+  /* Once nothing holds it, it goes too. */
+  femu_wc_conn_closed(t.hub, &conn);
+  t.now += FEMU_WC_SESSION_IDLE_TTL_MS;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 2U);
+  fswc_close(&t);
+}
+
+/* A stream that ended keeps its last array for delivery: acknowledging it ends the session; unacknowledged, it is
+ * dropped after `TERMINAL_DELIVERY_TTL` whatever the requests meanwhile (`webchannel.rs` 1353-1383, 1425-1466). */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_terminal_delivery(void) {
+  fswc_t t;
+  fswc_open(&t, true, true);
+  char sid[40];
+  int conn = 0;
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=2&ofs=0&req0___data__=%5B0%5D&req1___data__=%22fail%22", NULL, sid);
+  CHECK(t.stream.count == 2U);
+  /* Later maps are not delivered to an ended stream; the forward channel still answers. */
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=2&req0___data__=%5B2%5D", NULL);
+  CHECK(t.reply.status == 200U && t.stream.count == 2U && fswc_body_is(&t, "7\n[0,2,0]"));
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=1", &conn);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL);
+  CHECK(fswc_body_has(&t, "[2,[{\"error\":{\"code\":400,\"message\":\"refused by the test stream\","
+                          "\"status\":\"INVALID_ARGUMENT\"}}]]"));
+  /* Acknowledging the terminal array ends the session. */
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=2&CI=1", &conn);
+  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && fswc_body_is(&t, "14\n[[2,[\"noop\"]]]"));
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 400U && t.stream.closed == 1U);
+  CHECK(femu_wc_session_count(t.hub) == 0U);
+  /* Unacknowledged: requests do not keep it past the deadline. */
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=1&ofs=0&req0___data__=%22fail%22", NULL, sid);
+  t.now += FEMU_WC_TERMINAL_DELIVERY_TTL_MS - 1U;
+  fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 200U);
+  t.now += 1U;
+  femu_wc_tick(t.hub, t.now);
+  CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 2U);
+  fswc_close(&t);
+}
+
+/* --- The PICT table (verification/pict/fs_webchannel.tsv): each request against a session it owns, one it does
+ * not (unknown, the other kind, another origin) or one that ended. A request never reaches nor ends a session it
+ * does not own, in either profile. --- */
+
+#define FSWC_ORIGIN "http://localhost:5173"
+#define FSWC_OTHER_ORIGIN "http://127.0.0.1:5173"
+
+typedef struct {
+  bool strict;
+  femu_wc_kind_t kind;
+  char request[16];
+  char session[16];
+  char body[16];
+} fswc_row_t;
+
+/* `count=1&ofs=0&req0___data__=%7B%7D`, padded to `size` bytes when `size` is larger. */
+static char *fswc_row_body(const char *shape, size_t limit) {
+  static const char k_small[] = "count=1&ofs=0&req0___data__=%7B%7D";
+  size_t size = strcmp(shape, "exact_limit") == 0 ? limit : (strcmp(shape, "small") == 0 ? sizeof(k_small) - 1U : 0U);
+  char *b = malloc(size + 1U);
+  CHECK(b != NULL);
+  if (size > 0U) {
+    memcpy(b, k_small, sizeof(k_small) - 1U);
+    if (size > sizeof(k_small) - 1U) {
+      memcpy(b + sizeof(k_small) - 1U, "&pad=", 5U);
+      memset(b + sizeof(k_small) - 1U + 5U, 'a', size - (sizeof(k_small) - 1U + 5U));
+    }
+  }
+  b[size] = '\0';
+  return b;
+}
+
+static void fswc_run_row(const fswc_row_t *row) {
+  fswc_t t;
+  fswc_open(&t, row->strict, true);
+  bool none = strcmp(row->session, "none") == 0;
+  bool live = strcmp(row->session, "live") == 0;
+  femu_wc_kind_t owner_kind = row->kind;
+  if (strcmp(row->session, "other_kind") == 0) owner_kind = row->kind == FEMU_WC_LISTEN ? FEMU_WC_WRITE : FEMU_WC_LISTEN;
+  char sid[40] = "";
+  if (!none) {
+    fswc_handshake(&t, owner_kind, "count=0", FSWC_ORIGIN, sid);
+    if (strcmp(row->session, "ended") == 0) {
+      char q[512];
+      snprintf(q, sizeof(q), "%s" "&SID=%s&TYPE=terminate", FSWC_DB, sid);
+      fswc_req(&t, owner_kind, "POST", q, "", FSWC_ORIGIN, NULL);
+      CHECK(t.reply.status == 200U && femu_wc_session_count(t.hub) == 0U);
+    }
+    if (strcmp(row->session, "unknown") == 0) snprintf(sid, sizeof(sid), "%s", "ffffffffffffffffffffffffffffffff");
+  }
+  const char *origin = strcmp(row->session, "other_origin") == 0 ? FSWC_OTHER_ORIGIN : FSWC_ORIGIN;
+  char *body = fswc_row_body(row->body, femu_wc_max_form_bytes(t.hub));
+  size_t sessions = femu_wc_session_count(t.hub);
+  size_t delivered = t.stream.count;
+  size_t closed = t.stream.closed;
+  char q[512];
+  if (none) {
+    snprintf(q, sizeof(q), "%s" "&RID=2", FSWC_DB);
+  } else {
+    snprintf(q, sizeof(q), "%s" "&RID=2&SID=%s", FSWC_DB, sid);
+  }
+  bool foreign = !none && !live;
+  if (strcmp(row->request, "handshake") == 0) {
+    fswc_req(&t, row->kind, "POST", q, body, origin, NULL);
+    CHECK(t.reply.status == 200U && t.reply.session_id.len > 0U);
+    CHECK(femu_wc_session_count(t.hub) == sessions + 1U && t.stream.count == delivered + (body[0] != '\0' ? 1U : 0U));
+  } else if (strcmp(row->request, "forward") == 0) {
+    fswc_req(&t, row->kind, "POST", q, body, origin, NULL);
+    if (live) {
+      CHECK(t.reply.status == 200U && t.stream.count == delivered + (body[0] != '\0' ? 1U : 0U));
+    } else {
+      CHECK(t.reply.status == 400U && t.stream.count == delivered);
+    }
+    CHECK(femu_wc_session_count(t.hub) == sessions);
+  } else if (strcmp(row->request, "backchannel") == 0) {
+    char bq[600];
+    snprintf(bq, sizeof(bq), "%s&TYPE=xmlhttp&CI=1", q);
+    fswc_req(&t, row->kind, "GET", bq, NULL, origin, &t);
+    if (live) {
+      CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+    } else {
+      CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 400U);
+    }
+    CHECK(femu_wc_session_count(t.hub) == sessions);
+  } else if (strcmp(row->request, "terminate") == 0) {
+    char tq[600];
+    snprintf(tq, sizeof(tq), "%s&TYPE=terminate", q);
+    fswc_req(&t, row->kind, "POST", tq, body, origin, NULL);
+    if (foreign && row->strict) {
+      CHECK(t.reply.status == 400U && fswc_body_is(&t, femu_wc_strict_unknown_session_body));
+    } else {
+      CHECK(t.reply.status == 200U && fswc_body_is(&t, ""));
+    }
+    CHECK(femu_wc_session_count(t.hub) == sessions - (live ? 1U : 0U));
+    CHECK(t.stream.closed == closed + (live ? 1U : 0U));
+  } else {
+    CHECK(strcmp(row->request, "oversized") == 0);
+    femu_wc_oversized(t.hub, row->kind, femu_slice_from_cstr(q), femu_slice_from_cstr(origin), &t.arena, &t.reply);
+    if (row->strict) {
+      CHECK(t.reply.status == 400U && fswc_body_is(&t, femu_wc_strict_unknown_session_body));
+      CHECK(femu_wc_session_count(t.hub) == sessions - (live ? 1U : 0U));
+    } else {
+      CHECK(t.reply.status == 413U && t.reply.body.len == 0U);
+      CHECK(femu_wc_session_count(t.hub) == sessions);
+    }
+  }
+  /* A refusal of a foreign SID has the profile's unknown-session answer. */
+  if (foreign && strcmp(row->request, "forward") == 0) {
+    CHECK(fswc_body_is(&t, row->strict ? femu_wc_strict_unknown_session_body : femu_wc_emulator_unknown_session_body));
+  }
+  free(body);
+  fswc_close(&t);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_pict_rows(void) {
+  FILE *f = fopen("verification/pict/fs_webchannel.tsv", "r");
+  CHECK(f != NULL);
+  char line[256];
+  bool header = true;
+  size_t rows = 0U, seeds = 0U;
+  while (fgets(line, sizeof(line), f) != NULL) {
+    if (header) {
+      CHECK(strcmp(line, "Profile\tKind\tRequest\tSession\tBody\n") == 0);
+      header = false;
+      continue;
+    }
+    char profile[16], kind[16];
+    fswc_row_t row;
+    memset(&row, 0, sizeof(row));
+    CHECK(sscanf(line, "%15[^\t]\t%15[^\t]\t%15[^\t]\t%15[^\t]\t%15[^\t\n]", profile, kind, row.request, row.session,
+                 row.body) == 5);
+    row.strict = strcmp(profile, "strict") == 0;
+    row.kind = strcmp(kind, "listen") == 0 ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
+    /* The seed rows (verification/pict/fs_webchannel.seed.tsv) are in the table. */
+    if (row.strict && strcmp(row.request, "oversized") == 0 && strcmp(row.session, "live") == 0) seeds++;
+    if (!row.strict && strcmp(row.request, "forward") == 0 && strcmp(row.session, "other_origin") == 0) seeds++;
+    fswc_run_row(&row);
+    rows++;
+  }
+  fclose(f);
+  CHECK(rows == 30U && seeds >= 2U);
+}
+
+/* --- Over the data port: the body bound (`serve.rs` `channel_call`, `Hub::oversized_form`) and the R10 recording
+ * (`writes/limits/webchannel-request-bytes/<size>`: strict accepts 12,582,912 bytes and refuses 16,777,216 with its HTML
+ * 400, after which the session is gone; the emulator profile accepts 16 MiB and answers one more byte 413). --- */
+
+/* Sends `head` and then `body_len` bytes of `count=0&pad=aaa...` on a fresh connection, and reads the answer. */
+#ifdef MSG_NOSIGNAL
+#define FSWC_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define FSWC_SEND_FLAGS 0
+#endif
+
+static size_t fswc_live_post(femu_server_t *srv, const char *path_query, size_t body_len, char *resp, size_t cap) {
+  int fd = m7_connect_loopback(srv->bound_firestore_port);
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  CHECK(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one)) == 0);
+#endif
+  char head[512];
+  int hn = snprintf(head, sizeof(head),
+                    "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                    "Content-Length: %zu\r\n\r\n",
+                    path_query, body_len);
+  CHECK(hn > 0 && (size_t)hn < sizeof(head));
+  m7_send_all(srv, fd, head, (size_t)hn);
+  static char chunk[65536];
+  memset(chunk, 'a', sizeof(chunk));
+  size_t sent = 0U;
+  size_t got = 0U;
+  resp[0] = '\0';
+  for (int spin = 0; spin < 200000 && (sent < body_len || got == 0U); spin++) {
+    (void)femu_server_step(srv, 0);
+    if (sent < body_len) {
+      const char *src = chunk;
+      size_t n = body_len - sent < sizeof(chunk) ? body_len - sent : sizeof(chunk);
+      static const char kPrefix[] = "count=0&pad=";
+      if (sent == 0U && body_len >= sizeof(kPrefix) - 1U) {
+        memcpy(chunk, kPrefix, sizeof(kPrefix) - 1U);
+      }
+      ssize_t w = send(fd, src, n, FSWC_SEND_FLAGS);
+      if (sent == 0U) memset(chunk, 'a', sizeof(kPrefix) - 1U);
+      if (w > 0) sent += (size_t)w;
+      if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) sent = body_len; /* the peer closed */
+    }
+    ssize_t r = read(fd, resp + got, cap - 1U - got);
+    if (r > 0) {
+      got += (size_t)r;
+      resp[got] = '\0';
+    }
+  }
+  /* The rest of the answer. */
+  for (int spin = 0; spin < 200; spin++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, resp + got, cap - 1U - got);
+    if (r > 0) {
+      got += (size_t)r;
+      resp[got] = '\0';
+    } else if (r == 0) {
+      break;
+    }
+    const char *end = strstr(resp, "\r\n\r\n");
+    const char *cl = strcasestr(resp, "Content-Length: ");
+    if (end != NULL && cl != NULL && cl < end && got >= (size_t)(end + 4 - resp) + strtoul(cl + 16, NULL, 10)) break;
+  }
+  close(fd);
+  (void)femu_server_step(srv, 0);
+  return got;
+}
+
+static unsigned fswc_live_status(const char *resp) {
+  unsigned status = 0U;
+  return sscanf(resp, "HTTP/1.1 %u", &status) == 1 ? status : 0U;
+}
+
+static const char *fswc_live_body(const char *resp) {
+  const char *end = strstr(resp, "\r\n\r\n");
+  return end != NULL ? end + 4 : "";
+}
+
+#define FSWC_PATH "/google.firestore.v1.Firestore/Write/channel?database=projects%2Fdemo-wc%2Fdatabases%2F(default)&VER=8"
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_server_body_limits(void) {
+  static char resp[65536];
+  for (int strict = 1; strict >= 0; strict--) {
+    femu_profile_t profile;
+    femu_profile_init(&profile);
+    if (strict != 0) femu_profile_set(&profile, FEMU_PROFILE_STRICT);
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-wc";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+    cfg.profile = &profile;
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+
+    /* The handshake of the recording: the Write stream's first message names the database only. */
+    static const char kOpen[] =
+        "count=1&ofs=0&req0___data__=%7B%22database%22%3A%22projects%2Fdemo-wc%2Fdatabases%2F%28default%29%22%7D";
+    int fd = m7_connect_loopback(srv.bound_firestore_port);
+    char req[1024];
+    int n = snprintf(req, sizeof(req),
+                     "POST %s&RID=1&CVER=22&X-HTTP-Session-Id=gsessionid HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %zu\r\n\r\n%s",
+                     FSWC_PATH, sizeof(kOpen) - 1U, kOpen);
+    size_t rl = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, (uint8_t *)resp,
+                                  sizeof(resp));
+    close(fd);
+    CHECK(rl > 0U && fswc_live_status(resp) == 200U);
+    const char *hdr = strcasestr(resp, "X-HTTP-Session-Id: ");
+    CHECK(hdr != NULL);
+    char sid[40];
+    size_t sl = 0U;
+    while (sl < 39U && hdr[19 + sl] != '\r') {
+      sid[sl] = hdr[19 + sl];
+      sl++;
+    }
+    sid[sl] = '\0';
+    CHECK(sl == 32U && strstr(fswc_live_body(resp), "[[0,[\"c\",\"") != NULL);
+    CHECK(strcasestr(resp, "Access-Control-Expose-Headers: ") != NULL);
+
+    char pq[512];
+    size_t limit = strict != 0 ? FEMU_WC_MAX_FORM_BYTES_STRICT : FEMU_WC_MAX_FORM_BYTES_EMULATOR;
+    /* control (13 bytes), then the body at the bound: forward acknowledgements. */
+    snprintf(pq, sizeof(pq), "%s" "&RID=2&SID=%s&AID=0&gsessionid=%s", FSWC_PATH, sid, sid);
+    fswc_live_post(&srv, pq, 13U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == 200U && strstr(fswc_live_body(resp), "\n[0,") != NULL);
+    snprintf(pq, sizeof(pq), "%s" "&RID=3&SID=%s&AID=0&gsessionid=%s", FSWC_PATH, sid, sid);
+    fswc_live_post(&srv, pq, 11534337U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == 200U && strstr(fswc_live_body(resp), "\n[0,") != NULL);
+    fswc_live_post(&srv, pq, limit, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == 200U);
+    /* One byte over: strict answers the unknown-session page and ends the session; emulator 413, kept. */
+    fswc_live_post(&srv, pq, limit + 1U, resp, sizeof(resp));
+    if (strict != 0) {
+      CHECK(fswc_live_status(resp) == 400U);
+      CHECK(strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
+    } else {
+      CHECK(fswc_live_status(resp) == 413U && strcmp(fswc_live_body(resp), "") == 0);
+    }
+    /* A body far over the bound is read and discarded, then answered (production answered 33,554,433 bytes). */
+    fswc_live_post(&srv, pq, 33554433U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == (strict != 0 ? 400U : 413U));
+    /* terminate */
+    snprintf(pq, sizeof(pq), "%s" "&RID=4&SID=%s&AID=0&gsessionid=%s&TYPE=terminate", FSWC_PATH, sid, sid);
+    fswc_live_post(&srv, pq, 0U, resp, sizeof(resp));
+    if (strict != 0) {
+      CHECK(fswc_live_status(resp) == 400U && strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
+    } else {
+      CHECK(fswc_live_status(resp) == 200U && strcmp(fswc_live_body(resp), "") == 0);
+    }
+    /* The unknown-session probe of the partial recording, at 10,485,760 and 10,485,761 bytes. */
+    fswc_live_post(&srv,
+                   "/google.firestore.v1.Firestore/Write/channel?database=projects%2Fdemo-wc%2Fdatabases%2F(default)"
+                   "&VER=8&RID=1&SID=missing-fireemu-byte-probe&AID=0",
+                   10485761U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == 400U);
+    if (strict != 0) CHECK(strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
+    /* A REST route keeps its own bound: the channel's does not widen it. */
+    fswc_live_post(&srv, "/v1/projects/demo-wc/databases/(default)/documents:commit", 11534337U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == 400U && strstr(resp, "Request payload size exceeds the limit") != NULL);
+    femu_server_destroy(&srv);
+  }
+}

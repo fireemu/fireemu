@@ -25278,6 +25278,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_s7D.inc"
 #include "test_auth_body_scope.inc"
 #include "test_ui_1.inc"
+#include "test_fs_webchannel.inc"
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
@@ -25430,6 +25431,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   FEMU_TEST_SUITES_STRICT_FIRESTORE_4(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
+  FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \

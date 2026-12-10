@@ -52,6 +52,8 @@ SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
 SERVICES_SRCS += native/services/femu_fs_index.c
 SERVICES_SRCS += native/services/femu_fs_admin_grpc.c
+SERVICES_SRCS += native/services/femu_fs_webchannel.c
+SERVICES_SRCS += native/services/femu_fs_webchannel_server.c
 SERVICES_SRCS += native/services/femu_storage_versions.c
 SERVICES_SRCS += native/services/femu_storage_xml.c
 SERVICES_SRCS += native/services/femu_storage_production.c
@@ -203,6 +205,7 @@ FUZZ_TARGETS += rtdb_json
 FUZZ_TARGETS += rtdb_rest
 FUZZ_TARGETS += ui_path
 FUZZ_TARGETS += rtdb_rules
+FUZZ_TARGETS += fs_webchannel
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

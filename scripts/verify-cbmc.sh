@@ -213,5 +213,13 @@ for fn in proof_fs_charge_saturation proof_fs_charge_entry_bytes proof_fs_charge
   harness verification/cbmc/verify_fs_index_charge.c "$fn" 0 "" "--unwind 2"
 done
 
+# Firestore's WebChannel codec (native/services/femu_fs_webchannel.c): UTF-16 units, decimal width, the u64 parse
+# (exact under 20 digits, the u64::MAX boundary at 20) and a frame's layout.
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_utf16_units 0 "" "--object-bits 12 --unwind 8"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_decimal_digits 0 "" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "" "--object-bits 12 --unwind 8"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

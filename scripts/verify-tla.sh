@@ -102,6 +102,12 @@ schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 # 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。
 schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
+# FirestoreのWebChannelのセッション（native/services/femu_fs_webchannel.c）。古いmap・終了後の書き込み・置き換えられた後方チャネル・未commitのAIDを受け入れると破れる。
+schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannel stale_map InOrderDelivery
+schedule_tlc_violation FsWebChannel write_after_terminate NoDeliveryAfterTerminate
+schedule_tlc_violation FsWebChannel stale_backchannel OnlyOwnerCommits
+schedule_tlc_violation FsWebChannel ack_uncommitted AckWithinCommitted
 
 # Storageのバージョン管理（native/services/femu_storage_versions.c）。約173万状態。
 schedule_tlc StorageVersioning "$TLC_WORKERS_HEAVY"

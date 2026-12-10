@@ -301,6 +301,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
     femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   }
   if (c->product_port != 0U) femu_product_port_on_conn_close(srv, c);
+  femu_fs_webchannel_conn_closed(srv, c);
   if (c->fd >= 0) {
     if (c->in_event_loop) {
       femu_event_loop_del(&srv->loop, c->fd);
@@ -323,7 +324,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
 
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
-  bool paused = (c->paused_fn_proxy || c->paused_await_idle);
+  bool paused = (c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel);
   bool want_write = (c->wpos < c->wlen);
   bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
   uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
@@ -1638,6 +1639,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     send_cors_preflight(srv, c, req, true);
     return;
   }
+
+  if (femu_fs_webchannel_serve(srv, c, req)) return; /* femu_fs_webchannel_server.c */
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
@@ -3450,7 +3453,7 @@ static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
 
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
-         !c->paused_tx_lock && c->rlen > 0U) {
+         !c->paused_tx_lock && !c->paused_webchannel && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
@@ -3463,6 +3466,10 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
      * body arrives, so a caller cannot make this port buffer a ruleset the size of an object. */
     bool is_st_set_rules = c->is_storage_port && is_storage_set_rules_head(c->rbuf, c->rlen);
     if (is_st_set_rules) max_body = FEMU_CONTROL_MAX_BODY_BYTES;
+    /* A WebChannel form body has its own bound (`femu_fs_webchannel_server.c`). */
+    bool is_wc_head = !c->is_control && !c->is_functions_port && !c->is_storage_port &&
+                      femu_fs_webchannel_is_head(c->rbuf, c->rlen);
+    if (is_wc_head) max_body = femu_fs_webchannel_max_body(srv);
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
     /* Only the Storage port takes chunked bodies: the Admin SDK streams its uploads that way. */
@@ -3506,6 +3513,10 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       send_http1_json(srv, c, 403U, "Forbidden",
                       "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Host refused as a defence against DNS rebinding\"}}",
                       false);
+      break;
+    }
+    if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head) {
+      femu_fs_webchannel_oversized(srv, c, &req);
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
@@ -3572,7 +3583,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       memmove(c->rbuf, c->rbuf + consumed, rem);
     }
     c->rlen = rem;
-    if (c->paused_fn_proxy || c->paused_await_idle) {
+    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
       break;
     }
@@ -3588,8 +3599,8 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
   femu_server_sync_conn_events(srv, c);
-  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !c->close_after_write &&
-      c->rlen > 0U) {
+  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !c->paused_webchannel &&
+      !c->close_after_write && c->rlen > 0U) {
     drain_http1_buffer(srv, c);
   }
   if (c->active && (c->wpos < c->wlen || c->close_after_write || c->peer_eof)) {
@@ -3612,7 +3623,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
   for (size_t chunks = 0U;
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
-       !((c->paused_fn_proxy || c->paused_await_idle) && c->rlen > 0U);
+       !((c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel) && c->rlen > 0U);
        chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
@@ -3625,6 +3636,15 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       c->peer_eof = true;
       break;
     }
+    if (c->wc_discard_remaining > 0U) {
+      /* The rest of an over-bound WebChannel body: read and dropped, then refused (the answer closes the connection,
+       * so nothing after the body is read). */
+      uint64_t take = (uint64_t)r < c->wc_discard_remaining ? (uint64_t)r : c->wc_discard_remaining;
+      c->wc_discard_remaining -= take;
+      if (c->wc_discard_remaining == 0U) femu_fs_webchannel_discarded(srv, c);
+      if (!c->active) return;
+      continue;
+    }
     bool is_st_head = !c->is_control && !c->is_functions_port &&
                       (c->rlen > 0U ? is_storage_http1_head(c->rbuf, c->rlen)
                                     : is_storage_http1_head(tmp, (size_t)r));
@@ -3635,6 +3655,10 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
                    ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
                    : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
                       FEMU_HTTP1_MAX_HEADER_BYTES + 1024U));
+    if (!c->is_control && !c->is_functions_port && !c->is_storage_port &&
+        (c->rlen > 0U ? femu_fs_webchannel_is_head(c->rbuf, c->rlen) : femu_fs_webchannel_is_head(tmp, (size_t)r))) {
+      max_buf = femu_fs_webchannel_max_body(srv) + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
+    }
     append_res_t ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
     if (ar != APPEND_OK && c->paused_tx_lock) {
       /* A held request cannot be answered out of turn: a client that floods it is dropped. */
@@ -3675,7 +3699,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
-    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock) {
+    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || c->paused_webchannel) {
       break;
     }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {
@@ -3703,6 +3727,15 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     if (c->wpos < c->wlen) {
       conn_flush_writes(srv, c);
     }
+    return;
+  }
+  if (c->paused_webchannel) {
+    /* A held back channel whose client went away: closing releases it. */
+    if (c->peer_eof) {
+      conn_close(srv, c);
+      return;
+    }
+    femu_server_sync_conn_events(srv, c);
     return;
   }
 
@@ -4110,6 +4143,7 @@ void femu_server_destroy(femu_server_t *srv) {
   free(srv->conns);
   srv->conns = NULL;
   srv->max_conns = 0U;
+  femu_fs_webchannel_destroy(srv);
   femu_sessions_destroy(srv->sessions);
   srv->sessions = NULL;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
@@ -4336,6 +4370,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   }
   retry_tx_lock_waiters(srv);
   femu_product_port_tick(srv);
+  femu_fs_webchannel_tick(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);

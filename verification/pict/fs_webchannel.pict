@@ -1,0 +1,14 @@
+# FirestoreのWebChannel（native/services/femu_fs_webchannel.c）の要求の組み合わせ。参照はwebchannel.rsの`Hub::handle`と`serve.rs`の本文上限。
+# Sessionは要求が指すSIDの持ち主: none（SIDなし）、live（同じ種類・同じoriginの生きたセッション）、unknown（存在しないSID）、other_kind（WriteとListenの取り違え）、other_origin（別のoriginで開いたセッション）、ended（終了済み）。
+# test_fs_webchannel_pict_rowsが全行を流す。他人のSIDでは読めず書けず終了もできないこと（他のセッションが残ること）を、各要求で確かめる。
+Profile: strict, emulator
+Kind: listen, write
+Request: handshake, forward, backchannel, terminate, oversized
+Session: none, live, unknown, other_kind, other_origin, ended
+Body: empty, small, exact_limit, over_limit
+
+IF [Request] = "handshake" THEN [Session] = "none";
+IF [Request] IN {"forward", "backchannel", "oversized"} THEN [Session] <> "none";
+IF [Request] = "oversized" THEN [Body] = "over_limit";
+IF [Body] = "over_limit" THEN [Request] = "oversized";
+IF [Request] IN {"backchannel", "terminate"} THEN [Body] = "empty";
