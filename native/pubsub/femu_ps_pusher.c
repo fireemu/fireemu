@@ -23,11 +23,11 @@
 #define SEND_FLAGS MSG_DONTWAIT
 #endif
 
-/* The push backoff of one subscription incarnation (`PushBackoff`). */
+/* The push backoff of one subscription generation (`PushBackoff`). */
 typedef struct {
   uint8_t *name;
   size_t name_len;
-  const void *incarnation; /* the subscription's delivery state: a recreated subscription has another */
+  uint64_t generation; /* `femu_ps_sub_ref_t.generation`: a re-created subscription has another */
   uint32_t failures;
   int64_t resume_at; /* logical nanoseconds */
 } backoff_t;
@@ -37,7 +37,8 @@ typedef struct {
   femu_ps_pusher_t *owner;
   uint8_t *name;
   size_t name_len;
-  const void *incarnation;
+  uint64_t generation; /* the subscription generation the batch was pulled from (never its address, which a
+                        * subscription created later may get again) */
   femu_ps_pull_result_t batch;
   size_t next; /* the message being delivered */
   int fd;      /* -1 between requests */
@@ -132,10 +133,10 @@ bool femu_ps_pusher_backoff(const femu_ps_pusher_t *pusher, femu_slice_t subscri
   return true;
 }
 
-/* `record_push_failure`: one more consecutive failure of this incarnation. */
+/* `record_push_failure`: one more consecutive failure of this generation. */
 static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t now) {
   backoff_t *b = backoff_find(pusher, worker_name(w));
-  if (b != NULL && b->incarnation != w->incarnation) {
+  if (b != NULL && b->generation != w->generation) {
     backoff_remove(pusher, b);
     b = NULL;
   }
@@ -154,7 +155,7 @@ static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t no
     memset(b, 0, sizeof(*b));
     b->name = name;
     b->name_len = w->name_len;
-    b->incarnation = w->incarnation;
+    b->generation = w->generation;
   }
   if (b->failures < UINT32_MAX) b->failures++;
   int64_t wait = femu_ps_push_backoff_nanos(b->failures);
@@ -163,13 +164,13 @@ static void backoff_fail(femu_ps_pusher_t *pusher, const worker_t *w, int64_t no
 
 /* --- One request --- */
 
-/* Whether `w` still owns its subscription (`is_current_push_generation`): the incarnation it pulled from was not
- * deleted. An update keeps the incarnation, so a request in flight may still acknowledge or nack; only the next
+/* Whether `w` still owns its subscription (`is_current_push_generation`): the generation it pulled from was not
+ * deleted. An update keeps the generation, so a request in flight may still acknowledge or nack; only the next
  * message reads the updated configuration. `config` receives it. */
 static bool still_current(const worker_t *w, femu_ps_subscription_config_t *config) {
   femu_ps_sub_ref_t ref;
   if (!femu_ps_registry_sub_ref(w->owner->svc->reg, worker_name(w), &ref)) return false;
-  if ((const void *)ref.state != w->incarnation) return false;
+  if (ref.generation != w->generation) return false;
   *config = *ref.config;
   return true;
 }
@@ -327,7 +328,7 @@ static bool worker_run(worker_t *w, femu_ps_reading_t at, uint64_t now_ms) {
       return true;
     }
     femu_ps_subscription_config_t config;
-    /* `wait_until_push_invalidated`: a request in flight for a deleted incarnation (or a subscription that stopped
+    /* `wait_until_push_invalidated`: a request in flight for a deleted generation (or a subscription that stopped
      * pushing) is dropped at once. */
     step_t step = w->fd < 0 ? start_request(w, now_ms) : still_current(w, &config) ? STEP_WAIT : STEP_GONE;
     if (step == STEP_WAIT) step = advance_request(w, now_ms);
@@ -361,11 +362,11 @@ static bool has_worker(const femu_ps_pusher_t *pusher, femu_slice_t name) {
   return false;
 }
 
-/* Whether a backoff of this incarnation is still in force at `now` (one of an older incarnation is dropped). */
-static bool held_back(femu_ps_pusher_t *pusher, femu_slice_t name, const void *incarnation, int64_t now) {
+/* Whether a backoff of this generation is still in force at `now` (one of an older generation is dropped). */
+static bool held_back(femu_ps_pusher_t *pusher, femu_slice_t name, uint64_t generation, int64_t now) {
   backoff_t *b = backoff_find(pusher, name);
   if (b == NULL) return false;
-  if (b->incarnation != incarnation) {
+  if (b->generation != generation) {
     backoff_remove(pusher, b);
     return false;
   }
@@ -373,7 +374,7 @@ static bool held_back(femu_ps_pusher_t *pusher, femu_slice_t name, const void *i
 }
 
 /* Pulls a batch for `name` and starts its worker; false when there was nothing to deliver. */
-static bool start_worker(femu_ps_pusher_t *pusher, femu_slice_t name, const void *incarnation, femu_ps_reading_t at) {
+static bool start_worker(femu_ps_pusher_t *pusher, femu_slice_t name, uint64_t generation, femu_ps_reading_t at) {
   worker_t *w = (worker_t *)calloc(1U, sizeof(worker_t));
   if (w == NULL) return false;
   w->owner = pusher;
@@ -382,7 +383,7 @@ static bool start_worker(femu_ps_pusher_t *pusher, femu_slice_t name, const void
   femu_ps_pull_result_init(&w->batch);
   w->name = (uint8_t *)malloc(name.len);
   w->name_len = name.len;
-  w->incarnation = incarnation;
+  w->generation = generation;
   if (w->name != NULL) memcpy(w->name, name.ptr, name.len);
   if (pusher->worker_count == pusher->worker_cap) {
     size_t cap = pusher->worker_cap == 0U ? 8U : pusher->worker_cap * 2U;
@@ -430,10 +431,9 @@ void femu_ps_pusher_tick(femu_ps_pusher_t *pusher, femu_ps_reading_t at, uint64_
       continue;
     }
     femu_slice_t name = ref.config->name;
-    const void *incarnation = (const void *)ref.state;
-    if (has_worker(pusher, name) || held_back(pusher, name, incarnation, at.logical)) continue;
+    if (has_worker(pusher, name) || held_back(pusher, name, ref.generation, at.logical)) continue;
     /* Pulling changes no subscription, so the index still walks the same set. */
-    if (start_worker(pusher, name, incarnation, at)) {
+    if (start_worker(pusher, name, ref.generation, at)) {
       worker_t *w = pusher->workers[pusher->worker_count - 1U];
       if (worker_run(w, at, now_ms)) {
         worker_free(w);

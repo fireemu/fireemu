@@ -45,7 +45,9 @@
   X(test_ps_7_push_bounds)        \
   X(test_ps_7_stream_encode_bound) \
   X(test_ps_7_push_port)          \
-  X(test_ps_7_push_workers)
+  X(test_ps_7_push_workers)       \
+  X(test_ps_7_push_recreate)      \
+  X(test_ps_7_stream_recreate)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
 #define PS7_CLOCK_SECONDS 1767323045LL
@@ -2851,6 +2853,177 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
     femu_server_destroy(&srv);
     femu_product_port_set_clock(NULL);
   }
+}
+
+/* The delivery state of `name`, as an address (0 when there is no such subscription). */
+static uintptr_t ps7_sub_state_address(femu_server_t *srv, const char *name) {
+  femu_ps_sub_ref_t ref;
+  if (!femu_ps_registry_sub_ref(femu_ps_port_service(srv)->reg, femu_slice_from_cstr(name), &ref)) return 0U;
+  return (uintptr_t)(const void *)ref.state;
+}
+
+/* A subscription deleted and created again (under its own name or another) while a worker holds a batch of the old
+ * one, with the allocator handing the new subscription the old one's delivery state address (ABA): the old worker
+ * owns nothing any more (`is_current_push_generation` compares a generation that only grows), so its request is
+ * dropped, the rest of its batch never reaches the new subscription's endpoint, and it acknowledges nothing there. */
+static FEMU_TEST_NOINLINE void test_ps_7_push_recreate(void) {
+  for (int variant = 0; variant < 2; variant++) {
+    g_ps7_now = 5000U;
+    femu_product_port_set_clock(ps7_clock);
+    femu_ps_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.seed = PS7_SEED;
+    femu_server_t srv;
+    ps7_port_start(&srv, &settings);
+    femu_ps_pusher_t *pusher = femu_ps_port_pusher(&srv);
+    femu_ps_registry_t *reg = femu_ps_port_service(&srv)->reg;
+    uint16_t port_a = 0U, port_b = 0U;
+    int lfd_a = femu_tcp_listen_loopback(0U, &port_a);
+    int lfd_b = femu_tcp_listen_loopback(0U, &port_b);
+    CHECK(lfd_a >= 0 && lfd_b >= 0);
+    int fd = ps7_connect(&srv);
+    char body[256];
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", NULL, "{}");
+    snprintf(body, sizeof(body),
+             "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/a\"}}",
+             (unsigned)port_a);
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/push-sub", NULL, body);
+    /* One batch of two: "old-1" goes out first, "old-2" waits behind it in the worker. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", NULL,
+             "{\"messages\":[{\"data\":\"b2xkLTE=\"},{\"data\":\"b2xkLTI=\"}]}");
+    static char req[16384];
+    size_t req_len = 0U;
+    int conn = ps7_push_accept(&srv, lfd_a, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0 && strstr(req, "\"data\":\"b2xkLTE=\"") != NULL);
+    CHECK(femu_ps_pusher_active(pusher) == 1U);
+
+    /* Between two turns of the reactor: delete, then create again with the endpoint B; the new delivery state sits
+     * where the old one did (the test hook makes the allocator hand the freed block back). */
+    static const char *const kNames[2] = {"projects/demo-app/subscriptions/push-sub",
+                                          "projects/demo-app/subscriptions/push-sub-2"};
+    static char endpoint_b[64];
+    snprintf(endpoint_b, sizeof(endpoint_b), "http://127.0.0.1:%u/b", (unsigned)port_b);
+    uintptr_t old_state = ps7_sub_state_address(&srv, kNames[0]);
+    CHECK(old_state != 0U);
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    femu_ps_sub_debug_recycle(true);
+    CHECK(femu_ps_registry_delete_subscription(reg, femu_slice_from_cstr(kNames[0]), &err));
+    femu_ps_subscription_config_t c = ps3_config(kNames[variant], "projects/demo-app/topics/orders");
+    c.push_endpoint = femu_slice_from_cstr(endpoint_b);
+    CHECK(femu_ps_registry_create_subscription(reg, &c, &err));
+    femu_ps_sub_debug_recycle(false);
+    femu_ps_error_reset(&err);
+    CHECK(ps7_sub_state_address(&srv, kNames[variant]) == old_state);
+
+    /* The old request is dropped at once; nothing of the old batch reaches B. */
+    bool closed = ps7_push_closed(&srv, conn);
+    CHECK(closed);
+    if (!closed) {
+      const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+      ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+    } else {
+      close(conn);
+    }
+    for (int i = 0; i < 50; i++) (void)femu_server_step(&srv, 1);
+    CHECK(femu_ps_pusher_active(pusher) == 0U);
+    g_ps7_now += 25U;
+    int stray = ps7_push_accept(&srv, lfd_b, req, sizeof(req), &req_len, 50);
+    CHECK(stray < 0);
+    if (stray >= 0) close(stray);
+
+    /* The new subscription delivers its own messages, from the start. */
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", NULL,
+             "{\"messages\":[{\"data\":\"bmV3\"}]}");
+    conn = ps7_push_accept(&srv, lfd_b, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0 && strstr(req, "\"data\":\"bmV3\"") != NULL && strstr(req, "b2xk") == NULL);
+    char want_sub[96];
+    snprintf(want_sub, sizeof(want_sub), "\"subscription\":\"%s\"}", kNames[variant]);
+    CHECK(strstr(req, want_sub) != NULL);
+    if (conn >= 0) {
+      const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+      ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+    }
+    /* Acknowledged there, so nothing is left; and A heard nothing more. */
+    femu_ps_pull_result_t pulled;
+    femu_ps_pull_result_init(&pulled);
+    bool report = false;
+    femu_ps_error_init(&err);
+    CHECK(femu_ps_service_pull(femu_ps_port_service(&srv), femu_slice_from_cstr(kNames[variant]), 10U, false,
+                               ps7_reading(), &pulled, &report, &err));
+    CHECK(pulled.received_count == 0U);
+    femu_ps_pull_result_free(&pulled);
+    femu_ps_error_reset(&err);
+    g_ps7_now += 25U;
+    CHECK(ps7_push_accept(&srv, lfd_a, req, sizeof(req), &req_len, 50) < 0);
+    close(fd);
+    close(lfd_a);
+    close(lfd_b);
+    femu_server_destroy(&srv);
+    femu_product_port_set_clock(NULL);
+  }
+}
+
+/* StreamingPull holds the subscription's name only, as the reference does (subscriber.rs:611, every step looks the
+ * name up again), and each ack id is the broker's own, never given out twice: when the subscription is deleted and
+ * created again under the same name (its delivery state at the same address), the stream goes on with the new one,
+ * and acknowledging an ack id of the old one acknowledges nothing there. The generation grows with every creation,
+ * keeps through an update and through a reset. */
+static FEMU_TEST_NOINLINE void test_ps_7_stream_recreate(void) {
+  femu_ps_service_t svc;
+  ps7_service(&svc, false, NULL);
+  ps7_stream_setup(&svc, false, 1U, 4U);
+  femu_ps_stream_t *stream = ps7_stream_opened(&svc, 60, 1);
+  char ids[4][256];
+  uint32_t status = 0U;
+  CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids, 4U, &status, NULL, NULL) == 1);
+  femu_ps_sub_ref_t ref;
+  CHECK(femu_ps_registry_sub_ref(svc.reg, femu_slice_from_cstr(PS7_SUB), &ref));
+  const void *old_state = (const void *)ref.state;
+  uint64_t old_generation = ref.generation;
+  CHECK(old_generation >= 1U);
+
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  femu_ps_sub_debug_recycle(true);
+  CHECK(femu_ps_registry_delete_subscription(svc.reg, femu_slice_from_cstr(PS7_SUB), &err));
+  femu_ps_subscription_config_t c = ps3_config(PS7_SUB, "projects/demo-app/topics/orders");
+  CHECK(femu_ps_registry_create_subscription(svc.reg, &c, &err));
+  femu_ps_sub_debug_recycle(false);
+  CHECK(femu_ps_registry_sub_ref(svc.reg, femu_slice_from_cstr(PS7_SUB), &ref));
+  CHECK((const void *)ref.state == old_state && ref.generation == old_generation + 1U);
+  femu_ps_message_t m;
+  memset(&m, 0, sizeof(m));
+  m.data = femu_slice_from_cstr("n");
+  CHECK(femu_ps_service_publish(&svc, femu_slice_from_cstr("projects/demo-app/topics/orders"), &m, 1U, ps7_reading(),
+                                NULL, &err));
+
+  /* The old lease is nothing to the new subscription, so the credit of one is free for its message. */
+  CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), ids + 1, 3U, &status, NULL, NULL) == 1);
+  CHECK(strcmp(ids[0], ids[1]) != 0);
+  /* Acknowledging the old id leaves the new lease alone: it lapses at 60 s and the message comes again. */
+  uint8_t frame[512];
+  size_t n = ps7_stream_frame(frame, ids[0], NULL, false, 0, 0);
+  bool open = false;
+  CHECK(ps7_stream_receive(stream, frame, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+  CHECK(ps7_stream_deliver(stream, 0U, ps7_after(59999U), NULL, 0U, &status, NULL, NULL) == 0);
+  CHECK(ps7_stream_deliver(stream, 0U, ps7_after(60000U), ids + 2, 2U, &status, NULL, NULL) == 1);
+  CHECK(strcmp(ids[1], ids[2]) != 0);
+  femu_ps_stream_free(stream);
+
+  /* An update keeps the generation; a reset does not start it again. */
+  CHECK(femu_ps_registry_update_ack_deadline(svc.reg, femu_slice_from_cstr(PS7_SUB), 20U, &err));
+  CHECK(femu_ps_registry_sub_ref(svc.reg, femu_slice_from_cstr(PS7_SUB), &ref) && ref.generation == old_generation + 1U);
+  femu_ps_registry_clear(svc.reg);
+  femu_ps_topic_t topic;
+  memset(&topic, 0, sizeof(topic));
+  topic.name = femu_slice_from_cstr("projects/demo-app/topics/orders");
+  topic.kms_key_name = femu_slice_from_cstr("");
+  CHECK(femu_ps_registry_create_topic(svc.reg, &topic, &err));
+  CHECK(femu_ps_registry_create_subscription(svc.reg, &c, &err));
+  CHECK(femu_ps_registry_sub_ref(svc.reg, femu_slice_from_cstr(PS7_SUB), &ref) && ref.generation == old_generation + 2U);
+  femu_ps_error_reset(&err);
+  femu_ps_service_destroy(&svc);
 }
 
 /* `MAX_PUSH_WORKERS`: with 257 push subscriptions waiting on an endpoint that does not answer, 256 requests are in

@@ -721,6 +721,7 @@ typedef struct {
   bool attached;
   bool function_owned;
   femu_ps_sub_state_t *delivery; /* the message log and leases (femu_ps_delivery.c); lives as long as the entry */
+  uint64_t generation;           /* see `femu_ps_sub_ref_t` */
 } sub_entry_t;
 
 typedef struct {
@@ -756,6 +757,7 @@ struct femu_ps_registry {
   vec_t snapshots; /* snapshot_entry_t, by full name */
   vec_t issued;    /* issued_context_t, unordered */
   uint64_t topic_counter;
+  uint64_t sub_generation; /* the last subscription generation given out; never reset */
   uint32_t policy_incarnation;
   uint64_t snapshot_counter;
   bool has_next_snapshot_expiry; /* may be earlier than every live snapshot after a deletion */
@@ -1083,7 +1085,8 @@ void femu_ps_registry_clear(femu_ps_registry_t *reg) {
   reg->has_next_snapshot_expiry = false;
   femu_ps_snap_store_clear(&reg->snap_store);
   femu_ps_broker_reset(&reg->broker);
-  /* Topic and policy incarnations stay monotonic across a reset (state.rs:696). */
+  /* Topic and policy incarnations stay monotonic across a reset (state.rs:696), and so do subscription generations
+   * (the push dispatcher's `next_generation`, lib.rs:125). */
 }
 
 void femu_ps_registry_free(femu_ps_registry_t *reg) {
@@ -1316,6 +1319,9 @@ bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps
   policy_init(&entry->policy, incarnation);
   entry->attached = true;
   entry->function_owned = false;
+  /* 2^64 creations never happen; wrapping as `next_generation.wrapping_add(1)` does. */
+  reg->sub_generation++;
+  entry->generation = reg->sub_generation;
   reg->policy_incarnation = incarnation;
   vec_insert(&reg->subs, at, entry);
   return true;
@@ -1486,6 +1492,7 @@ static void sub_ref(const sub_entry_t *entry, femu_ps_sub_ref_t *out) {
   out->config = &entry->view.config;
   out->filter = entry->view.filter;
   out->state = entry->delivery;
+  out->generation = entry->generation;
   out->attached = entry->attached;
   out->function_owned = entry->function_owned;
 }

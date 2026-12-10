@@ -174,12 +174,13 @@ schedule_tlc_violation PubsubStreamingPull ignore_outstanding FlowControl
 schedule_tlc_violation PubsubStreamingPull forget_retained FlowControl
 schedule_tlc_violation PubsubStreamingPull lease_before_admit LeasedIsQueuedOrRead
 schedule_tlc_violation PubsubStreamingPull deliver_after_close ClosedTakesNothing
-# Pub/Subのpush配送（native/pubsub/femu_ps_pusher.c）: 購読ごとに1つ・全体で上限までのワーカー、バックオフ中は送らない、失敗で残りを返す、削除された世代は触らない。約39万状態。
+# Pub/Subのpush配送（native/pubsub/femu_ps_pusher.c）: 購読ごとに1つ・全体で上限までのワーカー、バックオフ中は送らない、失敗で残りを返す、削除された世代は触らない。削除後に作り直した購読（配信状態が同じ番地に来ることがある）へ古いワーカーが送らない。約114万状態。
 schedule_tlc PubsubPush "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubPush two_workers OneWorker
 schedule_tlc_violation PubsubPush no_cap WorkerCap
 schedule_tlc_violation PubsubPush keep_rest NoStrandedLease
 schedule_tlc_violation PubsubPush ignore_backoff NoSendWhileHeld
+schedule_tlc_violation PubsubPush by_address NoStaleSend
 # Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce

@@ -210,8 +210,28 @@ struct femu_ps_sub_state {
   int64_t push_minimum;
 };
 
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+static bool g_recycle = false;
+static femu_ps_sub_state_t *g_recycled = NULL;
+
+void femu_ps_sub_debug_recycle(bool on) {
+  g_recycle = on;
+  if (!on) {
+    free(g_recycled);
+    g_recycled = NULL;
+  }
+}
+#endif
+
 femu_ps_sub_state_t *femu_ps_sub_state_new(void) {
   femu_ps_sub_state_t *state = femu_ps_alloc(sizeof(*state));
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+  if (state != NULL && g_recycled != NULL) {
+    free(state);
+    state = g_recycled;
+    g_recycled = NULL;
+  }
+#endif
   if (state != NULL) memset(state, 0, sizeof(*state));
   return state;
 }
@@ -221,6 +241,12 @@ void femu_ps_sub_state_free(femu_ps_sub_state_t *state) {
   for (size_t i = 0U; i < state->count; i++) femu_ps_stored_release(state->entries[i].stored);
   free(state->entries);
   free(state->index);
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+  if (g_recycle && g_recycled == NULL) {
+    g_recycled = state;
+    return;
+  }
+#endif
   free(state);
 }
 

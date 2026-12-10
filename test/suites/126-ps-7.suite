@@ -27,3 +27,5 @@ test_ps_7_push_workers
 test_ps_7_push_pict
 test_ps_7_push_bounds
 test_ps_7_stream_encode_bound
+test_ps_7_push_recreate
+test_ps_7_stream_recreate
