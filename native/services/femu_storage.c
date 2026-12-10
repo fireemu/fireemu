@@ -6222,12 +6222,8 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       return se_fb_err(c, 400U, femu_slice_from_cstr("invalid X-Goog-Upload-Offset header"));
     }
     /* A chunk into a session that has ended is the bare 400, however it ended and whether or not the request also
-     * finalizes (reference `append_upload_owned`: `UploadFinalized`). The emulator profile keeps replaying the
-     * refusal of a session the rules refused. */
-    if (u->state == FEMU_ST_UPLOAD_DENIED && !c->strict) {
-      se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
-      return se_plain_status(c, 403U);
-    }
+     * finalizes, in both profiles (reference `append_upload_owned`: `UploadFinalized`; the official emulator's
+     * `continueResumableUpload` throws `UploadNotActiveError` for a refused session too). */
     if (u->state != FEMU_ST_UPLOAD_ACTIVE) return se_plain_status(c, 400U);
     if (offset != (uint64_t)u->received) {
       /* Production (recorded, lean-v5) answers a chunk at the wrong offset with this text. */

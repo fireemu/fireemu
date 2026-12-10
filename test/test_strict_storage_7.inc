@@ -25,6 +25,7 @@
   X(test_strict_storage7_quota_versioned)    \
   X(test_strict_storage7_quota_memory)       \
   X(test_strict_storage7_quota_data_port)    \
+  X(test_strict_storage7_denied_session_chunk) \
   X(test_strict_storage7_quota_matrix)
 
 #include "femu_storage_quota.h"
@@ -646,6 +647,40 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_data_port(void) {
     CHECK(s7_data(&s, "POST", session, k_final, "cd") == 200U);
     CHECK(s7_size_is(&s, SS_BUCKET, "f.bin", 4U));
     CHECK(s7_total(&s) == 4U);
+    s2_close(&s);
+  }
+}
+
+/* A chunk into a Firebase session the rules refused at finalization is the bare 400 in both profiles: the reference
+   (`fb_resumable_command` 5666-5670: `append_upload_owned` answers `UploadFinalized`, mapped to `plain_status(400)`;
+   the plain `upload` command likewise at 5598) and the official emulator (firebase-tools 15.28.2
+   `lib/emulator/storage/upload.js` `continueResumableUpload`: a session that is not active throws
+   `UploadNotActiveError`, answered `sendStatus(400)` by `apis/firebase.js`) agree. A finalize alone still replays the
+   refusal (403, `x-goog-upload-status: final`). The emulator profile used to replay the 403 for a chunk too. */
+static FEMU_TEST_NOINLINE void test_strict_storage7_denied_session_chunk(void) {
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_DENY_ALL);
+    CHECK(s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=d.txt",
+                 S5_HDRS({"authorization", NULL}, {"x-goog-upload-protocol", "resumable"},
+                         {"x-goog-upload-command", "start"}),
+                 "{}") == 200U);
+    const char *denied = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_req(&s, "POST", denied,
+                 S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "upload, finalize"},
+                         {"x-goog-upload-offset", "0"}),
+                 "hello") == 403U);
+    static const char *const k_chunks[] = {"upload, finalize", "upload"};
+    for (size_t i = 0U; i < 2U; i++) {
+      CHECK(s5_req(&s, "POST", denied,
+                   S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", k_chunks[i]}, {"x-goog-upload-offset", "5"}),
+                   "more") == 400U);
+      CHECK(s2_body_is("Bad Request"));
+      CHECK(s2_header("x-goog-upload-status") == NULL);
+    }
+    CHECK(s5_req(&s, "POST", denied, S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "finalize"}), "") ==
+          403U);
+    CHECK(s2_header_is("x-goog-upload-status", "final"));
     s2_close(&s);
   }
 }
