@@ -26,8 +26,8 @@
  * `out_of_memory` set (the reference aborts instead). Expiry that a failed call already applied stays applied: it
  * depends only on the clock and the next call would apply it anyway.
  *
- * Not here: the forwarding of dead-lettered messages to their topic and its IAM check (femu_ps_dead_letter.h),
- * snapshots capturing publications and seek (PS-6). */
+ * Not here: the forwarding of dead-lettered messages to their topic and its IAM check (femu_ps_dead_letter.h), and the
+ * snapshots that capture publications (femu_ps_snapshot.h; the per-log half of seek is here). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -217,6 +217,25 @@ void femu_ps_sub_convert_to_lease_clock(femu_ps_sub_state_t *state, const femu_p
                                         femu_ps_times_t times);
 /* Whether `ack_id` names an outstanding lease. */
 bool femu_ps_sub_is_outstanding(const femu_ps_sub_state_t *state, femu_slice_t ack_id);
+
+/* --- Snapshots and seek (femu_ps_snapshot.h) --- */
+
+struct femu_ps_snap_capture;
+/* `retained_messages` and `unacknowledged_message_ids` (subscription.rs:1226-1251): every entry in log order, and which
+ * were not acknowledged. False when memory runs out (`out` is then empty). */
+bool femu_ps_sub_capture(const femu_ps_sub_state_t *state, struct femu_ps_snap_capture *out);
+/* `seek_to_time` (subscription.rs:1155): what was published before `time_nanos` becomes acknowledged, the rest
+ * deliverable now with a fresh attempt budget. Every lease and reservation ends. Never allocates. */
+void femu_ps_sub_seek_to_time(femu_ps_sub_state_t *state, int64_t time_nanos, femu_ps_times_t times);
+/* `seek_to_snapshot` (subscription.rs:1267): the captured messages this log lacks and `filter` (NULL: all) admits are
+ * inserted before the first entry published at or after `created_at_nanos` that the snapshot does not hold; then
+ * every entry the snapshot held unacknowledged, or published since and not held, is deliverable now with a fresh
+ * budget, and every other entry is acknowledged. Restored entries are exempt from retention expiry. RESOURCE_EXHAUSTED
+ * when the restored log would not fit the retention bounds even without its acknowledged entries; nothing changes
+ * then. */
+bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
+                                  const femu_ps_filter_t *filter, const struct femu_ps_snap_capture *capture,
+                                  int64_t created_at_nanos, femu_ps_times_t times, femu_ps_error_t *err);
 
 /* --- The broker-wide counters (`PubSubState.message_counter`, `ack_rng`) --- */
 

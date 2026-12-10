@@ -1,0 +1,15 @@
+# PS-6: Pub/Sub snapshots that capture messages, their byte budget, and seek to a time or a snapshot (test/test_ps_6.inc).
+test_ps_6_kernels
+test_ps_6_seek_to_time
+test_ps_6_seek_releases_forwards
+test_ps_6_snapshot_replays_backlog
+test_ps_6_snapshot_filter_and_missing
+test_ps_6_retention_exempt
+test_ps_6_topic_incarnation
+test_ps_6_budget
+test_ps_6_failed_seek
+test_ps_6_names
+test_ps_6_prepared_publication
+test_ps_6_alloc_failure
+test_ps_6_clear
+test_ps_6_pict

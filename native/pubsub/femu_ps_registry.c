@@ -137,6 +137,7 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
 #include "femu_ps_delivery.h"
 #include "femu_ps_label.h"
 #include "femu_ps_name.h"
+#include "femu_ps_snapshot.h"
 
 /* --- Allocation (the test hook fails a chosen one) --- */
 
@@ -725,6 +726,7 @@ typedef struct {
 typedef struct {
   void *block;
   femu_ps_snapshot_t view;
+  femu_ps_snap_capture_t capture; /* the messages it holds (femu_ps_snapshot.h) */
 } snapshot_entry_t;
 
 typedef struct {
@@ -759,6 +761,7 @@ struct femu_ps_registry {
   bool has_next_snapshot_expiry; /* may be earlier than every live snapshot after a deletion */
   int64_t next_snapshot_expiry;
   femu_ps_broker_t broker; /* the message counter and the ack id stream (femu_ps_delivery.h) */
+  femu_ps_snap_store_t snap_store; /* what the live snapshots retain, by the reference's estimate */
 };
 
 static bool vec_reserve(vec_t *v, size_t extra) {
@@ -1037,6 +1040,7 @@ femu_ps_registry_t *femu_ps_registry_new(void) {
   if (reg != NULL) {
     memset(reg, 0, sizeof(*reg));
     femu_ps_broker_init(&reg->broker, 0U);
+    femu_ps_snap_store_init(&reg->snap_store);
   }
   return reg;
 }
@@ -1055,8 +1059,15 @@ static void sub_free(sub_entry_t *s) {
 }
 
 static void snapshot_free(snapshot_entry_t *s) {
+  femu_ps_snap_capture_free(&s->capture);
   free(s->block);
   free(s);
+}
+
+/* `remove_snapshot` (state.rs:1649): what the snapshot alone held is released, then the entry is freed. */
+static void snapshot_drop(femu_ps_registry_t *reg, snapshot_entry_t *s) {
+  femu_ps_snap_store_remove(&reg->snap_store, &s->view, &s->capture);
+  snapshot_free(s);
 }
 
 void femu_ps_registry_clear(femu_ps_registry_t *reg) {
@@ -1070,6 +1081,7 @@ void femu_ps_registry_clear(femu_ps_registry_t *reg) {
   reg->issued.count = 0U;
   reg->snapshot_counter = 0U;
   reg->has_next_snapshot_expiry = false;
+  femu_ps_snap_store_clear(&reg->snap_store);
   femu_ps_broker_reset(&reg->broker);
   /* Topic and policy incarnations stay monotonic across a reset (state.rs:696). */
 }
@@ -1519,7 +1531,7 @@ static bool parse_snapshot_name(femu_slice_t name, femu_slice_t *project, femu_p
 static void remove_snapshot_at(femu_ps_registry_t *reg, size_t at) {
   snapshot_entry_t *entry = reg->snapshots.items[at];
   vec_remove(&reg->snapshots, at);
-  snapshot_free(entry);
+  snapshot_drop(reg, entry);
 }
 
 /* `remove_expired_snapshots` (state.rs:1628). */
@@ -1531,7 +1543,7 @@ static void remove_expired_snapshots(femu_ps_registry_t *reg, int64_t now) {
   for (size_t i = 0U; i < reg->snapshots.count; i++) {
     snapshot_entry_t *entry = reg->snapshots.items[i];
     if (entry->view.expire_at_nanos <= now) {
-      snapshot_free(entry);
+      snapshot_drop(reg, entry);
       continue;
     }
     if (!has_next || entry->view.expire_at_nanos < next) next = entry->view.expire_at_nanos;
@@ -1570,6 +1582,19 @@ bool femu_ps_registry_create_snapshot(femu_ps_registry_t *reg, femu_slice_t requ
                                       const femu_ps_attr_t *labels, size_t label_count, int64_t now,
                                       const femu_ps_snapshot_source_t *source, femu_ps_snapshot_t *out,
                                       femu_ps_error_t *err) {
+  return femu_ps_registry_create_snapshot_captured(reg, requested_name, subscription, labels, label_count, now, source,
+                                                   NULL, out, err);
+}
+
+bool femu_ps_registry_create_snapshot_captured(femu_ps_registry_t *reg, femu_slice_t requested_name,
+                                               femu_slice_t subscription, const femu_ps_attr_t *labels,
+                                               size_t label_count, int64_t now,
+                                               const femu_ps_snapshot_source_t *source,
+                                               femu_ps_snap_capture_t *capture, femu_ps_snapshot_t *out,
+                                               femu_ps_error_t *err) {
+  femu_ps_snap_capture_t empty;
+  femu_ps_snap_capture_init(&empty);
+  if (capture == NULL) capture = &empty;
   femu_ps_name_t sub_name;
   if (!femu_ps_subscription_name_parse(subscription, &sub_name, err)) return false;
   remove_expired_snapshots(reg, now);
@@ -1625,14 +1650,24 @@ bool femu_ps_registry_create_snapshot(femu_ps_registry_t *reg, femu_slice_t requ
     fresh.expire_at_nanos = now > INT64_MAX - lifetime ? INT64_MAX : now + lifetime;
     fresh.labels = labels;
     fresh.label_count = label_count;
-    snapshot_entry_t *entry = ps_alloc(sizeof(*entry));
-    void *block = entry != NULL ? blob_build(copy_snapshot, &fresh, &entry->view) : NULL;
-    if (block == NULL || !vec_reserve(&reg->snapshots, 1U)) {
+    /* `additional_snapshot_bytes` (state.rs:1887). */
+    uint64_t bytes = femu_ps_snap_store_additional(&reg->snap_store, &fresh, capture);
+    snapshot_entry_t *entry = NULL;
+    void *block = NULL;
+    if (!femu_ps_snapshot_budget_fits(reg->snap_store.retained_bytes, bytes)) {
+      ok = femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "snapshots retain at most 67108864 bytes");
+    } else if ((entry = ps_alloc(sizeof(*entry))) == NULL ||
+               (block = blob_build(copy_snapshot, &fresh, &entry->view)) == NULL ||
+               !vec_reserve(&reg->snapshots, 1U) || !femu_ps_id_table_reserve(&reg->snap_store.refs, capture->count)) {
       free(block);
       free(entry);
       ok = fail_oom(err);
     } else {
       entry->block = block;
+      /* The capture moves into the entry. */
+      entry->capture = *capture;
+      femu_ps_snap_capture_init(capture);
+      femu_ps_snap_store_add(&reg->snap_store, &entry->capture, bytes);
       if (numbered) reg->snapshot_counter = counter;
       if (!reg->has_next_snapshot_expiry || fresh.expire_at_nanos < reg->next_snapshot_expiry) {
         reg->next_snapshot_expiry = fresh.expire_at_nanos;
@@ -1673,9 +1708,18 @@ bool femu_ps_registry_update_snapshot(femu_ps_registry_t *reg, femu_slice_t name
   femu_ps_snapshot_t candidate = entry->view;
   candidate.labels = labels;
   candidate.label_count = label_count;
+  /* state.rs:1975-1990: the labels are re-charged. */
+  uint64_t non_label = femu_ps_snapshot_non_label_bytes(&entry->view, &entry->capture);
+  uint64_t previous = non_label + femu_ps_snapshot_label_bytes(entry->view.labels, entry->view.label_count);
+  uint64_t updated = non_label + femu_ps_snapshot_label_bytes(labels, label_count);
+  uint64_t rest = reg->snap_store.retained_bytes > previous ? reg->snap_store.retained_bytes - previous : 0U;
+  if (!femu_ps_snapshot_budget_fits(rest, updated)) {
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "snapshots retain at most 67108864 bytes");
+  }
   femu_ps_snapshot_t stored;
   void *block = blob_build(copy_snapshot, &candidate, &stored);
   if (block == NULL) return fail_oom(err);
+  reg->snap_store.retained_bytes = rest + updated;
   free(entry->block);
   entry->block = block;
   entry->view = stored;
@@ -1720,6 +1764,78 @@ bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t
 
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg) { return reg->snapshots.count; }
 
+bool femu_ps_registry_snapshot_capture(femu_ps_registry_t *reg, femu_slice_t name, int64_t now_nanos,
+                                       femu_ps_snapshot_t *view, const struct femu_ps_snap_capture **capture,
+                                       femu_ps_error_t *err) {
+  size_t at;
+  if (!lookup_snapshot(reg, name, now_nanos, &at, err)) return false;
+  const snapshot_entry_t *entry = reg->snapshots.items[at];
+  *view = entry->view;
+  *capture = &entry->capture;
+  return true;
+}
+
+/* The snapshots of the current incarnation of `topic` (none when it is absent), in name order. */
+static size_t topic_snapshots(const femu_ps_registry_t *reg, femu_slice_t topic, snapshot_entry_t **out) {
+  const topic_entry_t *entry = find_topic(reg, topic);
+  if (entry == NULL) return 0U;
+  size_t n = 0U;
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    snapshot_entry_t *snapshot = reg->snapshots.items[i];
+    if (!snapshot_of_topic(snapshot, &entry->view)) continue;
+    if (out != NULL) out[n] = snapshot;
+    n++;
+  }
+  return n;
+}
+
+bool femu_ps_registry_snapshot_publish_total(const femu_ps_registry_t *reg, femu_slice_t topic,
+                                             femu_ps_stored_t *const *published, size_t count, uint64_t *total,
+                                             femu_ps_error_t *err) {
+  return femu_ps_snap_store_publish_total(&reg->snap_store, topic_snapshots(reg, topic, NULL), published, count, total,
+                                          err);
+}
+
+bool femu_ps_registry_snapshot_reserve(femu_ps_registry_t *reg, femu_slice_t topic, size_t count,
+                                       femu_ps_error_t *err) {
+  size_t n = topic_snapshots(reg, topic, NULL);
+  if (n == 0U) return true;
+  snapshot_entry_t **snapshots = ps_alloc(n * sizeof(*snapshots));
+  if (snapshots == NULL) return fail_oom(err);
+  (void)topic_snapshots(reg, topic, snapshots);
+  bool ok = femu_ps_id_table_reserve(&reg->snap_store.refs, count);
+  for (size_t i = 0U; i < n && ok; i++) ok = femu_ps_snap_capture_reserve(&snapshots[i]->capture, count);
+  free(snapshots);
+  return ok || fail_oom(err);
+}
+
+void femu_ps_registry_snapshot_retain(femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_stored_t *const *published,
+                                      size_t count, uint64_t total) {
+  const topic_entry_t *topic_entry = find_topic(reg, topic);
+  size_t n = 0U;
+  for (size_t i = 0U; topic_entry != NULL && i < reg->snapshots.count; i++) {
+    snapshot_entry_t *snapshot = reg->snapshots.items[i];
+    if (!snapshot_of_topic(snapshot, &topic_entry->view)) continue;
+    for (size_t k = 0U; k < count; k++) femu_ps_snap_capture_push(&snapshot->capture, published[k], true);
+    n++;
+  }
+  /* state.rs:2348: each message gains one reference per snapshot. */
+  for (size_t k = 0U; k < count && n > 0U; k++) {
+    femu_ps_id_slot_t *slot = femu_ps_id_table_insert(&reg->snap_store.refs, published[k]);
+    slot->value = slot->value > UINT64_MAX - n ? UINT64_MAX : slot->value + n;
+  }
+  reg->snap_store.retained_bytes = total;
+}
+
+uint64_t femu_ps_snapshot_retained_bytes(const femu_ps_registry_t *reg) { return reg->snap_store.retained_bytes; }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_ps_snapshot_debug_set_retained_bytes(femu_ps_registry_t *reg, uint64_t bytes) {
+  reg->snap_store.retained_bytes = bytes;
+}
+#endif
+
+
 void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nanos) {
   remove_expired_snapshots(reg, now_nanos);
 }
@@ -1754,7 +1870,7 @@ void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t projec
   for (size_t i = 0U; i < reg->snapshots.count; i++) {
     snapshot_entry_t *snapshot = reg->snapshots.items[i];
     if (slice_eq(snapshot->view.owner_project, project)) {
-      snapshot_free(snapshot);
+      snapshot_drop(reg, snapshot);
     } else {
       reg->snapshots.items[kept++] = snapshot;
     }

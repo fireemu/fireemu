@@ -1,5 +1,6 @@
 #include "femu_ps_delivery.h"
 #include "femu_ps_dead_letter.h"
+#include "femu_ps_snapshot.h"
 
 /* The publish and deliver half of `PubSubState` (state.rs:2041-2705) over the registry of PS-3: publication in two
  * steps (prepare, commit), and pull, acknowledge and deadline changes by subscription name. */
@@ -78,6 +79,7 @@ struct femu_ps_prepared {
   size_t subscription_count;
   size_t snapshot_count;
   uint8_t *name_bytes;
+  uint64_t snapshot_total; /* the snapshots' retained bytes after the commit (`snapshot_total_bytes`) */
 };
 
 void femu_ps_published_init(femu_ps_published_t *published) {
@@ -249,6 +251,10 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
     prepared->messages[prepared->count++] = stored;
   }
   if (!admit_capacity(reg, topic, prepared->messages, prepared->count, err)) goto done;
+  if (!femu_ps_registry_snapshot_publish_total(reg, topic, prepared->messages, prepared->count,
+                                               &prepared->snapshot_total, err)) {
+    goto done;
+  }
   if (!record_admission(reg, topic, &snapshots, prepared)) {
     fail_oom(err);
     goto done;
@@ -295,11 +301,15 @@ bool femu_ps_commit_prepared(femu_ps_registry_t *reg, const femu_ps_prepared_t *
     return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "the prepared Pub/Sub publication is no longer current");
   }
   if (!admit_capacity(reg, topic, prepared->messages, prepared->count, err)) return false;
+  uint64_t snapshot_total = 0U;
+  if (!femu_ps_registry_snapshot_publish_total(reg, topic, prepared->messages, prepared->count, &snapshot_total, err)) {
+    return false;
+  }
   /* The messages were published at the preparation; no snapshot can have expired between then and that instant. */
   int64_t publish_time = prepared->count > 0U ? prepared->messages[0]->publish_nanos : now_nanos;
   femu_ps_names_t snapshots;
   if (!femu_ps_registry_list_topic_snapshots(reg, topic, publish_time, &snapshots, err)) return false;
-  bool unchanged = admission_unchanged(reg, prepared, topic, &snapshots);
+  bool unchanged = admission_unchanged(reg, prepared, topic, &snapshots) && snapshot_total == prepared->snapshot_total;
   femu_ps_names_free(&snapshots);
   if (!unchanged) {
     return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "the Pub/Sub publication admission changed before commit");
@@ -322,6 +332,10 @@ bool femu_ps_commit_prepared(femu_ps_registry_t *reg, const femu_ps_prepared_t *
       return false;
     }
   }
+  if (!femu_ps_registry_snapshot_reserve(reg, topic, prepared->count, err)) {
+    free(list);
+    return false;
+  }
 
   femu_ps_times_t times = femu_ps_times_logical(publish_time);
   for (size_t i = 0U; i < subs; i++) {
@@ -337,6 +351,7 @@ bool femu_ps_commit_prepared(femu_ps_registry_t *reg, const femu_ps_prepared_t *
       (void)femu_ps_sub_enqueue(ref.state, ref.config, stored, times, NULL);
     }
   }
+  femu_ps_registry_snapshot_retain(reg, topic, prepared->messages, prepared->count, prepared->snapshot_total);
   broker->message_counter = prepared->next_counter;
   if (out != NULL) {
     for (size_t k = 0U; k < prepared->count; k++) list[k] = femu_ps_stored_retain(prepared->messages[k]);
