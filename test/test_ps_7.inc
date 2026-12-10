@@ -22,6 +22,7 @@
   X(test_ps_7_query_decoding)     \
   X(test_ps_7_project_boundary)   \
   X(test_ps_7_port)               \
+  X(test_ps_7_grpc_port)          \
   X(test_ps_7_admission)
 
 /* 2026-01-02T03:04:05Z, the clock the recordings were made on. */
@@ -618,6 +619,162 @@ static FEMU_TEST_NOINLINE void test_ps_7_port(void) {
   n = ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/subscriptions/orders-sub:pull", "{}", buf, sizeof(buf),
                "\r\n\r\n{}");
   CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && n > 0U);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+/* A protobuf length-delimited field (`tag` is the whole key byte) appended at `out + *n`. */
+static void ps7_pb_bytes(uint8_t *out, size_t *n, uint8_t tag, const char *value) {
+  size_t len = strlen(value);
+  CHECK(len < 128U);
+  out[(*n)++] = tag;
+  out[(*n)++] = (uint8_t)len;
+  memcpy(out + *n, value, len);
+  *n += len;
+}
+
+/* One gRPC call on stream `sid`: HEADERS (with `auth` when given) and, unless `msg` is NULL, one DATA frame with
+ * the message, ending the stream. */
+static void ps7_grpc_send(femu_server_t *srv, int fd, uint32_t sid, const char *path, const char *auth,
+                          const uint8_t *msg, size_t len) {
+  static uint8_t out[1024];
+  size_t op = si_h2_call(out, sid, path, true, "application/grpc", auth, msg == NULL);
+  if (msg != NULL) {
+    CHECK(op + 14U + len <= sizeof(out));
+    femu_h2_write_frame_header(out + op, (uint32_t)(5U + len), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+    femu_grpc_write_frame_header(out + op + 9U, 0U, (uint32_t)len);
+    if (len > 0U) memcpy(out + op + 14U, msg, len);
+    op += 14U + len;
+  }
+  m7_send_all(srv, fd, (const char *)out, op);
+}
+
+/* Whether stream `sid` has ended in `rx`, with its status and message count. */
+static bool ps7_grpc_ended(const fws_rx_t *rx, uint32_t sid, int *status, size_t *messages, size_t *first_len) {
+  static uint8_t concat[16384];
+  size_t offs[8][2];
+  bool ended = false;
+  *messages = fws_msgs(rx, sid, concat, sizeof(concat), offs, 8U, &ended, status);
+  if (first_len != NULL) *first_len = *messages > 0U ? offs[0][1] : 0U;
+  return ended;
+}
+
+/* Turns the reactor a few times without waiting on the wall clock. */
+static void ps7_spin(femu_server_t *srv, int fd, fws_rx_t *rx) {
+  for (int i = 0; i < 20; i++) {
+    (void)femu_server_step(srv, 1);
+    ssize_t r = read(fd, rx->raw + rx->len, sizeof(rx->raw) - rx->len);
+    if (r > 0) rx->len += (size_t)r;
+  }
+}
+
+/* gRPC over the port: unary methods answer at once; Pull runs as a stream so a strict one waits (polled every 25 ms,
+ * the last empty answer after 20 s, lib.rs `pull_unary`); authentication refuses before the request is read; a status
+ * message longer than 128 bytes arrives whole; a client that resets a waiting Pull leaves the message to others. */
+static FEMU_TEST_NOINLINE void test_ps_7_grpc_port(void) {
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = true;
+  settings.local_bearer_token = "tok";
+  settings.seed = PS7_SEED;
+  femu_server_t srv;
+  ps7_port_start(&srv, &settings);
+  static fws_rx_t rx;
+  memset(&rx, 0, sizeof(rx));
+  int fd = m7_connect_loopback(srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  uint8_t preface[64];
+  size_t pn = si_h2_preface(preface);
+  m7_send_all(&srv, fd, (const char *)preface, pn);
+  uint8_t msg[256];
+  size_t n = 0U;
+  int status = -1;
+  size_t count = 0U, first = 0U;
+  const char *auth = "Bearer tok";
+
+  /* Unary: refused without the token, then served with it. */
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 1U, "/google.pubsub.v1.Publisher/CreateTopic", NULL, msg, n);
+  fws_pump(&srv, fd, &rx, 1U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 1U, &status, &count, NULL) && status == 7 && count == 0U);
+  ps7_grpc_send(&srv, fd, 3U, "/google.pubsub.v1.Publisher/CreateTopic", auth, msg, n);
+  fws_pump(&srv, fd, &rx, 3U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 3U, &status, &count, &first) && status == 0 && count == 1U && first == n);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  ps7_pb_bytes(msg, &n, 0x12U, "projects/demo-app/topics/orders");
+  ps7_grpc_send(&srv, fd, 5U, "/google.pubsub.v1.Subscriber/CreateSubscription", auth, msg, n);
+  fws_pump(&srv, fd, &rx, 5U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 5U, &status, &count, NULL) && status == 0 && count == 1U);
+
+  /* A waiting Pull: nothing while the subscription is empty, the message once it is published. */
+  uint8_t pull[128];
+  size_t pull_len = 0U;
+  ps7_pb_bytes(pull, &pull_len, 0x0aU, "projects/demo-app/subscriptions/orders-sub");
+  pull[pull_len++] = 0x18U; /* max_messages = 1 */
+  pull[pull_len++] = 0x01U;
+  ps7_grpc_send(&srv, fd, 7U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  for (int i = 0; i < 4; i++) {
+    ps7_spin(&srv, fd, &rx);
+    g_ps7_now += 25U;
+  }
+  ps7_spin(&srv, fd, &rx);
+  CHECK(!ps7_grpc_ended(&rx, 7U, &status, &count, NULL) && count == 0U);
+  uint8_t publish[128];
+  size_t publish_len = 0U;
+  ps7_pb_bytes(publish, &publish_len, 0x0aU, "projects/demo-app/topics/orders");
+  publish[publish_len++] = 0x12U; /* messages[0] = {data: "x"} */
+  publish[publish_len++] = 0x03U;
+  ps7_pb_bytes(publish, &publish_len, 0x0aU, "x");
+  ps7_grpc_send(&srv, fd, 9U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+  fws_pump(&srv, fd, &rx, 9U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && status == 0);
+  g_ps7_now += 25U;
+  fws_pump(&srv, fd, &rx, 7U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 7U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
+
+  /* Nothing to deliver: the empty answer after 20 s, not before. */
+  ps7_grpc_send(&srv, fd, 11U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  ps7_spin(&srv, fd, &rx);
+  g_ps7_now += 19990U;
+  ps7_spin(&srv, fd, &rx);
+  CHECK(!ps7_grpc_ended(&rx, 11U, &status, &count, NULL));
+  g_ps7_now += 10U;
+  fws_pump(&srv, fd, &rx, 11U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 11U, &status, &count, &first) && status == 0 && count == 1U && first == 0U);
+
+  /* Refusals: a wrong token at the open, no request message, and a long status message arriving whole. */
+  ps7_grpc_send(&srv, fd, 13U, "/google.pubsub.v1.Subscriber/Pull", "Bearer nope", pull, pull_len);
+  fws_pump(&srv, fd, &rx, 13U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 13U, &status, &count, NULL) && status == 16);
+  ps7_grpc_send(&srv, fd, 15U, "/google.pubsub.v1.Subscriber/Pull", auth, NULL, 0U);
+  fws_pump(&srv, fd, &rx, 15U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 15U, &status, &count, NULL) && status == 13);
+  n = 0U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "projects/demo-app/subscriptions/s");
+  ps7_grpc_send(&srv, fd, 17U, "/google.pubsub.v1.Subscriber/Pull", auth, msg, n);
+  fws_pump(&srv, fd, &rx, 17U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 17U, &status, &count, NULL) && status == 3);
+  CHECK(memmem(rx.raw, rx.len, "resource_names for more information.", 36U) != NULL);
+
+  /* A waiting Pull the client resets: the message published afterwards is still there for the next Pull. */
+  ps7_grpc_send(&srv, fd, 19U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  ps7_spin(&srv, fd, &rx);
+  uint8_t rst[16];
+  size_t rn = si_h2_rst(rst, 19U, 8U);
+  m7_send_all(&srv, fd, (const char *)rst, rn);
+  ps7_spin(&srv, fd, &rx);
+  ps7_grpc_send(&srv, fd, 21U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+  fws_pump(&srv, fd, &rx, 21U, 0U, 2000);
+  g_ps7_now += 100U;
+  ps7_spin(&srv, fd, &rx);
+  pull[pull_len++] = 0x10U; /* return_immediately */
+  pull[pull_len++] = 0x01U;
+  ps7_grpc_send(&srv, fd, 23U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
+  fws_pump(&srv, fd, &rx, 23U, 0U, 2000);
+  CHECK(ps7_grpc_ended(&rx, 23U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
   close(fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);

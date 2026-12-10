@@ -5,7 +5,9 @@
 #include <time.h>
 
 #include "femu_product_registry.h"
+#include "femu_ps_grpc.h"
 #include "femu_ps_rest.h"
+#include "femu_wire.h"
 
 /* `pull_unary` (lib.rs:1101): the cadence and the bound of a waiting strict unary Pull. */
 #define PULL_POLL_MS 25U
@@ -23,12 +25,30 @@ typedef struct {
   femu_ps_rest_reply_t last; /* the last empty answer, sent at the deadline */
 } held_pull_t;
 
+typedef struct grpc_pull grpc_pull_t;
+
 typedef struct {
   femu_ps_service_t svc;
   held_pull_t **held;
   size_t held_count, held_cap;
   uint64_t tick_ms; /* the port layer's clock at the last tick (`on_tick`), which also times the holds */
+  grpc_pull_t **pulls; /* gRPC Pulls waiting (strict, nothing to deliver yet) */
+  size_t pull_count, pull_cap;
+  char *unary_message; /* the last unary status message, alive until the next call */
 } ps_port_t;
+
+/* A gRPC Pull, served as a stream so a strict one can wait (`pull_unary`, lib.rs:1101). */
+struct grpc_pull {
+  ps_port_t *port;
+  femu_grpc_stream_ref_t ref;
+  char authorization[1024];
+  size_t authorization_len;
+  uint8_t *request;
+  size_t request_len;
+  bool has_request;
+  bool waiting; /* listed in `port->pulls` */
+  uint64_t next_poll_ms, deadline_ms;
+};
 
 static uint64_t monotonic_ns(void) {
   struct timespec ts;
@@ -82,6 +102,10 @@ static void ps_destroy(void *ctx) {
   ps_port_t *port = (ps_port_t *)ctx;
   for (size_t i = 0U; i < port->held_count; i++) held_free(port->held[i]);
   free(port->held);
+  /* Every stream has ended (`on_end`) before the port goes: the server closes its connections first. */
+  for (size_t i = 0U; i < port->pull_count; i++) port->pulls[i]->port = NULL;
+  free(port->pulls);
+  free(port->unary_message);
   femu_ps_service_destroy(&port->svc);
   free(port);
 }
@@ -198,6 +222,194 @@ static void held_remove(ps_port_t *port, size_t index) {
 
 static bool same_conn(femu_conn_ref_t a, femu_conn_ref_t b) { return a.index == b.index && a.gen == b.gen; }
 
+/* --- gRPC --- */
+
+#define PULL_PATH "/google.pubsub.v1.Subscriber/Pull"
+
+static ps_port_t *port_of(femu_server_t *srv) {
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+    if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) {
+      return (ps_port_t *)srv->product_ctx[i];
+    }
+  }
+  return NULL;
+}
+
+/* The `grpc-message` the server sends is a C string: the reply's message up to its first NUL. */
+static const char *keep_message(ps_port_t *port, const femu_ps_buf_t *message) {
+  free(port->unary_message);
+  port->unary_message = (char *)malloc(message->len + 1U);
+  if (port->unary_message == NULL) return "out of memory";
+  if (message->len > 0U) memcpy(port->unary_message, message->ptr, message->len);
+  port->unary_message[message->len] = '\0';
+  return port->unary_message;
+}
+
+/* The unary methods (femu_ps_grpc.h). Only the `authorization` header reaches here: an empty, a repeated
+ * `authorization` or an `x-goog-api-key` entry is not seen (the server keeps one value). */
+static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t auth_hdr, femu_slice_t pb_msg,
+                          femu_i128_t now, uint32_t *out_status, const char **out_message, uint8_t **out_framed,
+                          size_t *out_framed_len, bool *out_mutated) {
+  (void)now;
+  ps_port_t *port = port_of(srv);
+  if (port == NULL || !femu_ps_grpc_is_service_path(path)) return false;
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  (void)femu_ps_grpc_unary(&port->svc, path, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false, pb_msg,
+                           read_clocks(srv), &reply);
+  *out_mutated = false;
+  *out_framed = NULL;
+  *out_framed_len = 0U;
+  *out_status = reply.status;
+  *out_message = keep_message(port, &reply.message);
+  if (reply.status == FEMU_PS_GRPC_OK) {
+    uint8_t *framed = (uint8_t *)malloc(5U + reply.response.len);
+    if (framed == NULL) {
+      *out_status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+      *out_message = "out of memory";
+    } else {
+      femu_grpc_write_frame_header(framed, 0U, (uint32_t)reply.response.len);
+      if (reply.response.len > 0U) memcpy(framed + 5U, reply.response.ptr, reply.response.len);
+      *out_framed = framed;
+      *out_framed_len = 5U + reply.response.len;
+    }
+  }
+  femu_ps_grpc_reply_free(&reply);
+  return true;
+}
+
+static bool grpc_pull_open(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_slice_t auth_hdr, void **state,
+                           uint32_t *status, const char **message) {
+  ps_port_t *port = port_of(srv);
+  grpc_pull_t *pull = port != NULL ? (grpc_pull_t *)calloc(1U, sizeof(grpc_pull_t)) : NULL;
+  if (pull == NULL || auth_hdr.len >= sizeof(pull->authorization)) {
+    free(pull);
+    *status = FEMU_PS_GRPC_RESOURCE_EXHAUSTED;
+    *message = "out of memory";
+    return false;
+  }
+  /* authentication.rs runs before the request is read. */
+  switch (femu_ps_authenticate(&port->svc, &auth_hdr, auth_hdr.len > 0U ? 1U : 0U, false,
+                               femu_slice_from_bytes(NULL, 0U))) {
+    case FEMU_PS_AUTH_MISSING:
+      free(pull);
+      *status = FEMU_PS_GRPC_PERMISSION_DENIED;
+      *message = FEMU_PS_MISSING_CREDENTIAL_MESSAGE;
+      return false;
+    case FEMU_PS_AUTH_INVALID:
+      free(pull);
+      *status = FEMU_PS_GRPC_UNAUTHENTICATED;
+      *message = FEMU_PS_INVALID_CREDENTIAL_MESSAGE;
+      return false;
+    case FEMU_PS_AUTH_ACCEPTED:
+      break;
+  }
+  pull->port = port;
+  pull->ref = ref;
+  if (auth_hdr.len > 0U) memcpy(pull->authorization, auth_hdr.ptr, auth_hdr.len);
+  pull->authorization_len = auth_hdr.len;
+  *state = pull;
+  return true;
+}
+
+/* A unary call has one request message; a second one is not read. */
+static void grpc_pull_message(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state, femu_slice_t pb_msg) {
+  (void)srv;
+  (void)ref;
+  grpc_pull_t *pull = (grpc_pull_t *)state;
+  if (pull->has_request) return;
+  pull->request = (uint8_t *)malloc(pb_msg.len > 0U ? pb_msg.len : 1U);
+  if (pull->request == NULL) return;
+  if (pb_msg.len > 0U) memcpy(pull->request, pb_msg.ptr, pb_msg.len);
+  pull->request_len = pb_msg.len;
+  pull->has_request = true;
+}
+
+static void grpc_pull_unlist(grpc_pull_t *pull) {
+  ps_port_t *port = pull->port;
+  if (!pull->waiting || port == NULL) return;
+  for (size_t i = 0U; i < port->pull_count; i++) {
+    if (port->pulls[i] != pull) continue;
+    port->pulls[i] = port->pulls[--port->pull_count];
+    break;
+  }
+  pull->waiting = false;
+}
+
+/* Runs the Pull. Answers and ends the stream unless a strict Pull found nothing and may still wait (and `final` is
+ * false), in which case it stays listed. */
+static void grpc_pull_run(femu_server_t *srv, grpc_pull_t *pull, bool final) {
+  femu_slice_t auth = femu_slice_from_bytes((const uint8_t *)pull->authorization, pull->authorization_len);
+  femu_ps_grpc_reply_t reply;
+  femu_ps_grpc_reply_init(&reply);
+  (void)femu_ps_grpc_unary(&pull->port->svc, femu_slice_from_cstr(PULL_PATH), &auth, auth.len > 0U ? 1U : 0U, false,
+                           femu_slice_from_bytes(pull->request, pull->request_len), read_clocks(srv), &reply);
+  if (reply.may_wait && !final) {
+    femu_ps_grpc_reply_free(&reply);
+    return;
+  }
+  grpc_pull_unlist(pull);
+  femu_grpc_stream_ref_t ref = pull->ref;
+  if (reply.status == FEMU_PS_GRPC_OK) {
+    (void)femu_server_grpc_stream_send(srv, ref, femu_slice_from_bytes((const uint8_t *)reply.response.ptr,
+                                                                        reply.response.len));
+    (void)femu_server_grpc_stream_close(srv, ref, FEMU_PS_GRPC_OK, "");
+  } else {
+    (void)femu_server_grpc_stream_close(srv, ref, reply.status, keep_message(pull->port, &reply.message));
+  }
+  femu_ps_grpc_reply_free(&reply);
+}
+
+static void grpc_pull_half_close(femu_server_t *srv, femu_grpc_stream_ref_t ref, void *state) {
+  grpc_pull_t *pull = (grpc_pull_t *)state;
+  if (!pull->has_request) {
+    /* tonic's unary server when the client sends no message. */
+    (void)femu_server_grpc_stream_close(srv, ref, FEMU_PS_GRPC_INTERNAL, "Missing request message.");
+    return;
+  }
+  ps_port_t *port = pull->port;
+  if (port->pull_count == port->pull_cap) {
+    size_t cap = port->pull_cap == 0U ? 8U : port->pull_cap * 2U;
+    grpc_pull_t **grown = (grpc_pull_t **)realloc(port->pulls, cap * sizeof(grpc_pull_t *));
+    if (grown == NULL) {
+      (void)femu_server_grpc_stream_close(srv, ref, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory");
+      return;
+    }
+    port->pulls = grown;
+    port->pull_cap = cap;
+  }
+  port->pulls[port->pull_count++] = pull;
+  pull->waiting = true;
+  pull->next_poll_ms = port->tick_ms + PULL_POLL_MS;
+  pull->deadline_ms = port->tick_ms + PULL_WAIT_MS;
+  grpc_pull_run(srv, pull, false);
+}
+
+static void grpc_pull_end(femu_server_t *srv, void *state, bool cancelled) {
+  (void)srv;
+  (void)cancelled;
+  grpc_pull_t *pull = (grpc_pull_t *)state;
+  grpc_pull_unlist(pull);
+  free(pull->request);
+  free(pull);
+}
+
+/* Polls the waiting Pulls every 25 ms; at 20 s the last (empty) answer goes out. A run may end the stream, which
+ * unlists it, so the walk restarts from the list as it is. */
+static void grpc_pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now) {
+  for (size_t i = 0U; i < port->pull_count;) {
+    grpc_pull_t *pull = port->pulls[i];
+    bool final = now >= pull->deadline_ms;
+    if (!final && now < pull->next_poll_ms) {
+      i++;
+      continue;
+    }
+    pull->next_poll_ms = now + PULL_POLL_MS;
+    grpc_pull_run(srv, pull, final);
+    if (i < port->pull_count && port->pulls[i] == pull) i++;
+  }
+}
+
 static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                             const femu_http1_req_t *req) {
   ps_port_t *port = (ps_port_t *)ctx;
@@ -253,6 +465,7 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
     femu_ps_rest_reply_free(&reply);
     held_remove(port, i);
   }
+  grpc_pulls_tick(srv, port, now);
 }
 
 /* The 20 s bound: the last empty answer goes out (`pull_unary` returns it at the deadline). */
@@ -278,8 +491,15 @@ static void ps_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, voi
   }
 }
 
+static const femu_grpc_stream_route_t k_grpc_routes[] = {
+    {PULL_PATH, grpc_pull_open, grpc_pull_message, grpc_pull_half_close, NULL, grpc_pull_end},
+};
+
 const femu_product_ops_t femu_ps_product_ops = {
     .name = "pubsub",
+    .grpc_streams = k_grpc_routes,
+    .grpc_stream_count = sizeof(k_grpc_routes) / sizeof(k_grpc_routes[0]),
+    .grpc_unary = ps_grpc_unary,
     /* rest.rs `MAX_JSON_BYTES`: the strict bound is checked in the handler, so the port admits the larger one. */
     .max_body_bytes = FEMU_PS_REST_MAX_JSON_BYTES + 1U,
     .hold_ms = PULL_WAIT_MS,

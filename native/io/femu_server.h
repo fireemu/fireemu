@@ -121,7 +121,8 @@ typedef struct {
   bool bidi_is_listen;
   bool bidi_close_after_data;
   uint32_t bidi_close_status;
-  char bidi_close_msg[128];
+  /* A product route's status messages echo resource names and documentation links (Pub/Sub's run past 200 bytes). */
+  char bidi_close_msg[1024];
   femu_grpc_listen_stream_t *listen_state;
   femu_grpc_write_stream_t *write_state;
   /* A stream a product's route serves (`femu_grpc_stream_route_t`), with the state its `on_open` made. */

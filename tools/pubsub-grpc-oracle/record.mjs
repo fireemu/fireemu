@@ -230,9 +230,12 @@ if (process.argv[2] === "--compare") {
     const config = configFor(work, entry.set, entry.strict, entry.token);
     const cases = entry.cases.map((c) => ({ name: c.name, method: "Publisher/GetTopic", path: c.path, requestHex: c.sent, authorization: c.authorization }));
     const got = await withServer("femu", binary, config, (port) => runCases(root, port, cases));
+    // tonic writes `#` as `%23`, which grpc-js's decodeURI leaves in place; femu's encoder never escapes it (and the
+    // reference's strict middleware restores it). Both decode to the same text, which is what is compared.
+    const text = (details) => details.replaceAll("%23", "#");
     entry.cases.forEach((want, i) => {
       const g = got[i];
-      if (want.code !== g.code || want.details !== g.details || want.response !== g.response) {
+      if (want.code !== g.code || text(want.details) !== text(g.details) || want.response !== g.response) {
         differ++;
         console.log(entry.set, want.name, `want ${want.code} ${JSON.stringify(want.details)}`, `got ${g.code} ${JSON.stringify(g.details)}`);
       }
