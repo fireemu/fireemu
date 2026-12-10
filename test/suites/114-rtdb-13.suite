@@ -14,3 +14,9 @@ test_rtdb_13_string_bounds
 test_rtdb_13_work_bounds
 test_rtdb_13_hostile
 test_rtdb_13_oom
+test_rtdb_13_rest_settings
+test_rtdb_13_rest_reads
+test_rtdb_13_rest_writes
+test_rtdb_13_rest_namespaces
+test_rtdb_13_rest_verified_auth
+test_rtdb_13_rest_oom

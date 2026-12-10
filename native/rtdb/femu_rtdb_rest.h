@@ -12,9 +12,12 @@
  * - femu_rtdb_rest.c: the database (one tree per namespace), who a request is, and the handlers.
  * - femu_rtdb_server.c: the product port (HTTP in, HTTP out) and the daemon's options.
  *
+ * - femu_rtdb_rules_store.c, femu_rtdb_rules_eval.c: the rules loaded for each namespace and their decisions.
+ *
  * Not served yet, and answered by the one interim refusal `femu_rtdb_rest_pending` until their units land: `PATCH`
- * (RTDB-6), event streams (RTDB-7), and loading rules with `PUT /.settings/rules.json` (RTDB-13). No rules are ever
- * loaded here, so a request is judged by the rules mode alone (`RulesMode`).
+ * (RTDB-6), event streams (RTDB-7), and the rules coverage report (`/.inspect/coverage`). A namespace whose rules
+ * were loaded (`PUT /.settings/rules.json`, femu_rtdb_db_load_rules) is judged by them; any other by the rules mode
+ * (`RulesMode`).
  *
  * One request is handled from start to end inside `femu_rtdb_rest_handle`, on the reactor thread: the comparison of a
  * conditional write and the write itself are one step, and nothing else runs between them. */
@@ -269,6 +272,11 @@ void femu_rtdb_db_destroy(femu_rtdb_db_t *db);
 const femu_rtdb_tree_t *femu_rtdb_db_tree(const femu_rtdb_db_t *db, femu_slice_t ns);
 /* The namespaces a request reached. */
 size_t femu_rtdb_db_namespace_count(const femu_rtdb_db_t *db);
+
+/* `load_rules`: loads `text` (any bytes) as the rules of `ns`, as `PUT /.settings/rules.json` would. False when the
+ * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request
+ * would answer; NULL otherwise) or memory ran out. */
+bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len);
 
 /* `declare_index`: declares `.indexOn: spec` at `path` of `ns` (the rules will declare them; tests do directly). */
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec);

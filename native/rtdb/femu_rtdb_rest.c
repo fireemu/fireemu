@@ -1,9 +1,11 @@
 /* The REST API of the Realtime Database (fireemu-adapter-database/src/rest.rs, access.rs, scala_map.rs).
  *
  * One request runs through the checks in the official emulator's order (`dispatch`) and is answered before the
- * function returns. Access control: no rules are loaded in this unit, so a request passes when its credential is the
- * owner's or when the database allows everything (`RulesMode`); the strict profile refuses a credential that names
- * no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
+ * function returns. Access control (access.rs `may_read`, `may_write`): the owner's credential passes, and so does an
+ * administrator while the database allows everything; any other request is judged by the rules loaded for its
+ * namespace (femu_rtdb_rules_eval.c), or without them by the rules mode (`RulesMode`). `auth` is built only from a
+ * verified token's claims or an accepted administrator's override, never from anything else the client sends. The
+ * strict profile refuses a credential that names no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
  * write goes to that namespace's own tree. */
 
 #include "femu_rtdb_rest.h"
@@ -14,6 +16,8 @@
 
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_push_id.h"
+#include "femu_rtdb_rules_eval.h"
+#include "femu_rtdb_rules_store.h"
 
 #define OWNER "owner"
 #define PARSE_ERROR "Invalid data; couldn't parse JSON object, array, or value."
@@ -91,6 +95,8 @@ struct femu_rtdb_db {
   rest_index_t *indexes;
   size_t index_count;
   size_t index_cap;
+  /* The rules loaded for each namespace (`self.rules`). */
+  femu_rtdb_rules_store_t *loaded;
 };
 
 void femu_rtdb_rest_options_init(femu_rtdb_rest_options_t *options) {
@@ -121,6 +127,12 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   }
   memcpy(db->default_namespace, name.ptr, name.len + 1U);
   db->options.default_namespace = db->default_namespace;
+  db->loaded = step_ok() ? femu_rtdb_rules_store_create() : NULL;
+  if (db->loaded == NULL) {
+    free(db->default_namespace);
+    free(db);
+    return NULL;
+  }
   if (db->options.arena_max_bytes == 0U) db->options.arena_max_bytes = FEMU_RTDB_REST_ARENA_MAX_BYTES;
   if (db->options.response_max_bytes == 0U) db->options.response_max_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
   femu_rtdb_push_id_init(&db->push_ids, seed);
@@ -140,6 +152,7 @@ void femu_rtdb_db_destroy(femu_rtdb_db_t *db) {
     free(db->indexes[i].spec);
   }
   free(db->indexes);
+  femu_rtdb_rules_store_destroy(db->loaded);
   free(db->default_namespace);
   free(db);
 }
@@ -199,6 +212,19 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   db->namespaces[slot] = made;
   db->namespace_count++;
   return &made->tree;
+}
+
+bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
+  uint8_t checked[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  size_t checked_len = 0U;
+  *detail = NULL;
+  *detail_len = 0U;
+  /* `load_rules`: the name must be one the router answers as it is. */
+  if (!femu_rtdb_namespace_route(true, ns, false, ns, ns, checked, sizeof(checked), &checked_len) ||
+      checked_len != ns.len || (ns.len > 0U && memcmp(checked, ns.ptr, ns.len) != 0)) {
+    return false;
+  }
+  return femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) == FEMU_RTDB_RULES_SET_OK;
 }
 
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec) {
@@ -354,6 +380,8 @@ typedef struct {
   femu_rtdb_path_t path;
   femu_rtdb_output_t output;
   femu_rtdb_access_t access;
+  /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
+  const femu_rtdb_json_t *auth;
   bool want_etag;
   bool has_if_match;
   bool has_if_none_match;
@@ -645,23 +673,13 @@ bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_sli
 }
 
 bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_arena_t *arena) {
-  femu_rtdb_json_read_t read;
-  if (femu_rtdb_json_read(claims_json.ptr, claims_json.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
-  if (read.json->kind != FEMU_RTDB_JSON_OBJECT) return false;
-  /* `auth_from_claims`: the emulator profile wants an `iat` the official emulator reads as a number; strict keeps
-   * its own reading (`sub` first, then an `iat` that parsed as a number). */
-  if (!strict && !read.iat_is_number) return false;
-  const femu_rtdb_json_t *sub = femu_rtdb_json_member(read.json, "sub");
-  if (sub == NULL || sub->kind != FEMU_RTDB_JSON_STRING) return false;
-  if (strict) {
-    const femu_rtdb_json_t *iat = femu_rtdb_json_member(read.json, "iat");
-    if (iat == NULL || iat->kind != FEMU_RTDB_JSON_NUMBER) return false;
-  }
-  return true;
+  const femu_rtdb_json_t *auth;
+  bool oom;
+  return femu_rtdb_auth_from_claims(claims_json, strict, arena, &auth, &oom);
 }
 
-/* `Credentials::user`: whether an `auth=` ID token presented to `ns` names a user. */
-static bool token_names_user(const rest_call_t *call, femu_slice_t token) {
+/* `Credentials::user`: whether an `auth=` ID token presented to `ns` names a user, and the `auth` it gives. */
+static bool token_names_user(const rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth) {
   const femu_rtdb_rest_options_t *options = &call->db->options;
   femu_slice_t claims;
   if (options->id_tokens != NULL) {
@@ -669,11 +687,13 @@ static bool token_names_user(const rest_call_t *call, femu_slice_t token) {
   } else if (!femu_rtdb_jwt_claims_text(token, call->arena, &claims)) {
     return false;
   }
-  return femu_rtdb_claims_name_user(claims, options->credentials_strict, call->arena);
+  bool oom;
+  /* Memory that ran out names no one: the request is judged as anonymous or refused, never granted more. */
+  return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, &oom);
 }
 
 /* `Access::from_rest`: false for a credential the strict profile refuses (or one whose Rules input does not read). */
-static bool access_from_rest(const rest_call_t *call, const femu_rtdb_params_t *params, femu_rtdb_access_t *out) {
+static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params, femu_rtdb_access_t *out) {
   bool strict = call->db->options.credentials_strict;
   femu_slice_t authorization, token, text;
   bool has_token = false;
@@ -699,6 +719,7 @@ static bool access_from_rest(const rest_call_t *call, const femu_rtdb_params_t *
     }
     if (read.json->kind == FEMU_RTDB_JSON_OBJECT) {
       *out = FEMU_RTDB_ACCESS_ADMIN_AS_USER;
+      call->auth = read.json;
       return true;
     }
     return false;
@@ -707,8 +728,10 @@ static bool access_from_rest(const rest_call_t *call, const femu_rtdb_params_t *
     *out = FEMU_RTDB_ACCESS_ANONYMOUS;
     return true;
   }
-  if (token_names_user(call, token)) {
+  const femu_rtdb_json_t *auth = NULL;
+  if (token_names_user(call, token, &auth)) {
     *out = FEMU_RTDB_ACCESS_USER;
+    call->auth = auth;
     return true;
   }
   if (strict) return false;
@@ -756,7 +779,9 @@ static void refuse_read(femu_rtdb_refusal_t *refusal, bool streaming) {
 /* `Database::access`: who the request is, or the refusal of a credential that names no one under strict. */
 static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, bool streaming, bool data_read,
                            femu_rtdb_refusal_t *refusal) {
+  call->auth = NULL;
   if (access_from_rest(call, params, &call->access)) return true;
+  call->auth = NULL;
   /* What production answered in the G10 recording, for a data read that is not an event stream and only under the
    * strict profile: an access token other than the owner's is an unauthorized request; an opaque `auth=` token
    * names no one, so the request is unauthenticated and no identity is granted. */
@@ -776,9 +801,93 @@ static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, 
   return false;
 }
 
-/* `may_read` and `may_write` while no rules are loaded. */
-static bool may_access(const rest_call_t *call) {
+/* `bypasses`: the owner, or an administrator while everything is allowed (`femu_rtdb_access_administers`). */
+static bool bypasses(const rest_call_t *call) {
+  return femu_rtdb_access_administers((uint32_t)call->access, call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL);
+}
+
+/* What a request may do while its namespace has no rules (`RulesMode`). */
+static bool rules_mode_allows(const rest_call_t *call) {
   return femu_rtdb_access_allowed((uint32_t)call->access, call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL);
+}
+
+static femu_rtdb_requester_t requester_of(const rest_call_t *call) {
+  femu_rtdb_requester_t who;
+  who.auth = call->auth;
+  who.now = call->now_ms;
+  /* The emulator profile reads a regular expression as the official emulator's jar does (`with_jar_dialect`). */
+  who.jar_dialect = !call->db->options.core.production_shapes;
+  return who;
+}
+
+/* `may_read`: whether the request may read its path with `query` (NULL: none), as a read of `kind`. */
+static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_read_kind_t kind) {
+  if (bypasses(call)) return true;
+  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
+  if (rules == NULL) return rules_mode_allows(call);
+  femu_rtdb_requester_t who = requester_of(call);
+  return femu_rtdb_rules_can_read(rules, femu_rtdb_db_tree(call->db, call->ns), &call->path, query, kind, &who);
+}
+
+typedef enum { WRITE_DENIED = 0, WRITE_ALLOWED, WRITE_OOM } write_verdict_t;
+
+/* `may_write`: whether the request may make its write: a set of `value` at `path` (`entries` NULL), or an update of
+ * `count` `entries` below `path` (`WriteOp::Update`, for multi-path updates: every path of the update must be
+ * allowed). A write the tree refuses is allowed here and refused by the caller with its own answer, as the reference
+ * does. The write is tried on an O(1) copy of the namespace's tree, which is dropped before this returns. */
+static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path, const femu_rtdb_json_t *value,
+                                 const femu_rtdb_update_entry_t *entries, size_t count) {
+  if (bypasses(call)) return WRITE_ALLOWED;
+  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
+  if (rules == NULL) return rules_mode_allows(call) ? WRITE_ALLOWED : WRITE_DENIED;
+  const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
+  size_t written_count = entries != NULL ? count : 1U;
+  femu_rtdb_path_t *written = (femu_rtdb_path_t *)femu_arena_alloc(call->arena, (written_count + 1U) * sizeof(*written));
+  femu_rtdb_tree_t *after = (femu_rtdb_tree_t *)femu_arena_alloc(call->arena, sizeof(*after));
+  if (written == NULL || after == NULL) return WRITE_OOM;
+  /* A namespace no request reached is an empty tree, and is not made here. */
+  const femu_rtdb_tree_t *before = femu_rtdb_db_tree(call->db, call->ns);
+  femu_rtdb_tree_t empty;
+  if (before == NULL) {
+    if (!femu_rtdb_tree_init(&empty, limits)) return WRITE_OOM;
+    before = &empty;
+  }
+  femu_rtdb_tree_save_scope(before, after);
+  femu_rtdb_sv_context_t context = {call->now_ms};
+  femu_rtdb_err_t err;
+  size_t n = 0U;
+  if (entries == NULL) {
+    err = femu_rtdb_tree_set(after, path, value, context, NULL);
+    written[n++] = *path;
+  } else {
+    err = femu_rtdb_tree_update(after, path, entries, count, context);
+    for (size_t i = 0U; i < count; i++) {
+      if (femu_rtdb_path_join_parse(path, entries[i].path, entries[i].path_len, limits, &written[n]) == FEMU_RTDB_OK) n++;
+    }
+  }
+  write_verdict_t verdict;
+  if (err == FEMU_RTDB_ERR_OOM) {
+    verdict = WRITE_OOM;
+  } else if (err != FEMU_RTDB_OK) {
+    verdict = WRITE_ALLOWED;
+  } else {
+    femu_rtdb_requester_t who = requester_of(call);
+    verdict = femu_rtdb_rules_can_write(rules, before, after, written, n, &who) ? WRITE_ALLOWED : WRITE_DENIED;
+  }
+  femu_rtdb_tree_destroy(after);
+  if (before == &empty) femu_rtdb_tree_destroy(&empty);
+  return verdict;
+}
+
+/* Answers a write `may_write` did not allow; false when it did. */
+static bool refuse_write(rest_call_t *call, write_verdict_t verdict) {
+  if (verdict == WRITE_ALLOWED) return false;
+  if (verdict == WRITE_OOM) {
+    answer_out_of_memory(call->response);
+  } else {
+    answer_error(call->response, 401U, "Permission denied");
+  }
+  return true;
 }
 
 /* --- Reads --- */
@@ -1098,10 +1207,11 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
   const femu_rtdb_json_t *value = body != NULL ? body->json : &k_null;
   bool conditional = call->has_if_match || call->has_if_none_match;
   /* A conditional write answers with the value it compares, so it needs the read as well as the write, both checked
-   * before the comparison. Without rules the two are one question. */
-  if (conditional && !may_access(call)) {
-    answer_error(call->response, 401U, "Permission denied");
-    return;
+   * before the comparison (a body that does not parse is not judged as a write). */
+  if (conditional) {
+    write_verdict_t verdict = value != NULL ? may_write(call, &call->path, value, NULL, 0U) : WRITE_ALLOWED;
+    if (verdict == WRITE_ALLOWED && !may_read(call, NULL, FEMU_RTDB_READ_CHECK)) verdict = WRITE_DENIED;
+    if (refuse_write(call, verdict)) return;
   }
   femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
   if (tree == NULL) {
@@ -1125,10 +1235,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_error(call->response, 400U, PARSE_ERROR);
     return;
   }
-  if (!may_access(call)) {
-    answer_error(call->response, 401U, "Permission denied");
-    return;
-  }
+  if (refuse_write(call, may_write(call, &call->path, value, NULL, 0U))) return;
   femu_rtdb_tree_t written;
   if (!femu_rtdb_tree_init(&written, &call->db->options.core.limits)) {
     answer_out_of_memory(call->response);
@@ -1162,10 +1269,12 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_error(call->response, 400U, PARSE_ERROR);
     return;
   }
-  if (!may_access(call)) {
-    answer_error(call->response, 401U, "Permission denied");
-    return;
+  femu_rtdb_path_t pushed;
+  if (femu_rtdb_path_child(&call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, &pushed) != FEMU_RTDB_OK) {
+    /* The push child is past what a path holds: the tree refuses it below. */
+    pushed = call->path;
   }
+  if (refuse_write(call, may_write(call, &pushed, body->json, NULL, 0U))) return;
   femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
   if (tree == NULL) {
     answer_out_of_memory(call->response);
@@ -1220,8 +1329,8 @@ static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rt
 
 /* --- The rules route and the inspection route --- */
 
-/* `settings`: `/.settings/rules.json`, for an administrator. No rules are loaded here, so a read answers the default
- * text of the rules mode; loading waits for the rules unit. */
+/* `settings`: `/.settings/rules.json`, for an administrator: a read answers the rules text of the namespace (what was
+ * loaded, else the default of the rules mode), a `PUT` loads its body as the namespace's rules. */
 static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice_t method) {
   bool allow_all = call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL;
   size_t start = 0U, end = raw_path.len;
@@ -1233,16 +1342,40 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
     return;
   }
   if (slice_is(method, "GET")) {
-    const char *text = allow_all ? "{\n    \"rules\": {\n        \".read\": true,\n        \".write\": true\n    }\n}"
-                                 : "{\n    \"rules\": {\n        \".read\": false,\n        \".write\": false\n    }\n}";
+    const char *fallback = allow_all ? "{\n    \"rules\": {\n        \".read\": true,\n        \".write\": true\n    }\n}"
+                                     : "{\n    \"rules\": {\n        \".read\": false,\n        \".write\": false\n    }\n}";
+    femu_slice_t text = femu_slice_from_cstr(fallback);
+    (void)femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
     reset_answer(call->response);
     call->response->status = 200U;
     json_headers(call->response);
-    if (!femu_rtdb_text_append(&call->response->body, (const uint8_t *)text, strlen(text))) answer_out_of_memory(call->response);
+    if (!femu_rtdb_text_append(&call->response->body, text.ptr, text.len)) answer_out_of_memory(call->response);
     return;
   }
   if (slice_is(method, "PUT")) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_RULES_PUT, call->response);
+    static const char k_ok[] = "{\"status\":\"ok\"}";
+    char *detail = NULL;
+    size_t detail_len = 0U;
+    switch (femu_rtdb_rules_store_set(call->db->loaded, call->ns, call->request->body.ptr, call->request->body.len,
+                                      &detail, &detail_len)) {
+      case FEMU_RTDB_RULES_SET_OK:
+        reset_answer(call->response);
+        call->response->status = 200U;
+        json_headers(call->response);
+        if (!femu_rtdb_text_append(&call->response->body, (const uint8_t *)k_ok, sizeof(k_ok) - 1U)) {
+          answer_out_of_memory(call->response);
+        }
+        break;
+      case FEMU_RTDB_RULES_SET_REFUSED: {
+        femu_rtdb_refusal_t refusal = {400U, false, femu_slice_from_bytes((const uint8_t *)detail, detail_len)};
+        answer_refusal(call->response, &refusal);
+        break;
+      }
+      case FEMU_RTDB_RULES_SET_OOM:
+        answer_out_of_memory(call->response);
+        break;
+    }
+    free(detail);
     return;
   }
   answer_error(call->response, 405U, "Unsupported request type");
@@ -1332,7 +1465,17 @@ static bool read_condition(rest_call_t *call, femu_slice_t method, femu_rtdb_ref
 static bool check_index(rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_refusal_t *refusal) {
   char spec[FEMU_RTDB_MAX_PATH_BYTES + 8U], shown[FEMU_RTDB_PATH_CAP_BYTES + 8U], text[sizeof(spec) + sizeof(shown) + 96U];
   if (!femu_rtdb_required_index(query, spec, sizeof(spec))) return true;
-  if (index_declared(call->db, call->ns, &call->path, spec)) return true;
+  /* Loaded rules declare the indexes; without them, what tests declared directly. */
+  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
+  if (rules != NULL) {
+    size_t count = 0U, spec_len = strlen(spec);
+    const femu_rtdb_rules_name_t *names = femu_rtdb_rules_index_on(rules, &call->path, &count);
+    for (size_t i = 0U; i < count; i++) {
+      if (names[i].len == spec_len && (spec_len == 0U || memcmp(names[i].text, spec, spec_len) == 0)) return true;
+    }
+  } else if (index_declared(call->db, call->ns, &call->path, spec)) {
+    return true;
+  }
   size_t shown_len = femu_rtdb_path_format(&call->path, shown, sizeof(shown));
   int n = snprintf(text, sizeof(text), "Index not defined, add \".indexOn\": \"%s\", for path \"%.*s\", to the rules", spec,
                    (int)shown_len, shown);
@@ -1500,7 +1643,9 @@ static void dispatch(rest_call_t *call) {
     has_query = false;
   }
   /* The rules come before the index (the official emulator's order). */
-  if (!writing && !may_access(call)) {
+  femu_rtdb_read_kind_t kind =
+      streaming ? FEMU_RTDB_READ_STREAM : call->output.shallow ? FEMU_RTDB_READ_CHECK : FEMU_RTDB_READ_GET;
+  if (!writing && !may_read(call, has_query ? query : NULL, kind)) {
     refuse_read(&refusal, streaming);
     answer_refusal(call->response, &refusal);
     return;

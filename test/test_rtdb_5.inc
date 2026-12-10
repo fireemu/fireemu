@@ -566,9 +566,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_access_routes(void) {
   CHECK(rt5_refused(rt5_do(db, "PUT", "/.settings/rules.json", NULL, "{}"), 403U, "Permission denied."));
   CHECK(rt5_refused(rt5_do(db, "DELETE", "/.settings/rules.json", RT5_OWNER, NULL), 405U, "Unsupported request type"));
   CHECK(rt5_refused(rt5_do(db, "POST", "/.settings/rules.json", RT5_OWNER, "{}"), 405U, "Unsupported request type"));
-  /* Loading rules waits for the rules unit: the interim refusal, for an administrator only. */
-  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, "{\"rules\":{}}") == 400U);
-  CHECK(g_rt5_resp.pending == FEMU_RTDB_PENDING_RULES_PUT);
+  /* Loading rules (RTDB-13, test_rtdb_13_rest_*): for an administrator only; the namespace is not made by it. */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=loaded", RT5_OWNER, "{\"rules\":{}}") == 200U &&
+        rt5_body_is("{\"status\":\"ok\"}") && g_rt5_resp.pending == FEMU_RTDB_PENDING_NONE);
   /* The rules route answers loopback peers only, whoever asks and however the name is escaped. */
   static const char k_remote[] = "this route answers loopback peers only: network.allowNonLoopbackHosts exposes the "
                                  "emulators, not the control API, rule loading, data clearing or App Check debug-token "

@@ -1,5 +1,5 @@
 /* Realtime Database unit 13: the read and write decisions of loaded rules.
-   test/test_main.c includes this file (after test_rtdb_12.inc, whose table reader it shares); each suite here is
+   test/test_main.c includes this file (after test_rtdb_12.inc and test_rtdb_5.inc, whose table reader and REST helpers it shares); each suite here is
    listed in FEMU_TEST_SUITES_RTDB_13 and in test/suites/114-rtdb-13.suite.
 
    The expected decisions are the official emulator's (test/data/rtdb/rules-eval-records.tsv, written by
@@ -24,7 +24,13 @@
   X(test_rtdb_13_string_bounds)              \
   X(test_rtdb_13_work_bounds)                \
   X(test_rtdb_13_hostile)                    \
-  X(test_rtdb_13_oom)
+  X(test_rtdb_13_oom)                        \
+  X(test_rtdb_13_rest_settings)              \
+  X(test_rtdb_13_rest_reads)                 \
+  X(test_rtdb_13_rest_writes)                \
+  X(test_rtdb_13_rest_namespaces)            \
+  X(test_rtdb_13_rest_verified_auth)         \
+  X(test_rtdb_13_rest_oom)
 
 /* --- Helpers --- */
 
@@ -1209,4 +1215,250 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_oom(void) {
     femu_rtdb_rules_free(rules);
   }
   rt13_tree_free(tree);
+}
+
+/* --- REST: the rules route, and the decisions of loaded rules for every method (access.rs, rest.rs) --- */
+
+#define RT13_RULES                                                                                                    \
+  "{\"rules\":{\"pub\":{\".read\":true,\".write\":true},"                                                            \
+  "\"priv\":{\".read\":\"auth != null && auth.uid == 'u1'\",\".write\":\"auth.uid == 'u1'\","                          \
+  "\"$k\":{\".validate\":\"newData.isNumber()\"}},"                                                                   \
+  "\"q\":{\".read\":\"query.orderByChild == 'h' && query.limitToFirst <= 2\",\".indexOn\":[\"h\"]},"                  \
+  "\"cond\":{\".read\":false,\".write\":true}}}"
+/* Unsigned JWTs: `{"sub":"u2","iat":1700000000}`, and `{"sub":"u1","iat":1700000000,"uid":"u2","admin":true,
+   "firebase":{"sign_in_provider":"password"}}` (a `uid` claim never replaces the subject). */
+#define RT13_JWT_U2 "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MiIsImlhdCI6MTcwMDAwMDAwMH0."
+#define RT13_JWT_RICH                                                                                                 \
+  "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTcwMDAwMDAwMCwidWlkIjoidTIiLCJhZG1pbiI6dHJ1ZSwiZmlyZWJhc2UiOnsic2lnbl9p" \
+  "bl9wcm92aWRlciI6InBhc3N3b3JkIn19."
+
+static femu_rtdb_db_t *rt13_rest_db(bool strict, bool locked, const char *rules) {
+  femu_rtdb_db_t *db = rt5_db(strict, locked);
+  if (rules != NULL) {
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, rules) == 200U && rt5_body_is("{\"status\":\"ok\"}"));
+  }
+  return db;
+}
+
+static bool rt13_denied(unsigned status) { return rt5_refused(status, 401U, "Permission denied"); }
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_settings(void) {
+  static const char k_open[] = "{\n    \"rules\": {\n        \".read\": true,\n        \".write\": true\n    }\n}";
+  femu_rtdb_db_t *db = rt13_rest_db(false, false, NULL);
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json", RT5_OWNER, NULL) == 200U && rt5_body_is(k_open));
+  /* Loaded rules answer their own text, byte for byte. */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, RT13_RULES) == 200U && rt5_body_is("{\"status\":\"ok\"}"));
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json", RT5_OWNER, NULL) == 200U && rt5_body_is(RT13_RULES));
+  /* An administrator other than the owner while everything is allowed (the emulator profile) loads rules too. */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", "Authorization: Bearer any", RT13_RULES) == 200U);
+  /* Text that does not compile is refused with its diagnostics and changes nothing. */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, "{\"rules\":{\".read\":\"nope(\"}}") == 400U);
+  CHECK(g_rt5_resp.pending == FEMU_RTDB_PENDING_NONE && g_rt5_resp.body.len > 0U);
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, "{\"rules\":{\".read\":true}") == 400U);
+  CHECK(rt5_send(db, false, "PUT", "/.settings/rules.json", 21U, RT5_OWNER, "{\"rules\":\0{}}", 13U) == 400U);
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json", RT5_OWNER, NULL) == 200U && rt5_body_is(RT13_RULES));
+  /* Who may not load rules: anyone but an administrator, whatever the token claims, and a remote peer. */
+  CHECK(rt5_refused(rt5_do(db, "PUT", "/.settings/rules.json", NULL, "{\"rules\":{\".read\":true}}"), 403U,
+                    "Permission denied."));
+  CHECK(rt5_refused(rt5_do(db, "PUT", "/.settings/rules.json?auth=" RT5_JWT, NULL, "{\"rules\":{\".read\":true}}"), 403U,
+                    "Permission denied."));
+  CHECK(rt5_refused(rt5_do(db, "PUT", "/.settings/rules.json?auth_variable_override=%7B%22admin%22%3Atrue%7D", NULL,
+                           "{\"rules\":{\".read\":true}}"),
+                    403U, "Permission denied."));
+  CHECK(rt5_send(db, true, "PUT", "/.settings/rules.json", 21U, RT5_OWNER, "{\"rules\":{}}", 12U) == 403U);
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json", RT5_OWNER, NULL) == 200U && rt5_body_is(RT13_RULES));
+  /* A body that is not UTF-8 is read as `from_utf8_lossy` reads it, and answered so. */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=lossy", RT5_OWNER, "{\"rules\":{\".read\":\"'\xff' != 'x'\"}}") == 200U);
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json?ns=lossy", RT5_OWNER, NULL) == 200U &&
+        rt5_body_is("{\"rules\":{\".read\":\"'\xef\xbf\xbd' != 'x'\"}}"));
+  CHECK(rt5_do(db, "GET", "/a.json?ns=lossy", NULL, NULL) == 200U);
+  /* Loading rules does not make the namespace (the inspection makes its own, `fake-server`). */
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=ghost", RT5_OWNER, "{\"rules\":{}}") == 200U);
+  CHECK(rt5_do(db, "GET", "/.inspect/databases.json", NULL, NULL) == 200U &&
+        rt5_body_is("[{\"name\":\"fake-server\"},{\"name\":\"lossy\"}]"));
+  rt5_end(db);
+  /* Locked: only the owner loads rules. */
+  db = rt13_rest_db(false, true, NULL);
+  CHECK(rt5_refused(rt5_do(db, "PUT", "/.settings/rules.json", "Authorization: Bearer any", "{\"rules\":{\".read\":true}}"),
+                    403U, "Permission denied."));
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, "{\"rules\":{\".read\":true}}") == 200U);
+  rt5_end(db);
+  /* Loading from outside a request (a rules file): the name must be one the router answers. */
+  db = rt13_rest_db(false, true, NULL);
+  char *detail = NULL;
+  size_t detail_len = 0U;
+  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr("{\"rules\":{\".read\":true}}"),
+                                &detail, &detail_len));
+  CHECK(detail == NULL && rt5_do(db, "GET", "/a.json", NULL, NULL) == 200U);
+  CHECK(!femu_rtdb_db_load_rules(db, femu_slice_from_cstr("Bad Name"), femu_slice_from_cstr("{\"rules\":{}}"), &detail,
+                                 &detail_len));
+  CHECK(detail == NULL);
+  CHECK(!femu_rtdb_db_load_rules(db, femu_slice_from_cstr("x"), femu_slice_from_cstr("{\"rules\":{\".read\":1+}}"), &detail,
+                                 &detail_len));
+  CHECK(detail != NULL && detail_len > 0U);
+  free(detail);
+  CHECK(rt5_do(db, "GET", "/a.json?ns=x", NULL, NULL) == 401U);
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_reads(void) {
+  femu_rtdb_db_t *db = rt13_rest_db(false, false, RT13_RULES);
+  CHECK(rt5_do(db, "PUT", "/priv/a.json", RT5_OWNER, "5") == 200U);
+  CHECK(rt5_do(db, "GET", "/pub.json", NULL, NULL) == 200U && rt5_body_is("null"));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json", NULL, NULL)));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv/a.json", NULL, NULL)));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/other.json", NULL, NULL)));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/.json", NULL, NULL)));
+  /* A user: `auth` from the token's claims. */
+  CHECK(rt5_do(db, "GET", "/priv.json?auth=" RT5_JWT, NULL, NULL) == 200U && rt5_body_is("{\"a\":5}"));
+  CHECK(rt5_do(db, "GET", "/priv/a.json?auth=" RT5_JWT, NULL, NULL) == 200U && rt5_body_is("5"));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?auth=" RT13_JWT_U2, NULL, NULL)));
+  CHECK(rt5_do(db, "GET", "/priv.json?auth=" RT13_JWT_RICH, NULL, NULL) == 200U);
+  /* A token that names no one is anonymous here (the emulator profile). */
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?auth=" RT5_JWT_NO_SUB, NULL, NULL)));
+  /* The owner and, while everything is allowed, any administrator pass by. */
+  CHECK(rt5_do(db, "GET", "/other.json", RT5_OWNER, NULL) == 200U);
+  CHECK(rt5_do(db, "GET", "/other.json", "Authorization: Bearer any", NULL) == 200U);
+  /* An administrator with an override is judged as the override says, the owner included. */
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?auth_variable_override=null", RT5_OWNER, NULL)));
+  CHECK(rt5_do(db, "GET", "/priv.json?auth_variable_override=%7B%22uid%22%3A%22u1%22%7D", RT5_OWNER, NULL) == 200U);
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?auth_variable_override=%7B%22uid%22%3A%22u2%22%7D", RT5_OWNER, NULL)));
+  /* An override without an administrator's token is not `auth`. */
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?auth_variable_override=%7B%22uid%22%3A%22u1%22%7D", NULL, NULL)));
+  /* Queries: the rules see the query and come before the index. */
+  CHECK(rt5_do(db, "GET", "/q.json?orderBy=%22h%22&limitToFirst=2", NULL, NULL) == 200U);
+  CHECK(rt13_denied(rt5_do(db, "GET", "/q.json?orderBy=%22h%22&limitToFirst=3", NULL, NULL)));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/q.json", NULL, NULL)));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/q.json?shallow=true", NULL, NULL)));
+  CHECK(rt5_refused(rt5_do(db, "GET", "/pub.json?orderBy=%22z%22", NULL, NULL), 400U,
+                    "Index not defined, add \\\".indexOn\\\": \\\"z\\\", for path \\\"/pub\\\", to the rules"));
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv.json?orderBy=%22z%22", NULL, NULL)));
+  /* `.indexOn` comes from the loaded rules, not from what was declared directly. */
+  femu_rtdb_path_t pub = rt13_path("/pub");
+  CHECK(femu_rtdb_db_declare_index(db, femu_slice_from_cstr("fake-server"), &pub, femu_slice_from_cstr("z")));
+  CHECK(rt5_do(db, "GET", "/pub.json?orderBy=%22z%22", NULL, NULL) == 400U);
+  CHECK(rt5_do(db, "GET", "/q.json?orderBy=%22h%22&limitToFirst=1", RT5_OWNER, NULL) == 200U);
+  /* `.priority` is read as a child of its node. */
+  CHECK(rt13_denied(rt5_do(db, "GET", "/priv/.priority.json", NULL, NULL)));
+  CHECK(rt5_do(db, "GET", "/priv/.priority.json?auth=" RT5_JWT, NULL, NULL) == 200U);
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_writes(void) {
+  femu_rtdb_db_t *db = rt13_rest_db(false, false, RT13_RULES);
+  CHECK(rt5_do(db, "PUT", "/priv/a.json?auth=" RT5_JWT, NULL, "5") == 200U);
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/priv/a.json?auth=" RT13_JWT_U2, NULL, "6")));
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/priv/a.json", NULL, "6")));
+  /* `.validate` on the written node. */
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/priv/a.json?auth=" RT5_JWT, NULL, "\"x\"")));
+  /* `.validate` below the written node, for every child the new data holds. */
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/priv.json?auth=" RT5_JWT, NULL, "{\"a\":1,\"b\":\"x\"}")));
+  CHECK(rt5_do(db, "PUT", "/priv.json?auth=" RT5_JWT, NULL, "{\"a\":1,\"b\":2}") == 200U);
+  /* Nothing a refused write tried is left behind. */
+  CHECK(rt5_do(db, "GET", "/priv.json", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"a\":1,\"b\":2}"));
+  /* A deletion: no `.validate` holds a node that ends up absent. */
+  CHECK(rt13_denied(rt5_do(db, "DELETE", "/priv/a.json", NULL, NULL)));
+  CHECK(rt5_do(db, "DELETE", "/priv/a.json?auth=" RT5_JWT, NULL, NULL) == 200U);
+  /* A push is judged at the new child. */
+  CHECK(rt13_denied(rt5_do(db, "POST", "/priv.json", NULL, "7")));
+  CHECK(rt13_denied(rt5_do(db, "POST", "/priv.json?auth=" RT5_JWT, NULL, "\"x\"")));
+  CHECK(rt5_do(db, "POST", "/priv.json?auth=" RT5_JWT, NULL, "7") == 200U);
+  CHECK(rt5_do(db, "PUT", "/pub/x.json", NULL, "{\"y\":1}") == 200U);
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/elsewhere.json", NULL, "1")));
+  /* A priority is written as part of its node. */
+  CHECK(rt5_do(db, "PUT", "/pub/x/.priority.json", NULL, "3") == 200U);
+  CHECK(rt5_do(db, "PUT", "/priv/b/.priority.json?auth=" RT5_JWT, NULL, "3") == 200U);
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/priv/b/.priority.json", NULL, "4")));
+  /* A conditional write needs the read too, before the comparison. */
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/cond.json", "If-Match: \"anything\"", "1")));
+  CHECK(rt5_do(db, "PUT", "/cond.json", NULL, "1") == 200U);
+  CHECK(rt5_do(db, "PUT", "/pub/c.json", "If-Match: \"wrong\"", "1") == 412U);
+  /* The owner passes by; an override is judged. */
+  CHECK(rt5_do(db, "PUT", "/elsewhere.json", RT5_OWNER, "1") == 200U);
+  CHECK(rt13_denied(rt5_do(db, "PUT", "/elsewhere.json?auth_variable_override=null", RT5_OWNER, "1")));
+  CHECK(rt5_do(db, "PUT", "/priv/z.json?auth_variable_override=%7B%22uid%22%3A%22u1%22%7D", RT5_OWNER, "1") == 200U);
+  /* A write the tree refuses keeps its own answer. */
+  CHECK(rt5_do(db, "PUT", "/pub/n/.priority.json", NULL, "3") == 400U);
+  rt5_end(db);
+}
+
+/* The rules of one namespace never judge another; a namespace without rules follows the rules mode. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_namespaces(void) {
+  for (int locked = 0; locked < 2; locked++) {
+    femu_rtdb_db_t *db = rt13_rest_db(false, locked == 1, NULL);
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=a", RT5_OWNER, "{\"rules\":{\".read\":false,\".write\":false}}") == 200U);
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=b", RT5_OWNER, "{\"rules\":{\".read\":true,\".write\":true}}") == 200U);
+    CHECK(rt13_denied(rt5_do(db, "GET", "/x.json?ns=a", NULL, NULL)));
+    CHECK(rt13_denied(rt5_do(db, "PUT", "/x.json?ns=a", NULL, "1")));
+    CHECK(rt5_do(db, "GET", "/x.json?ns=b", NULL, NULL) == 200U);
+    CHECK(rt5_do(db, "PUT", "/x.json?ns=b", NULL, "1") == 200U);
+    /* The namespace a Host header names is judged by its own rules. */
+    CHECK(rt13_denied(rt5_do(db, "GET", "/x.json", "Host: a.firebaseio.com", NULL)));
+    CHECK(rt5_do(db, "GET", "/x.json", "Host: b.firebaseio.com", NULL) == 200U);
+    unsigned status = rt5_do(db, "GET", "/x.json?ns=c", NULL, NULL);
+    CHECK(locked == 1 ? rt13_denied(status) : status == 200U);
+    status = rt5_do(db, "GET", "/x.json?ns=c", "Authorization: Bearer any", NULL);
+    CHECK(locked == 1 ? rt13_denied(status) : status == 200U);
+    /* Under locked access an administrator other than the owner is judged by the rules. */
+    status = rt5_do(db, "GET", "/x.json?ns=a", "Authorization: Bearer any", NULL);
+    CHECK(locked == 1 ? rt13_denied(status) : status == 200U);
+    CHECK(rt5_do(db, "GET", "/x.json?ns=b", "Authorization: Bearer any", NULL) == 200U);
+    CHECK(rt5_do(db, "GET", "/x.json?ns=a", RT5_OWNER, NULL) == 200U);
+    rt5_end(db);
+  }
+}
+
+/* A token's claims become `auth` only after the verifier accepts it; strict refuses one it does not. */
+static bool rt13_verifier(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
+                          femu_slice_t *claims) {
+  (void)ctx;
+  (void)now_ms;
+  (void)arena;
+  static const char k_claims[] = "{\"sub\":\"u1\",\"iat\":1700000000,\"firebase\":{\"sign_in_provider\":\"custom\"}}";
+  if (!femu_slice_eq(token, femu_slice_from_cstr("good")) || !femu_slice_eq(ns, femu_slice_from_cstr("fake-server"))) {
+    return false;
+  }
+  *claims = femu_slice_from_cstr(k_claims);
+  return true;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_verified_auth(void) {
+  static const char k_rules[] =
+      "{\"rules\":{\"p\":{\".read\":\"auth.uid == 'u1' && auth.provider == 'custom' && auth.token.sub == 'u1'\"}}}";
+  for (int strict = 0; strict < 2; strict++) {
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    femu_rtdb_options_init(&options.core, strict == 1);
+    options.credentials_strict = strict == 1;
+    options.id_tokens = rt13_verifier;
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+    CHECK(db != NULL);
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json", RT5_OWNER, k_rules) == 200U);
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=other", RT5_OWNER, k_rules) == 200U);
+    CHECK(rt5_do(db, "GET", "/p.json?auth=good", NULL, NULL) == 200U);
+    /* An unsigned token claiming the same user is no one: refused under strict, anonymous otherwise. */
+    CHECK(rt5_do(db, "GET", "/p.json?auth=" RT5_JWT, NULL, NULL) == 401U);
+    /* The verifier judges per namespace: a token of this one is no user of another. */
+    CHECK(rt5_do(db, "GET", "/p.json?ns=other&auth=good", NULL, NULL) == 401U);
+    rt5_end(db);
+  }
+}
+
+/* An evaluation that runs out of memory denies (the safe side); a request is never allowed that rules deny. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_oom(void) {
+  femu_rtdb_db_t *db = rt13_rest_db(false, false, RT13_RULES);
+  bool reached_end = false;
+  for (size_t n = 1U; n < 200U && !reached_end; n++) {
+    femu_rtdb_rules_eval_debug_fail_at(n);
+    unsigned denied = rt5_do(db, "PUT", "/priv/a.json?auth=" RT13_JWT_U2, NULL, "6");
+    femu_rtdb_rules_eval_debug_fail_at(n);
+    unsigned read = rt5_do(db, "GET", "/priv.json?auth=" RT5_JWT, NULL, NULL);
+    femu_rtdb_rules_eval_debug_fail_at(0U);
+    CHECK(denied == 401U);
+    CHECK(read == 200U || read == 401U);
+    reached_end = read == 200U;
+  }
+  CHECK(reached_end);
+  CHECK(rt5_do(db, "GET", "/priv.json", RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
+  rt5_end(db);
 }
