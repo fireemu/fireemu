@@ -1,5 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
 
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +57,8 @@ typedef struct {
   size_t app_count;
   size_t app_cap;
   bool enabled;
+  bool enabled_named;
+  bool has_block;
   int64_t ttl_seconds;
   femu_appcheck_mode_t modes[3]; /* auth, firestore, storage */
   bool open_exchange;            /* `debugTokens: "any"` */
@@ -112,12 +118,19 @@ typedef struct {
   size_t app_count;
 } ac_capture_t;
 
+typedef enum { AC_KEY_EMPTY, AC_KEY_PREPARING, AC_KEY_READY, AC_KEY_FAILED } ac_key_state_t;
+
 struct femu_appcheck {
   ac_registry_t reg;
   ac_capture_t captures[FEMU_APPCHECK_MAX_CAPTURES];
+  unsigned targets;
+  bool served;
   /* The instance signing key. Never serialized, logged or returned; wiped on destroy. */
   femu_rsa2048_key_t key;
-  bool has_key;
+  atomic_int key_state;
+  atomic_bool cancel_key;
+  pthread_t key_worker;
+  bool key_worker_joinable; /* Reactor-owned. The worker only touches key material and the atomics. */
   uint8_t modulus[FEMU_RSA2048_BYTES];
   char kid[40];
   ac_observed_project_t *observed;
@@ -430,6 +443,9 @@ femu_appcheck_t *femu_appcheck_create(void) {
   femu_appcheck_t *ac = (femu_appcheck_t *)calloc(1U, sizeof(femu_appcheck_t));
   if (ac == NULL) return NULL;
   ac_registry_init(&ac->reg);
+  atomic_init(&ac->key_state, AC_KEY_EMPTY);
+  atomic_init(&ac->cancel_key, false);
+  ac->targets = FEMU_APPCHECK_TARGET_ALL;
   return ac;
 }
 
@@ -550,8 +566,17 @@ void femu_appcheck_drop_dynamic_tokens_capture(femu_appcheck_t *ac, size_t slot)
   ac_capture_free(&ac->captures[slot]);
 }
 
+static void ac_join_key_worker(femu_appcheck_t *ac) {
+  if (!ac->key_worker_joinable) return;
+  /* The only joiner is the reactor, which owns this joinable handle. */
+  if (pthread_join(ac->key_worker, NULL) != 0) abort();
+  ac->key_worker_joinable = false;
+}
+
 void femu_appcheck_destroy(femu_appcheck_t *ac) {
   if (ac == NULL) return;
+  atomic_store_explicit(&ac->cancel_key, true, memory_order_relaxed);
+  ac_join_key_worker(ac);
   for (size_t i = 0U; i < FEMU_APPCHECK_MAX_CAPTURES; i++) ac_capture_free(&ac->captures[i]);
   ac_registry_free(&ac->reg);
   ac_observations_clear(ac);
@@ -561,7 +586,24 @@ void femu_appcheck_destroy(femu_appcheck_t *ac) {
 }
 
 bool femu_appcheck_is_served(const femu_appcheck_t *ac) {
-  return ac != NULL && ac->reg.enabled;
+  return ac != NULL && ac->served;
+}
+
+bool femu_appcheck_is_implicit(const femu_appcheck_t *ac) {
+  return femu_appcheck_is_served(ac) && !ac->reg.enabled;
+}
+
+void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_implicit) {
+  ac->targets = targets;
+  if (!ac->reg.has_block) ac->reg.open_exchange = profile_implicit;
+  bool implicit = !ac->reg.enabled_named && ac->reg.open_exchange;
+  bool selected = (targets & (FEMU_APPCHECK_TARGET_APPCHECK | FEMU_APPCHECK_TARGET_FUNCTIONS)) != 0U;
+  for (unsigned svc = 0U; svc < 3U; svc++) {
+    if (ac->reg.enabled && (targets & (1U << svc)) != 0U && ac->reg.modes[svc] != FEMU_APPCHECK_MODE_OFF) {
+      selected = true;
+    }
+  }
+  ac->served = selected && (ac->reg.enabled || implicit);
 }
 
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
@@ -576,10 +618,27 @@ femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_
   }
 }
 
+femu_appcheck_mode_t femu_appcheck_selected_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
+  if (!femu_appcheck_is_served(ac) || (unsigned)service >= FEMU_APPCHECK_SVC_COUNT ||
+      (ac->targets & (1U << (unsigned)service)) == 0U) return FEMU_APPCHECK_MODE_OFF;
+  return femu_appcheck_service_mode(ac, service);
+}
+
+static ac_key_state_t ac_key_state(const femu_appcheck_t *ac) {
+  return (ac_key_state_t)atomic_load_explicit(&ac->key_state, memory_order_acquire);
+}
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+bool femu_appcheck_debug_key_started(const femu_appcheck_t *ac) {
+  return ac_key_state(ac) != AC_KEY_EMPTY;
+}
+#endif
+
 femu_appcheck_summary_t femu_appcheck_summary(const femu_appcheck_t *ac) {
   if (ac == NULL) return (femu_appcheck_summary_t){0};
   return (femu_appcheck_summary_t){
-      .kid = ac->has_key ? ac->kid : NULL, .app_count = ac->reg.app_count, .token_ttl_seconds = ac->reg.ttl_seconds};
+      .kid = ac_key_state(ac) == AC_KEY_READY ? ac->kid : NULL,
+      .app_count = ac->reg.app_count, .token_ttl_seconds = ac->reg.ttl_seconds};
 }
 
 bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_appcheck_app_summary_t *out) {
@@ -698,12 +757,14 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
 
 static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_t *section) {
   if (section->kind != FEMU_JSON_OBJECT) return "the section must be an object";
+  reg->has_block = true;
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *v = section->u.object_val.members[i].value;
     if (ac_slice_is(key, "enabled")) {
       if (v->kind != FEMU_JSON_BOOL) return "enabled must be a boolean";
       reg->enabled = v->u.bool_val;
+      reg->enabled_named = true;
     } else if (ac_slice_is(key, "tokenSigning")) {
       if (v->kind != FEMU_JSON_STRING || !ac_slice_is(v->u.str_val, "instance-rsa")) {
         return "tokenSigning supports only \"instance-rsa\"";
@@ -780,6 +841,7 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
   }
   ac_registry_free(&ac->reg);
   ac->reg = fresh;
+  femu_appcheck_select(ac, FEMU_APPCHECK_TARGET_ALL, false);
   ac_observations_clear(ac);
   return true;
 }
@@ -1030,16 +1092,54 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
 
 /* --- Signing --- */
 
-static bool ac_ensure_key(femu_appcheck_t *ac) {
-  if (ac->has_key) return true;
-  if (!femu_rsa2048_generate(&ac->key)) return false;
+static bool ac_key_cancelled(const void *ctx) {
+  const femu_appcheck_t *ac = ctx;
+  return atomic_load_explicit(&ac->cancel_key, memory_order_relaxed);
+}
+
+static bool ac_generate_key(femu_appcheck_t *ac) {
+  if (!femu_rsa2048_generate_cancellable(&ac->key, ac_key_cancelled, ac)) {
+    atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
+    return false;
+  }
   femu_rsa2048_public_modulus(&ac->key, ac->modulus);
   uint8_t digest[AC_DIGEST_BYTES];
   femu_sha256(femu_slice_from_bytes(ac->modulus, sizeof(ac->modulus)), digest);
   memcpy(ac->kid, "fireemu-app-check-", 18U);
   ac_hex(digest, 8U, ac->kid + 18U);
-  ac->has_key = true;
+  atomic_store_explicit(&ac->key_state, AC_KEY_READY, memory_order_release);
   return true;
+}
+
+static void *ac_prewarm_key(void *ctx) {
+  (void)ac_generate_key(ctx);
+  return NULL;
+}
+
+bool femu_appcheck_prewarm(femu_appcheck_t *ac) {
+  ac_key_state_t state = ac_key_state(ac);
+  if (state != AC_KEY_EMPTY) return state != AC_KEY_FAILED;
+  /* Inherit a mask that leaves daemon shutdown signals on the reactor. */
+  sigset_t shutdown_signals, previous_mask;
+  (void)sigemptyset(&shutdown_signals);
+  (void)sigaddset(&shutdown_signals, SIGINT);
+  (void)sigaddset(&shutdown_signals, SIGTERM);
+  if (pthread_sigmask(SIG_BLOCK, &shutdown_signals, &previous_mask) != 0) return false;
+  atomic_store_explicit(&ac->key_state, AC_KEY_PREPARING, memory_order_relaxed);
+  int started = pthread_create(&ac->key_worker, NULL, ac_prewarm_key, ac);
+  if (pthread_sigmask(SIG_SETMASK, &previous_mask, NULL) != 0) abort();
+  if (started != 0) {
+    atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
+    return false;
+  }
+  ac->key_worker_joinable = true;
+  return true;
+}
+
+static bool ac_ensure_key(femu_appcheck_t *ac) {
+  ac_join_key_worker(ac);
+  ac_key_state_t state = ac_key_state(ac);
+  return state == AC_KEY_EMPTY ? ac_generate_key(ac) : state == AC_KEY_READY;
 }
 
 const char *femu_appcheck_key_id(femu_appcheck_t *ac) {
@@ -2245,8 +2345,13 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
                           out_reason, out_body);
   }
   femu_slice_t n64;
-  if (!ac_ensure_key(ac) ||
-      femu_base64url_encode(femu_slice_from_bytes(ac->modulus, sizeof(ac->modulus)), arena, &n64) != FEMU_CRYPTO_OK) {
+  if (!ac_ensure_key(ac)) {
+    *out_status = 200U;
+    *out_reason = ac_http_reason(200U);
+    *out_body = femu_slice_from_cstr("{\"keys\":[]}");
+    return true;
+  }
+  if (femu_base64url_encode(femu_slice_from_bytes(ac->modulus, sizeof(ac->modulus)), arena, &n64) != FEMU_CRYPTO_OK) {
     return ac_reply_error(arena, 500U, "INTERNAL", "the App Check signing key is unavailable", NULL, out_status,
                           out_reason, out_body);
   }

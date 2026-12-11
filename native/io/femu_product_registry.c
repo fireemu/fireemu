@@ -1,4 +1,5 @@
 #include "femu_product_registry.h"
+#include "femu_appcheck.h"
 
 #include "femu_ps_port.h"
 
@@ -98,8 +99,19 @@ static bool is_only_space(char ch) {
 }
 
 bool femu_product_selection_parse(const char *only, femu_product_selection_t *out, char *err, size_t err_cap) {
+  static const struct {
+    const char *name;
+    unsigned target;
+  } targets[] = {{"auth", FEMU_APPCHECK_TARGET_AUTH},
+                  {"firestore", FEMU_APPCHECK_TARGET_FIRESTORE},
+                  {"storage", FEMU_APPCHECK_TARGET_STORAGE},
+                  {"functions", FEMU_APPCHECK_TARGET_FUNCTIONS},
+                  {"appcheck", FEMU_APPCHECK_TARGET_APPCHECK}};
   memset(out, 0, sizeof(*out));
-  if (only == NULL) return true;
+  if (only == NULL) {
+    out->appcheck_targets = FEMU_APPCHECK_TARGET_ALL;
+    return true;
+  }
   out->given = true;
   const char *at = only;
   for (;;) {
@@ -110,6 +122,11 @@ bool femu_product_selection_parse(const char *only, femu_product_selection_t *ou
     while (last > first && is_only_space(last[-1])) last--;
     const char *colon = memchr(first, ':', (size_t)(last - first));
     size_t service_len = (size_t)((colon != NULL ? colon : last) - first);
+    for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); i++) {
+      if (strlen(targets[i].name) == service_len && memcmp(first, targets[i].name, service_len) == 0) {
+        out->appcheck_targets |= targets[i].target;
+      }
+    }
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       const char *name = k_products[id].name;
       if (strlen(name) != service_len || memcmp(first, name, service_len) != 0) continue;

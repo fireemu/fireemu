@@ -286,5 +286,9 @@ schedule_tlc ArenaAsanBlocks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAsanBlocks keep_at_target LiveIsPrefix
 schedule_tlc ArenaAllocationFailure "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAllocationFailure reset_clears ReportsFailureForLifetime
+schedule_tlc AppCheckStartup "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckStartup early ExplicitStartsReady
+schedule_tlc_violation AppCheckStartup unjoined StoppedHasNoWorker
+schedule_tlc_violation AppCheckStartup partial ReadyIsComplete
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

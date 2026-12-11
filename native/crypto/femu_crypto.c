@@ -1106,25 +1106,31 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
 /* A test build can make the n-th draw from now, and every one after it, fail as an unreadable source fails
  * (`femu_crypto_debug_fail_random`; 0 switches it off). No other build has the switch. */
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-static size_t g_random_fail_in;
-static size_t g_random_draws;
+#include <stdatomic.h>
+
+/* The App Check key worker can draw entropy while the reactor is also running. */
+static atomic_size_t g_random_fail_in;
+static atomic_size_t g_random_draws;
 void femu_crypto_debug_fail_random(size_t nth) {
-  g_random_fail_in = nth;
+  atomic_store_explicit(&g_random_fail_in, nth, memory_order_relaxed);
 }
 size_t femu_crypto_debug_random_draws(void) {
-  return g_random_draws;
+  return atomic_load_explicit(&g_random_draws, memory_order_relaxed);
 }
 #endif
 
 bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
   if (out == NULL) return len == 0U;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  g_random_draws++;
-  if (g_random_fail_in == 1U) {
+  atomic_fetch_add_explicit(&g_random_draws, 1U, memory_order_relaxed);
+  size_t remaining = atomic_load_explicit(&g_random_fail_in, memory_order_relaxed);
+  while (remaining > 1U &&
+         !atomic_compare_exchange_weak_explicit(&g_random_fail_in, &remaining, remaining - 1U,
+                                                memory_order_relaxed, memory_order_relaxed)) {}
+  if (remaining == 1U) {
     secure_zero_mem(out, len);
     return false;
   }
-  if (g_random_fail_in > 1U) g_random_fail_in--;
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
   arc4random_buf(out, len);
@@ -1471,7 +1477,7 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
 
 /* A random 1024-bit prime with its two top bits set (so that a product of two has exactly 2048 bits) and
  * with p - 1 coprime to the public exponent. */
-static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
+static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS], bool (*cancel)(const void *), const void *ctx) {
   uint8_t composite[RSA_SIEVE_LIMIT];
   memset(composite, 0, sizeof(composite));
   // tmt:ignore[comparison-boundary] 45^2 < 2047..2049 < 46^2; an unsieved table only adds composite trial divisors
@@ -1482,6 +1488,7 @@ static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS]) {
     }
   }
   for (uint32_t attempt = 0U; attempt < 100000U; attempt++) {
+    if (cancel != NULL && cancel(ctx)) return false;
     uint8_t raw[RSA_PRIME_LIMBS * 8U];
     if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
     raw[0] |= 0xC0U;
@@ -1513,7 +1520,7 @@ static uint64_t rsa_inverse_mod_e(uint64_t x) {
   return result;
 }
 
-bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key) {
+bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cancel)(const void *), const void *ctx) {
   if (out_key == NULL) return false;
   memset(out_key, 0, sizeof(*out_key));
   const size_t h = RSA_PRIME_LIMBS;
@@ -1523,7 +1530,7 @@ bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key) {
   uint64_t numerator[RSA_MAX_LIMBS + 1U];
   memset(phi, 0, sizeof(phi));
   memset(numerator, 0, sizeof(numerator));
-  bool ok = rsa_generate_prime(p) && rsa_generate_prime(q) && !rsa_limbs_equal(p, q, h);
+  bool ok = rsa_generate_prime(p, cancel, ctx) && rsa_generate_prime(q, cancel, ctx) && !rsa_limbs_equal(p, q, h);
   if (ok) {
     /* n = p * q */
     for (size_t i = 0U; i < h; i++) {
@@ -1584,6 +1591,10 @@ bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key) {
   secure_zero_mem(numerator, sizeof(numerator));
   if (!ok) femu_rsa2048_wipe(out_key);
   return ok;
+}
+
+bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key) {
+  return femu_rsa2048_generate_cancellable(out_key, NULL, NULL);
 }
 
 #endif /* !C2PULSE */

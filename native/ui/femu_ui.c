@@ -1214,9 +1214,9 @@ static femu_product_verdict_t app_check_summary(femu_server_t *srv, femu_conn_re
   buf_putf(&body,
            ",\"modes\":[{\"mode\":\"%s\",\"service\":\"auth\"},{\"mode\":\"%s\",\"service\":\"firestore\"},"
            "{\"mode\":\"%s\",\"service\":\"storage\"}],\"tokenTtlSeconds\":%lld}",
-           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
-           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
-           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_STORAGE)), (long long)summary.token_ttl_seconds);
+           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
+           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
+           mode_name(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE)), (long long)summary.token_ttl_seconds);
   if (body.oom) {
     buf_free(&body);
     return answered_error(srv, conn, req, 500U, "INTERNAL");

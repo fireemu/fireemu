@@ -47,6 +47,7 @@ extern const femu_product_ops_t femu_product_unimplemented_pubsub_ops;
 typedef struct {
   bool given; /* `--only` was passed */
   bool named[FEMU_PRODUCT_COUNT];
+  unsigned appcheck_targets; /* Selected shared products, Functions, and App Check. */
 } femu_product_selection_t;
 
 /* Reads the `--only` list (`NULL`: not given). Names are separated by commas and trimmed; empty ones are skipped.

@@ -1,5 +1,12 @@
 /* The public App Check projection borrows registry IDs and exports counts and the ready public key ID. */
 #include <assert.h>
+#include <stdatomic.h>
+
+/* This single-threaded harness models a published atomic value without the Clang-only atomic builtins. */
+#undef atomic_init
+#undef atomic_load_explicit
+#define atomic_init(object, value) (*(object) = (value))
+#define atomic_load_explicit(object, order) (*(object))
 
 #include "../../native/services/femu_appcheck.c"
 
@@ -21,7 +28,8 @@ void proof_appcheck_ui_summary(void) {
   bool ready = nondet_bool();
   femu_appcheck_t ac = {.reg = {.projects = projects, .project_count = 2U, .apps = apps, .app_count = count,
                                 .ttl_seconds = FEMU_APPCHECK_DEFAULT_TOKEN_TTL_SECONDS},
-                        .has_key = ready, .kid = "key-id"};
+                        .kid = "key-id"};
+  atomic_init(&ac.key_state, ready ? AC_KEY_READY : (nondet_bool() ? AC_KEY_PREPARING : AC_KEY_FAILED));
   const femu_appcheck_t *registry = nondet_bool() ? &ac : NULL;
   femu_appcheck_summary_t summary = femu_appcheck_summary(registry);
   assert(summary.app_count == (registry ? count : 0U));

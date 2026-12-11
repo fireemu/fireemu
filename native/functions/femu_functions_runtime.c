@@ -745,6 +745,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   fn_db_free(&sec_json);
   envp[ecnt] = NULL;
 
+  /* Key preparation may be running on another thread; resolve the limit before the child calls execve. */
+  long file_limit = sysconf(_SC_OPEN_MAX);
+  int max_fd = file_limit < 0 || file_limit > 4096 ? 1024 : (int)file_limit;
   pid_t pid = fork();
   if (pid < 0) {
     for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
@@ -763,8 +766,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     (void)dup2(p_out[1], STDOUT_FILENO);
     (void)dup2(p_err[1], STDERR_FILENO);
 
-    int max_fd = (int)sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
     for (int fd = 3; fd < max_fd; fd++) {
       (void)close(fd);
     }
