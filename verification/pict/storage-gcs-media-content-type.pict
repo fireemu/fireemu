@@ -1,0 +1,5 @@
+Profile: Emulator, Strict
+Record: Current, Legacy, Archived
+Content: Default, Normal, Empty
+
+IF [Record] = "Archived" THEN [Profile] = "Strict";
