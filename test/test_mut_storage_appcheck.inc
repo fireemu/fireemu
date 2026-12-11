@@ -19,6 +19,7 @@
   X(test_mut_storage_gcs_metadata_pict)          \
   X(test_mut_storage_gcs_patch_admission_pict)   \
   X(test_mut_storage_gcs_unsigned_metadata_pict) \
+  X(test_mut_storage_gcs_negative_zero_pict)      \
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
   X(test_mut_storage_events)                     \
@@ -1788,13 +1789,21 @@ static FEMU_TEST_NOINLINE void test_mut_storage_gcs_patch_admission_pict(void) {
   CHECK(fclose(table) == 0);
 }
 
-static void mst_gcs_unsigned_metadata_row(const char *profile, const char *number, const char *shape) {
+static void mst_gcs_numeric_metadata_row(const char *profile, const char *number, const char *shape) {
   static const struct {
     const char *name;
     const char *input;
     const char *output;
   } numbers[] = {
       {"Zero", "0", "0"},
+      {"NegativeZero", "-0", "-0.0"},
+      {"NegativeFixed", "-0.0", "-0.0"},
+      {"NegativeExponent", "-0e0", "-0.0"},
+      {"NegativeUpperExp", "-0E+10", "-0.0"},
+      {"PositiveFixed", "0.0", "0.0"},
+      {"PositiveExponent", "0e-5", "0.0"},
+      {"NegativeOne", "-1", "-1"},
+      {"QuotedNegativeZero", "\"-0\"", "\"-0\""},
       {"SignedPrecise", "9007199254740993", "9007199254740993"},
       {"SignedMin", "-9223372036854775808", "-9223372036854775808"},
       {"SignedMax", "9223372036854775807", "9223372036854775807"},
@@ -1815,7 +1824,11 @@ static void mst_gcs_unsigned_metadata_row(const char *profile, const char *numbe
   char raw[128], expected[128];
   if (strcmp(shape, "Scalar") == 0) {
     (void)snprintf(raw, sizeof(raw), "%s", input);
-    (void)snprintf(expected, sizeof(expected), "%s", strcmp(number, "Quoted") == 0 ? "9223372036854775809" : output);
+    if (input[0] == '"') {
+      (void)snprintf(expected, sizeof(expected), "%.*s", (int)(strlen(input) - 2U), input + 1);
+    } else {
+      (void)snprintf(expected, sizeof(expected), "%s", output);
+    }
   } else if (strcmp(shape, "Array") == 0) {
     (void)snprintf(raw, sizeof(raw), "[1,%s]", input);
     (void)snprintf(expected, sizeof(expected), "[1,%s]", output);
@@ -1845,7 +1858,7 @@ static void mst_gcs_unsigned_metadata_row(const char *profile, const char *numbe
     CHECK(femu_json_parse(w.body, &arena, &reply) == FEMU_JSON_OK);
     const femu_json_val_t *metadata = femu_json_object_get(&reply, femu_slice_from_cstr("metadata"));
     if (metadata == NULL || !mst_gcs_field_is(metadata, "probe", expected)) {
-      fprintf(stderr, "GCS unsigned metadata %s %s %s expected %s (readback=%u)\n",
+      fprintf(stderr, "GCS numeric metadata %s %s %s expected %s (readback=%u)\n",
               profile, number, shape, expected, readback);
     }
     CHECK(metadata != NULL && mst_gcs_field_is(metadata, "probe", expected));
@@ -1857,8 +1870,8 @@ static void mst_gcs_unsigned_metadata_row(const char *profile, const char *numbe
   femu_arena_destroy(&arena);
 }
 
-static FEMU_TEST_NOINLINE void test_mut_storage_gcs_unsigned_metadata_pict(void) {
-  FILE *table = fopen("verification/pict/storage-gcs-unsigned-metadata.tsv", "r");
+static void mst_run_gcs_numeric_metadata_pict(const char *path, size_t minimum_rows) {
+  FILE *table = fopen(path, "r");
   CHECK(table != NULL);
   char line[96];
   CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tValue\tShape\n") == 0);
@@ -1866,12 +1879,15 @@ static FEMU_TEST_NOINLINE void test_mut_storage_gcs_unsigned_metadata_pict(void)
   while (fgets(line, sizeof(line), table) != NULL) {
     char profile[16], number[20], shape[16];
     CHECK(sscanf(line, "%15s %19s %15s", profile, number, shape) == 3);
-    mst_gcs_unsigned_metadata_row(profile, number, shape);
+    mst_gcs_numeric_metadata_row(profile, number, shape);
     rows++;
   }
-  CHECK(feof(table) && rows >= 54U);
+  CHECK(feof(table) && rows >= minimum_rows);
   CHECK(fclose(table) == 0);
+}
 
+static FEMU_TEST_NOINLINE void test_mut_storage_gcs_unsigned_metadata_pict(void) {
+  mst_run_gcs_numeric_metadata_pict("verification/pict/storage-gcs-unsigned-metadata.tsv", 54U);
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
   femu_json_val_t common;
@@ -1879,11 +1895,29 @@ static FEMU_TEST_NOINLINE void test_mut_storage_gcs_unsigned_metadata_pict(void)
   CHECK(femu_json_parse(input, &arena, &common) == FEMU_JSON_OK && common.kind == FEMU_JSON_DOUBLE);
   CHECK(femu_json_write(&common, &arena, &text) == FEMU_JSON_OK &&
         femu_slice_eq(text, femu_slice_from_cstr("9.223372036854776e+18")));
-  CHECK(femu_json_parse_preserve_u64(input, &arena, &common) == FEMU_JSON_OK &&
+  CHECK(femu_json_parse_preserve_number_kinds(input, &arena, &common) == FEMU_JSON_OK &&
         common.kind == FEMU_JSON_UINT64 && common.u.uint64_val == UINT64_C(9223372036854775809));
   input = femu_slice_from_cstr("9223372036854775807");
-  CHECK(femu_json_parse_preserve_u64(input, &arena, &common) == FEMU_JSON_OK &&
+  CHECK(femu_json_parse_preserve_number_kinds(input, &arena, &common) == FEMU_JSON_OK &&
         common.kind == FEMU_JSON_INT64 && common.u.int64_val == INT64_MAX);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_storage_gcs_negative_zero_pict(void) {
+  mst_run_gcs_numeric_metadata_pict("verification/pict/storage-gcs-negative-zero.tsv", 41U);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_json_val_t value;
+  femu_slice_t bare = femu_slice_from_cstr("-0");
+  CHECK(femu_json_parse(bare, &arena, &value) == FEMU_JSON_OK &&
+        value.kind == FEMU_JSON_INT64 && value.u.int64_val == 0);
+  CHECK(femu_json_parse_preserve_number_kinds(bare, &arena, &value) == FEMU_JSON_OK &&
+        value.kind == FEMU_JSON_DOUBLE && value.u.double_val == 0.0 && signbit(value.u.double_val));
+  const char *floating_zeros[] = {"-0.0", "-0e0", "-0E+10"};
+  for (size_t i = 0U; i < sizeof(floating_zeros) / sizeof(floating_zeros[0]); i++) {
+    CHECK(femu_json_parse(femu_slice_from_cstr(floating_zeros[i]), &arena, &value) == FEMU_JSON_OK &&
+          value.kind == FEMU_JSON_DOUBLE && value.u.double_val == 0.0 && signbit(value.u.double_val));
+  }
   femu_arena_destroy(&arena);
 }
 

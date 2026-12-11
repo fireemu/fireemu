@@ -134,9 +134,9 @@ static inline femu_json_err_t femu_json_parse(femu_slice_t input,
   return femu_json_parse_ex(input, arena, opts, out_root, NULL);
 }
 
-/* The default grammar and depth limit, with bare positive integers above INT64_MAX and through UINT64_MAX
- * represented as FEMU_JSON_UINT64. This is used for GCS metadata serialization. */
-femu_json_err_t femu_json_parse_preserve_u64(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
+/* The default grammar and depth limit with two extra numeric representations for GCS metadata.
+ * Bare -0 is negative binary64 zero. Bare positive integers above INT64_MAX through UINT64_MAX are unsigned. */
+femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
 
 /* O(log K) binary-search lookup on a parsed `FEMU_JSON_OBJECT` */
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key);

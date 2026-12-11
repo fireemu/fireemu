@@ -5142,7 +5142,7 @@ static const char *se_apply_patch(se_ctx_t *c,
 }
 
 /* Parses an optional metadata document; an empty body is `{}`. */
-static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve_u64, const femu_json_val_t **out) {
+static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve_number_kinds, const femu_json_val_t **out) {
   static const femu_json_val_t k_empty = {.kind = FEMU_JSON_OBJECT};
   *out = &k_empty;
   if (trim_ascii_ws(body).len == 0U) return true;
@@ -5150,8 +5150,8 @@ static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve
   femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(c->arena, body);
   if (root == NULL || copy.ptr == NULL) return false;
-  femu_json_err_t error = preserve_u64 ? femu_json_parse_preserve_u64(copy, c->arena, root)
-                                      : femu_json_parse(copy, c->arena, root);
+  femu_json_err_t error = preserve_number_kinds ? femu_json_parse_preserve_number_kinds(copy, c->arena, root)
+                                                : femu_json_parse(copy, c->arena, root);
   if (error != FEMU_JSON_OK) return false;
   *out = root;
   return true;
