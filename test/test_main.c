@@ -13037,6 +13037,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   femu_server_destroy(&srv);
 
   femu_profile_t strict_profile;
+  femu_profile_init(&strict_profile);
   femu_profile_set(&strict_profile, FEMU_PROFILE_STRICT);
   cfg.profile = &strict_profile;
   cfg.functions_task_deadline_seconds = 45U;
