@@ -198,6 +198,10 @@ schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 
 # Registration IDs are shared across apps and are not rewound by restoring a snapshot.
+schedule_tlc SuiteRunnerCompletion "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SuiteRunnerCompletion lost_wait SuccessPreserved
+schedule_tlc_violation SuiteRunnerCompletion ignore_127 FailurePreserved
+schedule_tlc_violation SuiteRunnerCompletion ignore_missing MissingRejected
 schedule_tlc AppCheckDebugManagement "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse
 schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact

@@ -13,31 +13,66 @@ mode=${2:-}
 sh scripts/check-test-suites.sh "$bin" >/dev/null
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/femu-suites.XXXXXX")
-pids=""
 cleanup() {
-  for p in $pids; do kill "$p" 2>/dev/null || true; done
+  trap - EXIT INT TERM
+  jobs -p >"$out/children"
+  while IFS= read -r pid; do
+    parent=$(ps -p "$pid" -o ppid= 2>/dev/null | tr -d '[:space:]')
+    if [ "$parent" = "$$" ]; then kill -TERM "$pid" 2>/dev/null || :; fi
+  done <"$out/children"
+  command wait || :
   rm -rf "$out"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_group() {
+  child=""
+  cancelled=0
+  stop_group() {
+    cancelled=1
+    if [ -n "$child" ]; then
+      kill -TERM "$child" 2>/dev/null || :
+      command wait "$child" 2>/dev/null || :
+      exit 143
+    fi
+  }
+  trap stop_group TERM
+  if [ "$mode" = --leaks ]; then
+    FEMU_TEST_SUITE_FILE="$f" MallocStackLogging=1 leaks --atExit -- "$bin" &
+  else
+    FEMU_TEST_SUITE_FILE="$f" "$bin" &
+  fi
+  child=$!
+  if [ "$cancelled" = 1 ]; then stop_group; fi
+  rc=0
+  command wait "$child" || rc=$?
+  trap - TERM
+  printf '%s\n' "$rc" >"$out/$g.status"
+}
 
 start=$(date +%s)
 for f in test/suites/*.suite; do
-  g=$(basename "$f" .suite)
-  if [ "$mode" = --leaks ]; then
-    FEMU_TEST_SUITE_FILE="$f" MallocStackLogging=1 leaks --atExit -- "$bin" >"$out/$g.log" 2>&1 &
-  else
-    FEMU_TEST_SUITE_FILE="$f" "$bin" >"$out/$g.log" 2>&1 &
-  fi
-  echo "$!" >"$out/$g.pid"
-  pids="$pids $!"
+  g=${f##*/}
+  g=${g%.suite}
+  run_group >"$out/$g.log" 2>&1 &
 done
+
+# Wait for all groups. The worker records its exit status before its PID can be forgotten.
+wait || :
 
 failed=""
 for f in test/suites/*.suite; do
-  g=$(basename "$f" .suite)
-  rc=0
-  wait "$(cat "$out/$g.pid")" || rc=$?
+  g=${f##*/}
+  g=${g%.suite}
+  rc=""
+  if [ -f "$out/$g.status" ]; then IFS= read -r rc <"$out/$g.status" || rc=""; fi
   ok=1
+  case "$rc" in
+    ''|*[!0-9]*) ok=0; reason="no recorded exit status" ;;
+    *) reason="exit $rc" ;;
+  esac
   # leaksは、テストが失敗してもリークが無ければ0を返し得るので、テスト自身の完了行も確かめる。
   grep -qE "^(Selected suites passed|All unit, live loopback E2E)" "$out/$g.log" || ok=0
   if [ "$mode" = --leaks ]; then
@@ -47,11 +82,10 @@ for f in test/suites/*.suite; do
   fi
   if [ "$ok" = 0 ]; then
     failed="$failed $g"
-    echo "== $g (exit $rc)" >&2
+    echo "== $g ($reason)" >&2
     cat "$out/$g.log" >&2
   fi
 done
-pids=""
 
 # FEMU_SUITES_RECHECK=1: 失敗したグループを1つずつ単独でもう一度流し、そこでも失敗したものだけを失敗とする。
 # ミューテーションのASan再判定（scripts/run-mutation.sh）用。tmtcはこのスクリプトを最大-j本同時に流すので、
