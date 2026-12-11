@@ -161,6 +161,10 @@ bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_app
  * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
 
+/* Rotate epochs and drop observations only for projects included in a session reset. */
+typedef bool (*femu_appcheck_project_filter_t)(const void *ctx, femu_slice_t project);
+void femu_appcheck_rotate_epochs_where(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes, const void *ctx);
+
 /* Snapshots (reference `snapshots.rs` `AppCheck`, registry `capture_dynamic_debug_tokens` and
  * `restore_dynamic_debug_tokens`): the dynamic debug-token registrations are session state, captured with a snapshot
  * into one of `FEMU_APPCHECK_MAX_CAPTURES` slots (the services' snapshot slots) and put back by its restore, which
@@ -196,7 +200,7 @@ void femu_appcheck_project_restore_destroy(femu_appcheck_project_restore_t *rest
  * preserves dynamic debug tokens, while removal consumes the same stage as an empty restore. */
 bool femu_appcheck_prepare_session_transition(femu_appcheck_t *ac, femu_slice_t project,
                                              femu_appcheck_project_restore_t **out);
-void femu_appcheck_commit_session_creation(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared);
+void femu_appcheck_commit_session_refresh(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared);
 
 
 /* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or

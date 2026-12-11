@@ -53,7 +53,7 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
             startup = json.loads(ready.read_text())
             base = "http://" + urlsplit(startup["controlUrl"]).netloc
 
-            def request(path, *, body=None, control=False, method=None):
+            def request(path, *, body=None, control=False, method=None, cache_header=False):
                 headers = {"Content-Type": "application/json"}
                 if control:
                     headers["Authorization"] = "Bearer " + startup["controlToken"]
@@ -61,9 +61,11 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
                 req = urllib.request.Request(base + path, data, headers, method=method)
                 try:
                     with urllib.request.urlopen(req, timeout=10) as response:
-                        return response.status, json.load(response)
+                        result = response.status, json.load(response)
+                        return (*result, response.headers.get("Cache-Control")) if cache_header else result
                 except HTTPError as response:
-                    return response.code, json.load(response)
+                    result = response.code, json.load(response)
+                    return (*result, response.headers.get("Cache-Control")) if cache_header else result
 
             yield request
         finally:
@@ -100,14 +102,17 @@ def observation_methods(request, availability):
     for row in rows:
         control = row["Control"] == "Authorized"
         method = row["Method"]
-        status, body = request(OBSERVATIONS, control=control, method=method, body={} if method == "POST" else None)
+        status, body, header = request(OBSERVATIONS, control=control, method=method,
+                                       body={} if method == "POST" else None, cache_header=True)
         if not control and status == 403:
             # The existing native and reference error envelopes differ for missing credentials.
             body = body["error"]["message"]
-        results[f"{availability} {row['Control']} {method}"] = (status, body)
+        results[f"{availability} {row['Control']} {method}"] = (status, body, header)
     # A nonexistent session is still diagnosed before the HTTP method.
     missing = OBSERVATIONS.replace("/default/", "/missing/")
-    assert request(missing, control=True, method="POST", body={})[0] == 404
+    status, _, header = request(missing, control=True, method="POST", body={}, cache_header=True)
+    assert status == 404
+    results[f"{availability} absent session"] = (status, header)
     return results
 
 
@@ -265,13 +270,56 @@ def named_sessions(binary, reference):
     }
 
 
+def scoped_reset(binary, reference):
+    other_project = "demo-appcheck-reset"
+    other_app = "1:456:web:reset"
+    app = {"projectId": other_project, "projectNumber": "456", "appId": other_app, "enabled": True}
+    named = "/v1/sessions/appcheck-reset"
+    default = "/v1/sessions/default"
+    subjects = [(default, PROJECT, APP), (named, other_project, other_app)]
+    with daemon(binary, "2026-02-01T08:00:00Z", reference, extra_apps=[app]) as request:
+        assert request("/v1/sessions", control=True, body={"project": other_project, "name": "appcheck-reset"})[0] == 200
+
+        def invoke(project, app_id):
+            result = request(f"/v1/projects/{project}/apps/{app_id}:exchangeDebugToken", body={"debugToken": SECRET})
+            assert result[0] == 200 and result[1]["token"]
+
+        def observations():
+            return [request(f"{session}/appCheck/observations", control=True, cache_header=True)
+                    for session, _, _ in subjects]
+
+        for _, project, app_id in subjects:
+            path = f"/emulator/v1/projects/{project}/apps/{app_id}/debugTokens"
+            assert request(path, control=True, body={"debugToken": SECRET})[0] == 200
+            invoke(project, app_id)
+        before = observations()
+        assert request(f"{named}/reset", control=True, body={})[0] == 200
+        after_named = observations()
+        invoke(other_project, other_app)
+        before_default = observations()
+        assert request(f"{default}/reset", control=True, body={})[0] == 200
+        after_default = observations()
+        invoke(PROJECT, APP)
+        after_exchange = observations()
+        return dict(zip(("before reset", "after named reset", "repopulated named", "after default reset",
+                         "repopulated default"), (before, after_named, before_default, after_default, after_exchange)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=pathlib.Path)
     parser.add_argument("reference", type=pathlib.Path)
     parser.add_argument("--management", action="store_true", help="compare management lifecycle metadata")
     parser.add_argument("--sessions", action="store_true", help="compare named-session observations and clocks")
+    parser.add_argument("--reset", action="store_true", help="compare scoped reset and observation cache headers")
     args = parser.parse_args()
+    if args.reset:
+        rust = scoped_reset(args.reference.resolve(), True)
+        native = scoped_reset(args.native.resolve(), False)
+        failures = [(name, expected, native[name]) for name, expected in rust.items() if native[name] != expected]
+        assert not failures, ("case, Rust, C", failures)
+        print(f"{len(rust) * 2} App Check scoped observations and cache headers match")
+        return
     if args.sessions:
         rust = named_sessions(args.reference.resolve(), True)
         native = named_sessions(args.native.resolve(), False)
