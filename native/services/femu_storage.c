@@ -4320,8 +4320,8 @@ static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live)
 
 /* A delete of the live object without a generation: archived in a versioned bucket (no Deleted event), removed
  * otherwise. */
-static bool se_remove_live(se_ctx_t *c, const se_obj_meta_t *m) {
-  if (c->strict && se_versioned(c, m->bucket)) return se_archive(c, m, true);
+static bool se_remove_live(se_ctx_t *c, const se_obj_meta_t *m, bool supports_versioning) {
+  if (supports_versioning && se_versioned(c, m->bucket)) return se_archive(c, m, true);
   return se_remove(c, m);
 }
 
@@ -5995,7 +5995,7 @@ static bool se_fb_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     return true;
   }
   if (!found) return se_fb_object_not_found(c);
-  if (!se_remove_live(c, &m)) return true;
+  if (!se_remove_live(c, &m, c->strict)) return true;
   /* Production frames the 204 with `Content-Length: 0` (recorded STORAGE-STRICTNESS-OBS ss-48adbd8e, F2; reference
    * storage.rs:10266); the official emulator sends none. */
   if (c->strict) se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
@@ -6630,7 +6630,7 @@ static bool se_u64_param(se_ctx_t *c, const char *key, bool *has, uint64_t *valu
   return false;
 }
 
-/* The `generation` selector under strict. */
+/* The GCS `generation` selector. */
 static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
   return se_u64_param(c, "generation", has, gen);
 }
@@ -7050,7 +7050,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (del) {
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
     /* By number: gone for good. Without one, a versioned bucket archives the live object instead. */
-    bool done = noncurrent ? se_remove_version(c, &m) : has_gen ? se_remove(c, &m) : se_remove_live(c, &m);
+    bool done = noncurrent ? se_remove_version(c, &m) : has_gen ? se_remove(c, &m) : se_remove_live(c, &m, true);
     if (!done) return true;
     se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
@@ -7090,19 +7090,23 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   femu_slice_t method = c->req->method, want_gen;
   se_obj_meta_t m;
   bool found = false;
-  if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   uint64_t gen = 0ULL;
-  if (found && se_q(c, "generation", &want_gen) && want_gen.len > 0U &&
-      (!femu_svc_parse_u64_strict(want_gen, &gen) || gen != m.generation)) {
-    found = false; /* Only the live generation is kept. */
-  }
   if (se_is(method, "GET")) {
+    bool has_gen = false;
+    if (!se_generation_param(c, &has_gen, &gen)) return true;
+    bool loaded = has_gen ? se_load_generation(c, bucket, name, gen, &m, &found) : se_load(c, bucket, name, &m, &found);
+    if (!loaded) return se_oom(c);
     if (!found) return se_gcs_no_such_object(c, bucket, name, media);
     return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR, gcs_alt_media) : se_reply_gcs_object(c, &m);
   }
+  if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
+  bool has_gen = se_q(c, "generation", &want_gen) && want_gen.len > 0U;
+  if (found && has_gen && (!femu_svc_parse_u64_strict(want_gen, &gen) || gen != m.generation)) {
+    found = false;
+  }
   if (se_is(method, "DELETE")) {
     if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-    if (!se_remove(c, &m)) return true;
+    if (!(has_gen ? se_remove(c, &m) : se_remove_live(c, &m, true))) return true;
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *doc = NULL;
@@ -8215,7 +8219,7 @@ static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t n
                                (int)name.len, (const char *)name.ptr),
                         true);
   }
-  if (!se_remove_live(c, &m)) return true;
+  if (!se_remove_live(c, &m, c->strict)) return true;
   se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }

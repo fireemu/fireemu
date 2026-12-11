@@ -2394,12 +2394,15 @@ static FEMU_TEST_NOINLINE void test_mut_storage_tokens_and_routes(void) {
     CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
   }
 
-  /* JSON API reads of a generation: empty names the live one, any other number none. */
+  /* An absent generation reads the live object. A supplied generation must be an unsigned integer. */
   char gen[32];
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "", NULL, NULL, NULL) == 200U);
   CHECK(mst_field(&w, "generation", gen, sizeof(gen)));
-  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "generation=", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "generation=", NULL, NULL, NULL) == 400U);
+  CHECK(sp_body_has(&w, "invalid generation"));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", "generation=invalid", NULL, NULL, NULL) == 400U);
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", mf_fmt("generation=%s", gen), NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", mf_fmt("generation=%%2B%s", gen), NULL, NULL, NULL) == 200U);
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", strcmp(gen, "9") == 0 ? "generation=8" : "generation=9", NULL, NULL,
                 NULL) == 404U);
 

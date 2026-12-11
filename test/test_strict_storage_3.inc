@@ -19,6 +19,7 @@
   X(test_strict_storage3_versioned_patch)       \
   X(test_storage_gcs_versioned_paging)          \
   X(test_storage_gcs_version_toggle)             \
+  X(test_storage_gcs_version_read_delete)        \
   X(test_strict_storage3_versions_listing)      \
   X(test_strict_storage3_versions_filters)      \
   X(test_strict_storage3_list_filters)          \
@@ -1097,6 +1098,64 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_version_toggle(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 6U);
+  CHECK(fclose(table) == 0);
+}
+
+static void s3_check_archived(s2_env_t *s, uint64_t generation, const char *data, bool media) {
+  char query[64];
+  s3_gq(query, sizeof(query), generation);
+  if (media) {
+    CHECK(s3_media_is(s, "history.txt", query, data));
+    return;
+  }
+  CHECK(s3_object(s, "GET", "history.txt", query, "") == 200U);
+  CHECK(s3_gen_of(s3_body(s)) == generation && s3_has(s, "timeDeleted"));
+}
+
+static void s3_version_read_delete_row(bool strict, bool after_delete, bool media) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  s3_set_versioning(&s, true);
+  uint64_t old = s3_upload(&s, "history.txt", "old");
+  uint64_t live = s3_upload(&s, "history.txt", "live");
+  if (after_delete) {
+    CHECK(s3_object(&s, "DELETE", "history.txt", "", "") == 204U && g_s2.body.len == 0U);
+    CHECK(s3_object(&s, "GET", "history.txt", "", "") == 404U);
+    CHECK(s3_object(&s, "DELETE", "history.txt", "", "") == 404U);
+    char expected[112];
+    snprintf(expected, sizeof(expected), "history.txt@%" PRIu64 ",history.txt@%" PRIu64, old, live);
+    CHECK(s3_walk_is(&s, "prefix=history&versions=true", expected));
+    CHECK(s3_has(&s, "items.0.timeDeleted") && s3_has(&s, "items.1.timeDeleted"));
+    s3_check_archived(&s, live, "live", media);
+  } else {
+    CHECK(s3_object(&s, "GET", "history.txt", "", "") == 200U);
+    CHECK(s3_gen_of(s3_body(&s)) == live && !s3_has(&s, "timeDeleted"));
+  }
+  s3_check_archived(&s, old, "old", media);
+  if (!after_delete && !media) {
+    CHECK(s3_object(&s, "GET", "history.txt", "generation=", "") == 400U);
+    char query[64];
+    uint64_t permanent = s3_upload(&s, "permanent.txt", "discard");
+    CHECK(s3_object(&s, "DELETE", "permanent.txt", s3_gq(query, sizeof(query), permanent), "") == 204U);
+    CHECK(s3_walk_is(&s, "prefix=permanent&versions=true", ""));
+  }
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_version_read_delete(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-version-read-delete.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tStage\tRead\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], stage[16], read[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, stage, read) == 3);
+    s3_version_read_delete_row(strcmp(profile, "Strict") == 0, strcmp(stage, "AfterDelete") == 0,
+                               strcmp(read, "Media") == 0);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 5U);
   CHECK(fclose(table) == 0);
 }
 
