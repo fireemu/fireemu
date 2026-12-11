@@ -22,6 +22,7 @@
   X(test_strict_auth_5_session_cookie_duration) \
   X(test_strict_auth_5_mfa_refusal_shape) \
   X(test_strict_auth_5_mfa_display_pict) \
+  X(test_strict_auth_5_mfa_display_six_import) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -2778,4 +2779,41 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
     rows++;
   }
   CHECK(feof(table) && fclose(table) == 0 && rows == 12U);
+}
+
+/* A legacy import can contain more than the ordinary enrollment limit; its entire stored list remains visible. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_six_import(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  const char *body = "{\"users\":[{\"localId\":\"six\",\"email\":\"six@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+                     "{\"mfaEnrollmentId\":\"f0\",\"phoneInfo\":\"+16505550100\"},"
+                     "{\"mfaEnrollmentId\":\"f1\",\"phoneInfo\":\"+16505550101\"},"
+                     "{\"mfaEnrollmentId\":\"f2\",\"phoneInfo\":\"+16505550102\"},"
+                     "{\"mfaEnrollmentId\":\"f3\",\"phoneInfo\":\"+16505550103\"},"
+                     "{\"mfaEnrollmentId\":\"f4\",\"phoneInfo\":\"+16505550104\"}]}]}";
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
+  CHECK(!sac_has(&e, "\"error\""));
+  /* Recreate an already-stored legacy record without using the current import admission path. */
+  femu_slice_t key = femu_slice_from_cstr("uid/six"), stored;
+  CHECK(femu_btree_get(&e.svc.auth_store, key, &stored));
+  const char *record = sa5_fmt(&e, "%.*s", (int)stored.len, (const char *)stored.ptr);
+  const char *field = strstr(record, "\"mfaFactors\":[");
+  CHECK(field != NULL);
+  const char *end = strchr(field, ']');
+  CHECK(end != NULL);
+  const char *legacy = sa5_fmt(&e, "%.*s,{\"mfaEnrollmentId\":\"f5\",\"enrolledAt\":\"2023-11-14T23:20:00Z\",\"phoneInfo\":\"+16505550105\"}%s",
+                               (int)(end - record), record, end);
+  CHECK(femu_btree_upsert(&e.svc.auth_store, key, femu_slice_from_cstr(legacy), NULL) == FEMU_STORE_OK);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"six\"]}")));
+  femu_json_val_t result;
+  CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &result) == FEMU_JSON_OK);
+  const femu_json_val_t *users = femu_json_object_get(&result, femu_slice_from_cstr("users"));
+  CHECK(users != NULL && users->kind == FEMU_JSON_ARRAY && users->u.array_val.count == 1U);
+  const femu_json_val_t *factors = femu_json_object_get(&users->u.array_val.items[0], femu_slice_from_cstr("mfaInfo"));
+  CHECK(factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count == 6U);
+  for (size_t i = 0U; i < 6U; i++) {
+    const femu_json_val_t *id = femu_json_object_get(&factors->u.array_val.items[i], femu_slice_from_cstr("mfaEnrollmentId"));
+    CHECK(id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(sa5_fmt(&e, "f%zu", i))));
+  }
+  sac_close(&e);
 }
