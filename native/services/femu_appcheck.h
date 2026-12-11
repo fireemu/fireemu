@@ -176,6 +176,23 @@ bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot);
 /* Frees `slot`'s capture (the snapshot was deleted or reset away). */
 void femu_appcheck_drop_dynamic_tokens_capture(femu_appcheck_t *ac, size_t slot);
 
+typedef struct femu_appcheck_project_snapshot femu_appcheck_project_snapshot_t;
+typedef struct femu_appcheck_project_restore femu_appcheck_project_restore_t;
+
+/* Named session capture is memory-only and owns its data independently of the daemon's checkpoint slots.
+ * When App Check is unavailable, capture succeeds with a NULL part. */
+bool femu_appcheck_capture_project(femu_appcheck_t *ac, femu_slice_t project, femu_appcheck_project_snapshot_t **out);
+uint64_t femu_appcheck_project_snapshot_bytes(const femu_appcheck_project_snapshot_t *snapshot);
+void femu_appcheck_project_snapshot_destroy(femu_appcheck_project_snapshot_t *snapshot);
+
+/* Prepare all allocation and the named project's fresh epoch before publishing any product's restore.
+ * Commit consumes the prepared data and cannot fail. An uncommitted restore can simply be destroyed. */
+bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appcheck_project_snapshot_t *snapshot,
+                                          femu_appcheck_project_restore_t **out);
+void femu_appcheck_commit_project_restore(femu_appcheck_t *ac, femu_appcheck_project_restore_t *restore);
+void femu_appcheck_project_restore_destroy(femu_appcheck_project_restore_t *restore);
+
+
 /* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or
  * `NULL` when the key cannot be generated. Generates the key on first use. */
 const char *femu_appcheck_key_id(femu_appcheck_t *ac);

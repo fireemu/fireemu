@@ -224,6 +224,9 @@ schedule_tlc_violation SuiteRunnerCompletion ignore_127 FailurePreserved
 schedule_tlc_violation SuiteRunnerCompletion ignore_missing MissingRejected
 # Registration IDs are shared across apps and are not rewound by restoring a snapshot.
 schedule_tlc AppCheckDebugManagement "$TLC_WORKERS_LIGHT"
+schedule_tlc AppCheckNamedSnapshot "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckNamedSnapshot early AtomicPublication
+schedule_tlc_violation AppCheckNamedSnapshot foreign OtherScopeUnchanged
 schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse
 schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
 schedule_tlc_violation AppCheckDebugManagement rewind CounterExact

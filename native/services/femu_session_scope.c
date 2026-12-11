@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_appcheck.h"
 #include "femu_auth_internal.h"
 #include "femu_control_sessions.h"
 #include "femu_crypto.h"
@@ -15,6 +16,7 @@ struct femu_session_snap {
   femu_cow_btree_t trees[3]; /* views of the session's Auth store and of the Cloud Storage and Firestore trees */
   uint64_t bytes;
   femu_fs_timeline_t *fs_timelines;
+  femu_appcheck_project_snapshot_t *appcheck;
 };
 
 static femu_session_registry_t *scope_registry(const femu_services_t *svc) {
@@ -26,6 +28,7 @@ static void snap_free(femu_session_snap_t *snap) {
   if (snap == NULL) return;
   for (size_t i = 0U; i < 3U; i++) femu_btree_destroy(&snap->trees[i]);
   femu_fs_timeline_list_destroy(snap->fs_timelines);
+  femu_appcheck_project_snapshot_destroy(snap->appcheck);
   free(snap);
 }
 
@@ -44,6 +47,10 @@ const char *femu_session_snap_clock(const femu_session_snap_t *snap) {
 
 uint64_t femu_session_snap_bytes(const femu_session_snap_t *snap) {
   return snap->bytes;
+}
+
+bool femu_session_snap_has_appcheck(const femu_session_snap_t *snap) {
+  return snap->appcheck != NULL;
 }
 
 /* --- The lifecycle epoch --- */
@@ -431,6 +438,8 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
   }
   femu_arena_destroy(&arena);
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
+  ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
+  if (ok) snap->bytes += femu_appcheck_project_snapshot_bytes(snap->appcheck);
   uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
   if (!ok || snap->bytes > FEMU_SESSION_SNAPSHOT_BYTES_MAX - others) {
     snap_free(snap);
@@ -460,11 +469,18 @@ uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_
   const femu_session_snap_t *snap = snaps->items[at];
   femu_fs_timeline_t *clock = NULL;
   if (!femu_fs_timeline_clone_list(snap->fs_timelines, &clock)) return 500U;
-  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+  femu_appcheck_project_restore_t *appcheck;
+  if (!femu_appcheck_prepare_project_restore(svc->appcheck, snap->appcheck, &appcheck)) {
     femu_fs_timeline_list_destroy(clock);
     return 500U;
   }
+  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+    femu_fs_timeline_list_destroy(clock);
+    femu_appcheck_project_restore_destroy(appcheck);
+    return 500U;
+  }
   femu_fs_timeline_replace(svc, &project, clock);
+  femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session);
   if (out_clock != NULL) *out_clock = snap->clock;
   return 200U;

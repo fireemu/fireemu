@@ -115,6 +115,7 @@ const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_
 femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap);
 const char *femu_session_snap_clock(const femu_session_snap_t *snap);
 uint64_t femu_session_snap_bytes(const femu_session_snap_t *snap);
+bool femu_session_snap_has_appcheck(const femu_session_snap_t *snap);
 /* The size of every snapshot of a session. */
 uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps);
 /* Whether `name` is a snapshot name: 1 to 64 of `[A-Za-z0-9._-]`. */

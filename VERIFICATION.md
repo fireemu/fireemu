@@ -258,6 +258,10 @@ App Check project selection reuses the common percent decoder already exercised 
 
 Explicitly enabled App Check prepares its signing key during server initialization, before the daemon publishes its endpoints. The first guarded summary request can then report that key ID without calling the signer. The startup test covers this ordering on a successful explicit configuration. The implicit path publishes its endpoints without waiting for key preparation and follows the readiness and ownership rules below.
 
+### Named App Check snapshots
+
+Named snapshots retain the selected project's dynamic debug-token registrations in memory. Restoring prepares a private replacement and fresh project epoch before it changes any live product state. After preparation and staged store restoration succeed, it publishes App Check data, advances that project's epoch, and clears only that project's observations. Static registrations and unrelated projects stay live. The `AppCheckNamedSnapshot` TLA+ model checks atomic publication, project isolation, and progress, with early publication and foreign replacement as negative cases. The native PICT cases compare the management list and UI counts after restore and inject an entropy failure before publication. The Rust loopback comparison covers the snapshot part and the restored UI metadata. The model abstracts allocator and entropy faults as preparation failures and tree restoration as a separate all-or-nothing step.
+
 ### Implicit App Check startup and key ownership
 
 The native CLI applies the effective profile and selected products before it advertises the App Check endpoints. The strict development profile can serve App Check implicitly when the configuration omits the block. A present block supplies its own activation settings. The guarded UI reports selected baselines, while admission on the native server's existing shared routes retains the configured protection even if a product is absent from `--only`. The native CLI retains its emulator profile default, and embedded calls without daemon selection retain their explicit-configuration default.

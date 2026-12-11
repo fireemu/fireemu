@@ -28,6 +28,7 @@
   X(test_ui_1_control_front)      \
   X(test_ui_1_unwired)            \
   X(test_ui_1_appcheck_summary)  \
+  X(test_ui_1_appcheck_named_snapshot) \
   X(test_ui_1_appcheck_implicit) \
   X(test_ui_1_appcheck_startup_pict) \
   X(test_ui_1_forward_path)       \
@@ -1164,6 +1165,96 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
 extern bool femu_appcheck_debug_key_started(const femu_appcheck_t *ac);
 
 /* The UI observes the implicit key, while JWKS waits for the same worker if it is still preparing it. */
+/* Named snapshot restore replaces App Check registrations and leaves unrelated projects live. */
+static FEMU_TEST_NOINLINE void test_ui_1_appcheck_named_snapshot(void) {
+  static const char scoped[] = "/ui/api/appcheck/projects/demo-named/apps/1:11:web:scope/debugTokens";
+  static const char daemon[] = "/ui/api/appcheck/projects/demo-ui/apps/1:22:web:other/debugTokens";
+  static const char scope_config[] = "/ui/api/appcheck/config?project=demo-named";
+  static const char daemon_config[] = "/ui/api/appcheck/config?project=demo-ui";
+  static const char doc[] =
+      "/ui/api/firestore/v1/projects/demo-named/databases/(default)/documents/items/after";
+  static const char secret[] = "deadbeef-0000-4000-8000-000000000055";
+  static const char config[] =
+      "{\"enabled\":true,\"apps\":[{\"projectId\":\"demo-named\",\"projectNumber\":\"11\",\"appId\":\"1:11:web:scope\"},"
+      "{\"projectId\":\"demo-ui\",\"projectNumber\":\"22\",\"appId\":\"1:22:web:other\"}]}";
+  FILE *table = fopen("verification/pict/appcheck-named-snapshot.tsv", "r");
+  CHECK(table != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char captured[16], change[16], restore[24];
+    CHECK(sscanf(row, "%15s %15s %23s", captured, change, restore) == 3);
+    bool had_token = strcmp(captured, "Registered") == 0;
+    bool add = strcmp(change, "Add") == 0;
+    bool fail = strcmp(restore, "EntropyFailure") == 0;
+    CHECK(had_token || strcmp(captured, "Empty") == 0);
+    CHECK(add || strcmp(change, "Delete") == 0);
+    CHECK(fail || strcmp(restore, "Success") == 0);
+
+    femu_server_config_t cfg = {.project_id = "demo-ui"};
+    femu_ui_enable(&cfg, 0U);
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    char err[128], auth[128], body[128], del[160];
+    CHECK(femu_appcheck_configure(srv.services.appcheck, femu_slice_from_cstr(config), err, sizeof(err)));
+    s3_bearer(&srv, auth);
+    s3_ctl(&srv, "POST", "/v1/sessions", auth, "{\"project\":\"demo-named\",\"name\":\"named\"}", UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    if (had_token) {
+      snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"displayName\":\"captured\"}", secret);
+      ui1_api(&srv, "POST", scoped, body, UI1_RESP);
+      CHECK(ui1_has(g_ui1_resp, 200U, "\"tokenId\":\"dbg-1\""));
+    }
+    s3_ctl(&srv, "POST", "/v1/sessions/named/snapshots", auth, "{\"name\":\"cp\"}", UI1_RESP);
+    CHECK(ui1_has(g_ui1_resp, 200U, "\"app check\""));
+    if (add) {
+      snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"displayName\":\"later\"}", secret);
+      ui1_api(&srv, "POST", scoped, body, UI1_RESP);
+      CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    } else {
+      snprintf(del, sizeof(del), "%s/dbg-1", scoped);
+      ui1_api(&srv, "DELETE", del, NULL, UI1_RESP);
+      CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    }
+    snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"displayName\":\"unrelated\"}", secret);
+    ui1_api(&srv, "POST", daemon, body, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    ui1_api(&srv, "PATCH", doc, "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+
+    char before[33], after[33], daemon_before[33], daemon_after[33];
+    femu_slice_t named_project = femu_slice_from_cstr("demo-named");
+    femu_slice_t default_project = femu_slice_from_cstr("demo-ui");
+    CHECK(femu_appcheck_project_epoch_text(srv.services.appcheck, named_project, before));
+    CHECK(femu_appcheck_project_epoch_text(srv.services.appcheck, default_project, daemon_before));
+    if (fail) femu_crypto_debug_fail_random(1U);
+    s3_ctl(&srv, "POST", "/v1/sessions/named/snapshots/cp:restore", auth, NULL, UI1_RESP);
+    if (fail) femu_crypto_debug_fail_random(0U);
+    CHECK(ui1_is(g_ui1_resp, fail ? 500U : 200U, NULL));
+    CHECK(femu_appcheck_project_epoch_text(srv.services.appcheck, named_project, after));
+    CHECK(femu_appcheck_project_epoch_text(srv.services.appcheck, default_project, daemon_after));
+    CHECK((strcmp(before, after) == 0) == fail);
+    CHECK(strcmp(daemon_before, daemon_after) == 0);
+
+    ui1_api(&srv, "GET", daemon_config, NULL, UI1_RESP);
+    CHECK(ui1_has(g_ui1_resp, 200U, "\"dynamicTokenCount\":1"));
+    unsigned count = fail ? (add ? (unsigned)had_token + 1U : 0U) : (unsigned)had_token;
+    snprintf(body, sizeof(body), "\"dynamicTokenCount\":%u", count);
+    ui1_api(&srv, "GET", scope_config, NULL, UI1_RESP);
+    CHECK(ui1_has(g_ui1_resp, 200U, body));
+    ui1_api(&srv, "GET", scoped, NULL, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    CHECK((strstr(ui1_body(g_ui1_resp), "\"displayName\":\"captured\"") != NULL) == (had_token && (add || !fail)));
+    CHECK((strstr(ui1_body(g_ui1_resp), "\"displayName\":\"later\"") != NULL) == (add && fail));
+    ui1_api(&srv, "GET", doc, NULL, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, fail ? 200U : 404U, NULL));
+    femu_server_destroy(&srv);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
+}
+
 static FEMU_TEST_NOINLINE void test_ui_1_appcheck_implicit(void) {
   femu_server_config_t cfg = {.project_id = "demo-ui",
                               .appcheck_config_json = "{\"appCheck\":{\"debugTokens\":\"any\"}}"};
