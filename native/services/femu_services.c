@@ -11654,6 +11654,7 @@ static bool rest_batch_write(femu_services_t *svc,
 static const char kFsUnknownFieldOperator[] = "unknown field filter operator";
 /* A member the document value decoder refuses: answered with the generic text. */
 static const char kFsQueryValueRefused[] = "Invalid argument";
+static const char kFsQueryIntegerRefused[] = "Invalid integer literal";
 static const char kFsQueryOom[] = "Out of memory";
 
 typedef struct {
@@ -11747,7 +11748,10 @@ static const char *fs_rq_value(const femu_json_val_t *v, femu_arena_t *arena) {
   femu_value_t decoded;
   if (femu_fs_json_to_value(v, arena, &decoded)) return NULL;
   const char *parse_error = fs_json_integer_problem(v, NULL, arena);
-  if (parse_error) return parse_error;
+  if (parse_error) {
+    s_fs_map_detail = parse_error;
+    return kFsQueryIntegerRefused;
+  }
   return s_fs_map_detail ? s_fs_map_detail : kFsQueryValueRefused;
 }
 
@@ -12961,6 +12965,7 @@ static bool fs_reply_collection_ids_transcoder_refusal(const femu_json_val_t *bo
 /* Answers a `:runQuery` / `:runAggregationQuery` body the reference's parser refuses, in its
  * words (`rest/mod.rs` query_parse_status); false when the parser reads it. */
 static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
+                                         bool production,
                                          bool aggregation,
                                          bool counts_checked,
                                          femu_arena_t *arena,
@@ -12976,6 +12981,10 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
   }
   const char *refusal = fs_rq_body(body, aggregation, counts_checked, arena);
   if (refusal == NULL) return false;
+  if (refusal == kFsQueryIntegerRefused) {
+    if (production && fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) return true;
+    refusal = s_fs_map_detail;
+  }
   if (refusal == kFsQueryOom) {
     return reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
@@ -13060,7 +13069,7 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     strict_counts = &counts;
   }
   if (err == FEMU_JSON_OK &&
-      fs_reply_query_parse_refusal(out_json, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
+      fs_reply_query_parse_refusal(out_json, svc->profile.kind == FEMU_PROFILE_STRICT, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
     return false;
   }
   if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, strict_counts, out_query)) {
@@ -13796,7 +13805,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (jerr == FEMU_JSON_OK &&
-          fs_reply_query_parse_refusal(&jbody, true, false, arena, out_status, out_reason, out_content_type, out_body)) {
+          fs_reply_query_parse_refusal(&jbody, svc->profile.kind == FEMU_PROFILE_STRICT, true, false, arena, out_status, out_reason, out_content_type, out_body)) {
         return true;
       }
       if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
