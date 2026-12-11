@@ -24,6 +24,7 @@
   X(test_strict_auth_5_mfa_display_pict) \
   X(test_strict_auth_5_mfa_display_six_import) \
   X(test_strict_auth_5_mfa_import_limit_pict) \
+  X(test_strict_auth_5_mfa_import_duplicate_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -2887,4 +2888,51 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_limit_pict(void) {
     rows++;
   }
   CHECK(feof(table) && fclose(table) == 0 && rows == 13U);
+}
+
+/* Every row exercises enrollment ID uniqueness and per-row batch isolation. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_duplicate_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-import-duplicate.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tIdentity\tAccount\tPosition\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], identity[16], account[16], position[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, identity, account, position) == 4);
+    bool strict = strcmp(profile, "strict") == 0, duplicate = strcmp(identity, "duplicate") == 0;
+    bool overwrite = strcmp(account, "overwrite") == 0, separated = strcmp(position, "separated") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(duplicate || strcmp(identity, "distinct") == 0 || strcmp(identity, "case") == 0);
+    CHECK(overwrite || strcmp(account, "new") == 0);
+    CHECK(separated || strcmp(position, "adjacent") == 0);
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    if (overwrite) CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"target\",\"email\":\"old@example.test\"}")));
+    const char *other = duplicate ? "same" : strcmp(identity, "case") == 0 ? "Same" : "different";
+    const char *middle = separated ? "{\"mfaEnrollmentId\":\"middle\",\"phoneInfo\":\"+16505550103\"}," : "";
+    const char *body = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"before\"},{\"localId\":\"target\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"mfaEnrollmentId\":\"same\",\"phoneInfo\":\"+16505550101\"},%s{\"mfaEnrollmentId\":\"%s\",\"phoneInfo\":\"+16505550102\"}]},{\"localId\":\"after\"}]}", middle, other);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
+    CHECK(sac_has(&e, "an imported second factor has an empty enrollment id, or two share one") == duplicate);
+    if (duplicate) CHECK(sac_has(&e, "\"index\":1"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "{\"localId\":[\"before\",\"target\",\"after\"]}")));
+    CHECK(sac_has(&e, "\"localId\":\"before\"") && sac_has(&e, "\"localId\":\"after\""));
+    CHECK(sac_has(&e, "\"localId\":\"target\"") == (!duplicate || overwrite));
+    CHECK(sac_has(&e, "old@example.test") == (duplicate && overwrite));
+    CHECK(sac_has(&e, "new@example.test") == !duplicate);
+    sac_close(&e); rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 7U);
+  for (int profile = 0; profile < 2; profile++) {
+    bool strict = profile == 0;
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    const char *body = "{\"users\":[{\"localId\":\"gen\",\"email\":\"g@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"},{\"mfaEnrollmentId\":\"gen-mfa-0\",\"phoneInfo\":\"+16505550102\"}]},{\"localId\":\"many\",\"email\":\"m@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550100\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550101\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550102\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550103\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550104\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550105\"}]},{\"localId\":\"invalid\",\"email\":\"i@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"+16505550101\"},{\"mfaEnrollmentId\":\"x\",\"phoneInfo\":\"bad\"}]}]}";
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
+    CHECK(sac_has(&e, "an imported account has more than 5 second factors"));
+    CHECK(sac_has(&e, "Phone number format is invalid"));
+    CHECK(sac_has(&e, "an imported second factor has an empty enrollment id, or two share one") == !strict);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "{\"localId\":[\"gen\",\"many\",\"invalid\"]}")));
+    CHECK(sac_has(&e, "\"localId\":\"gen\"") == strict);
+    CHECK(!sac_has(&e, "\"localId\":\"many\"") && !sac_has(&e, "\"localId\":\"invalid\""));
+    sac_close(&e);
+  }
 }

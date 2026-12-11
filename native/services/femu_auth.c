@@ -4664,6 +4664,16 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
   return NULL;
 }
 
+/* The parsed factors already have their default enrollment IDs. */
+static bool auth_import_duplicate_factor_ids(const femu_slice_t *ids, size_t count) {
+  for (size_t j = 0U; j < count; j++) {
+    for (size_t k = 0U; k < j; k++) {
+      if (femu_slice_eq(ids[j], ids[k])) return true;
+    }
+  }
+  return false;
+}
+
 /* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
  * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
  * credential and its `createdAt` and `lastLoginAt`. */
@@ -4842,6 +4852,22 @@ static bool auth_admin_batch_create(femu_services_t *svc,
       const femu_json_val_t *factors = femu_json_object_get(&rows->u.array_val.items[i], femu_slice_from_cstr("mfaInfo"));
       if (factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) {
         refusal = "an imported account has more than 5 second factors";
+      }
+    }
+    if (refusal == NULL && rec.mfa_factors_json.len > 0U) {
+      femu_json_val_t factors;
+      if (femu_json_parse(rec.mfa_factors_json, arena, &factors) != FEMU_JSON_OK || factors.kind != FEMU_JSON_ARRAY) {
+        refusal = "";
+      } else if (factors.u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) {
+        refusal = "an imported account has more than 5 second factors";
+      } else {
+        femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
+        for (size_t j = 0U; j < factors.u.array_val.count; j++) {
+          ids[j] = auth_json_str_member(&factors.u.array_val.items[j], "mfaEnrollmentId");
+        }
+        if (auth_import_duplicate_factor_ids(ids, factors.u.array_val.count)) {
+          refusal = "an imported second factor has an empty enrollment id, or two share one";
+        }
       }
     }
     if (refusal != NULL) {

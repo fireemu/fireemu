@@ -1,0 +1,5 @@
+Profile	Identity	Account	Position
+strict	duplicate	overwrite	adjacent
+emulator	duplicate	new	separated
+strict	distinct	new	adjacent
+emulator	case	overwrite	separated
