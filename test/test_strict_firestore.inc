@@ -12,6 +12,7 @@
   X(test_strict_firestore_read_only_commit_refused) \
   X(test_strict_firestore_token_acceptance) \
   X(test_strict_firestore_list_documents_wording) \
+  X(test_strict_firestore_list_diagnostics) \
   X(test_strict_firestore_list_parameter_binding) \
   X(test_strict_firestore_list_wide_query) \
   X(test_strict_firestore_gate_pairs)
@@ -726,34 +727,34 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
 }
 
 /* Reference adapter-grpc `local.rs` `list_documents` and `list_order_by`, `partition.rs` token texts (FS-DATA-WRITE-LIST,
- * recorded 2026-09-24): under strict a refused REST ListDocuments carries production's text; the emulator profile
- * keeps the generic "Invalid argument". A duplicate order field and a `+` page size follow production too. */
+ * recorded 2026-09-24). Both profiles report input violations. Duplicate order fields are only refused in strict. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void) {
   static const struct {
     const char *query;
-    const char *strict_text; /* NULL: answered 200 under strict */
+    const char *refusal; /* NULL: answered 200 */
+    bool strict_only;
   } kCases[] = {
-      {"pageSize=-1", "Page size must be nonnegative."},
-      {"pageSize=abc", "Invalid value at 'page_size' (TYPE_INT32), \\\"abc\\\""},
-      {"pageSize=1.5", "Invalid value at 'page_size' (TYPE_INT32), \\\"1.5\\\""},
-      {"pageSize=2147483648", "Invalid value at 'page_size' (TYPE_INT32), \\\"2147483648\\\""},
-      {"pageSize=", "Invalid value at 'page_size' (TYPE_INT32), \\\"\\\""},
-      {"pageSize=%2B2", NULL},
-      {"pageSize=2147483647", NULL},
-      {"pageSize=-2147483648", "Page size must be nonnegative."},
-      {"pageSize=-2147483649", "Invalid value at 'page_size' (TYPE_INT32), \\\"-2147483649\\\""},
-      {"orderBy=a..b", "Invalid order by clause \\\"a..b\\\"."},
-      {"orderBy=a%20sideways", "Invalid order by clause \\\"a sideways\\\"."},
-      {"orderBy=a,", "Invalid order by clause \\\"a,\\\"."},
-      {"orderBy=a,a", "order by clause cannot contain duplicate fields a"},
-      {"orderBy=a,b", NULL},
-      {"orderBy=b,a,b", "order by clause cannot contain duplicate fields b"},
-      {"pageSize=%2B", "Invalid value at 'page_size' (TYPE_INT32), \\\"+\\\""},
-      {"showMissing=true&orderBy=a", "cannot specify an order when show_missing is true"},
-      {"showMissing=", "Invalid value at 'show_missing' (TYPE_BOOL), \\\"\\\""},
-      {"pageToken=garbage", "invalid page token"},
+      {"pageSize=-1", "Page size must be nonnegative.", false},
+      {"pageSize=abc", "Invalid value at 'page_size' (TYPE_INT32), \\\"abc\\\"", false},
+      {"pageSize=1.5", "Invalid value at 'page_size' (TYPE_INT32), \\\"1.5\\\"", false},
+      {"pageSize=2147483648", "Invalid value at 'page_size' (TYPE_INT32), \\\"2147483648\\\"", false},
+      {"pageSize=", "Invalid value at 'page_size' (TYPE_INT32), \\\"\\\"", false},
+      {"pageSize=%2B2", NULL, false},
+      {"pageSize=2147483647", NULL, false},
+      {"pageSize=-2147483648", "Page size must be nonnegative.", false},
+      {"pageSize=-2147483649", "Invalid value at 'page_size' (TYPE_INT32), \\\"-2147483649\\\"", false},
+      {"orderBy=a..b", "Invalid order by clause \\\"a..b\\\".", false},
+      {"orderBy=a%20sideways", "Invalid order by clause \\\"a sideways\\\".", false},
+      {"orderBy=a,", "Invalid order by clause \\\"a,\\\".", false},
+      {"orderBy=a,a", "order by clause cannot contain duplicate fields a", true},
+      {"orderBy=a,b", NULL, false},
+      {"orderBy=b,a,b", "order by clause cannot contain duplicate fields b", true},
+      {"pageSize=%2B", "Invalid value at 'page_size' (TYPE_INT32), \\\"+\\\"", false},
+      {"showMissing=true&orderBy=a", "cannot specify an order when show_missing is true", false},
+      {"showMissing=", "Invalid value at 'show_missing' (TYPE_BOOL), \\\"\\\"", false},
+      {"pageToken=garbage", "invalid page token", false},
       {"readTime=2023-11-14T22:13:20Z&transaction=AAAA",
-       "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'"},
+       "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'", false},
   };
   for (int strict = 0; strict <= 1; strict++) {
     sf_ctx_t c;
@@ -766,17 +767,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/d01", "", "owner", "{\"fields\":{}}", &rb) == 200U);
     for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
       uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", kCases[i].query, "owner", NULL, &rb);
-      bool ok_strict = kCases[i].strict_text == NULL;
-      if (strict) {
-        if (got != (ok_strict ? 200U : 400U) || (!ok_strict && !fsc_has(rb, kCases[i].strict_text))) {
-          fprintf(stderr, "list wording: case %zu (%s) answered %u %.*s\n", i, kCases[i].query, got, (int)rb.len,
-                  (const char *)rb.ptr);
-        }
-        CHECK(got == (ok_strict ? 200U : 400U));
-        if (!ok_strict) CHECK(fsc_has(rb, kCases[i].strict_text));
-      } else if (got == 400U) {
-        CHECK(fsc_has(rb, "\"Invalid argument\""));
+      const char *refusal = !strict && kCases[i].strict_only ? NULL : kCases[i].refusal;
+      if (got != (refusal == NULL ? 200U : 400U) || (refusal != NULL && !fsc_has(rb, refusal))) {
+        fprintf(stderr, "list wording: case %zu (%s) answered %u %.*s\n", i, kCases[i].query, got, (int)rb.len,
+                (const char *)rb.ptr);
       }
+      CHECK(got == (refusal == NULL ? 200U : 400U));
+      if (refusal != NULL) CHECK(fsc_has(rb, refusal));
     }
     /* A token of another listing is production's other refusal. */
     char tok[512], q[600];
@@ -804,7 +801,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
       CHECK(femu_base64url_encode(femu_slice_from_cstr(kTokens[i].raw), &c.arena, &enc) == FEMU_CRYPTO_OK);
       snprintf(q, sizeof(q), "pageToken=%.*s", (int)enc.len, (const char *)enc.ptr);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", q, "owner", NULL, &rb) == 400U);
-      const char *want = !strict ? "\"Invalid argument\"" : kTokens[i].ours ? "\"Invalid page token.\"" : "\"invalid page token\"";
+      const char *want = !kTokens[i].ours ? "\"invalid page token\"" :
+                         strict ? "\"Invalid page token.\"" : "\"Invalid argument\"";
       if (!fsc_has(rb, want)) fprintf(stderr, "page token %zu answered %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
       CHECK(fsc_has(rb, want));
     }
@@ -827,6 +825,86 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
     }
     sf_close(&c);
   }
+}
+
+/* Scalar REST diagnostics use a BadRequest field violation when the transcoder rejects the input. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_list_diagnostics(void) {
+  const char *strict_time = "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), Field "
+                            "'read_time', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.";
+  const struct {
+    const char *input, *query, *prefix, *field, *message, *emulator;
+  } cases[] = {
+      {"Page", "pageSize=bad", "pageSize=1&", "page_size",
+       "Invalid value at 'page_size' (TYPE_INT32), \"bad\"", NULL},
+      {"Overflow", "pageSize=2147483648", "pageSize=1&", "page_size",
+       "Invalid value at 'page_size' (TYPE_INT32), \"2147483648\"", NULL},
+      {"Read", "readTime=bad", "readTime=2020-01-01T00:00:00Z&", "read_time", strict_time,
+       "invalid timestamp \"bad\": invalid RFC 3339 timestamp at byte 0: expected four-digit year"},
+      {"EmptyRead", "readTime=", "readTime=2020-01-01T00:00:00Z&", "read_time", strict_time,
+       "invalid timestamp \"\": invalid RFC 3339 timestamp at byte 0: expected four-digit year"},
+      {"ReadMonth", "readTime=2020-13-01T00:00:00Z", "readTime=2020-01-01T00:00:00Z&", NULL,
+       "invalid timestamp \"2020-13-01T00:00:00Z\": invalid RFC 3339 timestamp at byte 5: expected month 01-12", NULL},
+      {"ReadOffset", "readTime=2020-01-01T00:00:00%2B24:00", "readTime=2020-01-01T00:00:00Z&", NULL,
+       "invalid timestamp \"2020-01-01T00:00:00+24:00\": invalid RFC 3339 timestamp at byte 25: expected offset within +-23:59", NULL},
+      {"ReadFraction", "readTime=2020-01-01T00:00:00.1234567890Z", "readTime=2020-01-01T00:00:00Z&", "read_time",
+       "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'read_time', Timestamp value exceeds limits",
+       "invalid timestamp \"2020-01-01T00:00:00.1234567890Z\": invalid RFC 3339 timestamp at byte 29: expected at most nine fractional digits"},
+      {"Oneof", "readTime=2020-01-01T00:00:00Z&transaction=AAAA", "readTime=invalid&", "",
+       "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'", NULL},
+      {"Transaction", "transaction=bad%21", "transaction=AAAA&", NULL,
+       "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for \"bad!\"", NULL},
+      {"EmptyTransaction", "transaction=", "transaction=AAAA&", NULL, "missing transaction", NULL},
+      {"ShowMissing", "showMissing=bad", "showMissing=true&", "show_missing",
+       "Invalid value at 'show_missing' (TYPE_BOOL), \"bad\"", NULL},
+  };
+  FILE *table = fopen("verification/pict/firestore-list-diagnostics.tsv", "r");
+  CHECK(table != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[12], input[24], form[12];
+    CHECK(sscanf(row, "%11s %23s %11s", profile, input, form) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    size_t i = 0U;
+    while (i < sizeof(cases) / sizeof(cases[0]) && strcmp(input, cases[i].input) != 0) i++;
+    CHECK(i < sizeof(cases) / sizeof(cases[0]));
+    bool legacy_time = !strict && cases[i].emulator != NULL;
+    const char *message = legacy_time ? cases[i].emulator : cases[i].message;
+    const char *field = legacy_time ? NULL : cases[i].field;
+    char query[128];
+    snprintf(query, sizeof(query), "%s%s", strcmp(form, "Duplicate") == 0 ? cases[i].prefix : "", cases[i].query);
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t body;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", query, "owner", NULL, &body) == 400U);
+    femu_json_val_t root;
+    CHECK(femu_json_parse(body, &c.arena, &root) == FEMU_JSON_OK);
+    const femu_json_val_t *error = femu_json_object_get(&root, femu_slice_from_cstr("error"));
+    const femu_json_val_t *got = femu_json_object_get(error, femu_slice_from_cstr("message"));
+    CHECK(got != NULL && got->kind == FEMU_JSON_STRING && femu_slice_eq(got->u.str_val, femu_slice_from_cstr(message)));
+    const femu_json_val_t *details = femu_json_object_get(error, femu_slice_from_cstr("details"));
+    if (field != NULL) {
+      CHECK(details != NULL && details->kind == FEMU_JSON_ARRAY && details->u.array_val.count == 1U);
+      const femu_json_val_t *detail = &details->u.array_val.items[0];
+      got = femu_json_object_get(detail, femu_slice_from_cstr("@type"));
+      CHECK(got != NULL && got->kind == FEMU_JSON_STRING &&
+            femu_slice_eq(got->u.str_val, femu_slice_from_cstr("type.googleapis.com/google.rpc.BadRequest")));
+      const femu_json_val_t *violations = femu_json_object_get(detail, femu_slice_from_cstr("fieldViolations"));
+      CHECK(violations != NULL && violations->kind == FEMU_JSON_ARRAY && violations->u.array_val.count == 1U);
+      const femu_json_val_t *entry = &violations->u.array_val.items[0];
+      got = femu_json_object_get(entry, femu_slice_from_cstr("field"));
+      if (field[0] == '\0') CHECK(got == NULL);
+      else CHECK(got != NULL && got->kind == FEMU_JSON_STRING &&
+                 femu_slice_eq(got->u.str_val, femu_slice_from_cstr(field)));
+      got = femu_json_object_get(entry, femu_slice_from_cstr("description"));
+      CHECK(got != NULL && got->kind == FEMU_JSON_STRING && femu_slice_eq(got->u.str_val, femu_slice_from_cstr(message)));
+    } else {
+      CHECK(details == NULL);
+    }
+    sf_close(&c);
+  }
+  CHECK(!ferror(table));
+  fclose(table);
 }
 
 /* REST ListDocuments repeats scalar names, binds strict aliases and collects every mask path. */
