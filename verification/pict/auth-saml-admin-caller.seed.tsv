@@ -1,0 +1,5 @@
+Scope	Method	Caller
+project	put	anonymous
+tenant	put	anonymous
+project	get	owner
+tenant	get	owner

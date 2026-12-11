@@ -10,7 +10,8 @@
   X(test_strict_saml_config_tenant_selector)  \
   X(test_strict_saml_config_tenant_snapshot)  \
   X(test_strict_saml_config_management_query)  \
-  X(test_strict_saml_config_signed_selector)
+  X(test_strict_saml_config_signed_selector)  \
+  X(test_strict_saml_config_admin_caller)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -650,4 +651,36 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_signed_selector(void) {
   CHECK(feof(table) && rows >= 7U);
   CHECK(fclose(table) == 0);
   a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_admin_caller(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *project = "/identitytoolkit.googleapis.com/admin/v2/projects/p1/inboundSamlConfigs";
+  const char *tenant_id = sat_create(&e, "{\"displayName\":\"Admin-caller\"}");
+  const char *tenant = sat_path(&e, "/identitytoolkit.googleapis.com/admin/v2/projects/p1", tenant_id, "inboundSamlConfigs");
+  CHECK(samlc_create(&e, project, "saml.admin", kSamlcValid) == 200U);
+  CHECK(samlc_create(&e, tenant, "saml.admin", kSamlcValid) == 200U);
+  FILE *table = fopen("verification/pict/auth-saml-admin-caller.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Scope\tMethod\tCaller\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char scope[24], method[24], caller[24];
+    CHECK(sscanf(line, "%23s %23s %23s", scope, method, caller) == 3);
+    const char *collection = strcmp(scope, "tenant") == 0 ? tenant : project;
+    const char *item = sa5_fmt(&e, "%s/saml.admin", collection);
+    bool get = strcmp(method, "get") == 0;
+    bool owner = strcmp(caller, "owner") == 0;
+    uint16_t expected = owner ? (get ? 200U : 405U) : 403U;
+    CHECK(sac_req(&e, get ? "GET" : "PUT", item, "", owner ? "Bearer owner" : NULL, get ? "" : "{}") == expected);
+    if (!owner) CHECK(sac_has(&e, "unregistered callers"));
+    if (owner && !get) CHECK(sac_has(&e, "METHOD_NOT_ALLOWED"));
+    CHECK(sac_owner(&e, "GET", item, "", "") == 200U && sac_has(&e, "\"enabled\":true"));
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 4U);
+  CHECK(fclose(table) == 0);
+  sac_close(&e);
 }

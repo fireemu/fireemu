@@ -1033,6 +1033,12 @@ static bool tn_saml_method_matches(const femu_rest_path_t *normalized, femu_slic
          (has_id ? tn_is(method, "PATCH") || tn_is(method, "DELETE") : tn_is(method, "POST"));
 }
 
+bool auth_tenant_saml_method_unmatched(const femu_rest_path_t *rp, femu_slice_t method) {
+  femu_rest_path_t normalized;
+  femu_slice_t tenant;
+  return tn_classify(rp, &tenant, &normalized) == TN_ROUTE_SAML && !tn_saml_method_matches(&normalized, method);
+}
+
 bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_arena_t *arena,
                                       uint16_t *out_status, const char **out_reason, const char **out_content_type,
                                       femu_slice_t *out_body) {

@@ -7335,7 +7335,8 @@ static bool auth_refuse_caller(const femu_services_t *svc,
    * (`caller_identity_check` 5418-5465, `admin_request_guard` 1735-1752): session management refuses a key in
    * place of a credential in its own words, elsewhere a key names a caller that cannot address a project, and
    * nothing at all is an unregistered caller. */
-  if (svc->profile.kind == FEMU_PROFILE_STRICT && !auth_header_present(req, "authorization") && auth_is_project_route(rp)) {
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && !auth_header_present(req, "authorization") &&
+      (auth_is_project_route(rp) || auth_tenant_saml_method_unmatched(rp, req->method))) {
     if (!has_key) return auth_reply_unregistered(arena, true, AUTH_OUT);
     if (rp->segment_count == 4U && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("createSessionCookie"))) {
       *out_status = 401U;
