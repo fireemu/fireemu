@@ -163,6 +163,11 @@ typedef struct {
   bool hosting_client_country_ignored;
   femu_tristate_t auth_allow_tenants_configured; /* `auth.multiTenant.allowTenants` as configured */
   femu_mfa_state_t auth_mfa_configured;          /* `auth.mfa.state` as configured */
+  bool auth_mfa_seed_from_file;
+  bool auth_mfa_phone_sms;
+  bool auth_mfa_has_totp;
+  uint8_t auth_mfa_totp_state;
+  uint8_t auth_mfa_totp_window;
 
   /* `projects.unknownProjects` is `refuse`: under the strict profile only the daemon's own project exists, and a
    * Firestore request naming another is production's PERMISSION_DENIED (reference `daemon.rs` scope decision C11).

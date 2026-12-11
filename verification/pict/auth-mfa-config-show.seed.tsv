@@ -1,0 +1,9 @@
+Profile	Declaration	Surface
+strict	absent	show
+strict	disabled	phone
+strict	sms	phone
+strict	totp	totp
+emulator	both	phone
+exact	absent	totp
+strict	totp_mandatory	show
+strict	window_one	show

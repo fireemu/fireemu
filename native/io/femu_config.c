@@ -36,6 +36,7 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #include <string.h>
 
 #include "femu_crypto.h"
+#include "femu_services.h"
 #include "femu_json.h"
 #include "femu_ps_name.h"
 #include "femu_storage_config.h"
@@ -1226,6 +1227,11 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   const femu_json_val_t *idp_signers = member(a, "idpSigners");
   if (idp_signers != NULL && !read_idp_signers(c, idp_signers, scratch)) return false;
   if (!read_idp_assertions(c, a, idp_signers != NULL)) return false;
+  const femu_json_val_t *mfa = member(a, "mfa");
+  char mfa_err[512];
+  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
+    return cfg_fail(c, "auth.mfa: %s", mfa_err);
+  }
   const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
   if (privacy != NULL) {
     if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
@@ -1234,7 +1240,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   }
   if (!read_auth_project_switches(c, a, p)) return false;
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners",
-                                       "idpSigners", "idpAssertions", "signIn", "client"};
+                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
