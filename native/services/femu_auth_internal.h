@@ -338,6 +338,7 @@ typedef struct {
   int64_t last_login_at_ms;
   bool has_last_refresh_at;
   int64_t last_refresh_at_ms;
+  uint32_t last_refresh_sub_ms_ns;
   /* When the password was last set through the API; kept after the password is removed
    * (`store.rs`, `password_fields`: `removed_password_updated_at`). */
   bool has_password_updated_at;
