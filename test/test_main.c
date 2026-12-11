@@ -24668,7 +24668,7 @@ static void ac_check_debug_token_order(femu_appcheck_t *ac, femu_arena_t *arena,
 
 static void ac_test_debug_token_order(femu_arena_t *arena) {
   static const char k_config[] =
-      "{\"apps\":[{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\"},"
+      "{\"enabled\":true,\"apps\":[{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\"},"
       "{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"1:1234567890:web:second\"}]}";
   static const char *const k_paths[] = {
       "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens",
