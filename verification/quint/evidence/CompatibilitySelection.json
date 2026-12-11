@@ -536,7 +536,7 @@
     },
     "crates/fireemu-adapter-database/src/json_text.rs": {
       "kind": "sha256",
-      "value": "a7a4bf1aabc9f902b6acd5484d7f11c0f5c4907580c89cf859e26da20708e13e"
+      "value": "00956b4b881800bc82be8a4f2f817074471508d2e5c433915c59922c66dc0970"
     },
     "crates/fireemu-adapter-database/src/lib.rs": {
       "kind": "sha256",
