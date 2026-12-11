@@ -268,3 +268,5 @@ A selected tenant-list page token uses the existing lenient percent decoder. Eac
 CBMC checks mixed valid and malformed escapes, UTF-8 replacement, and allocation failure through the production decoder with an abstract two-buffer arena contract. The allocator implementation has its separate verification boundary.
 
 A tenant page token's inner hex accepts uppercase and lowercase digits through the shared PAL-contracted byte decoder. CBMC checks every pair of input bytes against independent case-folding and digit rules. Loopback tests compare second pages from the same issued token with different hex casing.
+
+The bounded MFA display-order CBMC harness calls the production sort for five factors, checking permutation, chronology, TOTP-first ties, and stability within a kind for three symbolic timestamp values and all validity/kind combinations. It abstracts the RFC3339 parser and does not prove the entire Auth response renderer. The ordinary enrollment limit is five factors; if an existing stored record has more than five, the renderer retains its stored order.
