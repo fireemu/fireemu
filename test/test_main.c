@@ -20152,6 +20152,47 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
   CHECK(fclose(matrix) == 0 && rows == 12U);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 524288U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  char boundary[1502];
+  memset(boundary, 'k', sizeof(boundary));
+  const char *const invalid_entity = "Property m contains an invalid nested entity.";
+  const char *const invalid_filter = "value for m is too large to be used in a query";
+  const char *const reserved = "field name '__bad__' is reserved.";
+  const char *const integer_type = "Field __type__ must be a string; founds LONG.";
+  const struct { const char *key; size_t len; const char *write_error; const char *query_error; } cases[] = {
+    {"", 0U, invalid_entity, NULL}, {"__bad__", 7U, reserved, reserved},
+    {"__type__", 8U, integer_type, integer_type}, {"ok", 2U, NULL, NULL},
+    {boundary, 1498U, NULL, NULL}, {boundary, 1500U, "Property m.", NULL},
+    {boundary, 1501U, invalid_entity, invalid_filter},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    char request[2300], value[1800];
+    femu_slice_t body;
+    CHECK(snprintf(value, sizeof(value), "{\"mapValue\":{\"fields\":{\"%.*s\":{\"integerValue\":\"1\"}}}}",
+                   (int)cases[i].len, cases[i].key) > 0);
+    CHECK(snprintf(request, sizeof(request),
+                   "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/maps/item%zu\",\"fields\":{\"m\":%s}}}]}", i, value) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &body) ==
+          (cases[i].write_error ? 400U : 200U));
+    if (cases[i].write_error) CHECK(fsc_has(body, cases[i].write_error));
+    CHECK(snprintf(request, sizeof(request),
+                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"maps\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"m\"},\"op\":\"EQUAL\",\"value\":%s}}}}", value) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", request, &body) ==
+          (cases[i].query_error ? 400U : 200U));
+    if (cases[i].query_error) CHECK(fsc_has(body, cases[i].query_error));
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -28009,6 +28050,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_enterprise_pipeline_width) \
   X(test_fs_enterprise_pipeline_batch) \
   X(test_fs_enterprise_pipeline_batch_geopoint) \
+  X(test_fs_map_key_admission) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
