@@ -7018,6 +7018,12 @@ static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool g
          false;
 }
 
+/* An explicit generation removes only that generation. A plain delete follows the bucket flag. */
+static bool se_gcs_remove_object(se_ctx_t *c, const se_obj_meta_t *m, bool has_gen) {
+  if (m->time_deleted.len > 0U) return se_remove_version(c, m);
+  return has_gen ? se_remove(c, m) : se_remove_live(c, m, true);
+}
+
 static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media, bool gcs_alt_media) {
   femu_slice_t method = c->req->method;
   se_obj_meta_t m;
@@ -7049,9 +7055,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   se_pre_outcome_t outcome = se_pre_check(&pre, &m);
   if (del) {
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
-    /* By number: gone for good. Without one, a versioned bucket archives the live object instead. */
-    bool done = noncurrent ? se_remove_version(c, &m) : has_gen ? se_remove(c, &m) : se_remove_live(c, &m, true);
-    if (!done) return true;
+    if (!se_gcs_remove_object(c, &m, has_gen)) return true;
     se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
@@ -7091,23 +7095,21 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   se_obj_meta_t m;
   bool found = false;
   uint64_t gen = 0ULL;
-  if (se_is(method, "GET")) {
+  bool get = se_is(method, "GET");
+  if (get || se_is(method, "DELETE")) {
     bool has_gen = false;
     if (!se_generation_param(c, &has_gen, &gen)) return true;
     bool loaded = has_gen ? se_load_generation(c, bucket, name, gen, &m, &found) : se_load(c, bucket, name, &m, &found);
     if (!loaded) return se_oom(c);
-    if (!found) return se_gcs_no_such_object(c, bucket, name, media);
-    return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR, gcs_alt_media) : se_reply_gcs_object(c, &m);
+    if (!found) return se_gcs_no_such_object(c, bucket, name, get && media);
+    if (get) return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR, gcs_alt_media) : se_reply_gcs_object(c, &m);
+    if (!se_gcs_remove_object(c, &m, has_gen)) return true;
+    return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   bool has_gen = se_q(c, "generation", &want_gen) && want_gen.len > 0U;
   if (found && has_gen && (!femu_svc_parse_u64_strict(want_gen, &gen) || gen != m.generation)) {
     found = false;
-  }
-  if (se_is(method, "DELETE")) {
-    if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-    if (!(has_gen ? se_remove(c, &m) : se_remove_live(c, &m, true))) return true;
-    return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *doc = NULL;
   bool patch = se_is(method, "PATCH");
