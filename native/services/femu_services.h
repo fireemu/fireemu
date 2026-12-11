@@ -18,6 +18,7 @@
 
 typedef bool (*femu_csprng_fn_t)(uint8_t *out, size_t len);
 typedef struct femu_fs_doc femu_fs_doc_t;
+typedef struct femu_storage_blob femu_storage_blob_t;
 
 /* Optional cross-service Cloud Functions two-phase trigger & Blocking Auth callbacks */
 typedef bool (*femu_svc_fs_stage_mutated_fn_t)(void *ctx,
@@ -310,6 +311,7 @@ typedef struct {
   bool has_gm, has_mm, has_gnm, has_mnm;
   uint64_t gm, mm, gnm, mnm;
   uint8_t *buf;
+  femu_storage_blob_t *spill;
   size_t received;
   size_t cap;
   char *final_resp_json;
@@ -324,9 +326,9 @@ typedef struct {
   bool ac_bound;
   char ac_app_id[257];
   char ac_epoch[33];
-  /* The running digests of the bytes held: the MD5 state over the first `run_md5_len` bytes (whole 64-byte blocks)
-   * and the CRC32C of the first `run_crc_len`. They catch up when a checksum is asked for. */
+  /* Memory checksums catch up on demand. Spilled payloads maintain a streaming digest. */
   uint32_t run_md5[4];
+  uint8_t run_md5_tail[64];
   size_t run_md5_len;
   uint32_t run_crc32c;
   size_t run_crc_len;
@@ -387,6 +389,7 @@ typedef struct {
   size_t rolled_back_head;
   femu_storage_upload_t uploads[FEMU_MAX_STORAGE_UPLOADS];
   size_t retained_upload_bytes;
+  uint64_t retained_upload_spill_bytes;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t snap_name_len[FEMU_BTREE_MAX_SNAPSHOTS];
   char snap_name[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_BTREE_MAX_SNAP_NAME_LEN];

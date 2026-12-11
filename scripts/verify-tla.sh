@@ -429,6 +429,9 @@ schedule_tlc_violation StorageResumableReplays append-on-error RefusalPreservesP
 schedule_tlc StorageHttpBodyBudget "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageHttpBodyBudget skip-progress ReceivedPayloadOwned
 schedule_tlc_violation StorageHttpBodyBudget retain IdleBufferReleased
+schedule_tlc StorageResumableSpill "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageResumableSpill advance-on-error ProgressMatchesDigest
+schedule_tlc_violation StorageResumableSpill lost-owner FileOwnership
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches

@@ -10,6 +10,17 @@ uint32_t nondet_u32(void);
 uint8_t nondet_u8(void);
 bool nondet_bool(void);
 
+void proof_storage_spill_bounds(void) {
+  uint64_t held = nondet_u64();
+  uint64_t extra = nondet_u64();
+  bool offset_ok = femu_storage_spill_range_ok(held, extra);
+  bool budget_ok = femu_storage_spill_budget_admits(held, extra);
+  assert(offset_ok == ((__uint128_t)held + (__uint128_t)extra <= INT64_MAX));
+  assert(budget_ok == ((__uint128_t)held + (__uint128_t)extra <= 1073741824ULL));
+  if (offset_ok) assert(held + extra <= INT64_MAX);
+  if (budget_ok) assert(held + extra <= 1073741824ULL);
+}
+
 void proof_storage_replay_prefix(void) {
   uint64_t received = nondet_u64();
   uint64_t offset = nondet_u64();
