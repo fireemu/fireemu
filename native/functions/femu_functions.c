@@ -2371,13 +2371,14 @@ static bool fn_read_task_queue(const femu_json_val_t *trigger, femu_fn_task_queu
          out->max_dispatches_per_second <= 500.0;
 }
 
-bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
-                                         const char *manifest_json,
-                                         size_t manifest_len,
-                                         const char *default_bucket,
-                                         int64_t anchor_now_ms,
-                                         char *err_buf,
-                                         size_t err_cap) {
+static bool fn_load_manifest_json(femu_fn_registry_t *reg,
+                                  bool configured_manifest,
+                                  const char *manifest_json,
+                                  size_t manifest_len,
+                                  const char *default_bucket,
+                                  int64_t anchor_now_ms,
+                                  char *err_buf,
+                                  size_t err_cap) {
   if (!reg || !manifest_json) return false;
   femu_fn_registry_destroy(reg);
 
@@ -2435,16 +2436,28 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
     const femu_json_val_t *gen_v = fn_jget(item, "generation");
     def->generation = (gen_v && gen_v->kind == FEMU_JSON_INT64 && gen_v->u.int64_val == 2) ? 2U : 1U;
 
-    const femu_json_val_t *limit = fn_jget(item, "eventConcurrency");
     def->event_concurrency = def->generation == 1U ? 1U : 80U;
-    if (limit && limit->kind == FEMU_JSON_INT64 && limit->u.int64_val > 0 && limit->u.int64_val <= 1000) {
-      def->event_concurrency = (uint32_t)limit->u.int64_val;
-    }
-
-    const femu_json_val_t *configured = fn_jget(item, "configuredConcurrency");
-    if (configured && configured->kind == FEMU_JSON_INT64 &&
-        configured->u.int64_val > 0 && configured->u.int64_val <= 1000) {
-      def->configured_concurrency = (uint32_t)configured->u.int64_val;
+    if (configured_manifest) {
+      const femu_json_val_t *configured = fn_jget(item, "concurrency");
+      if (configured && configured->kind != FEMU_JSON_NULL) {
+        if (configured->kind != FEMU_JSON_INT64 || configured->u.int64_val <= 0 ||
+            configured->u.int64_val > 1000 || def->generation == 1U) {
+          fn_set_err(err_buf, err_cap, "function %s concurrency must be 1 to 1000 for generation 2", def->name);
+          goto fail;
+        }
+        def->configured_concurrency = (uint32_t)configured->u.int64_val;
+        def->event_concurrency = def->configured_concurrency;
+      }
+    } else {
+      const femu_json_val_t *limit = fn_jget(item, "eventConcurrency");
+      if (limit && limit->kind == FEMU_JSON_INT64 && limit->u.int64_val > 0 && limit->u.int64_val <= 1000) {
+        def->event_concurrency = (uint32_t)limit->u.int64_val;
+      }
+      const femu_json_val_t *configured = fn_jget(item, "configuredConcurrency");
+      if (configured && configured->kind == FEMU_JSON_INT64 &&
+          configured->u.int64_val > 0 && configured->u.int64_val <= 1000) {
+        def->configured_concurrency = (uint32_t)configured->u.int64_val;
+      }
     }
     const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
     if (to_v && to_v->kind == FEMU_JSON_INT64 && to_v->u.int64_val > 0 && to_v->u.int64_val <= 3600) {
@@ -2637,6 +2650,26 @@ fail:
   femu_fn_registry_destroy(reg);
   femu_arena_destroy(&arena);
   return false;
+}
+
+bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
+                                        const char *manifest_json,
+                                        size_t manifest_len,
+                                        const char *default_bucket,
+                                        int64_t anchor_now_ms,
+                                        char *err_buf,
+                                        size_t err_cap) {
+  return fn_load_manifest_json(reg, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
+}
+
+bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
+                                                   const char *manifest_json,
+                                                   size_t manifest_len,
+                                                   const char *default_bucket,
+                                                   int64_t anchor_now_ms,
+                                                   char *err_buf,
+                                                   size_t err_cap) {
+  return fn_load_manifest_json(reg, true, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
 const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name) {

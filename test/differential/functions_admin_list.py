@@ -62,14 +62,20 @@ def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=T
             # Insertion order differs from alphabetical name and schedule order.
             tasks = descriptor["environment"]["CLOUD_TASKS_EMULATOR_HOST"]
             queue = "projects/demo-app/locations/us-central1/queues/mQueue/tasks"
-            for name, due in (("z-job", "2026-02-01T08:01:00Z"), ("a-job", "2026-02-01T08:00:30Z")):
+            created_times = {}
+            for name, due in (("z-job", "2026-02-01T17:01:00.25+09:00"), ("a-job", "2026-02-01T08:00:30.250Z")):
                 msg = {"task": {"name": f"{queue}/{name}", "scheduleTime": due,
                                 "httpRequest": {"body": base64.b64encode(b'{"data":{}}').decode()}}}
                 post = Request(f"http://{tasks}/{queue}", data=json.dumps(msg).encode(),
                                headers={"Content-Type": "application/json"})
                 with urlopen(post, timeout=5) as response:
                     assert response.status == 200
-            return snapshots + [read()]
+                    created = json.load(response)
+                    created_times[name] = created.get("task", created)["scheduleTime"]
+            queued = read()
+            tasks = next(row["pendingTasks"] for row in queued[1]["functions"] if row["name"] == "mQueue")
+            assert {task["id"]: task["scheduleTime"] for task in tasks} == created_times
+            return snapshots + [queued]
         finally:
             child.stdin.close()
             try:
@@ -159,10 +165,12 @@ exports.aCallable = onCall(() => "ok");
             settings["functions"]["manifest"] = "manifest.json"
             settings_path.write_text(json.dumps(settings))
             (directory / "manifest.json").write_text(json.dumps({"functions": [
-                {"name": "mQueue", "generation": 2, "trigger": {"type": "tasks",
+                {"name": "mQueue", "generation": 2, "eventConcurrency": 5, "configuredConcurrency": 5,
+                 "trigger": {"type": "tasks",
                     "retryConfig": {"maxAttempts": 4}, "rateLimits": {"maxConcurrentDispatches": 7}}},
                 {"name": "zHttp", "generation": 2, "region": "asia-northeast1",
-                 "timeoutSeconds": 29, "trigger": {"type": "http", "callable": False}},
+                 "timeoutSeconds": 29, "concurrency": 3,
+                 "trigger": {"type": "http", "callable": False}},
             ]}))
             manifests = []
             for binary, is_reference in ((reference, True), (native, False)):
@@ -174,6 +182,8 @@ exports.aCallable = onCall(() => "ok");
             expected, actual = manifests
             assert actual == expected, (profile, expected, actual)
             assert [fn["name"] for fn in actual] == ["mQueue", "zHttp"]
+            assert (actual[0]["concurrency"], actual[0]["configuredConcurrency"]) == (80, None)
+            assert (actual[1]["concurrency"], actual[1]["configuredConcurrency"]) == (3, 3)
             assert actual[1]["region"] == "asia-northeast1" and actual[1]["timeoutSeconds"] == 29
             print(json.dumps({"profile": profile, "phase": "configured-manifest",
                               "inventory": actual}), flush=True)
