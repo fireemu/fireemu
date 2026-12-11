@@ -702,7 +702,8 @@ struct femu_appcheck_pending_epoch {
 bool femu_appcheck_prepare_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
                                         const void *ctx, femu_appcheck_pending_epoch_t **out) {
   *out = NULL;
-  if (!femu_appcheck_is_served(ac)) return true;
+  /* The callable verifier can hold registrations even with the exchange listener disabled. */
+  if (ac == NULL) return true;
 
   femu_appcheck_pending_epoch_t *epochs = NULL;
   for (size_t i = 0U; i < ac->reg.project_count; i++) {
@@ -723,7 +724,7 @@ bool femu_appcheck_prepare_scoped_reset(femu_appcheck_t *ac, femu_appcheck_proje
 
 void femu_appcheck_commit_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
                                        const void *ctx, femu_appcheck_pending_epoch_t *epochs) {
-  if (!femu_appcheck_is_served(ac)) return;
+  if (ac == NULL) return;
   if (epochs != NULL) {
     for (size_t i = 0U; i < ac->reg.project_count; i++) {
       if (epochs[i].included) ac_install_project_epoch(&ac->reg.projects[i], epochs[i].bytes);
