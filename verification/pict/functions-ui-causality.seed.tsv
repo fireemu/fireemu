@@ -1,0 +1,5 @@
+Profile	Transition	Clear
+strict	event-running	reset
+strict	reset	reset
+emulator	event-completed	restore
+emulator	reset	restore

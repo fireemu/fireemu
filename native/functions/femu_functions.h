@@ -394,6 +394,8 @@ typedef struct {
   uint32_t attempt;
   uint64_t created_ms;
   uint64_t next_due_ms;
+  const char *causal_event_type; /* Static CloudEvent type supplied by the producer. */
+  femu_i128_t causal_at;
   bool task_dispatch;
   char task_region[64];
   uint32_t task_queue_index;

@@ -128,6 +128,27 @@ typedef struct {
   uint32_t function_index;
 } rt_late_event_t;
 
+#define RT_CAUSAL_RETENTION 512U
+#define RT_CAUSAL_PHASE_LIMIT 32U
+#define RT_CAUSAL_PROJECTION_LIMIT 64U
+
+typedef struct {
+  const char *name;
+  uint32_t attempt;
+  femu_i128_t at;
+} rt_causal_phase_t;
+
+typedef struct {
+  uint64_t id;
+  const char *type;
+  char source[FEMU_FN_REC_TRIG_CAP];
+  char function[FEMU_FN_REC_NAME_CAP];
+  bool terminal;
+  uint32_t phase_count;
+  uint64_t phases_dropped;
+  rt_causal_phase_t phases[RT_CAUSAL_PHASE_LIMIT];
+} rt_causal_entry_t;
+
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
@@ -209,6 +230,11 @@ struct femu_fn_runtime {
   bool catch_up_backlog_pending;
   int64_t catch_up_clock_ms;
   uint64_t schedule_overlap_rejected;
+  rt_causal_entry_t causal[RT_CAUSAL_RETENTION];
+  uint32_t causal_head;
+  uint32_t causal_count;
+  uint64_t causal_evicted;
+  uint64_t causal_reset_gaps;
 
   /* Two-phase atomic trigger staging transaction for Firestore / Storage / Auth mutations */
   bool has_staged_tx;
@@ -1142,6 +1168,60 @@ static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const fem
 static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
                                      uint64_t now_ms, bool forward_progress, const char *completing);
 
+static void rt_causal_add_phase(rt_causal_entry_t *entry, const char *phase, uint32_t attempt,
+                                femu_i128_t at, bool terminal) {
+  if (entry->phase_count == RT_CAUSAL_PHASE_LIMIT) {
+    entry->phases_dropped += entry->phases_dropped != UINT64_MAX;
+  } else {
+    entry->phases[entry->phase_count++] = (rt_causal_phase_t){phase, attempt, at};
+  }
+  entry->terminal |= terminal;
+}
+
+static void rt_causal_transition(femu_fn_runtime_t *rt, uint64_t id, const char *phase,
+                                 uint32_t attempt, femu_i128_t at, bool terminal) {
+  for (uint32_t i = rt->causal_count; i > 0U; i--) {
+    rt_causal_entry_t *entry = &rt->causal[(rt->causal_head + i - 1U) % RT_CAUSAL_RETENTION];
+    if (entry->id == id) {
+      rt_causal_add_phase(entry, phase, attempt, at, terminal);
+      return;
+    }
+    if (entry->id < id) return;
+  }
+}
+
+static void rt_causal_register(femu_fn_runtime_t *rt, const femu_fn_event_record_t *record) {
+  if (record->causal_event_type == NULL) return;
+  uint32_t slot = (rt->causal_head + rt->causal_count) % RT_CAUSAL_RETENTION;
+  if (rt->causal_count == RT_CAUSAL_RETENTION) {
+    rt->causal_head = (rt->causal_head + 1U) % RT_CAUSAL_RETENTION;
+    rt->causal_evicted += rt->causal_evicted != UINT64_MAX;
+  } else {
+    rt->causal_count++;
+  }
+  rt_causal_entry_t *entry = &rt->causal[slot];
+  entry->id = record->seq_id;
+  entry->type = record->causal_event_type;
+  memcpy(entry->source, record->trigger_type, sizeof(entry->source));
+  memcpy(entry->function, record->function_name, sizeof(entry->function));
+  entry->phase_count = 0U;
+  entry->phases_dropped = 0U;
+  entry->terminal = false;
+  rt_causal_add_phase(entry, "registered", 0U, record->causal_at, false);
+}
+
+static void rt_causal_mark_staged(femu_fn_outbox_tx_t *tx, const char *type, femu_i128_t at) {
+  femu_fn_event_record_t *record = &tx->items[tx->count - 1U];
+  record->causal_event_type = type;
+  record->causal_at = at;
+}
+
+static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx) {
+  uint32_t first = rt->outbox.active_count;
+  femu_fn_outbox_stage_commit(&rt->outbox, tx);
+  for (uint32_t i = first; i < rt->outbox.active_count; i++) rt_causal_register(rt, &rt->outbox.active[i]);
+}
+
 static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response) {
   char completing[FEMU_FN_REC_NAME_CAP] = "";
@@ -1149,6 +1229,8 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
     memcpy(completing, rec->function_name, sizeof(completing));
   }
   const uint64_t seq = rec->seq_id;
+  const uint32_t attempt = rec->attempt;
+  const bool causal = rec->causal_event_type != NULL;
   const uint64_t task_now = rt_task_now_ms(rt);
   const bool observe = rec->task_strict;
   femu_i128_t epoch_now = femu_i128_zero();
@@ -1162,6 +1244,11 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
   }
   const uint32_t previous_count = rt->outbox.active_count;
   bool settled = femu_fn_outbox_complete_at(&rt->outbox, seq, ok, failure, now_ms, task_now, status);
+  if (settled && causal) {
+    bool terminal = rt->outbox.active_count < previous_count;
+    const char *phase = terminal ? (ok ? "completed" : "failed") : "retry";
+    rt_causal_transition(rt, seq, phase, attempt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()), terminal);
+  }
   if (settled && observe && rt->outbox.active_count == previous_count && rec->state == FEMU_FN_EV_RETRY_WAITING) {
     uint64_t delay = rec->next_due_ms > task_now ? rec->next_due_ms - task_now : 0U;
     femu_i128_t offset = femu_i128_from_sec_nanos((int64_t)(delay / 1000U), (uint32_t)(delay % 1000U) * 1000000U);
@@ -3210,7 +3297,7 @@ static void rt_ensure_staged_tx(femu_fn_runtime_t *rt) {
 static void rt_cb_trigger_batch_commit(void *ctx) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   if (!rt || !rt->has_staged_tx) return;
-  femu_fn_outbox_stage_commit(&rt->outbox, &rt->staged_tx);
+  rt_commit_trigger_batch(rt, &rt->staged_tx);
   rt->next_fs_event_seq = rt->staged_fs_seq;
   rt->next_st_event_seq = rt->staged_st_seq;
   rt->next_auth_event_seq = rt->staged_auth_seq;
@@ -3438,6 +3525,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
                                        now_ms);
     fn_db_free(&ce);
     fn_db_free(&params_buf);
+    if (ok) rt_causal_mark_staged(&rt->staged_tx, base_ev_type, commit_ns);
     if (!ok) {
       femu_arena_destroy(&arena);
       rt_cb_trigger_batch_abort(rt);
@@ -3540,6 +3628,7 @@ static bool rt_cb_st_stage_event(void *ctx,
               femu_fn_outbox_stage_add(
                   &rt->outbox, &rt->staged_tx, def, "storage", ev_id, ce.buf, ce.len, NULL, 0U, now_ms);
     fn_db_free(&ce);
+    if (ok) rt_causal_mark_staged(&rt->staged_tx, ev_type, admitted_ns);
     if (!ok) {
       rt_cb_trigger_batch_abort(rt);
       return false;
@@ -3588,6 +3677,7 @@ static bool rt_cb_auth_stage_event(void *ctx,
               femu_fn_outbox_stage_add(
                   &rt->outbox, &rt->staged_tx, def, "auth", ev_uuid, ce.buf, ce.len, NULL, 0U, now_ms);
     fn_db_free(&ce);
+    if (ok) rt_causal_mark_staged(&rt->staged_tx, ev_type, now_ns);
     if (!ok) {
       rt_cb_trigger_batch_abort(rt);
       return false;
@@ -3631,13 +3721,18 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                def->name,
                def->region,
                rfc);
+  uint64_t sequence = 0U;
   bool ok = !ce.oom &&
             femu_fn_outbox_enqueue(
-                &rt->outbox, def, "schedule", ev_id, ce.buf, ce.len, NULL, 0U, now_ms, NULL);
+                &rt->outbox, def, "schedule", ev_id, ce.buf, ce.len, NULL, 0U, now_ms, &sequence);
   fn_db_free(&ce);
-  if (ok) {
-    rt->next_sched_event_seq = trial_seq;
+  if (sequence != 0U) {
+    femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
+    record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
+    record->causal_at = inst;
+    rt_causal_register(rt, record);
   }
+  if (ok) rt->next_sched_event_seq = trial_seq;
   return ok;
 }
 
@@ -4037,6 +4132,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     char invocation[FEMU_FN_REC_ID_CAP];
     rt_attempt_id(rec, invocation);
     bool task = rec->task_dispatch;
+    if (rec->causal_event_type != NULL) {
+      rt_causal_transition(rt, rec->seq_id, "running", rec->attempt, now_inst, false);
+    }
     if (task) {
       if (rec->attempt == 1U) {
         rt->task_next_queue = (rec->task_queue_index + 1U) % rt->task_definition_count;
@@ -4183,6 +4281,9 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
+  rt->causal_head = 0U;
+  rt->causal_count = 0U;
+  rt->causal_reset_gaps += rt->causal_reset_gaps != UINT64_MAX;
   /* The console retains lifetime counts across a session reset. Snapshot restore starts a new count. */
   if (!session_reset) {
     rt->outbox.succeeded_events_total = 0U;
@@ -4382,6 +4483,46 @@ static void rt_ui_status_function_names(const femu_fn_registry_t *registry, fn_d
   fn_db_puts(out, "]");
 }
 
+static void rt_ui_causal_entry(fn_dynbuf_t *out, const rt_causal_entry_t *entry, uint64_t epoch) {
+  fn_db_printf(out, "{\"eventId\":\"%" PRIu64 "\",\"epoch\":%" PRIu64, entry->id, epoch);
+  rt_ui_string(out, "source", strcmp(entry->source, "schedule") == 0 ? "scheduler" : entry->source);
+  rt_ui_string(out, "eventType", entry->type);
+  rt_ui_string(out, "function", entry->function);
+  fn_db_printf(out, ",\"parent\":null,\"terminal\":%s,\"phasesDropped\":%" PRIu64 ",\"phases\":[",
+               entry->terminal ? "true" : "false", entry->phases_dropped);
+  for (uint32_t i = 0U; i < entry->phase_count; i++) {
+    const rt_causal_phase_t *phase = &entry->phases[i];
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_printf(out, "{\"phase\":\"%s\",\"attempt\":%u,\"at\":", phase->name, phase->attempt);
+    char at[FEMU_RFC3339_MAX_BYTES];
+    if (femu_format_rfc3339(phase->at, false, at, NULL) == FEMU_CLOCK_OK) {
+      fn_db_put_json_str(out, at, strlen(at));
+    } else {
+      fn_db_puts(out, "null");
+    }
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "]}");
+}
+
+static void rt_ui_causality(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+  const uint64_t epoch = rt->outbox.epoch - 1U;
+  fn_db_printf(out, ",\"causality\":{\"epoch\":%" PRIu64 ",\"retained\":%u,\"retention\":%u,\"evicted\":%" PRIu64
+                   ",\"resetGaps\":%" PRIu64 ",\"truncated\":%s,\"events\":[",
+               epoch, rt->causal_count, RT_CAUSAL_RETENTION, rt->causal_evicted, rt->causal_reset_gaps,
+               rt->causal_count > RT_CAUSAL_PROJECTION_LIMIT ? "true" : "false");
+  uint32_t listed = 0U;
+  for (unsigned terminal = 0U; terminal < 2U && listed < RT_CAUSAL_PROJECTION_LIMIT; terminal++) {
+    for (uint32_t i = 0U; i < rt->causal_count && listed < RT_CAUSAL_PROJECTION_LIMIT; i++) {
+      const rt_causal_entry_t *entry = &rt->causal[(rt->causal_head + i) % RT_CAUSAL_RETENTION];
+      if (entry->terminal != (terminal != 0U)) continue;
+      if (listed++ != 0U) fn_db_puts(out, ",");
+      rt_ui_causal_entry(out, entry, epoch);
+    }
+  }
+  fn_db_puts(out, "]}");
+}
+
 static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
   const femu_fn_outbox_t *box = &rt->outbox;
   uint32_t pending = 0U, retry_waiting = 0U, tasks = 0U;
@@ -4407,6 +4548,7 @@ static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) 
                pending, running, retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
                catch_up ? "true" : "false",
                tasks, box->failed_tasks_total, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
+  rt_ui_causality(rt, out);
   rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);
   fn_db_puts(out, ",\"functions\":");
   rt_ui_status_function_names(&rt->registry, out);
@@ -5940,6 +6082,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                   femu_fn_outbox_stage_add(
                       &rt->outbox, &pub_tx, def, "pubsub", msg_id, ce.buf, ce.len, NULL, 0U, now_ms);
         fn_db_free(&ce);
+        if (ok) rt_causal_mark_staged(&pub_tx, "google.cloud.pubsub.topic.v1.messagePublished", now_ns);
         if (!ok) {
           femu_fn_outbox_stage_abort(&pub_tx);
           fn_db_free(&resp_ids);
@@ -5963,7 +6106,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_server_send_conn_json(rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
       return true;
     }
-    femu_fn_outbox_stage_commit(&rt->outbox, &pub_tx);
+    rt_commit_trigger_batch(rt, &pub_tx);
     rt->next_pubsub_msg_seq = trial_seq;
     femu_arena_destroy(&arena);
     femu_fn_runtime_tick(rt);

@@ -14,7 +14,7 @@ from functions_admin_list import inventory, response_differences
 PHASES = ("empty", "waiting", "dispatching", "completed", "failed", "event-running", "event-completed", "reset")
 
 
-def advance_and_release(descriptor, read, markers):
+def advance_and_release(descriptor, read, markers, *, restore=False):
     origin = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
     auth = {"Authorization": "Bearer " + descriptor["controlToken"], "Content-Type": "application/json"}
     def post(route, body):
@@ -38,6 +38,8 @@ def advance_and_release(descriptor, read, markers):
     assert post(":awaitIdle", {})["idle"]
     assert (markers / "failed").exists()
     failed = read()
+    if restore:
+        post("/snapshots", {"name": "causality-start"})
 
     post("/clock:advance", {"seconds": 60})
     deadline = time.monotonic() + 10
@@ -49,7 +51,8 @@ def advance_and_release(descriptor, read, markers):
     assert post(":awaitIdle", {})["idle"]
     event_completed = read()
 
-    post("/reset", {"waitForFunctions": True})
+    clear = "/snapshots/causality-start:restore" if restore else "/reset"
+    post(clear, {"waitForFunctions": True})
     deadline = time.monotonic() + 10
     reset = read()
     while not reset[1]["status"]["runnerAlive"]:
@@ -59,7 +62,7 @@ def advance_and_release(descriptor, read, markers):
     return [dispatching, completed, failed, event_running, event_completed, reset]
 
 
-def sample(binary, reference, root, profile, modules):
+def sample(binary, reference, root, profile, modules, *, restore=False):
     source = root / "codebase"
     output = root / "output"
     markers = root / "markers"
@@ -93,7 +96,7 @@ exports.minuteMark = onSchedule({schedule: "2 8 * * *", timeZone: "UTC"}, async 
 });
 """)
     result = inventory(binary, source, output, reference,
-                       after_enqueue=lambda descriptor, read: advance_and_release(descriptor, read, markers))
+                       after_enqueue=lambda descriptor, read: advance_and_release(descriptor, read, markers, restore=restore))
     assert len(result) == len(PHASES)
     assert all(code == 200 for code, _ in result)
     return [body["status"] for _, body in result]
