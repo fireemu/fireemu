@@ -1,0 +1,4 @@
+App: Known, Unknown
+Display: Omitted, Null, Number, Array, Boolean, Object, String, Empty
+Token: Omitted, Null, Number, Array, Boolean, Object, String, Invalid
+Generate: True, False, Invalid
