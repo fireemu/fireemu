@@ -2197,10 +2197,9 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_edges(void) {
   si_ops(&ops);
   si_start(&srv, &ops);
   fd = si_connect(&srv);
-  si_send_held(&srv, fd, "GET /poll?ms=50 HTTP/1.1\r\nHost: localhost\r\n\r\n");
-  usleep(80000);
-  CHECK(ms_pump_until_closed(&srv, fd));
-  CHECK(g_si.expired == 1 && g_si.closes == 1);
+  n = si_ask(&srv, fd, "GET /poll?ms=50 HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), NULL, &closed);
+  CHECK(closed && n == 0U);
+  CHECK(g_si.requests == 1 && g_si.expired == 1 && g_si.closes == 1);
   close(fd);
   femu_server_destroy(&srv);
 }
