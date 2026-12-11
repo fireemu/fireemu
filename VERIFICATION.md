@@ -157,6 +157,8 @@ GCS object PATCH retains explicit empty content types and cache controls, stores
 
 `StorageGcsObjectMetadata` checks a bounded initial patch, omission-only patch, and null reset, with a read after each write and metageneration checked throughout. Its negative controls drop empty content type, drop empty cache control, or clear the map for an unsupported metadata value. The PICT matrix exercises both profiles, 255-, 256-, and 257-byte content types, structured metadata values, and the full PATCH/GET path. The HTTP differential compares the resulting field presence and values against Rust. The TLA+ model abstracts the store and JSON codec. The runtime tests exercise their composition.
 
+GCS object PATCH treats a zero-byte document as an empty patch and refuses nonempty JSON whitespace before evaluating a guard. A stale strict precondition takes priority over a merged custom map that exceeds 8 KiB. `StorageGcsPatchAdmission` checks bounded admission and subsequent readback, including no publication on refusal. Its negative controls accept whitespace, apply the budget before the guard, or publish a refused write. The PAL proof for `femu_storage_patch_blank_position` checks the accepted byte class, bounds, and trailing column. CBMC checks exact whitespace classification and line/column against the kernel for up to four symbolic bytes. The PICT tests and Rust comparison exercise the public response and GET after every result, including a map at the inclusive 8 KiB limit.
+
 ## Reproducing Locally
 
 ```sh

@@ -8,6 +8,7 @@
 #include "femu_storage_xml.h"
 #include "femu_storage_versions.h"
 #include "femu_storage_glob.h"
+#include "femu_storage_pal.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -5136,7 +5137,7 @@ static const char *se_apply_patch(se_ctx_t *c,
     }
   }
   if (!se_extract_download_tokens(c->arena, m)) return "out of memory";
-  if (se_metadata_budget_size(m) > SE_MAX_CUSTOM_METADATA_BYTES) return "custom metadata exceeds 8 KiB";
+  if (!gcs_patch && se_metadata_budget_size(m) > SE_MAX_CUSTOM_METADATA_BYTES) return "custom metadata exceeds 8 KiB";
   return NULL;
 }
 
@@ -6416,6 +6417,31 @@ static bool se_gcs_body_parse_error(se_ctx_t *c) {
   return se_gcs_parse_error(c);
 }
 
+/* Parse nonempty whitespace as JSON on GCS object PATCH, preserving the reference's EOF position. */
+static bool se_gcs_object_document(se_ctx_t *c, bool patch, const femu_json_val_t **doc) {
+  femu_slice_t body = c->req->body;
+  uint32_t line, column;
+  bool patch_body_too_large = patch && body.len > FEMU_MAX_STORAGE_META_JSON_BYTES;
+  if (patch && !patch_body_too_large &&
+      femu_storage_patch_blank_position(body.ptr, (uint32_t)body.len, &line, &column)) {
+    char message[112];
+    (void)snprintf(message, sizeof(message), "metadata JSON: EOF while parsing a value at line %" PRIu32 " column %" PRIu32,
+                   line, column);
+    (void)se_prod_gcs_err(c, 400U, femu_slice_from_cstr(message), "invalid", NULL, NULL);
+    return false;
+  }
+  if (!patch_body_too_large && se_parse_body_json(c, body, doc)) return true;
+  (void)se_gcs_body_parse_error(c);
+  return false;
+}
+
+/* A GCS PATCH checks the merged map's budget after any applicable precondition. */
+static bool se_gcs_patch_budget(se_ctx_t *c, const se_obj_meta_t *m) {
+  if (se_metadata_budget_size(m) <= SE_MAX_CUSTOM_METADATA_BYTES) return true;
+  (void)se_gcs_err(c, 400U, femu_slice_from_cstr("custom metadata too large"), "invalid");
+  return false;
+}
+
 /* --- Multipart refusals (strict) --- */
 
 /* The delimiter line at or after `from` that starts a line: the delimiter followed by a line break or the end, or by
@@ -6984,11 +7010,11 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   bool found = false, has_gen = false;
   uint64_t gen = 0ULL;
   se_pre_t pre;
-  bool get = se_is(method, "GET"), del = se_is(method, "DELETE");
+  bool get = se_is(method, "GET"), del = se_is(method, "DELETE"), patch = se_is(method, "PATCH");
   if (get && se_is_unreadable_name(name)) return se_gcs_no_such_object(c, bucket, name, media);
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
   const femu_json_val_t *doc = NULL;
-  if (!get && !del && !se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
+  if (!get && !del && !se_gcs_object_document(c, patch, &doc)) return true;
   if (get) {
     if (!se_generation_param(c, &has_gen, &gen)) return true;
     /* A generation by number may be a noncurrent one of a versioned bucket (reference `gcs_object` GET). */
@@ -7015,9 +7041,10 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
-  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT") ? SE_PATCH_REPLACE : SE_PATCH_GCS);
+  const char *refusal = se_apply_patch(c, &m, doc, patch ? SE_PATCH_GCS : SE_PATCH_REPLACE);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
+  if (patch && !se_gcs_patch_budget(c, &m)) return true;
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
   if (!noncurrent) se_acl_request(c, &m, "predefinedAcl", false, doc);
@@ -7067,10 +7094,12 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
+  bool patch = se_is(method, "PATCH");
+  if (!se_gcs_object_document(c, patch, &doc)) return true;
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT") ? SE_PATCH_REPLACE : SE_PATCH_GCS);
+  const char *refusal = se_apply_patch(c, &m, doc, patch ? SE_PATCH_GCS : SE_PATCH_REPLACE);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
+  if (patch && !se_gcs_patch_budget(c, &m)) return true;
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
   if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
