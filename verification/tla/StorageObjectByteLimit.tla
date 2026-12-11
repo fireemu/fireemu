@@ -15,7 +15,7 @@ Init ==
 
 Upload ==
   /\ result = "pending"
-  /\ result' = IF size > limit THEN "refused" ELSE "stored"
+  /\ result' = IF size > limit \/ (Fault = "boundary" /\ size = limit) THEN "refused" ELSE "stored"
   /\ generation' = IF result' = "stored" \/ Fault = "early" THEN generation + 1 ELSE generation
   /\ data' = IF result' = "stored" \/ Fault = "early" THEN "new" ELSE data
   /\ UNCHANGED <<existed, size, limit>>
@@ -29,5 +29,6 @@ RefusalPreservesObject ==
                         /\ data = (IF existed THEN "old" ELSE "absent")
 
 AcceptedObjectWithinLimit == result = "stored" => size <= limit /\ data = "new"
+ResponseMatchesLimit == result # "pending" => ((result = "stored") = (size <= limit))
 Completes == <>(result # "pending")
 =============================================================================
