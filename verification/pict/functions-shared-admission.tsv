@@ -2,8 +2,5 @@ Phase	Limit	Check
 Held	Shared	Status
 Held	Extra	TaskVisibility
 Released	Shared	Status
-Held	Extra	Status
-Released	Extra	TaskVisibility
-Released	Shared	TaskVisibility
 Released	Extra	Status
-Held	Shared	TaskVisibility
+Released	Shared	TaskVisibility

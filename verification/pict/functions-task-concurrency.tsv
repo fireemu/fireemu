@@ -1,9 +1,8 @@
 Queue	Position	Phase
 Work	Third	Held
 Other	First	Held
-Work	First	Held
+Work	Second	Released
+Work	Second	Held
 Work	First	Released
 Work	Third	Released
 Other	First	Released
-Work	Second	Released
-Work	Second	Held
