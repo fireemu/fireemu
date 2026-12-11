@@ -19,6 +19,7 @@
   X(test_strict_firestore_3_grpc_admin_requests) \
   X(test_strict_firestore_3_decode_texts) \
   X(test_strict_firestore_3_query_bound_refusals) \
+  X(test_strict_firestore_3_query_count_protojson) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
   X(test_strict_firestore_3_planner_reference) \
@@ -1616,6 +1617,83 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_bound_refusals(void
       sf_close(&c);
     }
   }
+}
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_count_protojson(void) {
+#define SF3_COUNT(fields) "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]" fields "}}"
+#define SF3_I32(field, value) "Invalid value at 'structured_query." field "' (TYPE_INT32), " value
+  static const struct {
+    const char *body;
+    const char *message;
+    const char *first_field;
+    const char *second_field;
+  } refusals[] = {
+      {SF3_COUNT(",\"offset\":{\"value\":0}"), SF3_I32("offset", "{\"value\":0}"), "offset", NULL},
+      {SF3_COUNT(",\"offset\":2147483648"), SF3_I32("offset", "2147483648"), "offset", NULL},
+      {SF3_COUNT(",\"limit\":{\"value\":{\"value\":null}}"), SF3_I32("limit.value", "null"), "limit.value", NULL},
+      {SF3_COUNT(",\"limit\":{}"), SF3_I32("limit.value", "{}"), "limit.value", NULL},
+      {SF3_COUNT(",\"limit\":{\"value\":0,\"extra\":1}"), SF3_I32("limit.value", "{\"extra\":1,\"value\":0}"), "limit.value", NULL},
+      {SF3_COUNT(",\"offset\":1.5"), SF3_I32("offset", "1.5"), "offset", NULL},
+      {SF3_COUNT(",\"offset\":-1,\"limit\":2147483648"), SF3_I32("limit.value", "2147483648"), "limit.value", NULL},
+      {SF3_COUNT(",\"offset\":-2147483649,\"limit\":-1"), SF3_I32("offset", "-2147483649"), "offset", NULL},
+      {SF3_COUNT(",\"offset\":-2147483649,\"limit\":\"2147483648\""),
+       SF3_I32("limit.value", "\"2147483648\"") "\n" SF3_I32("offset", "-2147483649"), "limit.value", "offset"},
+  };
+  for (size_t i = 0U; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    femu_slice_t body;
+    char message[512];
+    uint16_t status = sf3_post(&c, "runQuery", refusals[i].body, &body);
+    bool matches = status == 400U && sf3_error_message(body, message, sizeof(message)) &&
+                   strcmp(message, refusals[i].message) == 0;
+    if (!matches) fprintf(stderr, "query count ProtoJSON row %zu: %u %.*s\n", i, status, (int)body.len, body.ptr);
+    CHECK(matches);
+    femu_json_val_t parsed;
+    CHECK(femu_json_parse(body, &c.arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_ARRAY &&
+          parsed.u.array_val.count == 1U);
+    const femu_json_val_t *error = femu_json_object_get(&parsed.u.array_val.items[0], femu_slice_from_cstr("error"));
+    const femu_json_val_t *details = femu_json_object_get(error, femu_slice_from_cstr("details"));
+    CHECK(details != NULL && details->kind == FEMU_JSON_ARRAY && details->u.array_val.count == 1U);
+    const femu_json_val_t *detail = &details->u.array_val.items[0];
+    const femu_json_val_t *type = femu_json_object_get(detail, femu_slice_from_cstr("@type"));
+    CHECK(type != NULL && type->kind == FEMU_JSON_STRING &&
+          femu_slice_eq(type->u.str_val, femu_slice_from_cstr("type.googleapis.com/google.rpc.BadRequest")));
+    const femu_json_val_t *violations = femu_json_object_get(detail, femu_slice_from_cstr("fieldViolations"));
+    size_t count = refusals[i].second_field == NULL ? 1U : 2U;
+    CHECK(violations != NULL && violations->kind == FEMU_JSON_ARRAY && violations->u.array_val.count == count);
+    for (size_t j = 0U; j < count; j++) {
+      const femu_json_val_t *entry = &violations->u.array_val.items[j];
+      const femu_json_val_t *field = femu_json_object_get(entry, femu_slice_from_cstr("field"));
+      const femu_json_val_t *description = femu_json_object_get(entry, femu_slice_from_cstr("description"));
+      char path[64];
+      snprintf(path, sizeof(path), "structured_query.%s", j == 0U ? refusals[i].first_field : refusals[i].second_field);
+      CHECK(field != NULL && field->kind == FEMU_JSON_STRING && femu_slice_eq(field->u.str_val, femu_slice_from_cstr(path)));
+      size_t start = j == 0U ? 0U : strcspn(refusals[i].message, "\n") + 1U;
+      size_t length = strcspn(refusals[i].message + start, "\n");
+      CHECK(description != NULL && description->kind == FEMU_JSON_STRING &&
+            femu_slice_eq(description->u.str_val, femu_slice_from_bytes((const uint8_t *)refusals[i].message + start, length)));
+    }
+    sf_close(&c);
+  }
+  sf_ctx_t c;
+  femu_slice_t body;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  sf3_seed_numbers(&c);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":1.0,\"limit\":{\"value\":{\"value\":1e0}}"), &body) == 200U);
+  CHECK(strstr((const char *)body.ptr, "/qn/d1\"") != NULL);
+  CHECK(strstr((const char *)body.ptr, "/qn/d0\"") == NULL && strstr((const char *)body.ptr, "/qn/d2\"") == NULL);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":null,\"limit\":null"), &body) == 200U);
+  CHECK(strstr((const char *)body.ptr, "/qn/d0\"") != NULL && strstr((const char *)body.ptr, "/qn/d2\"") != NULL);
+  sf_close(&c);
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  sf3_seed_numbers(&c);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":{\"value\":1},\"limit\":1"), &body) == 200U);
+  CHECK(strstr((const char *)body.ptr, "/qn/d1\"") != NULL);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":1.0"), &body) == 400U);
+  sf_close(&c);
+#undef SF3_I32
+#undef SF3_COUNT
 }
 
 /* Reference `decode.rs` (`DecodeError::Refused`), `query_messages.rs` and `query.rs`: the strict profile answers a
