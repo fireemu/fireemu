@@ -81,6 +81,7 @@ typedef struct {
   uint64_t functions_task_name_hold_ms;
   bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
+  const char *functions_manifest; /* Optional canonical manifest path. */
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */

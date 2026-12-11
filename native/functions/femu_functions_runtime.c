@@ -36,6 +36,13 @@
 #include "femu_services_internal.h"
 
 typedef struct {
+  char *buf;
+  size_t len;
+  size_t cap;
+  bool oom;
+} fn_dynbuf_t;
+
+typedef struct {
   bool active;
   int fd;
   bool client_keep_alive;
@@ -126,6 +133,7 @@ struct femu_fn_runtime {
   char runner_script[1024];
   char **runner_argv;
   size_t runner_argc;
+  fn_dynbuf_t configured_manifest;
   char sandbox_dir[256];
   char runner_secret[65];
 
@@ -224,13 +232,6 @@ static bool rt_strict(const femu_fn_runtime_t *rt) {
 }
 
 /* --- Dynamic Byte/String Builder --- */
-
-typedef struct {
-  char *buf;
-  size_t len;
-  size_t cap;
-  bool oom;
-} fn_dynbuf_t;
 
 static void fn_db_init(fn_dynbuf_t *b, size_t init_cap) {
   b->buf = init_cap > 0U ? (char *)malloc(init_cap) : NULL;
@@ -943,6 +944,84 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
  * reference daemon does (`check_callable_app_check`, specification 13.4): the runner must report that it could read
  * the declared options, and no callable's options may be undetermined. Returns true (and the reason in `err`) to
  * refuse. Without App Check an undetermined callable is still served, fail-closed (it enforces and consumes). */
+static bool rt_blocking_manifest_agrees(const femu_fn_registry_t *configured, const femu_fn_registry_t *discovered) {
+  uint32_t next = 0U;
+  for (uint32_t i = 0U; i < configured->count; i++) {
+    const femu_fn_def_t *a = &configured->defs[i];
+    if (a->kind != FEMU_FN_TRIG_AUTH_BLOCKING) continue;
+    while (next < discovered->count && discovered->defs[next].kind != FEMU_FN_TRIG_AUTH_BLOCKING) next++;
+    if (next == discovered->count) return false;
+    const femu_fn_def_t *b = &discovered->defs[next++];
+    if (strcmp(a->name, b->name) != 0 || strcmp(a->region, b->region) != 0 ||
+        a->blocking_event != b->blocking_event || a->blocking_id_token != b->blocking_id_token ||
+        a->blocking_access_token != b->blocking_access_token || a->blocking_refresh_token != b->blocking_refresh_token) {
+      return false;
+    }
+  }
+  while (next < discovered->count && discovered->defs[next].kind != FEMU_FN_TRIG_AUTH_BLOCKING) next++;
+  return next == discovered->count;
+}
+
+static bool rt_configured_manifest_agrees(const femu_fn_runtime_t *rt,
+                                          femu_fn_registry_t *configured,
+                                          const femu_fn_registry_t *discovered,
+                                          char *err,
+                                          size_t err_cap) {
+  if (!rt_blocking_manifest_agrees(configured, discovered)) {
+    snprintf(err, err_cap, "the configured functions manifest must match the discovered Blocking Auth hooks");
+    return false;
+  }
+
+  bool appcheck = femu_appcheck_is_served(rt->srv->services.appcheck);
+  for (uint32_t i = 0U; i < configured->count; i++) {
+    femu_fn_def_t *a = &configured->defs[i];
+    const femu_fn_def_t *b = femu_fn_registry_find(discovered, a->name);
+    bool configured_callable = a->kind == FEMU_FN_TRIG_CALLABLE;
+    bool discovered_callable = b != NULL && b->kind == FEMU_FN_TRIG_CALLABLE;
+    if ((!configured_callable && discovered_callable) ||
+        (appcheck && configured_callable != discovered_callable) ||
+        (appcheck && a->kind == FEMU_FN_TRIG_HTTPS && (b == NULL || b->kind != FEMU_FN_TRIG_HTTPS))) {
+      snprintf(err, err_cap, "the configured functions manifest changes the HTTP classification of \"%s\"", a->name);
+      return false;
+    }
+    if (configured_callable && discovered_callable) {
+      if (appcheck && (a->enforce_app_check != b->enforce_app_check ||
+                       a->consume_app_check_token != b->consume_app_check_token ||
+                       a->app_check_undetermined != b->app_check_undetermined)) {
+        snprintf(err, err_cap, "the configured functions manifest gives callable \"%s\" App Check options that differ "
+                               "from what the codebase declares", a->name);
+        return false;
+      }
+      a->consume_app_check_token |= b->consume_app_check_token;
+    }
+  }
+  return true;
+}
+
+static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
+                                    femu_fn_registry_t *next,
+                                    femu_slice_t discovery,
+                                    char *err,
+                                    size_t err_cap) {
+  char default_bucket[128];
+  snprintf(default_bucket, sizeof(default_bucket), "%s.appspot.com", rt->srv->project_id);
+  int64_t now = (int64_t)rt_now_virtual_ms(rt);
+  if (rt->configured_manifest.buf == NULL) {
+    return femu_fn_registry_load_manifest_json(next, (const char *)discovery.ptr, discovery.len,
+                                               default_bucket, now, err, err_cap);
+  }
+
+  femu_fn_registry_t discovered;
+  femu_fn_registry_init(&discovered);
+  bool ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
+                                                default_bucket, now, err, err_cap) &&
+            femu_fn_registry_load_manifest_json(next, rt->configured_manifest.buf, rt->configured_manifest.len,
+                                                default_bucket, now, err, err_cap) &&
+            rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap);
+  femu_fn_registry_destroy(&discovered);
+  return ok;
+}
+
 static bool rt_refuse_callable_app_check(const femu_fn_runtime_t *rt,
                                          const femu_fn_registry_t *reg,
                                          const femu_json_val_t *hello,
@@ -1117,18 +1196,10 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         jport->u.int64_val <= 65535 && jman && jman->kind == FEMU_JSON_OBJECT) {
       femu_slice_t man_json;
       if (femu_json_write(jman, &arena, &man_json) == FEMU_JSON_OK) {
-        char default_bucket[128];
-        snprintf(default_bucket, sizeof(default_bucket), "%s.appspot.com", rt->srv->project_id);
         char merr[256] = {0};
         femu_fn_registry_t next_reg;
         femu_fn_registry_init(&next_reg);
-        if (femu_fn_registry_load_manifest_json(&next_reg,
-                                                (const char *)man_json.ptr,
-                                                man_json.len,
-                                                default_bucket,
-                                                (int64_t)rt_now_virtual_ms(rt),
-                                                merr,
-                                                sizeof(merr)) &&
+        if (rt_load_worker_manifest(rt, &next_reg, man_json, merr, sizeof(merr)) &&
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr)) &&
             rt_capture_task_definitions(rt, &next_reg, merr, sizeof(merr))) {
           if (rt->ever_discovered) {
@@ -5828,10 +5899,34 @@ static bool rt_locate_runner_script(const char *override_path, char *out_buf, si
   return false;
 }
 
+static bool rt_read_configured_manifest(const char *path, fn_dynbuf_t *text, char *err, size_t err_cap) {
+  FILE *file = fopen(path, "rb");
+  if (file == NULL) {
+    snprintf(err, err_cap, "functions manifest %s: %s", path, strerror(errno));
+    return false;
+  }
+  fn_db_init(text, 4096U);
+  char chunk[4096];
+  size_t size;
+  while (!text->oom && (size = fread(chunk, 1U, sizeof(chunk), file)) != 0U) {
+    if (size > FEMU_FN_MAX_FRAME_BYTES - text->len) {
+      snprintf(err, err_cap, "functions manifest %s: file too large", path);
+      fclose(file);
+      return false;
+    }
+    fn_db_append(text, chunk, size);
+  }
+  bool ok = !text->oom && !ferror(file);
+  if (!ok) snprintf(err, err_cap, "functions manifest %s: could not read content", path);
+  fclose(file);
+  return ok;
+}
+
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
                                           const char *runner_script_override,
                                           char *const *runner,
+                                          const char *manifest_path,
                                           char *err_buf,
                                           size_t err_cap) {
   if (!srv || !functions_dir || functions_dir[0] == '\0') return NULL;
@@ -5892,6 +5987,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     rt->runner_argv[rt->runner_argc + 1U] = rt->functions_dir;
     rt->runner_argv[rt->runner_argc + 2U] = "--codebase";
     rt->runner_argv[rt->runner_argc + 3U] = "default";
+  }
+
+  if (manifest_path != NULL && !rt_read_configured_manifest(manifest_path, &rt->configured_manifest, err_buf, err_cap)) {
+    femu_fn_runtime_destroy(rt);
+    return NULL;
   }
 
   if (!femu_fn_dotenv_load_dir(rt->functions_dir, srv->project_id, &rt->user_env, err_buf, err_cap)) {
@@ -5969,6 +6069,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     for (size_t i = 0U; i < rt->runner_argc; i++) free(rt->runner_argv[i]);
     free(rt->runner_argv);
   }
+  fn_db_free(&rt->configured_manifest);
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);
   femu_fn_registry_destroy(&rt->registry);

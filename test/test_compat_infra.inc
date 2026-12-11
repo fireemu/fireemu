@@ -253,7 +253,9 @@ static const ci_refusal_t k_ci_refusals[] = {
     {"{\"schemaVersion\":1,\"appCheck\":{\"debugTokens\":\"some\"}}", "appCheck.debugTokens must be \"any\" or \"registered\""},
     {"{\"schemaVersion\":1,\"appCheck\":{\"enabled\":\"yes\"}}", "appCheck.enabled must be a boolean"},
     {"{\"schemaVersion\":1,\"functions\":{\"runner\":\"node\"}}", "functions.runner must be a non-empty array of strings"},
-    {"{\"schemaVersion\":1,\"functions\":{\"runner\":[false]}}", "functions.runner must be a non-empty array of strings"},
+    {"{\"schemaVersion\":1,\"functions\":{\"runner\":[\"node\",false]}}",
+     "functions.runner[1] must be a string, found a boolean"},
+    {"{\"schemaVersion\":1,\"functions\":{\"manifest\":null}}", "functions.manifest must be a string, found null"},
     {"{\"schemaVersion\":1,\"functions\":{\"runner\":[\"node\"],\"isolation\":\"function\"}}",
      "functions.isolation \"function\" cannot be combined with functions.runner: a custom runner command is started once per codebase"},
     {"{\"schemaVersion\":1,\"auth\":\"x\"}", "auth must be an object"},
@@ -285,7 +287,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "\"clockStart\":\"2026-01-02T03:04:05Z\",\"hubPort\":0,\"uiPort\":4000},"
       "\"rules\":{\"source\":\"firestore.rules\"},"
       "\"storage\":{\"rules\":\"/abs/storage.rules\",\"undeclaredBuckets\":\"create\"},"
-      "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":[\"node\",23,\"runner.mjs\"]},"
+      "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":[\"node\",\"runner.mjs\"]},"
       "\"auth\":{\"improvedEmailPrivacy\":false,\"logActionCodes\":true},"
       "\"firestore\":{\"rules\":\"ignored.rules\",\"edition\":\"standard\"},"
       "\"appCheck\":{\"enabled\":true,\"debugTokens\":\"any\",\"apps\":[]}}";
