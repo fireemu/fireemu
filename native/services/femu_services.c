@@ -1,4 +1,5 @@
 #include "femu_tx_pal.h"
+#include "femu_pipeline_pal.h"
 #include "femu_storage_pal.h"
 
 #ifndef C2PULSE
@@ -1746,19 +1747,22 @@ static bool sbuf_put_tag_len(svc_buf_t *b, uint32_t field_no, size_t len) {
          sbuf_put_varint(b, (uint64_t)len);
 }
 
-static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth);
+static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical);
 
-static bool encode_pb_map_entry(svc_buf_t *b, femu_slice_t key, const femu_value_t *val, uint32_t field_no, uint32_t depth) {
+static bool encode_pb_map_entry_mode(svc_buf_t *b, femu_slice_t key, const femu_value_t *val, uint32_t field_no, uint32_t depth, bool canonical) {
   svc_buf_t vb;
   sbuf_init(&vb, b->arena, 64U);
-  if (!encode_pb_value(&vb, val, depth)) {
+  if (!encode_pb_value_mode(&vb, val, depth, canonical)) {
     sbuf_free(&vb);
     return false;
   }
   uint8_t kl[10], vl[10];
   size_t kl_n = put_varint(kl, (uint64_t)key.len);
   size_t vl_n = put_varint(vl, (uint64_t)vb.len);
-  size_t entry_len = 1U + kl_n + key.len + 1U + vl_n + vb.len;
+  uint64_t entry_size = femu_pipeline_sat_add((uint64_t)key.len, (uint64_t)vb.len);
+  entry_size = femu_pipeline_sat_add(entry_size, (uint64_t)(2U + kl_n + vl_n));
+  if (entry_size == UINT64_MAX || entry_size > SIZE_MAX) { sbuf_free(&vb); return false; }
+  size_t entry_len = (size_t)entry_size;
   bool ok = sbuf_put_tag_len(b, field_no, entry_len) &&
             sbuf_put_byte(b, 0x0AU) && sbuf_put(b, kl, kl_n) && sbuf_put(b, key.ptr, key.len) &&
             sbuf_put_byte(b, 0x12U) && sbuf_put(b, vl, vl_n) && sbuf_put(b, vb.buf, vb.len);
@@ -1780,7 +1784,23 @@ static bool encode_pb_timestamp_msg(svc_buf_t *b, uint32_t field_no, femu_timest
   return sbuf_put_tag_len(b, field_no, sp) && sbuf_put(b, sub, sp);
 }
 
-static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth) {
+static bool encode_pb_geopoint_mode(svc_buf_t *b, double latitude, double longitude, bool canonical) {
+  uint8_t gp[20];
+  size_t p = 0U;
+  if (!canonical || latitude != 0.0) {
+    gp[p++] = 0x09U;
+    memcpy(gp + p, &latitude, 8U);
+    p += 8U;
+  }
+  if (!canonical || longitude != 0.0) {
+    gp[p++] = 0x11U;
+    memcpy(gp + p, &longitude, 8U);
+    p += 8U;
+  }
+  return sbuf_put_tag_len(b, 8U, p) && sbuf_put(b, gp, p);
+}
+
+static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical) {
   if (depth > FEMU_MAX_NESTING_DEPTH + 2U) return false;
   switch (fv->kind) {
     case FEMU_VAL_NULL:
@@ -1803,24 +1823,15 @@ static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth
     case FEMU_VAL_REFERENCE:
       return sbuf_put_tag_len(b, 5U, fv->u.slice_val.len) &&
              sbuf_put(b, fv->u.slice_val.ptr, fv->u.slice_val.len);
-    case FEMU_VAL_GEOPOINT: {
-      uint8_t gp[20];
-      size_t p = 0U;
-      gp[p++] = 0x09U;
-      memcpy(gp + p, &fv->u.geopoint_val.latitude, 8U);
-      p += 8U;
-      gp[p++] = 0x11U;
-      memcpy(gp + p, &fv->u.geopoint_val.longitude, 8U);
-      p += 8U;
-      return sbuf_put_tag_len(b, 8U, p) && sbuf_put(b, gp, p);
-    }
+    case FEMU_VAL_GEOPOINT:
+      return encode_pb_geopoint_mode(b, fv->u.geopoint_val.latitude, fv->u.geopoint_val.longitude, canonical);
     case FEMU_VAL_ARRAY: {
       svc_buf_t ab;
       sbuf_init(&ab, b->arena, 64U);
       for (size_t i = 0U; i < fv->u.array_val.count; i++) {
         svc_buf_t eb;
         sbuf_init(&eb, b->arena, 32U);
-        if (!encode_pb_value(&eb, &fv->u.array_val.items[i], depth + 1U) ||
+        if (!encode_pb_value_mode(&eb, &fv->u.array_val.items[i], depth + 1U, canonical) ||
             !sbuf_put_tag_len(&ab, 1U, eb.len) || !sbuf_put(&ab, eb.buf, eb.len)) {
           sbuf_free(&eb);
           sbuf_free(&ab);
@@ -1847,14 +1858,14 @@ static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth
           {femu_slice_from_cstr("__type__"), &tv},
           {femu_slice_from_cstr("value"), &av}};
       femu_value_t mv = {.kind = FEMU_VAL_MAP, .u.map_val = {ents, 2U}};
-      return encode_pb_value(b, &mv, depth);
+      return encode_pb_value_mode(b, &mv, depth, canonical);
     }
     case FEMU_VAL_MAP: {
       svc_buf_t mb;
       sbuf_init(&mb, b->arena, 64U);
       for (size_t i = 0U; i < fv->u.map_val.count; i++) {
-        if (!encode_pb_map_entry(
-                &mb, fv->u.map_val.entries[i].key, fv->u.map_val.entries[i].value, 1U, depth + 1U)) {
+        if (!encode_pb_map_entry_mode(
+                &mb, fv->u.map_val.entries[i].key, fv->u.map_val.entries[i].value, 1U, depth + 1U, canonical)) {
           sbuf_free(&mb);
           return false;
         }
@@ -1865,6 +1876,14 @@ static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth
     }
   }
   return false;
+}
+
+static bool encode_pb_value(svc_buf_t *b, const femu_value_t *fv, uint32_t depth) {
+  return encode_pb_value_mode(b, fv, depth, false);
+}
+
+static bool encode_pb_map_entry(svc_buf_t *b, femu_slice_t key, const femu_value_t *val, uint32_t field_no, uint32_t depth) {
+  return encode_pb_map_entry_mode(b, key, val, field_no, depth, false);
 }
 
 bool femu_fs_doc_to_pb(const femu_fs_doc_t *doc,
@@ -12977,6 +12996,9 @@ static bool fs_is_streaming_custom_method(femu_slice_t m) {
          femu_slice_eq(m, femu_slice_from_cstr("runAggregationQuery"));
 }
 
+/* Pipeline execution uses the Firestore decoder and store helpers defined above. */
+#include "femu_pipeline_exec.inc"
+
 /* `(default)` or 1..63 of `[a-z0-9-]` without a leading or trailing hyphen (`ids.rs` `DatabaseId`). */
 static bool fs_database_id_is_valid(femu_slice_t db) {
   return fs_is_default_database(db) || fs_lowercase_hyphenated_id_is_valid(db);
@@ -13226,6 +13248,13 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
       }
       return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
+        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
+      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
+                                    out_status, out_reason, out_content_type, out_body);
     }
 
     /* 5.0. `:beginTransaction` & `:rollback` */

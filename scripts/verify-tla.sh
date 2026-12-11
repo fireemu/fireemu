@@ -482,6 +482,14 @@ schedule_tlc_violation FirestoreKindlessList raw Complete
 schedule_tlc_violation FirestoreCollectionIdsCursor db ExactScope
 schedule_tlc_violation FirestoreNamespaceClock shared-floor FloorIsLocal
 schedule_tlc_violation FirestoreNamespaceClock shared-history ReplayUsesItsOwnHistory
+schedule_tlc FirestorePipelineSort "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineSort unstable Stable
+schedule_tlc FirestorePipelineSelect "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineSelect omit SelectRemovesNames
+schedule_tlc FirestorePipelineBatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineBatch nocut Bound
+schedule_tlc FirestorePipelineLimit "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineLimit extra Bound
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then
