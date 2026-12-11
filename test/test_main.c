@@ -12609,7 +12609,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "concurrentTasks.push(Buffer.from(event.data.message.data,'base64').toString());"
       "while(!taskMarkerExists(concurrencyGate)) "
       "await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
-      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,maxInstances:1,concurrency:1,eventTrigger:{retry:true,"
+      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,maxInstances:2,concurrency:1,eventTrigger:{retry:true,"
       "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency'}}};\n"
       "export async function concurrencyOrdinaryFast(){concurrentTasks.push('ordinary-fast')}\n"
       "concurrencyOrdinaryFast.__endpoint={platform:'gcfv2',eventTrigger:{"
