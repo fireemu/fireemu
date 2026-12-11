@@ -48,10 +48,7 @@ for f in test/suites/*.suite; do
   if [ "$ok" = 0 ]; then
     failed="$failed $g"
     echo "== $g (exit $rc)" >&2
-    if [ "$mode" = --leaks ]; then
-      grep -E "TEST FAILED|leaks for|ROOT LEAK|STACK OF" "$out/$g.log" | head -n 40 >&2 || true
-    fi
-    tail -n 30 "$out/$g.log" >&2
+    cat "$out/$g.log" >&2
   fi
 done
 pids=""
@@ -69,7 +66,8 @@ if [ -n "$failed" ] && [ "${FEMU_SUITES_RECHECK:-0}" = 1 ]; then
       echo "run-suites: $g は単独で流し直すと通った（同時実行の負荷による失敗として扱わない）" >&2
     else
       again="$again $g"
-      tail -n 30 "$out/$g.recheck.log" >&2
+      echo "== $g (standalone recheck)" >&2
+      cat "$out/$g.recheck.log" >&2
     fi
   done
   failed=$again

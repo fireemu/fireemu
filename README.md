@@ -100,6 +100,8 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
+The parallel suite runner prints the full combined stdout and stderr of each failed group and failed standalone recheck. This preserves the ASan read and free stacks and the macOS leak report in CI output. Successful groups emit only the existing summary. Run `python3 scripts/test-run-suites.py` to check the runner with synthetic diagnostic logs.
+
 ### CBMC solver selection
 
 By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.

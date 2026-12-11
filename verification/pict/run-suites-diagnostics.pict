@@ -1,0 +1,7 @@
+Mode: Normal, Leaks
+Initial: Pass, Exit, Missing, Leak
+Retry: Off, Pass, Fail
+
+IF [Mode] = "Normal" THEN [Initial] <> "Leak";
+IF [Initial] = "Pass" THEN [Retry] = "Off";
+IF [Mode] = "Leaks" AND [Initial] = "Exit" THEN [Retry] = "Off";
