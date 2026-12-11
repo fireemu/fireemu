@@ -872,6 +872,10 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
   if (!femu_slice_eq(session, femu_slice_from_cstr("default"))) {
     send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
+  } else if (!femu_appcheck_is_served(srv->services.appcheck)) {
+    send_http1_json(srv, c, 404U, "Not Found",
+                    "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)\"}}",
+                    ka);
   } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(srv->project_id),
                                               &srv->scratch_arena, &body)) {
     send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);

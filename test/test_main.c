@@ -26658,6 +26658,12 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
                  resp, sizeof(resp)) == 404U);
   CHECK(ace_call(&srv, srv.bound_http_port, "POST", ACE_SIGNUP, "X-Firebase-AppCheck: not-a-token\r\n", NULL,
                  "{\"returnSecureToken\":true}", resp, sizeof(resp)) == 200U);
+  char control[160];
+  snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
+  static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  CHECK(ace_call(&srv, srv.bound_http_port, "GET", k_obs, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, srv.bound_http_port, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 404U);
+  CHECK(strstr(resp, "NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)") != NULL);
   femu_server_destroy(&srv);
 
   /* A malformed `appCheck` section refuses to start rather than run with enforcement silently off. */
