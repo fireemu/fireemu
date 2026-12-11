@@ -1,6 +1,8 @@
-Timing	Surface	Name
-same	lookup	omitted
-same	list	omitted
-backward	lookup	omitted
-backward	list	omitted
-forward	pending	present
+Timing	Surface	Name	Count
+same	lookup	omitted	two
+same	list	omitted	two
+backward	lookup	omitted	two
+backward	list	omitted	two
+forward	pending	present	two
+same	lookup	omitted	five
+backward	list	present	five
