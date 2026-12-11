@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator
+Cpu: Unset, Fractional, Whole, Gen1Default, Gen1Below, Gen1Boundary
+Concurrency: Default, One, Two

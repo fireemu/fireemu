@@ -1,0 +1,8 @@
+Profile	Cpu	Concurrency
+strict	Unset	Default
+strict	Fractional	Default
+strict	Fractional	One
+strict	Fractional	Two
+strict	Gen1Below	Two
+strict	Gen1Boundary	Two
+emulator	Fractional	Two
