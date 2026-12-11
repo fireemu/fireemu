@@ -4555,6 +4555,7 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
                                           const femu_json_val_t *row,
                                           femu_i128_t now,
                                           femu_arena_t *arena,
+                                          uint64_t *next_enrollment_seq,
                                           auth_user_rec_t *rec) {
   const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
   if (items == NULL || items->kind != FEMU_JSON_ARRAY || items->u.array_val.count == 0U) return NULL;
@@ -4569,6 +4570,7 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
     femu_slice_t enrollment_id = auth_json_str_member(item, "mfaEnrollmentId");
     femu_slice_t enrolled_text = auth_json_str_member(item, "enrolledAt");
     bool production = auth_mfa_production(svc);
+    uint64_t enrollment_seq = production ? (*next_enrollment_seq)++ : 0U;
     femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
     char default_id[200];
     if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id) ||
@@ -4577,11 +4579,11 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
       return phone.ptr == NULL ? "Importing TOTP MFA is not supported." : "Phone number format is invalid";
     }
     if (enrollment_id.len == 0U && production) {
-      /* Drawn from the account and the factor's place, so two factors of one row never share an ID. */
-      int n = snprintf(default_id, sizeof(default_id), "femu-mfa-import/%.*s/%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
-      char id[AUTH_ENROLLMENT_ID_MAX];
-      auth_uuid4(svc->jwt_secret, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n), id);
-      enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)id, sizeof(id)));
+      enrollment_id = auth_new_enrollment_id(svc, enrollment_seq, arena);
+      if (enrollment_id.ptr == NULL) {
+        femu_sbuf_free(&b);
+        return "";
+      }
     } else if (enrollment_id.len == 0U) {
       int n = snprintf(default_id, sizeof(default_id), "%.*s-mfa-%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
       enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n));
@@ -4682,6 +4684,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
                                        const femu_pwhash_spec_t *spec,
                                        femu_i128_t now,
                                        femu_arena_t *arena,
+                                       uint64_t *next_enrollment_seq,
                                        auth_user_rec_t *rec) {
   memset(rec, 0, sizeof(*rec));
   if (row->kind != FEMU_JSON_OBJECT) return "localId is missing";
@@ -4726,7 +4729,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
     rec->custom_claims = claims;
   }
   const char *refusal = auth_batch_row_providers(row, rec);
-  if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, rec);
+  if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
@@ -4843,10 +4846,11 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   femu_btree_fork_view(&svc->auth_store, &staged);
   bool oom = false;
   uint64_t token_version = svc->next_token_version;
+  uint64_t next_enrollment_seq = svc->next_oob_seq;
   for (size_t i = 0U; i < rows->u.array_val.count && !oom; i++) {
     auth_user_rec_t rec, previous;
     bool exists = false;
-    const char *refusal = auth_batch_row_user(svc, &rows->u.array_val.items[i], has_spec ? &spec : NULL, now, arena, &rec);
+    const char *refusal = auth_batch_row_user(svc, &rows->u.array_val.items[i], has_spec ? &spec : NULL, now, arena, &next_enrollment_seq, &rec);
     if (refusal == NULL) {
       oom = !load_user_by_uid(&staged, rec.uid, arena, &exists, &previous, NULL);
       if (oom) break;
@@ -4926,6 +4930,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   svc->next_token_version = token_version;
+  svc->next_oob_seq = next_enrollment_seq;
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "application/json";

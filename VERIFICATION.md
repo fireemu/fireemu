@@ -298,3 +298,5 @@ The `MfaImportLimit` TLA+ model checks a staged three-row batch, atomic refusal 
 The `proof_auth_batchget_empty_number` CBMC harness calls the production page-size parser with an empty slice and verifies rejection and preservation of the output value. It does not model query decoding or the surrounding HTTP handler.
 
 The `proof_auth_import_factor_ids` CBMC harness calls the production duplicate-ID comparison with zero through five one-byte symbolic IDs, covering every equality pattern. JSON parsing, ID generation, row validation and allocation are outside this bounded harness.
+
+The `MfaImportGeneratedId` TLA+ model checks staged sequence allocation, publication, freshness of abstract sequence IDs, and rollback before publication for a bounded counter. It assumes an injective abstract ID mapping and no counter wrap; UUID truncation, HMAC, allocation and the concrete store are outside the model.

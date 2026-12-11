@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Repeat: once, overwrite
+Factors: one, two
+Explicit: none, prior
+IF [Repeat] = "once" THEN [Explicit] = "none";
