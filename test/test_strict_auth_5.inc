@@ -1355,6 +1355,26 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_refusal_shape(void) {
     sac_env_t e;
     sac_open(&e, (sac_profile_t)profile);
     bool strict = profile != (int)SAC_EMULATOR;
+    /* Existing callers can set a state without the newer file-seed fields. */
+    e.svc.profile.auth_mfa_configured = FEMU_MFA_STATE_MANDATORY;
+    CHECK(sac_owner(&e, "GET", kSacConfig, "", "") == 200U);
+    CHECK(sac_has(&e, "\"enabledProviders\":[\"PHONE_SMS\"]") && sac_has(&e, "\"totpProviderConfig\":{}"));
+    femu_config_t config;
+    char error[256] = {0};
+    CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":2}}]}}}"),
+                            false, "test.json", &config, NULL, NULL, error, sizeof(error)));
+    e.svc.profile = config.profile;
+    femu_config_destroy(&config);
+    CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"state\":2}}}"),
+                             false, "test.json", &config, NULL, NULL, error, sizeof(error)));
+    CHECK(strstr(error, "the value is not an Identity Platform mfa config") != NULL);
+    CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":11}}]}}}"),
+                             false, "test.json", &config, NULL, NULL, error, sizeof(error)));
+    CHECK(strstr(error, "INVALID_ADJACENT_INTERVAL_RANGE") != NULL);
+    CHECK(sac_owner(&e, "GET", kSacConfig, "", "") == 200U);
+    CHECK(sac_has(&e, "\"state\":\"ENABLED\"") && sac_has(&e, "\"adjacentIntervals\":2"));
+    CHECK(!sac_has(&e, "\"enabledProviders\""));
+    e.svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
     const char *secure = sa5_account(&e, "mf1", "mf1@example.com");
     CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"mf1\",\"emailVerified\":true}")));
     const char *tok = strict ? sa5_legacy_sign_in(&e, "mf1@example.com") : secure;

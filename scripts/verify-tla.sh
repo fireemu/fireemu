@@ -186,6 +186,8 @@ schedule_tlc SchedulerSharedSweepRoom "$TLC_WORKERS_LIGHT"
 schedule_tlc SchedulerAdmissionRetry "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsTaskGetLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskGetLifecycle evict LatestMatchesHistory
+schedule_tlc AuthMfaSeed "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthMfaSeed broken_restore RestoreKeepsSnapshot
 schedule_tlc AuthSessionConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthSessionConfig shared NamedConfigurationIsIndependent
 schedule_tlc_violation FunctionsTaskNameRetention ignore-long NoRetainedReuse

@@ -25,7 +25,7 @@ PRIORITY_KEYS = {
     "functions.runner", "functions.source",
     "functions.maxGlobalConcurrency", "functions.taskNameReuse", "database.defaultAccess",
     "pubsub.pushMinimumRedeliveryIntervalMillis",
-    "auth.apiKeys", "auth.allowUnsignedCustomTokens",
+    "auth.apiKeys", "auth.mfa.state", "auth.mfa.enabledProviders", "auth.mfa.providerConfigs", "auth.allowUnsignedCustomTokens",
     "auth.allowUnsignedIdTokens", "pubsub.authentication.localBearerToken",
     "pubsub.deadLetterAuthorization",
     "storage.maxStoredBytes",

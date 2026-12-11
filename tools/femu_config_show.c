@@ -47,6 +47,7 @@ static const char kStorageDescription[] =
 
 /* Descriptions from the Rust config schema for the fields this command renders. */
 static const struct { const char *key; const char *description; } kPriorityMetadata[] = {
+    {"auth.mfa.state", "The project's multi-factor state. Under the strict profile it is ENABLED when auth.mfa is absent (a development default), and unset under productionExact; a declared auth.mfa decides."},
     {"auth.improvedEmailPrivacy",
      "Email enumeration protection, as production enables it for every new project: wrong-password and unknown-address sign-ins answer INVALID_LOGIN_CREDENTIALS and a password reset for an unknown address is acknowledged. Defaults to true under the strict profile and to false, the official Auth emulator's default, under the emulator profile; false gives the official Auth emulator's EMAIL_NOT_FOUND and INVALID_PASSWORD answers."},
     {"daemon.clock",
@@ -296,8 +297,37 @@ static void show_functions_runner(show_document_t view, char *const *runner) {
   (void)femu_sbuf_puts(out, "]}");
 }
 
+static void show_mfa(show_document_t view, const femu_profile_t *profile) {
+  femu_mfa_state_t state = femu_profile_effective_mfa_state(profile);
+  static const char *const names[] = {NULL, "DISABLED", "ENABLED", "MANDATORY"};
+  show_priority_text(view, "auth.mfa.state", femu_profile_development_default_source(profile, FEMU_DEVDEF_AUTH_MFA_STATE), names[state]);
+  bool declared = profile->auth_mfa_seed_from_file;
+  bool phone = state != FEMU_MFA_STATE_UNSET && (!declared || profile->auth_mfa_phone_sms);
+  bool totp = state != FEMU_MFA_STATE_UNSET && (!declared || profile->auth_mfa_has_totp);
+  char config[160];
+  const char *provider_state = !declared || profile->auth_mfa_totp_state == 1U ? "ENABLED" :
+                               profile->auth_mfa_totp_state == 2U ? "MANDATORY" : "DISABLED";
+  unsigned window = declared ? profile->auth_mfa_totp_window : 0U;
+  if (window > 0U && window != 255U) {
+    (void)snprintf(config, sizeof(config), "[{\"state\":\"%s\",\"totpProviderConfig\":{\"adjacentIntervals\":%u}}]", provider_state, window);
+  } else {
+    (void)snprintf(config, sizeof(config), "[{\"state\":\"%s\",\"totpProviderConfig\":{}}]", provider_state);
+  }
+  const char *keys[] = {"auth.mfa.enabledProviders", "auth.mfa.providerConfigs"};
+  const char *values[] = {phone ? "[\"PHONE_SMS\"]" : "null", totp ? config : "null"};
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_json_val_t value;
+    if (femu_json_parse(femu_slice_from_cstr(values[i]), view.out->arena, &value) != FEMU_JSON_OK) {
+      view.out->oom = true;
+      return;
+    }
+    show_priority_row(view, keys[i], NULL, value);
+  }
+}
+
 static void show_priority(show_document_t view, const femu_config_t *cfg) {
   const femu_profile_t *p = &cfg->profile;
+  show_mfa(view, p);
   const femu_json_val_t *schema = show_member(view.document, "$schema");
   show_priority_row(view, "$schema", NULL, schema != NULL ? *schema : (femu_json_val_t){0});
   show_priority_number(view, "schemaVersion", NULL, 1U);

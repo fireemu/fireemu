@@ -323,6 +323,29 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   CHECK(strcmp(notes, k_notes) == 0);
   femu_config_destroy(&cfg);
 
+  static const char *const mfa_docs[] = {
+      "{\"schemaVersion\":1,\"auth\":{\"mfa\":{}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"state\":\"MANDATORY\",\"enabledProviders\":[\"PHONE_SMS\"],\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":2}}]}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"mfa\":null}}"};
+  for (size_t i = 0U; i < sizeof(mfa_docs) / sizeof(mfa_docs[0]); i++) {
+    CHECK(femu_config_parse(femu_slice_from_cstr(mfa_docs[i]), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(cfg.profile.auth_mfa_configured == (i == 0U ? FEMU_MFA_STATE_DISABLED : i == 1U ? FEMU_MFA_STATE_MANDATORY : FEMU_MFA_STATE_UNSET));
+    CHECK(cfg.profile.auth_mfa_seed_from_file == (i != 2U));
+    CHECK(cfg.profile.auth_mfa_phone_sms == (i == 1U));
+    CHECK(cfg.profile.auth_mfa_has_totp == (i == 1U));
+    if (i == 1U) CHECK(cfg.profile.auth_mfa_totp_state == 1U && cfg.profile.auth_mfa_totp_window == 2U);
+    femu_config_destroy(&cfg);
+  }
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"state\":\"WRONG\"}}}"),
+                           false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strstr(err, "config.mfa.state") != NULL);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"state\":2}}}"),
+                           false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(strstr(err, "the value is not an Identity Platform mfa config") != NULL);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"mfa\":{\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":\"2\"}}]}}}"),
+                           false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+
+
   notes[0] = '\0';
   CHECK(femu_config_parse(femu_slice_from_cstr(
                               "{\"schemaVersion\":1,\"firestore\":{\"edition\":\"enterprise\",\"apiMode\":\"native\"}}"),
