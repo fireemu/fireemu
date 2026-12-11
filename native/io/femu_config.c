@@ -1,5 +1,34 @@
 #include "femu_config.h"
 
+bool femu_config_release_number(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(len < 5 ==> !return)
+{
+  if (len < 5U) return false;
+  size_t i = 0U;
+  uint32_t dots = 0U;
+  bool has_digit = false;
+  bool leading_zero = false;
+  while (i < len)
+    _invariant(text._length == len && i <= len && dots <= 2)
+  {
+    uint8_t ch = text[i];
+    if (ch == 46U) {
+      if (!has_digit || dots == 2U) return false;
+      dots = dots + 1U;
+      has_digit = false;
+    } else {
+      if (ch < 48U || ch > 57U || (has_digit && leading_zero)) return false;
+      if (!has_digit) leading_zero = ch == 48U;
+      has_digit = true;
+    }
+    i = i + 1U;
+  }
+  return dots == 2U && has_digit;
+}
+
+#ifndef C2PULSE
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1303,6 +1332,21 @@ static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *ro
   return read_path(c, "firebaseJson", v, c->cfg->firebase_json);
 }
 
+#define FEMU_SCHEMA_PREFIX "https://raw.githubusercontent.com/fireemu/fireemu/"
+#define FEMU_SCHEMA_SUFFIX "/spec/config/fireemu.schema.json"
+#define FEMU_SCHEMA_MAIN FEMU_SCHEMA_PREFIX "main" FEMU_SCHEMA_SUFFIX
+
+static bool config_accepts_schema(femu_slice_t url) {
+  if (femu_slice_eq(url, femu_slice_from_cstr(FEMU_SCHEMA_MAIN)) ||
+      femu_slice_eq(url, femu_slice_from_cstr("https://fireemu.dev" FEMU_SCHEMA_SUFFIX))) return true;
+  const size_t prefix = sizeof(FEMU_SCHEMA_PREFIX) - 1U;
+  const size_t suffix = sizeof(FEMU_SCHEMA_SUFFIX) - 1U;
+  if (url.len <= prefix + suffix || memcmp(url.ptr, FEMU_SCHEMA_PREFIX, prefix) != 0 ||
+      memcmp(url.ptr + url.len - suffix, FEMU_SCHEMA_SUFFIX, suffix) != 0 ||
+      url.ptr[prefix] != 'v') return false;
+  return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
+}
+
 static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
@@ -1312,6 +1356,10 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       debug_quote(key, quoted, sizeof(quoted));
       return cfg_fail(c, "unknown config key %s", quoted);
     }
+  }
+  const femu_json_val_t *schema = member(root, "$schema");
+  if (schema != NULL && (schema->kind != FEMU_JSON_STRING || !config_accepts_schema(schema->u.str_val))) {
+    return cfg_fail(c, "$schema must be the schema location of a release such as \"" FEMU_SCHEMA_MAIN "\"");
   }
   if (!read_firebase_json_reference(c, root)) return false;
   const femu_json_val_t *version = member(root, "schemaVersion");
@@ -2023,3 +2071,5 @@ bool femu_config_toml_to_json(femu_slice_t text,
   *out_json = femu_slice_from_bytes(dst, out.len);
   return true;
 }
+
+#endif /* !C2PULSE */

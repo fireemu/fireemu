@@ -4,6 +4,7 @@ import json
 import pathlib
 import subprocess
 import tempfile
+import time
 
 DIGEST = "a" * 64
 FIXTURE_KEY = "synthetic-fixture-key-not-a-secret"
@@ -113,6 +114,59 @@ def configuration(row):
     return config
 
 
+def schema_start(binary, config, reference):
+    ready = config.parent / "ready"
+    if ready.exists():
+        ready.unlink()
+    command = [binary, "up", "--config", config, "--only", "firestore", "--owner-stdin",
+               "--ready-file", ready, "--http-port", "0", "--firestore-port", "0"]
+    if reference:
+        command.extend(["--eventarc-port", "0", "--ui-port", "0"])
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          text=True) as child:
+        for _ in range(150):
+            if ready.exists() or child.poll() is not None:
+                break
+            time.sleep(.02)
+        accepted = ready.exists()
+        child.stdin.close()
+        child.stdin = None
+        try:
+            _, error = child.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.terminate()
+            child.wait(5)
+            raise
+        assert (child.returncode == 0) == accepted, error
+        return accepted, error
+
+
+def verify_schema(args, config):
+    main = "https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json"
+    accepted = [main, main.replace("/main/", "/v0.79.0/"), main.replace("/main/", "/v0.0.0/"),
+                main.replace("/main/", "/v123456789012345678901.2.3/"),
+                "https://fireemu.dev/spec/config/fireemu.schema.json"]
+    refused = [False, "", "https://fixture.invalid/schema.json", main.replace("/main/", "/v01.2.3/"),
+               main.replace("/main/", "/v1.2/"), main.replace("/main/", "/v1.2.3-rc.1/"),
+               main.replace("/main/", "/v1..3/"), main + "/"]
+    for schema in accepted + refused:
+        config.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "$schema": schema}))
+        should_accept = schema in accepted
+        for binary, reference in ((args.reference.resolve(), True), (args.native.resolve(), False)):
+            result = subprocess.run([binary, "config", "show", "--config", config, "--json"], capture_output=True,
+                                    text=True, timeout=5)
+            assert (result.returncode == 0) == should_accept, (binary, schema, result.returncode)
+            started, error = schema_start(binary, config, reference)
+            assert started == should_accept, (binary, schema, error)
+            if should_accept:
+                row = next(row for row in json.loads(result.stdout) if row["key"] == "$schema")
+                assert row["value"] == schema and row["source"] == "explicit", row
+            else:
+                message = f'$schema must be the schema location of a release such as "{main}"'
+                assert not result.stdout and message in result.stderr and message in error, (binary, schema)
+    print(f"Schema URL: {len(accepted)} accepted and {len(refused)} refused by config show and up")
+
+
 parser = argparse.ArgumentParser(description="Compare public App Check configuration metadata.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
@@ -183,6 +237,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert reference["daemon.firestorePort"]["value"] == 8282
     assert native == {key: reference[key] for key in native}
     print("Firebase overlay: displayed rows match; six unresolved port rows stay omitted")
+    verify_schema(args, config)
 
 print(f"{len(rows)} cases, {matches} matching rows, {known_differences} known profile default differences")
 print(f"{len(omissions)} omitted Rust keys: {', '.join(sorted(omissions))}")
