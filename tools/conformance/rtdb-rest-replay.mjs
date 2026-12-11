@@ -1,8 +1,8 @@
 // The reference's `tools/sdk-smoke-database/rest-replay.mjs` corpus (124 recorded production REST requests) against
 // femu_cli, without the step the reference replayer starts with: installing the Rules of the recording needs the
 // Rules evaluator (RTDB-13). The daemon runs strict with the default access open, so a row whose answer depends on
-// the Rules (the `protected` branch, a query that needs `.indexOn`) or on PATCH (RTDB-6) is counted as deferred
-// instead of judged. Every other row is judged with the reference's own `judgeRow`.
+// the Rules (the `protected` branch, a query that needs `.indexOn`) is counted as deferred instead of judged. Every
+// other row, PATCH included (RTDB-6), is judged with the reference's own `judgeRow`.
 //
 //   node tools/conformance/rtdb-rest-replay.mjs --out <new dir> [--femu build/femu_cli] [--ref ~/work/firebase-emulator]
 import { spawn } from 'node:child_process';
@@ -33,7 +33,6 @@ const send = async (origin, { method, url, body, headers }) => {
 };
 // Why a row cannot be judged before its unit lands.
 const deferred = (request) => {
-  if (request.method === 'PATCH' || request.id.startsWith('patch-')) return 'RTDB-6'; // a read of what a PATCH wrote too
   if (request.url.includes('/protected')) return 'RTDB-13';
   if (/orderBy=(%22|")(?!\$)/.test(request.url)) return 'RTDB-13'; // `.indexOn` comes from the Rules
   return null;
@@ -71,7 +70,7 @@ try {
     deferredMatched: rows.filter((r) => r.deferred && r.verdict === 'MATCH').length,
   };
   // The reference's `rest-server-values-replay.mjs` cases (10 recorded production observations), each through its
-  // own `replayCase`; a case whose write is a PATCH waits for RTDB-6.
+  // own `replayCase`, PATCH writes included.
   const values = await import(pathToFileURL(path.join(ref, 'tools/sdk-smoke-database/rest-server-values-replay.mjs')));
   const valuesFixture = JSON.parse(readFileSync(path.join(ref, 'tools/sdk-smoke-database/fixtures/production-rest-server-values.json'), 'utf8'));
   const sendValue = async ({ method, path: at, body }) => {
@@ -80,10 +79,6 @@ try {
   };
   const valueRows = [];
   for (const expected of valuesFixture.rows) {
-    if (expected.request.method === 'PATCH') {
-      valueRows.push({ id: expected.id, round: expected.round, deferred: 'RTDB-6' });
-      continue;
-    }
     const { result, actual } = await values.replayCase(expected, sendValue, 'svreplayfemu');
     valueRows.push({ id: expected.id, round: expected.round, verdict: result.verdict, result, actual });
   }

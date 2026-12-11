@@ -204,5 +204,9 @@ schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
 schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
 schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
+# RTDBのマルチパス更新（native/rtdb/femu_rtdb_rest.c handle_patch、femu_rtdb_tree.c femu_rtdb_tree_update_parsed）: 重なる経路は並べてから隣を比べて拒否する、途中で失敗しても何も変えない、全部書けたときだけ一度に公開する。約480万状態。
+schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
+schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

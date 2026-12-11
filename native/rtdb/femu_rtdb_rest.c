@@ -14,6 +14,7 @@
 
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_push_id.h"
+#include "femu_rtdb_update.h"
 
 #define OWNER "owner"
 #define PARSE_ERROR "Invalid data; couldn't parse JSON object, array, or value."
@@ -1201,6 +1202,72 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
   answer_json(call, &object, call->want_etag ? tag : NULL);
 }
 
+/* The answer to a request whose parse or update does not fit the request's memory: refused as too large. */
+static void answer_too_large(femu_rtdb_response_t *response) {
+  femu_rtdb_refusal_t refusal = {413U, true, femu_slice_from_cstr("Request body too large.")};
+  answer_refusal(response, &refusal);
+}
+
+/* `patch`: a multi-path update at the request's path. The body's members are checked as paths before the rules; the
+ * update is all or nothing; the echo is each entry's value resolved against the tree before the update, gathered by
+ * path in write order (no ETag, as the official emulator). */
+static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
+  const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
+  femu_rtdb_patch_entry_t *entries = NULL;
+  size_t count = 0U;
+  switch (femu_rtdb_patch_entries(body->json, body->order, body->order_count, limits, call->arena, &entries, &count)) {
+    case FEMU_RTDB_PATCH_OK: break;
+    case FEMU_RTDB_PATCH_REFUSED: answer_error(call->response, 400U, PATCH_ERROR); return;
+    case FEMU_RTDB_PATCH_OOM: answer_too_large(call->response); return;
+  }
+  /* Without rules every path of the update gets the same answer. */
+  if (!may_access(call)) {
+    answer_error(call->response, 401U, "Permission denied");
+    return;
+  }
+  femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
+  if (tree == NULL) {
+    answer_out_of_memory(call->response);
+    return;
+  }
+  femu_rtdb_path_t *paths = (femu_rtdb_path_t *)femu_arena_calloc(call->arena, count + 1U, sizeof(*paths));
+  const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*joined));
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*values));
+  if (paths == NULL || joined == NULL || values == NULL) {
+    answer_too_large(call->response);
+    return;
+  }
+  for (size_t i = 0U; i < count; i++) {
+    /* The whole path is parsed again: `.info` and `.priority` placement and the limits hold for it. */
+    if (femu_rtdb_path_join_parse(&call->path, entries[i].key.ptr, entries[i].key.len, limits, &paths[i]) != FEMU_RTDB_OK) {
+      answer_error(call->response, 400U, PATCH_ERROR);
+      return;
+    }
+    joined[i] = &paths[i];
+    values[i] = entries[i].value;
+  }
+  femu_rtdb_json_ordered_t echo;
+  memset(&echo, 0, sizeof(echo));
+  if (!call->output.silent &&
+      !femu_rtdb_patch_echo(tree, &call->path, entries, joined, count, call->now_ms, call->arena, &echo)) {
+    answer_too_large(call->response);
+    return;
+  }
+  femu_rtdb_sv_context_t context = {call->now_ms};
+  femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
+  if (err == FEMU_RTDB_ERR_OOM) {
+    answer_out_of_memory(call->response);
+  } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
+    answer_error(call->response, 400U, "could not set priority on non-existent node");
+  } else if (err != FEMU_RTDB_OK) {
+    answer_error(call->response, 400U, PATCH_ERROR);
+  } else if (call->output.silent) {
+    answer_json(call, &k_null, NULL);
+  } else {
+    answer_ordered(call, &echo, NULL, false, 200U);
+  }
+}
+
 /* The body of a write (`body`): false when the answer is already made. */
 static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rtdb_body_t *body) {
   switch (femu_rtdb_body_read(call->request->body.ptr, call->request->body.len, method,
@@ -1213,8 +1280,7 @@ static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rt
     case FEMU_RTDB_BODY_OOM: break;
   }
   /* A body whose parse does not fit the request's memory is refused as too large. */
-  femu_rtdb_refusal_t refusal = {413U, true, femu_slice_from_cstr("Request body too large.")};
-  answer_refusal(call->response, &refusal);
+  answer_too_large(call->response);
   return false;
 }
 
@@ -1530,7 +1596,7 @@ static void dispatch(rest_call_t *call) {
       handle_post(call, &body);
     }
   } else if (read_body(call, FEMU_RTDB_BODY_PATCH, &body)) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_PATCH, call->response);
+    handle_patch(call, &body);
   }
 }
 
