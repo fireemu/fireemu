@@ -15,6 +15,7 @@
   X(test_strict_storage3_bucket_list_discovery) \
   X(test_strict_storage3_bucket_patch_refusals) \
   X(test_strict_storage3_versioned_overwrite)   \
+  X(test_strict_storage3_upload_event_disposition) \
   X(test_strict_storage3_versioned_delete)      \
   X(test_strict_storage3_versioned_copy)        \
   X(test_strict_storage3_versioned_patch)       \
@@ -270,6 +271,9 @@ typedef struct {
   uint8_t kind; /* 0 finalized, 1 deleted, 2 metadata, 3 archived */
   uint64_t generation;
   bool has_deleted;
+  bool has_disposition;
+  bool empty_disposition;
+  char md5[25];
 } s3_event_t;
 
 static s3_event_t g_s3_events[64];
@@ -288,16 +292,50 @@ static uint64_t s3_generation_in(femu_slice_t json) {
   return 0ULL;
 }
 
+static uint8_t g_s3_reject_event = UINT8_MAX;
+static femu_arena_t *g_s3_bound_after_finalize;
+static size_t g_s3_abort_count;
+static size_t g_s3_commit_count;
+
+static void s3_commit_events(void *ctx) {
+  (void)ctx;
+  g_s3_commit_count++;
+}
+
+static void s3_abort_events(void *ctx) {
+  (void)ctx;
+  g_s3_event_count = 0U;
+  g_s3_abort_count++;
+}
+
 static bool s3_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
-                        femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
+                        femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted, bool gcs_upload) {
   (void)ctx;
   (void)bucket;
   (void)name;
   (void)created;
   (void)deleted;
   (void)admitted;
+  (void)gcs_upload;
+  if (kind == g_s3_reject_event) return false;
+  if (kind == 0U && g_s3_bound_after_finalize != NULL) {
+    g_s3_bound_after_finalize->max_total_bytes = g_s3_bound_after_finalize->total_used;
+  }
   if (g_s3_event_count < 64U) {
-    g_s3_events[g_s3_event_count++] = (s3_event_t){kind, s3_generation_in(json), has_deleted};
+    s3_event_t *event = &g_s3_events[g_s3_event_count++];
+    *event = (s3_event_t){
+        kind, s3_generation_in(json), has_deleted,
+        memmem(json.ptr, json.len, "\"contentDisposition\":", 21U) != NULL,
+        memmem(json.ptr, json.len, "\"contentDisposition\":\"\"", 23U) != NULL,
+        {0},
+    };
+    const char key[] = "\"md5Hash\":\"";
+    const uint8_t *field = memmem(json.ptr, json.len, key, sizeof(key) - 1U);
+    const size_t size = sizeof(event->md5) - 1U;
+    if (field != NULL && (size_t)((json.ptr + json.len) - field) >= sizeof(key) + size &&
+        field[sizeof(key) - 1U + size] == '"') {
+      memcpy(event->md5, field + sizeof(key) - 1U, size);
+    }
   }
   return true;
 }
@@ -579,8 +617,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
   CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), second), "updated"));
   /* Another bucket is not versioned: its overwrite keeps nothing. */
   uint64_t o1 = s3_upload_to(&s, "other-bucket", "o.txt", "x1");
-  (void)s3_upload_to(&s, "other-bucket", "o.txt", "x2");
   (void)s3_drain();
+  uint64_t o2 = s3_upload_to(&s, "other-bucket", "o.txt", "x2");
+  snprintf(want, sizeof(want), "deleted:%" PRIu64 " finalized:%" PRIu64, o1, o2);
+  CHECK(s3_events_are(want));
+  CHECK(!g_s3_events[0].has_deleted);
+  CHECK(!g_s3_events[0].has_disposition && !g_s3_events[1].has_disposition);
   char target[160];
   snprintf(target, sizeof(target), "/storage/v1/b/other-bucket/o/o.txt?generation=%" PRIu64, o1);
   CHECK(s3_call(&s, "GET", target, "") == 404U);
@@ -1871,6 +1913,129 @@ static uint16_t s3_multipart(s2_env_t *s, const char *query, const char *resourc
                    resource, data);
   return s2_send_body(s, S2_START, "POST", target, k_multi, 1U, body, (size_t)n);
 }
+
+static void s3_upload_event_row(bool strict, const char *upload, const char *lifecycle) {
+  bool replace = strcmp(lifecycle, "New") != 0;
+  bool versioned = strcmp(lifecycle, "Versioned") == 0;
+  bool media = strcmp(upload, "Media") == 0;
+  bool empty = strcmp(upload, "MultipartEmpty") == 0;
+  bool value = strcmp(upload, "MultipartValue") == 0;
+  const char *resource = empty ? "{\"contentDisposition\":\"\"}" :
+                         value ? "{\"contentDisposition\":\"attachment\"}" : "{}";
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  if (versioned) s3_set_versioning(&s, true);
+  uint64_t old = 0U;
+  const char *name = "event-disposition.txt";
+  if (replace) {
+    CHECK(s3_multipart(&s, "&name=event-disposition.txt", "{\"contentDisposition\":\"\"}", "old") == 200U);
+    old = s3_gen_of(s3_body(&s));
+    CHECK(g_s3_event_count == 1U && g_s3_events[0].empty_disposition);
+    (void)s3_drain();
+  }
+  if (replace) {
+    s.e.svc.on_trigger_batch_abort = s3_abort_events;
+    s.e.svc.on_trigger_batch_commit = s3_commit_events;
+    for (size_t failure = 0U; failure < (versioned ? 3U : 1U); failure++) {
+      g_s3_abort_count = 0U;
+      g_s3_commit_count = 0U;
+      g_s3_reject_event = failure == 0U ? 0U : failure == 1U ? 3U : UINT8_MAX;
+      size_t original_limit = s.e.arena.max_total_bytes;
+      if (failure == 2U) g_s3_bound_after_finalize = &s.e.arena;
+      uint16_t status = s3_multipart(&s, "&name=event-disposition.txt", resource, "rejected");
+      s.e.arena.max_total_bytes = original_limit;
+      g_s3_bound_after_finalize = NULL;
+      g_s3_reject_event = UINT8_MAX;
+      if (failure == 2U) CHECK(s.e.arena.allocation_failed);
+      CHECK(status == 500U && g_s3_event_count == 0U && g_s3_abort_count == 1U);
+      CHECK(g_s3_commit_count == 0U);
+      CHECK(s3_media_is(&s, name, "", "old"));
+      CHECK(s3_object(&s, "GET", name, "", "") == 200U && s3_gen_of(s3_body(&s)) == old);
+      CHECK(s.e.svc.next_storage_gen == old + 1U);
+      CHECK(s3_list(&s, "versions=true", "") == 200U);
+      CHECK(s3_names_are(&s, "items", name));
+    }
+  }
+  uint64_t live;
+  if (media) {
+    live = s3_upload(&s, name, "new");
+  } else {
+    CHECK(s3_multipart(&s, "&name=event-disposition.txt", resource, "new") == 200U);
+    live = s3_gen_of(s3_body(&s));
+  }
+  CHECK(live > old && g_s3_event_count == (replace ? 2U : 1U));
+  s3_event_t finalized = g_s3_events[replace && !versioned ? 1U : 0U];
+  CHECK(finalized.kind == 0U && finalized.generation == live);
+  CHECK(strcmp(finalized.md5, "Iq9kXRhZy1ym2gxITx836g==") == 0);
+  CHECK(finalized.has_disposition == (value || empty));
+  CHECK(finalized.empty_disposition == empty);
+  if (replace) {
+    CHECK(g_s3_commit_count == 1U && live == old + 1U);
+    s3_event_t replaced = g_s3_events[versioned ? 1U : 0U];
+    CHECK(replaced.kind == (versioned ? 3U : 1U) && replaced.generation == old);
+    CHECK(replaced.has_deleted == versioned && replaced.empty_disposition);
+    CHECK(strcmp(replaced.md5, "FJYD5sA1FjYqjaI/Yk25RQ==") == 0);
+  }
+  s2_close(&s);
+}
+
+static void s3_version_config_oom(bool strict) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  uint64_t old = s3_upload(&s, "config-oom.txt", "old");
+  CHECK(old != 0U);
+
+  /* A retained bucket configuration can require more arena space than a short upload. */
+  char config[32768];
+  const char prefix[] = "{\"versioning\":true,\"labels\":{\"saved\":\"";
+  const char suffix[] = "\"}}";
+  memcpy(config, prefix, sizeof(prefix) - 1U);
+  memset(config + sizeof(prefix) - 1U, 'x', sizeof(config) - sizeof(prefix) - sizeof(suffix) + 1U);
+  memcpy(config + sizeof(config) - sizeof(suffix), suffix, sizeof(suffix));
+  CHECK(femu_btree_upsert(&s.e.svc.storage_store, femu_slice_from_cstr("bkt/" S3_BUCKET),
+                         femu_slice_from_cstr(config), NULL) == FEMU_STORE_OK);
+  (void)s3_drain();
+  s.e.svc.on_trigger_batch_commit = s3_commit_events;
+  g_s3_commit_count = 0U;
+
+  femu_arena_t original = s.e.arena;
+  CHECK(femu_arena_init_bounded(&s.e.arena, 16384U, 16384U));
+  static const s2_hdr_t headers[] = {{"content-type", "text/plain"}};
+  uint16_t status = s2_send_body(&s, S2_START, "POST",
+      "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=config-oom.txt", headers, 1U, "replacement", 11U);
+  CHECK(s.e.arena.allocation_failed);
+  femu_arena_destroy(&s.e.arena);
+  s.e.arena = original;
+
+  CHECK(status == 500U && g_s3_event_count == 0U && g_s3_commit_count == 0U);
+  CHECK(s.e.svc.next_storage_gen == old + 1U);
+  CHECK(s3_media_is(&s, "config-oom.txt", "", "old"));
+  uint64_t live = s3_upload(&s, "config-oom.txt", "replacement");
+  CHECK(live == old + 1U && g_s3_commit_count == 1U);
+  CHECK(g_s3_event_count == 2U && g_s3_events[1].kind == 3U);
+  char query[64];
+  CHECK(s3_media_is(&s, "config-oom.txt", s3_gq(query, sizeof(query), old), "old"));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_upload_event_disposition(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-upload-events.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tUpload\tLifecycle\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], upload[24], lifecycle[16];
+    CHECK(sscanf(line, "%15s %23s %15s", profile, upload, lifecycle) == 3);
+    s3_upload_event_row(strcmp(profile, "Strict") == 0, upload, lifecycle);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 12U);
+  CHECK(fclose(table) == 0);
+  s3_version_config_oom(false);
+  s3_version_config_oom(true);
+}
+
 
 /* Ports `predefined_acl_public_read_on_an_upload_makes_the_object_public` (storage_permissive_gaps.rs:728),
  * `a_copy_or_rewrite_is_private_unless_it_asks_for_a_public_destination` (1639),

@@ -2255,12 +2255,13 @@ typedef struct {
 } mst_events_t;
 
 static bool mst_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
-                         femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
+                         femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted, bool gcs_upload) {
   (void)bucket;
   (void)created;
   (void)has_deleted;
   (void)deleted;
   (void)admitted;
+  (void)gcs_upload;
   mst_events_t *ev = (mst_events_t *)ctx;
   CHECK(kind < 3U);
   if (kind < 3U) ev->staged[kind]++;

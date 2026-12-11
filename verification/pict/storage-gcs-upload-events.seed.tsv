@@ -1,0 +1,6 @@
+Profile	Upload	Lifecycle
+Strict	Media	New
+Emulator	Media	Replace
+Strict	MultipartEmpty	Replace
+Emulator	MultipartEmpty	Versioned
+Strict	MultipartValue	Versioned

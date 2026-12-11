@@ -250,9 +250,10 @@ static FEMU_TEST_NOINLINE void test_s7a_list_page_budget(void) {
 
 /* An event sink that refuses every event (the reference's `RefusingStorageEvents`). */
 static bool s7a_refusing_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
-                               femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
+                               femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted, bool gcs_upload) {
   (void)ctx; (void)kind; (void)bucket; (void)name; (void)json; (void)created; (void)has_deleted; (void)deleted;
   (void)admitted;
+  (void)gcs_upload;
   return false;
 }
 
@@ -1066,8 +1067,8 @@ static s7a_event_t g_s7a_events[8];
 static size_t g_s7a_event_count;
 
 static bool s7a_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice_t name, femu_slice_t json,
-                         femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted) {
-  (void)ctx; (void)bucket; (void)name; (void)created; (void)has_deleted; (void)deleted; (void)admitted;
+                         femu_i128_t created, bool has_deleted, femu_i128_t deleted, femu_i128_t admitted, bool gcs_upload) {
+  (void)ctx; (void)bucket; (void)name; (void)created; (void)has_deleted; (void)deleted; (void)admitted; (void)gcs_upload;
   if (g_s7a_event_count < 8U) {
     s7a_event_t *e = &g_s7a_events[g_s7a_event_count++];
     e->kind = kind;
