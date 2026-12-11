@@ -9224,6 +9224,13 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   }
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
+  if (se_is(req->method, "DELETE") && path == ST_PATH_GCS_UPLOAD && name.len == 0U &&
+      svc->profile.storage_spill_object_bytes != 0U) {
+    femu_qparams_t qp;
+    femu_svc_parse_qparams(req->query_raw, arena, &qp);
+    femu_slice_t id;
+    return femu_svc_get_qparam(&qp, "upload_id", &id) && id.len != 0U;
+  }
   if (upload) {
     if (path == ST_PATH_FB_V0 || (path == ST_PATH_GCS_UPLOAD && name.len == 0U)) {
       return svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES;

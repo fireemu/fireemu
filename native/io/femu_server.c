@@ -3726,9 +3726,12 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (is_wc_head) max_body = femu_fs_webchannel_max_body(srv);
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
-    /* Only the Storage port takes chunked bodies: the Admin SDK streams its uploads that way. */
+    /* The shared listener accepts chunked Storage writes when it uses the Storage upload handler. */
+    bool shared_storage_upload = is_st_head && srv->services.profile.storage_spill_object_bytes != 0U &&
+                                 ((c->rlen >= 5U && memcmp(c->rbuf, "POST ", 5U) == 0) ||
+                                  (c->rlen >= 4U && memcmp(c->rbuf, "PUT ", 4U) == 0));
     femu_wire_err_t we = femu_http1_parse_request_ex(
-        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, c->is_storage_port, &req);
+        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, c->is_storage_port || shared_storage_upload, &req);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
