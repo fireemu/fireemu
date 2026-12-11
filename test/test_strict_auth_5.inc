@@ -2790,10 +2790,20 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_six_import(void) {
                      "{\"mfaEnrollmentId\":\"f1\",\"phoneInfo\":\"+16505550101\"},"
                      "{\"mfaEnrollmentId\":\"f2\",\"phoneInfo\":\"+16505550102\"},"
                      "{\"mfaEnrollmentId\":\"f3\",\"phoneInfo\":\"+16505550103\"},"
-                     "{\"mfaEnrollmentId\":\"f4\",\"phoneInfo\":\"+16505550104\"},"
-                     "{\"mfaEnrollmentId\":\"f5\",\"phoneInfo\":\"+16505550105\"}]}]}";
+                     "{\"mfaEnrollmentId\":\"f4\",\"phoneInfo\":\"+16505550104\"}]}]}";
   CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
   CHECK(!sac_has(&e, "\"error\""));
+  /* Recreate an already-stored legacy record without using the current import admission path. */
+  femu_slice_t key = femu_slice_from_cstr("uid/six"), stored;
+  CHECK(femu_btree_get(&e.svc.auth_store, key, &stored));
+  const char *record = sa5_fmt(&e, "%.*s", (int)stored.len, (const char *)stored.ptr);
+  const char *field = strstr(record, "\"mfaFactors\":[");
+  CHECK(field != NULL);
+  const char *end = strchr(field, ']');
+  CHECK(end != NULL);
+  const char *legacy = sa5_fmt(&e, "%.*s,{\"mfaEnrollmentId\":\"f5\",\"enrolledAt\":\"2023-11-14T23:20:00Z\",\"phoneInfo\":\"+16505550105\"}%s",
+                               (int)(end - record), record, end);
+  CHECK(femu_btree_upsert(&e.svc.auth_store, key, femu_slice_from_cstr(legacy), NULL) == FEMU_STORE_OK);
   CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"six\"]}")));
   femu_json_val_t result;
   CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &result) == FEMU_JSON_OK);
