@@ -1,28 +1,48 @@
 -------------------------- MODULE FunctionsWorkerLogs ---------------------------
 EXTENDS Naturals, Sequences
 
-CONSTANT KeepPriorScope
-VARIABLES runner, cursor, entries
+CONSTANTS KeepPriorScope, PublishOnSpawn
+VARIABLES runner, cursor, entries, candidate, staged
 
-vars == <<runner, cursor, entries>>
+vars == <<runner, cursor, entries, candidate, staged>>
 Capacity == 2
-Init == runner = 1 /\ cursor = 0 /\ entries = <<>>
+Init ==
+    /\ runner = 1 /\ cursor = 0 /\ entries = <<>>
+    /\ candidate = FALSE /\ staged = <<>>
 
 RecordLine ==
+    /\ ~candidate
     /\ cursor < 4
     /\ cursor' = cursor + 1
-    /\ UNCHANGED runner
+    /\ UNCHANGED <<runner, candidate, staged>>
     /\ LET record == [scope |-> runner, position |-> cursor] IN
        entries' = Append(IF Len(entries) = Capacity THEN Tail(entries) ELSE entries, record)
 
-Restart ==
-    /\ runner < 3
+Spawn ==
+    /\ ~candidate /\ runner < 3
+    /\ candidate' = TRUE /\ staged' = <<>>
+    /\ runner' = IF PublishOnSpawn THEN runner + 1 ELSE runner
+    /\ UNCHANGED <<cursor, entries>>
+
+RecordCandidate ==
+    /\ candidate /\ Len(staged) < Capacity
+    /\ staged' = Append(staged, [scope |-> runner + 1, position |-> Len(staged)])
+    /\ UNCHANGED <<runner, cursor, entries, candidate>>
+
+Reject ==
+    /\ candidate
+    /\ candidate' = FALSE /\ staged' = <<>>
+    /\ UNCHANGED <<runner, cursor, entries>>
+
+Accept ==
+    /\ candidate /\ runner < 3
     /\ runner' = runner + 1
-    /\ cursor' = 0
-    /\ entries' = IF KeepPriorScope THEN entries ELSE <<>>
+    /\ cursor' = Len(staged)
+    /\ entries' = IF KeepPriorScope THEN entries ELSE staged
+    /\ candidate' = FALSE /\ staged' = <<>>
 
 BoundReached == runner = 3 /\ cursor = 4 /\ UNCHANGED vars
-Spec == Init /\ [][RecordLine \/ Restart \/ BoundReached]_vars
+Spec == Init /\ [][RecordLine \/ Spawn \/ RecordCandidate \/ Reject \/ Accept \/ BoundReached]_vars
 CurrentScope == \A i \in 1..Len(entries): entries[i].scope = runner
 Bounded == Len(entries) <= Capacity /\ Len(entries) <= cursor
 Contiguous == \A i \in 1..Len(entries): entries[i].position = cursor - Len(entries) + i - 1

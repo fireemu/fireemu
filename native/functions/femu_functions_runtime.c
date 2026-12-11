@@ -213,7 +213,7 @@ struct femu_fn_runtime {
   size_t frame_body_off;
   size_t frame_body_cap;
 
-  femu_worker_logs_t worker_logs;
+  femu_worker_logs_t worker_logs, starting_worker_logs;
 
   /* Worker `stderr_fd` diagnostic line buffer */
   char stderr_line[4096];
@@ -656,7 +656,20 @@ static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, const char *err_jso
   }
 }
 
+static femu_worker_logs_t *rt_current_worker_log_input(femu_fn_runtime_t *rt) {
+  return rt->hello_received ? &rt->worker_logs : &rt->starting_worker_logs;
+}
+
+static void rt_adopt_worker_logs(femu_fn_runtime_t *rt) {
+  femu_worker_logs_start(&rt->worker_logs);
+  uint64_t identity = rt->worker_logs.runner;
+  rt->worker_logs = rt->starting_worker_logs;
+  rt->worker_logs.runner = identity;
+  rt->starting_worker_logs = (femu_worker_logs_t){0};
+}
+
 static void rt_stop_worker(femu_fn_runtime_t *rt) {
+  femu_worker_logs_destroy(&rt->starting_worker_logs);
   if (rt->stdin_fd >= 0) {
     femu_event_loop_del(&rt->srv->loop, rt->stdin_fd);
     femu_fd_close_safe(&rt->stdin_fd);
@@ -970,7 +983,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
 
-  femu_worker_logs_start(&rt->worker_logs);
   rt->worker_pid = pid;
   rt->worker_pgid = pid;
   rt->stdin_fd = p_in[1];
@@ -1329,6 +1341,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           rt->startup_failed = false;
           rt->startup_err[0] = '\0';
           rt->worker_http_port = (uint16_t)jport->u.int64_val;
+          if (!rt->hello_received) rt_adopt_worker_logs(rt);
           rt->hello_received = true;
         } else {
           femu_fn_registry_destroy(&next_reg);
@@ -1378,7 +1391,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     if (fields != NULL && fields->kind == FEMU_JSON_OBJECT) {
       (void)femu_json_write(fields, &arena, &fields_json);
     }
-    femu_worker_logs_structured(&rt->worker_logs,
+    femu_worker_logs_structured(rt_current_worker_log_input(rt),
         level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
         jlev != NULL && jlev->kind == FEMU_JSON_STRING ? jlev->u.str_val : femu_slice_from_cstr("info"),
         femu_slice_from_bytes((const uint8_t *)mptr, mlen),
@@ -1553,7 +1566,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       return;
     }
     if (r == 0) {
-      femu_worker_logs_stderr_eof(&rt->worker_logs);
+      femu_worker_logs_stderr_eof(rt_current_worker_log_input(rt));
       if (rt->stderr_len > 0U) {
         if (rt->startup_err[0] == '\0') {
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
@@ -1566,7 +1579,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
-    femu_worker_logs_stderr(&rt->worker_logs, buf, (size_t)r);
+    femu_worker_logs_stderr(rt_current_worker_log_input(rt), buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];
       if (c == '\n') {

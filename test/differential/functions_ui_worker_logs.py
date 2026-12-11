@@ -14,10 +14,33 @@ from urllib.request import Request, urlopen
 KEYS = ("logs", "logRecords", "logScopes")
 HANDLER = """
 const {onRequest} = require("firebase-functions/v2/https");
+const logger = require("firebase-functions/logger");
+const fs = require("node:fs");
+const path = require("node:path");
+const signal = name => path.join(__dirname, "..", name);
+if (fs.existsSync(signal("fail"))) {
+    process.stderr.write("fixture-failed-candidate\\n");
+    fs.writeFileSync(signal("failed-attempt"), "");
+    process.exit(1);
+}
+if (fs.existsSync(signal("delay"))) {
+    process.stderr.write("fixture-delayed-candidate\\n");
+    fs.writeFileSync(signal("delayed-attempt"), "");
+    const deadline = Date.now() + 8000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!fs.existsSync(signal("release")) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 10);
+}
 exports.probe = onRequest((req, res) => {
     switch (req.path) {
         case "/raw": process.stderr.write("fixture-raw\\n"); break;
         case "/console": console.log("fixture-console"); break;
+        case "/structured": logger.info("fixture-structured", {example: "retained", nested: {answer: 42}}); break;
+        case "/console-long": console.log("fixture-console-long-" + "例".repeat(90000)); break;
+        case "/large-fields":
+            for (let index = 0; index < 66; index += 1) {
+                logger.info("fixture-field-" + index, {example: "F".repeat(131072)});
+            }
+            break;
         case "/long": process.stderr.write("fixture-long-" + "x".repeat(270000) + "\\n"); break;
         case "/overflow":
             process.stderr.write(Array.from({length: 1001}, (_, index) => "fixture-ring-" + index).join("\\n") + "\\n");
@@ -91,15 +114,37 @@ def sample(binary, sdk, profile, root, reference):
             http = "http://" + body["functionsAddr"] + "/demo-app/us-central1/probe"
             results["initial"] = projection(body)
             for phase, suffix in (("raw", "fixture-raw"), ("console", "fixture-console"),
-                                  ("long", "...[truncated]"), ("overflow", "fixture-ring-1000")):
+                                  ("structured", "info fixture-structured"),
+                                  ("console-long", "... [truncated]"),
+                                  ("long", "...[truncated]"), ("large-fields", "info fixture-field-65"), ("overflow", "fixture-ring-1000")):
                 invoke("/" + phase)
                 body = wait_until(fetch, lambda data: any(line.endswith(suffix) for line in data["logs"]),
                                   f"worker log for phase {phase!r} was not observed")
                 results[phase] = projection(body)
             old_identity = results["overflow"]["logScopes"][0]["runner"]
             control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
-            with urlopen(Request(control + "/v1/sessions/default/reset", headers=auth, data=b"{}"), timeout=10) as response:
-                assert response.status == 200
+            def reset():
+                request = Request(control + "/v1/sessions/default/reset", headers=auth,
+                                  data=b'{"waitForFunctions":false}')
+                with urlopen(request, timeout=10) as response:
+                    assert response.status == 200
+
+            (root / "fail").touch()
+            reset()
+            wait_until(lambda: (root / "failed-attempt").exists(), bool, "failure before hello not reached")
+            body = fetch()
+            assert body["status"]["runnerAlive"] is False
+            results["failed-hello"] = projection(body)
+            (root / "fail").unlink()
+
+            (root / "delay").touch()
+            reset()
+            wait_until(lambda: (root / "delayed-attempt").exists(), bool, "delay before hello not reached")
+            body = fetch()
+            assert body["status"]["runnerAlive"] is False
+            results["delayed-hello"] = projection(body)
+            (root / "release").touch()
+
             body = wait_until(fetch, lambda data: data["status"]["runnerAlive"] and
                               data["logScopes"][0]["runner"] != old_identity, "worker did not restart")
             results["reset"] = projection(body)
@@ -134,8 +179,15 @@ def main():
             assert c["raw"]["logs"] == ["fixture-raw"]
             assert c["console"]["logs"][-1] == "info fixture-console"
             assert c["long"]["logRecords"][-1]["truncated"] is True
+            bounded = c["console-long"]["logRecords"][-1]
+            assert 256 * 1024 - 3 <= len(bounded["line"].encode()) <= 256 * 1024 + 5
+            assert bounded["line"].endswith("... [truncated]") and bounded["truncated"] is False
+            assert c["large-fields"]["logScopes"][0]["truncated"] is True
+            assert len(c["large-fields"]["logRecords"]) < 1000
             assert c["overflow"]["logScopes"][0]["truncated"] is True
             assert c["after"]["logRecords"][0]["cursor"] == "0"
+            assert c["reset"]["logs"] == ["fixture-delayed-candidate"]
+            assert c["failed-hello"] == c["delayed-hello"] == c["overflow"]
 
 
 if __name__ == "__main__":
