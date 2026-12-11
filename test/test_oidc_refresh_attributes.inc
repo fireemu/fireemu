@@ -309,6 +309,8 @@ static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_deleted_tenant(void)
   x.e.svc.profile.auth_sessions = registry;
   const char *tenant_doc = "{\"displayName\":\"refresh-tenant\"}";
   const char *tenant = sat_create(&x.e, tenant_doc);
+  CHECK(sac_owner(&x.e, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/" A7_P "/config",
+                  "updateMask=multiTenant.allowTenants", "{\"multiTenant\":{\"allowTenants\":true}}") == 200U);
   CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/tenants", "", tenant_doc) == 200U);
   const char *named_tenant = strrchr(sa2_member(&x.e, "name"), '/');
   CHECK(named_tenant != NULL && strcmp(named_tenant + 1U, tenant) == 0);
