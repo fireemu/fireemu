@@ -27,6 +27,7 @@
   X(test_strict_auth_8_create_auth_uri)           \
   X(test_strict_auth_8_sign_in_attributes)       \
   X(test_strict_auth_8_mfa_attributes)           \
+  X(test_strict_auth_8_mfa_pict)                 \
   X(test_strict_auth_8_continuation_generation)  \
   X(test_strict_auth_8_prune_retired_pending) \
   X(test_strict_auth_8_hook_configuration) \
@@ -1543,4 +1544,90 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   deep_claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
   CHECK(strstr(deep_claims, sa5_fmt(&x.e, "\"deep\":%s", nested)) != NULL);
   sac_close(&x.e);
+}
+
+/* The PICT table chooses real MFA paths, claim shapes and credential lifetimes. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_pict(void) {
+  FILE *table = fopen("verification/pict/auth-oidc-mfa.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Attributes\tFactor\tLifecycle\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char attrs[16], kind[16], life[16];
+    CHECK(sscanf(line, "%15s %15s %15s", attrs, kind, life) == 3);
+    bool phone = strcmp(kind, "phone") == 0, empty = strcmp(attrs, "empty") == 0;
+    bool scalar = strcmp(attrs, "scalar") == 0, expired = strcmp(life, "expired") == 0;
+    bool consumed = strcmp(life, "consumed") == 0;
+    CHECK(phone || strcmp(kind, "totp") == 0);
+    CHECK(empty || scalar || strcmp(attrs, "nested") == 0);
+    CHECK(expired || consumed || strcmp(life, "valid") == 0);
+    a8_env_t x;
+    a8_open(&x, SAC_STRICT);
+    sa2_at(&x.e, A8_NOW, 0U);
+    CHECK(sac_owner(&x.e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}}}") == 200U);
+    if (!phone) CHECK(sac_owner(&x.e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"email\":\"mfa@example.test\",\"email_verified\":true")), "", "")));
+    const char *id = sa2_member(&x.e, "idToken"), *secret = NULL, *session;
+    if (phone) {
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550100\"}}", id))));
+      session = sa5_field(&x.e, "sessionInfo");
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", id, session))));
+    } else {
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", id))));
+      secret = sa5_field(&x.e, "sharedSecretKey");
+      session = sa5_field(&x.e, "sessionInfo");
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", id, session, mf_totp_code(secret, A8_NOW)))));
+    }
+    const char *claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+    const char *at = strstr(claims, "\"second_factor_identifier\":\"");
+    CHECK(at != NULL);
+    const char *factor = sa5_fmt(&x.e, "%.36s", at + strlen("\"second_factor_identifier\":\""));
+    const char *extra = empty ? "" : scalar ? ",\"department\":\"engineering\"" : ",\"roles\":[\"reader\",null],\"properties\":{\"enabled\":true}";
+    CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, extra)), "", "")) == 200U);
+    const char *pending = sa2_member(&x.e, "mfaPendingCredential");
+    CHECK(pending[0] != '\0');
+    int64_t now = A8_NOW + (expired ? 3601 : 30);
+    sa2_at(&x.e, now, 0U);
+    const char *body;
+    if (phone) {
+      body = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending, factor);
+      if (expired) {
+        CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, body), "INVALID_MFA_PENDING_CREDENTIAL"));
+        sac_close(&x.e);
+        rows++;
+        continue;
+      }
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, body)));
+      session = sa5_field(&x.e, "sessionInfo");
+      body = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", pending, session);
+    } else {
+      body = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}", pending, factor, mf_totp_code(secret, now));
+    }
+    if (expired) {
+      CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, body), "INVALID_MFA_PENDING_CREDENTIAL"));
+    } else {
+      CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, body)));
+      const char *tokens[] = {sa2_member(&x.e, "idToken"), NULL};
+      const char *rt = sa2_member(&x.e, "refreshToken");
+      CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt))));
+      tokens[1] = sa2_member(&x.e, "id_token");
+      for (size_t i = 0U; i < 2U; i++) {
+        femu_json_val_t decoded;
+        CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&x.e.arena, tokens[i]).claims), &x.e.arena, &decoded) == FEMU_JSON_OK);
+        const femu_json_val_t *firebase = femu_json_object_get(&decoded, femu_slice_from_cstr("firebase"));
+        const femu_json_val_t *actual = femu_json_object_get(firebase, femu_slice_from_cstr("sign_in_attributes"));
+        if (empty) CHECK(actual == NULL);
+        else {
+          femu_json_val_t expected;
+          CHECK(femu_json_parse(femu_slice_from_cstr(sa5_fmt(&x.e, "{%s}", extra + 1U)), &x.e.arena, &expected) == FEMU_JSON_OK);
+          CHECK(actual != NULL && femu_json_value_eq(actual, &expected));
+        }
+      }
+      if (consumed) CHECK(sa5_v2(&x.e, kSa5MfaSignInFinalize, body) == 400U);
+    }
+    sac_close(&x.e);
+    rows++;
+  }
+  CHECK(feof(table) && fclose(table) == 0 && rows == 9U);
 }

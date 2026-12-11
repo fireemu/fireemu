@@ -21,3 +21,4 @@ test_strict_auth_8_hook_configuration
 test_strict_auth_8_saml_provider_admission
 test_strict_auth_8_profile_text
 test_strict_auth_8_mfa_attributes
+test_strict_auth_8_mfa_pict
