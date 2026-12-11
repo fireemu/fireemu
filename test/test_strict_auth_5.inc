@@ -3084,4 +3084,61 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
     sac_close(&e); rows++;
   }
   CHECK(fclose(table) == 0 && rows == 6U);
+
+  /* Admin enrollment and imported enrollments draw from the same sequence. */
+  sac_env_t e; sac_open(&e, SAC_STRICT);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"admin\",\"email\":\"admin@example.test\",\"emailVerified\":true}")));
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"admin\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550101\"}]}}")));
+  CHECK(sa5_lookup_has(&e, "admin", "\"mfaEnrollmentId\""));
+  const char *admin_id = sa5_field(&e, "mfaEnrollmentId");
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", "{\"users\":[{\"localId\":\"imported\",\"email\":\"imported@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}")));
+  CHECK(sa5_lookup_has(&e, "imported", "\"mfaEnrollmentId\""));
+  const char *imported_id = sa5_field(&e, "mfaEnrollmentId");
+  CHECK(sa5_is_uuid4(admin_id) && sa5_is_uuid4(imported_id) && strcmp(admin_id, imported_id) != 0);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"admin\",\"mfa\":{\"enrollments\":[{\"phoneInfo\":\"+16505550103\"}]}}")));
+  CHECK(sa5_lookup_has(&e, "admin", "\"mfaEnrollmentId\""));
+  const char *next_admin_id = sa5_field(&e, "mfaEnrollmentId");
+  CHECK(strcmp(next_admin_id, admin_id) != 0 && strcmp(next_admin_id, imported_id) != 0);
+  uint64_t seq = e.svc.next_oob_seq;
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", "{\"users\":[{\"localId\":\"bad\",\"email\":\"bad@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"mfaEnrollmentId\":\"same\",\"phoneInfo\":\"+16505550101\"},{\"mfaEnrollmentId\":\"same\",\"phoneInfo\":\"+16505550102\"}]},{\"localId\":\"after\",\"email\":\"after@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550103\"}]}]}")));
+  CHECK(sac_has(&e, "an imported second factor has an empty enrollment id, or two share one"));
+  CHECK(e.svc.next_oob_seq == seq + 3U);
+  CHECK(sa5_lookup_has(&e, "after", "\"mfaEnrollmentId\""));
+  const char *after_id = sa5_field(&e, "mfaEnrollmentId");
+  CHECK(strcmp(after_id, imported_id) != 0 && strcmp(after_id, next_admin_id) != 0);
+  sac_close(&e);
+
+  /* Vary request-arena capacity across parsing, ID allocation and publication. */
+  size_t failures = 0U, successes = 0U;
+  for (size_t cap = 256U; cap <= 65536U; cap *= 2U) {
+    sac_env_t x; sac_open(&x, SAC_STRICT);
+    CHECK(sa5_ok(&x, sac_owner_post(&x, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
+    uint64_t before_seq = x.svc.next_oob_seq;
+    femu_slice_t old_record;
+    CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &old_record));
+    femu_slice_t old_copy = femu_svc_arena_dup(&x.arena, old_record);
+    CHECK(old_copy.ptr != NULL);
+    femu_arena_t tight; CHECK(femu_arena_init_bounded(&tight, cap, cap));
+    femu_http1_req_t req; memset(&req, 0, sizeof(req));
+    req.method = femu_slice_from_cstr("POST");
+    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate");
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    req.header_count = 1U;
+    req.body = femu_slice_from_cstr("{\"allowOverwrite\":true,\"users\":[{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"later\",\"email\":\"later@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}");
+    uint16_t status = 500U; const char *reason = NULL, *ct = NULL;
+    femu_http_header_t headers[16]; size_t header_count = 0U; femu_slice_t response;
+    bool handled = femu_services_dispatch_http1(&x.svc, &req, femu_slice_from_cstr("p1"), x.c.now, &tight, &status, &reason, &ct, headers, &header_count, &response);
+    if (tight.allocation_failed && (!handled || status != 200U)) {
+      femu_slice_t current, later;
+      CHECK(x.svc.next_oob_seq == before_seq);
+      CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &current) && femu_slice_eq(current, old_copy));
+      CHECK(!femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/later"), &later));
+      failures++;
+    } else if (handled && status == 200U) {
+      CHECK(x.svc.next_oob_seq == before_seq + 2U);
+      successes++;
+    }
+    femu_arena_destroy(&tight); sac_close(&x);
+  }
+  CHECK(failures > 0U && successes > 0U);
 }
