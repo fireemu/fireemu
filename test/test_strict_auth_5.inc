@@ -27,6 +27,7 @@
   X(test_strict_auth_5_mfa_import_limit_pict) \
   X(test_strict_auth_5_mfa_import_duplicate_pict) \
   X(test_strict_auth_5_mfa_import_shape_pict) \
+  X(test_strict_auth_5_mfa_import_generated_id_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -3041,4 +3042,46 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_shape_pict(void) {
     CHECK(!sac_has(&e, "localId is missing") && !sac_has(&e, "email is invalid"));
     sac_close(&e);
   }
+}
+
+/* Generated imported IDs are fresh in strict and derived from UID and position in emulator. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-import-generated-id.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tRepeat\tFactors\tExplicit\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], repeat[16], factors[16], explicit_id[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, repeat, factors, explicit_id) == 4);
+    bool strict = strcmp(profile, "strict") == 0, again = strcmp(repeat, "overwrite") == 0;
+    bool two = strcmp(factors, "two") == 0, prior = strcmp(explicit_id, "prior") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(again || strcmp(repeat, "once") == 0);
+    CHECK(two || strcmp(factors, "one") == 0);
+    CHECK(prior || strcmp(explicit_id, "none") == 0);
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    uint64_t seq = e.svc.next_oob_seq;
+    const char *extra = two ? ",{\"phoneInfo\":\"+16505550102\"}" : "";
+    const char *body = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"u\",\"email\":\"u@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}%s]}]}", extra);
+    const char *path = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+    const char *lookup = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup";
+    CHECK(sa5_ok(&e, sac_owner_post(&e, path, body)) && !sac_has(&e, "\"error\""));
+    CHECK(e.svc.next_oob_seq == seq + (strict ? (two ? 2U : 1U) : 0U));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, lookup, "{\"localId\":[\"u\"]}")));
+    const char *first = sa5_field(&e, "mfaEnrollmentId");
+    if (strict) CHECK(sa5_is_uuid4(first)); else CHECK(strcmp(first, "u-mfa-0") == 0);
+    if (again) {
+      const char *next = prior ? sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"u\",\"email\":\"u@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"},{\"phoneInfo\":\"+16505550103\",\"mfaEnrollmentId\":\"%s\"}]}]}", first) : body;
+      CHECK(sa5_ok(&e, sac_owner_post(&e, path, next)));
+      CHECK(e.svc.next_oob_seq == seq + (strict ? (two ? 2U : 1U) + (prior ? 2U : two ? 2U : 1U) : 0U));
+      CHECK(sac_has(&e, "an imported second factor has an empty enrollment id, or two share one") == (prior && !strict));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, lookup, "{\"localId\":[\"u\"]}")));
+      const char *after = sa5_field(&e, "mfaEnrollmentId");
+      CHECK((strcmp(first, after) != 0) == strict);
+      if (strict) CHECK(sa5_is_uuid4(after));
+    }
+    sac_close(&e); rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 6U);
 }

@@ -301,3 +301,5 @@ The `proof_auth_import_factor_ids` CBMC harness calls the production duplicate-I
 
 
 The control API seeds a named session's Auth sign-in configuration before publishing its registry row. Later configuration GET and PATCH requests use the selected registry row's store. The AuthSessionConfig model checks that updates to the default project cannot alter the named project's copied flags. The negative control subscribes the named configuration to later default changes. The public Auth project configuration comparison exercises creation, both settings switches, and independent readback in each profile. Registry staging and JSON parsing remain trusted C code.
+
+The `MfaImportGeneratedId` TLA+ model checks staged sequence allocation, publication, freshness of abstract sequence IDs, and rollback before publication for a bounded counter. It assumes an injective abstract ID mapping and no counter wrap; UUID truncation, HMAC, allocation and the concrete store are outside the model.
