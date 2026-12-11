@@ -302,6 +302,8 @@ schedule_tlc OidcGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcGeneration stale-publish CurrentPublication
 schedule_tlc_violation OidcGeneration key-release ExactRelease
 schedule_tlc OidcMfaAttributes "$TLC_WORKERS_LIGHT"
+schedule_tlc MfaImportLimit "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation MfaImportLimit partial RejectedOverwritePreserved
 schedule_tlc OidcPendingPrune "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcPendingPrune keep-retired NoRetiredOnIssuance
 schedule_tlc OidcProviderCommit "$TLC_WORKERS_LIGHT"
