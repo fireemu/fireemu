@@ -359,13 +359,16 @@ typedef struct {
   bool (*prepare_owner_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format);
   void (*committed_set)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
                         const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push);
+  /* The batch has committed. All paths are normalized and absolute, and only borrowed during the callback. */
+  void (*committed_patch)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
+                          size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
 } femu_rtdb_rest_observer_t;
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                                     const femu_rtdb_rest_observer_t *observer, femu_rtdb_response_t *response);
 
-/* A compact SSE put event, using a relative path that starts with a slash. */
-bool femu_rtdb_sse_put_event(femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out);
+/* A compact SSE put or patch event, using a relative path that starts with a slash. */
+bool femu_rtdb_sse_event(bool patch, femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out);
 
 /* The interim refusal of what this build does not serve yet: 400 with a JSON error naming the unit, and
  * `response->pending` set. It is the only place such an answer is made. */

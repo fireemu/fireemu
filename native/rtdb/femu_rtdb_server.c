@@ -13,6 +13,7 @@
 #include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_rtdb_rest.h"
+#include "femu_rtdb_sse_value.h"
 
 /* The tag the reference mixes into the daemon seed for push ids (`cfg.seed ^ 0x5254_4442`), over its default seed:
  * `daemon.seed` is not carried by this build's configuration yet. */
@@ -229,6 +230,15 @@ static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, v
   remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
 }
 
+/* Both paths are normalized and location contains path. The formatted suffix includes its opening slash. */
+static femu_slice_t stream_event_path(const femu_rtdb_path_t *location, const femu_rtdb_path_t *path,
+                                      char text[FEMU_RTDB_PATH_CAP_BYTES + 2U]) {
+  if (location->len == path->len) return femu_slice_from_cstr("/");
+  size_t len = femu_rtdb_path_format(path, text, FEMU_RTDB_PATH_CAP_BYTES + 2U);
+  size_t skip = femu_rtdb_path_suffix_offset(location->len);
+  return femu_slice_from_bytes((const uint8_t *)text + skip, len - skip);
+}
+
 /* For a containing subscription, pushes count unconditionally and other writes compare the raw value,
  * counting null writes even when already absent. Otherwise compare the subscription's output across this commit. */
 static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t *sub, const femu_rtdb_path_t *path,
@@ -265,14 +275,10 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
     femu_slice_t relative = femu_slice_from_cstr("/");
     const femu_rtdb_json_t *value = new_view;
     if (inside) {
-      if (sub->path.len < path->len) {
-        size_t len = femu_rtdb_path_format(path, printed, sizeof(printed));
-        size_t skip = sub->path.len == 0U ? 0U : (size_t)sub->path.len + 1U;
-        relative = femu_slice_from_bytes((const uint8_t *)printed + skip, len - skip);
-      }
+      relative = stream_event_path(&sub->path, path, printed);
       ok = femu_rtdb_json_output(after, path, sub->format, &arena, &value) == FEMU_RTDB_OK;
     }
-    ok = ok && femu_rtdb_sse_put_event(relative, value, &event) &&
+    ok = ok && femu_rtdb_sse_event(false, relative, value, &event) &&
          femu_product_stream_enqueue_owned(server->srv, sub->conn, &event.bytes, event.len, event.cap);
   }
   femu_rtdb_text_free(&event);
@@ -294,6 +300,106 @@ static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t 
   }
 }
 
+enum {
+  PATCH_EFFECT_UNKNOWN,
+  PATCH_EFFECT_UNCHANGED,
+  PATCH_EFFECT_CHANGED,
+  PATCH_EFFECT_OOM
+};
+
+static uint8_t patch_effect(const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, const femu_rtdb_path_t *path) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return PATCH_EFFECT_OOM;
+  const femu_rtdb_json_t *old_view, *new_view;
+  uint8_t effect = PATCH_EFFECT_OOM;
+  if (femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK) {
+    if (new_view->kind == FEMU_RTDB_JSON_NULL) {
+      effect = PATCH_EFFECT_CHANGED;
+    } else if (femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK) {
+      effect = femu_rtdb_sse_value_equal(old_view, new_view) ? PATCH_EFFECT_UNCHANGED : PATCH_EFFECT_CHANGED;
+    }
+  }
+  femu_arena_destroy(&arena);
+  return effect;
+}
+
+/* Entries reached from the subscription are strict descendants of prefix when projected into a patch object. */
+static bool rtdb_stream_patch_entries(rtdb_server_t *server, const rtdb_subscription_t *sub, const femu_rtdb_path_t *base,
+                                      const femu_rtdb_path_t *paths, size_t count, const femu_rtdb_tree_t *after,
+                                      const uint8_t *effects, size_t member_count) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return false;
+  femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_calloc(&arena, member_count, sizeof(*members));
+  bool ok = members != NULL;
+  bool contain_base = femu_rtdb_path_contains(&sub->path, base);
+  const femu_rtdb_path_t *prefix = contain_base ? base : &sub->path;
+  size_t skip = femu_rtdb_path_suffix_offset(prefix->len);
+  size_t at = 0U;
+  for (size_t i = 0U; ok && i < count; i++) {
+    const femu_rtdb_path_t *path = &paths[i];
+    if (effects[i] != PATCH_EFFECT_CHANGED || !femu_rtdb_path_contains(&sub->path, path)) continue;
+    const femu_rtdb_json_t *value;
+    femu_rtdb_err_t err = femu_rtdb_path_is_priority(path)
+        ? femu_rtdb_json_written_priority_at(after, path, &arena, &value)
+        : femu_rtdb_json_output(after, path, sub->format, &arena, &value);
+    if (err != FEMU_RTDB_OK) {
+      ok = false;
+    } else {
+      members[at++] = (femu_rtdb_member_t){path->text + skip, path->len - skip, value};
+    }
+  }
+  femu_rtdb_text_t event = {0};
+  if (ok) {
+    char text[FEMU_RTDB_PATH_CAP_BYTES + 2U];
+    femu_slice_t path = contain_base ? stream_event_path(&sub->path, base, text) : femu_slice_from_cstr("/");
+    femu_rtdb_json_t data = {.kind = FEMU_RTDB_JSON_OBJECT, .count = at, .members = members};
+    ok = femu_rtdb_sse_event(true, path, &data, &event) &&
+         femu_product_stream_enqueue_owned(server->srv, sub->conn, &event.bytes, event.len, event.cap);
+  }
+  femu_rtdb_text_free(&event);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+static bool rtdb_stream_patch(rtdb_server_t *server, const rtdb_subscription_t *sub, const femu_rtdb_path_t *base,
+                              const femu_rtdb_path_t *paths, size_t count, const femu_rtdb_tree_t *before,
+                              const femu_rtdb_tree_t *after, uint8_t *effects) {
+  size_t descendants = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    const femu_rtdb_path_t *path = &paths[i];
+    bool covers_subscription = femu_rtdb_path_contains(path, &sub->path);
+    if (!covers_subscription && !femu_rtdb_path_contains(&sub->path, path)) continue;
+    if (effects == NULL) return false;
+    if (effects[i] == PATCH_EFFECT_UNKNOWN) effects[i] = patch_effect(before, after, path);
+    if (effects[i] == PATCH_EFFECT_OOM) return false;
+    if (effects[i] != PATCH_EFFECT_CHANGED) continue;
+    if (covers_subscription) return rtdb_stream_change(server, sub, &sub->path, before, after, false, false);
+    descendants++;
+  }
+  return descendants == 0U || rtdb_stream_patch_entries(server, sub, base, paths, count, after, effects, descendants);
+}
+
+static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
+                               size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+  rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
+  uint8_t *effects = NULL;
+  bool tried = false;
+  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+    next = sub->next;
+    if (!femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns) ||
+        (!femu_rtdb_path_contains(base, &sub->path) && !femu_rtdb_path_contains(&sub->path, base))) continue;
+    if (!tried) {
+      effects = (uint8_t *)calloc(count, sizeof(*effects));
+      tried = true;
+    }
+    femu_conn_ref_t conn = sub->conn;
+    if (!rtdb_stream_patch(server, sub, base, paths, count, before, after, effects)) {
+      femu_product_stream_exhaust(server->srv, conn);
+    }
+  }
+  free(effects);
+}
+
 static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                               const femu_http1_req_t *req) {
   rtdb_server_t *server = (rtdb_server_t *)ctx;
@@ -305,6 +411,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
       .ctx = &observation,
       .prepare_owner_stream = rtdb_prepare_owner_stream,
       .committed_set = server->subscriptions != NULL ? rtdb_observe_set : NULL,
+      .committed_patch = server->subscriptions != NULL ? rtdb_observe_patch : NULL,
   };
   memset(&response, 0, sizeof(response));
   for (size_t i = 0U; i < req->header_count; i++) {

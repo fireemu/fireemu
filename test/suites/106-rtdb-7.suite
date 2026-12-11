@@ -9,3 +9,4 @@ test_rtdb_7_stream_notify_cases
 test_rtdb_7_stream_notify_fifo
 test_rtdb_7_stream_timer_resume
 test_rtdb_7_stream_post
+test_rtdb_7_stream_patch

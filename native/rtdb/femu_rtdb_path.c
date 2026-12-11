@@ -15,6 +15,13 @@ uint64_t femu_rtdb_path_joined_bytes(uint64_t key_bytes, uint64_t depth)
   return key_bytes + depth - 1U;
 }
 
+uint32_t femu_rtdb_path_suffix_offset(uint16_t prefix_bytes)
+  _ensures(prefix_bytes == 0 ==> return == 0)
+  _ensures(prefix_bytes > 0 ==> return == prefix_bytes + 1)
+{
+  return prefix_bytes == 0U ? 0U : (uint32_t)prefix_bytes + 1U;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>

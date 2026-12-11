@@ -201,12 +201,12 @@ verify_kernel "femu_ps_delivery" "native/pubsub/femu_ps_delivery.c" \
 verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
   femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok
 
-# 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (9 kernels)
+# 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (10 kernels)
 INC="$INC -Inative/rtdb"
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
   femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank
 verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
-  femu_rtdb_path_joined_bytes femu_rtdb_within_limit
+  femu_rtdb_path_joined_bytes femu_rtdb_within_limit femu_rtdb_path_suffix_offset
 verify_kernel "femu_rtdb_push_id" "native/rtdb/femu_rtdb_push_id.c" \
   femu_rtdb_push_id_increment_random femu_rtdb_push_id_stamp_digits
 # 16. Realtime Database tree keys: femu_rtdb_tree (4 kernels)

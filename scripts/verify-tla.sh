@@ -122,6 +122,11 @@ schedule_tlc_violation RtdbSsePost refusal OnlyCommitted
 schedule_tlc_violation RtdbSsePost wrongChild ExactChild
 schedule_tlc_violation RtdbSsePost duplicate ExactlyOnce
 schedule_tlc_violation RtdbSsePost lostOnEcho BeforeAnswer
+schedule_tlc RtdbSsePatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbSsePatch earlyTrial NoUnauthorizedCommit
+schedule_tlc_violation RtdbSsePatch partial ExactProjection
+schedule_tlc_violation RtdbSsePatch duplicate OnlyOnce
+schedule_tlc_violation RtdbSsePatch missingAfterCommit SentBeforeReply
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 # 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。

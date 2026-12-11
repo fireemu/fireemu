@@ -162,6 +162,8 @@ harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_namespace_host 0 "" "--u
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_escapes 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_callback 0 "" "--unwind 7"
 # Realtime Database multi-path updates: the keys of an entry below the base, as whole segments within the room.
+harness verification/cbmc/verify_rtdb_sse_patch.c proof_rtdb_sse_patch_values 0 "-Inative/rtdb" "--unwind 6"
+harness verification/cbmc/verify_rtdb_sse_patch.c proof_rtdb_sse_patch_offset 0 "-Inative/rtdb" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_rtdb_update.c proof_rtdb_keys_after 0 "" "--unwind 8"
 # The write tree's merge sort over exact buffers: no write past them (the request arena hides one from ASan), stable.
 harness verification/cbmc/verify_rtdb_update.c proof_rtdb_merge_sort 0 "" "--unwind 8"

@@ -10,7 +10,8 @@
   X(test_rtdb_7_stream_notify_cases) \
   X(test_rtdb_7_stream_notify_fifo) \
   X(test_rtdb_7_stream_timer_resume) \
-  X(test_rtdb_7_stream_post)
+  X(test_rtdb_7_stream_post) \
+  X(test_rtdb_7_stream_patch)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -521,15 +522,19 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive_limit(void) {
   femu_product_port_set_clock(NULL);
 }
 
-static void rt7_expect_update(femu_server_t *srv, int fd, const char *path, const char *value) {
+static void rt7_expect_event(femu_server_t *srv, int fd, const char *kind, const char *path, const char *value) {
   char event[1024], wire[1056];
   uint8_t received[1056];
-  int event_len = snprintf(event, sizeof(event), "event: put\ndata: {\"path\":\"%s\",\"data\":%s}\n\n", path, value);
+  int event_len = snprintf(event, sizeof(event), "event: %s\ndata: {\"path\":\"%s\",\"data\":%s}\n\n", kind, path, value);
   CHECK(event_len > 0 && (size_t)event_len < sizeof(event));
   int wire_len = snprintf(wire, sizeof(wire), "%X\r\n%s\r\n", (unsigned)event_len, event);
   CHECK(wire_len > 0 && (size_t)wire_len < sizeof(wire));
   rt7_drain_snapshot(srv, fd, received, 0U, (size_t)wire_len);
   CHECK(memcmp(received, wire, (size_t)wire_len) == 0);
+}
+
+static void rt7_expect_update(femu_server_t *srv, int fd, const char *path, const char *value) {
+  rt7_expect_event(srv, fd, "put", path, value);
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify(void) {
@@ -650,7 +655,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_cases(void) {
   const char *target = "/notify/a%22b.json?ns=demo-test";
   rt7_notify_write(&srv, "PUT", target, "", "1", 401U);
   rt7_notify_write(&srv, "PUT", target, condition, "1", 412U);
-  rt7_notify_write(&srv, "PATCH", "/notify.json?ns=demo-test", owner, "{\"a\\\"b\":1}", 200U);
+  const char *patch_body = "{\"a\\\"b\":1}";
+  rt7_notify_write(&srv, "PATCH", "/notify.json?ns=demo-test", owner, patch_body, 200U);
+  rt7_expect_event(&srv, fd, "patch", "/", patch_body);
   rt7_notify_write(&srv, "PUT", target, owner, "1", 200U);
   bool closed = false;
   CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
@@ -900,4 +907,147 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_post(void) {
   }
   CHECK(fclose(rows) == 0 && cases >= 12U);
   rt7_post_boundaries();
+}
+
+static void rt7_patch_case(const char *relation, const char *effect, const char *gate) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char open[] = "{\"rules\":{\".read\":true,\".write\":true}}";
+  static const char locked[] = "{\"rules\":{\".read\":true,\".write\":false}}";
+  static const char initial[] = "{\"a\":1,\"b\":2,\"deep\":{\"a\":1,\"b\":2}}";
+  bool bypass = strcmp(gate, "bypass") == 0;
+  bool silent = strcmp(gate, "silent") == 0;
+  bool denied = strcmp(gate, "denied") == 0;
+  CHECK(bypass || silent || denied || strcmp(gate, "rules") == 0);
+  bool same = strcmp(relation, "same") == 0;
+  bool nested = strcmp(relation, "nested") == 0;
+  bool above = strcmp(relation, "above") == 0;
+  bool whole = strcmp(relation, "whole") == 0;
+  bool foreign = strcmp(relation, "foreign") == 0;
+  CHECK(same || nested || above || whole || foreign || strcmp(relation, "disjoint") == 0);
+  bool changed = strcmp(effect, "writes") == 0;
+  bool null = strcmp(effect, "absent_nulls") == 0;
+  CHECK(changed || null || strcmp(effect, "equal") == 0);
+
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  if (!bypass) {
+    rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner, denied ? locked : open, 200U);
+    rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-other", owner, denied ? locked : open, 200U);
+  }
+  rt7_notify_write(&srv, "PUT", "/s.json?ns=demo-test", owner, initial, 200U);
+  int fd = rt7_open_listener(&srv, "/s.json?ns=demo-test", owner, initial);
+  const char *location = same || foreign ? "/s" : nested ? "/s/deep" : above || whole ? "/" : "/ss";
+  char target[160], body[256];
+  int n = snprintf(target, sizeof(target), "%s.json?ns=demo-%s%s", location, foreign ? "other" : "test",
+                   silent ? "&print=silent" : "");
+  CHECK(n > 0 && (size_t)n < sizeof(target));
+  const char *prefix = above ? "s/" : "";
+  if (whole) {
+    n = snprintf(body, sizeof(body), "{\"s\":%s}", null ? "null" : changed ? "{\"a\":3,\"b\":4}" : initial);
+  } else if (null) {
+    n = snprintf(body, sizeof(body), "{\"%sy\":null,\"%sx\":null}", prefix, prefix);
+  } else {
+    n = snprintf(body, sizeof(body), "{\"%sb\":%s,\"%sa\":%s}", prefix, changed ? "4" : "2", prefix, changed ? "3" : "1");
+  }
+  CHECK(n > 0 && (size_t)n < sizeof(body));
+  rt7_notify_write(&srv, "PATCH", target, bypass ? owner : "", body, denied ? 401U : silent ? 204U : 200U);
+  if (!denied && (same || nested || above || whole) && (changed || null)) {
+    const char *out = null ? whole ? "null" : "{\"x\":null,\"y\":null}" : "{\"a\":3,\"b\":4}";
+    rt7_expect_event(&srv, fd, whole ? "put" : "patch", nested ? "/deep" : "/", out);
+  }
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_patch_edges(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char target[] = "/s.json?ns=demo-test";
+  static const char initial[] = "{\"a\":1,\"b\":2,\"c\":{\"x\":1},\"rank\":0,\"z\":8}";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", target, owner, initial, 200U);
+  int fd = rt7_open_listener(&srv, target, owner, initial);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"10\":10,\"2\":2,\"a/b\":{\"10\":10,\"2\":2},\"c\":{\"x\":1.0},\"b\":3,\"rank/.priority\":5,\"z\":null}", 200U);
+  rt7_expect_event(&srv, fd, "patch", "/", "{\"2\":2,\"10\":10,\"a/b\":{\"2\":2,\"10\":10},\"b\":3,\"rank/.priority\":5,\"z\":null}");
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"a/x\":1,\"a\":2}", 400U);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"bad/.priority/x\":5}", 400U);
+  femu_rtdb_tree_debug_fail_at(3U);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"a\":99,\"b\":99}", 500U);
+  femu_rtdb_tree_debug_fail_at(0U);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{}", 200U);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"a/b\":{\"10\":10.0,\"2\":2.0},\"b\":3,\"rank/.priority\":5.0}", 200U);
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  int number = rt7_open_listener(&srv, "/s/c/x.json?ns=demo-test", owner, "1");
+  rt7_notify_write(&srv, "PATCH", "/.json?ns=demo-test", owner, "{\"s\":{\"a\":1.0,\"b\":4,\"c\":{\"x\":1.0}}}", 200U);
+  rt7_notify_write(&srv, "PUT", "/s/b.json?ns=demo-test", owner, "5", 200U);
+  rt7_expect_update(&srv, fd, "/", "{\"a\":1.0,\"b\":4,\"c\":{\"x\":1.0}}");
+  rt7_expect_update(&srv, fd, "/b", "5");
+  rt7_expect_update(&srv, number, "/", "1.0");
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  CHECK(si_quiet(&srv, number, 2, &closed) == 0U && !closed);
+  close(number);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_patch_observed(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
+                               size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+  size_t *observed = (size_t *)ctx;
+  CHECK(femu_slice_eq(ns, femu_slice_from_cstr(*observed == 0U ? "open" : "gated")));
+  CHECK(femu_rtdb_path_is_root(base) && count == 1U && femu_rtdb_path_depth(&paths[0]) == 1U);
+  femu_rtdb_node_info_t info;
+  CHECK(!femu_rtdb_tree_get(before, &paths[0], &info));
+  CHECK(femu_rtdb_tree_get(after, &paths[0], &info));
+  (*observed)++;
+}
+
+static void rt7_patch_response_limit(void) {
+  static const char rules[] = "{\"rules\":{\".write\":true}}";
+  static const char data[] = "{\"x\":\"a long string whose PATCH echo is too large for this server\"}";
+  femu_rtdb_rest_options_t options;
+  femu_rtdb_rest_options_init(&options);
+  options.response_max_bytes = 32U;
+  femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 42U);
+  CHECK(db != NULL);
+  char *error = NULL;
+  size_t error_len = 0U;
+  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("gated"), femu_slice_from_cstr(rules), &error, &error_len));
+  free(error);
+  size_t observed = 0U;
+  const femu_rtdb_rest_observer_t observer = {.ctx = &observed, .committed_patch = rt7_patch_observed};
+  femu_rtdb_request_t request = {.method = femu_slice_from_cstr("PATCH"), .body = femu_slice_from_cstr(data)};
+  femu_rtdb_response_t response = {0};
+  request.target = femu_slice_from_cstr("/.json?ns=open");
+  femu_rtdb_rest_handle_observed(db, &request, 0, false, &observer, &response);
+  CHECK(response.status == 500U && observed == 1U);
+  request.target = femu_slice_from_cstr("/.json?ns=gated");
+  femu_rtdb_rest_handle_observed(db, &request, 0, false, &observer, &response);
+  CHECK(response.status == 500U && observed == 1U);
+  request.target = femu_slice_from_cstr("/.json?ns=gated&print=silent");
+  femu_rtdb_rest_handle_observed(db, &request, 0, false, &observer, &response);
+  CHECK(response.status == 204U && observed == 2U);
+  femu_rtdb_response_free(&response);
+  femu_rtdb_db_destroy(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_patch(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-notify-patch.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char relation[16], effect[16], gate[16];
+    CHECK(sscanf(line, "%15s %15s %15s", relation, effect, gate) == 3);
+    rt7_patch_case(relation, effect, gate);
+    count++;
+  }
+  CHECK(fclose(rows) == 0 && count >= 24U);
+  rt7_patch_edges();
+  rt7_patch_response_limit();
 }

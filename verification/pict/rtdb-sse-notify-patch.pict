@@ -1,0 +1,3 @@
+relation: same, nested, above, whole, disjoint, foreign
+effect: writes, absent_nulls, equal
+gate: bypass, rules, silent, denied

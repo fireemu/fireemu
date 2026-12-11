@@ -1125,13 +1125,13 @@ static bool initial_stream_view(rest_call_t *call, const femu_rtdb_query_t *quer
          selection_json(call, selected->keys, values, selected->count, out);
 }
 
-bool femu_rtdb_sse_put_event(femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out) {
-  static const char start[] = "event: put\ndata: {\"path\":";
+bool femu_rtdb_sse_event(bool patch, femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out) {
+  const char *start = patch ? "event: patch\ndata: {\"path\":" : "event: put\ndata: {\"path\":";
   static const char data[] = ",\"data\":";
   static const char end[] = "}\n\n";
   femu_rtdb_json_t quoted_path = {.kind = FEMU_RTDB_JSON_STRING, .text = path.ptr, .text_len = path.len};
   /* The compact JSON renderer escapes line breaks in strings, so this is a single SSE data line. */
-  return femu_rtdb_text_append(out, (const uint8_t *)start, sizeof(start) - 1U) &&
+  return femu_rtdb_text_append(out, (const uint8_t *)start, strlen(start)) &&
          femu_rtdb_json_render(&quoted_path, FEMU_RTDB_JSON_COMPACT, out) &&
          femu_rtdb_text_append(out, (const uint8_t *)data, sizeof(data) - 1U) &&
          femu_rtdb_json_render(value, FEMU_RTDB_JSON_COMPACT, out) &&
@@ -1143,7 +1143,7 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
   const femu_rtdb_json_t *view;
   femu_rtdb_query_result_t selected = {0};
   bool ok = initial_stream_view(call, query, &selected, &view) &&
-            femu_rtdb_sse_put_event(femu_slice_from_cstr("/"), view, &response->body);
+            femu_rtdb_sse_event(false, femu_slice_from_cstr("/"), view, &response->body);
   femu_rtdb_query_result_destroy(&selected); /* Member names borrow the selected keys until rendering completes. */
   if (!ok) {
     answer_out_of_memory(response);
@@ -1481,8 +1481,17 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_too_large(call->response);
     return;
   }
+  bool observed = count != 0U && call->observer != NULL && call->observer->committed_patch != NULL;
+  femu_rtdb_tree_t original;
   if (rules == NULL) {
+    if (observed) femu_rtdb_tree_save_scope(tree, &original);
     femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
+    if (observed) {
+      if (err == FEMU_RTDB_OK) {
+        call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, &original, tree);
+      }
+      femu_rtdb_tree_destroy(&original);
+    }
     if (err != FEMU_RTDB_OK) {
       answer_patch_error(call, err);
       return;
@@ -1498,7 +1507,12 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     if ((call->response->status == 200U || call->response->status == 204U) && response_within_limit(call)) {
       tree = namespace_tree(call->db, call->ns);
       if (tree != NULL && count != 0U) {
+        if (observed) femu_rtdb_tree_save_scope(tree, &original);
         femu_rtdb_tree_restore_scope(tree, &trial);
+        if (observed) {
+          call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, &original, tree);
+          femu_rtdb_tree_destroy(&original);
+        }
         return;
       }
       if (tree == NULL) answer_out_of_memory(call->response);

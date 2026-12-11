@@ -39,6 +39,11 @@ uint64_t femu_rtdb_path_joined_bytes(uint64_t key_bytes, uint64_t depth)
   _ensures(depth == 0 ==> return == key_bytes)
   _ensures(depth > 0 ==> return == key_bytes + depth - 1);
 
+/* The byte offset of a strict descendant's suffix after the joined prefix and its slash. */
+uint32_t femu_rtdb_path_suffix_offset(uint16_t prefix_bytes)
+  _ensures(prefix_bytes == 0 ==> return == 0)
+  _ensures(prefix_bytes > 0 ==> return == prefix_bytes + 1);
+
 /* --- Path API --- */
 
 void femu_rtdb_path_root(femu_rtdb_path_t *out);
