@@ -1,3 +1,4 @@
 Profile: emulator, strict
 BudgetMiB: 16, 24
 Observation: upload, load, release
+Listener: dedicated, shared

@@ -70,7 +70,7 @@ def wait_ready(child, ready, log):
     return json.loads(ready.read_text())
 
 
-def sample(binary, reference, root, profile, budget):
+def sample(binary, reference, root, profile, budget, listener):
     root.mkdir()
     spool = root / "spool"
     spool.mkdir()
@@ -94,6 +94,7 @@ def sample(binary, reference, root, profile, budget):
             desc = wait_ready(daemon, ready, log)
             storage = desc["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
             shared = storage if reference else desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+            upload = shared if listener == "shared" else storage
             control = urlparse(desc["controlUrl"]).netloc
             token = desc["controlToken"]
             collection = f"/v0/b/{PROJECT}.appspot.com/o"
@@ -127,7 +128,7 @@ def sample(binary, reference, root, profile, budget):
                     for index in range(8):
                         assert request(storage, "POST", collection + f"?name={prefix}{index}", b"inline")[0] == 200
 
-            status, retry, body = request(storage, "POST", collection + "?name=synthetic.bin", LARGE)
+            status, retry, body = request(upload, "POST", collection + "?name=synthetic.bin", LARGE)
             get, _, received = request(storage, "GET", media)
             if budget == 16:
                 assert status == 503 and retry == "1", (status, retry, body)
@@ -152,6 +153,20 @@ def sample(binary, reference, root, profile, budget):
                 ranges = request(endpoint, "GET", media, extra_headers={"Range": f"bytes={len(LARGE)}-"})
                 assert ranges[0] == (416 if profile == "strict" else 200), ranges
             if not reference:
+                # The next pipelined request retains the default limit even while the large response is queued.
+                host = urlparse("http://" + shared)
+                with socket.create_connection((host.hostname, host.port), timeout=10) as sock:
+                    sock.sendall((
+                        f"GET {media} HTTP/1.1\r\nHost: {shared}\r\nAuthorization: Bearer owner\r\n\r\n"
+                        f"GET /v1/projects/{PROJECT}/databases/(default)/documents/items/missing HTTP/1.1\r\n"
+                        f"Host: {shared}\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n"
+                    ).encode())
+                    with sock.makefile("rb") as stream:
+                        assert stream.readline().startswith(b"HTTP/1.1 200 ")
+                        for line in iter(stream.readline, b"\r\n"):
+                            assert line
+                        assert hashlib.sha256(stream.read(len(LARGE))).hexdigest() == LARGE_SHA
+                        assert stream.readline().startswith(b"HTTP/1.1 404 ")
                 # A partial media response must not read bytes outside its requested window.
                 blob = next(p for p in spool.rglob("*") if p.is_file() and p.stat().st_size == len(LARGE))
                 with blob.open("r+b") as file:
@@ -172,7 +187,7 @@ def sample(binary, reference, root, profile, budget):
             snapshot = request(control, "POST", "/v1/sessions/default/snapshots",
                                b'{"name":"large"}', token=token)
             assert snapshot[0] == 200, snapshot
-            overwritten = request(storage, "POST", collection + "?name=synthetic.bin", b"new inline value")
+            overwritten = request(upload, "PUT", object_path, b"new inline value")
             assert overwritten[0] == 200 and request(storage, "GET", media) == (200, None, b"new inline value")
             assert blob_count() == 1  # Only the snapshot still owns the old blob.
             deleted, _, _ = request(storage, "DELETE", object_path)
@@ -192,10 +207,10 @@ def sample(binary, reference, root, profile, budget):
                 assert request(storage, "PATCH", bucket_path, b'{"versioning":{"enabled":true}}',
                                extra_headers={"Content-Type": "application/json"})[0] == 200
                 upload_path = f"/upload{bucket_path}/o?uploadType=media&name=versioned.bin"
-                code, _, created = request(storage, "POST", upload_path, LARGE)
+                code, _, created = request(upload, "POST", upload_path, LARGE)
                 assert code == 200, created
                 generation = json.loads(created)["generation"]
-                assert request(storage, "POST", upload_path, b"new version")[0] == 200
+                assert request(upload, "POST", upload_path, b"new version")[0] == 200
                 version = bucket_path + f"/o/versioned.bin?generation={generation}"
                 metadata = request(shared, "PATCH", version, b'{"contentType":"application/archived"}',
                                    extra_headers={"Content-Type": "application/json"})
@@ -223,14 +238,16 @@ def main():
     source = Path(__file__).resolve().parents[2] / "verification/pict/storage-large-objects.tsv"
     with source.open(newline="") as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
-    for profile, budget in dict.fromkeys((case["Profile"], int(case["BudgetMiB"])) for case in cases):
+    for profile, budget, listener in dict.fromkeys(
+        (case["Profile"], int(case["BudgetMiB"]), case["Listener"]) for case in cases
+    ):
         with tempfile.TemporaryDirectory(prefix="femu-large-storage-") as folder:
             root = Path(folder)
-            expected = sample(rust, True, root / "rust", profile, budget)
-            print(profile, budget, "reference", expected, flush=True)
-            actual = sample(native, False, root / "c", profile, budget)
+            expected = sample(rust, True, root / "rust", profile, budget, listener)
+            print(profile, budget, listener, "reference", expected, flush=True)
+            actual = sample(native, False, root / "c", profile, budget, listener)
             assert expected == actual, (profile, budget, expected, actual)
-            print(profile, budget, "native", actual, flush=True)
+            print(profile, budget, listener, "native", actual, flush=True)
 
 
 if __name__ == "__main__":
