@@ -11,6 +11,7 @@
 
 #include "femu_fs_webchannel.h"
 #include "femu_server.h"
+#include "femu_http_drain_policy.h"
 #include "femu_wc_resume_policy.h"
 
 #define WC_RESUME_BUDGET 64U
@@ -227,11 +228,44 @@ static femu_slice_t finish_discard(wc_server_state_t *st, femu_conn_t *c) {
   c->wc_discard_query = femu_slice_from_bytes(NULL, 0U);
   c->wc_discard_origin = femu_slice_from_bytes(NULL, 0U);
   c->wc_discard_listen = false;
+  c->wc_discard_rest = false;
+  c->wc_discard_responded = false;
+  c->wc_discard_after = 0U;
   return origin;
+}
+
+static void send_rest_discard(femu_server_t *srv, femu_conn_t *c, bool timeout, bool close_after) {
+  const char *body = timeout
+      ? "{\"error\":{\"code\":408,\"message\":\"request body was not received within the deadline\",\"status\":\"DEADLINE_EXCEEDED\"}}"
+      : "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}";
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 512U)) { femu_server_close_conn(srv, c); return; }
+  femu_slice_t wire;
+  if (femu_http1_format_response(&arena, timeout ? 408U : 400U, timeout ? "Request Timeout" : "Bad Request",
+                                 "application/json", NULL, 0U, femu_slice_from_cstr(body), false, &wire)) {
+    (void)femu_server_send_conn_raw(srv, c, wire.ptr, wire.len, close_after);
+  } else {
+    femu_server_close_conn(srv, c);
+  }
+  femu_arena_destroy(&arena);
 }
 
 void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c) {
   wc_server_state_t *st = state_of(srv);
+  if (c->wc_discard_rest) {
+    if (!c->wc_discard_responded && c->wc_discard_after > 0U && !c->peer_eof) {
+      c->wc_discard_remaining = c->wc_discard_after;
+      c->wc_discard_after = 0U;
+      c->wc_discard_responded = true;
+      send_rest_discard(srv, c, false, false);
+    } else {
+      bool responded = c->wc_discard_responded;
+      (void)finish_discard(st, c);
+      if (responded) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+      else send_rest_discard(srv, c, false, true);
+    }
+    return;
+  }
   femu_wc_kind_t kind = c->wc_discard_listen ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
   femu_slice_t query = c->wc_discard_query;
   femu_slice_t origin = finish_discard(st, c);
@@ -246,12 +280,12 @@ void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c) {
   femu_arena_destroy(&arena);
 }
 
-bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool rest, bool commit) {
   bool listen = false;
   uint64_t declared;
-  /* The HTTP/1 parser already accepted this Content-Length and found the form above its limit. */
+  /* The HTTP/1 parser accepted the Content-Length and found it above the selected body limit. */
   if (!femu_wc_parse_u64(request_header(req, "content-length"), &declared) ||
-      !femu_wc_channel_path(req->path_raw, &listen) || hub_of(srv) == NULL) {
+      (!rest && !femu_wc_channel_path(req->path_raw, &listen)) || hub_of(srv) == NULL) {
     femu_server_close_conn(srv, c);
     return false;
   }
@@ -263,21 +297,36 @@ bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const 
     }
   }
   uint64_t arrived = (uint64_t)(c->rlen - head);
-  uint64_t drain_end = (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + 1U;
-  uint64_t target = declared < drain_end ? declared : drain_end;
+  uint64_t drain_end = commit ? 32ULL * 1024ULL * 1024ULL + 1U
+                              : (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + 1U;
+  uint64_t target = femu_http_drain_take(declared, drain_end);
+  uint64_t first = rest && !commit && target > (uint64_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U
+      ? (uint64_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U : target;
+  c->wc_discard_after = rest && target > first ? target - first : 0U;
   c->wc_discard_listen = listen;
+  c->wc_discard_rest = rest;
   c->wc_discard_query = req->query_raw;
   c->wc_discard_origin = request_origin(req);
   c->rlen = 0U; /* rbuf's backing bytes remain valid until the drain ends. */
-  if (arrived >= target) {
+  if (arrived >= first) {
+    if (rest) c->wc_discard_after = arrived < target ? target - arrived : 0U;
     femu_fs_webchannel_discarded(srv, c);
-    return false;
+    if (!c->active || c->wc_discard_remaining == 0U) return false;
+  } else {
+    c->wc_discard_remaining = first - arrived;
   }
-  c->wc_discard_remaining = target - arrived;
   c->wc_discard_deadline_ms = monotonic_ms() + WC_BODY_READ_DEADLINE_MS;
   state_of(srv)->pending_discards++;
   femu_server_sync_conn_events(srv, c);
   return true;
+}
+
+bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  return start_discard(srv, c, req, false, false);
+}
+
+bool femu_fs_http_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool commit) {
+  return start_discard(srv, c, req, true, commit);
 }
 
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
@@ -299,6 +348,13 @@ int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
 }
 
 static void discard_expired(femu_server_t *srv, wc_server_state_t *st, femu_conn_t *c) {
+  if (c->wc_discard_rest) {
+    bool responded = c->wc_discard_responded;
+    (void)finish_discard(st, c);
+    if (responded) (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+    else send_rest_discard(srv, c, true, true);
+    return;
+  }
   femu_slice_t origin = finish_discard(st, c);
   femu_wc_reply_t reply = {0};
   reply.status = 408U;

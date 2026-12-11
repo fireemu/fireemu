@@ -383,6 +383,7 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "-Inative/
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "-Inative/rtdb" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
+harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end

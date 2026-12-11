@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_http_drain_policy.h"
 #include "femu_server.h"
 #include "femu_grpc_appcheck_context.h"
 
@@ -3626,6 +3627,18 @@ static void queue_http1_continue(femu_server_t *srv, femu_conn_t *c, const femu_
   (void)conn_queue_write(srv, c, kContinue, sizeof(kContinue) - 1U);
 }
 
+/* Commit consumes its oversized body before refusing it; other REST routes answer at the limit. */
+static bool fs_http_commit_route(femu_server_t *srv, const femu_http1_req_t *req) {
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) return false;
+  femu_rest_path_t path;
+  if (femu_rest_split_and_decode_path(req->path_raw, &srv->scratch_arena, &path) != FEMU_WIRE_OK ||
+      path.segment_count != 6U || !femu_slice_eq(path.custom_method, femu_slice_from_cstr("commit"))) return false;
+  return femu_slice_eq(path.segments[0], femu_slice_from_cstr("v1")) &&
+         femu_slice_eq(path.segments[1], femu_slice_from_cstr("projects")) && path.segments[2].len > 0U &&
+         femu_slice_eq(path.segments[3], femu_slice_from_cstr("databases")) && path.segments[4].len > 0U &&
+         femu_slice_eq(path.segments[5], femu_slice_from_cstr("documents"));
+}
+
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
@@ -3702,9 +3715,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
                         "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}",
                         false);
       } else {
-        send_http1_json(srv, c, 400U, "Bad Request",
-                        "{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}",
-                        false);
+        if (femu_fs_http_start_discard(srv, c, &req, fs_http_commit_route(srv, &req)) && !c->wc_discard_responded) queue_http1_continue(srv, c, &req);
       }
       break;
     }
@@ -3822,9 +3833,18 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     if (c->wc_discard_remaining > 0U) {
       /* The rest of an over-bound WebChannel body: read and dropped, then refused (the answer closes the connection,
        * so nothing after the body is read). */
-      uint64_t take = (uint64_t)r < c->wc_discard_remaining ? (uint64_t)r : c->wc_discard_remaining;
+      uint64_t take = femu_http_drain_take(c->wc_discard_remaining, (uint64_t)r);
       c->wc_discard_remaining -= take;
-      if (c->wc_discard_remaining == 0U) femu_fs_webchannel_discarded(srv, c);
+      if (c->wc_discard_remaining == 0U) {
+        femu_fs_webchannel_discarded(srv, c);
+        if (!c->active) return;
+        uint64_t extra = (uint64_t)r - take;
+        if (c->wc_discard_remaining > 0U && extra > 0U) {
+          uint64_t tail = femu_http_drain_take(c->wc_discard_remaining, extra);
+          c->wc_discard_remaining -= tail;
+          if (c->wc_discard_remaining == 0U) femu_fs_webchannel_discarded(srv, c);
+        }
+      }
       if (!c->active) return;
       continue;
     }

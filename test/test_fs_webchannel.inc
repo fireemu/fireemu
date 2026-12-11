@@ -30,6 +30,7 @@
   X(test_fs_webchannel_pict_rows) \
   X(test_fs_webchannel_server_body_limits) \
   X(test_fs_webchannel_body_refusal_pict) \
+  X(test_fs_http_body_refusal_pict) \
   X(test_fs_webchannel_resume_pict) \
   X(test_fs_webchannel_resume_public) \
   X(test_fs_webchannel_resume_reentrant) \
@@ -1840,6 +1841,107 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
   CHECK(feof(table));
   CHECK(fclose(table) == 0);
   CHECK(rows >= 6U);
+}
+
+
+/* The REST body limit is applied to received bytes, not merely a declared length. */
+static FEMU_TEST_NOINLINE void test_fs_http_body_refusal_pict(void) {
+  FILE *table = fopen("verification/pict/fs-http-body-refusal.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile_name[12], expect_name[4], arrival[12], outcome[12], size_name[12], route[12];
+    CHECK(sscanf(row, "%11s\t%3s\t%11s\t%11s\t%11s\t%11s", profile_name, expect_name, arrival, outcome, size_name, route) == 6);
+    bool strict = strcmp(profile_name, "strict") == 0;
+    bool expect = strcmp(expect_name, "yes") == 0;
+    bool complete = strcmp(outcome, "complete") == 0;
+    bool timeout = strcmp(outcome, "timeout") == 0;
+    bool early = strcmp(outcome, "early") == 0;
+    bool waiting = strcmp(outcome, "waiting") == 0;
+    bool commit = strcmp(route, "commit") == 0;
+    CHECK(commit || strcmp(route, "query") == 0);
+    bool reset = strcmp(outcome, "reset") == 0;
+    CHECK(strict || strcmp(profile_name, "emulator") == 0);
+    CHECK(expect || strcmp(expect_name, "no") == 0);
+    CHECK(complete || timeout || early || waiting || reset || strcmp(outcome, "eof") == 0);
+    CHECK(strcmp(arrival, "head") == 0 || strcmp(arrival, "split") == 0 || strcmp(arrival, "coalesced") == 0);
+    femu_server_t srv;
+    femu_profile_t profile;
+    fswc_server_open(&srv, &profile, strict);
+    char req[512], resp[4096];
+    CHECK(strcmp(size_name, "boundary") == 0 || strcmp(size_name, "large") == 0);
+    size_t declared = strcmp(size_name, "large") == 0 ? 16U * 1024U * 1024U + 1U
+                                                         : (size_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U;
+    snprintf(req, sizeof(req), "POST /v1/projects/p/databases/(default)/documents:%s HTTP/1.1\r\n"
+             "Host: 127.0.0.1\r\nContent-Length: %zu\r\n%s\r\n", commit ? "commit" : "runQuery", declared,
+             expect ? "Expect: 100-continue\r\n" : "");
+    size_t prefix = strcmp(arrival, "head") == 0 ? 0U : (strcmp(arrival, "split") == 0 ? 1U : 2U);
+    if (prefix == 2U) strcat(req, "  ");
+    int fd = fswc_live_send(&srv, req);
+    size_t got = 0U;
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
+    if (expect) CHECK(strcmp(resp, "HTTP/1.1 100 Continue\r\n\r\n") == 0);
+    else CHECK(got == 0U);
+    if (prefix == 1U) {
+      m7_send_all(&srv, fd, "  ", prefix);
+      for (int turn = 0; turn < 20; turn++) (void)femu_server_step(&srv, 0);
+    }
+    femu_conn_t *pending = NULL;
+    for (size_t i = 0U; i < srv.max_conns; i++) {
+      if (srv.conns[i].active && srv.conns[i].wc_discard_remaining ==
+          (commit ? declared : (size_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U) - prefix) {
+        CHECK(pending == NULL);
+        pending = &srv.conns[i];
+      }
+    }
+    CHECK(pending != NULL && pending->wc_discard_deadline_ms > 0U);
+    if (early || waiting) {
+      size_t first = (size_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U - prefix;
+      char *body = malloc(first);
+      CHECK(body != NULL);
+      memset(body, ' ', first);
+      m7_send_all(&srv, fd, body, first);
+      free(body);
+      got = 0U;
+      fswc_live_read(&srv, fd, resp, sizeof(resp), &got, early ? 2000 : 20, false);
+      if (early) {
+        CHECK(fswc_live_status(resp) == 400U && strstr(fswc_live_body(resp), "11534336") != NULL);
+        CHECK(pending->active && pending->wc_discard_responded && pending->wc_discard_remaining > 0U);
+      } else {
+        CHECK(got == 0U && pending->active && !pending->wc_discard_responded);
+      }
+      close(fd);
+      (void)femu_server_step(&srv, 0);
+    } else if (complete) {
+      fswc_live_post_body(&srv, fd, declared - prefix, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 400U);
+      CHECK(strstr(fswc_live_body(resp), "11534336") != NULL);
+    } else if (timeout) {
+      pending->wc_discard_deadline_ms = 1U;
+      got = 0U;
+      fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true);
+      CHECK(got > 0U && fswc_live_status(resp) == 408U);
+      close(fd);
+    } else {
+      if (reset) {
+        struct linger abortive = {1, 0};
+        CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &abortive, (socklen_t)sizeof(abortive)) == 0);
+      }
+      close(fd);
+      (void)femu_server_step(&srv, 0);
+    }
+    for (int turn = 0; turn < 5000 && pending->active; turn++) (void)femu_server_step(&srv, 1);
+    if (pending->active) fprintf(stderr, "HTTP body row still active: %s", row);
+    CHECK(!pending->active);
+    CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+    femu_server_destroy(&srv);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 12U);
 }
 
 /* The glue completes a held response inline but dispatches any buffered request from the reactor boundary. */
