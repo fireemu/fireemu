@@ -8261,16 +8261,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         else if (femu_json_write(value, arena, &max_sl) != FEMU_JSON_OK) return auth_reply_oom(arena, AUTH_OUT);
       }
     }
+    if (has_max && max_sl.len > 0U && max_sl.ptr[0] == (uint8_t)'+') {
+      max_sl.ptr++;
+      max_sl.len--;
+    }
     if (has_max && !femu_svc_parse_u64_strict(max_sl, &raw_max)) {
-      return auth_reply_invalid(arena, strict_download ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION",
-                                out_status, out_reason, out_content_type, out_body);
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : maxResults must be a number", out_status, out_reason, out_content_type, out_body);
     }
     uint64_t clamped = FemuStorageAuthSpec_st_clamp_page_max(has_max, raw_max, 1000ULL);
     /* Production answers `maxResults` 0 with no user (`admin_batch_get`, 13242-13250). */
-    if (strict_download && has_max && raw_max == 0ULL) clamped = 0ULL;
-    if (clamped == 0ULL && !strict_download) {
-      return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
-    }
+    if (has_max && raw_max == 0ULL) clamped = 0ULL;
     femu_slice_t cursor = femu_slice_from_cstr("");
     bool has_cursor_query = femu_svc_get_qparam(qp, "nextPageToken", &cursor);
     if (!has_cursor_query && has_page_body) {
@@ -8326,7 +8326,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (written) listed++;
     }
     (void)femu_sbuf_put_byte(&rb, ']');
-    if (strict_download && listed == 0U) {
+    if (listed == 0U) {
       /* A page without a user has no `users` (`admin_batch_get`, 13281-13284). */
       femu_sbuf_free(&rb);
       femu_sbuf_init(&rb, arena, 96U);

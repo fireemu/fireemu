@@ -572,6 +572,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(sa5_ok(&e, body_st));
     if (strict) CHECK(sac_has(&e, "\"localId\":\"g2\"") && !sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"nextPageToken\":\"g2\""));
     else CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\""));
+    body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", "{\"maxResults\":\"+1\"}");
+    CHECK(sa5_ok(&e, body_st));
+    if (strict) CHECK(sac_has(&e, "\"nextPageToken\":\"g1\"") && !sac_has(&e, "\"localId\":\"g2\""));
+    else CHECK(sac_has(&e, "\"localId\":\"g4\""));
     body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", "{\"maxResults\":\"bad\"}");
     if (strict) CHECK(sa2_refused_with(&e, body_st, "INVALID_ARGUMENT : maxResults must be a number"));
     else CHECK(sa5_ok(&e, body_st));
@@ -579,8 +583,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(sa5_ok(&e, body_st) && sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "\"localId\":\"g2\""));
 
     uint16_t st = sa5_batch_get(&e, "maxResults=0");
-    if (strict) CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
-    else CHECK(sa2_refused_with(&e, st, "INVALID_PAGE_SELECTION"));
+    CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=%2B1")) && sac_has(&e, "\"nextPageToken\":\"g1\""));
+    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=+1"), "INVALID_ARGUMENT : maxResults must be a number"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1001")));
     CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2")));
@@ -589,13 +594,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken") && !sac_has(&e, "\"localId\":\"g2\""));
     /* Any string is a place in the ID order. */
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=not-a-token")));
-    if (strict) CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
-    else CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[]}"));
+    CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=a")));
     CHECK(sac_has(&e, "\"localId\":\"g1\""));
     st = sa5_batch_get(&e, "maxResults=two");
-    CHECK(sa2_refused_with(&e, st, strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
-    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=-1"), strict ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION"));
+    CHECK(sa2_refused_with(&e, st, "INVALID_ARGUMENT : maxResults must be a number"));
+    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=-1"), "INVALID_ARGUMENT : maxResults must be a number"));
     /* Not without the owner's credential. */
     CHECK(sac_req(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "key=fake-api-key", NULL, "") != 200U);
     CHECK(!sac_has(&e, "g1@example.com"));
