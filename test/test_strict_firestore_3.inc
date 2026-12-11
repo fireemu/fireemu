@@ -984,6 +984,19 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     CHECK(sf3_frames(out) == 1U && out.len == 5U + sizeof(result) + en);
     CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
     CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
+
+    /* Explain analyzes the same zero result at the regular read time. */
+    const uint64_t now_secs = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1U;
+    c.now = femu_i128_from_sec_nanos((int64_t)now_secs, 0U);
+    static const uint8_t analyze[] = {0x08U, 0x01U};
+    n = fsc_pb_bytes(req, n, 8U, analyze, sizeof(analyze));
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
+    tn = m5_pb_varint_field(timestamp, 1U, now_secs);
+    en = fsc_pb_bytes(expected, 0U, 3U, timestamp, tn);
+    CHECK(sf3_frames(out) == 1U && out.len > 5U + sizeof(result) + en);
+    CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
+    CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
+    CHECK(sf3_find(out, "index_entries_billable") != SIZE_MAX);
   }
   sf_close(&c);
   /* The emulator profile keeps serving the composite query (no gate without explain). */
