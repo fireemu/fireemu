@@ -1809,10 +1809,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
   CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
   CHECK(rb.len > 0U && rb.ptr[0] == '{');
-  CHECK(sf4_signed_request(&c, other_project, "POST", FSC_DOCS ":runQuery",
-                           "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}", &rb) == 403U);
+  static const char kOpenQuery[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}";
+  femu_slice_t previous_project = c.svc.project_id;
+  c.svc.project_id = femu_slice_from_cstr("p2");
+  CHECK(sf4_signed_request(&c, other_project, "POST", FSC_DOCS ":runQuery", kOpenQuery, &rb) == 403U);
+  c.svc.project_id = previous_project;
   CHECK(rb.len > 2U && rb.ptr[0] == '[' && rb.ptr[rb.len - 1U] == ']');
   CHECK(sf_bytes_have(rb.ptr, rb.len, "\"status\":\"PERMISSION_DENIED\""));
+  CHECK(sf4_signed_request(&c, foreign, "POST", FSC_DOCS ":runQuery", kOpenQuery, &rb) == 403U);
+  CHECK(rb.len > 0U && rb.ptr[0] == '{');
   CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U && sf4_get_as(&c, foreign, "own/alice", &rb) == 403U);
   /* An unsigned token of the same claims, and the SDK's mock token even where unsigned tokens are allowed. */
   const char *unsigned_alice = it_unsigned(&c.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", (const char *)alice_claims.ptr);

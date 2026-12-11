@@ -89,3 +89,9 @@ make fuzz FUZZ_SECONDS=300               # libFuzzer exploration (needs Homebrew
 make verify-mutation # Runs targeted-mutation-fstar (proof/fstar) and targeted-mutation-c (native/)
 make bench           # Runs head-to-head release benchmarks against Rust fireemu
 ```
+
+## Firestore R18 query compatibility
+
+Firestore's query proof represents a top-level `IS_NULL` filter as a concrete null in the abstract resource. Document selection still applies the original unary filter. The REST RunQuery refusal path consults an already signature-verified caller's claims only to choose the response envelope. Authorization has already refused the target project. The follow-up claims check uses the issuer project's read-only session scope and restores the original scope before forming the response.
+
+These composite paths are checked by the Firestore rule suites, the 16-row null-query PICT table, and the 89 recorded R18 REST and gRPC cases. The existing cryptographic and CEL kernel proofs cover their documented primitives.
