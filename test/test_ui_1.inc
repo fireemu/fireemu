@@ -7,6 +7,7 @@
    `tests/ui.rs` (the cases ported below name the reference test they follow). */
 
 #include <ctype.h>
+#include <poll.h>
 
 #include "femu_ui.h"
 #include "femu_ui_assets.h"
@@ -2250,6 +2251,12 @@ static FEMU_TEST_NOINLINE void test_ui_1_all_slots(void) {
   femu_server_destroy(&srv);
 }
 
+static uint64_t ui1_monotonic_ms(void) {
+  struct timespec now;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+  return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+}
+
 /* The server going away with a request still held: its forward is closed and freed (test-leaks sees the rest). */
 static FEMU_TEST_NOINLINE void test_ui_1_destroy_held(void) {
   femu_server_t srv;
@@ -2260,8 +2267,22 @@ static FEMU_TEST_NOINLINE void test_ui_1_destroy_held(void) {
   int peer = -1;
   int fd = ui1_held(&srv, lfd, UI1_DOCS "/users/a", &peer);
   femu_server_destroy(&srv);
+  /* The kernel may report EOF on the peer after server destruction returns. */
+  uint64_t deadline = ui1_monotonic_ms() + 1000U;
+  struct pollfd peer_poll = {.fd = peer, .events = POLLIN};
   char b[16];
-  CHECK(read(peer, b, sizeof(b)) == 0);
+  for (;;) {
+    uint64_t now = ui1_monotonic_ms();
+    CHECK(now < deadline);
+    int ready = poll(&peer_poll, 1, (int)(deadline - now));
+    if (ready < 0 && errno == EINTR) continue;
+    CHECK(ready == 1);
+    CHECK((peer_poll.revents & (POLLERR | POLLNVAL)) == 0);
+    ssize_t received = read(peer, b, sizeof(b));
+    if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+    CHECK(received == 0);
+    break;
+  }
   close(peer);
   close(fd);
   close(lfd);
