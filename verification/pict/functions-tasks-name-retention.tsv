@@ -3,6 +3,7 @@ Short	Immediate	Finished
 Long	Immediate	Finished
 Short	Production	BeforeExpiry
 Long	Production	AtExpiry
+Long	Production	BeforeExpiry
 Short	Production	Finished
+Short	Immediate	BeforeExpiry
 Short	Immediate	AtExpiry
-Long	Immediate	BeforeExpiry

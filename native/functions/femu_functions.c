@@ -3059,6 +3059,9 @@ static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   if (ob->active_bytes >= bytes) ob->active_bytes -= bytes;
   else ob->active_bytes = 0ULL;
 
+  if (rec->task_dispatch && rec->epoch == ob->epoch && ob->task_name_retired != NULL) {
+    ob->task_name_retired(ob->task_name_context, rec);
+  }
   fn_outbox_push_history(ob, rec);
   if (rec->state == FEMU_FN_EV_DEAD_LETTERED) {
     fn_outbox_push_dead_letter(ob, rec);

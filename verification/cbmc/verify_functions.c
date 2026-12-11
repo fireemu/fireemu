@@ -550,6 +550,13 @@ void proof_functions_task_strict_fields(void) {
 #endif
 
 #ifdef CBMC_LINK_FUNCTIONS_C
+static void observe_task_name_retirement(void *context, const femu_fn_event_record_t *record) {
+  uint32_t *calls = context;
+  assert(*calls == 0U);
+  (*calls)++;
+  assert(record->task_finished_ms == 150U && record->task_extended_id != NULL);
+}
+
 void proof_functions_task_long_name_transfer(void) {
   const char text[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-task";
   char *name = (char *)malloc(sizeof(text));
@@ -559,9 +566,12 @@ void proof_functions_task_long_name_transfer(void) {
                                   .task_dispatch = true, .task_extended_id = name,
                                   .retry = {.max_attempts = 1U}};
   femu_fn_event_record_t history = {0};
+  uint32_t calls = 0U;
   femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .running_count = 1U,
-                             .active_bytes = sizeof(text), .history = &history};
+                             .active_bytes = sizeof(text), .history = &history,
+                             .task_name_retired = observe_task_name_retirement, .task_name_context = &calls};
   assert(femu_fn_outbox_complete_at(&outbox, 1U, true, NULL, 100U, 150U, 0U));
+  assert(calls == 1U);
   assert(outbox.active_count == 0U && outbox.active_bytes == 0U && event.task_extended_id == NULL);
   assert(history.task_finished_ms == 150U && history.task_extended_id == name);
   assert(strcmp(history.task_extended_id, text) == 0);

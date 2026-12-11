@@ -83,7 +83,7 @@ FEMU_SUMMARY_RE='^tla-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
-            FirestoreTxListen FirestoreZeroCountClock FirestoreOrdinaryCountClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity FunctionsTaskNameRetention BlockingAuthRevalidation RunnerSecretEnvQueue \
+            FirestoreTxListen FirestoreZeroCountClock FirestoreOrdinaryCountClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity FunctionsTaskNameRetention FunctionsTaskTombstoneBudget BlockingAuthRevalidation RunnerSecretEnvQueue \
             BlockingAuthNewAccount FirestoreTxLocks; do
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
@@ -100,6 +100,8 @@ schedule_tlc_violation FunctionsTaskRetry rewind RetryIgnoresInitialSchedule
 schedule_tlc_violation FunctionsTaskAttemptIdentity reuse OnlyCurrentAttemptSettles
 schedule_tlc_violation FunctionsTaskNameRetention ignore-long NoRetainedReuse
 schedule_tlc_violation FunctionsTaskNameRetention late-expiry FreeNameCanBeAdmitted
+schedule_tlc_violation FunctionsTaskTombstoneBudget newest OldestEvictedFirst
+schedule_tlc_violation FunctionsTaskTombstoneBudget shared OldestEvictedFirst
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
 schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle
