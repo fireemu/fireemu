@@ -101,6 +101,8 @@ def exercise(binary, reference, rows, mode):
                 assert record["admitted"] == (credential != "Missing" or mode == "unenforced"), (context, record)
                 if credential == "Minted":
                     assert record["appId"] == (APP if owner == PROJECT else SECONDARY_APP), (context, record)
+                if not record["admitted"]:
+                    assert statuses == [b"7"], (context, statuses)
                 if route in {"Commit", "UpdateDocument"} and record["admitted"]:
                     assert statuses == [b"0"], (context, statuses)
             answers.append((context, delta, {p: v["counters"] for p, v in current.items()}))
@@ -119,7 +121,8 @@ def main():
     for mode in ("unenforced", "enforced"):
         expected = exercise(args.reference.resolve(), True, rows, mode)
         actual = exercise(args.native.resolve(), False, rows, mode)
-        for a, e in zip(actual, expected, strict=True):
+        assert len(actual) == len(expected)
+        for a, e in zip(actual, expected):
             assert a == e, (a, e)
         print(f"{mode}: {len(rows)} gRPC observation cases match")
 
