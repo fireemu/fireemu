@@ -23,14 +23,13 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_reference_trace(void) {
   if (getenv("FEMU_RTDB6_VERBOSE") != NULL || stats.mismatched != 0U || stats.deferred_patch != 0U) {
     fprintf(stderr,
             "rest-reference.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched; deferred: patch "
-            "%zu, stream %zu, rules %zu, untracked %zu, big %zu, verifier %zu\n",
+            "%zu, rules %zu, untracked %zu, big %zu, verifier %zu; stream starts %zu\n",
             stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched, stats.deferred_patch,
-            stats.deferred_stream, stats.deferred_rules, stats.deferred_untracked, stats.deferred_big,
-            stats.deferred_verifier);
+            stats.deferred_rules, stats.deferred_untracked, stats.deferred_big, stats.deferred_verifier, stats.streams);
   }
   CHECK(stats.mismatched == 0U);
   CHECK(stats.deferred_patch == 0U);
-  CHECK(stats.compared == 11829U && stats.sequences_cut == 37U); /* was 9729 compared and 185 cut before RTDB-6 */
+  CHECK(stats.compared == 11836U && stats.sequences_cut == 35U && stats.streams == 3U);
 }
 
 /* Every PATCH case of rest-patch.trace, in the emulator, strict and locked profiles, and every PICT row: all compared,

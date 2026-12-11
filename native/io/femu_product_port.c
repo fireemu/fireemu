@@ -184,14 +184,14 @@ bool femu_product_hold(femu_server_t *srv, femu_conn_ref_t conn, uint32_t hold_m
 
 /* `HTTP/1.1 <status> <reason>` and the headers of a streamed answer. */
 static bool format_stream_head(femu_arena_t *arena, uint16_t status, const char *reason, const char *content_type,
-                               const femu_http_header_t *headers, size_t count, bool chunked, bool keep_alive,
+                               const femu_http_header_t *headers, size_t count, bool chunked, const char *connection_header,
                                femu_slice_t *out) {
   size_t cap = 128U + strlen(reason) + (content_type != NULL ? strlen(content_type) : 0U);
   for (size_t i = 0U; i < count; i++) cap += headers[i].name.len + headers[i].value.len + 4U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, cap);
   if (dst == NULL) return false;
-  int n = snprintf((char *)dst, cap, "HTTP/1.1 %u %s\r\n%s%sConnection: %s\r\n", (unsigned)status, reason,
-                   chunked ? "Transfer-Encoding: chunked\r\n" : "", "", keep_alive ? "keep-alive" : "close");
+  int n = snprintf((char *)dst, cap, "HTTP/1.1 %u %s\r\n%s%s", (unsigned)status, reason,
+                   chunked ? "Transfer-Encoding: chunked\r\n" : "", connection_header);
   if (n < 0 || (size_t)n >= cap) return false;
   size_t pos = (size_t)n;
   if (content_type != NULL && content_type[0] != '\0') {
@@ -215,54 +215,61 @@ static bool format_stream_head(femu_arena_t *arena, uint16_t status, const char 
   return true;
 }
 
-bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
-                               const char *content_type, const femu_http_header_t *headers, size_t header_count) {
+static bool queue_stream_chunk(femu_server_t *srv, femu_conn_t *c, bool chunked, femu_slice_t data) {
+  if (data.len == 0U) return true; /* an empty chunk would end the answer */
+  if (!chunked) return product_write(srv, c, data.ptr, data.len);
+  char size_line[24];
+  int n = snprintf(size_line, sizeof(size_line), "%zx\r\n", data.len);
+  return n > 0 && (size_t)n < sizeof(size_line) && product_write(srv, c, (const uint8_t *)size_line, (size_t)n) &&
+         product_write(srv, c, data.ptr, data.len) && product_write(srv, c, (const uint8_t *)"\r\n", 2U);
+}
+
+bool femu_product_stream_begin_initial(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
+                                      const char *content_type, const femu_http_header_t *headers, size_t header_count,
+                                      femu_product_stream_connection_t connection, femu_slice_t initial) {
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || reason == NULL) return false;
   struct femu_product_conn *pc = c->product;
   bool answering = (pc->mode == FEMU_PRODUCT_CONN_HTTP1 && pc->in_handler && !pc->replied) ||
                    pc->mode == FEMU_PRODUCT_CONN_HELD;
   if (!answering || status < 200U || status == 204U || status == 304U || !text_safe(reason) ||
-      !text_safe(content_type) || !header_list_valid(headers, header_count)) {
-    return false;
-  }
+      !text_safe(content_type) || !header_list_valid(headers, header_count)) return false;
   femu_arena_t tmp;
   if (!femu_arena_init(&tmp, 1024U)) {
     femu_server_close_conn(srv, c);
     return false;
   }
-  /* HTTP/1.0 has no chunked framing: its stream ends with the connection. */
-  if (pc->http10) pc->keep_alive = false;
+  bool chunked = !pc->http10;
+  femu_product_stream_connection_t effective = femu_product_stream_policy(pc->http10, pc->keep_alive, connection);
+  const char *line = effective == FEMU_PRODUCT_STREAM_CONNECTION_CLOSE ? "Connection: close\r\n" :
+                     effective == FEMU_PRODUCT_STREAM_CONNECTION_IMPLICIT ? "" : "Connection: keep-alive\r\n";
   femu_slice_t head;
-  bool ok = format_stream_head(&tmp, status, reason, content_type, headers, header_count, !pc->http10, pc->keep_alive,
-                               &head) &&
-            product_write(srv, c, head.ptr, head.len);
+  bool ok = format_stream_head(&tmp, status, reason, content_type, headers, header_count, chunked, line, &head) &&
+            (initial.len == 0U || product_room(srv, c)) &&
+            product_write(srv, c, head.ptr, head.len) && queue_stream_chunk(srv, c, chunked, initial);
   femu_arena_destroy(&tmp);
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);
     return false;
   }
+  pc->keep_alive = effective != FEMU_PRODUCT_STREAM_CONNECTION_CLOSE;
   pc->replied = true;
   pc->mode = FEMU_PRODUCT_CONN_STREAMING;
   femu_server_flush_conn(srv, c);
   return c->active;
 }
 
+bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
+                               const char *content_type, const femu_http_header_t *headers, size_t header_count) {
+  return femu_product_stream_begin_initial(srv, conn, status, reason, content_type, headers, header_count,
+                                          FEMU_PRODUCT_STREAM_CONNECTION_DEFAULT, femu_slice_from_bytes(NULL, 0U));
+}
+
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data) {
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING) return false;
-  if (data.len == 0U) return true; /* an empty chunk would end the answer */
-  if (!product_room(srv, c)) return false;
-  if (c->product->http10) {
-    if (!product_write(srv, c, data.ptr, data.len)) return false;
-  } else {
-    char size_line[24];
-    int n = snprintf(size_line, sizeof(size_line), "%zx\r\n", data.len);
-    if (!product_write(srv, c, (const uint8_t *)size_line, (size_t)n) || !product_write(srv, c, data.ptr, data.len) ||
-        !product_write(srv, c, (const uint8_t *)"\r\n", 2U)) {
-      return false;
-    }
-  }
+  if (data.len == 0U) return true;
+  if (!product_room(srv, c) || !queue_stream_chunk(srv, c, !c->product->http10, data)) return false;
   femu_server_flush_conn(srv, c);
   return c->active;
 }

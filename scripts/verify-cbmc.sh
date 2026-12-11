@@ -219,5 +219,7 @@ for fn in proof_fs_charge_saturation proof_fs_charge_entry_bytes proof_fs_charge
   harness verification/cbmc/verify_fs_index_charge.c "$fn" 0 "" "--unwind 2"
 done
 
+# The HTTP policy shared by the initial SSE head and end of the entity.
+harness verification/cbmc/verify_product_initial_stream.c proof_product_initial_stream_policy 0 "" "--unwind 2"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

@@ -211,6 +211,17 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
     out[count].value = femu_slice_from_cstr(response.headers[i].value);
     count++;
   }
+  if (response.stream) {
+    femu_product_stream_connection_t connection = srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED
+                                                      ? FEMU_PRODUCT_STREAM_CONNECTION_CLOSE
+                                                      : FEMU_PRODUCT_STREAM_CONNECTION_IMPLICIT;
+    bool ok = femu_product_stream_begin_initial(srv, conn, response.status, reason_of(response.status),
+                                                content_type, out, count, connection,
+                                                femu_slice_from_bytes(response.body.bytes, response.body.len));
+    femu_rtdb_response_free(&response);
+    if (!ok) (void)femu_product_close(srv, conn);
+    return FEMU_PRODUCT_STREAMING;
+  }
   (void)femu_product_reply(srv, conn, response.status, reason_of(response.status), content_type, out, count,
                            femu_slice_from_bytes(response.body.bytes, response.body.len), req->keep_alive);
   femu_rtdb_response_free(&response);

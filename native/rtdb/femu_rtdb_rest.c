@@ -400,6 +400,7 @@ static void reset_answer(femu_rtdb_response_t *response) {
   response->header_count = 0U;
   response->status = 0U;
   response->pending = FEMU_RTDB_PENDING_NONE;
+  response->stream = false;
 }
 
 static void add_header(femu_rtdb_response_t *response, const char *name, const char *value) {
@@ -1103,6 +1104,49 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
   return true;
 }
 
+/* A subscription watches an actual node. The REST-only virtual priority path has no node here. */
+static bool initial_stream_view(rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_query_result_t *selected,
+                                const femu_rtdb_json_t **out) {
+  if (femu_rtdb_path_is_priority(&call->path)) {
+    *out = &k_null;
+    return true;
+  }
+  femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
+  if (tree == NULL) return false;
+  femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
+  femu_rtdb_node_info_t info;
+  if (query == NULL || !femu_rtdb_tree_get(tree, &call->path, &info) || !info.has_children) {
+    return femu_rtdb_json_output(tree, &call->path, format, call->arena, out) == FEMU_RTDB_OK;
+  }
+  if (femu_rtdb_query_run(query, tree, &call->path, selected) != FEMU_RTDB_OK) return false;
+  const femu_rtdb_json_t **values;
+  return selection_values(call, tree, selected->keys, selected->count, format, &values) &&
+         selection_json(call, selected->keys, values, selected->count, out);
+}
+
+static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *query) {
+  static const char start[] = "event: put\ndata: {\"path\":\"/\",\"data\":";
+  static const char end[] = "}\n\n";
+  femu_rtdb_response_t *response = call->response;
+  const femu_rtdb_json_t *view;
+  /* The compact JSON renderer escapes line breaks in strings, so this is a single SSE data line. */
+  femu_rtdb_query_result_t selected = {0};
+  bool ok = initial_stream_view(call, query, &selected, &view) &&
+            femu_rtdb_text_append(&response->body, (const uint8_t *)start, sizeof(start) - 1U) &&
+            femu_rtdb_json_render(view, FEMU_RTDB_JSON_COMPACT, &response->body) &&
+            femu_rtdb_text_append(&response->body, (const uint8_t *)end, sizeof(end) - 1U);
+  femu_rtdb_query_result_destroy(&selected); /* Member names borrow the selected keys until rendering completes. */
+  if (!ok) {
+    answer_out_of_memory(response);
+    return;
+  }
+  response->status = 200U;
+  response->stream = true;
+  add_header(response, "Content-Type", "text/event-stream; charset=utf-8");
+  add_header(response, "Cache-Control", "no-cache");
+  add_header(response, "Access-Control-Allow-Origin", "*");
+}
+
 /* `not_modified`: the output's content type, an explicit zero length, the `ETag` when asked, and no body. */
 static void answer_not_modified(rest_call_t *call, const char *etag) {
   femu_rtdb_response_t *response = call->response;
@@ -1776,7 +1820,7 @@ static void dispatch(rest_call_t *call) {
   }
   call->want_etag = request_header(request, "x-firebase-etag", &value) && header_is(value, "true");
   if (is_get && streaming) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, call->response);
+    answer_initial_stream(call, has_query ? query : NULL);
     return;
   }
   femu_rtdb_body_t body;

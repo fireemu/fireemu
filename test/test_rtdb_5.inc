@@ -60,8 +60,8 @@ static size_t rt5_split(char *line, char **cols, size_t cap) {
 }
 
 typedef struct {
-  size_t sequences, requests, compared, mismatched;
-  size_t deferred_patch, deferred_stream, deferred_rules, deferred_untracked, deferred_big, deferred_verifier;
+  size_t sequences, requests, compared, streams, mismatched;
+  size_t deferred_patch, deferred_rules, deferred_untracked, deferred_big, deferred_verifier;
   size_t open_rules, sequences_cut;
 } rt5_trace_stats_t;
 
@@ -222,17 +222,21 @@ static void rt5_replay_trace(const char *name, rt5_trace_stats_t *stats) {
         if (resp.pending != FEMU_RTDB_PENDING_NONE) {
           /* What a later unit serves: the reference went on (or opened a stream); the sequence stops here. */
           if (resp.pending == FEMU_RTDB_PENDING_PATCH) stats->deferred_patch++;
-          if (resp.pending == FEMU_RTDB_PENDING_STREAM) stats->deferred_stream++;
           if (resp.pending == FEMU_RTDB_PENDING_RULES_PUT || resp.pending == FEMU_RTDB_PENDING_COVERAGE) stats->deferred_rules++;
           CHECK(resp.status == 400U);
-          CHECK(line[0] == 'S' ? resp.pending == FEMU_RTDB_PENDING_STREAM : resp.pending != FEMU_RTDB_PENDING_STREAM);
+          CHECK(line[0] != 'S' && resp.pending != FEMU_RTDB_PENDING_STREAM);
           stats->sequences_cut++;
           cut = true;
-        } else if (line[0] == 'S') {
-          rt5_report(label, step, "the reference opened a stream", "", 0U, (const char *)resp.body.bytes, resp.body.len,
-                     qcols[3], qcols[4]);
-          stats->mismatched++;
-          cut = true;
+        } else if (line[0] == 'S' || resp.stream) {
+          /* S records successful subscription, without recording its initial data. RTDB-7 pins that data separately. */
+          if (line[0] == 'S' && resp.stream && resp.status == 200U) {
+            stats->streams++;
+          } else {
+            rt5_report(label, step, "stream selection differs", "", 0U, (const char *)resp.body.bytes, resp.body.len,
+                       qcols[3], qcols[4]);
+            stats->mismatched++;
+            cut = true;
+          }
         } else {
           size_t n = rt5_split(line, cols, 160U);
           stats->compared++;
@@ -257,10 +261,10 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_reference_trace(void) {
   if (getenv("FEMU_RTDB5_VERBOSE") != NULL || stats.mismatched != 0U) {
     fprintf(stderr,
             "rest-reference.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched; deferred: patch "
-            "%zu, stream %zu, rules %zu, untracked %zu, big %zu, verifier %zu; open rules skipped %zu\n",
+            "%zu, rules %zu, untracked %zu, big %zu, verifier %zu; open rules skipped %zu; stream starts %zu\n",
             stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched, stats.deferred_patch,
-            stats.deferred_stream, stats.deferred_rules, stats.deferred_untracked, stats.deferred_big,
-            stats.deferred_verifier, stats.open_rules);
+            stats.deferred_rules, stats.deferred_untracked, stats.deferred_big, stats.deferred_verifier, stats.open_rules,
+            stats.streams);
   }
   CHECK(stats.sequences == 783U);
   CHECK(stats.mismatched == 0U);
@@ -289,8 +293,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_pict_trace(void) {
    `.settings` routes, case folding of option values and methods, integer limits, bounds with a key, arrays and shallow
    pages from a query, attachment names, `Bearer` lengths, opaque and JWT `auth=` alphabets, Accept, malformed
    escapes, long index specs), each in the emulator, strict and locked profiles: the reference's answers were recorded
-   by test/data/rtdb/recorder/edges_rest.rs (test/data/rtdb/rest-edges.trace). Every request is compared, streams
-   aside (they wait for RTDB-7). */
+   by test/data/rtdb/recorder/edges_rest.rs (test/data/rtdb/rest-edges.trace). Every request is compared, with stream selection checked separately from unary bodies. */
 static FEMU_TEST_NOINLINE void test_rtdb_5_edges_trace(void) {
   rt5_trace_stats_t stats;
   rt5_replay_trace("rest-edges.trace", &stats);
@@ -298,8 +301,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_edges_trace(void) {
     fprintf(stderr, "rest-edges.trace: %zu sequences (%zu cut), %zu requests, %zu compared, %zu mismatched\n",
             stats.sequences, stats.sequences_cut, stats.requests, stats.compared, stats.mismatched);
   }
-  CHECK(stats.sequences == 2082U && stats.sequences_cut == 9U);
-  CHECK(stats.requests == 6237U && stats.compared == 6228U);
+  CHECK(stats.sequences == 2082U && stats.sequences_cut == 0U);
+  CHECK(stats.requests == 6246U && stats.compared == 6237U && stats.streams == 9U);
   CHECK(stats.mismatched == 0U);
   CHECK(femu_btree_debug_live_nodes() == 0U && femu_btree_debug_live_kvs() == 0U);
 }

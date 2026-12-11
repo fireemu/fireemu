@@ -331,6 +331,8 @@ typedef struct {
     const char *value;
   } headers[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   femu_rtdb_text_t body;
+  /* When true, body is the initial SSE record and the HTTP entity stays open. */
+  bool stream;
   /* Set when the answer is the interim refusal of something a later unit serves. */
   femu_rtdb_pending_t pending;
   /* Private: the storage of computed header values. */

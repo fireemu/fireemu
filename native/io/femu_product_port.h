@@ -1,6 +1,8 @@
 #ifndef FEMU_PRODUCT_PORT_H
 #define FEMU_PRODUCT_PORT_H
 
+#include "femu_product_stream_policy.h"
+
 /* Product ports: the plumbing a product with its own port (Realtime Database on 9000, Pub/Sub on 8085) needs and the
  * shared ports do not have. A product describes itself with `femu_product_ops_t` and is listed in
  * `femu_server_config_t.product_ports`; the server then accepts its connections into their own quota of the pool and
@@ -103,6 +105,11 @@ bool femu_product_hold(femu_server_t *srv, femu_conn_ref_t conn, uint32_t hold_m
 /* A streamed answer: the head with `Transfer-Encoding: chunked`, then chunks, then the last chunk. */
 bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
                                const char *content_type, const femu_http_header_t *headers, size_t header_count);
+/* Queues the complete initial chunk with the head before flushing. The close policy advertises and closes only
+ * when the entity ends; implicit persistence omits the keep-alive header. */
+bool femu_product_stream_begin_initial(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
+                                      const char *content_type, const femu_http_header_t *headers, size_t header_count,
+                                      femu_product_stream_connection_t connection, femu_slice_t initial);
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data);
 /* One server-sent event (`event:` line when `event` is not empty, one `data:` line per line of `data`). */
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data);
