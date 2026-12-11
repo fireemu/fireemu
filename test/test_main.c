@@ -9393,7 +9393,8 @@ static FEMU_TEST_NOINLINE void run_pict_storage_auth_extended(void) {
         if (strcmp(edge, "OffsetOrBoundaryEdge") == 0) {
           CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/accounts:batchGet",
                                 "maxResults=0", owner_hdr, 1U, femu_slice_from_cstr(""),
-                                xh, &xhc, &rbody) == 400U);
+                                xh, &xhc, &rbody) == 200U);
+          CHECK(femu_slice_eq(rbody, femu_slice_from_cstr("{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}")));
         } else {
           CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v1/projects/p1/accounts:batchGet",
                                 "", NULL, 0U, femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
@@ -9766,7 +9767,9 @@ static FEMU_TEST_NOINLINE void test_m6_e2e_storage_and_auth_endpoints(void) {
                "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "\"users\":[]") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  const char *empty_page = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(empty_page != NULL && strcmp(empty_page + 4, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}") == 0);
 
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots/m6-snap:restore HTTP/1.1\r\nHost: localhost\r\n"
