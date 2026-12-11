@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Expect: yes, no
+Outcome: complete, timeout, eof, reset

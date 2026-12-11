@@ -108,6 +108,9 @@ verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
 verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
+verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
+  femu_wc_resume_next_slot
+
 # 1. femu_arena.{h,c} (6 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \

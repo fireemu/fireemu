@@ -243,5 +243,15 @@ harness verification/cbmc/verify_auth_oidc_reservation.c proof_auth_oidc_release
 harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_budget 0 "" "--unwind 2"
 harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_split 0 "" "--slice-formula --unwind 15"
 
+# Firestore's WebChannel codec (native/services/femu_fs_webchannel.c): UTF-16 units, decimal width, the u64 parse
+# (exact under 20 digits, the u64::MAX boundary at 20) and a frame's layout.
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_utf16_units 0 "" "--object-bits 12 --unwind 8"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_decimal_digits 0 "" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "" "--object-bits 12 --unwind 8"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "" "--object-bits 12 --unwind 22"
+harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
+
+harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

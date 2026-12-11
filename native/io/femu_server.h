@@ -214,6 +214,17 @@ typedef struct {
   size_t wlen;
   size_t wcap;
   bool close_after_write;
+  /* Firestore's WebChannel (`femu_fs_webchannel_server.c`): a back channel's response is held until the hub
+   * completes it; a form body over the bound is read and discarded (`wc_discard_remaining` bytes more) before its
+   * refusal is answered. */
+  bool paused_webchannel;
+  bool wc_resume_pending; /* A completed back channel left buffered HTTP input for the next outer turn. */
+  uint64_t wc_discard_remaining;
+  uint64_t wc_discard_deadline_ms;
+  /* These slices borrow rbuf, which the socket reader does not change while it discards the body. */
+  femu_slice_t wc_discard_query;
+  femu_slice_t wc_discard_origin;
+  bool wc_discard_listen;
 } femu_conn_t;
 
 typedef struct {
@@ -274,6 +285,8 @@ typedef struct {
   /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
   struct femu_session_registry *sessions;
   bool sessions_allow_non_demo_projects;
+  /* Firestore's WebChannel sessions (`femu_fs_webchannel.h`), made on first use. */
+  void *webchannel;
 
   /* How long a write held by another transaction's locks waits before it is answered ABORTED, on
    * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s), and under the
@@ -432,6 +445,23 @@ bool femu_fs_admin_grpc_route(femu_server_t *srv,
                               uint8_t **out_framed,
                               size_t *out_framed_len,
                               bool *out_mutated);
+/* femu_fs_webchannel_server.c: Firestore's WebChannel transport on the data port's HTTP/1 (`.../Listen/channel`,
+ * `.../Write/channel`). `serve` answers or holds a request of a channel path (false for any other path); `is_head`
+ * tells a buffered request line of a channel path. `max_body` is the profile's form bound. `start_discard`
+ * receives an oversized request head and returns true if the reader needs more body bytes. `discarded` answers
+ * after the body or the maximum drain has been read. `poll_timeout` bounds the wait by the nearest drain deadline.
+ * `tick` runs every reactor turn; `conn_closed` before a connection's state is cleared; `destroy` at shutdown. */
+bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
+bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len);
+size_t femu_fs_webchannel_max_body(femu_server_t *srv);
+bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
+void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c);
+int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms);
+/* Resume at most one batch from the previous turn; true forces this turn's poll to be nonblocking. */
+bool femu_fs_webchannel_resume_pending(femu_server_t *srv);
+void femu_fs_webchannel_tick(femu_server_t *srv);
+void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c);
+void femu_fs_webchannel_destroy(femu_server_t *srv);
 /* femu_rules_report.c */
 bool femu_rules_report_control_route(femu_server_t *srv,
                                      const femu_http1_req_t *req,

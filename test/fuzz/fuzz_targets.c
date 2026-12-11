@@ -2304,6 +2304,265 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_FS_WEBCHANNEL)
+#include "femu_fs_webchannel.h"
+#include "femu_rtdb_rest.h"
+
+/* Firestore's WebChannel (native/services/femu_fs_webchannel.c). The first byte picks one of three checks:
+   0: a form field read by `femu_wc_form_get` against an independent last-wins split and decode;
+   1: `femu_wc_frame` against its definition (decimal UTF-16 length, a newline, the text);
+   2: a hub driven by a request sequence (handshakes, forward maps, back channels, acknowledgements, terminations,
+      time and closed connections): every 200 body is framed, the session table stays within its bound, and the
+      hub frees everything (ASan). */
+static int wcf_hex(uint8_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* `+` as a space and `%XX` decoded (anything else literal); the caller compares only valid UTF-8 results. */
+static size_t wcf_decode(const uint8_t *p, size_t n, uint8_t *out) {
+  size_t m = 0U;
+  for (size_t i = 0U; i < n; i++) {
+    if (p[i] == '+') {
+      out[m++] = ' ';
+    } else if (p[i] == '%' && i + 2U < n + 0U && wcf_hex(p[i + 1U]) >= 0 && wcf_hex(p[i + 2U]) >= 0) {
+      out[m++] = (uint8_t)(wcf_hex(p[i + 1U]) * 16 + wcf_hex(p[i + 2U]));
+      i += 2U;
+    } else {
+      out[m++] = p[i];
+    }
+  }
+  return m;
+}
+
+/* The frame's prefix is the UTF-16 length of the rest. */
+static void wcf_require_framed(femu_slice_t body) {
+  size_t i = 0U;
+  uint64_t declared = 0U;
+  while (i < body.len && body.ptr[i] >= '0' && body.ptr[i] <= '9') {
+    declared = declared * 10U + (uint64_t)(body.ptr[i] - '0');
+    i++;
+  }
+  FUZZ_REQUIRE(i > 0U && i < body.len && body.ptr[i] == '\n');
+  const uint8_t *text = body.ptr + i + 1U;
+  size_t len = body.len - i - 1U;
+  FUZZ_REQUIRE(femu_utf8_validate(text, len));
+  uint64_t units = 0U;
+  for (size_t j = 0U; j < len;) {
+    uint8_t b = text[j];
+    size_t w = b < 0x80U ? 1U : (b < 0xE0U ? 2U : (b < 0xF0U ? 3U : 4U));
+    units += w == 4U ? 2U : 1U;
+    j += w;
+  }
+  FUZZ_REQUIRE(units == declared);
+}
+
+static void wcf_form(const uint8_t *data, size_t size) {
+  static const char *const k_keys[] = {"count", "ofs", "req0___data__", "a b", "%"};
+  const char *key = k_keys[size > 0U ? data[0] % 5U : 0U];
+  femu_slice_t form = femu_slice_from_bytes(size > 1U ? data + 1U : NULL, size > 1U ? size - 1U : 0U);
+  femu_arena_t arena;
+  FUZZ_REQUIRE(femu_arena_init(&arena, 4096U));
+  femu_slice_t got;
+  bool found = femu_wc_form_get(form, key, &arena, &got);
+  uint8_t *dk = malloc(form.len + 1U);
+  uint8_t *dv = malloc(form.len + 1U);
+  FUZZ_REQUIRE(dk != NULL && dv != NULL);
+  bool want_found = false;
+  size_t want_len = 0U;
+  const uint8_t *want_raw = NULL;
+  size_t want_raw_len = 0U;
+  size_t start = 0U;
+  for (size_t i = 0U; i <= form.len; i++) {
+    if (i < form.len && form.ptr[i] != '&') continue;
+    if (i > start) {
+      size_t eq = start;
+      while (eq < i && form.ptr[eq] != '=') eq++;
+      size_t kl = wcf_decode(form.ptr + start, eq - start, dk);
+      if (femu_utf8_validate(dk, kl) && kl == strlen(key) && (kl == 0U || memcmp(dk, key, kl) == 0)) {
+        want_found = true;
+        want_raw = eq < i ? form.ptr + eq + 1U : NULL;
+        want_raw_len = eq < i ? i - eq - 1U : 0U;
+      }
+    }
+    start = i + 1U;
+  }
+  /* A key that decodes to invalid UTF-8 is replaced lossily and can never equal an ASCII key: the oracle skips it. */
+  FUZZ_REQUIRE(found == want_found);
+  if (found) {
+    want_len = wcf_decode(want_raw, want_raw_len, dv);
+    FUZZ_REQUIRE(femu_utf8_validate(got.ptr, got.len));
+    if (femu_utf8_validate(dv, want_len)) {
+      FUZZ_REQUIRE(got.len == want_len && (want_len == 0U || memcmp(got.ptr, dv, want_len) == 0));
+    }
+  }
+  free(dk);
+  free(dv);
+  femu_arena_destroy(&arena);
+}
+
+static void wcf_frame(const uint8_t *data, size_t size) {
+  if (!femu_utf8_validate(data, size)) return;
+  femu_arena_t arena;
+  FUZZ_REQUIRE(femu_arena_init(&arena, 256U));
+  femu_slice_t out;
+  FUZZ_REQUIRE(femu_wc_frame(femu_slice_from_bytes(data, size), &arena, &out));
+  wcf_require_framed(out);
+  FUZZ_REQUIRE(out.len >= size && (size == 0U || memcmp(out.ptr + out.len - size, data, size) == 0));
+  femu_arena_destroy(&arena);
+}
+
+typedef struct {
+  uint32_t draws;
+  size_t sent;
+} wcf_ctx_t;
+
+static bool wcf_random(void *ctx, uint8_t *out, size_t len) {
+  wcf_ctx_t *c = (wcf_ctx_t *)ctx;
+  c->draws++;
+  for (size_t i = 0U; i < len; i++) out[i] = (uint8_t)(c->draws * 31U + i);
+  return true;
+}
+
+static void wcf_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origin, bool keep_alive,
+                     const femu_wc_reply_t *reply) {
+  (void)conn;
+  (void)conn_gen;
+  (void)origin;
+  (void)keep_alive;
+  ((wcf_ctx_t *)ctx)->sent++;
+  if (reply->status == 200U && reply->body.len > 0U) wcf_require_framed(reply->body);
+}
+
+/* Pushes the map back (a JSON array holding it), as a stream answering every message would. */
+static bool wcf_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t json, uint64_t now_ms,
+                        uint32_t *code, const char **message) {
+  (void)ctx;
+  if (json.len > 0U && json.ptr[0] == '"') {
+    *code = 3U;
+    *message = "refused";
+    return false;
+  }
+  uint8_t buf[512];
+  if (json.len + 2U > sizeof(buf)) return femu_wc_session_push(hub, s, femu_slice_from_cstr("[1]"), now_ms);
+  buf[0] = '[';
+  memcpy(buf + 1U, json.ptr, json.len);
+  buf[json.len + 1U] = ']';
+  (void)femu_wc_session_push(hub, s, femu_slice_from_bytes(buf, json.len + 2U), now_ms);
+  return true;
+}
+
+static void wcf_closed(void *ctx, femu_wc_session_t *s) {
+  (void)ctx;
+  (void)s;
+}
+
+static void wcf_hub(const uint8_t *data, size_t size) {
+  wcf_ctx_t ctx = {0U, 0U};
+  femu_wc_stream_ops_t ops = {wcf_deliver, wcf_closed, NULL};
+  femu_wc_hub_t *hub = femu_wc_hub_create((size > 0U && (data[0] & 1U) != 0U), wcf_send, &ctx, wcf_random, &ctx, &ops);
+  FUZZ_REQUIRE(hub != NULL);
+  femu_wc_hub_set_map_byte_limit(hub, 64U);
+  char sids[4][40];
+  size_t sid_count = 0U;
+  int conns[4];
+  uint64_t now = 1000U;
+  size_t at = 1U;
+  /* Each step is three bytes (operation, argument, body length) and, for a POST with a body, the body. */
+  while (at + 3U <= size) {
+    uint8_t op = data[at];
+    uint8_t arg = data[at + 1U];
+    size_t body_len = (size_t)data[at + 2U];
+    at += 3U;
+    if (body_len > size - at) body_len = size - at;
+    femu_slice_t body = femu_slice_from_bytes(data + at, body_len);
+    femu_wc_kind_t kind = (op & 0x80U) != 0U ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
+    const char *sid = sid_count > 0U ? sids[arg % sid_count] : "none";
+    char q[256];
+    femu_wc_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.kind = kind;
+    req.method = femu_slice_from_cstr("POST");
+    req.origin = (op & 0x40U) != 0U ? femu_slice_from_cstr("http://localhost") : femu_slice_from_bytes(NULL, 0U);
+    req.query = femu_slice_from_cstr(q);
+    void *conn = &conns[arg & 3U];
+    bool run = true;
+    switch (op & 7U) { /* 6 and 7: an over-bound body; bit 6: an origin; bit 7: Listen */
+      case 0:
+        snprintf(q, sizeof(q), "database=projects%%2Fp%%2Fdatabases%%2F(default)&VER=8&RID=1");
+        req.body = body;
+        at += body_len;
+        break;
+      case 1:
+        snprintf(q, sizeof(q), "VER=8&RID=2&SID=%s&AID=%u", sid, (unsigned)(arg & 7U));
+        req.body = body;
+        at += body_len;
+        break;
+      case 2:
+        snprintf(q, sizeof(q), "VER=8&RID=rpc&SID=%s&AID=%u&TYPE=xmlhttp&CI=%u", sid, (unsigned)(arg & 7U),
+                 (unsigned)(arg >> 7));
+        req.method = femu_slice_from_cstr("GET");
+        break;
+      case 3:
+        snprintf(q, sizeof(q), "VER=8&SID=%s&TYPE=terminate", sid);
+        break;
+      case 4:
+        now += (uint64_t)arg * 1000U;
+        femu_wc_tick(hub, now);
+        run = false;
+        break;
+      case 5:
+        femu_wc_conn_closed(hub, conn);
+        run = false;
+        break;
+      default: {
+        snprintf(q, sizeof(q), "SID=%s", sid);
+        femu_arena_t arena;
+        FUZZ_REQUIRE(femu_arena_init(&arena, 256U));
+        femu_wc_reply_t r;
+        femu_wc_oversized(hub, kind, femu_slice_from_cstr(q), req.origin, &arena, &r);
+        femu_arena_destroy(&arena);
+        run = false;
+        break;
+      }
+    }
+    if (!run) continue;
+    femu_arena_t arena;
+    FUZZ_REQUIRE(femu_arena_init(&arena, 4096U));
+    femu_wc_reply_t reply;
+    femu_wc_handle(hub, &req, now, conn, 1U, true, &arena, &reply);
+    if (reply.action == FEMU_WC_REPLY_FULL && reply.status == 200U && reply.body.len > 0U) {
+      wcf_require_framed(reply.body);
+    }
+    if (reply.session_id.len > 0U && reply.session_id.len < sizeof(sids[0])) {
+      size_t slot = sid_count < 4U ? sid_count++ : (size_t)(arg & 3U);
+      memcpy(sids[slot], reply.session_id.ptr, reply.session_id.len);
+      sids[slot][reply.session_id.len] = '\0';
+    }
+    FUZZ_REQUIRE(femu_wc_session_count(hub) <= FEMU_WC_MAX_SESSIONS);
+    femu_arena_destroy(&arena);
+  }
+  femu_wc_hub_destroy(hub);
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size == 0U) return 0;
+  switch (data[0] % 3U) {
+    case 0:
+      wcf_form(data + 1U, size - 1U);
+      break;
+    case 1:
+      wcf_frame(data + 1U, size - 1U);
+      break;
+    default:
+      wcf_hub(data + 1U, size - 1U);
+      break;
+  }
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif
