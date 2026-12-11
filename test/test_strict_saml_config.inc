@@ -8,7 +8,8 @@
   X(test_strict_saml_config_project_dispatch)  \
   X(test_strict_saml_config_state_transitions)  \
   X(test_strict_saml_config_tenant_selector)  \
-  X(test_strict_saml_config_tenant_snapshot)
+  X(test_strict_saml_config_tenant_snapshot)  \
+  X(test_strict_saml_config_management_query)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -529,5 +530,68 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_snapshot(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 8U);
+  CHECK(fclose(table) == 0);
+}
+
+static void samlc_management_query_row(const char *operation, bool long_query, const char *parameter) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  bool duplicate = strcmp(parameter, "single") != 0;
+  bool encoded = strcmp(parameter, "encoded_duplicate") == 0;
+  const char *prefix = "";
+  if (long_query) {
+    for (size_t i = 0U; i < 32U; i++) prefix = sa5_fmt(&e, "%signored=1&", prefix);
+  }
+  if (strcmp(operation, "create") == 0) {
+    const char *extra = duplicate ? "inboundSamlConfigId=saml.first&" : "";
+    const char *name = encoded ? "inboundSamlConfig%49d" : "inboundSamlConfigId";
+    const char *query = sa5_fmt(&e, "%s%s%s=saml.last", prefix, extra, name);
+    CHECK(sac_owner(&e, "POST", SAMLC_PATH, query, kSamlcValid) == 200U && sac_has(&e, "/saml.last"));
+    CHECK(sac_owner(&e, "GET", SAMLC_PATH "/saml.first", "", "") == 404U);
+    sac_close(&e);
+    return;
+  }
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.first", kSamlcValid) == 200U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.second", kSamlcValid) == 200U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.third", kSamlcValid) == 200U);
+  if (strcmp(operation, "list_size") == 0) {
+    const char *first = duplicate ? "pageSize=1&" : "";
+    const char *name = encoded ? "page%53ize" : "pageSize";
+    const char *query = sa5_fmt(&e, "%s%s%s=2", prefix, first, name);
+    CHECK(sac_owner(&e, "GET", SAMLC_PATH, query, "") == 200U);
+    CHECK(sac_has(&e, "/saml.first") && sac_has(&e, "/saml.second") && !sac_has(&e, "/saml.third"));
+    CHECK(sac_has(&e, "\"nextPageToken\":\"saml.second\""));
+  } else if (strcmp(operation, "list_token") == 0) {
+    const char *first = duplicate ? "pageToken=saml.first&" : "";
+    const char *name = encoded ? "page%54oken" : "pageToken";
+    const char *query = sa5_fmt(&e, "%s%s%s=saml.second", prefix, first, name);
+    CHECK(sac_owner(&e, "GET", SAMLC_PATH, query, "") == 200U);
+    CHECK(!sac_has(&e, "/saml.first") && !sac_has(&e, "/saml.second") && sac_has(&e, "/saml.third"));
+  } else {
+    CHECK(strcmp(operation, "patch") == 0);
+    const char *first = duplicate ? "updateMask=displayName&" : "";
+    const char *name = encoded ? "update%4Dask" : "updateMask";
+    const char *query = sa5_fmt(&e, "%s%s%s=enabled", prefix, first, name);
+    const char *item = SAMLC_PATH "/saml.first";
+    CHECK(sac_owner(&e, "PATCH", item, query, "{\"enabled\":false}") == (duplicate ? 400U : 200U));
+    CHECK(sac_owner(&e, "GET", item, "", "") == 200U && sac_has(&e, "\"enabled\":true") == duplicate);
+  }
+  sac_close(&e);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_management_query(void) {
+  FILE *table = fopen("verification/pict/auth-saml-management-query.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Operation\tPairs\tParameter\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char operation[24], pairs[24], parameter[24];
+    CHECK(sscanf(line, "%23s %23s %23s", operation, pairs, parameter) == 3);
+    CHECK(strcmp(pairs, "small") == 0 || strcmp(pairs, "after_32") == 0);
+    samlc_management_query_row(operation, strcmp(pairs, "after_32") == 0, parameter);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 6U);
   CHECK(fclose(table) == 0);
 }

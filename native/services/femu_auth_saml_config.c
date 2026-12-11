@@ -21,6 +21,7 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 
 #ifndef C2PULSE
 #include "femu_auth_internal.h"
+#include "femu_rtdb_rest.h"
 #include "femu_tx_pal.h"
 
 /* Management configuration only. Certificates are stored as text, as in Rust's parse_saml and patch_saml. */
@@ -234,39 +235,42 @@ static bool saml_apply_field(saml_config_t *config, const femu_json_val_t *body,
   return false;
 }
 
-/* The shared query parser decodes the mask. Check raw percent escapes and reject unrepresented pairs before using it. */
-static bool saml_query_ok(femu_slice_t raw, size_t parsed_pairs) {
-  size_t pairs = 0U;
-  bool start = true;
-  for (size_t i = 0U; i < raw.len; i++) {
-    if (raw.ptr[i] == '&') {
-      start = true;
-      continue;
+/* List and create use the last value of a repeated key. PATCH reads every pair and permits one update mask. */
+static bool saml_query_params(femu_slice_t raw, bool patch, femu_arena_t *arena, femu_qparams_t *out) {
+  memset(out, 0, sizeof(*out));
+  for (size_t at = 0U; at < raw.len;) {
+    size_t start = at;
+    while (at < raw.len && raw.ptr[at] != '&' && raw.ptr[at] != '=') at++;
+    femu_slice_t key = femu_slice_from_bytes(raw.ptr + start, at - start);
+    if (at < raw.len && raw.ptr[at] == '=') at++;
+    start = at;
+    while (at < raw.len && raw.ptr[at] != '&') at++;
+    femu_slice_t value = femu_slice_from_bytes(raw.ptr + start, at - start);
+    if (at < raw.len) at++;
+    if (patch && (!femu_rtdb_escapes_well_formed(key.ptr, key.len) ||
+                  !femu_rtdb_escapes_well_formed(value.ptr, value.len))) return false;
+    if (key.len > 3U * (sizeof("inboundSamlConfigId") - 1U)) continue;
+    if (memchr(key.ptr, '%', key.len) != NULL && !femu_rtdb_percent_decode(key.ptr, key.len, true, arena, &key)) return false;
+    bool wanted = patch ? saml_eq(key, "updateMask") : saml_eq(key, "inboundSamlConfigId") ||
+                  saml_eq(key, "pageSize") || saml_eq(key, "pageToken");
+    if (!wanted) continue;
+    size_t slot = 0U;
+    while (slot < out->count && !femu_slice_eq(out->keys[slot], key)) slot++;
+    if (slot == out->count) {
+      out->keys[out->count++] = key;
+    } else if (patch) {
+      return false;
     }
-    if (start) {
-      pairs++;
-      start = false;
-    }
-    if (raw.ptr[i] == '%') {
-      if (raw.len - i < 3U || femu_svc_hex_nibble(raw.ptr[i + 1U]) < 0 || femu_svc_hex_nibble(raw.ptr[i + 2U]) < 0) return false;
-      i += 2U;
-    }
+    if (!femu_rtdb_percent_decode(value.ptr, value.len, true, arena, &out->vals[slot])) return false;
   }
-  return pairs == parsed_pairs;
+  return true;
 }
 
-static bool saml_patch(saml_config_t *config, const femu_json_val_t *body, femu_slice_t raw, const femu_qparams_t *qp) {
+static bool saml_patch(saml_config_t *config, const femu_json_val_t *body, femu_slice_t mask) {
   static const char *const fields[SAML_FIELD_COUNT] = {
       "displayName", "enabled", "idpConfig", "idpConfig.idpEntityId", "idpConfig.ssoUrl", "idpConfig.idpCertificates",
       "idpConfig.signRequest", "spConfig", "spConfig.spEntityId", "spConfig.callbackUri", "name",
   };
-  if (!saml_query_ok(raw, qp->count)) return false;
-  femu_slice_t mask = femu_slice_from_bytes(NULL, 0U);
-  for (size_t i = 0U; i < qp->count; i++) {
-    if (!saml_eq(qp->keys[i], "updateMask")) continue;
-    if (mask.ptr != NULL) return false;
-    mask = qp->vals[i];
-  }
   bool seen[SAML_FIELD_COUNT] = {false};
   for (size_t start = 0U; mask.len > 0U && start <= mask.len;) {
     size_t end = start;
@@ -431,14 +435,18 @@ static bool saml_commit(femu_services_t *svc, femu_slice_t key, femu_slice_t val
 }
 
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
-                             femu_slice_t id, const femu_qparams_t *qp, femu_arena_t *arena, uint16_t *out_status,
+                             femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
   const char *invalid = "INVALID_ARGUMENT";
   const femu_slice_t absent = femu_slice_from_bytes(NULL, 0U);
   bool get = saml_eq(req->method, "GET");
   bool creating = !has_id && !get;
-  if (!has_id && get) return saml_list(svc, project, qp, arena, AUTH_OUT);
-  if (creating) (void)femu_svc_get_qparam(qp, "inboundSamlConfigId", &id);
+  if (!has_id) {
+    femu_qparams_t params;
+    if (!saml_query_params(req->query_raw, false, arena, &params)) return auth_reply_oom(arena, AUTH_OUT);
+    if (get) return saml_list(svc, project, &params, arena, AUTH_OUT);
+    (void)femu_svc_get_qparam(&params, "inboundSamlConfigId", &id);
+  }
   if (!saml_valid_id(id)) return auth_idp_reply_v2(arena, 400U, invalid, AUTH_OUT);
 
   uint8_t key_buf[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
@@ -485,7 +493,14 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
     if (femu_json_parse(row.document, arena, &doc) != FEMU_JSON_OK || !saml_read_config(&doc, &config)) {
       return auth_reply_oom(arena, AUTH_OUT);
     }
-    if (!saml_patch(&config, &body, req->query_raw, qp)) return auth_idp_reply_v2(arena, 400U, invalid, AUTH_OUT);
+    femu_qparams_t params;
+    femu_slice_t mask = absent;
+    if (!saml_query_params(req->query_raw, true, arena, &params)) {
+      if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_idp_reply_v2(arena, 400U, invalid, AUTH_OUT);
+    }
+    (void)femu_svc_get_qparam(&params, "updateMask", &mask);
+    if (!saml_patch(&config, &body, mask)) return auth_idp_reply_v2(arena, 400U, invalid, AUTH_OUT);
     sequence = row.sequence;
   }
   femu_slice_t next;

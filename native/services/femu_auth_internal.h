@@ -96,7 +96,7 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              femu_slice_t *out_body);
 /* The shared provider router has applied the strict profile and owner check. */
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
-                             femu_slice_t id, const femu_qparams_t *qp, femu_arena_t *arena, uint16_t *out_status,
+                             femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
 /* Copy the provider rows and creation sequence from a separate view into a staged Auth tree. */
 bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);

@@ -698,7 +698,7 @@ bool femu_auth_providers_route(femu_services_t *svc,
     if (!femu_slice_eq(project, default_project_id)) {
       return auth_config_reply_invalid_project(arena, default_project_id, true, AUTH_OUT);
     }
-    return auth_saml_config_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
+    return auth_saml_config_handle(svc, req, project, has_id, id, arena, AUTH_OUT);
   }
   if (!has_id) {
     return post ? idp_create(svc, project, req, qp, arena, AUTH_OUT) : idp_list(svc, project, qp, arena, AUTH_OUT);
