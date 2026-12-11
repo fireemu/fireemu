@@ -10778,6 +10778,14 @@ static femu_svc_err_t fs_collection_ids_page(const femu_services_t *svc,
 /* REST `:listCollectionIds` below the database root (`parent_rel` empty) or a document. */
 static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
 
+static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, int64_t *out);
+static bool fs_reply_collection_ids_transcoder_refusal(const femu_json_val_t *body,
+                                                       femu_arena_t *arena,
+                                                       uint16_t *out_status,
+                                                       const char **out_reason,
+                                                       const char **out_ct,
+                                                       femu_slice_t *out_body);
+
 static bool rest_list_collection_ids(femu_services_t *svc,
                                      femu_slice_t proj,
                                      femu_slice_t db,
@@ -10800,16 +10808,21 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                           out_status, out_reason, out_content_type, out_body);
   }
   const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (strict && fs_reply_collection_ids_transcoder_refusal(&jbody, arena, out_status, out_reason,
+                                                         out_content_type, out_body)) {
+    return true;
+  }
   femu_json_member_t normalized[sizeof(kKeys) / sizeof(kKeys[0])];
-  size_t recognized = 0U;
+  const femu_json_val_t *jparent = femu_json_object_get(&jbody, femu_slice_from_cstr("parent"));
+  size_t recognized = (size_t)(strict && jparent != NULL && jparent->kind == FEMU_JSON_NULL);
   size_t field_count = 0U;
   for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
     femu_slice_t key = femu_slice_from_cstr(kKeys[i]);
     const femu_json_val_t *canonical = femu_json_object_get(&jbody, key);
     const femu_json_val_t *proto = strict ? femu_json_object_get(&jbody, femu_slice_from_cstr(kProtoKeys[i])) : NULL;
     recognized += (size_t)(canonical != NULL) + (size_t)(proto != NULL);
-    /* The reference visits the sorted object keys, so the proto spelling wins. */
-    const femu_json_val_t *value = proto != NULL ? proto : canonical;
+    /* The transcoder skips nulls and visits canonical keys before their proto aliases. */
+    const femu_json_val_t *value = proto != NULL && proto->kind != FEMU_JSON_NULL ? proto : canonical;
     if (value != NULL) normalized[field_count++] = (femu_json_member_t){key, value};
   }
   if (recognized != jbody.u.object_val.count) {
@@ -10823,8 +10836,11 @@ static bool rest_list_collection_ids(femu_services_t *svc,
 
   int64_t requested = 0LL;
   size_t page_size = 0U;
-  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &requested) ||
-      !fs_resolve_page_size(requested, 0U, &page_size)) {
+  const femu_json_val_t *jsize = femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize"));
+  const bool size_ok = strict ? (jsize == NULL || jsize->kind == FEMU_JSON_NULL ||
+                                fs_tc_integer(jsize, INT32_MIN, INT32_MAX, &requested))
+                              : fs_json_int32(jsize, &requested);
+  if (!size_ok || !fs_resolve_page_size(requested, 0U, &page_size)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   bool has_after = false;
@@ -12208,6 +12224,15 @@ static const fs_tc_field_t kTcRunAggregationQueryFields[] = {
 };
 FS_TC_SCHEMA(kTcRunAggregationQuery, "type.googleapis.com/google.firestore.v1.RunAggregationQueryRequest",
              kTcRunAggregationQueryFields);
+static const fs_tc_field_t kTcListCollectionIdsFields[] = {
+    FS_TC_F("parent", "parent", FS_TC_STR),
+    FS_TC_F("pageSize", "page_size", FS_TC_INT32),
+    FS_TC_F("pageToken", "page_token", FS_TC_STR),
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector"),
+    FS_TC_M("requestOptions", "request_options", kTcRequestOptions),
+};
+FS_TC_SCHEMA(kTcListCollectionIds, "type.googleapis.com/google.firestore.v1.ListCollectionIdsRequest",
+             kTcListCollectionIdsFields);
 #undef FS_TC_F
 #undef FS_TC_M
 #undef FS_TC_E
@@ -12682,29 +12707,33 @@ static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, cons
 }
 
 /* Production's `BadRequest` with all reported transcoder violations. Returns false when the body passes. */
-static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
-                                        bool aggregation,
-                                        femu_arena_t *arena,
-                                        uint16_t *out_status,
-                                        const char **out_reason,
-                                        const char **out_ct,
-                                        femu_slice_t *out_body) {
+static bool fs_reply_schema_refusal(const femu_json_val_t *body,
+                                    const fs_tc_schema_t *schema,
+                                    bool streaming,
+                                    femu_arena_t *arena,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_ct,
+                                    femu_slice_t *out_body) {
   fs_tc_checker_t *c = (fs_tc_checker_t *)femu_arena_alloc(arena, sizeof(fs_tc_checker_t));
   if (c == NULL) {
-    (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    else (void)reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     return true;
   }
   memset(c, 0, sizeof(*c));
   c->arena = arena;
-  fs_tc_message(c, aggregation ? &kTcRunAggregationQuery : &kTcRunQuery, body);
+  fs_tc_message(c, schema, body);
   if (c->oom) {
-    (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    else (void)reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     return true;
   }
   if (c->count == 0U) return false;
   svc_buf_t b;
   sbuf_init(&b, arena, 512U);
-  (void)sbuf_puts(&b, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+  if (streaming) (void)sbuf_put_byte(&b, '[');
+  (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
   svc_buf_t m;
   sbuf_init(&m, arena, 256U);
   for (size_t i = 0U; i < c->count; i++) {
@@ -12725,15 +12754,37 @@ static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
     }
     (void)sbuf_put_byte(&b, '}');
   }
-  (void)sbuf_puts(&b, "]}]}}]");
+  (void)sbuf_puts(&b, "]}]}}");
+  if (streaming) (void)sbuf_put_byte(&b, ']');
   if (!sbuf_finish_arena(&b, out_body)) {
-    (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+    else (void)reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     return true;
   }
   *out_status = 400U;
   *out_reason = "Bad Request";
   *out_ct = "application/json";
   return true;
+}
+
+static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
+                                        bool aggregation,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_ct,
+                                        femu_slice_t *out_body) {
+  return fs_reply_schema_refusal(body, aggregation ? &kTcRunAggregationQuery : &kTcRunQuery,
+                                 true, arena, out_status, out_reason, out_ct, out_body);
+}
+
+static bool fs_reply_collection_ids_transcoder_refusal(const femu_json_val_t *body,
+                                                       femu_arena_t *arena,
+                                                       uint16_t *out_status,
+                                                       const char **out_reason,
+                                                       const char **out_ct,
+                                                       femu_slice_t *out_body) {
+  return fs_reply_schema_refusal(body, &kTcListCollectionIds, false, arena, out_status, out_reason, out_ct, out_body);
 }
 
 /* Answers a `:runQuery` / `:runAggregationQuery` body the reference's parser refuses, in its
