@@ -1,41 +1,100 @@
 #!/bin/sh
-# Rust参照実装（~/work/firebase-emulator）のコアと、このツリーのbuild/femu_cliを突き合わせる差分テスト。
-# tools/diff-oracle/Cargo.tomlは参照実装を相対パス（../../../firebase-emulator）で指すので、
-# .claude/worktrees/の下のworktreeからは見つからない。その場合はメインのチェックアウトのオラクル
-# （ビルド済みのtarget/も）を使う。worktree側でオラクルのソースを変えているときは取り違えないよう止める。
+# Run the Rust reference against the C CLI and corpus in the requesting checkout.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
-manifest="$root/tools/diff-oracle/Cargo.toml"
-
-if [ ! -d "$root/../firebase-emulator/crates" ]; then
-  main_root=$(cd "$(git rev-parse --git-common-dir)/.." && pwd)
-  if [ "$main_root" != "$root" ] && [ -d "$main_root/../firebase-emulator/crates" ]; then
-    if ! diff -rq -x target "$root/tools/diff-oracle" "$main_root/tools/diff-oracle" >/dev/null; then
-      echo "run-diff-test: このworktreeのtools/diff-oracleがメインのチェックアウトと違う。メインに取り込んでから実行すること。" >&2
-      diff -rq -x target "$root/tools/diff-oracle" "$main_root/tools/diff-oracle" >&2 || true
-      exit 1
-    fi
-    manifest="$main_root/tools/diff-oracle/Cargo.toml"
-    echo "[diff-oracle] worktreeなので、メインのチェックアウトのオラクルを使う: $manifest"
-  fi
-fi
-
-FEMU_RTDB_RULES_CACHE_DIR=${FEMU_RTDB_RULES_CACHE_DIR-"$root/build/rtdb-rules-reference"}
-export FEMU_RTDB_RULES_CACHE_DIR
-# Run a private copy so a concurrent Cargo build cannot replace the executable whose digest the oracle checks.
+mkdir -p "$root/build"
 run_dir=$(mktemp -d "$root/build/diff-oracle-run.XXXXXXXX")
 trap 'rm -f "$run_dir/oracle"; rmdir "$run_dir"' EXIT
-python3 - "$manifest" "$run_dir/oracle" <<'PYTHON'
+python3 - "$root" "$run_dir/oracle" <<'PYTHON'
 import fcntl
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-manifest = Path(sys.argv[1])
-target = manifest.parent / "target" / "differential-launcher"
+
+def cargo_config_paths(directory):
+    # Cargo resolves paths relative to the config's directory. Equal copied
+    # config text at different origins can therefore select different inputs.
+    return tuple(
+        path for ancestor in (directory, *directory.parents)
+        for filename in ("config", "config.toml")
+        if (path := ancestor / ".cargo" / filename).is_file()
+    )
+
+
+def enclosing_manifests(manifest):
+    return tuple(path for ancestor in manifest.parent.parents
+                 if (path := ancestor / "Cargo.toml").is_file())
+
+
+def toolchain(directory):
+    # Resolve toolchain overrides from the working directory of each build.
+    # Compiler wrappers and path-bearing overrides are handled in isolation.
+    try:
+        return tuple(
+            subprocess.check_output(command, cwd=directory, stderr=subprocess.DEVNULL)
+            for command in (["cargo", "--version", "--verbose"], ["rustc", "--version", "--verbose"],
+                            ["rustc", "--print", "sysroot"])
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def has_path_sensitive_overrides():
+    compiler = ("CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS")
+    rust = (
+        "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
+    )
+    native = (*compiler, *(f"{prefix}_{key}" for prefix in ("HOST", "TARGET") for key in compiler),
+              "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR")
+    prefixes = ("CARGO_TARGET_", *(f"{key}_" for key in compiler))
+    return any(value and (key in rust or key in native or key.startswith(prefixes))
+               for key, value in os.environ.items() if key != "CARGO_TARGET_DIR")
+
+
+root = Path(sys.argv[1]).resolve()
+git_dir = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True)
+origin = Path(git_dir.stdout.strip()).resolve().parent if git_dir.returncode == 0 else root
+relative_manifest = Path("tools/diff-oracle/Cargo.toml")
+local_manifest = root / relative_manifest
+manifest = local_manifest
+build_root = root
+local_reference = (root.parent / "firebase-emulator").resolve()
+canonical_reference = (origin.parent / "firebase-emulator").resolve()
+has_local_reference = (local_reference / "crates").is_dir()
+if root != origin and (canonical_reference / "crates").is_dir():
+    canonical_manifest = origin / relative_manifest
+    same_source = subprocess.run(
+        ["diff", "-rq", "-x", "target", str(local_manifest.parent), str(canonical_manifest.parent)],
+        stdout=subprocess.DEVNULL
+    ).returncode == 0
+    if not has_local_reference:
+        if not same_source:
+            sys.exit("run-diff-test: the local oracle differs from the canonical oracle and needs its own Rust reference checkout")
+        manifest = canonical_manifest
+    if (same_source and (not has_local_reference or local_reference == canonical_reference)
+            and enclosing_manifests(local_manifest) == enclosing_manifests(canonical_manifest)):
+        stable_paths = (
+            all(Path(part).is_absolute() for part in os.environ.get("PATH", "").split(os.pathsep))
+            and all(not os.environ.get(name) or Path(os.environ[name]).is_absolute()
+                    for name in ("CARGO_HOME", "RUSTUP_HOME"))
+        )
+        if (stable_paths and not has_path_sensitive_overrides()
+                and cargo_config_paths(root) == cargo_config_paths(origin)):
+            local_toolchain = toolchain(root)
+            if local_toolchain is not None and local_toolchain == toolchain(origin):
+                manifest = canonical_manifest
+                build_root = origin
+                print(f"[diff-oracle] using canonical Rust oracle: {manifest}", file=sys.stderr)
+
+target = build_root / relative_manifest.parent / "target" / "differential-launcher"
 target.mkdir(parents=True, exist_ok=True)
 # Keep the target separate from other Cargo commands and serialize build/copy in this namespace.
 with (target / "launcher.lock").open("a") as lock:
@@ -43,7 +102,7 @@ with (target / "launcher.lock").open("a") as lock:
     command = ["cargo", "build", "--release", "--manifest-path", str(manifest),
                "--target-dir", str(target), "--message-format=json-render-diagnostics"]
     executable = None
-    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as cargo:
+    with subprocess.Popen(command, cwd=build_root, stdout=subprocess.PIPE, text=True) as cargo:
         for line in cargo.stdout:
             record = json.loads(line)
             if record.get("target", {}).get("name") == "femu-diff-oracle" and record.get("executable"):
@@ -52,6 +111,10 @@ with (target / "launcher.lock").open("a") as lock:
             sys.exit(cargo.returncode)
     if executable is None:
         sys.exit("run-diff-test: Cargo did not report the differential oracle executable")
+    # A subsequent Cargo build must not replace the binary whose digest the oracle checks.
     shutil.copy2(executable, sys.argv[2])
+
+env = os.environ.copy()
+env.setdefault("FEMU_RTDB_RULES_CACHE_DIR", str(build_root / "build" / "rtdb-rules-reference"))
+sys.exit(subprocess.run([sys.argv[2], "diff", str(root / "build" / "femu_cli")], env=env).returncode)
 PYTHON
-"$run_dir/oracle" diff "$root/build/femu_cli"
