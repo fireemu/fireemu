@@ -83,9 +83,10 @@ bool femu_grpc_producer_done(const femu_grpc_producer_t *producer) {
   return producer->emitted && producer->index == producer->count;
 }
 
-bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len) {
+bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len, size_t *capacity) {
   *frame = NULL;
   *len = 0U;
+  if (capacity != NULL) *capacity = 0U;
   if (femu_grpc_producer_done(producer)) return true;
   /* Reserve the gRPC prefix in the output itself; no second batch buffer is needed. */
   femu_arena_t scratch;
@@ -118,7 +119,9 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
     return false;
   }
   femu_grpc_write_frame_header(msg.buf, 0U, (uint32_t)(msg.len - sizeof(prefix)));
+  size_t frame_capacity = msg.cap;
   if (!sbuf_finish_heap(&msg, frame, len)) return false;
+  if (capacity != NULL) *capacity = frame_capacity;
   producer->index = index;
   producer->emitted = true;
   return true;

@@ -17617,7 +17617,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
   while (ok && !femu_grpc_producer_done(producer)) {
     uint8_t *frame;
     size_t len;
-    ok = femu_grpc_producer_next(producer, &frame, &len) && sbuf_put(&wire, frame, len);
+    ok = femu_grpc_producer_next(producer, &frame, &len, NULL) && sbuf_put(&wire, frame, len);
     free(frame);
   }
   femu_grpc_producer_free(producer);

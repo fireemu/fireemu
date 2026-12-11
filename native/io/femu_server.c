@@ -2155,12 +2155,13 @@ static bool encode_json_doc_to_pb(femu_arena_t *arena,
 }
 
 /* The stream owns the frame on success. Stream cleanup returns its entire transport budget. */
-static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len) {
-  if (len > 16U * 1024U * 1024U || !femu_stream_initial_fits(srv->inflight_h2_data_bytes, len, FEMU_SERVER_MAX_H2_DATA_BYTES))
+static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len, size_t capacity) {
+  if (capacity > 16U * 1024U * 1024U || !femu_stream_initial_fits(srv->inflight_h2_data_bytes, capacity, FEMU_SERVER_MAX_H2_DATA_BYTES))
     return false;
   st->resp_wire = frame;
-  st->resp_wire_cap = st->resp_wire_len = st->accounted_resp_bytes = len;
-  srv->inflight_h2_data_bytes += len;
+  st->resp_wire_len = len;
+  st->resp_wire_cap = st->accounted_resp_bytes = capacity;
+  srv->inflight_h2_data_bytes += capacity;
   return true;
 }
 
@@ -2189,11 +2190,11 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
       !femu_grpc_producer_done(st->response_producer)) {
     if (!femu_h2_can_pull(st->peer_window, c->h2_peer_conn_window, c->wlen - c->wpos, wbudget)) return;
     uint8_t *frame = NULL;
-    size_t len = 0U;
-    if (!femu_grpc_producer_next(st->response_producer, &frame, &len)) {
+    size_t len = 0U, capacity = 0U;
+    if (!femu_grpc_producer_next(st->response_producer, &frame, &len, &capacity)) {
       producer_status = FEMU_GRPC_INTERNAL;
       producer_error = "Out of memory";
-    } else if (!h2_stream_adopt_frame(srv, st, frame, len)) {
+    } else if (!h2_stream_adopt_frame(srv, st, frame, len, capacity)) {
       producer_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
       producer_error = "HTTP/2 response buffer limit exceeded";
     }
@@ -2350,7 +2351,7 @@ static void queue_framed_grpc_or_wait_window(femu_server_t *srv,
                                              size_t framed_len) {
   const size_t kMaxStreamRespBytes = 16U * 1024U * 1024U;
   if (st->resp_wire == NULL) {
-    if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len)) {
+    if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len)) {
       free(framed_heap);
       uint32_t sid = st->sid;
       h2_stream_free(srv, st);

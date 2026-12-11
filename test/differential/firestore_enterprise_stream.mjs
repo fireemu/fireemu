@@ -53,6 +53,7 @@ async function drain(query, count) {
   let offset = 0;
   const hashes = [];
   const documents = [];
+  const updated = [];
   while (offset < wire.length) {
     assert(wire.length - offset >= 5);
     assert.equal(wire[offset], 0);
@@ -66,12 +67,22 @@ async function drain(query, count) {
       const found = names.filter(name => msg.includes(Buffer.from(collection + '/' + name)));
       assert.equal(found.length, 1);
       documents.push(found[0]);
+      if (msg.includes(Buffer.from('yyyyyyyyyyyyyyyy'))) updated.push(found[0]);
     }
     offset += length;
   }
   assert.equal(hashes.length, count || 1);
   if (count) assert.deepEqual([...documents].sort(), names);
-  return {documents, hashes};
+  return {documents, hashes, updated};
+}
+
+async function writeDocument(host, name, value) {
+  const response = await fetch('http://' + host + '/v1/' + collection + '/' + name, {
+    method: 'PATCH', headers: {'content-type': 'application/json', authorization: 'Bearer owner'},
+    body: JSON.stringify({fields: {v: {stringValue: value.repeat(payloadBytes)}}}), signal: AbortSignal.timeout(10000)
+  });
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
 }
 
 async function scenario(host, initial, finish) {
@@ -109,8 +120,19 @@ async function scenario(host, initial, finish) {
       assert.equal(primary.request.rstCode, http2.constants.NGHTTP2_CANCEL);
       return {sibling, afterCancel: await drain(openQuery(session, true), 0)};
     }
+    // Retain the original stream across a live write. A new query reads the new value.
+    if (window === 0) await writeDocument(host, 'd27', 'y');
     await new Promise((ok, fail) => session.settings({initialWindowSize: 1024 * 1024}, err => err ? fail(err) : ok()));
-    return {sibling, primary: await drain(primary, names.length)};
+    const captured = await drain(primary, names.length);
+    if (window === 0) {
+      const fresh = await drain(openQuery(session, false), names.length);
+      assert.deepEqual(fresh.documents, captured.documents);
+      assert.equal(fresh.documents.at(-1), 'd27');
+      assert.deepEqual(captured.updated, []);
+      assert.deepEqual(fresh.updated, ['d27']);
+      await writeDocument(host, 'd27', 'x');
+    }
+    return {sibling, primary: captured};
   } finally {
     session.destroy();
   }
@@ -139,14 +161,7 @@ async function run(binary, reference, profile) {
       }
     }
     assert(host);
-    for (const name of names) {
-      const response = await fetch('http://' + host + '/v1/' + collection + '/' + name, {
-        method: 'PATCH', headers: {'content-type': 'application/json', authorization: 'Bearer owner'},
-        body: JSON.stringify({fields: {v: {stringValue: 'x'.repeat(payloadBytes)}}}), signal: AbortSignal.timeout(10000)
-      });
-      assert.equal(response.status, 200);
-      await response.arrayBuffer();
-    }
+    for (const name of names) await writeDocument(host, name, 'x');
     const results = [];
     for (const [p, window, finish] of rows) {
       if (p === profile) results.push(await scenario(host, window, finish));

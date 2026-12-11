@@ -19957,10 +19957,11 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
       CHECK(status == 0U && producer && !femu_grpc_producer_done(producer) && !frame && !len);
       femu_arena_reset_state(&arena);
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"stringValue\":\"changed\"}}}", &body) == 200U);
-      CHECK(femu_grpc_producer_next(producer, &frame, &len));
+      size_t capacity = 0U;
+      CHECK(femu_grpc_producer_next(producer, &frame, &len, &capacity) && capacity >= len);
       CHECK(len == framed_len && memcmp(framed, frame, len) == 0 && femu_grpc_producer_done(producer));
       free(frame);
-      CHECK(femu_grpc_producer_next(producer, &frame, &len) && !frame && !len);
+      CHECK(femu_grpc_producer_next(producer, &frame, &len, &capacity) && !frame && !len && !capacity);
       femu_grpc_producer_free(producer);
     }
     free(framed);
