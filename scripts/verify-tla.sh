@@ -286,5 +286,8 @@ schedule_tlc ArenaAsanBlocks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAsanBlocks keep_at_target LiveIsPrefix
 schedule_tlc ArenaAllocationFailure "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAllocationFailure reset_clears ReportsFailureForLifetime
+# Cached RTDB Rules answers must match the request even after I/O failure or concurrent publication.
+schedule_tlc RtdbRulesReferenceCache "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbRulesReferenceCache ignore_checksum CorrectReference
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

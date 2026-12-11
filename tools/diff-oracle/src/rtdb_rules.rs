@@ -606,7 +606,7 @@ pub fn run_diff_rtdb_rules(c_cli: &str) {
 
     let answers = ask_c(c_cli, &cases);
     assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} rules lines", answers.len(), cases.len());
-    let wants = ask_reference(&cases);
+    let wants = crate::rtdb_rules_cache::reference_answers(&cases, || ask_reference(&cases));
     let (mut loaded, mut refused, mut undecided, mut loose, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut kind = 0;
     let mut texts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();

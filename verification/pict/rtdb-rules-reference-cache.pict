@@ -1,0 +1,4 @@
+Selection: enabled, cold
+Identity: match, executable, input_order, input_framing
+Entry: valid, absent, corrupt
+Save: writable, blocked

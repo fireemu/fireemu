@@ -21,4 +21,24 @@ if [ ! -d "$root/../firebase-emulator/crates" ]; then
   fi
 fi
 
-cargo run --release --manifest-path "$manifest" -- diff "$root/build/femu_cli"
+FEMU_RTDB_RULES_CACHE_DIR=${FEMU_RTDB_RULES_CACHE_DIR-"$root/build/rtdb-rules-reference"}
+export FEMU_RTDB_RULES_CACHE_DIR
+# Run a private copy so a concurrent Cargo build cannot replace the executable whose digest the oracle checks.
+run_dir=$(mktemp -d "$root/build/diff-oracle-run.XXXXXXXX")
+trap 'rm -f "$run_dir/artifacts.jsonl" "$run_dir/oracle"; rmdir "$run_dir"' EXIT
+cargo build --release --manifest-path "$manifest" --message-format=json-render-diagnostics > "$run_dir/artifacts.jsonl"
+exe=$(python3 - "$run_dir/artifacts.jsonl" <<'PYTHON'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as records:
+    for record in map(json.loads, records):
+        if record.get("target", {}).get("name") == "femu-diff-oracle" and record.get("executable"):
+            print(record["executable"])
+            break
+    else:
+        sys.exit("run-diff-test: Cargo did not report the differential oracle executable")
+PYTHON
+)
+cp "$exe" "$run_dir/oracle"
+"$run_dir/oracle" diff "$root/build/femu_cli"

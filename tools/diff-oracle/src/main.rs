@@ -1,6 +1,7 @@
 mod pubsub;
 mod rtdb;
 mod rtdb_rules;
+mod rtdb_rules_cache;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
