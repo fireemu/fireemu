@@ -10,6 +10,7 @@
   X(test_strict_storage3_glob_validate)      \
   X(test_strict_storage3_glob_double_star)   \
   X(test_strict_storage3_glob_constructs)    \
+  X(test_storage_gcs_bucket_get)  \
   X(test_strict_storage3_bucket_versioning)  \
   X(test_strict_storage3_bucket_list_discovery) \
   X(test_strict_storage3_bucket_patch_refusals) \
@@ -2362,14 +2363,66 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_shape(void) {
   CHECK(s3_str_is(&s, "metageneration", "1"));
   s2_close(&s);
 
-  /* The emulator profile keeps the official emulator's answer: the path reads as an object of the bucket `storage`.
-   * (The reference's emulator profile answers a 200 stub here; the C port kept the official emulator's 404.) */
+  /* The canonical bucket GET in emulator mode serves the bucket stub. */
   s3_open_profile(&s, false);
   (void)s3_upload(&s, "a.txt", "x");
-  CHECK(s3_call(&s, "GET", S3_B, "") == 404U);
-  CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b/" S3_BUCKET) && s2_header("etag") == NULL);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  CHECK(s3_str_is(&s, "etag", "====") && s2_header("etag") == NULL);
   CHECK(!s3_has(&s, "satisfiesPZI"));
   s2_close(&s);
+}
+
+static void s3_bucket_get_row(bool strict, bool canonical, const char *name_kind) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  bool object_backed = strcmp(name_kind, "ObjectBacked") == 0;
+  bool missing = strcmp(name_kind, "Missing") == 0;
+  const char *name = object_backed ? "other-bucket" : missing ? "missing-bucket" : S3_BUCKET;
+  if (object_backed) (void)s3_upload_to(&s, name, "seed.txt", "x");
+  char path[128];
+  snprintf(path, sizeof(path), "%s/b/%s", canonical ? "/storage/v1" : "", name);
+  uint16_t status = s3_call(&s, "GET", path, "");
+  if (!strict && !canonical) {
+    char message[128];
+    snprintf(message, sizeof(message), "No such object: b/%s", name);
+    CHECK(status == 404U && s3_str_is(&s, "error.message", message));
+  } else if (missing) {
+    CHECK(status == 404U && s3_str_is(&s, "error.message", "The specified bucket does not exist."));
+  } else {
+    CHECK(status == 200U && s3_str_is(&s, "name", name));
+    CHECK(s3_str_is(&s, "etag", strict ? "CAE=" : "===="));
+    CHECK(s3_has(&s, "satisfiesPZI") == strict);
+    snprintf(path, sizeof(path), "%s/b/%s?fields=name&project=another-project", canonical ? "/storage/v1" : "", name);
+    CHECK(s3_call(&s, "GET", path, "") == 200U && s3_str_is(&s, "name", name));
+    CHECK(!s3_has(&s, "etag"));
+  }
+  if (!strict && canonical && object_backed) {
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/demo-app.firebasestorage.app", "") == 200U);
+    CHECK(s3_str_is(&s, "name", "demo-app.firebasestorage.app"));
+    CHECK(s3_call(&s, "GET", "/b?project=another-project&maxResults=0&pageToken=skip", "") == 200U);
+    CHECK(s3_names_are(&s, "items", S3_BUCKET ",other-bucket") && !s3_has(&s, "nextPageToken"));
+  }
+  if (strict && !canonical && object_backed) {
+    CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 404U);
+    CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b"));
+  }
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_bucket_get(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-bucket-get.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tSpelling\tName\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], spelling[16], name[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, spelling, name) == 3);
+    s3_bucket_get_row(strcmp(profile, "Strict") == 0, strcmp(spelling, "Canonical") == 0, name);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 5U);
+  CHECK(fclose(table) == 0);
 }
 
 /* Ports `strict_bucket_create_accepts_labels_without_a_patch` (storage_obs_v41.rs:947),
@@ -2437,7 +2490,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "GET", "/b/" S3_BUCKET, "") == 404U);
   CHECK(s3_str_is(&s, "error.message", "No such object: b/" S3_BUCKET));
   CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 501U);
-  CHECK(s3_call(&s, "GET", S3_B, "") == 404U && !s3_has(&s, "versioning"));
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U && !s3_has(&s, "versioning"));
   /* Nothing was stored: a strict server on the same store would still see no versioning (the PATCH was refused). */
   (void)s3_upload(&s, "a.txt", "one");
   (void)s3_upload(&s, "a.txt", "two");
