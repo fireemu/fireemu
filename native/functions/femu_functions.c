@@ -2150,6 +2150,63 @@ static bool fn_jcopy_str(const femu_json_val_t *obj, const char *key, char *dst,
   return true;
 }
 
+static bool fn_ignored_scope_known(femu_slice_t scope) {
+  return femu_slice_eq(scope, femu_slice_from_cstr("deferred")) ||
+         femu_slice_eq(scope, femu_slice_from_cstr("planned")) ||
+         femu_slice_eq(scope, femu_slice_from_cstr("notPlanned")) ||
+         femu_slice_eq(scope, femu_slice_from_cstr("unsupported"));
+}
+
+/* Scope is a manifest enum. The inventory retains only its specified fields, with two text defaults. */
+static bool fn_read_ignored(femu_fn_registry_t *reg, const femu_json_val_t *root, femu_arena_t *arena,
+                            char *error, size_t error_cap) {
+  const femu_json_val_t *ignored = fn_jget(root, "ignored");
+  if (ignored == NULL || ignored->kind != FEMU_JSON_ARRAY || ignored->u.array_val.count == 0U) return true;
+  const femu_json_val_t default_region = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr("us-central1")};
+  const femu_json_val_t unknown_trigger = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr("unknown")};
+  const struct {
+    const char *key;
+    const femu_json_val_t *fallback;
+  } fields[] = {{"name", NULL}, {"reason", NULL}, {"region", &default_region}, {"scope", NULL},
+                {"triggerType", &unknown_trigger}};
+  size_t count = ignored->u.array_val.count;
+  femu_json_val_t *entries = femu_arena_calloc(arena, count, sizeof(*entries));
+  if (entries == NULL) goto oom;
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *entry = &ignored->u.array_val.items[i];
+    const femu_json_val_t *scope = fn_jget(entry, "scope");
+    if (scope == NULL || scope->kind != FEMU_JSON_STRING || !fn_ignored_scope_known(scope->u.str_val)) {
+      fn_set_err(error, error_cap, "ignored function entry has missing or unknown scope");
+      return false;
+    }
+    const size_t field_count = sizeof(fields) / sizeof(fields[0]);
+    femu_json_member_t *members = femu_arena_calloc(arena, field_count, sizeof(*members));
+    if (members == NULL) goto oom;
+    for (size_t k = 0U; k < field_count; k++) {
+      const femu_json_val_t *value = fn_jget(entry, fields[k].key);
+      if (value == NULL || value->kind != FEMU_JSON_STRING) value = fields[k].fallback;
+      if (value == NULL) {
+        fn_set_err(error, error_cap, "ignored function entry lacks %s", fields[k].key);
+        return false;
+      }
+      members[k] = (femu_json_member_t){.key = femu_slice_from_cstr(fields[k].key), .value = value};
+    }
+    entries[i] = (femu_json_val_t){.kind = FEMU_JSON_OBJECT, .u.object_val = {members, field_count}};
+  }
+  const femu_json_val_t projected = {.kind = FEMU_JSON_ARRAY, .u.array_val = {entries, count}};
+  femu_slice_t json;
+  if (femu_json_write(&projected, arena, &json) != FEMU_JSON_OK) goto oom;
+  reg->ignored_json = malloc(json.len + 1U);
+  if (reg->ignored_json == NULL) goto oom;
+  memcpy(reg->ignored_json, json.ptr, json.len);
+  reg->ignored_json[json.len] = '\0';
+  return true;
+
+oom:
+  fn_set_err(error, error_cap, "out of memory retaining ignored functions");
+  return false;
+}
+
 static double fn_task_number(const femu_json_val_t *section, const char *key, double fallback) {
   const femu_json_val_t *value = fn_jget(section, key);
   if (value != NULL && value->kind == FEMU_JSON_INT64) return (double)value->u.int64_val;
@@ -2431,6 +2488,7 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
     reg->count++;
   }
 
+  if (!fn_read_ignored(reg, &root, &arena, err_buf, err_cap)) goto fail;
   femu_arena_destroy(&arena);
   return true;
 

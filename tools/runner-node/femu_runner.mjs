@@ -766,7 +766,7 @@ function describeV1Event(base, type, resource, schedule, retry) {
       },
     };
   }
-  return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `unrecognised v1 event ${type}` } };
+  return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `v1 event type ${type} is not recognised` } };
 }
 
 // The App Check options a callable declared, as observed by `instrumentCallables` while the user's code loaded.
@@ -831,7 +831,7 @@ function describeFunction(name, entryPoint, fn) {
     if (ep.taskQueueTrigger) {
       if (ep.platform !== "gcfv1" && ep.platform !== "gcfv2") {
         observeAsyncTaskOption(ep.taskQueueTrigger);
-        return { ...base, ignored: { triggerType: "unknown", scope: "unsupported",
+        return { ...base, region: "us-central1", ignored: { triggerType: "unknown", scope: "unsupported",
           reason: "endpoint platform is not recognised" } };
       }
       return describeTaskQueue(base, ep.taskQueueTrigger);
@@ -2179,7 +2179,7 @@ async function main() {
     }
     if (desc.omitted) continue;
     if (desc.ignored) {
-      ignored.push({ name: desc.name, ...desc.ignored });
+      ignored.push({ name: desc.name, region: desc.region || "us-central1", ...desc.ignored });
       continue;
     }
     specs.push(desc);
