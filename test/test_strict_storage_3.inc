@@ -32,6 +32,7 @@
   X(test_strict_storage3_listing_model)         \
   X(test_strict_storage3_bucket_shape)          \
   X(test_strict_storage3_bucket_lifecycle)      \
+  X(test_strict_storage3_copy_content_type) \
   X(test_strict_storage3_copy_parse_error)      \
   X(test_strict_storage3_bucket_names)          \
   X(test_strict_storage3_cors_rules)            \
@@ -2196,6 +2197,86 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
 
 /* Ports `strict_copy_to_with_an_empty_text_body_is_a_parse_error` (storage_obs_v41.rs:567) and
  * `the_emulator_profile_still_copies_with_an_empty_body` (694). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_copy_content_type(void) {
+  FILE *table = fopen("verification/pict/storage-copy-content-type.tsv", "r");
+  CHECK(table != NULL);
+  char row[80];
+  CHECK(fgets(row, sizeof(row), table) != NULL && strcmp(row, "Profile\tMethod\tOverride\n") == 0);
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[16], method[16], override[16];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, method, override) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool rewrite = strcmp(method, "Rewrite") == 0;
+    CHECK(strict || strcmp(profile, "Emulator") == 0);
+    CHECK(rewrite || strcmp(method, "Copy") == 0);
+    s2_env_t s;
+    s3_open_profile(&s, strict);
+    CHECK(s3_upload(&s, "source", "data") != 0U);
+    char content[1025], body[1100], target[256];
+    const char *expected = "application/json";
+    const char *request = body;
+    size_t length = 0U;
+    bool accepted = true;
+    if (strcmp(override, "Omit") == 0) request = "{}";
+    else if (strcmp(override, "Empty") == 0) expected = "";
+    else if (strcmp(override, "Short") == 0) expected = "image/png";
+    else if (strcmp(override, "Max255") == 0) length = 255U;
+    else if (strcmp(override, "Len256") == 0) length = 256U;
+    else if (strcmp(override, "Long") == 0) length = sizeof(content) - 1U;
+    else if (strcmp(override, "Null") == 0) {
+      request = "{\"contentType\":null}";
+      expected = "application/octet-stream";
+    } else if (strcmp(override, "Number") == 0) {
+      request = "{\"contentType\":32}";
+      expected = "application/octet-stream";
+    } else {
+      CHECK(strcmp(override, "Control") == 0);
+      request = "{\"contentType\":\"text/plain\\ninvalid\"}";
+      accepted = false;
+    }
+    if (length > 0U) {
+      memset(content, 'x', length);
+      content[length] = '\0';
+      expected = content;
+    }
+    if (request == body) snprintf(body, sizeof(body), "{\"contentType\":\"%s\"}", expected);
+    snprintf(target, sizeof(target), S3_B "/o/source/%s/b/" S3_BUCKET "/o/copy", rewrite ? "rewriteTo" : "copyTo");
+    CHECK(s3_call(&s, "POST", target, request) == (accepted ? 200U : 400U));
+    if (accepted) {
+      CHECK(s3_str_is(&s, rewrite ? "resource.contentType" : "contentType", expected));
+      CHECK(s3_object(&s, "GET", "copy", "", "") == 200U);
+      CHECK(s3_str_is(&s, "contentType", expected));
+      CHECK(s3_media_is(&s, "copy", "", "data"));
+    } else {
+      CHECK(s3_object(&s, "GET", "copy", "", "") == 404U);
+    }
+    CHECK(s3_object(&s, "GET", "source", "", "") == 200U);
+    CHECK(s3_str_is(&s, "contentType", "application/json"));
+    s2_close(&s);
+  }
+  CHECK(!ferror(table));
+  fclose(table);
+
+  s2_env_t s;
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t old = s3_upload(&s, "source", "version-one");
+  CHECK(s3_object(&s, "PATCH", "source", "", "{\"contentType\":\"\"}") == 200U);
+  CHECK(s3_upload(&s, "source", "version-two") != old);
+  char target[256], query[64];
+  snprintf(target, sizeof(target), S3_B "/o/source/rewriteTo/b/" S3_BUCKET "/o/archived?sourceGeneration=%" PRIu64, old);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  CHECK(s3_str_is(&s, "resource.contentType", ""));
+  CHECK(s3_object(&s, "GET", "archived", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", ""));
+  CHECK(s3_media_is(&s, "archived", "", "version-one"));
+  CHECK(s3_object(&s, "GET", "source", s3_gq(query, sizeof(query), old), "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", ""));
+  CHECK(s3_object(&s, "GET", "source", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", "application/json"));
+  s2_close(&s);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_storage3_copy_parse_error(void) {
   static const char *const k_refused[] = {"text/plain;charset=UTF-8", "TEXT/PLAIN", "text/plain; charset=utf-8",
                                           " Text/Plain ;Charset=UTF-8", "text/plain; charset =utf-8",

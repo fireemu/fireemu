@@ -157,6 +157,10 @@ GCS object PATCH retains explicit empty content types and cache controls, stores
 
 `StorageGcsObjectMetadata` checks a bounded initial patch, omission-only patch, and null reset, with a read after each write and metageneration checked throughout. Its negative controls drop empty content type, drop empty cache control, or clear the map for an unsupported metadata value. The PICT matrix exercises both profiles, 255-, 256-, and 257-byte content types, structured metadata values, and the full PATCH/GET path. The HTTP differential compares the resulting field presence and values against Rust. The TLA+ model abstracts the store and JSON codec. The runtime tests exercise their composition.
 
+## GCS copy and rewrite content type
+
+`StorageCopyContentType` models the destination write and read for an omitted, empty, long, non-string, or control-character content type. It checks that a refusal leaves the destination unchanged and a read preserves the stored value. Its negative controls drop an explicit empty value, reject a long override, or overwrite the copy source. The model abstracts the JSON parser and the version store. The PICT-driven runtime checks cover both profiles and copy verbs, and a strict-profile test reads from a retained source generation with the persisted empty-content marker.
+
 ## Reproducing Locally
 
 ```sh

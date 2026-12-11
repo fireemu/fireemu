@@ -1,0 +1,7 @@
+Profile	Method	Override
+Emulator	Copy	Omit
+Emulator	Copy	Empty
+Emulator	Rewrite	Long
+Strict	Copy	Len256
+Strict	Rewrite	Empty
+Strict	Rewrite	Control
