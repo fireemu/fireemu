@@ -25,6 +25,7 @@
   X(test_strict_auth_tenants_selection_matrix)  \
   X(test_strict_auth_tenants_document_edges)    \
   X(test_strict_auth_tenants_list_edges)        \
+  X(test_strict_auth_tenants_list_duplicates)   \
   X(test_strict_auth_tenants_route_edges)       \
   X(test_strict_auth_tenants_store_edges)
 
@@ -900,6 +901,40 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_edges(void) {
   snprintf(query, sizeof(query), "pageSize=000000000000000000001&pageToken=%s", token);
   CHECK(sat_list(&e, query, &token) == 1 && sac_has(&e, "tenants/atb-tok-") && token == NULL);
   sac_close(&e);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_duplicates(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sac_env_t e;
+    sat_open(&e, strict ? SAC_EXACT : SAC_EMULATOR);
+    (void)sat_create(&e, "{\"displayName\":\"Aaa-tenant\"}");
+    (void)sat_create(&e, "{\"displayName\":\"Bbb-tenant\"}");
+    (void)sat_create(&e, "{\"displayName\":\"Ccc-tenant\"}");
+    const char *first = NULL;
+    CHECK(sat_list(&e, "pageSize=1&pageSize=2", &first) == 2 && first != NULL);
+    CHECK(sac_has(&e, "tenants/Aaa-tenant-") && sac_has(&e, "tenants/Bbb-tenant-"));
+    CHECK(sat_list(&e, "pageSize=1&%70ageSize=2&pageSize", NULL) == 3);
+    CHECK(sat_list(&e, "pageSize=1&pageSize=bogus", NULL) == 3);
+    CHECK(sat_list(&e, "pageSize=1&pageSiz%", NULL) == 1);
+
+    const char *second = NULL;
+    CHECK(sat_list(&e, "pageSize=1", &second) == 1 && second != NULL);
+    char query[448];
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&%%70ageToken=%s", second, first);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageToken=", first);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Aaa-tenant-"));
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageToken=zzzz", second);
+    CHECK(sat_list(&e, query, NULL) == 0);
+
+#define SAT_DUP_FILL "&x=1&x=1&x=1&x=1&x=1&x=1&x=1&x=1"
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s"
+             SAT_DUP_FILL SAT_DUP_FILL SAT_DUP_FILL SAT_DUP_FILL
+             "&pageToken&pageSize=2", first);
+#undef SAT_DUP_FILL
+    CHECK(sat_list(&e, query, NULL) == 2 && sac_has(&e, "tenants/Aaa-tenant-") && sac_has(&e, "tenants/Bbb-tenant-"));
+    sac_close(&e);
+  }
 }
 
 /* The route forms that carry a tenant (identity_toolkit.rs `select_store`): the legacy relying party, the host-less

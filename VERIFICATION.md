@@ -246,3 +246,5 @@ RunQuery exposes cursor arity and negative offset or limit refusals as HTTP 400 
 ## Identity Platform tenant listing limits
 
 Both profiles interpret the tenant listing page size as a signed decimal integer. Positive values are capped at 1000, and missing, malformed or nonpositive values use 20. The adapter reuses the existing signed decimal parser. CBMC checks the production parser and page-size policy on symbolic inputs up to five bytes and explicit signed overflow and leading-zero boundaries. The pairwise and Rust loopback checks include the initial and continuation pages.
+
+The tenant listing reads its final occurrence of each decoded page parameter, including an occurrence after the common parameter array is full. The complete bounded query is scanned without allocations for key matching, and only the chosen values are passed to the existing percent decoder. CBMC checks the encoded-key matcher across symbolic hex bytes and representative independent last-value selections. Both profiles are checked against Rust with a pairwise table that includes empty values, continued pages, and occurrences after 32 unrelated parameters.
