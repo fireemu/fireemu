@@ -26773,10 +26773,15 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
 
   /* Observations: control token on every method; the body names the stable failure reasons, never a token. */
   static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  static const char k_obs_guard[] =
+      "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : App Check observations carry privileged failure "
+      "reasons and need Authorization: Bearer <control token> on every method\"}}";
   CHECK(ace_call(&srv, cport, "POST", k_obs, NULL, NULL, "{}", resp, sizeof(resp)) == 403U);
+  CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, k_obs_guard) == 0);
   CHECK(ace_call(&srv, cport, "POST", k_obs, control, NULL, "{}", resp, sizeof(resp)) == 405U);
   CHECK(strstr(resp, "METHOD_NOT_ALLOWED : this route is read-only") != NULL);
   CHECK(ace_call(&srv, cport, "GET", k_obs, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, k_obs_guard) == 0);
   CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
   CHECK(strstr(resp, "\"firestore\"") != NULL && strstr(resp, "\"storage\"") != NULL && strstr(resp, "\"auth\"") != NULL);
   CHECK(strstr(resp, token) == NULL);
@@ -26790,6 +26795,11 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   ace_exchange(&srv, token, sizeof(token));
   snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
   CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 200U);
+
+  /* Three observations and their counters leave room for the compact error response, but not the complete observation JSON. */
+  srv.scratch_arena.max_total_bytes = 2048U;
+  CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 500U);
+  CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}") == 0);
 
   femu_server_destroy(&srv);
 }

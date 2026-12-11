@@ -924,7 +924,7 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
     status = 403U;
     reason = "Forbidden";
     body = femu_slice_from_cstr(
-        "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : App "
+        "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : App "
         "Check observations carry privileged failure reasons and need Authorization: Bearer <control token> on every method\"}}");
   } else {
     femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
@@ -949,7 +949,7 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
                                                 &srv->scratch_arena, &body)) {
       status = 500U;
       reason = "Internal Server Error";
-      body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}");
+      body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}");
     } else {
       status = 200U;
       reason = "OK";
