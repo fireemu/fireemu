@@ -1100,9 +1100,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         if (jw && jw->kind == FEMU_JSON_BOOL) wait_for_fn = jw->u.bool_val;
       }
     }
-    /* The services go first: theirs is the only step that can fail (out of memory while Auth stages the store that
-     * replaces the project's), and it fails before it changes anything. Nothing of the server's own is touched until
-     * it has succeeded, so a reset is whole or did not happen; the steps after it only release and cannot fail. */
+    /* Prepare fallible store replacements and App Check epochs before resetting any live state. The server
+     * publishes its drafted Firestore tree only after the services commit their prepared state. */
     /* The named sessions keep their documents (`Scope::AllExcept`): staged before anything changes. */
     femu_cow_btree_t fs_next;
     femu_btree_init(&fs_next);
