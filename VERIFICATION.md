@@ -285,3 +285,5 @@ A tenant page token's inner hex accepts uppercase and lowercase digits through t
 The bounded MFA display-order CBMC harness calls the production sort for zero through five factors, checking permutation, chronology, TOTP-first ties, and stability within a kind for three symbolic timestamp values and all validity/kind combinations. It abstracts the RFC3339 parser and does not prove the entire Auth response renderer. The ordinary enrollment limit is five factors; if an existing stored record has more than five, the renderer retains its stored order.
 
 The `MfaImportLimit` TLA+ model checks a staged three-row batch, atomic refusal of a replacement, continuation after a rejected row, publication after all rows, and rollback on an abstract allocation-failure stop. The partial-publication variant violates the replacement invariant. The model abstracts row parsing, the concrete tree, and allocator behavior.
+
+The `proof_auth_batchget_empty_number` CBMC harness calls the production page-size parser with an empty slice and verifies rejection and preservation of the output value. It does not model query decoding or the surrounding HTTP handler.

@@ -586,6 +586,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=%2B1")) && sac_has(&e, "\"nextPageToken\":\"g1\""));
     CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=+1"), "INVALID_ARGUMENT : maxResults must be a number"));
+    CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults="), "INVALID_ARGUMENT : maxResults must be a number"));
+    body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", "{\"maxResults\":\"\"}");
+    if (strict) CHECK(sa2_refused_with(&e, body_st, "INVALID_ARGUMENT : maxResults must be a number"));
+    else CHECK(sa5_ok(&e, body_st));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=1001")));
     CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "nextPageToken"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2")));
