@@ -22,12 +22,16 @@ PRIORITY_KEYS = {
     "firestore.deletedDatabaseIdCooldownSeconds", "firestore.missingIndexes", "auth.idTokenSigning",
     "auth.improvedEmailPrivacy", "storage.undeclaredBuckets", "functions.clock.tasks", "functions.clock.date",
     "functions.maxGlobalConcurrency", "functions.taskNameReuse", "database.defaultAccess",
-    "pubsub.pushMinimumRedeliveryIntervalMillis", "pubsub.restNegativeCache",
+    "pubsub.pushMinimumRedeliveryIntervalMillis",
     "auth.apiKeys", "auth.allowUnsignedCustomTokens",
     "auth.allowUnsignedIdTokens", "pubsub.authentication.localBearerToken",
-    "pubsub.deadLetterAuthorization", "functions.taskRetryDefaults",
-    "functions.taskRetryBackoff", "functions.isolation",
-    "functions.authBlockingToken", "storage.maxStoredBytes",
+    "pubsub.deadLetterAuthorization",
+    "storage.maxStoredBytes",
+}
+
+RUNTIME_GAPS = {
+    "functions.taskRetryDefaults", "functions.taskRetryBackoff", "functions.isolation",
+    "functions.authBlockingToken", "pubsub.restNegativeCache",
 }
 
 
@@ -127,7 +131,7 @@ with tempfile.TemporaryDirectory() as directory:
         reference = run(args.reference.resolve(), config, row["Only"])
         native = run(args.native.resolve(), config, row["Only"])
         assert APP_KEYS | PRIORITY_KEYS <= reference.keys() and APP_KEYS | PRIORITY_KEYS <= native.keys(), row
-        assert native.keys() <= reference.keys(), row
+        assert native.keys() <= reference.keys() and not RUNTIME_GAPS & native.keys(), row
         omissions.update(reference.keys() - native.keys())
         for key in native:
             if native[key] == reference[key]:
@@ -140,6 +144,24 @@ with tempfile.TemporaryDirectory() as directory:
     config.write_text(json.dumps({"schemaVersion": 1, "appCheck": {"tokenTtlSeconds": 1799, "apps": [APP]}}))
     for binary in (args.reference, args.native):
         validate_refusal(binary.resolve(), config)
+    for exact in (False, True):
+        functions = {
+            "taskRetryDefaults": "emulated" if exact else "production",
+            "taskRetryBackoff": "declared" if exact else "production",
+            "isolation": "codebase" if exact else "function",
+            "authBlockingToken": "emulated" if exact else "production",
+        }
+        pubsub = {"restNegativeCache": "off" if exact else "production"}
+        config.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "productionExact": exact,
+                                      "functions": functions, "pubsub": pubsub}))
+        reference = run(args.reference.resolve(), config, "all")
+        native = run(args.native.resolve(), config, "all")
+        for prefix, options in (("functions", functions), ("pubsub", pubsub)):
+            for name, value in options.items():
+                key = f"{prefix}.{name}"
+                assert reference[key]["value"] == value and reference[key]["source"] == "explicit", (exact, reference[key])
+        assert not RUNTIME_GAPS & native.keys(), (exact, RUNTIME_GAPS & native.keys())
+    print("Runtime gaps: explicit Rust configuration verified and excluded from C metadata")
     toml = pathlib.Path(directory) / "fireemu.toml"
     toml.write_text(
         'schemaVersion = 1\nprofile = "strict"\n'
