@@ -157,13 +157,18 @@ typedef struct {
 femu_appcheck_summary_t femu_appcheck_summary(const femu_appcheck_t *ac);
 bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_appcheck_app_summary_t *out);
 
-/* Reset and restore: every project gets a fresh epoch, so every token issued before the transition fails
+/* Restore: every project gets a fresh epoch, so every token issued before the transition fails
  * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
 
-/* Rotate epochs and drop observations only for projects included in a session reset. */
+/* Prepare every replacement epoch before publishing any reset state. The selected registry is stable on
+ * the event loop until commit, which consumes the prepared epochs and clears only the selected rings. */
 typedef bool (*femu_appcheck_project_filter_t)(const void *ctx, femu_slice_t project);
-void femu_appcheck_rotate_epochs_where(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes, const void *ctx);
+typedef struct femu_appcheck_pending_epoch femu_appcheck_pending_epoch_t;
+bool femu_appcheck_prepare_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
+                                        const void *ctx, femu_appcheck_pending_epoch_t **out);
+void femu_appcheck_commit_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
+                                       const void *ctx, femu_appcheck_pending_epoch_t *epochs);
 
 /* Snapshots (reference `snapshots.rs` `AppCheck`, registry `capture_dynamic_debug_tokens` and
  * `restore_dynamic_debug_tokens`): the dynamic debug-token registrations are session state, captured with a snapshot
