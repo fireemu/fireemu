@@ -20160,6 +20160,48 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
   CHECK(fclose(matrix) == 0 && rows == 12U);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 524288U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+  const char *const name = "projects/p1/databases/(default)/documents/batch/";
+  const struct { const char *fields; const char *message; } cases[] = {
+    {NULL, "empty write operation"},
+    {"\"\":{\"integerValue\":1}", "The property.name is the empty string."},
+    {"\"__abc__\":{\"integerValue\":1}", "field name __abc__ is reserved"},
+    {"\"x\":{\"arrayValue\":{\"values\":\"wrong\"}}", "Invalid value at 'writes[1].update.fields[0].value.array_value.values' (type.googleapis.com/google.firestore.v1.Value), \"wrong\""},
+    {"\"x\":{\"oddKey\":true}", "Invalid JSON payload received. Unknown name \"oddKey\" at 'writes[1].update.fields[0].value': Cannot find field."},
+    {"\"x\":{\"timestampValue\":\"yesterday\"}", "Invalid value at 'writes[1].update.fields[0].value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset."},
+    {"\"z\":{\"integerValue\":1},\"a\":{\"integerValue\":\"no\"}", "Invalid value at 'writes[1].update.fields[1].value.integer_value' (TYPE_INT64), \"no\""},
+    {"\"z\":{\"integerValue\":\"bad-z\"},\"a\":{\"integerValue\":\"bad-a\"}", "Invalid value at 'writes[1].update.fields[0].value.integer_value' (TYPE_INT64), \"bad-z\""},
+    {"\"\\u007a\":{\"integerValue\":1},\"a\":{\"integerValue\":\"no\"},\"z\":{\"integerValue\":2}", "Invalid value at 'writes[1].update.fields[1].value.integer_value' (TYPE_INT64), \"no\""},
+    {"\"__abc__\":{\"integerValue\":\"no\"}", "Invalid value at 'writes[1].update.fields[0].value.integer_value' (TYPE_INT64), \"no\""},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    char middle[512] = "{\"currentDocument\":{\"exists\":false}}";
+    if (cases[i].fields) CHECK(snprintf(middle, sizeof(middle), "{\"update\":{\"name\":\"%smid\",\"fields\":{%s}}}", name, cases[i].fields) > 0);
+    char request[1024];
+    CHECK(snprintf(request, sizeof(request), "{\"writes\":[{\"update\":{\"name\":\"%sfirst\"}},%s,{\"update\":{\"name\":\"%slast\"}}]}", name, middle, name) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", request, &body) == 400U);
+    femu_json_val_t reply;
+    CHECK(femu_json_parse(body, &arena, &reply) == FEMU_JSON_OK);
+    const femu_json_val_t *error = femu_json_object_get(&reply, femu_slice_from_cstr("error"));
+    const femu_json_val_t *message = femu_json_object_get(error, femu_slice_from_cstr("message"));
+    CHECK(message && message->kind == FEMU_JSON_STRING && fsc_is(message->u.str_val, cases[i].message));
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/first", "", "owner", NULL, &body) == 404U);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/mid", "", "owner", NULL, &body) == 404U);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/last", "", "owner", NULL, &body) == 404U);
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
@@ -28217,6 +28259,7 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   X(test_fs_enterprise_pipeline_width) \
   X(test_fs_enterprise_pipeline_batch) \
   X(test_fs_enterprise_pipeline_batch_geopoint) \
+  X(test_fs_batch_write_admission) \
   X(test_fs_map_key_admission) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \

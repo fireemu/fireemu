@@ -8,6 +8,7 @@
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
 #include "femu_fs_create_collection_path.h"
+#include "femu_fs_batch_write.h"
 #include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
@@ -9279,17 +9280,18 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
   return false;
 }
 
-/* A failed precondition's answer. Under the strict profile a create of a document that exists and an update of one
- * that does not name the document (reference adapter-grpc `encode.rs` `status_from_error`: "Document already
- * exists: {name}", "No document to update: {name}"). */
+/* A failed exists precondition names its target under strict and in REST BatchWrite row statuses. */
+static const char *fs_precond_message(femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena) {
+  if (err == FEMU_SVC_ERR_ALREADY_EXISTS)
+    return fs_fmt(arena, "Document already exists: %.*s", (int)doc_name.len, (const char *)doc_name.ptr);
+  if (err == FEMU_SVC_ERR_NOT_FOUND)
+    return fs_fmt(arena, "No document to update: %.*s", (int)doc_name.len, (const char *)doc_name.ptr);
+  return NULL;
+}
+
 static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena) {
-  if (err == FEMU_SVC_ERR_ALREADY_EXISTS) {
-    return fs_fail(svc, err, fs_fmt(arena, "Document already exists: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
-  }
-  if (err == FEMU_SVC_ERR_NOT_FOUND) {
-    return fs_fail(svc, err, fs_fmt(arena, "No document to update: %.*s", (int)doc_name.len, (const char *)doc_name.ptr));
-  }
-  return err;
+  const char *msg = fs_precond_message(err, doc_name, arena);
+  return msg ? fs_fail(svc, err, msg) : err;
 }
 
 /* `route` is the RPC the writes came through: production prices deletes per route and sums a commit's documents
@@ -11564,6 +11566,10 @@ static void fs_batch_write_apply(femu_services_t *svc,
     }
     const char *msg = "";
     uint32_t code = svc_err_to_grpc_code(svc, werr, &msg);
+    if (!as_pb && svc->profile.kind == FEMU_PROFILE_EMULATOR && ops[i].precond.has_exists) {
+      const char *detail = fs_precond_message(werr, ops[i].doc_name, arena);
+      if (detail) msg = detail;
+    }
     if (as_pb) {
       size_t msg_len = strlen(msg);
       svc_buf_t st;
@@ -11588,6 +11594,78 @@ static void fs_batch_write_apply(femu_services_t *svc,
       (void)sbuf_put_byte(statuses, '}');
     }
   }
+}
+
+/* Only invoked for a malformed REST batch. A conversion error in any row precedes backend validation
+ * of document keys and empty operations. Only the outer update.fields map uses source order. */
+static const char *fs_batch_value_problem(const femu_json_val_t *value, size_t row, size_t field, femu_arena_t *arena) {
+  static const char *const keys[] = {"nullValue", "booleanValue", "integerValue", "doubleValue", "timestampValue",
+                                     "stringValue", "bytesValue", "referenceValue", "geoPointValue", "arrayValue", "mapValue"};
+  if (value->kind == FEMU_JSON_OBJECT && value->u.object_val.count == 1U) {
+    const femu_json_member_t *member = value->u.object_val.members;
+    const femu_json_val_t *payload = member->value;
+    if (!fs_json_keys_within(value, keys, sizeof(keys) / sizeof(keys[0]))) {
+      femu_json_val_t key = {.kind = FEMU_JSON_STRING, .u.str_val = member->key};
+      femu_slice_t quoted;
+      if (femu_json_write(&key, arena, &quoted) != FEMU_JSON_OK) return NULL;
+      return fs_fmt(arena, "Invalid JSON payload received. Unknown name %.*s at 'writes[%zu].update.fields[%zu].value': Cannot find field.",
+                    (int)quoted.len, (const char *)quoted.ptr, row, field);
+    }
+    if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue")) && payload->kind == FEMU_JSON_STRING &&
+        femu_fs_batch_zone_missing(payload->u.str_val.ptr, payload->u.str_val.len)) {
+      return fs_fmt(arena, "Invalid value at 'writes[%zu].update.fields[%zu].value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.",
+                    row, field);
+    }
+    if (femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")) && payload->kind == FEMU_JSON_OBJECT &&
+        payload->u.object_val.count == 1U) {
+      const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr("values"));
+      if (items && items->kind == FEMU_JSON_STRING) {
+        femu_slice_t quoted;
+        if (femu_json_write(items, arena, &quoted) != FEMU_JSON_OK) return NULL;
+        return fs_fmt(arena, "Invalid value at 'writes[%zu].update.fields[%zu].value.array_value.values' (type.googleapis.com/google.firestore.v1.Value), %.*s",
+                      row, field, (int)quoted.len, (const char *)quoted.ptr);
+      }
+    }
+  }
+  const fs_json_value_path_t write = {.prefix = "writes", .index = row, .suffix = ""};
+  const fs_json_value_path_t path = {.parent = &write, .prefix = ".update.fields", .index = field, .suffix = ".value"};
+  return fs_json_value_problem(value, &path, arena);
+}
+
+static const char *fs_batch_write_problem(const femu_json_val_t *writes, size_t refused, femu_arena_t *arena) {
+  static const char *const metadata[] = {"updateMask", "updateTransforms", "currentDocument"};
+  const char *decode = NULL;
+  for (size_t i = 0U; i < writes->u.array_val.count; ++i) {
+    const femu_json_val_t *write = &writes->u.array_val.items[i];
+    if (write->kind != FEMU_JSON_OBJECT) continue;
+    if (i == refused && fs_json_keys_within(write, metadata, sizeof(metadata) / sizeof(metadata[0]))) {
+      decode = "empty write operation";
+    }
+    const femu_json_val_t *update = femu_json_object_get(write, femu_slice_from_cstr("update"));
+    const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
+    if (!fields || fields->kind != FEMU_JSON_OBJECT) continue;
+    const size_t n = fields->u.object_val.count;
+    const femu_json_member_t *members = fields->u.object_val.members;
+    if (n > 1U) {
+      femu_json_member_t *ordered = femu_arena_calloc(arena, n, sizeof(*ordered));
+      if (!ordered) return NULL;
+      memcpy(ordered, members, n * sizeof(*ordered));
+      qsort(ordered, n, sizeof(*ordered), femu_json_parsed_member_source_cmp);
+      members = ordered;
+    }
+    for (size_t j = 0U; j < n; ++j) {
+      const char *problem = fs_batch_value_problem(members[j].value, i, j, arena);
+      if (problem || arena->allocation_failed) return problem;
+      if (i == refused && !decode) {
+        femu_slice_t key = members[j].key;
+        femu_path_err_t err = femu_firestore_validate_field_name(key, false);
+        if (err == FEMU_PATH_ERR_EMPTY_ID) decode = "The property.name is the empty string.";
+        if (err == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED)
+          decode = fs_fmt(arena, "field name %.*s is reserved", (int)key.len, (const char *)key.ptr);
+      }
+    }
+  }
+  return decode;
 }
 
 /* REST `:batchWrite`: every write is its own commit and reports its own status. A request that
@@ -11626,7 +11704,8 @@ static bool rest_batch_write(femu_services_t *svc,
     bool op_oom = false;
     if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
       if (!op_oom) {
-        const char *problem = fs_writes_value_problem(jwrites, arena);
+        const char *problem = fs_batch_write_problem(jwrites, i, arena);
+        if (arena->allocation_failed) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
         if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
       }
       FS_LIST_FAIL(op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);

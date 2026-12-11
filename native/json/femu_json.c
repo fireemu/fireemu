@@ -510,17 +510,25 @@ typedef struct json_arr_node {
 } json_arr_node_t;
 
 typedef struct json_obj_node {
+  femu_json_val_t val; /* Initial member, so a parsed member value can be converted back to its node. */
   struct json_obj_node *next;
   femu_slice_t key;
-  femu_json_val_t val;
   size_t seq_order;
 } json_obj_node_t;
 
 typedef struct {
   femu_slice_t key;
-  const femu_json_val_t *val;
+  json_obj_node_t *node;
   size_t seq_order;
 } obj_sort_item_t;
+
+int femu_json_parsed_member_source_cmp(const void *lhs, const void *rhs) {
+  const femu_json_member_t *a = lhs;
+  const femu_json_member_t *b = rhs;
+  const json_obj_node_t *left = (const json_obj_node_t *)a->value;
+  const json_obj_node_t *right = (const json_obj_node_t *)b->value;
+  return (left->seq_order > right->seq_order) - (left->seq_order < right->seq_order);
+}
 
 static int cmp_obj_sort_items(const void *pa, const void *pb) {
   const obj_sort_item_t *a = (const obj_sort_item_t *)pa;
@@ -720,7 +728,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
       size_t idx = 0U;
       for (json_obj_node_t *n = head; n != NULL; n = n->next) {
         sorted[idx].key = n->key;
-        sorted[idx].val = &n->val;
+        sorted[idx].node = n;
         sorted[idx].seq_order = n->seq_order;
         idx += 1U;
       }
@@ -742,6 +750,8 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
       size_t unique_count = 0U;
       for (size_t i = 0U; i < raw_count; i++) {
         if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
+          /* Keep the first position of a repeated key and the last value. */
+          sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
           continue;
         }
         sorted[unique_count++] = sorted[i];
@@ -754,7 +764,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
       }
       for (size_t i = 0U; i < unique_count; i++) {
         members[i].key = sorted[i].key;
-        members[i].value = sorted[i].val;
+        members[i].value = &sorted[i].node->val;
       }
       out_val->kind = FEMU_JSON_OBJECT;
       out_val->u.object_val.members = members;
