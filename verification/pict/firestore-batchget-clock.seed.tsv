@@ -1,0 +1,7 @@
+Profile	State	Selector	Clock
+strict	missing	latest	fixed
+emulator	missing	latest	fixed
+strict	found	latest	fixed
+emulator	empty	latest	fixed
+strict	missing	readTime	fixed
+strict	missing	latest	advance

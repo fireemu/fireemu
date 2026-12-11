@@ -14014,7 +14014,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }

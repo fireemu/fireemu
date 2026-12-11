@@ -28032,6 +28032,37 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_arena_asan.inc"
 #include "test_fs_webchannel.inc"
 
+/* A latest BatchGet returns a read time without reserving the next commit timestamp. */
+static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(1769932800LL, 0U);
+  femu_http1_req_t req = {0};
+  req.method = femu_slice_from_cstr("POST");
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:batchGet");
+  req.body = femu_slice_from_cstr("{\"documents\":[\"projects/p1/databases/(default)/documents/items/one\"]}");
+  uint16_t status = 0U;
+  const char *reason = NULL, *type = NULL;
+  femu_http_header_t headers[4];
+  size_t count = 0U;
+  femu_slice_t body;
+  CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                     &status, &reason, &type, headers, &count, &body));
+  CHECK(status == 200U && strstr((const char *)body.ptr, "\"readTime\":\"2026-02-01T08:00:00Z\"") != NULL);
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:commit");
+  req.body = femu_slice_from_cstr("{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/one\",\"fields\":{\"v\":{\"integerValue\":\"1\"}}}}]}");
+  CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                     &status, &reason, &type, headers, &count, &body));
+  CHECK(status == 200U && strstr((const char *)body.ptr, "\"commitTime\":\"2026-02-01T08:00:00Z\"") != NULL);
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
@@ -28072,6 +28103,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_m4_r2_review_regressions) \
   X(test_m4_r3_review_regressions) \
   X(test_m4_r4_review_regressions) \
+  X(test_firestore_batchget_does_not_advance_commit) \
   X(run_pict_firestore_tx_agg_vector) \
   X(test_m5_e2e_tx_agg_vector_grpc_streaming) \
   X(test_m5_r1_review_regressions) \
