@@ -686,7 +686,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
    * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
   static const char *const k_daemon_routes[] = {
       "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
-      "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST",
+      "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_DATE_MODE",
   };
   for (size_t i = 0U; i < rt->user_env.count; i++) {
     const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
@@ -720,7 +720,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  char fixed_vars[20][512];
+  char fixed_vars[21][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
@@ -748,6 +748,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_MODE=virtual");
+  if (rt->srv->functions_date_configured) {
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_DATE_MODE=%s", rt->srv->functions_date_virtual ? "virtual" : "real");
+  }
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_INSTANT_NANOS=%s", inst_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_ELAPSED_NANOS=%s", el_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_FOLLOWING=%d", rt->srv->clock.following ? 1 : 0);
@@ -3808,6 +3811,34 @@ static void rt_task_strict_error(fn_dynbuf_t *out, uint16_t status, const char *
   fn_db_puts(out, "\n  }\n}\n");
 }
 
+static void rt_task_strict_time_failure(fn_dynbuf_t *out, bool timestamp, bool duration) {
+  const char *fields[2] = {"task.schedule_time", "task.dispatch_deadline"};
+  const char *messages[2] = {
+      "Invalid value at 'task.schedule_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'scheduleTime', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.",
+      "Invalid value at 'task.dispatch_deadline' (type.googleapis.com/google.protobuf.Duration), Field 'dispatchDeadline', Illegal duration format; duration must end with 's'",
+  };
+  const bool invalid[2] = {timestamp, duration};
+  char message[448];
+  (void)snprintf(message, sizeof(message), "%s%s%s", timestamp ? messages[0] : "",
+                 timestamp && duration ? "\n" : "", duration ? messages[1] : "");
+  fn_db_puts(out, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
+  fn_db_put_json_str(out, message, strlen(message));
+  fn_db_puts(out, ",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n"
+                  "        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n");
+  bool first = true;
+  for (size_t i = 0U; i < 2U; i++) {
+    if (!invalid[i]) continue;
+    fn_db_puts(out, first ? "          {\n" : ",\n          {\n");
+    fn_db_puts(out, "            \"field\": ");
+    fn_db_put_json_str(out, fields[i], strlen(fields[i]));
+    fn_db_puts(out, ",\n            \"description\": ");
+    fn_db_put_json_str(out, messages[i], strlen(messages[i]));
+    fn_db_puts(out, "\n          }");
+    first = false;
+  }
+  fn_db_puts(out, "\n        ]\n      }\n    ]\n  }\n}\n");
+}
+
 static void rt_task_strict_headers(fn_dynbuf_t *out, const femu_json_val_t *headers, femu_arena_t *arena) {
   fn_db_puts(out, "{\n      \"User-Agent\": \"Google-Cloud-Tasks\"");
   if (headers != NULL && headers->kind == FEMU_JSON_OBJECT) {
@@ -3876,6 +3907,21 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   const femu_json_val_t *task = rt_task_field(request, "task");
   const femu_json_val_t *http = rt_task_field(task, "httpRequest");
   const femu_json_val_t *encoded = rt_task_field(http, "body");
+  const femu_json_val_t *when = rt_task_field(task, "scheduleTime");
+  const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
+  femu_slice_t schedule = when != NULL && when->kind == FEMU_JSON_STRING ? when->u.str_val : (femu_slice_t){0};
+  femu_i128_t due = instant;
+  int64_t secs = 0;
+  uint32_t frac = 0U;
+  if (strict) {
+    bool bad_time = schedule.ptr != NULL && femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK;
+    bool bad_duration = deadline != NULL && deadline->kind == FEMU_JSON_STRING &&
+                        !femu_fn_task_strict_duration(deadline->u.str_val, &secs, &frac);
+    if (bad_time || bad_duration) {
+      rt_task_strict_time_failure(answer, bad_time, bad_duration);
+      return 400U;
+    }
+  }
   if (strict && http == NULL && rt_task_field(task, "appEngineHttpRequest") == NULL) {
     *error = "Task.payload_type is not set.";
     return 400U;
@@ -3933,7 +3979,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     return 400U;
   }
   const femu_json_val_t *given_name = rt_task_field(task, "name");
-  if (given_name != NULL && given_name->kind == FEMU_JSON_STRING) {
+  if (given_name != NULL && given_name->kind == FEMU_JSON_STRING && (!strict || given_name->u.str_val.len != 0U)) {
     femu_slice_t full = given_name->u.str_val;
     size_t plen = (size_t)prefix_len;
     if (full.len <= plen || full.len - plen >= (strict ? sizeof(id) : FEMU_FN_REC_ID_CAP) || memcmp(full.ptr, prefix, plen) != 0 ||
@@ -3950,18 +3996,11 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   } else {
     (void)snprintf(id, sizeof(id), "%" PRIu64, strict ? rt_task_strict_id(instant, reservation) : reservation);
   }
-  if (rt_task_name_used(&rt->outbox, queue->name, id)) {
-    *error = strict ? "Requested entity already exists" : "A task with the same name already exists";
-    return 409U;
-  }
   (void)snprintf(name, sizeof(name), "%s%s", prefix, id);
-  const femu_json_val_t *when = rt_task_field(task, "scheduleTime");
   const femu_json_val_t *headers = rt_task_field(http, "headers");
   int64_t signed_now = rt_i128_to_epoch_ms(logical_now);
   uint64_t now = signed_now < 0 ? 0U : (uint64_t)signed_now;
-  femu_i128_t due = instant;
   char clock_text[FEMU_RFC3339_MAX_BYTES];
-  femu_slice_t schedule = when != NULL && when->kind == FEMU_JSON_STRING ? when->u.str_val : (femu_slice_t){0};
   if (strict || rt->srv->functions_tasks_virtual) {
     if (schedule.ptr == NULL) {
       if (femu_format_rfc3339(instant, false, clock_text, NULL) != FEMU_CLOCK_OK) {
@@ -3970,28 +4009,26 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       }
       schedule = femu_slice_from_cstr(clock_text);
     } else {
-      if (femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK) {
+      if (!strict && femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK) {
         *error = "scheduleTime must be RFC 3339";
         return 400U;
       }
-      if (rt->srv->functions_tasks_virtual && !rt->srv->task_clock_only_caller_times) {
-        struct timespec ts;
-        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
-          femu_i128_t wall = femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
-          /* RFC 3339 clock and task instants fit well within signed 128-bit arithmetic. */
-          __int128 clock_delta = femu_i128_to_native(due) - femu_i128_to_native(instant);
-          femu_i128_t delta;
-          if (!femu_i128_checked_sub(due, wall, &delta)) delta = femu_i128_zero();
-          __int128 wall_delta = femu_i128_to_native(delta);
-          __int128 clock_distance = clock_delta < 0 ? -clock_delta : clock_delta;
-          __int128 wall_distance = wall_delta < 0 ? -wall_delta : wall_delta;
-          femu_i128_t rebased;
-          if (wall_distance < clock_distance &&
-              femu_i128_checked_add(instant, delta, &rebased) &&
-              femu_format_rfc3339(rebased, false, clock_text, NULL) == FEMU_CLOCK_OK) {
-            schedule = femu_slice_from_cstr(clock_text);
-            due = rebased;
-          }
+      if (!rt->srv->task_clock_only_caller_times &&
+          (rt->srv->functions_tasks_virtual || (strict && rt->srv->functions_date_virtual))) {
+        femu_i128_t other = rt->srv->functions_tasks_virtual ? rt_task_wall_time() : logical_now;
+        /* These RFC 3339 instants fit well within the range of signed 128-bit subtraction. */
+        __int128 own_delta = femu_i128_to_native(due) - femu_i128_to_native(instant);
+        femu_i128_t delta;
+        (void)femu_i128_checked_sub(due, other, &delta);
+        __int128 other_delta = femu_i128_to_native(delta);
+        __int128 own_distance = own_delta < 0 ? -own_delta : own_delta;
+        __int128 other_distance = other_delta < 0 ? -other_delta : other_delta;
+        femu_i128_t rebased;
+        if (other_distance < own_distance &&
+            femu_i128_checked_add(instant, delta, &rebased) &&
+            femu_format_rfc3339(rebased, false, clock_text, NULL) == FEMU_CLOCK_OK) {
+          schedule = femu_slice_from_cstr(clock_text);
+          due = rebased;
         }
       }
     }
@@ -3999,14 +4036,6 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   char creation[FEMU_RFC3339_MAX_BYTES], deadline_text[32];
   uint64_t strict_deadline_seconds = 0U;
   if (strict) {
-    const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
-    int64_t secs = 0;
-    uint32_t frac = 0U;
-    if (deadline != NULL && deadline->kind == FEMU_JSON_STRING &&
-        !femu_fn_task_strict_duration(deadline->u.str_val, &secs, &frac)) {
-      *error = "Invalid value at 'task.dispatch_deadline' (type.googleapis.com/google.protobuf.Duration), Field 'dispatchDeadline', Illegal duration format; duration must end with 's'";
-      return 400U;
-    }
     if (secs == 0 && frac == 0U) {
       secs = (int64_t)rt->srv->functions_task_deadline_seconds;
       if (secs == 0) secs = rt->srv->services.profile.production_exact ? 600 : 60;
@@ -4035,6 +4064,10 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       return 400U;
     }
     schedule = femu_slice_from_cstr(clock_text);
+  }
+  if (rt_task_name_used(&rt->outbox, queue->name, id)) {
+    *error = strict ? "Requested entity already exists" : "A task with the same name already exists";
+    return 409U;
   }
   fn_dynbuf_t metadata;
   fn_db_init(&metadata, 256U);
@@ -4089,7 +4122,6 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   }
 
   femu_fn_def_t delivery = *queue;
-  const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
   uint64_t deadline_seconds = strict ? strict_deadline_seconds : femu_fn_task_emulator_deadline_seconds(
       deadline != NULL && deadline->kind == FEMU_JSON_STRING ? deadline->u.str_val : (femu_slice_t){0});
   uint64_t retry_budget = queue->task_queue.has_max_retry_ms ? queue->task_queue.max_retry_ms : 0U;
@@ -4206,9 +4238,11 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
     }
   }
   if (production_response && status != 200U) {
-    fn_db_free(&answer);
-    fn_db_init(&answer, 0U);
-    rt_task_strict_error(&answer, status, error);
+    if (answer.len == 0U || answer.oom) {
+      fn_db_free(&answer);
+      fn_db_init(&answer, 0U);
+      rt_task_strict_error(&answer, status, error);
+    }
     json_error = !answer.oom;
   }
   bool success = status == 200U && !answer.oom;

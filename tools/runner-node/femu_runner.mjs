@@ -388,7 +388,7 @@ function createVirtualClock() {
     VirtualDate.now = () => currentMillis();
     VirtualDate.parse = NativeDate.parse;
     VirtualDate.UTC = NativeDate.UTC;
-    globalThis.Date = VirtualDate;
+    if (process.env.FIREEMU_DATE_MODE !== "real") globalThis.Date = VirtualDate;
 
     globalThis.setTimeout = (cb, ms = 1, ...args) => {
       if (following || isTransportStack()) {
@@ -1908,12 +1908,23 @@ function invokeTask(spec, msg, server) {
     headers["user-agent"] = "Google-Cloud-Tasks";
     if (msg.attempt > 1) headers["x-cloudtasks-taskretryreason"] = "";
   }
+  const additionalTaskHeaders = new Map();
   const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
     "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
   for (const [name, value] of Object.entries(msg.event.headers || {})) {
     const lower = name.toLowerCase();
     if (msg.taskStrict && (lower === "user-agent" || lower.startsWith("x-google-") || lower.startsWith("x-appengine-"))) continue;
-    if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) headers[lower] = value;
+    if (msg.taskStrict && lower.startsWith("x-cloudtasks-")) {
+      const previous = additionalTaskHeaders.get(lower) ?? [];
+      previous.push(value);
+      additionalTaskHeaders.set(lower, previous);
+    } else if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) {
+      headers[lower] = value;
+    }
+  }
+  for (const [name, values] of additionalTaskHeaders) {
+    if (Object.hasOwn(headers, name)) values.push(headers[name]);
+    headers[name] = values;
   }
   if (msg.taskStrict && msg.event.oidc) {
     headers.authorization = localTaskAuthorization(msg.event.oidc, msg.taskEpochSeconds);

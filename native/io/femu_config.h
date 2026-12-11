@@ -41,6 +41,8 @@ typedef struct {
    * 5450-5457). */
   bool has_database_port, has_pubsub_port, has_tasks_port;
   bool functions_tasks_virtual;
+  bool functions_date_virtual;
+  bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
   bool task_clock_only_caller_times;
   uint16_t database_port, pubsub_port, tasks_port;

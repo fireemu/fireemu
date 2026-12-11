@@ -662,7 +662,17 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       }
       c->cfg->functions_tasks_virtual = femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual"));
     }
-    static const char *const k_clock_read[] = {"tasks"};
+    const femu_json_val_t *date = member(clock, "date");
+    if (date != NULL) {
+      if (date->kind != FEMU_JSON_STRING ||
+          (!femu_slice_eq(date->u.str_val, femu_slice_from_cstr("real")) &&
+           !femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual")))) {
+        return cfg_fail(c, "functions.clock.date must be \"real\" or \"virtual\"");
+      }
+      c->cfg->functions_date_configured = true;
+      c->cfg->functions_date_virtual = femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual"));
+    }
+    static const char *const k_clock_read[] = {"tasks", "date"};
     note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
   }
   const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");

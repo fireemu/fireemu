@@ -13054,7 +13054,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     bool foreign = strcmp(location, "Foreign") == 0;
     bool bad_deadline = strcmp(deadline_kind, "TooShort") == 0;
     bool regular_deadline = strcmp(deadline_kind, "Explicit") == 0;
-    char name_field[256] = "";
+    char name_field[256] = "\"name\":\"\",";
     if (named) {
       const char *extension = someday ? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" : "";
       CHECK(snprintf(name_field, sizeof(name_field),
@@ -13065,9 +13065,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                                  strcmp(when, "Past") == 0 ? "\"scheduleTime\":\"2023-11-14T22:14:59Z\"," : "";
     const char *deadline_field = bad_deadline ? "\"dispatchDeadline\":\"14.999s\"," :
                                 regular_deadline ? "\"dispatchDeadline\":\"15.5s\"," : "";
+    const char *headers_field = named && someday ? ",\"headers\":{\"X-CloudTasks-TaskName\":\"caller-task-name\"}" : "";
     int size = snprintf(task_body, sizeof(task_body),
-                        "{\"responseView\":\"%s\",\"task\":{%s%s%s\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}",
-                        full ? "FULL" : "BASIC", name_field, schedule_field, deadline_field);
+                        "{\"responseView\":\"%s\",\"task\":{%s%s%s\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"%s}}}",
+                        full ? "FULL" : "BASIC", name_field, schedule_field, deadline_field, headers_field);
     CHECK(size > 0 && (size_t)size < sizeof(task_body));
     n = snprintf(req, sizeof(req),
                  "POST /projects/demo-m7/locations/%s/queues/taskDelivery/tasks HTTP/1.1\r\n"
@@ -13092,6 +13093,18 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
           rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
           CHECK(rlen > 0U && strstr((const char *)resp, "409 Conflict") != NULL &&
                 strstr((const char *)resp, "Requested entity already exists") != NULL);
+          size = snprintf(task_body, sizeof(task_body),
+                          "{\"task\":{%s\"scheduleTime\":\"malformed\",\"dispatchDeadline\":\"malformed\","
+                          "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", name_field);
+          CHECK(size > 0 && (size_t)size < sizeof(task_body));
+          n = snprintf(req, sizeof(req),
+                       "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                       "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                       size, task_body);
+          rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+          CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+                strstr((const char *)resp, "\"field\": \"task.schedule_time\"") != NULL &&
+                strstr((const char *)resp, "\"field\": \"task.dispatch_deadline\"") != NULL);
         }
       } else immediate++;
     }
@@ -13121,6 +13134,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       dispatched++;
     }
     CHECK(dispatched == immediate + (phase == 0U ? 0U : deferred));
+    CHECK((strstr((const char *)resp, "\"id\":\"caller-task-name, strict-") != NULL) == (phase == 1U));
   }
   static const char oidc_task[] =
       "{\"task\":{\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\","
