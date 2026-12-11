@@ -2961,12 +2961,18 @@ bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
   return true;
 }
 
+bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_i128_t instant) {
+  return rec->task_has_schedule && femu_i128_cmp(instant, rec->task_schedule) < 0;
+}
+
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
-                                                                  uint64_t now_ms) {
+                                                                    uint64_t now_ms,
+                                                                    femu_i128_t instant) {
   if (!ob || ob->pending_count == 0U) return NULL;
   for (uint32_t i = 0U; i < ob->active_count; i++) {
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->state != FEMU_FN_EV_PENDING) continue;
+    if (femu_fn_event_waiting_for_schedule(rec, instant)) continue;
 
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;

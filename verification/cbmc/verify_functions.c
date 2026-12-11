@@ -452,3 +452,16 @@ void proof_functions_task_option_conversions(void) {
   assert(fn_task_count(counts[sample]) == expected_count[sample]);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_lease_due(void) {
+  int32_t now = (int32_t)nondet_u32();
+  int32_t due = (int32_t)nondet_u32();
+  femu_fn_event_record_t event = {.state = FEMU_FN_EV_PENDING, .task_has_schedule = true,
+                                  .task_schedule = femu_i128_from_i64(due), .retry = {.max_attempts = 1U}};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .pending_count = 1U};
+  const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&outbox, 0U, femu_i128_from_i64(now));
+  assert((leased != NULL) == (now >= due));
+  assert(event.state == (now >= due ? FEMU_FN_EV_RUNNING : FEMU_FN_EV_PENDING));
+}
+#endif

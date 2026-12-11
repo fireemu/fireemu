@@ -46,6 +46,7 @@ const femu_product_ops_t femu_product_unimplemented_pubsub_ops = {
 
 /* The Realtime Database's port (native/rtdb/femu_rtdb_server.c). */
 extern const femu_product_ops_t femu_rtdb_product_ops;
+extern const femu_product_ops_t femu_tasks_product_ops;
 
 typedef struct {
   const char *name;
@@ -61,6 +62,7 @@ static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
 
     [FEMU_PRODUCT_PUBSUB] = {"pubsub", FEMU_PRODUCT_PORT_PUBSUB_DEFAULT, "PUBSUB_EMULATOR_HOST",
                              &femu_ps_product_ops, &femu_product_unimplemented_pubsub_ops},
+    [FEMU_PRODUCT_TASKS] = {"tasks", 9499U, "CLOUD_TASKS_EMULATOR_HOST", &femu_tasks_product_ops, NULL},
 };
 
 static const product_row_t *row_of(femu_product_id_t id) {

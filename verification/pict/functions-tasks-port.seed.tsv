@@ -1,0 +1,7 @@
+Location	Queue	Request
+Local	Task	Valid
+Local	Task	Discovery
+Local	Task	InvalidBase64
+Local	Http	Valid
+ForeignProject	Task	Valid
+ForeignRegion	Task	Valid

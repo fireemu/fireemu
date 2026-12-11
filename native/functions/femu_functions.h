@@ -384,6 +384,8 @@ typedef struct {
   uint32_t attempt;
   uint64_t created_ms;
   uint64_t next_due_ms;
+  bool task_has_schedule;
+  femu_i128_t task_schedule;
   uint64_t started_ms;
   uint64_t finished_ms;
   char *event_json;
@@ -483,9 +485,11 @@ bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
                             size_t params_json_len,
                             uint64_t now_ms,
                             uint64_t *out_seq_id);
-/* Lease next `Pending` event (transitions `Pending -> Leased -> Running`, incrementing `attempt`). */
+bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_i128_t instant);
+/* Lease next ready `Pending` event (transitions `Pending -> Leased -> Running`, incrementing `attempt`). */
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
-                                                                  uint64_t now_ms);
+                                                                    uint64_t now_ms,
+                                                                    femu_i128_t instant);
 bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
                              uint64_t seq_id,
                              bool ok,

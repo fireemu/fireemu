@@ -3962,6 +3962,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   memcpy(srv->project_id, proj, plen + 1U);
   srv->require_control_auth = cfg->require_control_auth;
+  srv->functions_tasks_virtual = cfg->functions_tasks_virtual;
+  srv->task_clock_only_caller_times = cfg->task_clock_only_caller_times;
   srv->sessions_allow_non_demo_projects = cfg->sessions_allow_non_demo_projects;
 
   if (cfg->control_token_override != NULL && cfg->control_token_override[0] != '\0') {

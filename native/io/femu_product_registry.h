@@ -21,6 +21,7 @@
 typedef enum {
   FEMU_PRODUCT_DATABASE = 0,
   FEMU_PRODUCT_PUBSUB = 1,
+  FEMU_PRODUCT_TASKS = 2,
   FEMU_PRODUCT_COUNT
 } femu_product_id_t;
 

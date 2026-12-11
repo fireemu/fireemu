@@ -420,19 +420,29 @@ static bool read_auth_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
 
 static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_config_t *cfg = c->cfg;
+  cfg->task_clock_only_caller_times = cfg->profile.production_exact;
   const femu_json_val_t *d = member(root, "daemon");
   if (d == NULL) return true;
   if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
   if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
   if (member(d, "eventarcPort") != NULL) return cfg_fail(c, "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)");
-  if (member(d, "tasksPort") != NULL) return cfg_fail(c, "daemon.tasksPort: femu_cli has no Cloud Tasks emulator (unsupported)");
   if (!read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
       !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
       !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
       !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
+      !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port) ||
       !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
       !read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port)) {
     return false;
+  }
+  const femu_json_val_t *caller_times = member(d, "callerTimes");
+  if (caller_times != NULL) {
+    if (caller_times->kind != FEMU_JSON_STRING ||
+        (!femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clock")) &&
+         !femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clockOrWall")))) {
+      return cfg_fail(c, "daemon.callerTimes must be \"clock\" or \"clockOrWall\"");
+    }
+    cfg->task_clock_only_caller_times = femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clock"));
   }
   const femu_json_val_t *start = member(d, "clockStart");
   if (start != NULL) {
@@ -458,7 +468,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "pubsubPort",
-                                       "databasePort", "clockStart", "clock", "authProjectNumbers"};
+                                       "databasePort", "clockStart", "clock", "callerTimes", "authProjectNumbers", "tasksPort"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -640,7 +650,22 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   const femu_json_val_t *source = member(f, "source");
   if (source != NULL && !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
-  static const char *const k_read[] = {"source", "taskNameReuse"};
+  const femu_json_val_t *clock = member(f, "clock");
+  if (clock != NULL) {
+    if (clock->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions.clock must be an object");
+    const femu_json_val_t *tasks = member(clock, "tasks");
+    if (tasks != NULL) {
+      if (tasks->kind != FEMU_JSON_STRING ||
+          (!femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("real")) &&
+           !femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual")))) {
+        return cfg_fail(c, "functions.clock.tasks must be \"real\" or \"virtual\"");
+      }
+      c->cfg->functions_tasks_virtual = femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual"));
+    }
+    static const char *const k_clock_read[] = {"tasks"};
+    note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
+  }
+  static const char *const k_read[] = {"source", "taskNameReuse", "clock"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

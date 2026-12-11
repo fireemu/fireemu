@@ -1125,6 +1125,8 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     if (o->storage_rules == NULL) return false;
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
   }
+  cfg->functions_tasks_virtual = c->functions_tasks_virtual;
+  cfg->task_clock_only_caller_times = c->task_clock_only_caller_times;
   if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
   if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;
   if (c->storage_settings != NULL) {
@@ -1270,6 +1272,7 @@ static int cmd_up(int argc, char **argv) {
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
       [FEMU_PRODUCT_DATABASE] = "--database-port",
       [FEMU_PRODUCT_PUBSUB] = "--pubsub-port",
+      [FEMU_PRODUCT_TASKS] = "--tasks-port",
   };
   bool product_flag_given[FEMU_PRODUCT_COUNT] = {false};
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
@@ -1330,15 +1333,14 @@ static int cmd_up(int argc, char **argv) {
   }
 
   for (int i = 2; i < argc; i++) {
+    size_t product_id = 0U;
+    while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
+      product_id++;
+    }
     if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--eventarc-port") == 0) {
       fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
-      up_owned_free(&owned);
-      free(appcheck_config);
-      return 2;
-    } else if (strcmp(argv[i], "--tasks-port") == 0) {
-      fprintf(stderr, "femu_cli up: --tasks-port: femu_cli has no Cloud Tasks emulator (unsupported)\n");
       up_owned_free(&owned);
       free(appcheck_config);
       return 2;
@@ -1352,19 +1354,14 @@ static int cmd_up(int argc, char **argv) {
       /* Opens the dedicated Cloud Storage port; the data port keeps serving Storage as before. */
       cfg.storage_port_enabled = true;
       cfg.storage_port = (uint16_t)strtoul(argv[++i], NULL, 10);
-    } else if ((strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_DATABASE]) == 0 ||
-                strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_PUBSUB]) == 0) &&
-               i + 1 < argc) {
-      /* Naming the port starts the product (reference `main.rs` 2814-2827), unless `--only` leaves it out. */
-      size_t id = strcmp(argv[i], k_product_port_flags[FEMU_PRODUCT_DATABASE]) == 0 ? (size_t)FEMU_PRODUCT_DATABASE
-                                                                                   : (size_t)FEMU_PRODUCT_PUBSUB;
-      if (!parse_product_port_flag(argv[i + 1], &product_flag_port[id])) {
+    } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
+      if (!parse_product_port_flag(argv[i + 1], &product_flag_port[product_id])) {
         fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
       }
-      product_flag_given[id] = true;
+      product_flag_given[product_id] = true;
       ++i;
     } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
                i + 1 < argc) {
@@ -1450,6 +1447,9 @@ static int cmd_up(int argc, char **argv) {
       femu_product_port_request_init(&requests[id], (femu_product_id_t)id);
     }
     if (owned.has_config) {
+      if (owned.config.has_tasks_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], true, owned.config.tasks_port);
+      }
       if (owned.config.has_database_port) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, owned.config.database_port);
       }
@@ -1459,6 +1459,10 @@ static int cmd_up(int argc, char **argv) {
       cfg.sessions_allow_non_demo_projects = !owned.config.require_demo_prefix;
     }
     if (owned.has_firebase_json) {
+      if (owned.firebase_json.has_tasks) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], owned.firebase_json.has_tasks_port,
+                                      owned.firebase_json.tasks_port);
+      }
       if (owned.firebase_json.has_database) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], owned.firebase_json.has_database_port,
                                       owned.firebase_json.database_port);
@@ -1471,6 +1475,10 @@ static int cmd_up(int argc, char **argv) {
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
     }
+    /* The reference starts its Tasks listener with the selected Functions backend. */
+    bool starts_tasks = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
+    requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
+    selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
     femu_product_ports_apply(&cfg, &selection, requests);
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
