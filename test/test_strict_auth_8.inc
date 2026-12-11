@@ -1661,7 +1661,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_pict(void) {
           CHECK(actual != NULL && femu_json_value_eq(actual, &expected));
         }
       }
-      if (consumed) CHECK(sa5_v2(&x.e, kSa5MfaSignInFinalize, body) == 400U);
+      if (consumed) {
+        if (phone) {
+          const char *again = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending, factor);
+          CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, again), "INVALID_MFA_PENDING_CREDENTIAL"));
+        } else {
+          sa2_at(&x.e, now + 30, 0U);
+          const char *again = sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}", pending, factor, mf_totp_code(secret, now + 30));
+          CHECK(sa2_refused_with(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, again), "INVALID_MFA_PENDING_CREDENTIAL"));
+        }
+      }
     }
     sac_close(&x.e);
     rows++;
