@@ -410,6 +410,58 @@ static bool tn_has(const femu_cow_btree_t *store, const char *prefix, femu_slice
   return femu_btree_get(store, tn_fixed_key(buf, prefix, id), &stored);
 }
 
+typedef struct {
+  const femu_cow_btree_t *source;
+  femu_cow_btree_t *staged;
+  bool remove;
+  bool ok;
+} tn_saml_transfer_t;
+
+/* The scan is confined to tn/. Settings are local to the ID before the first slash. */
+static bool tn_transfer_saml_row(femu_slice_t key, femu_slice_t value, void *ctx) {
+  const size_t prefix_len = sizeof(kDataPrefix) - 1U;
+  if (key.len <= prefix_len) return true;
+  const uint8_t *start = key.ptr + prefix_len;
+  const uint8_t *delimiter = memchr(start, '/', key.len - prefix_len);
+  if (delimiter == NULL) return true;
+  size_t tenant_len = (size_t)(delimiter - start);
+  femu_slice_t local_key = femu_slice_from_bytes(delimiter + 1U, key.len - prefix_len - tenant_len - 1U);
+  if (!auth_saml_config_is_key(local_key)) return true;
+  tn_saml_transfer_t *move = ctx;
+  femu_store_err_t status;
+  if (move->remove) {
+    status = femu_btree_remove(move->staged, key, NULL);
+  } else {
+    femu_slice_t tenant = femu_slice_from_bytes(start, tenant_len);
+    if (!tn_id_ok(tenant) || !tn_has(move->source, kRegPrefix, tenant) || !tn_has(move->staged, kRegPrefix, tenant)) {
+      return true;
+    }
+    status = femu_btree_upsert(move->staged, key, value, NULL);
+  }
+  move->ok = status == FEMU_STORE_OK;
+  return move->ok;
+}
+
+static bool tn_transfer_saml(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kDataPrefix)};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kDataEnd)};
+  tn_saml_transfer_t move = {source, staged, remove, true};
+  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, tn_transfer_saml_row, &move);
+  return move.ok;
+}
+
+bool auth_tenant_drop_saml(femu_cow_btree_t *staged) {
+  femu_cow_btree_t view;
+  femu_btree_fork_view(staged, &view);
+  bool ok = tn_transfer_saml(&view, staged, true);
+  femu_btree_destroy(&view);
+  return ok;
+}
+
+bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged) {
+  return auth_tenant_drop_saml(staged) && tn_transfer_saml(live, staged, false);
+}
+
 /* Whether a reset or a restore removed tenant `id` (its ID is not handed out again). */
 static bool tn_past(const femu_cow_btree_t *store, femu_slice_t id) {
   return tn_id_ok(id) && tn_has(store, kPastPrefix, id);
@@ -526,7 +578,8 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   live->epoch = epoch;
   /* Daemon checkpoints may still hold older SAML rows. The live collection wins on restore or reset. */
   bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next) &&
-            auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next);
+            auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next) &&
+            (checkpoint == NULL || auth_tenant_restore_saml(&before, out_next));
   femu_btree_destroy(&before);
   if (!ok) femu_btree_destroy(out_next);
   return ok;

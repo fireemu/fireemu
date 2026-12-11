@@ -52,6 +52,12 @@ typedef struct {
 static const femu_range_bound_t kSamlStart = {FEMU_BOUND_INCLUDED, {(const uint8_t *)kSamlPrefix, sizeof(kSamlPrefix) - 1U}};
 static const femu_range_bound_t kSamlStop = {FEMU_BOUND_EXCLUDED, {(const uint8_t *)kSamlEnd, sizeof(kSamlEnd) - 1U}};
 
+bool auth_saml_config_is_key(femu_slice_t key) {
+  const size_t prefix_len = sizeof(kSamlPrefix) - 1U;
+  return femu_slice_eq(key, femu_slice_from_cstr(kSamlSequence)) ||
+         (key.len > prefix_len && memcmp(key.ptr, kSamlPrefix, prefix_len) == 0);
+}
+
 typedef struct {
   femu_cow_btree_t *staged;
   bool remove;

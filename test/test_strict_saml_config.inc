@@ -7,7 +7,8 @@
   X(test_strict_saml_config_named_reset)       \
   X(test_strict_saml_config_project_dispatch)  \
   X(test_strict_saml_config_state_transitions)  \
-  X(test_strict_saml_config_tenant_selector)
+  X(test_strict_saml_config_tenant_selector)  \
+  X(test_strict_saml_config_tenant_snapshot)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -369,5 +370,100 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 10U);
+  CHECK(fclose(table) == 0);
+}
+
+static void samlc_tenant_snapshot_row(bool named, const char *membership, const char *settings) {
+  a7_env_t a;
+  a7_open(&a, true, false, false);
+  sac_env_t *e = &a.x.e;
+  const char *project = named ? A7_P : "p1";
+  const char *base = a7_idtk(&a, project, 2);
+  const char *project_collection = sa5_fmt(e, "%s/inboundSamlConfigs", base);
+  const char *tenant = NULL;
+  const char *collection = NULL;
+  const char *item = NULL;
+  bool retained = strcmp(membership, "retained") == 0;
+  bool recreated = strcmp(membership, "recreated") == 0;
+  bool discarded = strcmp(membership, "discarded") == 0;
+  CHECK(retained || recreated || discarded);
+  femu_slice_t scope = femu_slice_from_cstr(project), capture = femu_slice_from_cstr("tenant-saml");
+  bool replaced = strcmp(settings, "replaced") == 0;
+  bool edited = strcmp(settings, "edited") == 0;
+  CHECK(retained ? (replaced || edited || strcmp(settings, "removed") == 0) : strcmp(settings, "present") == 0);
+
+  /* The project's same provider is independent of the tenant's membership. */
+  CHECK(samlc_create(e, project_collection, "saml.tenant", kSamlcValid) == 200U);
+  uint64_t before_size = 0U;
+  if (!discarded) {
+    tenant = a7_tenant(&a, project);
+    collection = sat_path(e, base, tenant, "inboundSamlConfigs");
+    item = sa5_fmt(e, "%s/saml.tenant", collection);
+    CHECK(a7_create_u1(&a, project, tenant) == 200U);
+    if (named) {
+      CHECK(femu_session_scope_capture(&e->svc, a.reg, scope, femu_slice_from_cstr("before-tenant-provider"),
+                                       "c", NULL, NULL) == 200U);
+      before_size = femu_session_snapshots_bytes(femu_session_scope_snapshots(a.reg, scope));
+    }
+    CHECK(samlc_create(e, collection, "saml.tenant", kSamlcValid) == 200U);
+  }
+  if (named) {
+    CHECK(femu_session_scope_capture(&e->svc, a.reg, scope, capture, "c", NULL, NULL) == 200U);
+  } else {
+    CHECK(femu_services_checkpoint(&e->svc, capture) == FEMU_STORE_OK);
+  }
+  if (discarded) {
+    tenant = a7_tenant(&a, project);
+    collection = sat_path(e, base, tenant, "inboundSamlConfigs");
+    item = sa5_fmt(e, "%s/saml.tenant", collection);
+    CHECK(samlc_create(e, collection, "saml.tenant", kSamlcValid) == 200U);
+  } else if (recreated) {
+    CHECK(sac_owner(e, "DELETE", sat_path(e, base, tenant, ""), "", "") == 200U);
+  } else {
+    if (edited) {
+      CHECK(sac_owner(e, "PATCH", item, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+    } else {
+      CHECK(sac_owner(e, "DELETE", item, "", "") == 200U);
+      if (replaced) CHECK(samlc_create(e, collection, "saml.replacement", kSamlcValid) == 200U);
+    }
+    CHECK(samlc_create(e, collection, "saml.z-anchor", kSamlcValid) == 200U);
+  }
+  if (named) {
+    CHECK(femu_session_scope_restore(&e->svc, a.reg, scope, capture, NULL) == 200U);
+  } else {
+    CHECK(femu_services_restore(&e->svc, capture) == FEMU_STORE_OK);
+  }
+  CHECK(sac_owner(e, "GET", sa5_fmt(e, "%s/saml.tenant", project_collection), "", "") == 200U);
+  CHECK(sac_owner(e, "GET", item, "", "") == (edited ? 200U : 404U));
+  if (edited) CHECK(!sac_has(e, "\"enabled\""));
+  const char *replacement = sa5_fmt(e, "%s/saml.replacement", collection);
+  CHECK(sac_owner(e, "GET", replacement, "", "") == (replaced ? 200U : 404U));
+  if (retained) {
+    CHECK(samlc_create(e, collection, "saml.a-new", kSamlcValid) == 200U);
+    CHECK(sac_owner(e, "GET", collection, "pageSize=1&pageToken=saml.z-anchor", "") == 200U);
+    CHECK(sac_has(e, "/saml.a-new") && !sac_has(e, "\"nextPageToken\""));
+  }
+  if (!discarded) {
+    CHECK(sac_owner_post(e, a7_accounts(&a, project, tenant, "accounts:lookup"), "{\"localId\":[\"u1\"]}") == 200U);
+    CHECK(sac_has(e, "u1@example.com"));
+    if (named) CHECK(femu_session_snapshots_bytes(femu_session_scope_snapshots(a.reg, scope)) == 2U * before_size);
+  }
+  a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_snapshot(void) {
+  FILE *table = fopen("verification/pict/auth-saml-tenant-snapshot.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Restore\tMembership\tLiveSettings\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char restore[24], membership[24], settings[24];
+    CHECK(sscanf(line, "%23s %23s %23s", restore, membership, settings) == 3);
+    CHECK(strcmp(restore, "named") == 0 || strcmp(restore, "daemon") == 0);
+    samlc_tenant_snapshot_row(strcmp(restore, "named") == 0, membership, settings);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 8U);
   CHECK(fclose(table) == 0);
 }

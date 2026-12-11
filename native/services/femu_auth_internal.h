@@ -102,6 +102,9 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
 bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
 /* Remove the provider rows and sequence from a staged Auth tree. */
 bool auth_saml_config_drop(femu_cow_btree_t *staged);
+bool auth_saml_config_is_key(femu_slice_t key);
+bool auth_tenant_drop_saml(femu_cow_btree_t *staged);
+bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */
 bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
