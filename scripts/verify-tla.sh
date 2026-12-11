@@ -162,6 +162,13 @@ schedule_tlc TenantLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
+
+# Registration IDs are shared across apps and are not rewound by restoring a snapshot.
+schedule_tlc AppCheckDebugManagement "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse
+schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
+schedule_tlc_violation AppCheckDebugManagement rewind CounterExact
+
 # 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays

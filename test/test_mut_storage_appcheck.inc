@@ -893,9 +893,9 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
   /* Two registered tokens: listed as a JSON array of two, then the last one deleted stops working although
    * its bytes stay behind in the table, and deleting it again finds nothing. */
   CHECK(ac_http(ac, &arena, true, "POST", MAC_TOKENS, "{\"debugToken\":\"" MAC_SECRET_A "\"}", &body) == 200U);
-  CHECK(ac_body_has(body, "\"tokenId\":\"dbg-0\""));
-  CHECK(ac_http(ac, &arena, true, "POST", MAC_TOKENS, "{\"debugToken\":\"" MAC_SECRET_B "\"}", &body) == 200U);
   CHECK(ac_body_has(body, "\"tokenId\":\"dbg-1\""));
+  CHECK(ac_http(ac, &arena, true, "POST", MAC_TOKENS, "{\"debugToken\":\"" MAC_SECRET_B "\"}", &body) == 200U);
+  CHECK(ac_body_has(body, "\"tokenId\":\"dbg-2\""));
   CHECK(ac_http(ac, &arena, true, "GET", MAC_TOKENS, NULL, &body) == 200U);
   {
     femu_json_val_t doc;
@@ -906,19 +906,19 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_routes_and_tokens(void) {
   CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE, "{\"debugToken\":\"" MAC_SECRET_B "\"}", &body) == 200U);
   {
     /* A trailing escape that the path does not finish is malformed even if a digit follows in memory. */
-    static const char k_cut[] = MAC_TOKENS "/dbg-%31";
+    static const char k_cut[] = MAC_TOKENS "/dbg-%32";
     CHECK(mac_route(ac, &arena, true, "DELETE", femu_slice_from_bytes((const uint8_t *)k_cut, sizeof(k_cut) - 2U), NULL,
                     &body) == 404U);
     CHECK(ac_body_has(body, "no such App Check app"));
   }
-  CHECK(ac_http(ac, &arena, true, "DELETE", MAC_TOKENS "/dbg-%31", NULL, &body) == 200U);
-  CHECK(ac_body_is(body, "{\"deleted\":true,\"tokenId\":\"dbg-1\"}"));
+  CHECK(ac_http(ac, &arena, true, "DELETE", MAC_TOKENS "/dbg-%32", NULL, &body) == 200U);
+  CHECK(ac_body_is(body, "{\"deleted\":true,\"tokenId\":\"dbg-2\"}"));
   CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE, "{\"debugToken\":\"" MAC_SECRET_B "\"}", &body) == 403U);
   CHECK(ac_http(ac, &arena, false, "POST", MAC_EXCHANGE, "{\"debugToken\":\"" MAC_SECRET_A "\"}", &body) == 200U);
-  CHECK(ac_http(ac, &arena, true, "DELETE", MAC_TOKENS "/dbg-1", NULL, &body) == 404U);
+  CHECK(ac_http(ac, &arena, true, "DELETE", MAC_TOKENS "/dbg-2", NULL, &body) == 404U);
   CHECK(ac_body_has(body, "no such debug token"));
   CHECK(ac_http(ac, &arena, true, "GET", MAC_TOKENS, NULL, &body) == 200U);
-  CHECK(mac_count(body, "\"tokenId\"") == 1U && ac_body_has(body, "\"tokenId\":\"dbg-0\""));
+  CHECK(mac_count(body, "\"tokenId\"") == 1U && ac_body_has(body, "\"tokenId\":\"dbg-1\""));
   /* The variant nibble is one of `89ab`: `a` and `b` are accepted, `7` and `c` are not. */
   static const struct {
     const char *body;
