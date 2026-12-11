@@ -100,7 +100,10 @@ typedef struct {
   size_t length;
   size_t bytes;
   uint64_t finished_ms;
+  uint64_t sequence;
 } rt_task_tombstone_t;
+
+#define RT_TASK_IMMEDIATE_LOOKUP_MS UINT64_C(3600000)
 
 typedef struct {
   femu_fn_task_stat_window_t added;
@@ -1001,23 +1004,47 @@ static void rt_attempt_id(const femu_fn_event_record_t *rec, char id[FEMU_FN_REC
   }
 }
 
-static uint64_t rt_result_sequence(femu_fn_runtime_t *rt, const femu_json_val_t *value) {
-  if (!value || value->kind != FEMU_JSON_STRING) return 0ULL;
+static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const femu_json_val_t *value) {
+  if (!value || value->kind != FEMU_JSON_STRING) return NULL;
   femu_slice_t id = value->u.str_val;
   for (uint32_t i = 0U; i < rt->late_event_count; i++) {
     if (!femu_slice_eq(id, femu_slice_from_cstr(rt->late_events[i].invocation_id))) continue;
     uint32_t last = --rt->late_event_count;
     if (i != last) rt->late_events[i] = rt->late_events[last];
-    return 0ULL;
+    return NULL;
   }
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-    const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+    femu_fn_event_record_t *rec = &rt->outbox.active[i];
     if (rec->state != FEMU_FN_EV_RUNNING) continue;
     char expected[FEMU_FN_REC_ID_CAP];
     rt_attempt_id(rec, expected);
-    if (femu_slice_eq(id, femu_slice_from_cstr(expected))) return rec->seq_id;
+    if (femu_slice_eq(id, femu_slice_from_cstr(expected))) return rec;
   }
-  return 0ULL;
+  return NULL;
+}
+
+static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
+    const char *failure, uint64_t now_ms, uint16_t status, bool has_response) {
+  const uint64_t seq = rec->seq_id;
+  const uint64_t task_now = rt_task_now_ms(rt);
+  const bool observe = rec->task_strict;
+  femu_i128_t epoch_now = femu_i128_zero();
+  if (observe) {
+    epoch_now = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+    if (has_response) {
+      rec->task_response_count++;
+      rec->task_response_status = status;
+      rec->task_last_response = epoch_now;
+    }
+  }
+  const uint32_t previous_count = rt->outbox.active_count;
+  bool settled = femu_fn_outbox_complete_at(&rt->outbox, seq, ok, failure, now_ms, task_now, status);
+  if (settled && observe && rt->outbox.active_count == previous_count && rec->state == FEMU_FN_EV_RETRY_WAITING) {
+    uint64_t delay = rec->next_due_ms > task_now ? rec->next_due_ms - task_now : 0U;
+    femu_i128_t offset = femu_i128_from_sec_nanos((int64_t)(delay / 1000U), (uint32_t)(delay % 1000U) * 1000000U);
+    rec->task_has_retry_schedule = femu_i128_checked_add(epoch_now, offset, &rec->task_retry_schedule);
+  }
+  return settled;
 }
 
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
@@ -1123,8 +1150,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const femu_json_val_t *jinv = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
     const femu_json_val_t *jok = femu_json_object_get(&root, femu_slice_from_cstr("ok"));
     const femu_json_val_t *jerr = femu_json_object_get(&root, femu_slice_from_cstr("error"));
-    uint64_t seq = rt_result_sequence(rt, jinv);
-    if (seq != 0ULL) {
+    femu_fn_event_record_t *record = rt_result_record(rt, jinv);
+    if (record != NULL) {
       bool ok = (jok && jok->kind == FEMU_JSON_BOOL && jok->u.bool_val);
       char err_cstr[256] = "";
       if (!ok && jerr && jerr->kind == FEMU_JSON_STRING) {
@@ -1135,7 +1162,9 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
       const femu_json_val_t *status = femu_json_object_get(&root, femu_slice_from_cstr("taskStatus"));
       uint16_t code = status && status->kind == FEMU_JSON_INT64 && status->u.int64_val >= 100 && status->u.int64_val <= 999
                           ? (uint16_t)status->u.int64_val : 0U;
-      (void)femu_fn_outbox_complete_at(&rt->outbox, seq, ok, err_cstr, rt_now_virtual_ms(rt), rt_task_now_ms(rt), code);
+      const femu_json_val_t *timed_out = femu_json_object_get(&root, femu_slice_from_cstr("taskTimedOut"));
+      bool has_response = code != 0U && !(timed_out && timed_out->kind == FEMU_JSON_BOOL && timed_out->u.bool_val);
+      (void)rt_complete_attempt(rt, record, ok, err_cstr, rt_now_virtual_ms(rt), code, has_response);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
     const femu_json_val_t *jran = femu_json_object_get(&root, femu_slice_from_cstr("ran"));
@@ -3674,7 +3703,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
   if (rt->outbox.running_count == 0U) return;
   uint32_t i = 0U;
   while (i < rt->outbox.active_count) {
-    const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+    femu_fn_event_record_t *rec = &rt->outbox.active[i];
     if (rec->state != FEMU_FN_EV_RUNNING || rec->watchdog_mono_ms > now_m_ms) {
       i++;
       continue;
@@ -3692,8 +3721,8 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
       rt_attempt_id(rec, late->invocation_id);
     }
     const char *failure = task ? "task dispatch deadline exceeded" : "background function execution timed out";
-    bool settled = femu_fn_outbox_complete_at(&rt->outbox, rec->seq_id, false, failure,
-        now_v_ms, rt_task_now_ms(rt), task && rt_strict(rt) ? 504U : 0U);
+    bool settled = rt_complete_attempt(rt, rec, false, failure, now_v_ms,
+        task && rt_strict(rt) ? 504U : 0U, false);
     if (!task && !settled) rt->late_event_count--;
     if (rt->outbox.active_count == count) i++;
   }
@@ -3787,11 +3816,17 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     fn_db_puts(&inv, "}");
 
     if (!inv.oom && rt_send_ipc_json(rt, inv.buf, inv.len)) {
+      if (rec->task_strict) {
+        rec->task_last_dispatch = schedule_clock;
+        if (rec->task_dispatch_count++ == 0U) rec->task_first_dispatch = schedule_clock;
+        rec->task_response_status = 0U;
+        rec->task_last_used_retry_schedule = rec->task_has_retry_schedule;
+        rec->task_last_schedule = rec->task_retry_schedule;
+      }
       rec->watchdog_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
                                   : now_m_ms + (uint64_t)rec->timeout_ms;
     } else {
-      (void)femu_fn_outbox_complete_at(&rt->outbox, rec->seq_id, false, "IPC write failed",
-                                        now_v_ms, rt_task_now_ms(rt), 0U);
+      (void)rt_complete_attempt(rt, rec, false, "IPC write failed", now_v_ms, 0U, false);
     }
     fn_db_free(&inv);
   }
@@ -3997,10 +4032,17 @@ static void rt_task_tombstones_clear(femu_fn_runtime_t *rt) {
 
 static bool rt_task_tombstone_remove_oldest(femu_fn_runtime_t *rt) {
   rt_task_tombstone_t *entry = &rt->task_tombstones[rt->task_tombstone_head];
-  bool removed = false;
-  if (femu_btree_remove(&rt->task_tombstone_index,
-                        femu_slice_from_bytes((const uint8_t *)entry->name, entry->length),
-                        &removed) != FEMU_STORE_OK || !removed) return false;
+  femu_slice_t key = femu_slice_from_bytes((const uint8_t *)entry->name, entry->length);
+  femu_slice_t value;
+  uint64_t state[3];
+  if (femu_btree_get(&rt->task_tombstone_index, key, &value)) {
+    if (value.len != sizeof(state)) return false;
+    memcpy(state, value.ptr, sizeof(state));
+    if (state[2] == entry->sequence) {
+      bool removed = false;
+      if (femu_btree_remove(&rt->task_tombstone_index, key, &removed) != FEMU_STORE_OK || !removed) return false;
+    }
+  }
   rt->task_tombstone_bytes -= entry->bytes;
   free(entry->name);
   rt->task_tombstone_head = (rt->task_tombstone_head + 1U) % FEMU_TASK_COMPLETED_NAMES;
@@ -4035,8 +4077,9 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
   femu_fn_runtime_t *rt = context;
   rt_task_record_statistics(rt, record);
   uint64_t hold = rt_task_name_hold_ms(rt);
-  if (hold == 0U && rt_strict(rt)) return;
-  bool immediate_emulator = hold == 0U;
+  bool immediate_strict = hold == 0U && rt_strict(rt);
+  bool immediate_emulator = hold == 0U && !immediate_strict;
+  if (immediate_strict) hold = RT_TASK_IMMEDIATE_LOOKUP_MS;
   const char *id = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
   char name[1024];
   int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
@@ -4046,11 +4089,14 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
   size_t bytes = key.len + strlen(record->function_name);
   if (bytes > FEMU_TASK_COMPLETED_NAME_BYTES ||
       !rt_task_tombstone_expire(rt, record->task_finished_ms, immediate_emulator ? UINT64_MAX : hold)) goto unavailable;
-  uint64_t state[2] = {record->task_finished_ms, record->task_name_released ? 1U : 0U};
+  uint64_t state[3] = {record->task_finished_ms, record->task_name_released ? 1U : 0U, record->seq_id};
   femu_slice_t value = femu_slice_from_bytes((const uint8_t *)state, sizeof(state));
-  if (femu_btree_get(&rt->task_tombstone_index, key, NULL)) {
-    if (immediate_emulator && femu_btree_upsert(&rt->task_tombstone_index, key, value, NULL) != FEMU_STORE_OK) {
-      goto unavailable;
+  femu_slice_t previous;
+  if (!immediate_strict && femu_btree_get(&rt->task_tombstone_index, key, &previous)) {
+    if (immediate_emulator) {
+      if (previous.len != sizeof(state)) goto unavailable;
+      memcpy(&state[2], previous.ptr + 2U * sizeof(uint64_t), sizeof(state[2]));
+      if (femu_btree_upsert(&rt->task_tombstone_index, key, value, NULL) != FEMU_STORE_OK) goto unavailable;
     }
     return;
   }
@@ -4068,12 +4114,12 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
     }
   }
   bool changed = false;
-  if (femu_btree_upsert(&rt->task_tombstone_index, key, value, &changed) != FEMU_STORE_OK || !changed) {
+  if (femu_btree_upsert(&rt->task_tombstone_index, key, value, &changed) != FEMU_STORE_OK || (!changed && !immediate_strict)) {
     free(stored);
     goto unavailable;
   }
   uint32_t slot = (rt->task_tombstone_head + rt->task_tombstone_count) % FEMU_TASK_COMPLETED_NAMES;
-  rt->task_tombstones[slot] = (rt_task_tombstone_t){stored, key.len, bytes, record->task_finished_ms};
+  rt->task_tombstones[slot] = (rt_task_tombstone_t){stored, key.len, bytes, record->task_finished_ms, record->seq_id};
   rt->task_tombstone_bytes += bytes;
   rt->task_tombstone_count++;
   return;
@@ -4083,6 +4129,18 @@ unavailable:
   rt->task_tombstone_failed = true;
 }
 
+static rt_task_name_state_t rt_task_completed_name_state(femu_fn_runtime_t *rt, const char *name, uint64_t hold) {
+  if (rt->task_tombstone_failed) return RT_TASK_NAME_UNAVAILABLE;
+  uint64_t now = rt_task_now_ms(rt);
+  if (!rt_task_tombstone_expire(rt, now, hold)) return RT_TASK_NAME_UNAVAILABLE;
+  femu_slice_t timestamp;
+  if (!femu_btree_get(&rt->task_tombstone_index, femu_slice_from_cstr(name), &timestamp) ||
+      timestamp.len != 3U * sizeof(uint64_t)) return RT_TASK_NAME_FREE;
+  uint64_t finished;
+  memcpy(&finished, timestamp.ptr, sizeof(finished));
+  return hold == UINT64_MAX || now < finished || now - finished < hold ? RT_TASK_NAME_RETAINED : RT_TASK_NAME_FREE;
+}
+
 static rt_task_name_state_t rt_task_name_state(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const char *id, const char *name) {
   const femu_fn_outbox_t *outbox = &rt->outbox;
   for (uint32_t i = 0U; i < outbox->active_count; i++) {
@@ -4090,15 +4148,7 @@ static rt_task_name_state_t rt_task_name_state(femu_fn_runtime_t *rt, const femu
   }
   uint64_t hold = rt_task_name_hold_ms(rt);
   if (hold == 0U) return RT_TASK_NAME_FREE;
-  if (rt->task_tombstone_failed) return RT_TASK_NAME_UNAVAILABLE;
-  uint64_t now = rt_task_now_ms(rt);
-  if (!rt_task_tombstone_expire(rt, now, hold)) return RT_TASK_NAME_UNAVAILABLE;
-  femu_slice_t timestamp;
-  if (!femu_btree_get(&rt->task_tombstone_index, femu_slice_from_cstr(name), &timestamp) ||
-      timestamp.len != 2U * sizeof(uint64_t)) return RT_TASK_NAME_FREE;
-  uint64_t finished;
-  memcpy(&finished, timestamp.ptr, sizeof(finished));
-  return hold == UINT64_MAX || now < finished || now - finished < hold ? RT_TASK_NAME_RETAINED : RT_TASK_NAME_FREE;
+  return rt_task_completed_name_state(rt, name, hold);
 }
 
 static const femu_json_val_t *rt_task_field(const femu_json_val_t *obj, const char *key) {
@@ -4230,9 +4280,66 @@ static void rt_task_strict_headers(fn_dynbuf_t *out, const femu_json_val_t *head
   fn_db_puts(out, "\n    }");
 }
 
+static void rt_task_timestamp_micros(femu_i128_t instant, char out[40]) {
+  char full[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(instant, false, full, NULL) != FEMU_CLOCK_OK) {
+    strcpy(out, "1970-01-01T00:00:00.000000Z");
+    return;
+  }
+  char *end = strchr(full, 'Z');
+  char *dot = strchr(full, '.');
+  char fraction[7] = "000000";
+  if (dot) {
+    size_t length = (size_t)(end - dot - 1);
+    memcpy(fraction, dot + 1, length < 6U ? length : 6U);
+  }
+  (void)snprintf(out, 40U, "%.*s.%sZ", (int)((dot ? dot : end) - full), full, fraction);
+}
+
+static unsigned rt_task_response_rpc_code(uint16_t status) {
+  if (status >= 200U && status <= 299U) return 0U;
+  switch (status) {
+    case 400U: return 3U;
+    case 401U: return 16U;
+    case 403U: return 7U;
+    case 404U: return 5U;
+    case 409U: return 6U;
+    case 429U: return 8U;
+    case 500U: return 13U;
+    case 501U: return 12U;
+    case 503U: return 14U;
+    case 504U: return 4U;
+    default: return 2U;
+  }
+}
+
+static void rt_task_attempt_summary(fn_dynbuf_t *out, const femu_fn_event_record_t *record, femu_slice_t initial) {
+  if (record->task_dispatch_count == 0U) return;
+  char first[40], last[40], retry[40];
+  rt_task_timestamp_micros(record->task_first_dispatch, first);
+  rt_task_timestamp_micros(record->task_last_dispatch, last);
+  if (record->task_last_used_retry_schedule) {
+    rt_task_timestamp_micros(record->task_last_schedule, retry);
+    initial = femu_slice_from_cstr(retry);
+  }
+  fn_db_printf(out, ",\n  \"dispatchCount\": %u,\n  \"firstAttempt\": {\"dispatchTime\": \"%s\"},"
+                    "\n  \"lastAttempt\": {\"dispatchTime\": \"%s\", \"scheduleTime\": ",
+      record->task_dispatch_count, first, last);
+  fn_db_put_json_str(out, (const char *)initial.ptr, initial.len);
+  if (record->task_response_status != 0U) {
+    char response[40];
+    rt_task_timestamp_micros(record->task_last_response, response);
+    fn_db_printf(out, ", \"responseTime\": \"%s\", \"responseStatus\": "
+                      "{\"code\": %u, \"message\": \"HTTP response status %u\"}",
+        response, rt_task_response_rpc_code(record->task_response_status), (unsigned)record->task_response_status);
+  }
+  fn_db_puts(out, "}");
+  if (record->task_response_count != 0U) fn_db_printf(out, ",\n  \"responseCount\": %u", record->task_response_count);
+}
+
 static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice_t url, const femu_json_val_t *http,
                                   femu_slice_t encoded, femu_slice_t schedule, femu_slice_t creation, femu_slice_t deadline,
-                                  bool full, bool readback, femu_arena_t *arena) {
+                                  bool full, const femu_fn_event_record_t *record, femu_arena_t *arena) {
   fn_db_puts(out, "{\n  \"name\": ");
   fn_db_put_json_str(out, name, strlen(name));
   fn_db_puts(out, ",\n  \"httpRequest\": {\n    \"url\": ");
@@ -4246,7 +4353,7 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
   static const char *const token_keys[] = {"oauthToken", "oidcToken"};
   for (size_t i = 0U; i < sizeof(token_keys) / sizeof(token_keys[0]); i++) {
     const femu_json_val_t *token = rt_task_field(http, token_keys[i]);
-    if (readback && token == NULL && i == 1U) token = rt_task_field(http, "oidc");
+    if (record != NULL && token == NULL && i == 1U) token = rt_task_field(http, "oidc");
     if (token != NULL) {
       femu_slice_t serialized;
       if (femu_json_write(token, arena, &serialized) != FEMU_JSON_OK) {
@@ -4258,11 +4365,18 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
     }
   }
   fn_db_puts(out, "\n  },\n  \"scheduleTime\": ");
-  fn_db_put_json_str(out, (const char *)schedule.ptr, schedule.len);
+  if (record && record->task_has_retry_schedule) {
+    char retry[40];
+    rt_task_timestamp_micros(record->task_retry_schedule, retry);
+    fn_db_put_json_str(out, retry, strlen(retry));
+  } else {
+    fn_db_put_json_str(out, (const char *)schedule.ptr, schedule.len);
+  }
   fn_db_puts(out, ",\n  \"createTime\": ");
   fn_db_put_json_str(out, (const char *)creation.ptr, creation.len);
   fn_db_puts(out, ",\n  \"dispatchDeadline\": ");
   fn_db_put_json_str(out, (const char *)deadline.ptr, deadline.len);
+  if (record) rt_task_attempt_summary(out, record, schedule);
   fn_db_printf(out, ",\n  \"view\": \"%s\"\n}\n", full ? "FULL" : "BASIC");
 }
 
@@ -4524,7 +4638,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     const femu_json_val_t *view = rt_task_field(request, "responseView");
     bool full = view != NULL && view->kind == FEMU_JSON_STRING && rt_slice_eq_cstr(view->u.str_val, "FULL");
     rt_task_strict_answer(answer, name, femu_slice_from_cstr(uri), http, encoded->u.str_val,
-        femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, false, arena);
+        femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, NULL, arena);
   } else {
     fn_db_puts(answer, "{\"task\":{\"name\":");
     fn_db_put_json_str(answer, name, strlen(name));
@@ -4644,7 +4758,7 @@ static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, co
   if (length <= 0 || (size_t)length >= sizeof(name)) return false;
   femu_slice_t key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
   femu_slice_t value;
-  uint64_t state[2];
+  uint64_t state[3];
   if (!femu_btree_get(&rt->task_tombstone_index, key, &value) || value.len != sizeof(state)) return false;
   memcpy(state, value.ptr, sizeof(state));
   if (state[1] != 0U) return false;
@@ -4678,7 +4792,7 @@ static bool rt_task_response_view(femu_slice_t query, femu_arena_t *arena, bool 
   return true;
 }
 
-static uint16_t rt_task_pending_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t target,
+static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t target,
     femu_slice_t query, femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
   bool full;
   if (!rt_task_response_view(query, arena, &full)) {
@@ -4698,10 +4812,6 @@ static uint16_t rt_task_pending_get(femu_fn_runtime_t *rt, const femu_fn_def_t *
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *record = &rt->outbox.active[i];
     if (!rt_task_record_named(record, queue, id)) continue;
-    if (record->attempt != 0U) {
-      *error = "Method Not Allowed";
-      return 405U;
-    }
     femu_json_val_t task;
     if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)record->event_json, record->event_json_len),
         arena, &task) != FEMU_JSON_OK) break;
@@ -4714,10 +4824,13 @@ static uint16_t rt_task_pending_get(femu_fn_runtime_t *rt, const femu_fn_def_t *
         !schedule || schedule->kind != FEMU_JSON_STRING || !deadline || deadline->kind != FEMU_JSON_STRING ||
         !body || body->kind != FEMU_JSON_STRING) break;
     rt_task_strict_answer(answer, name, url->u.str_val, &task, body->u.str_val, schedule->u.str_val,
-        creation->u.str_val, deadline->u.str_val, full, true, arena);
+        creation->u.str_val, deadline->u.str_val, full, record, arena);
     return 200U;
   }
   rt_task_name_state_t held = rt_task_name_state(rt, queue, id, name);
+  if (held == RT_TASK_NAME_FREE && rt_task_name_hold_ms(rt) == 0U) {
+    held = rt_task_completed_name_state(rt, name, RT_TASK_IMMEDIATE_LOOKUP_MS);
+  }
   if (held == RT_TASK_NAME_RETAINED) {
     *error = "The task no longer exists, though a task with this name existed recently. "
              "The task either successfully completed or was deleted.";
@@ -4805,10 +4918,10 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
     }
     femu_json_val_t parsed;
     if (item && strict && rt_slice_eq_cstr(req->method, "GET")) {
-      status = rt_task_pending_get(rt, queue, path.segments[7], req->query_raw, &arena, &answer, &error);
-      production_response = status != 405U;
+      status = rt_task_get(rt, queue, path.segments[7], req->query_raw, &arena, &answer, &error);
+      production_response = true;
       reason = status == 400U ? "Bad Request" : status == 503U ? "Service Unavailable" :
-               status == 405U ? "Method Not Allowed" : "Not Found";
+               "Not Found";
     } else if (item && rt_slice_eq_cstr(req->method, "DELETE")) {
       production_response = strict;
       if (queue == NULL) {
