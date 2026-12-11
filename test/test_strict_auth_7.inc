@@ -761,6 +761,9 @@ static uint16_t a7_idp(sac_env_t *e, const char *provider, const char *sub, cons
     }
   }
   encoded[n] = '\0';
+  /* The fixture IdP: productionExact verifies signed OIDC tokens instead (`auth.idpAssertions` "signed", Auth strict
+     8), so this unsigned assertion is sent as under `"idpAssertions":"fixture"`. */
+  e->svc.profile.auth_idp_assertions_signed = false;
   return sac_client(e, "signInWithIdp",
                     sa5_fmt(e, "{\"postBody\":\"providerId=%s&id_token=%s\",\"requestUri\":\"http://localhost\",\"returnSecureToken\":true}",
                             provider, encoded));
