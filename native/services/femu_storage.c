@@ -1715,14 +1715,14 @@ static femu_storage_upload_t *find_upload_slot(femu_services_t *svc, bool is_gcs
   return NULL;
 }
 
-static bool upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, femu_slice_t chunk, bool *out_over_budget) {
-  *out_over_budget = false;
-  if (chunk.len == 0U) return true;
+typedef enum { UPLOAD_APPENDED, UPLOAD_TOO_LARGE, UPLOAD_BUDGET_EXHAUSTED, UPLOAD_ALLOCATION_FAILED } upload_append_result_t;
+
+static upload_append_result_t upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, femu_slice_t chunk) {
+  if (chunk.len == 0U) return UPLOAD_APPENDED;
   uint64_t next_received = 0U;
   if (FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, (uint64_t)u->received, (uint64_t)chunk.len,
                                                  storage_upload_object_limit(svc), &next_received) != 0U) {
-    *out_over_budget = true;
-    return false;
+    return UPLOAD_TOO_LARGE;
   }
   size_t need = (size_t)next_received;
   if (need > u->cap) {
@@ -1734,24 +1734,20 @@ static bool upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, 
       }
       ncap *= 2U;
     }
-    if (ncap < need) {
-      *out_over_budget = true;
-      return false;
-    }
+    if (ncap < need) return UPLOAD_TOO_LARGE;
     size_t delta = ncap - u->cap;
     if (delta > (size_t)FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - svc->retained_upload_bytes) {
-      *out_over_budget = true;
-      return false;
+      return UPLOAD_BUDGET_EXHAUSTED;
     }
     uint8_t *nb = (uint8_t *)realloc(u->buf, ncap);
-    if (nb == NULL) return false;
+    if (nb == NULL) return UPLOAD_ALLOCATION_FAILED;
     u->buf = nb;
     u->cap = ncap;
     svc->retained_upload_bytes += delta;
   }
   memcpy(u->buf + u->received, chunk.ptr, chunk.len);
   u->received += chunk.len;
-  return true;
+  return UPLOAD_APPENDED;
 }
 
 static bool build_final_upload_media(const femu_services_t *svc,
@@ -2240,9 +2236,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!c_final) {
-        bool over_b = false;
-        if (!upload_append_bytes(svc, u, req->body, &over_b)) {
-          return over_b ? reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body);
+        if (appended != UPLOAD_APPENDED) {
+          return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)
                         : femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -2610,9 +2606,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!is_fin) {
-        bool over_b = false;
-        if (!upload_append_bytes(svc, u, req->body, &over_b)) {
-          return over_b ? reply_storage_err(true, arena, 413U, "Payload Too Large", "uploadTooLarge",
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body);
+        if (appended != UPLOAD_APPENDED) {
+          return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(true, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)
                         : femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -6248,6 +6244,19 @@ static void se_close_session(se_ctx_t *c, femu_storage_upload_t *u, femu_st_uplo
   u->state = state;
 }
 
+static bool se_append_refusal(se_ctx_t *c, femu_storage_upload_t *u, upload_append_result_t result) {
+  if (result == UPLOAD_ALLOCATION_FAILED) return se_oom(c);
+  if (result == UPLOAD_BUDGET_EXHAUSTED) {
+    femu_slice_t message = femu_slice_from_cstr("resumable upload byte budget exhausted");
+    return c->fb_dialect ? se_fb_err(c, 429U, message) : se_gcs_err(c, 429U, message, "rateLimitExceeded");
+  }
+  /* Actual object-size overflow is terminal. The cancelled query retains the ID, not its bytes. */
+  se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
+  u->received = 0U;
+  femu_slice_t message = femu_slice_from_cstr("object too large");
+  return c->fb_dialect ? se_fb_err(c, 413U, message) : se_gcs_err(c, 413U, message, "uploadTooLarge");
+}
+
 static const char *se_fb_session_status(const femu_storage_upload_t *u) {
   if (u->state == FEMU_ST_UPLOAD_ACTIVE) return "active";
   return u->state == FEMU_ST_UPLOAD_CANCELLED ? "cancelled" : "final";
@@ -6385,10 +6394,8 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       }
       return se_fb_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received));
     }
-    bool over_budget = false;
-    if (!upload_append_bytes(c->svc, u, c->req->body, &over_budget)) {
-      return over_budget ? se_fb_err(c, 413U, femu_slice_from_cstr("object too large")) : se_oom(c);
-    }
+    upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
+    if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   } else if (u->state == FEMU_ST_UPLOAD_DENIED) {
     /* A repeated finalize answers with the outcome of the first one. */
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
@@ -6482,9 +6489,6 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
 /* --- JSON API Dialect --- */
 
 static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
-    return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
-  }
   femu_slice_t reply;
   if (!se_finish_new(c, m, bytes) || !se_gcs_json(m, c->host, c->arena, &reply)) return se_oom(c);
   c->gcs_upload_event = true;
@@ -7684,26 +7688,29 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     }
     return found ? se_reply_gcs_object(c, &stored) : se_plain_status(c, 404U);
   }
+  bool finite_span = has_range && !open_ended && !status_check;
+  if (finite_span && (end < start || end == UINT64_MAX || end - start + 1ULL != (uint64_t)c->req->body.len)) {
+    return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
+  }
+  if (finite_span && has_total && end >= total) {
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("Content-Range exceeds the declared total"), "invalid");
+  }
+  uint64_t maximum = storage_upload_object_limit(c->svc);
+  if ((!has_range && (uint64_t)c->req->body.len > maximum) ||
+      (!status_check && has_total && total > maximum)) {
+    return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+  }
   bool finalize = !has_range;
-  if (open_ended) {
-    if (start != (uint64_t)u->received) {
-      return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
-    }
-  } else if (has_range && probe) {
+  if (has_range && probe) {
     if (!(has_total && total == (uint64_t)u->received)) return se_gcs_incomplete(c, u);
     finalize = true;
-  } else if (has_range && !star_zero) {
-    if (start != (uint64_t)u->received || end < start || end - start + 1ULL != (uint64_t)c->req->body.len) {
-      return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
-    }
+  } else if ((finite_span || open_ended) && start != (uint64_t)u->received) {
+    return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   se_session_mark_t mark = se_session_mark(u);
   if (!(has_range && probe)) {
-    bool over_budget = false;
-    if (!upload_append_bytes(c->svc, u, c->req->body, &over_budget)) {
-      return over_budget ? se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge")
-                         : se_oom(c);
-    }
+    upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
+    if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
     if (has_range && has_total) {
       if ((uint64_t)u->received > total) {
         return se_gcs_err(c, 400U, femu_slice_from_cstr("upload size mismatch"), "invalid");
@@ -7839,6 +7846,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (content_type.len > 0U) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, doc);
+  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
+    return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+  }
   if (!se_upload_guard(c, bucket, name, &pre)) return true;
   return se_gcs_commit(c, &m, bytes);
 }

@@ -338,21 +338,32 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     CHECK(s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
     CHECK(s5_json_put(&s, session, "bytes 2-3/*", "cd") == 413U);
     CHECK(s7_absent(&s, S7D_BUCKET, "chunks-ok.bin"));
-    CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 200U);
-    CHECK(s7d_stored_size(&s, "chunks-ok.bin", 3U));
+    CHECK(s5_json_put(&s, session, "bytes */*", "") == 499U);
+    CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 499U);
+    CHECK(s7_absent(&s, S7D_BUCKET, "chunks-ok.bin"));
     session = s7d_json_session(&s, "declared-ok.bin");
     CHECK(s5_json_put(&s, session, "bytes 0-1/3", "ab") == 308U);
     CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 200U);
     CHECK(s7d_stored_size(&s, "declared-ok.bin", 3U));
+
+    /* Capacity refusal keeps the session available, unlike an object-size abort. */
+    session = s7d_json_session(&s, "budget-ok.bin");
+    size_t before_budget = s.e.svc.retained_upload_bytes;
+    s.e.svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES;
+    CHECK(s5_json_put(&s, session, "bytes 0-0/*", "a") == 429U);
+    s.e.svc.retained_upload_bytes = before_budget;
+    CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
+    CHECK(s7d_stored_size(&s, "budget-ok.bin", 3U));
 
     /* Firebase resumable: chunks then a separate finalize, and one `upload, finalize` with the whole object. */
     session = s7d_fb_session(&s, "fb-sep-ok.bin");
     CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
     CHECK(s5_fb_command(&s, session, "upload", "2", "cd") == 413U);
     CHECK(s7_absent(&s, S7D_BUCKET, "fb-sep-ok.bin"));
-    CHECK(s5_fb_command(&s, session, "upload", "2", "c") == 200U);
-    CHECK(s5_fb_command(&s, session, "finalize", "3", "") == 200U);
-    CHECK(s7d_stored_size(&s, "fb-sep-ok.bin", 3U));
+    CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
+    CHECK(strcmp(s2_header("x-goog-upload-status"), "cancelled") == 0);
+    CHECK(s5_fb_command(&s, session, "upload", "2", "c") == 400U);
+    CHECK(s7_absent(&s, S7D_BUCKET, "fb-sep-ok.bin"));
     session = s7d_fb_session(&s, "fb-one-ok.bin");
     CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "abc") == 200U);
     CHECK(s7d_stored_size(&s, "fb-one-ok.bin", 3U));
