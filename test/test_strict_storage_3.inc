@@ -1772,14 +1772,17 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_public_url(void) {
     CHECK(!s3_is_public(&s, "a.txt"));
     s2_close(&s);
   }
-  /* The emulator profile serves the public URL to anyone and keeps no ACL (its 501). */
+  /* The emulator accepts the ACL insert without setting the public flag. */
   s2_env_t s;
   s3_open_profile(&s, false);
   (void)s3_upload(&s, "a.txt", "hello");
   CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U && s2_body_is("hello"));
-  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 501U);
+  CHECK(s3_make_public(&s, S3_BUCKET, "a.txt", false) == 200U);
+  CHECK(s3_object(&s, "GET", "a.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "2"));
   CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET "/o/a.txt/acl/allUsers", "") == 501U);
   CHECK(s3_call(&s, "DELETE", S3_B "/o/a.txt/acl/allUsers", "") == 501U);
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_STRICT);
+  CHECK(!s3_is_public(&s, "a.txt"));
   s2_close(&s);
 }
 

@@ -273,6 +273,15 @@ static void s7c_acl_insert_row(bool strict, bool canonical, const char *body_kin
   CHECK(s3_call(&s, "GET", S3_B "/o/a.txt", "") == 200U && s3_gen_of(s3_body(&s)) == generation);
   CHECK(s3_str_is(&s, "metageneration", accepted ? "2" : "1"));
   CHECK(s3_call(&s, "GET", acl, "") == (strict && !canonical ? 400U : 404U));
+  if (strict && missing) {
+    CHECK(s3_call(&s, "POST", acl, "{\"entity\":\"allUsers\"}") == 400U);
+    CHECK(s3_call(&s, "POST", acl, "{\"role\":\"READER\"}") == 400U);
+    CHECK(s3_call(&s, "POST", acl, "{\"entity\":true,\"role\":17}") == 400U);
+  }
+  if (!strict && missing) {
+    CHECK(s3_call(&s, "POST", acl, "{\"entity\":true,\"role\":17}") == 200U);
+    CHECK(s3_str_is(&s, "id", mf_fmt(S3_BUCKET "/a.txt/%" PRIu64 "/allUsers", generation)));
+  }
   s2_close(&s);
 }
 
