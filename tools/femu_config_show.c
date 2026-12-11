@@ -106,6 +106,13 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "A local fixture credential: under the strict profile the Pub/Sub endpoint then accepts only one Authorization header exactly equal to \"Bearer <token>\". The emulator profile ignores it. Never reuse a production credential."},
     {"pubsub.deadLetterAuthorization",
      "Whether strict dead-letter forwarding needs production's grants: the Pub/Sub service agent (service-<projectNumber>@gcp-sa-pubsub.iam.gserviceaccount.com) as roles/pubsub.subscriber on the source subscription and roles/pubsub.publisher on the dead-letter topic. The development default \"implicit\" forwards as if both were granted, so a test of dead lettering needs no project number and no SetIamPolicy calls. \"iam\" is production's rule (the default under productionExact, strict profile only): nothing is forwarded until both grants exist."},
+    {"storage.bufferedBodyBudgetBytes",
+     "Process-wide budget for concurrently buffered Storage request bodies, in bytes. Defaults to 1073741824."},
+    {"storage.spillObjectBytes",
+     "Committed Storage objects of at least this many bytes keep their bytes in temporary files under the daemon's "
+     "temp root instead of memory. Unset, every object stays in memory, as production has no such setting. Reads, "
+     "digests, generations and limits are unchanged; a failed spill write answers 503 with Retry-After: 1. "
+     "A resumable upload session keeps its received bytes in a temporary file once they reach that size."},
     {"storage.maxObjectBytes",
      "Maximum bytes in one Storage object. Defaults to 268435456; the request body limit is this value plus 4194304 bytes."},
     {"storage.maxStoredBytes",
@@ -426,6 +433,14 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_boolean(view, "auth.allowUnsignedIdTokens",
                         femu_profile_development_default_source(p, FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS),
                         p->auth_allow_unsigned_id_tokens);
+  show_priority_number(view, "storage.bufferedBodyBudgetBytes", NULL,
+                       p->storage_buffered_body_budget_bytes != 0U ? p->storage_buffered_body_budget_bytes
+                                                                  : UINT64_C(1073741824));
+  if (p->storage_spill_object_bytes != 0U) {
+    show_priority_number(view, "storage.spillObjectBytes", NULL, p->storage_spill_object_bytes);
+  } else {
+    show_priority_text(view, "storage.spillObjectBytes", NULL, NULL);
+  }
   show_priority_number(view, "storage.maxObjectBytes", NULL,
                        p->storage_max_object_bytes != 0U ? p->storage_max_object_bytes : FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_BYTES);
   if (p->storage_max_stored_bytes != 0U) {

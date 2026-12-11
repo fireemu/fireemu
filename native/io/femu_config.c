@@ -1603,7 +1603,7 @@ static bool config_parse_document(femu_slice_t text,
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
-  if (ok && femu_json_parse_ex(json, arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
+  if (ok && femu_json_parse_unsigned(json, arena, opts, &root) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
   if (ok) ok = read_document(&c, &root, arena);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);

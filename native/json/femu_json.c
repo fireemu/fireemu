@@ -223,7 +223,8 @@ typedef struct {
   size_t pos;
   uint32_t max_depth;
   bool allow_nonfinite_float;
-  bool preserve_number_kinds;
+  bool preserve_unsigned;
+  bool preserve_negative_zero;
   femu_arena_t *arena;
 } json_parser_t;
 
@@ -441,7 +442,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
 
   if (is_int) {
     uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
-    if (!neg && p->preserve_number_kinds) limit = UINT64_MAX;
+    if (!neg && p->preserve_unsigned) limit = UINT64_MAX;
     uint64_t acc = 0ULL;
     bool fits = true;
     for (size_t i = digits_start; i < p->pos; i++) {
@@ -452,7 +453,7 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
       }
     }
     if (fits) {
-      if (p->preserve_number_kinds && neg && acc == 0ULL) {
+      if (p->preserve_negative_zero && neg && acc == 0ULL) {
         out_val->kind = FEMU_JSON_DOUBLE;
         out_val->u.double_val = -0.0;
         return FEMU_JSON_OK;
@@ -772,7 +773,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
 static femu_json_err_t parse_document(femu_slice_t input,
                                       femu_arena_t *arena,
                                       femu_json_parse_opts_t opts,
-                                      bool preserve_number_kinds,
+                                      bool preserve_unsigned, bool preserve_negative_zero,
                                       femu_json_val_t *out_root,
                                       size_t *out_err_offset) {
   if (out_err_offset != NULL) {
@@ -794,7 +795,8 @@ static femu_json_err_t parse_document(femu_slice_t input,
   p.pos = femu_json_skip_ws(input.ptr, input.len, 0U);
   p.max_depth = eff_max_depth;
   p.allow_nonfinite_float = opts.allow_nonfinite_float;
-  p.preserve_number_kinds = preserve_number_kinds;
+  p.preserve_unsigned = preserve_unsigned;
+  p.preserve_negative_zero = preserve_negative_zero;
   p.arena = arena;
 
   if (p.pos >= p.len) {
@@ -821,12 +823,17 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
                                    femu_json_parse_opts_t opts,
                                    femu_json_val_t *out_root,
                                    size_t *out_err_offset) {
-  return parse_document(input, arena, opts, false, out_root, out_err_offset);
+  return parse_document(input, arena, opts, false, false, out_root, out_err_offset);
+}
+
+femu_json_err_t femu_json_parse_unsigned(femu_slice_t input, femu_arena_t *arena, femu_json_parse_opts_t opts,
+                                         femu_json_val_t *out_root) {
+  return parse_document(input, arena, opts, true, false, out_root, NULL);
 }
 
 femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root) {
   const femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH, false};
-  return parse_document(input, arena, opts, true, out_root, NULL);
+  return parse_document(input, arena, opts, true, true, out_root, NULL);
 }
 
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key) {
