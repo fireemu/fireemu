@@ -8928,10 +8928,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       resuming = resumed == AUTH_OIDC_VERIFIED;
     }
     const femu_json_val_t *jru = femu_json_object_get(&jb, femu_slice_from_cstr("requestUri"));
-    if (jru == NULL || jru->kind != FEMU_JSON_STRING || jru->u.str_val.len == 0U) {
+    if (jru == NULL || jru->kind != FEMU_JSON_STRING) {
       return auth_reply_invalid(arena, "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
-    if (!valid_http_uri(jru->u.str_val)) {
+    if (!auth_idp_uri_is_absolute(jru->u.str_val)) {
       return auth_reply_invalid(arena, "INVALID_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
     }
     /* Strict with signed assertions (AUTH-FEDERATION owner decision O4) verifies the ID token with the issuer keys

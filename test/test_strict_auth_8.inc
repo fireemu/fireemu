@@ -186,6 +186,21 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_signed_sign_in(void) {
     CHECK(a8_signed_in(&x, body));
     CHECK(strcmp(sa2_member(&x.e, "localId"), uid) == 0);
     CHECK(a8_users(&x) == 1L);
+
+    const char *token = a8_token(&x, a8_claims(&x, ""));
+    const char *callbacks[] = {"https://localhost/callback", "HTTPS://localhost/callback", "com.example.app:/callback",
+                               "/callback", "1protocol:/callback", ""};
+    for (size_t i = 0U; i < sizeof(callbacks) / sizeof(callbacks[0]); i++) {
+      const char *callback = sa5_fmt(&x.e, "{\"requestUri\":\"%s\",\"postBody\":\"providerId=" A8_PROVIDER
+                                          "&id_token=%s\",\"returnSecureToken\":true}", callbacks[i], token);
+      if (i < 3U) {
+        CHECK(a8_signed_in(&x, callback));
+        CHECK(strcmp(sa2_member(&x.e, "localId"), uid) == 0);
+      } else {
+        CHECK(a8_refused(&x, callback, "INVALID_REQUEST_URI"));
+      }
+    }
+    CHECK(a8_refused(&x, "{}", "MISSING_REQUEST_URI"));
     sac_close(&x.e);
   }
 }

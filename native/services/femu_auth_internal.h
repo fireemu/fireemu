@@ -141,6 +141,9 @@ typedef enum { AUTH_OIDC_JWS_OK = 0, AUTH_OIDC_JWS_UNPARSABLE } auth_oidc_jws_t;
  * first check); any other shape is unparsable. The parts point into `token`. */
 auth_oidc_jws_t auth_oidc_split_jws(femu_slice_t token, femu_slice_t out_parts[3]);
 
+/* Whether an IdP callback URI starts with an absolute URI scheme. */
+bool auth_idp_uri_is_absolute(femu_slice_t uri);
+
 /* What a verified ID token says: the provider and token of the request, the claims (an object), whose identity it
  * is, its nonce and expiry, the configuration that verified it, and the key of the nonce-bearing credential. */
 typedef struct {
