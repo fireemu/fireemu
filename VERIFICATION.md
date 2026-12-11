@@ -105,6 +105,10 @@ The REST query integration is checked against the Rust daemon on loopback and wi
 
 An ordinary count-only aggregation samples the latest snapshot time without establishing a read floor. A later write at that instant can appear in an explicit replay of the same read time. The `FirestoreOrdinaryCountClock` model checks the visibility rule, the effect of existing read and commit floors, and the order of two successive writes. Its legacy configuration reproduces the extra microsecond caused by recording a COUNT as a read floor. REST comparisons against the Rust daemon and a PICT matrix exercise commit times and replay visibility. A gRPC test covers the same latest-count decision. Other aggregate operations and consistency options use the existing snapshot paths.
 
+### Firestore clock isolation
+
+The commit floor, observed read floor, and bounded history ring belong to a Firestore project/database namespace. Historical entries retain copy-on-write views of the shared document tree, and lookups use the requested namespace's ring. A checkpoint retains the applicable namespace histories alongside the existing document and service state. The `FirestoreNamespaceClock` model checks bounded interleavings of reads, writes and checkpoint restoration. Its two negative configurations expose a shared clock floor and a shared chronological history independently. The model abstracts B+Tree ownership, while the REST and lifecycle suites exercise the implementation.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:

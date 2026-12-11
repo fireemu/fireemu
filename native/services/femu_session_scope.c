@@ -14,6 +14,7 @@ struct femu_session_snap {
   char clock[64];
   femu_cow_btree_t trees[3]; /* views of the session's Auth store and of the Cloud Storage and Firestore trees */
   uint64_t bytes;
+  femu_fs_timeline_t *fs_timelines;
 };
 
 static femu_session_registry_t *scope_registry(const femu_services_t *svc) {
@@ -24,6 +25,7 @@ static femu_session_registry_t *scope_registry(const femu_services_t *svc) {
 static void snap_free(femu_session_snap_t *snap) {
   if (snap == NULL) return;
   for (size_t i = 0U; i < 3U; i++) femu_btree_destroy(&snap->trees[i]);
+  femu_fs_timeline_list_destroy(snap->fs_timelines);
   free(snap);
 }
 
@@ -351,6 +353,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
   if (!scope_put_back(svc, reg, project, SCOPE_RESET, NULL)) return 500U;
+  femu_fs_timeline_replace(svc, &project, NULL);
   (void)femu_sessions_advance(reg, session);
   return 200U;
 }
@@ -427,6 +430,7 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
     if (ok) snap->bytes += keys.bytes;
   }
   femu_arena_destroy(&arena);
+  ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
   uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
   if (!ok || snap->bytes > FEMU_SESSION_SNAPSHOT_BYTES_MAX - others) {
     snap_free(snap);
@@ -454,7 +458,13 @@ uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_
   size_t at = snap_find(snaps, name, &found);
   if (!found) return 404U;
   const femu_session_snap_t *snap = snaps->items[at];
-  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) return 500U;
+  femu_fs_timeline_t *clock = NULL;
+  if (!femu_fs_timeline_clone_list(snap->fs_timelines, &clock)) return 500U;
+  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+    femu_fs_timeline_list_destroy(clock);
+    return 500U;
+  }
+  femu_fs_timeline_replace(svc, &project, clock);
   (void)femu_sessions_advance(reg, session);
   if (out_clock != NULL) *out_clock = snap->clock;
   return 200U;
@@ -481,6 +491,7 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
   if (!scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) return 500U;
+  femu_fs_timeline_replace(svc, &project, NULL);
   return femu_sessions_remove(reg, session);
 }
 

@@ -345,6 +345,8 @@ typedef struct {
   size_t source_len;
 } femu_fs_database_ruleset_t;
 
+typedef struct femu_fs_timeline femu_fs_timeline_t;
+
 /* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
 
 typedef struct {
@@ -360,14 +362,11 @@ typedef struct {
   uint64_t mutation_seq;
   uint64_t next_tx_id;
   uint64_t next_write_stream_seq;
-  bool has_last_commit_ns;
-  femu_i128_t last_commit_ns;
-  bool has_last_read_ns;
+  femu_fs_timeline_t *fs_timelines;
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
   bool has_fs_created_ns;
   femu_i128_t fs_created_ns;
-  femu_i128_t last_read_ns;
   femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
   /* Lock contention handshake with the server, for the request being dispatched: the server sets
    * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears
@@ -377,9 +376,6 @@ typedef struct {
   bool tx_wait_contended;
   uint64_t rolled_back_ids[256];
   size_t rolled_back_head;
-  femu_tx_history_entry_t history[FEMU_TX_HISTORY_SLOTS];
-  size_t history_head;
-  size_t history_count;
   femu_storage_upload_t uploads[FEMU_MAX_STORAGE_UPLOADS];
   size_t retained_upload_bytes;
   bool snap_valid[FEMU_BTREE_MAX_SNAPSHOTS];
@@ -388,13 +384,7 @@ typedef struct {
   uint64_t snap_uid_seq[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t snap_oob_seq[FEMU_BTREE_MAX_SNAPSHOTS];
   uint64_t snap_storage_gen[FEMU_BTREE_MAX_SNAPSHOTS];
-  bool snap_has_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];
-  femu_i128_t snap_last_commit_ns[FEMU_BTREE_MAX_SNAPSHOTS];
-  bool snap_has_last_read_ns[FEMU_BTREE_MAX_SNAPSHOTS];
-  femu_i128_t snap_last_read_ns[FEMU_BTREE_MAX_SNAPSHOTS];
-  femu_tx_history_entry_t snap_history[FEMU_BTREE_MAX_SNAPSHOTS][FEMU_TX_HISTORY_SLOTS];
-  size_t snap_history_head[FEMU_BTREE_MAX_SNAPSHOTS];
-  size_t snap_history_count[FEMU_BTREE_MAX_SNAPSHOTS];
+  femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
   /* The emulator's project: the audience an ID token must name to be taken by Firestore, Storage and callables
@@ -499,6 +489,14 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
 bool femu_services_reset_all(femu_services_t *svc); /* false: out of memory, nothing was reset */
 void femu_services_bump_incarnation(femu_services_t *svc);
+
+/* Firestore clock/history ownership for the session checkpoint and named-project lifecycle. */
+bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
+bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timeline_t **out);
+void femu_fs_timeline_list_destroy(femu_fs_timeline_t *list);
+void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list);
+void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool keep_commit);
+
 
 /* Forgets the wait record of the request `owner` (it was answered, timed out, or its client went
  * away). */

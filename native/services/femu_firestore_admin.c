@@ -854,6 +854,7 @@ static bool fsa_drop_documents(femu_services_t *svc, femu_slice_t project, femu_
     return false;
   }
   femu_btree_adopt_fork(svc->firestore_store, &staged);
+  femu_fs_timeline_reset_database(svc, project, database, false);
   if (any) femu_services_bump_incarnation(svc);
   return true;
 }

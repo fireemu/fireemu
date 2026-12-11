@@ -1,0 +1,11 @@
+Namespace	TargetBefore	SourceWrites
+OtherDatabase	Empty	Two
+OtherProject	Empty	Two
+Same	Empty	Two
+OtherDatabase	Seeded	Churn
+OtherProject	Seeded	Churn
+Same	Seeded	Two
+OtherDatabase	Empty	Churn
+Same	Seeded	One
+OtherProject	Empty	One
+OtherDatabase	Seeded	One

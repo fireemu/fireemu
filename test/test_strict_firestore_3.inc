@@ -15,6 +15,7 @@
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_zero_count_pict) \
   X(test_strict_firestore_3_count_clock_pict) \
+  X(test_strict_firestore_3_namespace_clock_pict) \
   X(test_strict_firestore_3_name_cursor_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
@@ -746,8 +747,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
               (groups[g].all_zero && mode == LATEST));
         if (mode == READ_TIME) CHECK(strcmp(got_read_time, read_time) == 0);
         if (groups[g].all_zero && mode == LATEST) {
-          sf3_put(&c, "items/after", "{\"n\":{\"integerValue\":\"3\"}}");
-          CHECK(femu_i128_cmp(c.svc.last_commit_ns, c.now) == 0);
+          char wrote_at[FEMU_RFC3339_MAX_BYTES], expected[FEMU_RFC3339_MAX_BYTES];
+          CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/after", "", "owner",
+                        "{\"fields\":{\"n\":{\"integerValue\":\"3\"}}}", &rb) == 200U);
+          CHECK(fsc_json_str(rb, "updateTime", wrote_at, sizeof(wrote_at)));
+          CHECK(femu_format_rfc3339(c.now, true, expected, NULL) == FEMU_CLOCK_OK);
+          CHECK(strcmp(wrote_at, expected) == 0);
         }
       }
     }
@@ -843,6 +848,90 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_count_clock_pict(void) {
   }
   CHECK(ferror(table) == 0 && fclose(table) == 0);
   CHECK(cases == 26U);
+}
+
+/* Frozen-clock write and replay isolation across Firestore resource namespaces. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_namespace_clock_pict(void) {
+  static const char source[] = "/v1/projects/p1/databases/(default)/documents";
+  static const char named[] = "/v1/projects/p1/databases/other-db/documents";
+  static const char other[] = "/v1/projects/p2/databases/(default)/documents";
+  static const char aggregate[] =
+      "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+      "\"aggregations\":[{\"alias\":\"c\",\"count\":{}}]}}";
+  const int64_t seconds = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1;
+  char instant[FEMU_RFC3339_MAX_BYTES];
+  const femu_i128_t frozen = femu_i128_from_sec_nanos(seconds, 0U);
+  CHECK(femu_format_rfc3339(frozen, true, instant, NULL) == FEMU_CLOCK_OK);
+  FILE *table = fopen("verification/pict/firestore-namespace-clock.tsv", "r");
+  CHECK(table != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char relation[24], prior[24], volume[24];
+    CHECK(sscanf(row, "%23s %23s %23s", relation, prior, volume) == 3);
+    bool same = strcmp(relation, "Same") == 0;
+    bool named_database = strcmp(relation, "OtherDatabase") == 0;
+    CHECK(same || named_database || strcmp(relation, "OtherProject") == 0);
+    const char *target = same ? source : named_database ? named : other;
+    bool seeded = strcmp(prior, "Seeded") == 0;
+    CHECK(seeded || strcmp(prior, "Empty") == 0);
+    bool churn = strcmp(volume, "Churn") == 0;
+    bool twice = strcmp(volume, "Two") == 0;
+    CHECK(churn || twice || strcmp(volume, "One") == 0);
+    unsigned writes = churn ? FEMU_TX_HISTORY_SLOTS + 1U : twice ? 2U : 1U;
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("other-db")));
+    femu_slice_t rb;
+    char path[256];
+    char first_seed_time[FEMU_RFC3339_MAX_BYTES];
+    bool historical = churn && seeded;
+    if (seeded) {
+      snprintf(path, sizeof(path), "%s/items/seed", target);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+      CHECK(fsc_json_str(rb, "updateTime", first_seed_time, sizeof(first_seed_time)));
+      if (historical) {
+        snprintf(path, sizeof(path), "%s/items/second-seed", target);
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+      }
+    }
+    c.now = frozen;
+    for (unsigned i = 0U; i < writes; i++) {
+      snprintf(path, sizeof(path), "%s/items/source-%u", source, i);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    }
+    char time[FEMU_RFC3339_MAX_BYTES], expected[FEMU_RFC3339_MAX_BYTES];
+    snprintf(path, sizeof(path), "%s:runAggregationQuery", target);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", aggregate, &rb) == 200U);
+    CHECK(fsc_json_str(rb, "readTime", time, sizeof(time)));
+    CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, same ? (writes - 1U) * 1000U : 0U),
+                                true, expected, NULL) == FEMU_CLOCK_OK);
+    if (strcmp(time, expected) != 0) fprintf(stderr, "%s %s %s clock: got %s, want %s\n", relation, prior, volume, time, expected);
+    CHECK(strcmp(time, expected) == 0);
+
+    snprintf(path, sizeof(path), "%s/items/target", target);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", time, sizeof(time)));
+    CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, same ? writes * 1000U : 0U), true, expected,
+                                NULL) == FEMU_CLOCK_OK);
+    CHECK(strcmp(time, expected) == 0);
+
+    char replay[384];
+    snprintf(replay, sizeof(replay), "{\"readTime\":\"%s\",%s", instant, aggregate + 1);
+    snprintf(path, sizeof(path), "%s:runAggregationQuery", target);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", replay, &rb) == 200U);
+    CHECK(fsc_has(rb, historical ? "\"c\":{\"integerValue\":\"3\"}" :
+                     seeded ? "\"c\":{\"integerValue\":\"2\"}" : "\"c\":{\"integerValue\":\"1\"}"));
+    if (historical) {
+      snprintf(replay, sizeof(replay), "{\"readTime\":\"%s\",%s", first_seed_time, aggregate + 1);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", replay, &rb) == 200U);
+      CHECK(fsc_has(rb, "\"c\":{\"integerValue\":\"1\"}"));
+    }
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
 }
 
 /* Only a strict cursor ordered by the document name requires a reference at that position. */
@@ -1094,8 +1183,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     n = fsc_pb_bytes(req, n, 2U, saq, sqn);
     c.now = femu_i128_from_sec_nanos((int64_t)now_secs + 1LL, 0U);
     CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
-    sf3_put(&c, "qn/after", "{\"n\":{\"integerValue\":\"1\"}}");
-    CHECK(femu_i128_cmp(c.svc.last_commit_ns, c.now) == 0);
+    femu_slice_t rb;
+    char wrote_at[FEMU_RFC3339_MAX_BYTES], expected_time[FEMU_RFC3339_MAX_BYTES];
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/qn/after", "", "owner",
+                  "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", wrote_at, sizeof(wrote_at)));
+    CHECK(femu_format_rfc3339(c.now, true, expected_time, NULL) == FEMU_CLOCK_OK);
+    CHECK(strcmp(wrote_at, expected_time) == 0);
   }
   sf_close(&c);
   /* The emulator profile keeps serving the composite query (no gate without explain). */
