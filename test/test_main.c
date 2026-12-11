@@ -12000,6 +12000,80 @@ static void check_functions_task_manifest(void) {
   femu_fn_registry_destroy(&registry);
 }
 
+static void check_task_concurrent_enqueue(femu_server_t *srv, const char *queue, const char *id,
+                                          const char *schedule) {
+  char body[512], req[1024], time_json[96] = "";
+  uint8_t response[8192];
+  if (schedule != NULL) {
+    int n = snprintf(time_json, sizeof(time_json), "\"scheduleTime\":\"%s\",", schedule);
+    CHECK(n > 0 && (size_t)n < sizeof(time_json));
+  }
+  int len = snprintf(body, sizeof(body),
+      "{\"task\":{%s\"name\":\"projects/demo-m7/locations/us-central1/queues/%s/tasks/%s\","
+      "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7fX0=\"}}}", time_json, queue, id);
+  CHECK(len > 0 && (size_t)len < sizeof(body));
+  int n = snprintf(req, sizeof(req),
+      "POST /projects/demo-m7/locations/us-central1/queues/%s/tasks HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+      queue, len, body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  CHECK(loopback_exchange_eof(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], (const uint8_t *)req,
+                              (size_t)n, response, sizeof(response)) > 0U);
+  CHECK(strstr((const char *)response, "200 OK") != NULL);
+}
+
+static void check_task_rate_boundaries(void) {
+  static const uint64_t ticks[] = {499999999ULL, 500000000ULL, 999999999ULL, 1000000000ULL, 2000000000ULL};
+  static const char *const tick_names[] = {"FirstBefore", "FirstAt", "SecondBefore", "SecondAt", "Last"};
+  static const unsigned expected[2][5][2] = {
+      {{0U,0U}, {0U,0U}, {0U,0U}, {2U,1U}, {3U,1U}},
+      {{0U,0U}, {1U,1U}, {1U,1U}, {2U,1U}, {3U,1U}},
+  };
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    femu_fn_task_rate_t bucket[2];
+    unsigned deliveries[2] = {0U, 0U};
+    for (unsigned q = 0U; q < 2U; q++) femu_fn_task_rate_init(&bucket[q], 2.0, strict != 0U, 0U);
+    for (unsigned t = 0U; t < 5U; t++) {
+      for (unsigned q = 0U; q < 2U; q++) {
+        femu_fn_task_rate_refill(&bucket[q], 2.0, strict != 0U, ticks[t]);
+        while (deliveries[q] < (q == 0U ? 3U : 1U) && femu_fn_task_rate_ready(&bucket[q], strict != 0U)) {
+          femu_fn_task_rate_take(&bucket[q], strict != 0U);
+          deliveries[q]++;
+        }
+      }
+      FILE *rows = fopen("verification/pict/functions-task-rate.tsv", "r");
+      char row[96];
+      CHECK(rows != NULL && fgets(row, sizeof(row), rows) != NULL);
+      unsigned checked = 0U;
+      while (fgets(row, sizeof(row), rows) != NULL) {
+        char profile[16], tick[16], queue[16];
+        CHECK(sscanf(row, "%15s %15s %15s", profile, tick, queue) == 3);
+        if ((strcmp(profile, "Strict") == 0) != (strict != 0U) || strcmp(tick, tick_names[t]) != 0) continue;
+        unsigned q = strcmp(queue, "Work") == 0 ? 0U : 1U;
+        CHECK(deliveries[q] == expected[strict][t][q]);
+        checked++;
+      }
+      CHECK(checked == 2U && fclose(rows) == 0);
+    }
+  }
+  femu_fn_task_rate_t bucket;
+  femu_fn_task_rate_init(&bucket, 1.0, true, 100U);
+  for (unsigned i = 0U; i < 10U; i++) {
+    CHECK(femu_fn_task_rate_ready(&bucket, true));
+    femu_fn_task_rate_take(&bucket, true);
+  }
+  CHECK(!femu_fn_task_rate_ready(&bucket, true));
+  femu_fn_task_rate_init(&bucket, 3.0, true, 100U);
+  CHECK(bucket.period_nanos == 333333334U);
+  femu_fn_task_rate_init(&bucket, 0.5, false, 0U);
+  femu_fn_task_rate_refill(&bucket, 0.5, false, 1000000000U);
+  CHECK(!femu_fn_task_rate_ready(&bucket, false) && bucket.tokens == 0.5);
+  femu_fn_task_rate_refill(&bucket, 0.5, false, 2000000000U);
+  CHECK(femu_fn_task_rate_ready(&bucket, false));
+  femu_fn_task_rate_take(&bucket, false);
+  CHECK(bucket.tokens == 0.0);
+}
+
 static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16_t control_port, bool strict) {
   char req[1024], body[512];
   uint8_t response[16384];
@@ -12186,6 +12260,7 @@ static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, 
 }
 
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
+  check_task_rate_boundaries();
   check_functions_task_manifest();
   check_functions_task_retry();
   check_task_stat_window();
@@ -12546,6 +12621,25 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskWorkerRevision.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n"
       "export function taskWorkerBounce(_req,res){res.status(204).end();setImmediate(()=>process.exit(7))}\n"
       "taskWorkerBounce.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
+  CHECK(fputs(
+      "\nconst concurrencyGate = new URL('./release-concurrent-tasks', import.meta.url);\n"
+      "let concurrentTasks=[];const asyncGate=new Int32Array(new SharedArrayBuffer(4));\n"
+      "async function holdConcurrentTask(req,res){ concurrentTasks.push(req.headers['x-cloudtasks-taskname']);"
+      "while(!taskMarkerExists(concurrencyGate)) await Atomics.waitAsync(asyncGate,0,0,10).value;"
+      "res.status(204).end(); }\n"
+      "export function taskConcurrencyWork(req,res){return holdConcurrentTask(req,res)}\n"
+      "taskConcurrencyWork.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:2}}};\n"
+      "export function taskConcurrencyOther(req,res){return holdConcurrentTask(req,res)}\n"
+      "taskConcurrencyOther.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:1}}};\n"
+      "export async function concurrencyOrdinary(){while(!taskMarkerExists(concurrencyGate)) "
+      "await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
+      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,eventTrigger:{"
+      "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency'}}};\n"
+      "export async function concurrencyOrdinaryFast(){concurrentTasks.push('ordinary-fast')}\n"
+      "concurrencyOrdinaryFast.__endpoint={platform:'gcfv2',eventTrigger:{"
+      "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency-fast'}}};\n"
+      "export function taskConcurrencyReadback(_req,res){res.json(concurrentTasks)}\n"
+      "taskConcurrencyReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -12652,6 +12746,19 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
 
   uint16_t task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
   CHECK(task_port != 0U && task_port != fnport);
+  /* Fill the emulator buckets while preserving this fixture's wall-clock assertions. */
+  static const char prime_clock[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":1}";
+  static const char rewind_clock_body[] = "{\"instant\":\"2023-11-14T22:15:00Z\",\"allowBackwards\":true}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)prime_clock, sizeof(prime_clock) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  n = snprintf(req, sizeof(req),
+      "POST /v1/sessions/default/clock:set HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", sizeof(rewind_clock_body) - 1U, rewind_clock_body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rows = fopen("verification/pict/functions-tasks-port.tsv", "r");
   CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
   unsigned task_route_rows = 0U;
@@ -13497,6 +13604,138 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
 
   check_task_management(&srv, task_port, cport, true);
+
+  static const char *const task_ids[] = {"one", "two", "three", "four"};
+  for (size_t i = 0U; i < sizeof(task_ids) / sizeof(task_ids[0]); i++) {
+    const char *queue = i == 3U ? "taskConcurrencyOther" : "taskConcurrencyWork";
+    check_task_concurrent_enqueue(&srv, queue, task_ids[i], NULL);
+  }
+  unsigned concurrency_rows = 0U;
+  rows = fopen("verification/pict/functions-task-concurrency.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  static const char concurrent_readback[] =
+      "GET /demo-m7/us-central1/taskConcurrencyReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static const char concurrent_event[] =
+      "POST /v1/sessions/default/pubsub/topics/task-concurrency:publish HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"messages\":[{}]}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)concurrent_event, sizeof(concurrent_event) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  bool event_timed_out = false;
+  for (unsigned p = 0U; p < 300U; p++) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "background function execution timed out") != NULL) {
+      event_timed_out = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  CHECK(event_timed_out);
+  /* The timed-out background callback still waits on the gate. A different callback can use spare capacity. */
+  static const char fast_event[] =
+      "POST /v1/sessions/default/pubsub/topics/task-concurrency-fast:publish HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"messages\":[{}]}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)fast_event, sizeof(fast_event) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  bool fast_completed = false;
+  for (unsigned p = 0U; p < 100U; p++) {
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "\"ordinary-fast\"") != NULL) {
+      fast_completed = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  CHECK(fast_completed);
+
+  FILE *admission_rows = fopen("verification/pict/functions-shared-admission.tsv", "r");
+  CHECK(admission_rows != NULL);
+  unsigned admission_checks = 0U;
+  uint64_t saved_global = srv.functions_max_running;
+  for (unsigned phase = 0U; phase < 2U; phase++) {
+    if (phase == 1U) {
+      CHECK(snprintf(release_path, sizeof(release_path), "%s/release-concurrent-tasks", fn_dir) > 0);
+      release = fopen(release_path, "w");
+      CHECK(release != NULL && fclose(release) == 0);
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+      CHECK(unlink(release_path) == 0);
+      rewind(rows);
+      CHECK(fgets(task_row, sizeof(task_row), rows) != NULL);
+    }
+    rewind(admission_rows);
+    char admission_row[96];
+    CHECK(fgets(admission_row, sizeof(admission_row), admission_rows) != NULL);
+    while (fgets(admission_row, sizeof(admission_row), admission_rows) != NULL) {
+      char stage[16], limit[16], observation[24];
+      CHECK(sscanf(admission_row, "%15s %15s %23s", stage, limit, observation) == 3);
+      if ((strcmp(stage, "Released") == 0) != (phase == 1U)) continue;
+      srv.functions_max_running = strcmp(limit, "Shared") == 0 ? 4U : saved_global;
+      bool rejected = phase == 0U && srv.functions_max_running == 4U;
+      rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                  sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+      srv.functions_max_running = saved_global;
+      CHECK(rlen > 0U);
+      if (strcmp(observation, "Status") == 0) {
+        CHECK(strstr((const char *)resp, rejected ? "502 Bad Gateway" : "200 OK") != NULL);
+      } else {
+        CHECK((strstr((const char *)resp, "\"four\"") != NULL) == !rejected);
+        if (rejected) {
+          CHECK(strstr((const char *)resp, "function taskConcurrencyReadback is at its concurrency limit; retry later") != NULL);
+        }
+      }
+      admission_checks++;
+    }
+    for (unsigned poll = 0U; poll < 100U; poll++) {
+      rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                  sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+      if (strstr((const char *)resp, "\"four\"") != NULL) break;
+    }
+    while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+      char queue[16], position[16], stage[16];
+      CHECK(sscanf(task_row, "%15s %15s %15s", queue, position, stage) == 3);
+      if ((strcmp(stage, "Released") == 0) != (phase == 1U)) continue;
+      unsigned index = strcmp(queue, "Other") == 0 ? 3U :
+          strcmp(position, "First") == 0 ? 0U : strcmp(position, "Second") == 0 ? 1U : 2U;
+      char quoted_id[16];
+      CHECK(snprintf(quoted_id, sizeof(quoted_id), "\"%s\"", task_ids[index]) > 0);
+      CHECK((strstr((const char *)resp, quoted_id) != NULL) == (phase == 1U || index != 2U));
+      concurrency_rows++;
+    }
+  }
+  CHECK(concurrency_rows == 8U && fclose(rows) == 0);
+  CHECK(admission_checks == 8U && fclose(admission_rows) == 0);
+
+  femu_i128_t simultaneous;
+  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
+                              femu_i128_from_sec_nanos(1, 0U), &simultaneous));
+  char due[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(simultaneous, true, due, NULL) == FEMU_CLOCK_OK);
+  srv.functions_max_running = 1U;
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyWork", "work-1", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyWork", "work-2", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyOther", "other-1", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyOther", "other-2", due);
+  release = fopen(release_path, "w");
+  CHECK(release != NULL && fclose(release) == 0);
+  static const char advance_round_robin[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":1}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance_round_robin,
+                              sizeof(advance_round_robin) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(unlink(release_path) == 0);
+  srv.functions_max_running = saved_global;
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                              sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"other-1\",\"work-1\",\"other-2\",\"work-2\"") != NULL);
+
+
 
   femu_server_destroy(&srv);
 
@@ -14801,6 +15040,7 @@ typedef struct {
   femu_i128_t now;
   uint32_t calls[4];
   int reject_kind;              /* -1 = allow everything */
+  uint16_t reject_http;
   const char *reentrant_update; /* `accounts:update` body issued (as owner) while beforeSignIn runs */
   const char *overrides[4];     /* response body per hook kind; NULL answers `{}` */
   bool sign_in_saw_disabled;    /* the user record handed to the last beforeSignIn was disabled */
@@ -14852,7 +15092,7 @@ static bool r3_blocking_stub(void *ctx,
                           xh, &xhc, &rbody) == 200U);
   }
   if (stub->reject_kind == (int)blocking_kind) {
-    *out_http_status = 400U;
+    *out_http_status = stub->reject_http != 0U ? stub->reject_http : 400U;
     snprintf(out_err_status, err_status_cap, "PERMISSION_DENIED");
     snprintf(out_err_msg, err_msg_cap, "refused by policy");
     return false;
@@ -15062,6 +15302,17 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
                         femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 400U);
   CHECK(strstr((const char *)rbody.ptr, "refused by policy") == NULL);
 
+  /* Admission refusal has the same masked status in both daemon profiles. */
+  stub.reject_kind = 0;
+  stub.reject_http = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    femu_profile_set(&svc.profile, strict != 0U ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                          femu_slice_from_cstr("{\"email\":\"busy@example.com\",\"password\":\"pw123456\"}"),
+                          xh, &xhc, &rbody) == 503U);
+    CHECK(strstr((const char *)rbody.ptr, "\"message\":\"Error code: 47\"") != NULL);
+    CHECK(strstr((const char *)rbody.ptr, "\"reason\":\"backendError\"") != NULL);
+  }
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&reentrant_arena);

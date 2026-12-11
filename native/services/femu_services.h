@@ -36,6 +36,8 @@ typedef bool (*femu_svc_st_stage_event_fn_t)(void *ctx,
                                              bool has_time_deleted,
                                              femu_i128_t time_deleted_ns,
                                              femu_i128_t admitted_ns);
+/* Admission failed before the hook was called. This callback result is not a wire status. */
+#define FEMU_SVC_AUTH_BLOCKING_CAPACITY UINT16_MAX
 typedef bool (*femu_svc_auth_blocking_fn_t)(void *ctx,
                                             uint8_t blocking_kind,
                                             femu_slice_t user_record_json,
