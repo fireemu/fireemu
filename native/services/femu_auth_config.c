@@ -552,6 +552,11 @@ static const femu_json_val_t *cfg_doc_members(const femu_json_val_t *doc) {
   return cj_is_obj(m) ? m : NULL;
 }
 
+static bool cfg_doc_allows_tenants(const femu_json_val_t *doc) {
+  const femu_json_val_t *v = cj_get(cfg_doc_members(doc), kAllowTenants);
+  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
+}
+
 static bool cfg_doc_switch(const femu_json_val_t *doc, const char *outer, const char *inner, bool fallback) {
   const femu_json_val_t *v = cj_get(cj_get(cj_get(doc, "signIn"), outer), inner);
   return v != NULL && v->kind == FEMU_JSON_BOOL ? v->u.bool_val : fallback;
@@ -611,7 +616,8 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
   auth_project_config_t flags = auth_load_project_config(svc);
   *out = (femu_auth_artifact_project_t){
       {true, flags.allow_duplicate_emails}, {true, flags.improved_email_privacy},
-      {true, svc->profile.auth_disable_user_signup}, {true, svc->profile.auth_disable_user_deletion}, false,
+      {true, svc->profile.auth_disable_user_signup}, {true, svc->profile.auth_disable_user_deletion},
+      femu_profile_effective_allow_tenants(&svc->profile) == FEMU_TRISTATE_TRUE,
   };
   femu_slice_t stored;
   if (femu_btree_get(&svc->auth_store, CFG_S(kAuthConfigKey), &stored) &&
@@ -630,6 +636,7 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
       return unsupported;
     }
   }
+  out->allow_tenants = cfg_doc_allows_tenants(&document);
   return NULL;
 }
 
@@ -648,8 +655,8 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
   bool ok = (!settings->duplicate_emails.present && !settings->email_privacy.present) || cfg_save_project_flags(&staged, flags);
   bool import_permissions = !svc->profile.auth_client_permissions_explicit &&
                             (settings->disable_signup.present || settings->disable_deletion.present);
-  if (ok && (settings->restore_allow_tenants || import_permissions)) {
-    const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->restore_allow_tenants);
+  if (ok && (settings->allow_tenants || import_permissions)) {
+    const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->allow_tenants);
     if (import_permissions) {
       bool signup = settings->disable_signup.present && settings->disable_signup.enabled;
       bool deletion = settings->disable_deletion.present && settings->disable_deletion.enabled;
@@ -746,8 +753,7 @@ bool auth_test_phone_code(const femu_services_t *svc, femu_slice_t phone, femu_a
 }
 
 bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena) {
-  const femu_json_val_t *v = cj_get(cfg_doc_members(cfg_load_doc(svc, arena)), kAllowTenants);
-  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
+  return cfg_doc_allows_tenants(cfg_load_doc(svc, arena));
 }
 
 /* --- The Body as Proto3 JSON (`config_proto.rs`) --- */
