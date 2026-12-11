@@ -44,6 +44,20 @@ def toolchain(directory):
         return None
 
 
+def has_path_sensitive_overrides():
+    compiler = ("CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS")
+    rust = (
+        "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
+    )
+    native = (*compiler, *(f"{prefix}_{key}" for prefix in ("HOST", "TARGET") for key in compiler),
+              "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR")
+    prefixes = ("CARGO_TARGET_", *(f"{key}_" for key in compiler))
+    return any(value and (key in rust or key in native or key.startswith(prefixes))
+               for key, value in os.environ.items() if key != "CARGO_TARGET_DIR")
+
+
 root = Path(sys.argv[1]).resolve()
 git_dir = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                          capture_output=True, text=True)
@@ -72,11 +86,8 @@ if root != origin and (canonical_reference / "crates").is_dir():
             and all(not os.environ.get(name) or Path(os.environ[name]).is_absolute()
                     for name in ("CARGO_HOME", "RUSTUP_HOME"))
         )
-        if stable_paths and not any(os.environ.get(name) for name in (
-            "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC",
-            "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-            "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
-        )) and cargo_config_paths(root) == cargo_config_paths(origin):
+        if (stable_paths and not has_path_sensitive_overrides()
+                and cargo_config_paths(root) == cargo_config_paths(origin)):
             local_toolchain = toolchain(root)
             if local_toolchain is not None and local_toolchain == toolchain(origin):
                 manifest = canonical_manifest

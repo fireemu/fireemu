@@ -176,6 +176,19 @@ def main():
         actual, log = launch(workspace, env)
         assert expected == actual and "cold" in log
         assert (workspace / "tools/diff-oracle/target").is_dir()
+        for name, value in (
+            ("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS", "-L native=./local"),
+            ("CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER", "./local/linker"),
+            ("CC", "./local/compiler"),
+        ):
+            overridden = base / name / "work"
+            overridden.parent.mkdir()
+            command("git", "worktree", "add", "--detach", str(overridden), cwd=main)
+            (overridden.parent / "firebase-emulator").symlink_to(base / "original/firebase-emulator")
+            inputs(overridden)
+            actual, log = launch(overridden, env | {name: value})
+            assert expected == actual and "cold" in log, (name, log)
+            assert (overridden / "tools/diff-oracle/target").is_dir()
         explicit = env | {"FEMU_RTDB_RULES_CACHE_DIR": str(base / "explicit")}
         assert "cold" in launch(main, explicit)[1]
         assert "warm" in launch(main, explicit)[1]
