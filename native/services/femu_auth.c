@@ -937,12 +937,9 @@ static bool user_has_idp_provider(const auth_user_rec_t *u, femu_slice_t provide
 
 /* The MAC of a refresh token: the account and the epoch it was created with, under this session's secret; for a
  * strict token (`issued` not NULL) also the whole second it was issued in. */
-static bool auth_compute_refresh_mac(const femu_services_t *svc,
-                                     femu_slice_t uid,
-                                     uint64_t refresh_epoch,
-                                     const uint64_t *issued,
-                                     femu_arena_t *arena,
-                                     uint8_t out_mac[32]) {
+static bool auth_compute_scoped_refresh_mac(const femu_services_t *svc, femu_slice_t tenant, uint64_t tenant_incarnation,
+                                            femu_slice_t uid, uint64_t refresh_epoch, const uint64_t *issued,
+                                            femu_arena_t *arena, uint8_t out_mac[32]) {
   /* The purpose label, NUL included, keeps this MAC apart from the secret's other MACs (the password hash is
    * HMAC(secret, password) over arbitrary bytes), and a strict token's from an emulator one's. */
   static const char kLabel[] = "femu-refresh";
@@ -950,7 +947,6 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
   /* A tenant's token also binds the tenant and its incarnation, so it never renews in another tenant, in the
    * project, or in a tenant made again under the same name. */
   static const char kTenantLabel[] = "femu-refresh-tenant";
-  femu_slice_t tenant = auth_tenant_current();
   if (tenant.len > 0U) {
     const size_t head = sizeof(kTenantLabel) + 32U;
     uint8_t *tmsg = (uint8_t *)femu_arena_alloc(arena, head + tenant.len + uid.len);
@@ -958,7 +954,7 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
     memcpy(tmsg, kTenantLabel, sizeof(kTenantLabel));
     femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel), refresh_epoch);
     femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 8U, issued != NULL ? *issued : 0ULL);
-    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 16U, auth_tenant_current_incarnation());
+    femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 16U, tenant_incarnation);
     femu_tx_pack_u64_be(tmsg + sizeof(kTenantLabel) + 24U, (uint64_t)tenant.len);
     memcpy(tmsg + head, tenant.ptr, tenant.len);
     if (uid.len > 0U) memcpy(tmsg + head + tenant.len, uid.ptr, uid.len);
@@ -976,6 +972,12 @@ static bool auth_compute_refresh_mac(const femu_services_t *svc,
   if (uid.len > 0U) memcpy(msg + fixed, uid.ptr, uid.len);
   femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(msg, fixed + uid.len), out_mac);
   return true;
+}
+
+static bool auth_compute_refresh_mac(const femu_services_t *svc, femu_slice_t uid, uint64_t refresh_epoch,
+                                     const uint64_t *issued, femu_arena_t *arena, uint8_t out_mac[32]) {
+  return auth_compute_scoped_refresh_mac(svc, auth_tenant_current(), auth_tenant_current_incarnation(), uid,
+                                          refresh_epoch, issued, arena, out_mac);
 }
 
 /* The claims the strict profile adds to an ID token (`claims.rs`, `IdTokenClaims::canonical_json` 444-500; `store.rs`,
@@ -1176,13 +1178,13 @@ static bool auth_oidc_refresh_budget_write(femu_cow_btree_t *staged, uint64_t ro
 
 /* The inner MAC covers UID, account generation, issuance second, tenant and incarnation. Bind it to the
  * installed project and this independent random handle under a distinct purpose. */
-static bool auth_oidc_refresh_mac(const femu_services_t *svc, femu_slice_t project, femu_slice_t uid, uint64_t epoch,
-                                  uint64_t issued, const uint8_t nonce[AUTH_OIDC_REFRESH_NONCE_BYTES], femu_arena_t *arena,
-                                  uint8_t out_mac[32]) {
+static bool auth_oidc_refresh_mac(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, uint64_t incarnation,
+                                  femu_slice_t uid, uint64_t epoch, uint64_t issued,
+                                  const uint8_t nonce[AUTH_OIDC_REFRESH_NONCE_BYTES], femu_arena_t *arena, uint8_t out_mac[32]) {
   static const char label[] = "femu-oidc-refresh-v1";
   uint8_t message[sizeof(label) + 64U + AUTH_OIDC_REFRESH_NONCE_BYTES];
   memcpy(message, label, sizeof(label));
-  if (!auth_compute_refresh_mac(svc, uid, epoch, &issued, arena, message + sizeof(label))) return false;
+  if (!auth_compute_scoped_refresh_mac(svc, tenant, incarnation, uid, epoch, &issued, arena, message + sizeof(label))) return false;
   femu_sha256(project, message + sizeof(label) + 32U);
   memcpy(message + sizeof(label) + 64U, nonce, AUTH_OIDC_REFRESH_NONCE_BYTES);
   return femu_hmac_sha256_ok(svc->jwt_secret, femu_slice_from_bytes(message, sizeof(message)), out_mac);
@@ -1220,7 +1222,8 @@ static femu_svc_err_t auth_oidc_refresh_stage(const femu_services_t *svc, femu_c
   if (!femu_crypto_random_bytes(nonce, sizeof(nonce))) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
   femu_slice_t nonce_slice = femu_slice_from_bytes(nonce, sizeof(nonce));
   uint64_t epoch = auth_refresh_epoch(user), issued = (uint64_t)femu_services_i128_to_ts(now).seconds;
-  if (!auth_oidc_refresh_mac(svc, project, user->uid, epoch, issued, nonce, arena, mac)) return FEMU_SVC_ERR_OOM;
+  if (!auth_oidc_refresh_mac(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), user->uid, epoch,
+                              issued, nonce, arena, mac)) return FEMU_SVC_ERR_OOM;
   femu_slice_t uid_b64, nonce_b64, mac_b64;
   if (femu_base64url_encode(user->uid, arena, &uid_b64) != FEMU_CRYPTO_OK ||
       femu_base64url_encode(nonce_slice, arena, &nonce_b64) != FEMU_CRYPTO_OK ||
@@ -7153,19 +7156,44 @@ typedef struct {
   const femu_json_val_t *claims;
 } auth_oidc_refresh_session_t;
 
-static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t project, femu_slice_t original, femu_slice_t inner,
-                                      femu_arena_t *arena, femu_slice_t *out_uid, auth_user_rec_t *out_user,
-                                      auth_oidc_refresh_session_t *session, int64_t *out_began, const char **out_err) {
+typedef struct {
+  femu_slice_t uid;
+  uint64_t epoch;
+  int64_t began;
+} auth_oidc_refresh_identity_t;
+
+static auth_oidc_outcome_t auth_oidc_refresh_authenticate(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant,
+                                                           uint64_t incarnation, femu_slice_t inner, femu_arena_t *arena,
+                                                           auth_oidc_refresh_identity_t *identity) {
+  const size_t prefix = FEMU_OIDC_REFRESH_PREFIX_BYTES;
+  if (inner.len < prefix || memcmp(inner.ptr, kOidcRefreshPrefix, prefix) != 0) return AUTH_OIDC_NOT_MINE;
   femu_slice_t parts[5], uid, nonce, mac;
   uint64_t epoch, issued;
   if (!femu_oidc_refresh_split(inner, parts) || !auth_parse_refresh_number(parts[1], false, &epoch) ||
       !auth_parse_refresh_number(parts[2], true, &issued) ||
-      femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
-      femu_base64url_decode(parts[3], arena, &nonce) != FEMU_CRYPTO_OK || nonce.len != AUTH_OIDC_REFRESH_NONCE_BYTES ||
-      femu_base64url_decode(parts[4], arena, &mac) != FEMU_CRYPTO_OK || mac.len != 16U) return !arena->allocation_failed;
-  uint8_t expected[32], key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
-  if (!auth_oidc_refresh_mac(svc, project, uid, epoch, issued, nonce.ptr, arena, expected)) return false;
-  if (!femu_ct_slice_eq(mac, femu_slice_from_bytes(expected, 16U))) return true;
+      femu_base64url_decode_ex(parts[0], false, arena, &uid) != FEMU_CRYPTO_OK ||
+      femu_base64url_decode_ex(parts[3], false, arena, &nonce) != FEMU_CRYPTO_OK || nonce.len != AUTH_OIDC_REFRESH_NONCE_BYTES ||
+      femu_base64url_decode_ex(parts[4], false, arena, &mac) != FEMU_CRYPTO_OK || mac.len != 16U) {
+    return arena->allocation_failed ? AUTH_OIDC_OOM : AUTH_OIDC_REFUSED;
+  }
+  uint8_t expected[32];
+  if (!auth_oidc_refresh_mac(svc, project, tenant, incarnation, uid, epoch, issued, nonce.ptr, arena, expected)) return AUTH_OIDC_OOM;
+  if (!femu_ct_slice_eq(mac, femu_slice_from_bytes(expected, 16U))) return AUTH_OIDC_REFUSED;
+  *identity = (auth_oidc_refresh_identity_t){uid, epoch, femu_oidc_refresh_auth_time(issued)};
+  return AUTH_OIDC_VERIFIED;
+}
+
+auth_oidc_outcome_t auth_oidc_refresh_deleted_tenant(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant,
+                                                     uint64_t incarnation, femu_slice_t inner, femu_arena_t *arena) {
+  auth_oidc_refresh_identity_t identity;
+  return auth_oidc_refresh_authenticate(svc, project, tenant, incarnation, inner, arena, &identity);
+}
+
+static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t original, auth_oidc_refresh_identity_t identity,
+                                      femu_arena_t *arena, femu_slice_t *out_uid, auth_user_rec_t *out_user,
+                                      auth_oidc_refresh_session_t *session, int64_t *out_began, const char **out_err) {
+  femu_slice_t uid = identity.uid;
+  uint8_t key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
   femu_slice_t row;
   if (!femu_btree_get(&svc->auth_store, auth_oidc_refresh_key(uid, original, key_bytes), &row)) return true;
   bool found;
@@ -7175,7 +7203,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
     return true;
   }
   if (!found) return true;
-  if (auth_refresh_epoch(out_user) != epoch) {
+  if (auth_refresh_epoch(out_user) != identity.epoch) {
     *out_err = "TOKEN_EXPIRED";
     return true;
   }
@@ -7183,8 +7211,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
     *out_err = "USER_DISABLED";
     return true;
   }
-  int64_t began = femu_oidc_refresh_auth_time(issued);
-  if (out_user->has_valid_since && began < out_user->valid_since_sec) {
+  if (out_user->has_valid_since && identity.began < out_user->valid_since_sec) {
     *out_err = "TOKEN_EXPIRED";
     return true;
   }
@@ -7198,7 +7225,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
       claims == NULL || claims->kind != FEMU_JSON_OBJECT) return true;
   *session = (auth_oidc_refresh_session_t){provider->u.str_val, attributes, claims};
   *out_uid = uid;
-  *out_began = began;
+  *out_began = identity.began;
   *out_err = NULL;
   return true;
 }
@@ -7228,10 +7255,16 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
   femu_slice_t original = rtok;
   /* A tenant's token renews only in the tenant it names (`auth_tenant_enter` chose it from the prefix). */
   if (!auth_tenant_strip_refresh_prefix(rtok, arena, &rtok)) return true;
-  const size_t oidc_prefix = FEMU_OIDC_REFRESH_PREFIX_BYTES;
-  if (strict && rtok.len >= oidc_prefix && memcmp(rtok.ptr, kOidcRefreshPrefix, oidc_prefix) == 0) {
-    return auth_oidc_refresh_redeem(svc, project, original, rtok, arena, out_uid, out_user, out_oidc_session,
-                                    out_session_began, out_err);
+  if (strict) {
+    auth_oidc_refresh_identity_t identity;
+    auth_oidc_outcome_t signed_refresh = auth_oidc_refresh_authenticate(svc, project, auth_tenant_current(),
+                                                auth_tenant_current_incarnation(), rtok, arena, &identity);
+    if (signed_refresh == AUTH_OIDC_OOM) return false;
+    if (signed_refresh == AUTH_OIDC_REFUSED) return true;
+    if (signed_refresh == AUTH_OIDC_VERIFIED) {
+      return auth_oidc_refresh_redeem(svc, original, identity, arena, out_uid, out_user, out_oidc_session,
+                                      out_session_began, out_err);
+    }
   }
   /* Strict: a custom-token session's token has `<claims>.<mac>` where the plain one has its MAC (five dots, not four). */
   femu_slice_t session_part = femu_slice_from_bytes(NULL, 0U);

@@ -167,6 +167,10 @@ typedef struct {
 
 typedef enum { AUTH_OIDC_NOT_MINE = 0, AUTH_OIDC_VERIFIED, AUTH_OIDC_REFUSED, AUTH_OIDC_OOM } auth_oidc_outcome_t;
 
+/* A strict OIDC refresh capability names a deleted tenant only after authenticating its exact scope. */
+auth_oidc_outcome_t auth_oidc_refresh_deleted_tenant(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant,
+                                                     uint64_t incarnation, femu_slice_t inner, femu_arena_t *arena);
+
 /* The strict check of a `signInWithIdp` body with signed assertions, before anything changes: production's
  * refusal (`out_message`, 400) or the verified token. `AUTH_OIDC_NOT_MINE` leaves a body without an absolute
  * `requestUri` to the credential parser. `project` is the request's; the tenant is the one entered. */

@@ -5,7 +5,8 @@
   X(test_oidc_refresh_attributes_lifecycle)        \
   X(test_oidc_refresh_attributes_budget)           \
   X(test_oidc_refresh_attributes_signed_time)      \
-  X(test_oidc_refresh_attributes_depth)
+  X(test_oidc_refresh_attributes_depth)            \
+  X(test_oidc_refresh_attributes_deleted_tenant)
 
 static void ora_check_token(a8_env_t *x, const char *token, const char *attributes, int64_t began) {
   femu_json_val_t payload, expected;
@@ -296,4 +297,37 @@ static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_depth(void) {
     }
     sac_close(&x.e);
   }
+}
+
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_deleted_tenant(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  femu_session_registry_t *registry = femu_sessions_create("p1", false);
+  CHECK(registry != NULL);
+  a7_register(registry, A7_P, "second-key");
+  x.e.svc.profile.auth_sessions = registry;
+  const char *tenant_doc = "{\"displayName\":\"refresh-tenant\"}";
+  const char *tenant = sat_create(&x.e, tenant_doc);
+  CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/tenants", "", tenant_doc) == 200U);
+  const char *named_tenant = strrchr(sa2_member(&x.e, "name"), '/');
+  CHECK(named_tenant != NULL && strcmp(named_tenant + 1U, tenant) == 0);
+  CHECK(a8_provider(&x, tenant, A8_PROVIDER, A8_ISSUER, true) == 200U);
+  const char *named_provider = sa5_fmt(&x.e, "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/tenants/%s/oauthIdpConfigs", tenant);
+  CHECK(sac_owner(&x.e, "POST", named_provider, "oauthIdpConfigId=" A8_PROVIDER,
+                  "{\"clientId\":\"" A8_CLIENT "\",\"issuer\":\"" A8_ISSUER "\",\"enabled\":true,\"responseType\":{\"idToken\":true}}") == 200U);
+  const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"session\":\"tenant\"")), "",
+                           sa5_fmt(&x.e, ",\"tenantId\":\"%s\"", tenant));
+  static const char sign_in[] = "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp";
+  const char *default_query = "key=fake-api-key", *named_query = "key=second-key";
+  CHECK(sac_req(&x.e, "POST", sign_in, default_query, NULL, body) == 200U);
+  const char *deleted = sa2_member(&x.e, "refreshToken");
+  CHECK(sac_req(&x.e, "POST", sign_in, named_query, NULL, body) == 200U);
+  const char *live = sa2_member(&x.e, "refreshToken");
+  CHECK(sac_owner(&x.e, "DELETE", sat_path(&x.e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant, ""), "", "") == 200U);
+  ora_expect_refresh_refusal(&x, default_query, deleted, "TENANT_DELETED");
+  ora_expect_refresh_refusal(&x, default_query, live, "INVALID_REFRESH_TOKEN");
+  (void)ora_refresh(&x, named_query, live, "{\"session\":\"tenant\"}", A8_NOW);
+  x.e.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(registry);
+  sac_close(&x.e);
 }
