@@ -6,6 +6,7 @@ root=$(pwd)
 mkdir -p "$root/build"
 run_dir=$(mktemp -d "$root/build/diff-oracle-run.XXXXXXXX")
 trap 'rm -f "$run_dir/oracle"; rmdir "$run_dir"' EXIT
+default_rules_cache=$(
 python3 - "$root" "$run_dir/oracle" <<'PYTHON'
 import fcntl
 import json
@@ -114,7 +115,8 @@ with (target / "launcher.lock").open("a") as lock:
     # A subsequent Cargo build must not replace the binary whose digest the oracle checks.
     shutil.copy2(executable, sys.argv[2])
 
-env = os.environ.copy()
-env.setdefault("FEMU_RTDB_RULES_CACHE_DIR", str(build_root / "build" / "rtdb-rules-reference"))
-sys.exit(subprocess.run([sys.argv[2], "diff", str(root / "build" / "femu_cli")], env=env).returncode)
+print(build_root / "build" / "rtdb-rules-reference")
 PYTHON
+)
+FEMU_RTDB_RULES_CACHE_DIR=${FEMU_RTDB_RULES_CACHE_DIR-"$default_rules_cache"} \
+  "$run_dir/oracle" diff "$root/build/femu_cli"

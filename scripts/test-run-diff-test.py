@@ -15,9 +15,12 @@ ORACLE = r"""#!/usr/bin/env python3
 import hashlib
 from pathlib import Path
 import os
+import signal
 import subprocess
 import sys
 assert sys.argv[1] == "diff"
+if os.environ.get("FIXTURE_ORACLE_SIGNAL"):
+    os.kill(os.getpid(), signal.SIGTERM)
 cases = Path("corpus").read_bytes()
 key = hashlib.sha256(Path(__file__).read_bytes() + cases).hexdigest()
 directory = os.environ["FEMU_RTDB_RULES_CACHE_DIR"]
@@ -195,6 +198,9 @@ def main():
         opt_out = env | {"FEMU_RTDB_RULES_CACHE_DIR": ""}
         assert "cold" in launch(main, opt_out)[1]
         assert "cold" in launch(main, opt_out)[1]
+        killed = subprocess.run(["sh", "scripts/run-diff-test.sh"], cwd=main,
+                                env=env | {"FIXTURE_ORACLE_SIGNAL": "1"}, capture_output=True)
+        assert killed.returncode == 143, killed.returncode
         print(f"{len(rows)} launcher cases, ordered-corpus invalidation, fallback, and overrides passed")
 
 
