@@ -28,6 +28,7 @@
   X(test_strict_auth_5_mfa_import_duplicate_pict) \
   X(test_strict_auth_5_mfa_import_shape_pict) \
   X(test_strict_auth_5_mfa_import_generated_id_pict) \
+  X(test_strict_auth_5_mfa_import_long_id_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -3109,36 +3110,102 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
   sac_close(&e);
 
   /* Vary request-arena capacity across parsing, ID allocation and publication. */
-  size_t failures = 0U, successes = 0U;
-  for (size_t cap = 256U; cap <= 65536U; cap *= 2U) {
-    sac_env_t x; sac_open(&x, SAC_STRICT);
-    CHECK(sa5_ok(&x, sac_owner_post(&x, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
-    uint64_t before_seq = x.svc.next_oob_seq;
-    femu_slice_t old_record;
-    CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &old_record));
-    femu_slice_t old_copy = femu_svc_arena_dup(&x.arena, old_record);
-    CHECK(old_copy.ptr != NULL);
-    femu_arena_t tight; CHECK(femu_arena_init_bounded(&tight, cap, cap));
-    femu_http1_req_t req; memset(&req, 0, sizeof(req));
-    req.method = femu_slice_from_cstr("POST");
-    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate");
-    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
-    req.header_count = 1U;
-    req.body = femu_slice_from_cstr("{\"allowOverwrite\":true,\"users\":[{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"later\",\"email\":\"later@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}");
-    uint16_t status = 500U; const char *reason = NULL, *ct = NULL;
-    femu_http_header_t headers[16]; size_t header_count = 0U; femu_slice_t response;
-    bool handled = femu_services_dispatch_http1(&x.svc, &req, femu_slice_from_cstr("p1"), x.c.now, &tight, &status, &reason, &ct, headers, &header_count, &response);
-    if (tight.allocation_failed && (!handled || status != 200U)) {
-      femu_slice_t current, later;
-      CHECK(x.svc.next_oob_seq == before_seq);
-      CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &current) && femu_slice_eq(current, old_copy));
-      CHECK(!femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/later"), &later));
-      failures++;
-    } else if (handled && status == 200U) {
-      CHECK(x.svc.next_oob_seq == before_seq + 2U);
-      successes++;
+  for (int profile = 0; profile < 2; profile++) {
+    bool strict = profile == 0;
+    size_t failures = 0U, successes = 0U;
+    for (size_t cap = 256U; cap <= 65536U; cap *= 2U) {
+      sac_env_t x; sac_open(&x, strict ? SAC_STRICT : SAC_EMULATOR);
+      CHECK(sa5_ok(&x, sac_owner_post(&x, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
+      uint64_t before_seq = x.svc.next_oob_seq;
+      femu_slice_t old_record;
+      CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &old_record));
+      femu_slice_t old_copy = femu_svc_arena_dup(&x.arena, old_record);
+      CHECK(old_copy.ptr != NULL);
+      femu_arena_t tight; CHECK(femu_arena_init_bounded(&tight, cap, cap));
+      femu_http1_req_t req; memset(&req, 0, sizeof(req));
+      req.method = femu_slice_from_cstr("POST");
+      req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate");
+      req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+      req.header_count = 1U;
+      req.body = femu_slice_from_cstr("{\"allowOverwrite\":true,\"users\":[{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"later\",\"email\":\"later@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}");
+      uint16_t status = 500U; const char *reason = NULL, *ct = NULL;
+      femu_http_header_t headers[16]; size_t header_count = 0U; femu_slice_t response;
+      bool handled = femu_services_dispatch_http1(&x.svc, &req, femu_slice_from_cstr("p1"), x.c.now, &tight, &status, &reason, &ct, headers, &header_count, &response);
+      if (tight.allocation_failed && (!handled || status != 200U)) {
+        femu_slice_t current, later;
+        CHECK(x.svc.next_oob_seq == before_seq);
+        CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &current) && femu_slice_eq(current, old_copy));
+        CHECK(!femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/later"), &later));
+        failures++;
+      } else if (handled && status == 200U) {
+        CHECK(x.svc.next_oob_seq == before_seq + (strict ? 2U : 0U));
+        successes++;
+      }
+      femu_arena_destroy(&tight); sac_close(&x);
     }
-    femu_arena_destroy(&tight); sac_close(&x);
+    CHECK(failures > 0U && successes > 0U);
   }
-  CHECK(failures > 0U && successes > 0U);
+}
+
+/* Import preserves long user and factor IDs across readback and reimport. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_long_id_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-import-long-id.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tUid\tFactor\tRound\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], uid_part[16], factor[16], round[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, uid_part, factor, round) == 4);
+    bool strict = strcmp(profile, "strict") == 0, unicode = strcmp(uid_part, "utf256") == 0;
+    bool invalid_uid = strcmp(uid_part, "n257") == 0, automatic = strcmp(factor, "auto") == 0;
+    bool repeat = strcmp(round, "repeat") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(repeat || strcmp(round, "initial") == 0);
+    size_t units = strcmp(uid_part, "n128") == 0 ? 128U : strcmp(uid_part, "n129") == 0 ? 129U : invalid_uid ? 257U : 256U;
+    CHECK(unicode || invalid_uid || strcmp(uid_part, "n128") == 0 || strcmp(uid_part, "n129") == 0 || strcmp(uid_part, "n256") == 0);
+    size_t factor_len = strcmp(factor, "n128") == 0 ? 128U : strcmp(factor, "n129") == 0 ? 129U : 512U;
+    CHECK(automatic || strcmp(factor, "n128") == 0 || strcmp(factor, "n129") == 0 || strcmp(factor, "n512") == 0);
+    char uid[800], fid[513]; size_t pos = 0U;
+    for (size_t i = 0U; i < units; i++) {
+      if (unicode) { uid[pos++] = (char)0xe7; uid[pos++] = (char)0x95; uid[pos++] = (char)0x8c; }
+      else uid[pos++] = 'a';
+    }
+    uid[pos] = '\0'; memset(fid, 'x', factor_len); fid[factor_len] = '\0';
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    const char *f = automatic ? "" : sa5_fmt(&e, ",\"mfaEnrollmentId\":\"%s\"", fid);
+    const char *body = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"%s\",\"email\":\"long@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"%s}]}]}", uid, f);
+    const char *path = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+    CHECK(sa5_ok(&e, sac_owner_post(&e, path, body)));
+    if (invalid_uid) CHECK(sac_has(&e, "invalid local id"));
+    else {
+      CHECK(!sac_has(&e, "\"error\""));
+      CHECK(sa5_lookup_has(&e, uid, "\"mfaEnrollmentId\""));
+      const char *first = sa5_field(&e, "mfaEnrollmentId");
+      if (!automatic) CHECK(strcmp(first, fid) == 0);
+      else if (strict) CHECK(sa5_is_uuid4(first));
+      else CHECK(strcmp(first, sa5_fmt(&e, "%s-mfa-0", uid)) == 0);
+      if (repeat) {
+        CHECK(sa5_ok(&e, sac_owner_post(&e, path, body)) && !sac_has(&e, "\"error\""));
+        CHECK(sa5_lookup_has(&e, uid, "\"mfaEnrollmentId\""));
+        const char *second = sa5_field(&e, "mfaEnrollmentId");
+        CHECK((strcmp(first, second) != 0) == (automatic && strict));
+      }
+    }
+    sac_close(&e); rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 20U);
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e; sac_open(&e, profile == 0 ? SAC_STRICT : SAC_EMULATOR);
+    const char *path = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+    const char *body = "{\"users\":[{\"localId\":\"absent\",\"email\":\"a@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"invalid\",\"email\":\"i@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\",\"enrolledAt\":\"bad\"}]},{\"localId\":\"valid\",\"email\":\"v@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550103\",\"enrolledAt\":\"2020-01-02T03:04:05Z\"}]}]}";
+    CHECK(sa5_ok(&e, sac_owner_post(&e, path, body)) && !sac_has(&e, "\"error\""));
+    CHECK(sa5_lookup_has(&e, "absent", "\"enrolledAt\""));
+    const char *absent = sa5_field(&e, "enrolledAt");
+    CHECK(sa5_lookup_has(&e, "invalid", "\"enrolledAt\""));
+    CHECK(strcmp(absent, sa5_field(&e, "enrolledAt")) == 0);
+    CHECK(sa5_lookup_has(&e, "valid", "\"enrolledAt\""));
+    CHECK(strcmp(sa5_field(&e, "enrolledAt"), "2020-01-02T03:04:05Z") == 0);
+    sac_close(&e);
+  }
 }

@@ -4572,9 +4572,7 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
     bool production = auth_mfa_production(svc);
     uint64_t enrollment_seq = production ? (*next_enrollment_seq)++ : 0U;
     femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
-    char default_id[200];
-    if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id) ||
-        enrollment_id.len > 128U || rec->uid.len > 128U) {
+    if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id)) {
       femu_sbuf_free(&b);
       return phone.ptr == NULL ? "Importing TOTP MFA is not supported." : "Phone number format is invalid";
     }
@@ -4585,8 +4583,17 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
         return "";
       }
     } else if (enrollment_id.len == 0U) {
-      int n = snprintf(default_id, sizeof(default_id), "%.*s-mfa-%zu", (int)rec->uid.len, (const char *)rec->uid.ptr, i);
-      enrollment_id = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)default_id, (size_t)n));
+      char suffix[32];
+      int n = snprintf(suffix, sizeof(suffix), "-mfa-%zu", i);
+      femu_sbuf_t id;
+      femu_sbuf_init(&id, arena, rec->uid.len + sizeof(suffix));
+      (void)femu_sbuf_put(&id, rec->uid.ptr, rec->uid.len);
+      if (n < 0 || (size_t)n >= sizeof(suffix) || !femu_sbuf_put(&id, (const uint8_t *)suffix, (size_t)n) ||
+          !femu_sbuf_finish_arena(&id, &enrollment_id)) {
+        femu_sbuf_free(&id);
+        femu_sbuf_free(&b);
+        return "";
+      }
     }
     if (enrolled_text.ptr != NULL && femu_parse_rfc3339(enrolled_text, &enrolled_at, NULL) != FEMU_CLOCK_OK) {
       enrolled_at = auth_factor_time(svc, now, true);
@@ -4702,7 +4709,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   }
   if (rec->uid.len == 0U) return "localId is missing";
   if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
-    return "INVALID_LOCAL_ID";
+    return "invalid local id";
   }
   if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
   if (rec->email.ptr != NULL && rec->email.len > 0U && !auth_email_storable(rec->email)) return "email is invalid";
