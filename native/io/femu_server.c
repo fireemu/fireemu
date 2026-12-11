@@ -117,6 +117,31 @@ static void on_timer_fired(const femu_timer_entry_t *entry, void *user_ctx) {
   srv->fired_timers_total += 1ULL;
 }
 
+/* Publish only representable clock moves and settle the daemon's existing shared timers. */
+static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock_t *trial, femu_i128_t reading,
+                                                 char rfc[FEMU_RFC3339_MAX_BYTES], uint32_t *fired) {
+  femu_i128_t trial_now = femu_vclock_sample(trial, reading);
+  if (!is_rfc3339_representable(trial_now) ||
+      femu_format_rfc3339(trial_now, false, rfc, NULL) != FEMU_CLOCK_OK) return FEMU_CLOCK_ERR_FORMAT_RANGE;
+
+  femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
+  srv->clock = *trial;
+  if (srv->fn_rt != NULL) {
+    femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
+  }
+  *fired = femu_timer_queue_run_due(&srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
+  return FEMU_CLOCK_OK;
+}
+
+femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]) {
+  femu_i128_t reading = os_monotonic_ns();
+  femu_vclock_t trial = srv->clock;
+  femu_clock_err_t result = femu_vclock_advance(&trial, delta, reading);
+  if (result != FEMU_CLOCK_OK) return result;
+  uint32_t fired;
+  return publish_clock_transition(srv, &trial, reading, rfc, &fired);
+}
+
 /* --- Connection & Stream Lifecycle --- */
 
 typedef enum {
@@ -1396,23 +1421,14 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
       return;
     }
-    femu_i128_t trial_now = femu_vclock_sample(&trial, reading);
     char rfc[FEMU_RFC3339_MAX_BYTES];
-    if (!is_rfc3339_representable(trial_now) ||
-        femu_format_rfc3339(trial_now, false, rfc, NULL) != FEMU_CLOCK_OK) {
+    uint32_t fired;
+    if (publish_clock_transition(srv, &trial, reading, rfc, &fired) != FEMU_CLOCK_OK) {
       send_http1_json(srv, c, 400U, "Bad Request",
                       "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\",\"message\":\"clock instant outside RFC 3339 years 0000-9999\"}}",
                       ka);
       return;
     }
-    femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
-    srv->clock = trial;
-    bool moved_fwd = (femu_i128_cmp(trial_now, prev_now) > 0);
-    if (srv->fn_rt != NULL) {
-      femu_fn_runtime_on_clock_changed(srv->fn_rt, moved_fwd);
-    }
-    uint32_t fired = femu_timer_queue_run_due(
-        &srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
     char body[256];
     snprintf(body, sizeof(body),
              "{\"clock\":\"%s\",\"revision\":%" PRIu64 ",\"backwardsSets\":%u,\"firedTimers\":%u}",

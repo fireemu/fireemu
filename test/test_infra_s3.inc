@@ -1009,12 +1009,21 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/two", auth, "{}", resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  /* A session other than the default one has its own reset (test_strict_auth_7.inc); its other routes are not served
-     by this build. */
+  /* A named session has its own reset and can advance the shared clock. */
   s3_ctl(&srv, "POST", "/v1/sessions/two/reset", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"reset\":true,\"scope\":\"project\",\"session\":\"two\"}") != NULL);
-  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two/clock:advance", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : femu_cli serves this route for the default session only\"}}"));
+  femu_i128_t due;
+  CHECK(femu_i128_checked_add(cfg.clock_start, femu_i128_from_sec_nanos(1, 0), &due));
+  CHECK(femu_timer_queue_schedule(&srv.timers, due, 12U, 0U) == FEMU_CLOCK_OK);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two/clock:advance", auth, "{}", resp, sizeof(resp)), 400U,
+              "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : seconds or millis required\"}}"));
+  CHECK(srv.fired_timers_total == 0U);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two/clock:advance", auth, "{\"seconds\":1}", resp, sizeof(resp)), 200U,
+              "{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"running\":false}"));
+  CHECK(srv.fired_timers_total == 1U);
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/default", NULL, NULL, resp, sizeof(resp)), 200U,
+              "{\"clock\":{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"running\":false},\"edition\":"
+              "\"standard\",\"requireDemoPrefix\":true,\"session\":\"default\"}"));
   /* A custom verb belongs to the session it names. */
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : femu_cli serves this route for the default session only\"}}"));
