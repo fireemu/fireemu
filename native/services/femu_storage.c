@@ -7136,7 +7136,9 @@ static bool se_gcs_copy(se_ctx_t *c,
   return se_reply_json(c, 200U, out);
 }
 
-static void se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket) {
+static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket) {
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, bucket, &conf)) return false;
   char now_ms[40];
   se_time_ms(se_now_rfc3339(c), now_ms);
   (void)femu_sbuf_puts(b, "{\"kind\":\"storage#bucket\",\"name\":");
@@ -7152,7 +7154,11 @@ static void se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   se_put_field(b, "storageClass", femu_slice_from_cstr("STANDARD"));
   se_put_field(b, "etag", femu_slice_from_cstr("===="));
   se_put_field(b, "locationType", femu_slice_from_cstr("multi-region"));
+  if (conf.versioning >= 0) {
+    (void)femu_sbuf_puts(b, conf.versioning > 0 ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
+  }
   (void)femu_sbuf_put_byte(b, '}');
+  return true;
 }
 
 typedef struct {
@@ -7177,8 +7183,8 @@ static bool se_bucket_scan_cb(femu_slice_t key, femu_slice_t val, void *raw) {
     return false;
   }
   (void)femu_sbuf_put_byte(s->out, ',');
-  se_put_bucket_resource(s->c, s->out, s->last);
-  return true;
+  s->oom = !se_put_bucket_resource(s->c, s->out, s->last);
+  return !s->oom;
 }
 
 /* `gcs_list_buckets`: the default bucket (under strict, `firebasestorage.app` when `storage.defaultBucket` names only
@@ -7193,12 +7199,13 @@ static bool se_gcs_buckets(se_ctx_t *c) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#buckets\",\"items\":[");
-  se_put_bucket_resource(c, &b, def);
+  if (!se_put_bucket_resource(c, &b, def)) return se_oom(c);
   se_bucket_scan_t scan = {c, &b, femu_slice_from_cstr(""), def, false};
   (void)femu_btree_range_scan(&c->svc->storage_store,
                               (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("obj/")},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("obj0")}, false, 0U, 0U,
                               se_bucket_scan_cb, &scan);
+  if (scan.oom) return se_oom(c);
   if (c->strict && settings != NULL) {
     /* `declared_config_buckets`: both lists merged in name order, each name once. */
     femu_slice_t last = femu_slice_from_bytes(NULL, 0U);
@@ -7216,12 +7223,12 @@ static bool se_gcs_buckets(se_ctx_t *c) {
       last = next;
       if (femu_slice_eq(next, def) || se_bucket_has_objects(c, next)) continue;
       (void)femu_sbuf_put_byte(&b, ',');
-      se_put_bucket_resource(c, &b, next);
+      if (!se_put_bucket_resource(c, &b, next)) return se_oom(c);
     }
   }
   (void)femu_sbuf_puts(&b, "]}");
   femu_slice_t out;
-  if (scan.oom || !femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
+  if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
   return se_reply_json(c, 200U, out);
 }
 

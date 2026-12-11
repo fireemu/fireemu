@@ -428,18 +428,35 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_versioning(void) {
   CHECK(s3_str_is(&s, "kind", "storage#bucket") && s3_str_is(&s, "name", S3_BUCKET));
   CHECK(!s3_has(&s, "versioning"));
   CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U && s3_body_eq(&s, "{}"));
+  CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+  CHECK(s3_str_is(&s, "items.0.name", S3_BUCKET) && !s3_has(&s, "items.0.versioning"));
   CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
   CHECK(s3_str_is(&s, "kind", "storage#bucket"));
   const femu_json_val_t *on = s3_at(s3_body(&s), "versioning.enabled");
   CHECK(on != NULL && on->kind == FEMU_JSON_BOOL && on->u.bool_val);
   CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
   CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":true}}"));
+  CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+  const femu_json_val_t *listed_on = s3_at(s3_body(&s), "items.0.versioning.enabled");
+  CHECK(listed_on != NULL && listed_on->kind == FEMU_JSON_BOOL && listed_on->u.bool_val);
   /* Once disabled, the PATCH answer and every later read say so. */
   CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false}}") == 200U);
   const femu_json_val_t *off = s3_at(s3_body(&s), "versioning.enabled");
   CHECK(off != NULL && off->kind == FEMU_JSON_BOOL && !off->u.bool_val);
   CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U);
   CHECK(s3_body_eq(&s, "{\"versioning\":{\"enabled\":false}}"));
+  /* Listed metadata belongs to each bucket, including a declared bucket with no objects. */
+  ss_seed(&s.e, "live-bucket", "a.txt");
+  s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, "empty-bucket");
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/empty-bucket", "{\"versioning\":{\"enabled\":true}}") == 200U);
+  CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+  CHECK(s3_str_is(&s, "items.0.name", S3_BUCKET));
+  const femu_json_val_t *listed_off = s3_at(s3_body(&s), "items.0.versioning.enabled");
+  CHECK(listed_off != NULL && listed_off->kind == FEMU_JSON_BOOL && !listed_off->u.bool_val);
+  CHECK(s3_str_is(&s, "items.1.name", "live-bucket") && !s3_has(&s, "items.1.versioning"));
+  CHECK(s3_str_is(&s, "items.2.name", "empty-bucket"));
+  const femu_json_val_t *listed_empty = s3_at(s3_body(&s), "items.2.versioning.enabled");
+  CHECK(listed_empty != NULL && listed_empty->kind == FEMU_JSON_BOOL && listed_empty->u.bool_val);
   /* `fields` selects nested members. */
   s3_set_versioning(&s, true);
   static const struct {
