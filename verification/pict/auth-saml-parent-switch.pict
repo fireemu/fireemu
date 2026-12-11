@@ -1,0 +1,3 @@
+Scope: project, path, query
+Parent: on, off
+Operation: read, create, patch, delete, unmatched

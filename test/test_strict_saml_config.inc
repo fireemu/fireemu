@@ -11,7 +11,8 @@
   X(test_strict_saml_config_tenant_snapshot)  \
   X(test_strict_saml_config_management_query)  \
   X(test_strict_saml_config_signed_selector)  \
-  X(test_strict_saml_config_admin_caller)
+  X(test_strict_saml_config_admin_caller) \
+  X(test_strict_saml_config_parent_switch)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -683,4 +684,63 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_admin_caller(void) {
   CHECK(feof(table) && rows >= 4U);
   CHECK(fclose(table) == 0);
   sac_close(&e);
+}
+
+static void samlc_set_parent_tenants(sac_env_t *env, bool allowed) {
+  const char *body = allowed ? "{\"multiTenant\":{\"allowTenants\":true}}" : "{\"multiTenant\":{\"allowTenants\":false}}";
+  CHECK(sac_owner(env, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/config",
+                  "updateMask=multiTenant.allowTenants", body) == 200U);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_parent_switch(void) {
+  FILE *table = fopen("verification/pict/auth-saml-parent-switch.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Scope\tParent\tOperation\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char scope[12], parent[12], operation[12];
+    CHECK(sscanf(line, "%11s %11s %11s", scope, parent, operation) == 3);
+    bool path = strcmp(scope, "path") == 0;
+    bool query = strcmp(scope, "query") == 0;
+    bool enabled = strcmp(parent, "on") == 0;
+    bool create = strcmp(operation, "create") == 0;
+    bool patch = strcmp(operation, "patch") == 0;
+    bool remove = strcmp(operation, "delete") == 0;
+    bool unmatched = strcmp(operation, "unmatched") == 0;
+    CHECK(path || query || strcmp(scope, "project") == 0);
+    CHECK(enabled || strcmp(parent, "off") == 0);
+    CHECK(create || patch || remove || unmatched || strcmp(operation, "read") == 0);
+
+    sac_env_t env;
+    sat_open(&env, SAC_EXACT);
+    const char *tenant_id = sat_create(&env, "{\"displayName\":\"Saml-parent-switch\"}");
+    const char *tenant = sat_path(&env, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant_id, "inboundSamlConfigs");
+    const char *collection = path ? tenant : SAMLC_PATH;
+    const char *stored = path || query ? tenant : SAMLC_PATH;
+    const char *item = sa5_fmt(&env, "%s/saml.flag", stored);
+    if (!create) CHECK(samlc_create(&env, stored, "saml.flag", kSamlcValid) == 200U);
+    if (!enabled) samlc_set_parent_tenants(&env, false);
+
+    const char *route = create ? collection : sa5_fmt(&env, "%s/saml.flag", collection);
+    const char *params = create ? "inboundSamlConfigId=saml.flag" : patch ? "updateMask=enabled" : "";
+    if (query) params = sa5_fmt(&env, "tenantId=%s%s%s", tenant_id, params[0] == '\0' ? "" : "&", params);
+    const char *method = create ? "POST" : patch ? "PATCH" : remove ? "DELETE" : unmatched ? "PUT" : "GET";
+    const char *body = create ? kSamlcValid : patch ? "{\"enabled\":false}" : unmatched ? "{}" : "";
+    bool refused = !enabled && (path || query);
+    uint16_t expected = refused ? 404U : unmatched ? 405U : 200U;
+    CHECK(sac_owner(&env, method, route, params, body) == expected);
+    if (refused) CHECK(sac_has(&env, unmatched ? "TENANT_NOT_FOUND" : "CONFIGURATION_NOT_FOUND"));
+    if (!refused && unmatched) CHECK(sac_has(&env, "METHOD_NOT_ALLOWED"));
+
+    if (!enabled) samlc_set_parent_tenants(&env, true);
+    bool missing = (refused && create) || (!refused && remove);
+    CHECK(sac_owner(&env, "GET", item, "", "") == (missing ? 404U : 200U));
+    if (!missing) CHECK(sac_has(&env, "\"enabled\":true") == (refused || !patch));
+    if (path || query) CHECK(sac_owner(&env, "GET", SAMLC_PATH "/saml.flag", "", "") == 404U);
+    sac_close(&env);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 10U);
+  CHECK(fclose(table) == 0);
 }

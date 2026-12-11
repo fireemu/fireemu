@@ -1081,7 +1081,8 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
   bool project_matches = femu_slice_eq(rp->segments[v + 2U], current_project);
   uint64_t inc;
   const femu_json_val_t *doc;
-  if (target.ptr != NULL && (!project_matches || !tn_load(&svc->auth_store, target, arena, &inc, matched ? &doc : NULL))) {
+  if (target.ptr != NULL && (!project_matches || !auth_config_allows_tenants(svc, arena) ||
+                             !tn_load(&svc->auth_store, target, arena, &inc, matched ? &doc : NULL))) {
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     if (matched) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
     return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
