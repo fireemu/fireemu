@@ -1,0 +1,16 @@
+Provider	ContinueUri	Scopes
+enabled	absolute	none
+enabled	absolute	email
+enabled	absolute	profile
+enabled	absolute	both
+disabled	absolute	none
+disabled	missing	none
+disabled	relative	profile
+absent	missing	none
+enabled	relative	none
+enabled	missing	profile
+absent	relative	email
+absent	absolute	profile
+disabled	relative	both
+disabled	missing	email
+absent	missing	both

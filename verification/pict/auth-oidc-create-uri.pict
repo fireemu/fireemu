@@ -1,0 +1,3 @@
+Provider: enabled, disabled, absent
+ContinueUri: absolute, missing, relative
+Scopes: none, email, profile, both

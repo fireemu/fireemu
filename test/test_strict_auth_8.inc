@@ -22,7 +22,9 @@
   X(test_strict_auth_8_hostile_input)             \
   X(test_strict_auth_8_fixture_profiles)          \
   X(test_strict_auth_8_config)                    \
-  X(test_strict_auth_8_used_set)
+  X(test_strict_auth_8_used_set)                  \
+  X(test_strict_auth_8_answer_shape)              \
+  X(test_strict_auth_8_create_auth_uri)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -849,4 +851,137 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_used_set(void) {
   }
   CHECK(at_1001 == (10000U + 6U) / 7U - 1U);
   femu_oidc_used_destroy(u);
+}
+
+/* A first verified sign-in publishes the provider-qualified subject, original assertion, and profile. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_answer_shape(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  const char *claims = a8_claims(&x, ",\"email\":\"oidc-user@example.test\",\"email_verified\":true,"
+                                    "\"name\":\"OIDC User\",\"screen_name\":\"oidc-user\","
+                                    "\"picture\":\"https://example.test/user.png\"");
+  const char *token = a8_token(&x, claims);
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, token, "", "")));
+
+  femu_json_val_t answer, raw_claims, expected_claims;
+  CHECK(femu_json_parse(x.e.c.body, &x.e.arena, &answer) == FEMU_JSON_OK && answer.kind == FEMU_JSON_OBJECT);
+  const struct {
+    const char *member;
+    const char *value;
+  } strings[] = {
+      {"kind", "identitytoolkit#VerifyAssertionResponse"},
+      {"providerId", A8_PROVIDER},
+      {"federatedId", A8_PROVIDER "/strict-subject"},
+      {"oauthIdToken", token},
+      {"email", "oidc-user@example.test"},
+      {"displayName", "OIDC User"},
+      {"fullName", "OIDC User"},
+      {"screenName", "oidc-user"},
+      {"photoUrl", "https://example.test/user.png"},
+      {"expiresIn", "3600"},
+  };
+  for (size_t i = 0U; i < sizeof(strings) / sizeof(strings[0]); i++) {
+    const femu_json_val_t *actual = femu_json_object_get(&answer, femu_slice_from_cstr(strings[i].member));
+    CHECK(actual != NULL && actual->kind == FEMU_JSON_STRING);
+    CHECK(femu_slice_eq(actual->u.str_val, femu_slice_from_cstr(strings[i].value)));
+  }
+  CHECK(sa2_member(&x.e, "localId")[0] != '\0' && sa2_member(&x.e, "refreshToken")[0] != '\0');
+  const femu_json_val_t *verified = femu_json_object_get(&answer, femu_slice_from_cstr("emailVerified"));
+  const femu_json_val_t *new_user = femu_json_object_get(&answer, femu_slice_from_cstr("isNewUser"));
+  CHECK(verified != NULL && verified->kind == FEMU_JSON_BOOL && verified->u.bool_val);
+  CHECK(new_user != NULL && new_user->kind == FEMU_JSON_BOOL && new_user->u.bool_val);
+  CHECK(femu_json_object_get(&answer, femu_slice_from_cstr("context")) == NULL);
+  CHECK(femu_json_object_get(&answer, femu_slice_from_cstr("rawId")) == NULL);
+  CHECK(femu_json_object_get(&answer, femu_slice_from_cstr("oauthAccessToken")) == NULL);
+  const femu_json_val_t *profile = femu_json_object_get(&answer, femu_slice_from_cstr("rawUserInfo"));
+  CHECK(profile != NULL && profile->kind == FEMU_JSON_STRING);
+  CHECK(femu_json_parse(profile->u.str_val, &x.e.arena, &raw_claims) == FEMU_JSON_OK);
+  CHECK(femu_json_parse(femu_slice_from_cstr(claims), &x.e.arena, &expected_claims) == FEMU_JSON_OK);
+  femu_slice_t raw_json, expected_json;
+  CHECK(femu_json_write(&raw_claims, &x.e.arena, &raw_json) == FEMU_JSON_OK);
+  CHECK(femu_json_write(&expected_claims, &x.e.arena, &expected_json) == FEMU_JSON_OK);
+  CHECK(femu_slice_eq(raw_json, expected_json));
+  sac_close(&x.e);
+}
+
+static const char kA8Base64url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static const char kA8Authorization[] = "https://issuer.example.test/authorize";
+static const char kA8Continue[] = "https://app.example.test/__/auth/handler";
+
+static void a8_check_create_uri_answer(a8_env_t *x, bool email, bool profile) {
+  CHECK(strcmp(sa2_member(&x->e, "kind"), "identitytoolkit#CreateAuthUriResponse") == 0);
+  CHECK(strcmp(sa2_member(&x->e, "providerId"), A8_PROVIDER) == 0);
+  const char *session = sa2_member(&x->e, "sessionId");
+  CHECK(session[0] != '\0' && strspn(session, kA8Base64url) == strlen(session));
+  const char *uri = sa2_member(&x->e, "authUri");
+  const char *prefix = sa5_fmt(&x->e, "%s?response_type=id_token&client_id=" A8_CLIENT "&redirect_uri=%s&state=",
+                                kA8Authorization, kA8Continue);
+  size_t prefix_len = strlen(prefix);
+  CHECK(strncmp(uri, prefix, prefix_len) == 0);
+  const char *state = uri + prefix_len;
+  size_t state_len = strspn(state, kA8Base64url);
+  CHECK(state_len > 0U);
+  const char *scopes = sa5_fmt(&x->e, "&scope=openid%s%s&nonce=", email ? "+email" : "", profile ? "+profile" : "");
+  CHECK(strncmp(state + state_len, scopes, strlen(scopes)) == 0);
+  const char *nonce = state + state_len + strlen(scopes);
+  CHECK(strlen(nonce) == 64U && strspn(nonce, "0123456789abcdef") == 64U);
+}
+
+/* Provider state, continue URI, and issuer scope advertisements from the checked-in pairwise table. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_create_auth_uri(void) {
+  FILE *table = fopen("verification/pict/auth-oidc-create-uri.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Provider\tContinueUri\tScopes\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char provider_state[16], uri_state[16], scope_state[16];
+    CHECK(sscanf(line, "%15s %15s %15s", provider_state, uri_state, scope_state) == 3);
+    bool enabled = strcmp(provider_state, "enabled") == 0;
+    bool disabled = strcmp(provider_state, "disabled") == 0;
+    CHECK(enabled || disabled || strcmp(provider_state, "absent") == 0);
+    bool absolute = strcmp(uri_state, "absolute") == 0;
+    bool missing = strcmp(uri_state, "missing") == 0;
+    CHECK(absolute || missing || strcmp(uri_state, "relative") == 0);
+    bool both = strcmp(scope_state, "both") == 0;
+    bool email = both || strcmp(scope_state, "email") == 0;
+    bool profile = both || strcmp(scope_state, "profile") == 0;
+    CHECK(email || profile || strcmp(scope_state, "none") == 0);
+
+    a8_env_t x;
+    a8_open(&x, SAC_EXACT);
+    if (disabled) CHECK(a8_patch_enabled(&x, false) == 200U);
+    x.issuers[0].authorization_endpoint = femu_slice_from_cstr(kA8Authorization);
+    /* Reverse advertised order and include an unrelated scope to check filtering. */
+    femu_slice_t listed[3] = {femu_slice_from_cstr("phone")};
+    size_t scope_count = 1U;
+    if (profile) listed[scope_count++] = femu_slice_from_cstr("profile");
+    if (email) listed[scope_count++] = femu_slice_from_cstr("email");
+    x.issuers[0].scopes = listed;
+    x.issuers[0].scope_count = scope_count;
+    x.issuers[0].has_scopes = email || profile;
+
+    const char *provider = enabled || disabled ? A8_PROVIDER : "oidc.absent";
+    const char *body = missing ? sa5_fmt(&x.e, "{\"providerId\":\"%s\"}", provider)
+                               : sa5_fmt(&x.e, "{\"providerId\":\"%s\",\"continueUri\":\"%s\"}",
+                                         provider, absolute ? kA8Continue : "/__/auth/handler");
+    uint16_t status = sac_client(&x.e, "createAuthUri", body);
+    if (!enabled && !disabled) {
+      CHECK(a8_is_refusal(&x, status, kA8NotFound));
+    } else if (missing) {
+      CHECK(a8_is_refusal(&x, status, "MISSING_CONTINUE_URI"));
+    } else if (!absolute) {
+      CHECK(a8_is_refusal(&x, status, "INVALID_CONTINUE_URI"));
+    } else if (disabled) {
+      CHECK(a8_is_refusal(&x, status, kA8Disabled));
+    } else {
+      CHECK(status == 200U);
+      a8_check_create_uri_answer(&x, email, profile);
+    }
+    sac_close(&x.e);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 8U);
 }

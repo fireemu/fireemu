@@ -1,4 +1,4 @@
-# Auth strict 8: strictでの署名つきOIDC IDトークンの検証（auth.idpSigners）と使用済みnonce（test/test_strict_auth_8.inc）。
+# Strict OIDC sign-in, signer configuration, and authorization URI responses (test/test_strict_auth_8.inc).
 test_strict_auth_8_signed_sign_in
 test_strict_auth_8_token_refusals
 test_strict_auth_8_time_bounds
@@ -12,3 +12,5 @@ test_strict_auth_8_hostile_input
 test_strict_auth_8_fixture_profiles
 test_strict_auth_8_config
 test_strict_auth_8_used_set
+test_strict_auth_8_answer_shape
+test_strict_auth_8_create_auth_uri
