@@ -26283,6 +26283,9 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
 
   /* Observations: control token on every method; the body names the stable failure reasons, never a token. */
   static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  CHECK(ace_call(&srv, cport, "POST", k_obs, NULL, NULL, "{}", resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, cport, "POST", k_obs, control, NULL, "{}", resp, sizeof(resp)) == 405U);
+  CHECK(strstr(resp, "METHOD_NOT_ALLOWED : this route is read-only") != NULL);
   CHECK(ace_call(&srv, cport, "GET", k_obs, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
   CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
   CHECK(strstr(resp, "\"firestore\"") != NULL && strstr(resp, "\"storage\"") != NULL && strstr(resp, "\"auth\"") != NULL);
@@ -26661,6 +26664,9 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
   char control[160];
   snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
   static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", k_obs, NULL, NULL, "{}", resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", k_obs, control, NULL, "{}", resp, sizeof(resp)) == 405U);
+  CHECK(strstr(resp, "METHOD_NOT_ALLOWED : this route is read-only") != NULL);
   CHECK(ace_call(&srv, srv.bound_http_port, "GET", k_obs, NULL, NULL, NULL, resp, sizeof(resp)) == 403U);
   CHECK(ace_call(&srv, srv.bound_http_port, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 404U);
   CHECK(strstr(resp, "NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)") != NULL);

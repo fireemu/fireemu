@@ -1,8 +1,12 @@
 #!/bin/sh
-# Called under the shared fixed-port lock by run-check.sh.
+# Run the stock probe under the shared fixed-port lock.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 reference=$(cd "${1:?reference checkout}" && pwd)
+if [ -z "${FEMU_CONFORMANCE_ACTIVE_LOCK:-}" ]; then
+  export FEMU_REFERENCE_DIR="$reference"
+  exec sh "$here/run-check.sh" storage-probe:check
+fi
 binary="$here/femu-exec"
 evidence=${FEMU_STORAGE_PROBE_EVIDENCE:-$here/../../build/conformance/storage-probe}
 mkdir -p "$evidence"
