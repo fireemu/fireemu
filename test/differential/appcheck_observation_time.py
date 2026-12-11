@@ -1,5 +1,6 @@
 """Compare App Check metadata through public exchange and management routes."""
 import argparse
+import csv
 import hashlib
 import json
 import pathlib
@@ -88,6 +89,25 @@ def exercise(binary, stamp, reference):
         return observation["at"], created["createdAt"]
 
 
+def observation_methods(request, availability):
+    table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/appcheck-observation-method.tsv"
+    with table.open(newline="") as stream:
+        rows = [row for row in csv.DictReader(stream, delimiter="\t") if row["Availability"] == availability]
+    results = {}
+    for row in rows:
+        control = row["Control"] == "Authorized"
+        method = row["Method"]
+        status, body = request(OBSERVATIONS, control=control, method=method, body={} if method == "POST" else None)
+        if not control and status == 403:
+            # The existing native and reference error envelopes differ for missing credentials.
+            body = body["error"]["message"]
+        results[f"{availability} {row['Control']} {method}"] = (status, body)
+    # A nonexistent session is still diagnosed before the HTTP method.
+    missing = OBSERVATIONS.replace("/default/", "/missing/")
+    assert request(missing, control=True, method="POST", body={})[0] == 404
+    return results
+
+
 def management(binary, reference):
     stamp = "2026-02-01T08:00:00Z"
     with daemon(binary, stamp, reference) as request:
@@ -106,12 +126,15 @@ def management(binary, reference):
         assert deleted == (200, {"deleted": True, "tokenId": token_id}), deleted
         remaining = request(DEBUG_TOKENS, control=True)
         assert remaining == (200, {"debugTokens": []}), remaining
+        method_responses = observation_methods(request, "Enabled")
     with daemon(binary, stamp, reference, enabled=False) as request:
         assert request(OBSERVATIONS)[0] == 403
         disabled = request(OBSERVATIONS, control=True)
+        method_responses.update(observation_methods(request, "Disabled"))
     return {
         "registration": registration, "listing": listed, "observations": observations,
         "delete": deleted, "listing after delete": remaining, "observations when disabled": disabled,
+        **method_responses,
     }
 
 
