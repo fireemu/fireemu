@@ -98,6 +98,10 @@ bool auth_default_idp_handle(femu_services_t *svc,
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
                              femu_slice_t id, const femu_qparams_t *qp, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
+/* Copy the provider rows and creation sequence from a separate view into a staged Auth tree. */
+bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
+/* Remove the provider rows and sequence from a staged Auth tree. */
+bool auth_saml_config_drop(femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */
 bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */

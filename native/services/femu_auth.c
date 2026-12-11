@@ -3771,7 +3771,8 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
     }
   }
   /* The project's wipe leaves its tenants alone (`AuthStore::clear` is the project store's). */
-  if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena)) {
+  if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena) ||
+      !auth_saml_config_copy(&svc->auth_store, &empty_auth)) {
     femu_btree_destroy(&empty_auth);
     return false;
   }

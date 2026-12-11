@@ -309,7 +309,8 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
       if (change == SCOPE_REMOVE) continue;
       femu_btree_fork_view(change == SCOPE_RESTORE ? &views[t] : live, &staged[t]);
       forked[t] = true;
-      ok = ok && (change == SCOPE_RESTORE || scope_reset_auth(svc, &staged[t], &arena));
+      ok = ok && (change == SCOPE_RESTORE ? auth_saml_config_copy(live, &staged[t])
+                                         : scope_reset_auth(svc, &staged[t], &arena));
       continue;
     }
     femu_btree_fork_view(live, &staged[t]);
@@ -413,10 +414,12 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
       continue;
     }
     femu_btree_fork_view(live, &snap->trees[t]);
+    /* Provider settings are live control-plane state, including for the snapshot byte limit. */
+    if (t == FEMU_SESSION_TREE_AUTH) ok = ok && auth_saml_config_drop(&snap->trees[t]);
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
     scope_keys_t keys;
-    ok = ok && scope_collect(live, &sel, &arena, &keys);
-    snap->bytes += keys.bytes;
+    ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
+    if (ok) snap->bytes += keys.bytes;
   }
   femu_arena_destroy(&arena);
   uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);

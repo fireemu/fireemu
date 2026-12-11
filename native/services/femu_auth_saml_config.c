@@ -52,6 +52,41 @@ typedef struct {
 static const femu_range_bound_t kSamlStart = {FEMU_BOUND_INCLUDED, {(const uint8_t *)kSamlPrefix, sizeof(kSamlPrefix) - 1U}};
 static const femu_range_bound_t kSamlStop = {FEMU_BOUND_EXCLUDED, {(const uint8_t *)kSamlEnd, sizeof(kSamlEnd) - 1U}};
 
+typedef struct {
+  femu_cow_btree_t *staged;
+  bool remove;
+  bool ok;
+} saml_copy_t;
+
+static bool saml_copy_row(femu_slice_t key, femu_slice_t value, void *ctx) {
+  saml_copy_t *copy = ctx;
+  femu_store_err_t status = copy->remove ? femu_btree_remove(copy->staged, key, NULL)
+                                         : femu_btree_upsert(copy->staged, key, value, NULL);
+  copy->ok = status == FEMU_STORE_OK;
+  return copy->ok;
+}
+
+static bool saml_copy_rows(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
+  saml_copy_t copy = {staged, remove, true};
+  (void)femu_btree_range_scan(source, kSamlStart, kSamlStop, false, 0U, 0U, saml_copy_row, &copy);
+  if (!copy.ok) return false;
+  femu_slice_t key = femu_slice_from_cstr(kSamlSequence), sequence;
+  return !femu_btree_get(source, key, &sequence) || saml_copy_row(key, sequence, &copy);
+}
+
+bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
+  return saml_copy_rows(source, staged, false);
+}
+
+bool auth_saml_config_drop(femu_cow_btree_t *staged) {
+  /* Traverse a stable view while removing keys from the staged root. */
+  femu_cow_btree_t source;
+  femu_btree_fork_view(staged, &source);
+  bool ok = saml_copy_rows(&source, staged, true);
+  femu_btree_destroy(&source);
+  return ok;
+}
+
 static bool saml_eq(femu_slice_t s, const char *name) {
   return femu_slice_eq(s, femu_slice_from_cstr(name));
 }

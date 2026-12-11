@@ -5,7 +5,8 @@
   X(test_strict_saml_config_lifecycle)         \
   X(test_strict_saml_config_certificate_limits) \
   X(test_strict_saml_config_named_reset)       \
-  X(test_strict_saml_config_project_dispatch)
+  X(test_strict_saml_config_project_dispatch)  \
+  X(test_strict_saml_config_state_transitions)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -200,4 +201,81 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_project_dispatch(void) {
   CHECK(sac_owner(e, "GET", SAMLC_PATH "/saml.shared", "", "") == 200U && sac_has(e, "\"enabled\":true"));
   CHECK(sac_owner(e, "GET", SAMLC_PATH "/saml.unregistered", "", "") == 404U);
   a7_close(&a);
+}
+
+static void samlc_transition_row(const char *operation, const char *change, bool saved_account) {
+  a7_env_t a;
+  a7_open(&a, true, false, false);
+  sac_env_t *e = &a.x.e;
+  bool named = strcmp(operation, "named_restore") == 0;
+  bool daemon_restore = strcmp(operation, "daemon_restore") == 0;
+  bool restore = named || daemon_restore;
+  bool wipe = strcmp(operation, "wipe") == 0;
+  CHECK(restore || wipe || strcmp(operation, "daemon_reset") == 0);
+  const char *project = named ? A7_P : "p1";
+  const char *base = sa5_fmt(e, "/identitytoolkit.googleapis.com/v2/projects/%s", project);
+  const char *collection = sa5_fmt(e, "%s/inboundSamlConfigs", base);
+  const char *item = sa5_fmt(e, "%s/saml.original", collection);
+  const char *replacement = sa5_fmt(e, "%s/saml.replacement", collection);
+  femu_slice_t scope = femu_slice_from_cstr(project), snapshot = femu_slice_from_cstr("saml-capture");
+  if (saved_account) CHECK(a7_create_u1(&a, project, NULL) == 200U);
+  uint64_t capture_bytes = 0U;
+  if (named) {
+    CHECK(femu_session_scope_capture(&e->svc, a.reg, scope, femu_slice_from_cstr("without-saml"), "c", NULL, NULL) == 200U);
+    capture_bytes = femu_session_snapshots_bytes(femu_session_scope_snapshots(a.reg, scope));
+  }
+  CHECK(samlc_create(e, collection, "saml.original", kSamlcValid) == 200U);
+  if (named) {
+    CHECK(femu_session_scope_capture(&e->svc, a.reg, scope, snapshot, "c", NULL, NULL) == 200U);
+    CHECK(femu_session_snapshots_bytes(femu_session_scope_snapshots(a.reg, scope)) == 2U * capture_bytes);
+  } else if (daemon_restore) {
+    CHECK(femu_services_checkpoint(&e->svc, snapshot) == FEMU_STORE_OK);
+  }
+  CHECK(sac_owner_post(e, a7_accounts(&a, project, NULL, "accounts"), "{\"localId\":\"u2\",\"email\":\"u2@example.com\"}") == 200U);
+  bool updated = strcmp(change, "updated") == 0;
+  bool replaced = strcmp(change, "replaced") == 0;
+  CHECK(updated || replaced || strcmp(change, "deleted") == 0);
+  if (updated) {
+    CHECK(sac_owner(e, "PATCH", item, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+  } else {
+    CHECK(sac_owner(e, "DELETE", item, "", "") == 200U);
+    if (replaced) CHECK(samlc_create(e, collection, "saml.replacement", kSamlcValid) == 200U);
+  }
+  CHECK(samlc_create(e, collection, "saml.z-anchor", kSamlcValid) == 200U);
+  if (named) {
+    CHECK(femu_session_scope_restore(&e->svc, a.reg, scope, snapshot, NULL) == 200U);
+  } else if (daemon_restore) {
+    CHECK(femu_services_restore(&e->svc, snapshot) == FEMU_STORE_OK);
+  } else if (wipe) {
+    CHECK(sac_owner(e, "DELETE", "/emulator/v1/projects/p1/accounts", "", "") == 200U);
+  } else {
+    CHECK(femu_services_reset_all(&e->svc));
+  }
+  CHECK(sac_owner(e, "GET", item, "", "") == (updated ? 200U : 404U));
+  if (updated) CHECK(!sac_has(e, "\"enabled\""));
+  CHECK(sac_owner(e, "GET", replacement, "", "") == (replaced ? 200U : 404U));
+  CHECK(samlc_create(e, collection, "saml.a-new", kSamlcValid) == 200U);
+  CHECK(sac_owner(e, "GET", collection, "pageSize=1&pageToken=saml.z-anchor", "") == 200U);
+  CHECK(sac_has(e, "/saml.a-new") && !sac_has(e, "\"nextPageToken\""));
+  CHECK(sac_owner_post(e, a7_accounts(&a, project, NULL, "accounts:lookup"), "{\"localId\":[\"u1\",\"u2\"]}") == 200U);
+  CHECK(sac_has(e, "u1@example.com") == (restore && saved_account));
+  CHECK(!sac_has(e, "u2@example.com"));
+  a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_state_transitions(void) {
+  FILE *table = fopen("verification/pict/auth-saml-lifecycle.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Operation\tLiveState\tSavedAccount\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char operation[24], change[24], account[24];
+    CHECK(sscanf(line, "%23s %23s %23s", operation, change, account) == 3);
+    CHECK(strcmp(account, "present") == 0 || strcmp(account, "absent") == 0);
+    samlc_transition_row(operation, change, strcmp(account, "present") == 0);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 4U);
+  CHECK(fclose(table) == 0);
 }

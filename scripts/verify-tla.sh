@@ -202,6 +202,8 @@ schedule_tlc_violation SessionAuthStores serial_reuse NoStaleEpoch
 # Inbound SAML provider configuration stays scope-local and is published atomically.
 schedule_tlc SamlConfigLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SamlConfigLifecycle partial_create FailedCreateInvisible
+schedule_tlc SamlConfigPreservation "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SamlConfigPreservation rewind LiveProviderPreserved
 # Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
 schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly

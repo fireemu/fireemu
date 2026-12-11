@@ -524,7 +524,9 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   femu_btree_adopt_fork(live, &back);
   live->commit_version = version;
   live->epoch = epoch;
-  bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next);
+  /* Daemon checkpoints may still hold older SAML rows. The live collection wins on restore or reset. */
+  bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next) &&
+            auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next);
   femu_btree_destroy(&before);
   if (!ok) femu_btree_destroy(out_next);
   return ok;

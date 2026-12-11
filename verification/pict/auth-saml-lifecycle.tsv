@@ -1,0 +1,13 @@
+Operation	LiveState	SavedAccount
+wipe	updated	present
+named_restore	deleted	present
+daemon_restore	replaced	absent
+daemon_reset	updated	present
+wipe	deleted	absent
+named_restore	replaced	absent
+daemon_reset	deleted	absent
+daemon_restore	deleted	present
+wipe	replaced	present
+daemon_restore	updated	absent
+named_restore	updated	absent
+daemon_reset	replaced	present
