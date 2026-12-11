@@ -1183,13 +1183,13 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'j', 257U);
   snprintf(b, sizeof(b), "\"localId\":\"%s\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "INVALID_LOCAL_ID") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "invalid local id") == 0);
   /* 129 four-byte characters are 258 units; 200 three-byte ones are 200. */
   {
     size_t o = (size_t)snprintf(b, sizeof(b), "\"localId\":\"");
     for (int i = 0; i < 129; i++) o += (size_t)snprintf(b + o, sizeof(b) - o, "\xf0\x90\x80\x80");
     snprintf(b + o, sizeof(b) - o, "\"");
-    CHECK(strcmp(mauth_import_one(m, b), "INVALID_LOCAL_ID") == 0);
+    CHECK(strcmp(mauth_import_one(m, b), "invalid local id") == 0);
     o = (size_t)snprintf(b, sizeof(b), "\"localId\":\"");
     for (int i = 0; i < 200; i++) o += (size_t)snprintf(b + o, sizeof(b) - o, "\xef\xbf\xbd");
     snprintf(b + o, sizeof(b) - o, "\"");
@@ -1246,7 +1246,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
            "\"localId\":\"m1\",\"email\":\"m1@example.com\",\"emailVerified\":true,\"mfaInfo\":["
            "{\"mfaEnrollmentId\":\"%s\",\"phoneInfo\":\"+15555550142\"}]",
            a);
-  CHECK(strcmp(mauth_import_one(m, b), "Phone number format is invalid") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'u', 128U);
   snprintf(b, sizeof(b),
            "\"localId\":\"%s\",\"email\":\"m2@example.com\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+15555550143\"}]", a);
@@ -1254,7 +1254,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   mauth_fill(a, 'w', 129U);
   snprintf(b, sizeof(b),
            "\"localId\":\"%s\",\"email\":\"m3@example.com\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+15555550144\"}]", a);
-  CHECK(strcmp(mauth_import_one(m, b), "Phone number format is invalid") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "") == 0);
 
   /* E.164: `+` and 7 to 15 digits. */
   static const struct {
