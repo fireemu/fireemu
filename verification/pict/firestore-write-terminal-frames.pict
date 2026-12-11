@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Request: empty, firstToken
+End: same, adjacent, delayed, open

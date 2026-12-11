@@ -1,15 +1,15 @@
 // Replay the public Rust conformance recipes against both local Firestore listeners.
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import http2 from 'node:http2';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
-assert.equal(process.argv.length, 5, 'Usage: node firestore_grpc_request_size.mjs NATIVE RUST RUST_REPO');
+assert([5, 6].includes(process.argv.length), 'Usage: node firestore_grpc_request_size.mjs NATIVE RUST RUST_REPO [PYTHON_WITH_H2]');
 const {runStreamRecipe} = await import(pathToFileURL(resolve(process.argv[4], 'conformance/src/firestore-probe/stream-session.mjs')));
 const projectId = 'fireemu-oracle-sbx';
 const table = await readFile(new URL('../../verification/pict/firestore-grpc-request-size.tsv', import.meta.url), 'utf8');
@@ -97,6 +97,10 @@ async function run(binary, reference, profile) {
       results[request.id] = await runStreamRecipe(request, {target: 'local', projectId, host, port: Number(port), token: 'owner'});
     }
     results.openTokenAndSibling = await openTokenAndSibling(endpoint);
+    if (process.argv[5]) {
+      const probe = fileURLToPath(new URL('firestore_write_terminal_frames.py', import.meta.url));
+      Object.assign(results, JSON.parse(execFileSync(process.argv[5], [probe, endpoint, profile], {encoding: 'utf8'})));
+    }
     return results;
   } finally {
     child.stdin.end();
