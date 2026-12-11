@@ -85,6 +85,22 @@ static inline bool femu_fn_dotenv_user_key_shaped(_array const uint8_t *key, uin
   return ok;
 }
 
+/* Width of a leading UTF-8 White_Space scalar. Missing lookahead bytes are zero. */
+static inline uint8_t femu_fn_dotenv_space_width(uint8_t a, uint8_t b, uint8_t c)
+  _ensures(return <= 3U)
+  _ensures((return >= 2U) ==> b >= 128U)
+  _ensures((return == 3U) ==> c >= 128U)
+{
+  if (a == 32U || (a >= 9U && a <= 13U)) return 1U;
+  if (a == 194U && (b == 133U || b == 160U)) return 2U;
+  if (a == 225U && b == 154U && c == 128U) return 3U;
+  if (a == 226U && b == 128U &&
+      ((c >= 128U && c <= 138U) || c == 168U || c == 169U || c == 175U)) return 3U;
+  if (a == 226U && b == 129U && c == 159U) return 3U;
+  if (a == 227U && b == 128U && c == 128U) return 3U;
+  return 0U;
+}
+
 /* 4. Identity Platform Blocking Auth Custom/Session Claims Payload Limit (`claimsMaxPayloadSize = 1000`): */
 static inline bool femu_fn_blocking_claims_size_ok(uint64_t json_len)
   _ensures(return == (json_len <= 1000ULL))

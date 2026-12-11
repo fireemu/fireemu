@@ -172,9 +172,9 @@ verify_kernel "femu_services" "native/services/femu_services.c" \
   femu_storage_boundary_len_valid femu_storage_rules_list_version_ok femu_storage_fb_prefix_valid femu_storage_next_metageneration femu_auth_query_slice_window \
   femu_storage_first_unfolded_index femu_storage_patch_blank_position femu_storage_replay_prefix
 
-# 13. femu_functions_pal.h + femu_functions.c (5 kernels)
+# 13. femu_functions_pal.h + femu_functions.c (6 kernels)
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \
-  femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
+  femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_dotenv_space_width femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
 
 # 14. femu_ws.{h,c} (2 kernels)
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \

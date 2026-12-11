@@ -483,6 +483,12 @@ static bool fn_is_dotenv_ws(char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
+static size_t fn_dotenv_space_at(const char *value, size_t available) {
+  return femu_fn_dotenv_space_width((uint8_t)value[0],
+                                    available >= 2U ? (uint8_t)value[1] : 0U,
+                                    available >= 3U ? (uint8_t)value[2] : 0U);
+}
+
 static bool fn_is_dotenv_key_byte(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
          c == '_' || c == '.' || c == '/';
@@ -714,8 +720,18 @@ bool femu_fn_dotenv_parse(const char *content,
       const char *hash = memchr(head, '#', head_len);
       size_t v_end = hash ? (size_t)(hash - head) : head_len;
       size_t v_start = 0U;
-      while (v_start < v_end && fn_is_dotenv_ws(head[v_start])) v_start++;
-      while (v_end > v_start && fn_is_dotenv_ws(head[v_end - 1U])) v_end--;
+      while (v_start < v_end) {
+        size_t width = fn_dotenv_space_at(head + v_start, v_end - v_start);
+        if (width == 0U) break;
+        v_start += width;
+      }
+      while (v_start < v_end) {
+        size_t width = 1U;
+        while (width <= 3U && width <= v_end - v_start &&
+               fn_dotenv_space_at(head + v_end - width, width) != width) width++;
+        if (width > 3U || width > v_end - v_start) break;
+        v_end -= width;
+      }
       if (!femu_fn_env_set(&staged, assign, k_end, head + v_start, v_end - v_start, is_secret)) {
         femu_fn_env_destroy(&staged);
         free(norm);
