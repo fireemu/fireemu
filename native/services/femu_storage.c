@@ -598,16 +598,20 @@ static void se_time_ms(femu_slice_t ts, char out[40]);
 
 static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
                                              bool gcs_upload,
+                                             femu_slice_t md5_b64,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
-  femu_slice_t raw_bytes = femu_slice_from_bytes(NULL, 0U);
-  if (m->data_b64.len > 0U) {
-    (void)femu_base64_std_decode(m->data_b64, arena, &raw_bytes);
+  if (md5_b64.len == 0U) {
+    femu_slice_t raw_bytes = femu_slice_from_bytes(NULL, 0U);
+    if (m->data_b64.len > 0U && femu_base64_std_decode(m->data_b64, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
+      return false;
+    }
+    uint8_t md5_raw[16];
+    st_md5_digest(raw_bytes.ptr, raw_bytes.len, md5_raw);
+    if (femu_base64_std_encode(femu_slice_from_bytes(md5_raw, sizeof(md5_raw)), arena, &md5_b64) != FEMU_CRYPTO_OK) {
+      return false;
+    }
   }
-  uint8_t md5_raw[16];
-  st_md5_digest(raw_bytes.ptr, raw_bytes.len, md5_raw);
-  femu_slice_t md5_b64 = femu_slice_from_cstr("");
-  (void)femu_base64_std_encode(femu_slice_from_bytes(md5_raw, 16U), arena, &md5_b64);
 
   char tc_ms[40], up_ms[40], gen_buf[32], mgen_buf[32], sz_buf[32];
   femu_slice_t updated = m->updated.len > 0U ? m->updated : m->time_created;
@@ -1194,7 +1198,7 @@ static bool commit_storage_object(femu_services_t *svc,
 
   femu_slice_t ex_event_json = femu_slice_from_bytes(NULL, 0U);
   if (ex_found && svc->on_st_stage_event != NULL &&
-      !serialize_storage_event_obj_json(&ex_meta, false, arena, &ex_event_json)) {
+      !serialize_storage_event_obj_json(&ex_meta, false, femu_slice_from_bytes(NULL, 0U), arena, &ex_event_json)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
 
@@ -1202,7 +1206,7 @@ static bool commit_storage_object(femu_services_t *svc,
   if (!serialize_storage_obj_json(&next_m, true, false, arena, &stored_json) ||
       !serialize_storage_obj_json(&next_m, false, is_gcs, arena, &pub_json) ||
       (svc->on_st_stage_event != NULL &&
-       !serialize_storage_event_obj_json(&next_m, false, arena, &ev_pub_json))) {
+       !serialize_storage_event_obj_json(&next_m, false, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
 
@@ -2962,7 +2966,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     if (!serialize_storage_obj_json(&patched, true, false, arena, &stored_json) ||
         !serialize_storage_obj_json(&patched, false, is_gcs, arena, &pub_json) ||
         (svc->on_st_stage_event != NULL &&
-         !serialize_storage_event_obj_json(&patched, false, arena, &ev_pub_json))) {
+         !serialize_storage_event_obj_json(&patched, false, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (svc->on_st_stage_event != NULL) {
@@ -3114,7 +3118,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     femu_slice_t del_ev_json = femu_slice_from_bytes(NULL, 0U);
     if (svc->on_st_stage_event != NULL) {
-      if (!serialize_storage_event_obj_json(&ex_meta, false, arena, &del_ev_json)) {
+      if (!serialize_storage_event_obj_json(&ex_meta, false, femu_slice_from_bytes(NULL, 0U), arena, &del_ev_json)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       femu_i128_t tc_ns = now;
@@ -4166,7 +4170,7 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   bool ok = copy.ptr != NULL && femu_json_parse(copy, c->arena, &root) == FEMU_JSON_OK;
   if (ok) {
     extract_stored_obj_meta(m->bucket, m->name, &root, &legacy);
-    ok = serialize_storage_event_obj_json(&legacy, c->gcs_upload_event, c->arena, &ev_json);
+    ok = serialize_storage_event_obj_json(&legacy, c->gcs_upload_event, m->md5_b64, c->arena, &ev_json);
   }
   femu_i128_t created = c->now;
   (void)femu_parse_rfc3339(m->time_created, &created, NULL);
@@ -4183,7 +4187,7 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
 
 /* Writes `m` and stages its event, whose payload shows `event_view` when one is given. On failure
  * the 500 is written. */
-static bool se_versioned(se_ctx_t *c, femu_slice_t bucket);
+static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf_t *conf);
 
 /* What a receiving session holds before a chunk is appended (`upload_checkpoint`). */
 typedef struct {
@@ -4259,12 +4263,17 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
   /* A new generation over a live object of a versioned bucket keeps the replaced one as noncurrent, announced after
    * the new one (reference `StorageState::put` with versioning: Finalized, then Archived). */
   se_obj_meta_t replaced;
-  bool versioned = kind == SE_EV_FINALIZE && se_versioned(c, m->bucket);
-  bool announce_replacement = c->gcs_upload_event && svc->on_st_stage_event != NULL;
+  bool versioned = false;
   femu_slice_t ref;
   bool replacing = false;
-  if (versioned || announce_replacement) {
-    if (femu_btree_get(&svc->storage_store, key, &ref)) {
+  if (kind == SE_EV_FINALIZE && femu_btree_get(&svc->storage_store, key, &ref)) {
+    femu_st_bucket_conf_t conf;
+    if (!se_bucket_conf(c, m->bucket, &conf)) {
+      (void)se_oom(c);
+      return false;
+    }
+    versioned = conf.versioning > 0;
+    if (versioned || (c->gcs_upload_event && svc->on_st_stage_event != NULL)) {
       femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
       femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
       if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
