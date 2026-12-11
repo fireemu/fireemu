@@ -2395,6 +2395,14 @@ static void ac_put_debug_token(femu_sbuf_t *b, const ac_dynamic_token_t *t, cons
   (void)femu_sbuf_put_byte(b, '}');
 }
 
+static bool ac_debug_token_app_missing(femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       femu_slice_t *out_body) {
+  return ac_reply_error(arena, 404U, "NOT_FOUND", "no such App Check app in this project's static configuration", NULL,
+                        out_status, out_reason, out_body);
+}
+
 static bool ac_create_debug_token(ac_registry_t *reg,
                                   ac_app_t *app,
                                   const femu_http1_req_t *req,
@@ -2415,17 +2423,16 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     femu_slice_t key = body.u.object_val.members[i].key;
     const femu_json_val_t *v = body.u.object_val.members[i].value;
     if (ac_slice_is(key, "displayName")) {
-      if (v->kind == FEMU_JSON_NULL) {
-        display_name = default_name;
-      } else {
-        if (v->kind != FEMU_JSON_STRING || !ac_text_ok(v->u.str_val, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
+      if (v->kind == FEMU_JSON_STRING) {
+        if (!ac_text_ok(v->u.str_val, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
           return AC_INVALID("displayName must be 1 to 128 bytes without control characters");
         }
         display_name = v->u.str_val;
+      } else {
+        display_name = default_name;
       }
     } else if (ac_slice_is(key, "debugToken")) {
-      if (v->kind != FEMU_JSON_STRING) return AC_INVALID("debugToken must be a canonical UUIDv4");
-      supplied = v;
+      supplied = v->kind == FEMU_JSON_STRING ? v : NULL;
     } else if (ac_slice_is(key, "generate")) {
       if (v->kind != FEMU_JSON_BOOL) return AC_INVALID("generate must be a boolean");
       generate = v->u.bool_val;
@@ -2450,6 +2457,10 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     memset(raw, 0, sizeof(raw));
   } else {
     return AC_INVALID("pass a debugToken or ask for generate: true");
+  }
+  if (app == NULL) {
+    memset(secret, 0, sizeof(secret));
+    return ac_debug_token_app_missing(arena, out_status, out_reason, out_body);
   }
   /* A valid attempt consumes a number even if the app is already at capacity. */
   uint64_t seq = reg->next_debug_token_seq++;
@@ -2499,15 +2510,17 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
   }
   femu_slice_t selector, app_id, token_id = femu_slice_from_cstr("");
   ac_app_t *app = NULL;
-  if (ac_percent_decode(route->project, arena, &selector) && ac_percent_decode(route->app, arena, &app_id) &&
-      (!route->has_token_id || ac_percent_decode(route->token_id, arena, &token_id))) {
+  bool decoded = ac_percent_decode(route->project, arena, &selector) && ac_percent_decode(route->app, arena, &app_id) &&
+                 (!route->has_token_id || ac_percent_decode(route->token_id, arena, &token_id));
+  if (decoded) {
     ac_project_t *project = ac_resolve_project(&ac->reg, selector);
     app = project != NULL ? ac_find_app(&ac->reg, project, app_id) : NULL;
+    /* A POST validates its body before returning NOT_FOUND for an unregistered app. */
+    if (!route->has_token_id && ac_slice_is(req->method, "POST")) {
+      return ac_create_debug_token(&ac->reg, app, req, now, arena, out_status, out_reason, out_body);
+    }
   }
-  if (app == NULL) {
-    return ac_reply_error(arena, 404U, "NOT_FOUND", "no such App Check app in this project's static configuration", NULL,
-                          out_status, out_reason, out_body);
-  }
+  if (app == NULL) return ac_debug_token_app_missing(arena, out_status, out_reason, out_body);
   if (route->has_token_id) {
     if (!ac_slice_is(req->method, "DELETE")) {
       return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "only DELETE applies to one debug token", NULL,
@@ -2530,9 +2543,6 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
       return true;
     }
     return ac_reply_error(arena, 404U, "NOT_FOUND", "no such debug token", NULL, out_status, out_reason, out_body);
-  }
-  if (ac_slice_is(req->method, "POST")) {
-    return ac_create_debug_token(&ac->reg, app, req, now, arena, out_status, out_reason, out_body);
   }
   if (ac_slice_is(req->method, "DELETE")) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "DELETE needs a debug-token identifier", NULL, out_status,

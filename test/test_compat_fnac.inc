@@ -17,6 +17,7 @@
   X(test_compat_fnac_admin_verify_frames)        \
   X(test_compat_fnac_admin_verify_through_runner) \
   X(test_compat_fnac_debug_management_metadata) \
+  X(test_compat_fnac_debug_management_input) \
   X(test_compat_fnac_dynamic_tokens_capture_restore) \
   X(test_compat_fnac_dynamic_tokens_follow_snapshots)
 
@@ -1608,6 +1609,76 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_debug_management_metadata(void) 
     femu_arena_reset_state(&arena);
     CHECK(ac_http(ac, &arena, true, "POST", second, supplied, &body) == 200U);
     fnac_check_debug_metadata(&arena, body, filled + (invalid ? 1U : 2U), "debug token");
+    femu_appcheck_destroy(ac);
+  }
+  CHECK(!ferror(table));
+  fclose(table);
+  femu_arena_destroy(&arena);
+}
+
+static const char *fnac_metadata_json_value(const char *kind, const char *string) {
+  if (strcmp(kind, "Null") == 0) return "null";
+  if (strcmp(kind, "Number") == 0) return "5";
+  if (strcmp(kind, "Array") == 0) return "[]";
+  if (strcmp(kind, "Boolean") == 0) return "true";
+  if (strcmp(kind, "Object") == 0) return "{}";
+  if (strcmp(kind, "String") == 0) return string;
+  if (strcmp(kind, "Empty") == 0) return "\"\"";
+  if (strcmp(kind, "Invalid") == 0) return "\"invalid\"";
+  CHECK(strcmp(kind, "Omitted") == 0);
+  return NULL;
+}
+
+static FEMU_TEST_NOINLINE void test_compat_fnac_debug_management_input(void) {
+  static const char known[] = "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens";
+  static const char unknown[] = "/emulator/v1/projects/demo-ac/apps/nobody/debugTokens";
+  FILE *table = fopen("verification/pict/appcheck-debug-management-input.tsv", "r");
+  CHECK(table != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  CHECK(strcmp(row, "App\tDisplay\tToken\tGenerate\n") == 0);
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 16U));
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char app[16], display[16], token[16], generate[16];
+    CHECK(sscanf(row, "%15s %15s %15s %15s", app, display, token, generate) == 4);
+    bool known_app = strcmp(app, "Known") == 0;
+    CHECK(known_app || strcmp(app, "Unknown") == 0);
+    bool generates = strcmp(generate, "True") == 0;
+    bool invalid_flag = strcmp(generate, "Invalid") == 0;
+    CHECK(generates || invalid_flag || strcmp(generate, "False") == 0);
+    const char *values[] = {fnac_metadata_json_value(display, "\"local metadata\""),
+                            fnac_metadata_json_value(token, "\"" AC_SECRET "\""),
+                            generates ? "true" : invalid_flag ? "null" : "false"};
+    static const char *const keys[] = {"displayName", "debugToken", "generate"};
+    char request[160] = "{";
+    size_t used = 1U;
+    for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+      if (values[i] == NULL) continue;
+      int n = snprintf(request + used, sizeof(request) - used, "%s\"%s\":%s", used == 1U ? "" : ",",
+                       keys[i], values[i]);
+      CHECK(n > 0 && (size_t)n < sizeof(request) - used - 1U);
+      used += (size_t)n;
+    }
+    request[used++] = '}';
+    request[used] = '\0';
+    bool string_token = strcmp(token, "String") == 0;
+    bool invalid = strcmp(display, "Empty") == 0 || invalid_flag || strcmp(token, "Invalid") == 0 ||
+                   generates == string_token;
+    uint16_t expected = invalid ? 400U : known_app ? 200U : 404U;
+    femu_arena_reset_state(&arena);
+    femu_appcheck_t *ac = femu_appcheck_create();
+    char error[256];
+    CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), error, sizeof(error)));
+    femu_slice_t body;
+    CHECK(ac_http(ac, &arena, true, "POST", known_app ? known : unknown, request, &body) == expected);
+    if (expected == 200U) {
+      const char *name = strcmp(display, "String") == 0 ? "local metadata" : "debug token";
+      fnac_check_debug_metadata(&arena, body, 1U, name);
+    }
+    CHECK(ac_http(ac, &arena, true, "POST", unknown, "{", &body) == 400U);
+    CHECK(ac_http(ac, &arena, true, "POST", known, "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 200U);
+    fnac_check_debug_metadata(&arena, body, expected == 200U ? 2U : 1U, "debug token");
     femu_appcheck_destroy(ac);
   }
   CHECK(!ferror(table));
