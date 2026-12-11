@@ -3492,7 +3492,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       fn_db_put_json_str(&inv, rec->trigger_type, strlen(rec->trigger_type));
       bool task = strcmp(rec->trigger_type, "tasks") == 0;
       fn_db_printf(&inv, ",\"attempt\":%u", rec->attempt);
-      if (task) fn_db_printf(&inv, ",\"dispatchDeadlineMs\":%u", rec->timeout_ms);
+      if (task) fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\"", rec->task_deadline_seconds);
       fn_db_puts(&inv, ",\"event\":");
       fn_db_append(&inv, rec->event_json, rec->event_json_len);
       if (rec->params_json && rec->params_json_len > 0U) {
@@ -3506,8 +3506,8 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rt->inflight_bg_seq_id = rec->seq_id;
         snprintf(rt->inflight_bg_inv_id, sizeof(rt->inflight_bg_inv_id), "%s", rec->invocation_id);
         rt->inflight_bg_task = task;
-        /* Give the runner time to report its per-request timer before releasing the slot locally. */
-        rt->inflight_bg_deadline_mono_ms = now_m_ms + (uint64_t)rec->timeout_ms + (task ? 1000U : 0U);
+        rt->inflight_bg_deadline_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
+                                               : now_m_ms + (uint64_t)rec->timeout_ms;
       } else {
         (void)femu_fn_outbox_complete(&rt->outbox, rec->seq_id, false, "IPC write failed", now_v_ms);
       }
@@ -3846,7 +3846,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
 
   femu_fn_def_t delivery = *queue;
   const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
-  delivery.timeout_ms = femu_fn_task_emulator_deadline_ms(
+  uint64_t deadline_seconds = femu_fn_task_emulator_deadline_seconds(
       deadline != NULL && deadline->kind == FEMU_JSON_STRING ? deadline->u.str_val : (femu_slice_t){0});
   delivery.retry_policy = (femu_fn_retry_policy_t){
       .max_attempts = queue->task_queue.max_attempts == 0U ? 1U : queue->task_queue.max_attempts,
@@ -3858,10 +3858,13 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   bool accepted = !metadata.oom && !answer->oom &&
       femu_fn_outbox_enqueue(&rt->outbox, &delivery, "tasks", id, metadata.buf, metadata.len, NULL, 0U,
                              now, &seq_id) && seq_id != 0U;
-  if (accepted && rt->srv->functions_tasks_virtual) {
+  if (accepted) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
-    record->task_has_schedule = true;
-    record->task_schedule = due;
+    record->task_deadline_seconds = deadline_seconds;
+    if (rt->srv->functions_tasks_virtual) {
+      record->task_has_schedule = true;
+      record->task_schedule = due;
+    }
   }
   fn_db_free(&metadata);
   if (!accepted) {

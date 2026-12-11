@@ -17,6 +17,7 @@ import { TextDecoder, format as utilFormat } from "node:util";
 
 import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_check.mjs";
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
+import { scheduleTaskDeadline } from "./femu_task_deadline.mjs";
 
 const {
   setTimeout: nativeSetTimeout,
@@ -1901,7 +1902,7 @@ function invokeTask(spec, msg, server) {
   return new Promise((resolveDelivery, rejectDelivery) => {
     const target = "/" + [project, spec.region, spec.name].map(encodeURIComponent).join("/");
     const fail = (error) => {
-      nativeClearTimeout(timer);
+      cancelDeadline();
       rejectDelivery(error);
     };
     const req = localHttpRequest({ host: "127.0.0.1", port: server.address().port, method: "POST",
@@ -1909,12 +1910,13 @@ function invokeTask(spec, msg, server) {
       response.resume();
       response.once("error", fail);
       response.once("end", () => {
-        nativeClearTimeout(timer);
+        cancelDeadline();
         if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery();
         else rejectDelivery(new Error(`task dispatch returned HTTP ${response.statusCode}`));
       });
     });
-    const timer = nativeSetTimeout(() => req.destroy(new Error("task dispatch deadline exceeded")), msg.dispatchDeadlineMs);
+    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds,
+      () => req.destroy(new Error("task dispatch deadline exceeded")));
     req.once("error", fail);
     req.end(body);
   });
