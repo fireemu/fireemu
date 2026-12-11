@@ -291,15 +291,16 @@ def publication_failures(root, native, portctl):
     blocked.mkdir()
     previous = blocked / "previous"
     shutil.copytree(source, previous)
-    try:
-        with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)):
-            blocked.chmod(0o500)
-        assert artifact(previous) == original
-        assert list(blocked.iterdir()) == [previous]
-        log = (root / "daemon.log").read_text()
-        assert str(previous) in log and os.strerror(errno.EACCES) in log
-    finally:
-        blocked.chmod(0o700)
+    if os.geteuid() != 0:
+        try:
+            with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)):
+                blocked.chmod(0o500)
+            assert artifact(previous) == original
+            assert list(blocked.iterdir()) == [previous]
+            log = (root / "daemon.log").read_text()
+            assert str(previous) in log and os.strerror(errno.EACCES) in log
+        finally:
+            blocked.chmod(0o700)
     with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
         response = project_config(address, {"emailPrivacyConfig": {"enableImprovedEmailPrivacy": True}})
         assert response["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is True
@@ -307,6 +308,51 @@ def publication_failures(root, native, portctl):
     log = (root / "daemon.log").read_text()
     assert str(previous) in log and "unsupported Auth project settings edited during the run" in log
 
+
+
+
+def existing_account_and_cleanup(root, native, portctl):
+    config = root / "existing-account.json"
+    write_config(config, "emulator")
+    source = root / "emulator/rust"
+    invalid = root / "invalid-existing"
+    shutil.copytree(source, invalid)
+    accounts = invalid / "auth_export/accounts.json"
+    file = json.loads(accounts.read_text())
+    file["users"][0]["passwordHash"] = "synthetic-unsupported-field"
+    accounts.write_text(json.dumps(file))
+    original = artifact(invalid)
+    ready = root / "rejected-existing-ready.json"
+    command = launch(native, False, config, ready, ["--export-on-exit", str(invalid)], portctl)
+    result = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
+    assert result.returncode != 0 and not ready.exists()
+    assert str(invalid).encode() in result.stderr
+    assert artifact(invalid) == original
+
+    if os.geteuid() != 0:
+        new = root / "dispose-previous"
+        shutil.copytree(source, new)
+        old = new / "auth_export"
+        old.chmod(0o500)
+        try:
+            with running(native, False, config, ["--import", str(new), "--export-on-exit"], portctl,
+                         exit_codes=(1,)) as address:
+                status, body = request(address, ":batchCreate", {
+                    "allowOverwrite": True, "users": [ACCOUNT | {"displayName": "New complete account"}],
+                })
+                assert status == 200 and "error" not in body
+            diagnostic = (root / "daemon.log").read_text()
+            assert str(new) in diagnostic and "cannot remove the displaced Auth artifact" in diagnostic
+            assert os.strerror(errno.EACCES) in diagnostic
+            assert artifact(new)["auth_export/accounts.json"]["users"][0]["displayName"] == "New complete account"
+            displaced, = root.glob(".femu-auth-artifact-*")
+            assert artifact(displaced) == artifact(source)
+        finally:
+            for path in [old, *(stage / "auth_export" for stage in root.glob(".femu-auth-artifact-*"))]:
+                if path.exists():
+                    path.chmod(0o700)
+            for stage in root.glob(".femu-auth-artifact-*"):
+                shutil.rmtree(stage)
 
 
 def partial_write_failure(root, native, portctl):
@@ -369,10 +415,13 @@ def partial_write_failure(root, native, portctl):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--native-only", action="store_true", help="Run publication fixtures without the reference binary")
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--portctl", type=Path)
     args = parser.parse_args()
+    if not args.native_only and args.reference is None:
+        parser.error("--reference is required outside native-only mode")
     with (ROOT / "verification/pict/cli-auth-file-roundtrip.tsv").open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
     with (ROOT / "verification/pict/cli-auth-artifact-replacement.tsv").open() as table:
@@ -382,21 +431,41 @@ def main():
         for profile in ("emulator", "strict"):
             directory = root / profile
             directory.mkdir()
-            binaries = (args.reference.resolve(), args.native.resolve())
-            expected = roundtrip(directory, profile, *binaries, args.portctl)
-            for case in cases:
-                if case["Profile"].lower() == profile:
-                    matrix_case(directory, case, binaries, args.portctl, expected["rust"])
+            native = args.native.resolve()
+            if args.native_only:
+                config = directory / "fireemu.json"
+                write_config(config, profile)
+                seed = directory / "rust"
+                with running(native, False, config, ["--export-on-exit", str(seed)], args.portctl) as address:
+                    assert not seed.exists()
+                    status, body = request(address, ":batchCreate", {"users": [ACCOUNT]})
+                    assert status == 200 and "error" not in body
+                initial = artifact(seed)
+                assert initial["auth_export/accounts.json"]["users"][0]["localId"] == ACCOUNT["localId"]
+                engines = ((native, False),)
+            else:
+                reference = args.reference.resolve()
+                engines = ((reference, True), (native, False))
+                initial = roundtrip(directory, profile, reference, native, args.portctl)["rust"]
+                for case in cases:
+                    if case["Profile"].lower() == profile:
+                        matrix_case(directory, case, (reference, native), args.portctl, initial)
             for index, case in enumerate(replacements, 1):
                 if case["Profile"].lower() != profile:
                     continue
-                result = [persisted_case(directory, index, case, binary, rust, args.portctl, expected["rust"])
-                          for binary, rust in ((binaries[0], True), (binaries[1], False))]
-                assert result[0] == result[1], case
-        privacy_roundtrip(root, *binaries, args.portctl)
-        publication_failures(root, binaries[1], args.portctl)
-        partial_write_failure(root, binaries[1], args.portctl)
-    print(f"Auth artifacts match in both profiles, {len(cases) + len(replacements)} PICT rows and settings/failure checks passed")
+                result = [persisted_case(directory, index, case, binary, rust, args.portctl, initial)
+                          for binary, rust in engines]
+                if not args.native_only:
+                    assert result[0] == result[1], case
+        if not args.native_only:
+            privacy_roundtrip(root, reference, native, args.portctl)
+        publication_failures(root, native, args.portctl)
+        partial_write_failure(root, native, args.portctl)
+        existing_account_and_cleanup(root, native, args.portctl)
+    if args.native_only:
+        print(f"Native Auth publication passed in both profiles, {len(replacements)} replacement rows and failure checks")
+    else:
+        print(f"Auth artifacts match in both profiles, {len(cases) + len(replacements)} PICT rows and settings/failure checks passed")
 
 
 

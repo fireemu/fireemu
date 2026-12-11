@@ -266,7 +266,12 @@ static bool artifact_target_allowed(int root, const char *project) {
   femu_slice_t accounts = {0};
   artifact_auth_config_t config = {0};
   char *data = artifact_load_auth_at(root, project, &accounts, &config);
-  bool accepted = data != NULL;
+  bool accepted = false;
+  femu_arena_t arena;
+  if (data != NULL && femu_arena_init(&arena, 4096U)) {
+    accepted = femu_auth_artifact_check_accounts(accounts, &arena) == NULL;
+    femu_arena_destroy(&arena);
+  }
   free(data);
   return accepted;
 }
@@ -320,20 +325,27 @@ static bool artifact_load_auth(const char *path, const char *project, const arti
   return allowed;
 }
 
-static void artifact_remove_known_tree(int parent, const char *name) {
+static bool artifact_unlink_if_present(int parent, const char *name, int flags) {
+  return unlinkat(parent, name, flags) == 0 || errno == ENOENT;
+}
+
+static bool artifact_remove_known_tree(int parent, const char *name) {
   int root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (root < 0) return;
+  if (root < 0) return errno == ENOENT;
   int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (auth >= 0) {
-    (void)unlinkat(auth, k_artifact_accounts, 0);
-    (void)unlinkat(auth, k_artifact_config, 0);
-    (void)unlinkat(auth, k_artifact_settings, 0);
-    (void)close(auth);
-    (void)unlinkat(root, k_artifact_auth, AT_REMOVEDIR);
+  bool ok = auth >= 0 ? artifact_unlink_if_present(auth, k_artifact_accounts, 0) &&
+                        artifact_unlink_if_present(auth, k_artifact_config, 0) &&
+                        artifact_unlink_if_present(auth, k_artifact_settings, 0) : errno == ENOENT;
+  int failure = errno;
+  if (auth >= 0) (void)close(auth);
+  if (ok) {
+    ok = artifact_unlink_if_present(root, k_artifact_auth, AT_REMOVEDIR) &&
+         artifact_unlink_if_present(root, k_artifact_manifest, 0);
+    failure = errno;
   }
-  (void)unlinkat(root, k_artifact_manifest, 0);
   (void)close(root);
-  (void)unlinkat(parent, name, AT_REMOVEDIR);
+  if (!ok) errno = failure;
+  return ok && artifact_unlink_if_present(parent, name, AT_REMOVEDIR);
 }
 
 static bool artifact_atomic_publish(int parent, const char *stage, const char *name, bool exchange) {
@@ -373,7 +385,8 @@ static bool artifact_fill_stage(int parent, const char *stage, const char *proje
 
 /* Write privately, then either reserve the destination or exchange it atomically with the captured target. */
 static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *project,
-                                     bool write_settings, bool improved_privacy, femu_slice_t accounts) {
+                                     bool write_settings, bool improved_privacy, femu_slice_t accounts,
+                                     const char **operation) {
   if (target->present) {
     if (!artifact_open_same_identity(parent, target->name, &target->expected)) { errno = ESTALE; return false; }
     int root = openat(parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -390,17 +403,20 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
   if (!artifact_fill_stage(parent, stage, project, write_settings, improved_privacy, accounts) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) {
     int failure = errno;
-    artifact_remove_known_tree(parent, stage);
+    (void)artifact_remove_known_tree(parent, stage);
     errno = failure;
     return false;
   }
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
     /* A replacement appeared between the identity check and exchange. Keep the prior directory if rollback fails. */
-    if (artifact_atomic_publish(parent, stage, target->name, true)) artifact_remove_known_tree(parent, stage);
+    if (artifact_atomic_publish(parent, stage, target->name, true)) (void)artifact_remove_known_tree(parent, stage);
     errno = ESTALE;
     return false;
   }
-  if (target->present) artifact_remove_known_tree(parent, stage);
+  if (target->present && !artifact_remove_known_tree(parent, stage)) {
+    *operation = "cannot remove the displaced Auth artifact";
+    return false;
+  }
   return true;
 }
 
@@ -414,20 +430,22 @@ static bool artifact_export_auth(const femu_server_t *srv, const artifact_destin
   femu_slice_t accounts;
   const char *refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
   bool ok = false;
+  const char *operation = NULL;
   if (refusal == NULL) {
     int parent = artifact_make_parents(target->parent, target->missing_parents);
     if (parent >= 0) {
       const femu_profile_t *profile = &srv->services.profile;
       ok = artifact_publish_auth_at(target, parent, srv->project_id,
                                     preserve_settings || profile->kind == FEMU_PROFILE_STRICT,
-                                    profile->auth_improved_email_privacy, accounts);
+                                    profile->auth_improved_email_privacy, accounts, &operation);
       int failure = errno;
       (void)close(parent);
       errno = failure;
     }
   }
-  if (!ok) fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s\n",
-                   path, refusal != NULL ? refusal : strerror(errno));
+  if (!ok) fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n",
+                   path, operation != NULL ? operation : "", operation != NULL ? ": " : "",
+                   refusal != NULL ? refusal : strerror(errno));
   femu_arena_destroy(&arena);
   return ok;
 }

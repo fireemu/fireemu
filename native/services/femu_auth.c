@@ -4768,6 +4768,29 @@ static bool auth_import_duplicate_factor_ids(const femu_slice_t *ids, size_t cou
   return false;
 }
 
+static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
+                                            femu_slice_t *claims_text) {
+  if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
+      !auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
+      !auth_opt_str(row, "photoUrl", &rec->photo_url) || !auth_opt_str(row, "customAttributes", claims_text) ||
+      !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
+      !auth_opt_bool(row, "disabled", false, &rec->disabled)) {
+    return "INVALID_ARGUMENT : a member has the wrong type";
+  }
+  if (rec->uid.len == 0U) return "localId is missing";
+  if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
+    return "invalid local id";
+  }
+  if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
+  if (rec->email.ptr != NULL && rec->email.len > 0U && !auth_email_storable(rec->email)) return "email is invalid";
+  if (rec->phone_number.ptr != NULL && !auth_phone_is_e164(rec->phone_number)) return "phone number format is invalid";
+  if (auth_has_control_character(rec->display_name) || auth_has_control_character(rec->photo_url) ||
+      rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
+    return "INVALID_ARGUMENT : a profile member must not contain control characters";
+  }
+  return NULL;
+}
+
 /* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
  * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
  * credential and its `createdAt` and `lastLoginAt`. */
@@ -4785,24 +4808,8 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
     return "INVALID_ARGUMENT : mfaInfo must be an array";
   }
   femu_slice_t claims_text;
-  if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
-      !auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
-      !auth_opt_str(row, "photoUrl", &rec->photo_url) || !auth_opt_str(row, "customAttributes", &claims_text) ||
-      !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
-      !auth_opt_bool(row, "disabled", false, &rec->disabled)) {
-    return "INVALID_ARGUMENT : a member has the wrong type";
-  }
-  if (rec->uid.len == 0U) return "localId is missing";
-  if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
-    return "invalid local id";
-  }
-  if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
-  if (rec->email.ptr != NULL && rec->email.len > 0U && !auth_email_storable(rec->email)) return "email is invalid";
-  if (rec->phone_number.ptr != NULL && !auth_phone_is_e164(rec->phone_number)) return "phone number format is invalid";
-  if (auth_has_control_character(rec->display_name) || auth_has_control_character(rec->photo_url) ||
-      rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
-    return "INVALID_ARGUMENT : a profile member must not contain control characters";
-  }
+  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
+  if (profile_refusal != NULL) return profile_refusal;
   if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
     const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
     if (claims_refusal != NULL) return claims_refusal;
@@ -4843,9 +4850,9 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   return NULL;
 }
 
-/* The first artifact slice admits only ordinary, credential-free accounts. Failures never include their data. */
-const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_i128_t now,
-                                               femu_arena_t *arena) {
+/* The first artifact slice admits only ordinary, credential-free accounts. Errors never include their values. */
+static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena,
+                                               auth_user_rec_t *rec, bool *has_account) {
   femu_json_val_t parsed;
   const char *invalid = "invalid ordinary Auth account artifact";
   if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
@@ -4856,7 +4863,8 @@ const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_
   const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
   if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
   if (users->u.array_val.count > 1U) return "only one ordinary account is supported";
-  if (users->u.array_val.count == 0U) return NULL;
+  *has_account = users->u.array_val.count == 1U;
+  if (!*has_account) return NULL;
   const femu_json_val_t *row = &users->u.array_val.items[0];
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
@@ -4868,20 +4876,36 @@ const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_
     while (known < sizeof(keys) / sizeof(keys[0]) && !femu_slice_eq(key, femu_slice_from_cstr(keys[known]))) known++;
     if (known == sizeof(keys) / sizeof(keys[0])) return "unsupported Auth account fields";
   }
-  auth_user_rec_t rec;
-  uint64_t unused_enrollment = 0U;
-  if (auth_batch_row_user(svc, row, NULL, now, arena, &unused_enrollment, &rec) != NULL ||
-      !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec.created_at_ms) ||
-      !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec.valid_since_sec)) {
+  memset(rec, 0, sizeof(*rec));
+  femu_slice_t unused_claims;
+  if (auth_read_import_profile(row, rec, &unused_claims) != NULL ||
+      !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec->created_at_ms) ||
+      !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
     return invalid;
   }
-  rec.admin_created = true;
-  rec.email_verified_recorded = true;
-  rec.display_name_empty = rec.display_name.ptr != NULL && rec.display_name.len == 0U;
-  rec.photo_url_empty = rec.photo_url.ptr != NULL && rec.photo_url.len == 0U;
-  rec.has_emulator_valid_since = true;
-  rec.emulator_valid_since_sec = rec.valid_since_sec;
-  rec.tokens_revoked = rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
+  rec->has_created_at = true;
+  rec->has_valid_since = true;
+  rec->admin_created = true;
+  rec->email_verified_recorded = true;
+  rec->display_name_empty = rec->display_name.ptr != NULL && rec->display_name.len == 0U;
+  rec->photo_url_empty = rec->photo_url.ptr != NULL && rec->photo_url.len == 0U;
+  rec->has_emulator_valid_since = true;
+  rec->emulator_valid_since_sec = rec->valid_since_sec;
+  rec->tokens_revoked = rec->valid_since_sec > auth_millis_whole_second(rec->created_at_ms);
+  return NULL;
+}
+
+const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena) {
+  auth_user_rec_t rec;
+  bool has_account;
+  return auth_read_artifact_accounts(document, arena, &rec, &has_account);
+}
+
+const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena) {
+  auth_user_rec_t rec;
+  bool has_account = false;
+  const char *refusal = auth_read_artifact_accounts(document, arena, &rec, &has_account);
+  if (refusal != NULL || !has_account) return refusal;
   rec.token_version = svc->next_token_version;
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);

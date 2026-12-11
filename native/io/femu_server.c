@@ -4065,8 +4065,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
                                                                      : femu_vclock_sample(&srv->clock, init_mono);
 
   if (auth_accounts.ptr != NULL) {
-    const char *refusal = femu_auth_artifact_import_accounts(&srv->services, auth_accounts,
-                                                             start, &srv->scratch_arena);
+    const char *refusal = femu_auth_artifact_import_accounts(&srv->services, auth_accounts, &srv->scratch_arena);
     if (refusal != NULL) {
       fprintf(stderr, "femu_cli up: cannot import Auth accounts: %s\n", refusal);
       femu_server_destroy(srv);
