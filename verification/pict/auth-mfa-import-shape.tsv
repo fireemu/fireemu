@@ -1,0 +1,15 @@
+Profile	Shape	Account
+strict	string	overwrite
+emulator	object	new
+strict	null	new
+emulator	empty	overwrite
+emulator	absent	new
+emulator	bool	new
+emulator	null	overwrite
+strict	object	overwrite
+emulator	string	new
+strict	absent	overwrite
+emulator	number	new
+strict	empty	new
+strict	bool	overwrite
+strict	number	overwrite

@@ -26,6 +26,7 @@
   X(test_strict_auth_5_mfa_display_six_import) \
   X(test_strict_auth_5_mfa_import_limit_pict) \
   X(test_strict_auth_5_mfa_import_duplicate_pict) \
+  X(test_strict_auth_5_mfa_import_shape_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -2997,6 +2998,47 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_duplicate_pict(void
     CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "{\"localId\":[\"gen\",\"many\",\"invalid\"]}")));
     CHECK(sac_has(&e, "\"localId\":\"gen\"") == strict);
     CHECK(!sac_has(&e, "\"localId\":\"many\"") && !sac_has(&e, "\"localId\":\"invalid\""));
+    sac_close(&e);
+  }
+}
+
+/* Import treats absent, null and empty MFA arrays as no factors and rejects other types per row. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_shape_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-import-shape.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tShape\tAccount\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], shape[16], account[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, shape, account) == 3);
+    bool strict = strcmp(profile, "strict") == 0, overwrite = strcmp(account, "overwrite") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(overwrite || strcmp(account, "new") == 0);
+    const char *mfa = strcmp(shape, "absent") == 0 ? "" : strcmp(shape, "null") == 0 ? ",\"mfaInfo\":null" :
+      strcmp(shape, "empty") == 0 ? ",\"mfaInfo\":[]" : strcmp(shape, "string") == 0 ? ",\"mfaInfo\":\"x\"" :
+      strcmp(shape, "number") == 0 ? ",\"mfaInfo\":4" : strcmp(shape, "bool") == 0 ? ",\"mfaInfo\":true" : ",\"mfaInfo\":{}";
+    bool invalid = strcmp(shape, "string") == 0 || strcmp(shape, "number") == 0 || strcmp(shape, "bool") == 0 || strcmp(shape, "object") == 0;
+    CHECK(invalid || strcmp(shape, "absent") == 0 || strcmp(shape, "null") == 0 || strcmp(shape, "empty") == 0);
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    if (overwrite) CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"target\",\"email\":\"old@example.test\"}")));
+    const char *body = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"before\"},{\"localId\":\"target\",\"email\":\"new@example.test\"%s},{\"localId\":\"after\"}]}", mfa);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
+    CHECK(sac_has(&e, "INVALID_ARGUMENT : mfaInfo must be an array") == invalid);
+    if (invalid) CHECK(sac_has(&e, "\"index\":1"));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:lookup", "{\"localId\":[\"before\",\"target\",\"after\"]}")));
+    CHECK(sac_has(&e, "\"localId\":\"before\"") && sac_has(&e, "\"localId\":\"after\""));
+    CHECK(sac_has(&e, "\"localId\":\"target\"") == (!invalid || overwrite));
+    CHECK(sac_has(&e, "old@example.test") == (invalid && overwrite));
+    CHECK(sac_has(&e, "new@example.test") == !invalid);
+    sac_close(&e); rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 14U);
+  for (int profile = 0; profile < 2; profile++) {
+    sac_env_t e; sac_open(&e, profile == 0 ? SAC_STRICT : SAC_EMULATOR);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", "{\"users\":[{\"mfaInfo\":\"bad\",\"email\":\"invalid\"}]}")));
+    CHECK(sac_has(&e, "INVALID_ARGUMENT : mfaInfo must be an array"));
+    CHECK(!sac_has(&e, "localId is missing") && !sac_has(&e, "email is invalid"));
     sac_close(&e);
   }
 }

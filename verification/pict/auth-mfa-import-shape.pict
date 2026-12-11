@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Shape: absent, null, empty, string, number, bool, object
+Account: new, overwrite
