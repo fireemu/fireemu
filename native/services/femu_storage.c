@@ -5809,25 +5809,31 @@ static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, false, &l)) return se_oom(c);
   uint64_t max = se_page_size(c);
+  bool zero_page = max == 0U;
   size_t from = 0U;
   if (se_q(c, "pageToken", &token) && token.len > 0U) {
     while (from < l.count && femu_slice_cmp(l.entries[from], token) < 0) from++;
-    /* A positive emulator page accepts only tokens naming an entry of the current listing. */
-    if (max != 0U && (from == l.count || !femu_slice_eq(l.entries[from], token))) from = 0U;
+    /* A zero-size page accepts an object cursor. A positive page also accepts a folded prefix. */
+    if (from == l.count || !femu_slice_eq(l.entries[from], token) || (zero_page && l.is_prefix[from])) from = 0U;
   }
   size_t to = (uint64_t)(l.count - from) > max ? from + (size_t)max : l.count;
+  size_t next = to;
+  if (zero_page && l.is_prefix != NULL) next = femu_storage_first_unfolded_index(l.is_prefix, l.count, next);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#objects\"");
-  if (to < l.count) {
+  if (next < l.count) {
     (void)femu_sbuf_puts(&b, ",\"nextPageToken\":");
-    (void)femu_sbuf_put_json_str(&b, l.entries[to]);
+    (void)femu_sbuf_put_json_str(&b, l.entries[next]);
   }
+  /* A zero-size page includes common prefixes from the entire listing. */
+  size_t prefix_from = zero_page ? 0U : from;
+  size_t prefix_to = zero_page ? l.count : to;
   size_t prefix_count = 0U;
-  for (size_t i = from; i < to; i++) prefix_count += l.is_prefix[i] ? 1U : 0U;
+  for (size_t i = prefix_from; i < prefix_to; i++) prefix_count += l.is_prefix[i] ? 1U : 0U;
   if (prefix_count > 0U) {
     (void)femu_sbuf_puts(&b, ",\"prefixes\":[");
-    se_put_json_string_list(&b, &l, from, to, true);
+    se_put_json_string_list(&b, &l, prefix_from, prefix_to, true);
     (void)femu_sbuf_put_byte(&b, ']');
   }
   if (to - from > prefix_count) {

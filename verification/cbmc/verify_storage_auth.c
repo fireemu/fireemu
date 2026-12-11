@@ -104,3 +104,13 @@ void proof_storage_auth_and_pal_kernels(void) {
   femu_auth_query_slice_window(qtot, qoff, qlim, &qst, &qcnt);
   assert(qst <= qtot && qcnt <= qtot - qst);
 }
+
+void proof_storage_first_unfolded_index(void) {
+  bool is_prefix[4] = {nondet_bool(), nondet_bool(), nondet_bool(), nondet_bool()};
+  size_t len = nondet_u32(), start = nondet_u32();
+  __CPROVER_assume(len <= 4U && start <= len);
+  size_t next = femu_storage_first_unfolded_index(is_prefix, len, start);
+  assert(start <= next && next <= len);
+  if (next < len) assert(!is_prefix[next]);
+  for (size_t i = start; i < next; i++) assert(is_prefix[i]);
+}

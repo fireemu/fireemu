@@ -82,4 +82,22 @@ static inline void femu_auth_query_slice_window(uint64_t total,
   *out_count = cnt;
 }
 
+/* First object at or after start in a list whose other entries are folded prefixes. */
+static inline size_t femu_storage_first_unfolded_index(_array const bool *is_prefix, size_t len, size_t start)
+  _requires(is_prefix._length >= len && start <= len)
+  _ensures(start <= return && return <= len)
+  _ensures(return < len ==> !is_prefix[return])
+  _ensures(_forall(size_t k, (start <= k && k < return) ==> is_prefix[k]))
+{
+  size_t at = start;
+  while (at < len)
+    _invariant(start <= at && at <= len)
+    _invariant(_forall(size_t k, (start <= k && k < at) ==> is_prefix[k]))
+  {
+    if (!is_prefix[at]) return at;
+    at = at + 1U;
+  }
+  return len;
+}
+
 #endif

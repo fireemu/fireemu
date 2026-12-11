@@ -97,6 +97,10 @@ The arena records an unsuccessful allocation until the arena is destroyed or rei
 
 RTDB reads the diagnostic when building the request's identity. Its ID-token callback also distinguishes successful verification, rejection, and resource failure. The shared project-aware helper reports a failure to prepare a named Auth store, which allocates outside the request arena. Other users of the shared Boolean credential helpers keep their existing verdicts. The composite authorization routing is checked with a REST PICT table and bounded resource fixtures for local decoding and signed/unsigned bearer verification.
 
+## GCS zero-size emulator pages
+
+PAL proves that the continuation scan stays between its input cursor and the list length, skips only folded prefixes, and returns the first object or the end. CBMC checks the production scan for all arrays of up to four symbolic flags and all admitted cursor positions, including empty input. The adapter's token membership check, folding and JSON projection are exercised by the PICT tests and a live Rust HTTP comparison.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:
