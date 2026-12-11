@@ -446,7 +446,7 @@ static void rt_format_rfc3339_ms_cut(femu_i128_t inst, char out[40]) {
   snprintf(out, 40U, "%.*s.%c%c%cZ", (int)base_len, full, d0, d1, d2);
 }
 
-static void rt_format_rfc3339_short_frac(femu_i128_t inst, char out[40]) {
+static void rt_format_rfc3339_short_frac(femu_i128_t inst, size_t precision, char out[40]) {
   char full[FEMU_RFC3339_MAX_BYTES];
   if (femu_format_rfc3339(inst, false, full, NULL) != FEMU_CLOCK_OK) {
     strcpy(out, "1970-01-01T00:00:00Z");
@@ -459,6 +459,7 @@ static void rt_format_rfc3339_short_frac(femu_i128_t inst, char out[40]) {
     return;
   }
   size_t frac_len = (size_t)(z - (dot + 1));
+  if (frac_len > precision) frac_len = precision;
   while (frac_len > 6U && dot[1 + frac_len - 1] == '0') frac_len--;
   if (frac_len == 6U) {
     bool last3_zero = (dot[4] == '0' && dot[5] == '0' && dot[6] == '0');
@@ -3153,7 +3154,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
   size_t mask_cnt = rt_collect_update_mask_paths(before_opt, after_opt, &arena, mask_paths, 256U);
 
   char time_str[40];
-  rt_format_rfc3339_short_frac(commit_ns, time_str);
+  rt_format_rfc3339_short_frac(commit_ns, 9U, time_str);
   uint64_t now_ms = rt_now_virtual_ms(rt);
   rt_ensure_staged_tx(rt);
 
@@ -3323,7 +3324,8 @@ static bool rt_cb_st_stage_event(void *ctx,
                                  femu_i128_t time_created_ns,
                                  bool has_time_deleted,
                                  femu_i128_t time_deleted_ns,
-                                 femu_i128_t admitted_ns) {
+                                 femu_i128_t admitted_ns,
+                                 bool gcs_upload) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   if (!rt || !rt->outbox.background_triggers_enabled || object_json.len == 0U) return true;
 
@@ -3342,7 +3344,7 @@ static bool rt_cb_st_stage_event(void *ctx,
           ? time_created_ns
           : ((kind == FEMU_FN_ST_ARCHIVED && has_time_deleted) ? time_deleted_ns : admitted_ns);
   char ce_time[40];
-  rt_format_rfc3339_short_frac(ce_inst, ce_time);
+  rt_format_rfc3339_short_frac(ce_inst, gcs_upload ? 6U : 9U, ce_time);
   uint64_t now_ms = rt_now_virtual_ms(rt);
   rt_ensure_staged_tx(rt);
 
@@ -3382,7 +3384,13 @@ static bool rt_cb_st_stage_event(void *ctx,
       fn_db_put_json_str(&ce, sub.buf ? sub.buf : "", sub.len);
       fn_db_free(&sub);
     }
-    fn_db_printf(&ce, ",\"type\":\"%s\",\"time\":\"%s\",\"bucket\":", ev_type, ce_time);
+    char admitted_time[40];
+    const char *time = ce_time;
+    if (gcs_upload && def->generation == 1U) {
+      rt_format_rfc3339_ms_cut(admitted_ns, admitted_time);
+      time = admitted_time;
+    }
+    fn_db_printf(&ce, ",\"type\":\"%s\",\"time\":\"%s\",\"bucket\":", ev_type, time);
     fn_db_put_json_str(&ce, (const char *)bucket.ptr, bucket.len);
     fn_db_puts(&ce, ",\"data\":");
     if (has_time_deleted && object_json.len >= 2U && object_json.ptr[object_json.len - 1U] == '}') {

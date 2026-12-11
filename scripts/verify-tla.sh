@@ -138,6 +138,7 @@ schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
 schedule_tlc StorageGcsObjectMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
+schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsObjectMetadata drop_empty_content MetadataAgrees
 schedule_tlc_violation StorageGcsObjectMetadata drop_empty_cache MetadataAgrees
 schedule_tlc_violation StorageGcsObjectMetadata clear_unsupported MetadataAgrees

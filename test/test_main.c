@@ -12600,6 +12600,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "    name: { stringValue: event.data?.name || '' },\n"
       "    idLen: { integerValue: String((event.id || '').length) },\n"
       "    keyPrefix: { stringValue: keys },\n"
+      "    eventTime: { stringValue: event.time },\n"
+      "    objectTime: { stringValue: event.data?.timeCreated },\n"
       "  });\n"
       "};\n"
       "onBlobFinalized.__femuTrigger = {\n"
@@ -12608,6 +12610,18 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "    type: 'storage',\n"
       "    eventType: 'google.cloud.storage.object.v1.finalized',\n"
       "  },\n"
+      "};\n"
+      "\n"
+      "export const onGcsFinalizedV1 = async (object, context) => {\n"
+      "  if (object.name !== 'timed.txt') return;\n"
+      "  await fsPostDoc('storage_events', 'v1', {\n"
+      "    eventTime: { stringValue: context.timestamp },\n"
+      "    objectTime: { stringValue: object.timeCreated },\n"
+      "  });\n"
+      "};\n"
+      "onGcsFinalizedV1.__femuTrigger = {\n"
+      "  generation: 1,\n"
+      "  trigger: { type: 'storage', eventType: 'google.cloud.storage.object.v1.finalized' },\n"
       "};\n"
       "\n"
       "export const onAuthCreatedV1 = async (user, context) => {\n"
@@ -12782,6 +12796,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   cfg.http_port = 0U;
   cfg.firestore_port = 0U;
   cfg.functions_port = 0U;
+  cfg.storage_port_enabled = true;
   cfg.product_ports[FEMU_PRODUCT_TASKS] = (femu_server_product_port_t){
       .enabled = true, .port = 0U, .ops = femu_product_ops(FEMU_PRODUCT_TASKS),
       .ready_env = "CLOUD_TASKS_EMULATOR_HOST",
@@ -13199,6 +13214,37 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "2023-11-") != NULL);
+
+  static const char precision_clock[] = "{\"instant\":\"2023-11-14T22:20:00.123456789Z\"}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:set HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", sizeof(precision_clock) - 1U, precision_clock);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  static const char upload_with_precision[] =
+      "POST /upload/storage/v1/b/demo-m7.appspot.com/o?uploadType=media&name=timed.txt HTTP/1.1\r\n"
+      "Host: localhost\r\nAuthorization: Bearer owner\r\n"
+      "Content-Type: text/plain\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+  rlen = loopback_exchange_eof(&srv, srv.bound_storage_port, (const uint8_t *)upload_with_precision,
+                               sizeof(upload_with_precision) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  static const char precision_idle[] =
+      "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)precision_idle, sizeof(precision_idle) - 1U, resp,
+                               sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+  for (size_t version = 1U; version <= 2U; version++) {
+    n = snprintf(req, sizeof(req),
+                 "GET /v1/projects/demo-m7/databases/(default)/documents/storage_events/%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nConnection: close\r\n\r\n", version == 1U ? "v1" : "latest");
+    rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    const char *expected = version == 1U ? "2023-11-14T22:20:00.123Z" : "2023-11-14T22:20:00.123456Z";
+    bool matched = rlen > 0U && strstr((const char *)resp, expected) != NULL;
+    if (!matched) fprintf(stderr, "Storage event v%zu expected %s: %.*s\n", version, expected, (int)rlen, resp);
+    CHECK(matched);
+    CHECK(strstr((const char *)resp, "\"objectTime\":{\"stringValue\":\"2023-11-14T22:20:00.123Z\"}") != NULL);
+  }
 
   /* 7. Quiescent snapshot `m7-base`, JS module-global mutation, retry backoff (`RetryWaiting` -> `409` snapshot guard),
    *    browser control-token guard on `GET /functions/history` & `/logs`, and `:restore` cold worker global wipe! */
