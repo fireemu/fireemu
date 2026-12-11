@@ -1040,6 +1040,12 @@ static bool parse_multipart_two_parts(femu_slice_t body,
   return true;
 }
 
+/* A configured logical limit can lower the native transport and store ceiling. */
+static uint64_t storage_upload_object_limit(const femu_services_t *svc) {
+  uint64_t configured = svc->profile.storage_max_object_bytes;
+  return configured != 0U && configured < FEMU_MAX_STORAGE_OBJ_BYTES ? configured : FEMU_MAX_STORAGE_OBJ_BYTES;
+}
+
 /* --- Commit Object Helper (Shared by Raw, Multipart, & Resumable Finalize) --- */
 
 static bool commit_storage_object(femu_services_t *svc,
@@ -1061,7 +1067,7 @@ static bool commit_storage_object(femu_services_t *svc,
                                   const char **out_ct,
                                   femu_slice_t *out_body) {
   if (out_retained_resp_copy != NULL) *out_retained_resp_copy = NULL;
-  if ((uint64_t)media_bytes.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+  if ((uint64_t)media_bytes.len > storage_upload_object_limit(svc)) {
     return reply_storage_err(is_gcs, arena, 413U, "Payload Too Large", "uploadTooLarge",
                              "Object too large", out_status, out_reason, out_ct, out_body);
   }
@@ -1712,7 +1718,13 @@ static femu_storage_upload_t *find_upload_slot(femu_services_t *svc, bool is_gcs
 static bool upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, femu_slice_t chunk, bool *out_over_budget) {
   *out_over_budget = false;
   if (chunk.len == 0U) return true;
-  size_t need = u->received + chunk.len;
+  uint64_t next_received = 0U;
+  if (FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, (uint64_t)u->received, (uint64_t)chunk.len,
+                                                 storage_upload_object_limit(svc), &next_received) != 0U) {
+    *out_over_budget = true;
+    return false;
+  }
+  size_t need = (size_t)next_received;
   if (need > u->cap) {
     size_t ncap = u->cap == 0U ? 4096U : u->cap;
     while (ncap < need) {
@@ -1995,7 +2007,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                    "Invalid X-Goog-Upload-Header-Content-Length",
                                    out_status, out_reason, out_content_type, out_body);
         }
-        if (decl_len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+        if (decl_len > storage_upload_object_limit(svc)) {
           return reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                    "Declared upload exceeds object size limit",
                                    out_status, out_reason, out_content_type, out_body);
@@ -2211,7 +2223,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       }
       uint64_t next_rec = 0ULL;
       uint8_t step_rc = FemuStorageAuthSpec_st_resumable_chunk_step(
-          (uint64_t)u->received, off_val, (uint64_t)req->body.len, FEMU_MAX_STORAGE_OBJ_BYTES, &next_rec);
+          (uint64_t)u->received, off_val, (uint64_t)req->body.len, storage_upload_object_limit(svc), &next_rec);
       if (step_rc == 1U) {
         return reply_storage_err(false, arena, 400U, "Bad Request", "invalid",
                                  "Upload offset mismatch",
@@ -2555,7 +2567,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  "Upload offset mismatch",
                                  out_status, out_reason, out_content_type, out_body);
       }
-      if ((uint64_t)req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+      if ((uint64_t)req->body.len > storage_upload_object_limit(svc)) {
         return reply_storage_err(true, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                  "Object too large",
                                  out_status, out_reason, out_content_type, out_body);
@@ -2576,7 +2588,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       bool is_fin = false;
       uint8_t grc = FemuStorageAuthSpec_st_gcs_range_step(
           (uint64_t)u->received, so, eo, (uint64_t)req->body.len, has_tot, tot,
-          FEMU_MAX_STORAGE_OBJ_BYTES, &next_rec, &is_fin);
+          storage_upload_object_limit(svc), &next_rec, &is_fin);
       if (grc == 1U) {
         return reply_storage_err(true, arena, 400U, "Bad Request", "invalid",
                                  "Content-Range does not match received offset or payload size",
@@ -6071,7 +6083,7 @@ typedef enum { SE_COMMIT_OK, SE_COMMIT_DENIED, SE_COMMIT_FAILED } se_commit_t;
 /* Publishes an uploaded object through the Firebase dialect: mints the download token, asks the
  * rules with the incoming object as `request.resource`, then stores it. */
 static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  if ((uint64_t)bytes.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
     (void)se_fb_err(c, 413U, femu_slice_from_cstr("object too large"));
     return SE_COMMIT_FAILED;
   }
@@ -6470,7 +6482,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
 /* --- JSON API Dialect --- */
 
 static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  if ((uint64_t)bytes.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   femu_slice_t reply;
@@ -8243,7 +8255,7 @@ static bool se_xml_style_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
   }
   if (!se_signed_headers_present(c, &q) || !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
-  if ((uint64_t)c->req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
+  if ((uint64_t)c->req->body.len > storage_upload_object_limit(c->svc)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   se_obj_meta_t m;

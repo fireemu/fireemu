@@ -711,6 +711,14 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
   }
+  const femu_json_val_t *max_object = member(s, "maxObjectBytes");
+  if (max_object != NULL) {
+    if (max_object->kind != FEMU_JSON_INT64 || max_object->u.int64_val < 1 ||
+        (uint64_t)max_object->u.int64_val > FEMU_STORAGE_CONFIG_MAX_OBJECT_BYTES) {
+      return cfg_fail(c, "storage.maxObjectBytes must be a whole number of bytes between 1 and 2143289343");
+    }
+    p->storage_max_object_bytes = (uint64_t)max_object->u.int64_val;
+  }
   /* `storage.maxStoredBytes` (config.rs 6709-6716): a whole number of bytes, at least 1, in either profile. A value
    * past INT64_MAX reads as a JSON double here and is refused (the reference takes up to UINT64_MAX). */
   const femu_json_val_t *max_stored = member(s, "maxStoredBytes");
@@ -721,7 +729,7 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->storage_max_stored_bytes = (uint64_t)max_stored->u.int64_val;
   }
   static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
-                                       "cors", "signedUrlKeys", "maxStoredBytes"};
+                                       "cors", "signedUrlKeys", "maxObjectBytes", "maxStoredBytes"};
   note_unimplemented(c, "storage", s, k_read, COUNT_OF(k_read));
   return true;
 }
