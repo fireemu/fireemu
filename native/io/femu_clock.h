@@ -203,6 +203,9 @@ int64_t femu_days_from_civil(int64_t year, uint32_t month, uint32_t day);
 void femu_civil_from_days(int64_t days, int64_t *out_year, uint32_t *out_month, uint32_t *out_day);
 
 /* RFC 3339 parsing and formatting (`fireemu_core_types::time::LogicalInstant` exact parity) */
+/* Describes the expected token at an error offset returned by femu_parse_rfc3339. */
+const char *femu_rfc3339_expected(femu_slice_t input, size_t error_offset);
+
 femu_clock_err_t femu_parse_rfc3339(femu_slice_t input,
                                     femu_i128_t *out_instant,
                                     size_t *out_err_offset);

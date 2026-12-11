@@ -61,6 +61,8 @@ typedef struct {
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
   bool pinned_clock;         /* `true` = start frozen at `clock_start`; `false` = follow monotonic */
   femu_i128_t clock_start;
+  bool has_firestore_create_time;
+  femu_i128_t firestore_create_time;
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   bool functions_tasks_virtual;
@@ -315,6 +317,9 @@ typedef struct {
 
 #define FEMU_SERVER_TX_CONTENTION_WAIT_MS 15000U
 #define FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS 20000U
+
+/* Resolves an explicit or frozen startup clock, or samples realtime for an unpinned default. */
+femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg);
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 void femu_server_destroy(femu_server_t *srv);

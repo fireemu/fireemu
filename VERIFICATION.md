@@ -183,6 +183,13 @@ An omitted or empty collection ID lists existing documents in all collections di
 
 `FirestoreKindlessList` checks a finite model of page continuation over a fixed snapshot. Its invariants check the requested parent and collection, increasing name order, cursor progress and completion. Negative controls remove the parent restriction, restart at the beginning, accept continuation under a different listing, or order a cursor by the raw resource string. The model abstracts the actual data store, token encoding and rule evaluation. The native tests replay the PICT table through the gRPC service, and the Rust differential replays it through both public HTTP/2 endpoints.
 
+Run the public differential from the repository with Python 3 and an HTTP/2-enabled curl. The CLI paths can point to separately built executables. The driver starts and stops loopback daemons, and any PICT or Rules difference returns exit status 1.
+
+```sh
+python3 test/differential/firestore_grpc_kindless_list.py --reference /path/to/fireemu --native build/femu_cli
+python3 -m unittest discover -s test/differential -p test_firestore_grpc_kindless_list.py
+```
+
 ## Reproducing Locally
 
 ```sh
@@ -318,3 +325,7 @@ The Standard Firestore ExecutePipeline gRPC refusal reports the profile-specific
 
 
 Run the public gRPC comparison with `make diff-test-firestore-pipeline FEMU_FIREEMU_REFERENCE=/path/to/firebase-emulator/target/debug/fireemu` using curl built with HTTP/2 support. The target compares the wire response against a locally built Rust daemon and prints counts for exact matches, known Enterprise execution differences, and new differences.
+
+Direct Firestore gRPC read_time selectors check nanosecond range and microsecond precision before comparing with the commit horizon, database creation time, and the inclusive one-hour retention boundary. The gRPC daemon uses its startup clock or firestore.databaseCreateTime for the creation floor. The version lookup still uses the existing 16-entry per-namespace history, so a time inside the validity window may precede the oldest retained version. The PAL and CBMC checks cover the production nanosecond classifier. The public comparison `python3 test/differential/firestore_grpc_readtime.py build/femu_cli /path/to/firebase-emulator/target/debug/fireemu` checks status and text across six RPCs and both profiles. It also tests the distinct values of historical and current snapshots. REST, transaction selectors and PartitionQuery use their prior selector paths.
+
+The startup check rejects a configured firestore.databaseCreateTime later than the resolved startup clock. The read-time differential compares the CLI's refusal and expected RFC 3339 token with Rust, and checks successful creation at the clock start as well as before it.

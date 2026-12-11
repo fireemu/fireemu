@@ -297,6 +297,12 @@ uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t 
   _ensures(return != 0 ==> return == cap + 7 + name_len + value_len && return <= 16384)
   _ensures(cap > 0 && name_len <= 64 && value_len <= 1024 && cap + 7 + name_len + value_len <= 16384 ==> return != 0);
 
+/* Direct Firestore read_time nanoseconds: 0 is valid, 1 out of range, 2 sub-microsecond. */
+uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
+  _ensures(nanos >= 1000000000 ==> return == 1)
+  _ensures(nanos < 1000000000 && nanos % 1000 != 0 ==> return == 2)
+  _ensures(nanos < 1000000000 && nanos % 1000 == 0 ==> return == 0);
+
 /* Encode unary gRPC HTTP/2 response frames (`HEADERS` + optional `DATA` + `TRAILERS`, or Trailers-Only) */
 bool femu_grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t stream_id,

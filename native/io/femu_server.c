@@ -58,6 +58,11 @@ static femu_i128_t os_realtime_ns(void) {
   return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
 }
 
+femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg) {
+  if (cfg->pinned_clock || !femu_i128_eq(cfg->clock_start, femu_i128_zero())) return cfg->clock_start;
+  return os_realtime_ns();
+}
+
 /* Validate Fireemu `ProjectId` syntax (`ids.rs`: `1..=63` `[a-z0-9-]`, no leading/trailing `'-'`) */
 static bool is_valid_project_id(const char *s, size_t len) {
   if (s == NULL || len == 0U || len > 63U || s[0] == '-' || s[len - 1U] == '-') {
@@ -4030,26 +4035,22 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
 
   femu_i128_t init_mono = os_monotonic_ns();
-  if (cfg->pinned_clock) {
-    if (!is_rfc3339_representable(cfg->clock_start)) {
-      femu_server_destroy(srv);
-      return false;
-    }
-    femu_vclock_init_frozen(&srv->clock, cfg->clock_start, true);
-  } else {
-    femu_i128_t start = femu_i128_eq(cfg->clock_start, femu_i128_zero()) ? os_realtime_ns()
-                                                                         : cfg->clock_start;
-    if (!is_rfc3339_representable(start)) {
-      femu_server_destroy(srv);
-      return false;
-    }
-    femu_vclock_init_following(&srv->clock, start, init_mono);
+  femu_i128_t start = femu_server_config_clock_start(cfg);
+  if (!is_rfc3339_representable(start) ||
+      (cfg->has_firestore_create_time && femu_i128_cmp(cfg->firestore_create_time, start) > 0)) {
+    femu_server_destroy(srv);
+    return false;
   }
+  if (cfg->pinned_clock) femu_vclock_init_frozen(&srv->clock, start, true);
+  else femu_vclock_init_following(&srv->clock, start, init_mono);
   if (femu_vclock_restrict_rfc3339_range(&srv->clock, init_mono) != FEMU_CLOCK_OK) {
     femu_server_destroy(srv);
     return false;
   }
   srv->baseline_clock = femu_vclock_capture(&srv->clock, init_mono);
+  srv->services.has_grpc_fs_created_ns = true;
+  srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
+                                                                     : femu_vclock_sample(&srv->clock, init_mono);
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);

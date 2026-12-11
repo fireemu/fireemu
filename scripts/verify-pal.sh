@@ -151,6 +151,8 @@ verify_kernel "femu_wire" "native/wire/femu_wire.c" \
 verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \
   femu_grpc_unary_metadata_cap femu_grpc_unary_add_metadata
 
+verify_kernel "femu_grpc_read_nanos" "native/wire/femu_wire.c" femu_grpc_read_nanos_class
+
 # 10. femu_re2.{h,c} (5 kernels)
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \
   femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert

@@ -69,6 +69,8 @@ typedef struct {
   bool has_clock_start;
   femu_i128_t clock_start;
   bool clock_frozen;
+  bool has_firestore_create_time;
+  femu_i128_t firestore_create_time;
 
   /* Paths as written (relative ones are relative to the working directory, as the reference reads them); empty
    * when absent. */

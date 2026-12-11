@@ -296,6 +296,16 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
   }
+  const femu_json_val_t *created = member(fs, "databaseCreateTime");
+  if (created != NULL) {
+    if (created->kind != FEMU_JSON_STRING) return cfg_fail(c, "firestore.databaseCreateTime must be an RFC 3339 string");
+    size_t at = 0U;
+    if (femu_parse_rfc3339(created->u.str_val, &c->cfg->firestore_create_time, &at) != FEMU_CLOCK_OK) {
+      return cfg_fail(c, "firestore.databaseCreateTime: invalid RFC 3339 timestamp at byte %zu: expected %s",
+                      at, femu_rfc3339_expected(created->u.str_val, at));
+    }
+    c->cfg->has_firestore_create_time = true;
+  }
   const femu_json_val_t *cooldown = member(fs, "deletedDatabaseIdCooldownSeconds");
   if (cooldown != NULL) {
     if (cooldown->kind != FEMU_JSON_INT64 || cooldown->u.int64_val < 0 || cooldown->u.int64_val > 300) {
@@ -325,6 +335,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
+    if (femu_slice_eq(key, femu_slice_from_cstr("databaseCreateTime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;

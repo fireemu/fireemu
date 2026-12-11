@@ -1116,6 +1116,8 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     cfg->clock_start = c->has_clock_start ? c->clock_start : femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
     cfg->pinned_clock = c->clock_frozen;
   }
+  cfg->has_firestore_create_time = c->has_firestore_create_time;
+  cfg->firestore_create_time = c->firestore_create_time;
   if (c->rules_source[0] != '\0') {
     size_t n = 0U;
     o->firestore_rules = read_config_rules(c->rules_source, &n);
@@ -1535,6 +1537,19 @@ static int cmd_up(int argc, char **argv) {
   if (kind == FEMU_PROFILE_STRICT) {
     fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
                     "the emulator profile\n");
+  }
+
+  if (cfg.has_firestore_create_time) {
+    cfg.clock_start = femu_server_config_clock_start(&cfg);
+    if (femu_i128_cmp(cfg.firestore_create_time, cfg.clock_start) > 0) {
+      char created[FEMU_RFC3339_MAX_BYTES], start[FEMU_RFC3339_MAX_BYTES];
+      (void)femu_format_rfc3339(cfg.firestore_create_time, false, created, NULL);
+      (void)femu_format_rfc3339(cfg.clock_start, false, start, NULL);
+      fprintf(stderr, "error: firestore.databaseCreateTime %s is after the clock start %s\n", created, start);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
   }
 
   femu_server_t srv;
