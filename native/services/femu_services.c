@@ -926,6 +926,10 @@ bool femu_services_reset_all(femu_services_t *svc) {
   bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
   femu_cow_btree_t auth_next, storage_next;
   if (!femu_auth_tenant_stage_replacement(svc, NULL, &auth_next)) return false;
+  if (!femu_auth_copy_project_config(&svc->auth_store, &auth_next)) {
+    femu_btree_destroy(&auth_next);
+    return false;
+  }
   /* The named sessions of the control API keep what they own (`Scope::AllExcept`), staged with the rest. */
   femu_btree_init(&storage_next);
   /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */

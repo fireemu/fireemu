@@ -197,6 +197,7 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
         artifact_read_manifest(root, &arena) && artifact_load_config_at(auth, &arena, config) &&
         (!config->has_settings || (artifact_default_auth_settings(project, expected, sizeof(expected)) &&
                                    artifact_canonical_file_matches(auth, k_artifact_settings, expected, &arena)))) {
+      config->project.restore_allow_tenants = config->has_settings;
       data = artifact_read_at(auth, k_artifact_accounts, accounts);
     }
     femu_arena_destroy(&arena);
@@ -483,7 +484,7 @@ static bool artifact_export_auth(const femu_server_t *srv, const artifact_destin
   }
   femu_slice_t accounts;
   femu_auth_artifact_project_t settings_values;
-  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, &settings_values);
+  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, preserve_settings, &settings_values);
   if (refusal == NULL) refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
   bool ok = false;
   const char *operation = NULL;

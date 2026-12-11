@@ -138,6 +138,10 @@ typedef struct {
   femu_task_name_reuse_t functions_task_name_reuse;
   femu_appcheck_debug_tokens_t appcheck_debug_tokens;
   bool auth_improved_email_privacy;
+  femu_tristate_t auth_duplicate_emails_configured;
+  bool auth_client_permissions_explicit;
+  bool auth_disable_user_signup;
+  bool auth_disable_user_deletion;
 
   /* `set_production_exact`. */
   bool auth_allow_unsigned_custom_tokens;
