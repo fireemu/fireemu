@@ -708,21 +708,51 @@ static void auth_put_obfuscated_phone(femu_sbuf_t *b, femu_slice_t phone) {
   (void)femu_sbuf_put_byte(b, '"');
 }
 
-/* `mfaInfo` (`identity_toolkit.rs`, `mfa_info`): every enrolled factor in enrollment order, a TOTP factor as
- * an empty `totpInfo` (its secret is never part of an answer), a phone factor with its number, obfuscated in
- * a pending-credential answer. */
+/* The caller supplies at most FEMU_AUTH_MAX_FACTORS_PER_USER entries. */
+static void auth_mfa_display_order(size_t count, const femu_i128_t *times, const bool *valid,
+                                   const bool *phone, size_t *order) {
+  for (size_t i = 0U; i < count; i++) {
+    order[i] = i;
+    size_t j = i;
+    while (j > 0U) {
+      size_t a = order[j - 1U], z = order[j];
+      int cmp = valid[a] && valid[z] ? femu_i128_cmp(times[a], times[z]) : (valid[a] ? -1 : valid[z] ? 1 : 0);
+      if (cmp < 0 || (cmp == 0 && (!phone[a] || phone[z]))) break;
+      order[j - 1U] = z;
+      order[j] = a;
+      j--;
+    }
+  }
+}
+
+/* Rust collects TOTP before phone factors, then performs a stable sort by enrollment instant. */
 static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bool redacted) {
+  size_t count = factors != NULL ? factors->u.array_val.count : 0U;
+  size_t order[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  femu_i128_t times[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool valid[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool phone[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool sortable = count <= FEMU_AUTH_MAX_FACTORS_PER_USER;
+  if (sortable) {
+    for (size_t i = 0U; i < count; i++) {
+      const femu_json_val_t *f = &factors->u.array_val.items[i];
+      valid[i] = femu_parse_rfc3339(auth_json_str_member(f, "enrolledAt"), &times[i], NULL) == FEMU_CLOCK_OK;
+      phone[i] = auth_json_str_member(f, "phoneInfo").ptr != NULL;
+    }
+    auth_mfa_display_order(count, times, valid, phone, order);
+  }
   (void)femu_sbuf_put_byte(b, '[');
-  for (size_t i = 0U; factors != NULL && i < factors->u.array_val.count; i++) {
-    const femu_json_val_t *f = &factors->u.array_val.items[i];
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *f = &factors->u.array_val.items[sortable ? order[i] : i];
     femu_slice_t name = auth_json_str_member(f, "displayName");
     femu_slice_t phone = auth_json_str_member(f, "phoneInfo");
     if (i > 0U) (void)femu_sbuf_put_byte(b, ',');
     (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
     (void)femu_sbuf_put_json_str(b, auth_json_str_member(f, "mfaEnrollmentId"));
-    (void)femu_sbuf_puts(b, ",\"displayName\":");
-    if (name.ptr != NULL) (void)femu_sbuf_put_json_str(b, name);
-    else (void)femu_sbuf_puts(b, "null");
+    if (name.ptr != NULL) {
+      (void)femu_sbuf_puts(b, ",\"displayName\":");
+      (void)femu_sbuf_put_json_str(b, name);
+    }
     (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
     (void)femu_sbuf_put_json_str(b, auth_json_str_member(f, "enrolledAt"));
     if (phone.ptr == NULL) {

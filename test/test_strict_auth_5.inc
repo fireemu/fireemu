@@ -21,6 +21,7 @@
   X(test_strict_auth_5_legacy_token_routes) \
   X(test_strict_auth_5_session_cookie_duration) \
   X(test_strict_auth_5_mfa_refusal_shape) \
+  X(test_strict_auth_5_mfa_display_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -2701,4 +2702,73 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
     CHECK(sa5_storage_read(&e, after) == 200U);
     sac_close(&e);
   }
+}
+
+/* Every PICT row enrolls a phone and TOTP through the client APIs, then inspects the requested display surface. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-display.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Timing\tSurface\tName\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char timing[16], surface[16], name[16];
+    CHECK(sscanf(line, "%15s %15s %15s", timing, surface, name) == 3);
+    bool backward = strcmp(timing, "backward") == 0, forward = strcmp(timing, "forward") == 0;
+    bool pending = strcmp(surface, "pending") == 0, list = strcmp(surface, "list") == 0;
+    bool named = strcmp(name, "present") == 0;
+    CHECK(backward || forward || strcmp(timing, "same") == 0);
+    CHECK(pending || list || strcmp(surface, "lookup") == 0);
+    CHECK(named || strcmp(name, "omitted") == 0);
+    sac_env_t e;
+    sac_open(&e, SAC_STRICT);
+    sa2_at(&e, 1700004000LL, 0U);
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}}}") == 200U);
+    const char *token = sa5_account(&e, "display", "display@example.test");
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"display\",\"emailVerified\":true}")));
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550100\"}}", token))));
+    const char *session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}%s}", token, session, named ? ",\"displayName\":\"Phone\"" : ""))));
+    token = sa2_member(&e, "idToken");
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    int64_t at = 1700004000LL + (forward ? 30 : backward ? -30 : 0);
+    if (backward) {
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"DISABLED\"}}") == 200U);
+      sa2_at(&e, at, 0U);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"display\",\"validSince\":\"1699990000\"}")));
+      CHECK(sa5_ok(&e, sa5_sign_in(&e, "display@example.test", NULL)));
+      token = sa2_member(&e, "idToken");
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+    } else sa2_at(&e, at, 0U);
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", token))));
+    const char *secret = sa5_field(&e, "sharedSecretKey");
+    session = sa5_field(&e, "sessionInfo");
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", token, session, mf_totp_code(secret, at)))));
+    token = sa2_member(&e, "idToken");
+    if (pending) CHECK(sa5_ok(&e, sa5_sign_in(&e, "display@example.test", NULL)));
+    else if (list) CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=100")));
+    else CHECK(sa5_ok(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", token))));
+    femu_json_val_t result;
+    CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &result) == FEMU_JSON_OK);
+    const femu_json_val_t *user = &result;
+    if (!pending) {
+      const femu_json_val_t *users = femu_json_object_get(&result, femu_slice_from_cstr("users"));
+      CHECK(users != NULL && users->kind == FEMU_JSON_ARRAY && users->u.array_val.count == 1U);
+      user = &users->u.array_val.items[0];
+    }
+    const femu_json_val_t *factors = femu_json_object_get(user, femu_slice_from_cstr("mfaInfo"));
+    CHECK(factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count == 2U);
+    const femu_json_val_t *first = &factors->u.array_val.items[0], *second = &factors->u.array_val.items[1];
+    const femu_json_val_t *phone = forward ? first : second, *totp = forward ? second : first;
+    CHECK(femu_json_object_get(totp, femu_slice_from_cstr("totpInfo")) != NULL);
+    const femu_json_val_t *number = femu_json_object_get(phone, femu_slice_from_cstr("phoneInfo"));
+    CHECK(number != NULL && number->kind == FEMU_JSON_STRING);
+    CHECK(femu_slice_eq(number->u.str_val, femu_slice_from_cstr(pending ? "+*******0100" : "+16505550100")));
+    const femu_json_val_t *display = femu_json_object_get(phone, femu_slice_from_cstr("displayName"));
+    CHECK(named ? display != NULL && display->kind == FEMU_JSON_STRING && femu_slice_eq(display->u.str_val, femu_slice_from_cstr("Phone")) : display == NULL);
+    CHECK(femu_json_object_get(totp, femu_slice_from_cstr("totpSecret")) == NULL);
+    sac_close(&e);
+    rows++;
+  }
+  CHECK(feof(table) && fclose(table) == 0 && rows == 11U);
 }
