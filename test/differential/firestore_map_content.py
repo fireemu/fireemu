@@ -128,8 +128,10 @@ def r10(host, expected):
 
 def collect(binary, profile, reference, rows, records, directory):
     observations = {}
+    # Replay the production programs against a fresh database and clock, independently of the PICT cases.
     with server(binary, profile, reference) as host:
         recorded_differences = r10(host, records)
+    with server(binary, profile, reference) as host:
         for i, row in enumerate(rows):
             collection = f"mapContent{i}"
             relative = "/" + collection + "/sample"
