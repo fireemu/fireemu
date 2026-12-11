@@ -59,7 +59,9 @@ static femu_i128_t os_realtime_ns(void) {
 }
 
 femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg) {
-  if (cfg->pinned_clock || !femu_i128_eq(cfg->clock_start, femu_i128_zero())) return cfg->clock_start;
+  if (cfg->has_clock_start || cfg->pinned_clock || !femu_i128_eq(cfg->clock_start, femu_i128_zero())) {
+    return cfg->clock_start;
+  }
   return os_realtime_ns();
 }
 
