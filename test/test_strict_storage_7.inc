@@ -873,7 +873,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_matrix(void) {
         CHECK(s5_req(&s, "POST", target, S5_HDRS({"content-type", "application/json"}), "{}") == 200U);
         session = s5_session(&s, "location");
         if (size == 3) {
-          st = s5_json_put(&s, session, "bytes */0", "");
+          st = s5_json_put(&s, session, "bytes 0-*/*", "");
         } else {
           CHECK(s5_json_put(&s, session, "bytes 0-1/*", "wx") == 308U);
           st = s5_json_put(&s, session, "bytes 2-3/4", "yz");

@@ -1,0 +1,11 @@
+Profile	Case	Phase
+strict	status	empty
+strict	status	active
+strict	status	final
+strict	total	active
+strict	final_size	active
+emulator	status	empty
+emulator	status	active
+emulator	status	final
+emulator	total	active
+emulator	final_size	active

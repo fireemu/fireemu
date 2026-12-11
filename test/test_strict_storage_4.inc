@@ -1469,10 +1469,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_checksums(void) {
                  "lo") == want_refused);
     if (strict != 0) {
       CHECK(s2_body_has("checksum mismatch: Provided value (abc) is not a base64-encoded 128-bit MD5 hash."));
-      /* The chunk was appended before the refusal (`finalize_resumable_with_chunk`) and the session stays open, so a
-       * status probe naming the received total completes it. */
+      /* The chunk was appended before the refusal. The status query reports it without publishing the object. */
       CHECK(!a4_exists(&a, "f.bin"));
-      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 200U);
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 308U);
+      CHECK(s2_header_is("range", "bytes=0-4"));
+      CHECK(!a4_exists(&a, "f.bin"));
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 5-*/*"}), NULL, "") == 200U);
       CHECK(a4_exists(&a, "f.bin"));
       CHECK(a4_json_start(&a, "f.bin", "{}") == 200U);
       location = a4_location_path(&a);

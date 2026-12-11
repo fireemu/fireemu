@@ -254,9 +254,8 @@ static bool s7d_range_row(const s7d_range_row_t *row) {
 /* The rows this build answers differently (see `test_s7d_gap_range_corpus`). */
 static const char *const k_s7d_range_gaps[] = {
     "strict/retries", "strict/body-mismatch", "strict/beyond-total", "strict/invalid",
-    "strict/changed-total", "strict/short-final", "strict/long-final",
     "emulator/retries", "emulator/body-mismatch", "emulator/beyond-total", "emulator/invalid",
-    "emulator/changed-total", "emulator/short-final", "emulator/long-final"};
+};
 
 static bool s7d_is_range_gap(const char *id) {
   for (size_t i = 0U; i < sizeof(k_s7d_range_gaps) / sizeof(k_s7d_range_gaps[0]); i++) {

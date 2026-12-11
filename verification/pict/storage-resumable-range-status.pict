@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Case: status, total, final_size
+Phase: empty, active, final
+IF [Case] IN {"total", "final_size"} THEN [Phase] = "active";

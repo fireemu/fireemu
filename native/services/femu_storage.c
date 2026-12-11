@@ -7688,39 +7688,50 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     }
     return found ? se_reply_gcs_object(c, &stored) : se_plain_status(c, 404U);
   }
-  bool finite_span = has_range && !open_ended && !status_check;
+  if (status_check) return se_gcs_incomplete(c, u);
+  bool finite_span = has_range && !open_ended;
   if (finite_span && (end < start || end == UINT64_MAX || end - start + 1ULL != (uint64_t)c->req->body.len)) {
     return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   if (finite_span && has_total && end >= total) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("Content-Range exceeds the declared total"), "invalid");
   }
-  uint64_t maximum = storage_upload_object_limit(c->svc);
-  if ((!has_range && (uint64_t)c->req->body.len > maximum) ||
-      (!status_check && has_total && total > maximum)) {
-    return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+  if (!has_range) {
+    has_total = true;
+    total = (uint64_t)c->req->body.len;
   }
-  bool finalize = !has_range;
-  if (has_range && probe) {
-    if (!(has_total && total == (uint64_t)u->received)) return se_gcs_incomplete(c, u);
-    finalize = true;
-  } else if ((finite_span || open_ended) && start != (uint64_t)u->received) {
+  femu_slice_t size_mismatch = femu_slice_from_cstr("upload size mismatch");
+  if (has_total) {
+    if (total > storage_upload_object_limit(c->svc)) {
+      return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+    }
+    if (u->has_declared_total && total != u->declared_total) {
+      return se_gcs_err(c, 400U, size_mismatch, "invalid");
+    }
+    u->has_declared_total = true;
+    u->declared_total = total;
+  }
+  if (start != (uint64_t)u->received) {
     return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
-  se_session_mark_t mark = se_session_mark(u);
-  if (!(has_range && probe)) {
-    upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
-    if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
-    if (has_range && has_total) {
-      if ((uint64_t)u->received > total) {
-        return se_gcs_err(c, 400U, femu_slice_from_cstr("upload size mismatch"), "invalid");
-      }
-      finalize = (uint64_t)u->received == total;
-    }
-    /* An open-ended range carries the rest of the object, whatever total it names. */
-    if (open_ended) finalize = true;
+  bool finalize = !has_range || open_ended || (has_total && end + 1ULL == total);
+  uint64_t declared_next;
+  if (u->has_declared_total &&
+      FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, start, (uint64_t)c->req->body.len,
+                                                 u->declared_total, &declared_next) != 0U) {
+    se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
+    u->received = 0U;
+    return se_gcs_err(c, 400U, size_mismatch, "invalid");
   }
+  se_session_mark_t mark = se_session_mark(u);
+  upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
+  if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   if (!finalize) return se_gcs_incomplete(c, u);
+  if (u->has_declared_total && (uint64_t)u->received != u->declared_total) {
+    se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
+    u->received = 0U;
+    return se_gcs_err(c, 400U, size_mismatch, "invalid");
+  }
   se_obj_meta_t m;
   if (!se_session_meta(c, u, &m)) return se_oom(c);
   /* The session URL carries the start's query, so its guards are read again at finalization. */
