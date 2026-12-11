@@ -10845,10 +10845,11 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   }
   femu_tx_entry_t *rtx = NULL;
   const femu_cow_btree_t *rtree = svc->firestore_store;
-  femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
+  femu_i128_t read_ns;
   femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
+  /* Latest listings sample the current snapshot without advancing the write floor. */
   femu_svc_err_t cerr =
-      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
   if (cerr != FEMU_SVC_OK) FS_LIST_FAIL(cerr);
 
   femu_slice_t *ids = NULL;
