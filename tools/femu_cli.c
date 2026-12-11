@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_appcheck.h"
 #include "femu_config.h"
+#include "femu_config_show.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
 #include "femu_product_registry.h"
@@ -1589,6 +1590,9 @@ int main(int argc, char **argv) {
     printf("femu_cli %s\n", FEMU_VERSION);
     return 0;
   }
+  if (argc >= 2 && strcmp(argv[1], "config") == 0) {
+    return femu_cli_config_show(argc, argv);
+  }
   if (argc >= 2 && strcmp(argv[1], "up") == 0) {
     return cmd_up(argc, argv);
   }
@@ -2207,7 +2211,7 @@ int main(int argc, char **argv) {
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
+          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|config show --config FILE --json|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
           argv[0]);
   return 1;
 }

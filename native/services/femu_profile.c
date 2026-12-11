@@ -193,7 +193,7 @@ static const char *const k_devdef_names[FEMU_DEVDEF_COUNT] = {
 
 /* Where a development default's value came from (`record_development_defaults`): written by the configuration,
  * `productionExact`, the `appCheck` block's own rule, or the profile's default. */
-static const char *devdef_source(const femu_profile_t *p, femu_devdef_key_t key) {
+const char *femu_profile_development_default_source(const femu_profile_t *p, femu_devdef_key_t key) {
   if ((p->explicit_keys & (1U << (unsigned)key)) != 0U) return "explicit";
   if (key == FEMU_DEVDEF_AUTH_IDP_ASSERTIONS && p->auth_idp_assertions_from_signers) return "derived from auth.idpSigners";
   if (key == FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION && p->pubsub_dead_letter_from_project_numbers) {
@@ -222,7 +222,7 @@ static bool put_development_defaults(const femu_profile_t *p, char *buf, size_t 
     femu_devdef_key_t key = (femu_devdef_key_t)k;
     if ((k > 0U && !put(buf, cap, len, ",")) || !put(buf, cap, len, "{\"key\":\"") ||
         !put(buf, cap, len, k_devdef_names[k]) || !put(buf, cap, len, "\",\"source\":\"") ||
-        !put(buf, cap, len, devdef_source(p, key)) || !put(buf, cap, len, "\",\"value\":\"") ||
+        !put(buf, cap, len, femu_profile_development_default_source(p, key)) || !put(buf, cap, len, "\",\"value\":\"") ||
         !put(buf, cap, len, devdef_value(p, key, scratch)) || !put(buf, cap, len, "\"}")) {
       return false;
     }

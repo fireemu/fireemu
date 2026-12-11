@@ -223,6 +223,9 @@ femu_mfa_state_t femu_profile_effective_mfa_state(const femu_profile_t *p);
 /* The startup banner's profile line (`main.rs`), without a newline: `  profile: <name> (<description>)`. */
 const char *femu_profile_banner_line(femu_profile_kind_t kind);
 
+/* Source label for one development default. */
+const char *femu_profile_development_default_source(const femu_profile_t *p, femu_devdef_key_t key);
+
 /* The `developmentDefaults` array of the capability manifest (`record_development_defaults`): one
  * `{"key","source","value"}` object per `femu_devdef_key_t`, members in name order as the reference prints them. */
 bool femu_profile_development_defaults_json(const femu_profile_t *p, femu_arena_t *arena, femu_slice_t *out);
