@@ -8,6 +8,7 @@ test_m5_r3_review_regressions
 test_m5_r4_review_regressions
 test_fs_tx_pessimistic_locks
 test_fs_partition_query
+test_fs_batch_write_admission
 test_fs_map_key_admission
 test_fs_conformance_rest_routes
 test_fs_conformance_query_validation
