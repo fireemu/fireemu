@@ -13354,7 +13354,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                             out_status, out_reason, out_content_type, out_body)) {
       return true; /* App Check denied the request before Security Rules and any effect */
     }
-    femu_svc_err_t admit = fs_admit_database(svc, proj, db, arena);
+    bool collection_route = rp.custom_method.len == 0U && rp.segment_count % 2U == 1U;
+    bool defer_database = collection_route && femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+                          fs_database_id_is_valid(db);
+    femu_svc_err_t admit = defer_database ? FEMU_SVC_OK : fs_admit_database(svc, proj, db, arena);
     if (admit != FEMU_SVC_OK) {
       /* A name that cannot be a database id names no database (`decode.rs` `UnknownDatabase`). */
       if (fs_is_streaming_custom_method(rp.custom_method)) {
@@ -14036,8 +14039,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
 
     /* 5d. Collection routes (`rp.segment_count >= 7`, odd segment count: `CreateDocument` & `ListDocuments`) */
-    // tmt:ignore[integer-threshold] >= 6 adds only 6, which the parity check refuses
-    if (rp.custom_method.len == 0U && rp.segment_count >= 7U && ((rp.segment_count - 6U) % 2U) == 1U) {
+    if (collection_route) {
       femu_slice_t parent_rel = femu_slice_from_cstr("");
       // tmt:ignore[comparison-boundary,integer-threshold] the count is odd here: 7 builds an empty parent either way, and 9 or more exceeds 8 as well
       if (rp.segment_count > 7U) {
@@ -14055,6 +14057,25 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
       if (femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
         /* `CreateDocument`: `?documentId={id}` or auto-generated ID */
+        femu_value_t fields;
+        bool body_oom = false;
+        const char *body_problem = NULL;
+        if (!parse_doc_fields_body_ex(req->body, arena, &fields, NULL, &body_oom, &body_problem)) {
+          if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
+                                                  out_status, out_reason, out_content_type, out_body);
+          return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               arena, out_status, out_reason, out_content_type, out_body);
+        }
+        char diagnostic[128];
+        const char *problem = fs_create_collection_problem(col_id, diagnostic);
+        if (problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", problem,
+                                           out_status, out_reason, out_content_type, out_body);
+        /* Resolve document syntax before looking up a syntactically valid database. */
+        if (defer_database) {
+          admit = fs_admit_database(svc, proj, db, arena);
+          if (admit != FEMU_SVC_OK)
+            return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
+        }
         femu_slice_t doc_id = femu_slice_from_cstr("");
         if (!femu_svc_get_qparam(&qp, "documentId", &doc_id) || doc_id.len == 0U) {
           char auto_id[FEMU_FS_AUTO_ID_LEN];
@@ -14075,19 +14096,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
 
-        femu_value_t fields;
-        bool body_oom = false;
-        const char *body_problem = NULL;
-        if (!parse_doc_fields_body_ex(req->body, arena, &fields, NULL, &body_oom, &body_problem)) {
-          if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
-                                                  out_status, out_reason, out_content_type, out_body);
-          return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
-                               arena, out_status, out_reason, out_content_type, out_body);
-        }
-        char diagnostic[128];
-        const char *problem = fs_create_collection_problem(col_id, diagnostic);
-        if (problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", problem,
-                                           out_status, out_reason, out_content_type, out_body);
         femu_fs_doc_t created;
         femu_svc_err_t cerr = femu_fs_create_doc(
             svc, doc_name, &fields, &auth, admin_bypass, now, arena, &created);
