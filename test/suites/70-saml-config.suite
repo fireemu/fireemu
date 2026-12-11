@@ -1,0 +1,5 @@
+# Strict inbound SAML provider configuration.
+test_strict_saml_config_pict
+test_strict_saml_config_lifecycle
+test_strict_saml_config_certificate_limits
+test_strict_saml_config_named_reset

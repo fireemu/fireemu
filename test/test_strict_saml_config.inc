@@ -1,0 +1,180 @@
+/* Strict inbound SAML management, with the recorded production response and Rust provider configuration as oracles. */
+
+#define FEMU_TEST_SUITES_STRICT_SAML_CONFIG(X) \
+  X(test_strict_saml_config_pict)              \
+  X(test_strict_saml_config_lifecycle)         \
+  X(test_strict_saml_config_certificate_limits) \
+  X(test_strict_saml_config_named_reset)
+
+#define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
+#define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
+#define SAMLC_SP "\"spEntityId\":\"sp-id\",\"callbackUri\":\"https://app.example.test/return\""
+static const char kSamlcValid[] =
+    "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"opaque-certificate-text\"}]},"
+    "\"spConfig\":{" SAMLC_SP "},\"enabled\":true}";
+static const char kSamlcEmptyCertificate[] =
+    "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"\"}]},\"spConfig\":{" SAMLC_SP "}}";
+static const char kSamlcInvalidUrl[] =
+    "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"certificate\"}]},"
+    "\"spConfig\":{\"spEntityId\":\"sp-id\",\"callbackUri\":\"/relative\"}}";
+
+static uint16_t samlc_create(sac_env_t *e, const char *collection, const char *id, const char *body) {
+  return sac_owner(e, "POST", collection, sa5_fmt(e, "inboundSamlConfigId=%s", id), body);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_pict(void) {
+  FILE *table = fopen("verification/pict/auth-saml-config.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Scope\tOperation\tInput\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char scope[24], operation[24], input[24];
+    CHECK(sscanf(line, "%23s %23s %23s", scope, operation, input) == 3);
+    bool tenant = strcmp(scope, "tenant") == 0;
+    bool patch = strcmp(operation, "patch") == 0;
+    bool valid = strcmp(input, "valid") == 0;
+    bool type = strcmp(input, "wrong_type") == 0;
+    bool empty = strcmp(input, "empty_certificate") == 0;
+    bool bad_url = strcmp(input, "invalid_url") == 0;
+    bool bad_mask = strcmp(input, "invalid_mask") == 0;
+    CHECK(tenant || strcmp(scope, "project") == 0);
+    CHECK(patch || strcmp(operation, "create") == 0);
+    CHECK(valid || type || empty || bad_url || bad_mask);
+
+    sac_env_t e;
+    sat_open(&e, SAC_EXACT);
+    const char *tenant_id = tenant ? sat_create(&e, "{\"displayName\":\"SAML-scope\"}") : NULL;
+    const char *collection = tenant
+        ? sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant_id, "inboundSamlConfigs")
+        : SAMLC_PATH;
+    const char *resource = sa5_fmt(&e, "%s/saml.pict", collection);
+    uint16_t status;
+    const char *prior = NULL;
+    if (patch) {
+      CHECK(samlc_create(&e, collection, "saml.pict", kSamlcValid) == 200U);
+      prior = sa2_cstr(&e.arena, e.c.body);
+      const char *mask = type ? "enabled" : empty ? "idpConfig.idpCertificates" : bad_url ? "spConfig.callbackUri"
+                            : bad_mask ? "idpConfig.signRequest,idpConfig.signRequest" : "idpConfig.signRequest";
+      const char *body = type ? "{\"enabled\":\"true\"}" : empty ? "{\"idpConfig\":{\"idpCertificates\":[]}}"
+                           : bad_url ? "{\"spConfig\":{\"callbackUri\":\"/relative\"}}"
+                           : "{\"idpConfig\":{\"signRequest\":true},\"enabled\":false}";
+      status = sac_owner(&e, "PATCH", resource, sa5_fmt(&e, "updateMask=%s", mask), body);
+    } else {
+      const char *body = type ? "{\"idpConfig\":[],\"spConfig\":{}}" : empty ? kSamlcEmptyCertificate
+                           : bad_url ? kSamlcInvalidUrl : kSamlcValid;
+      status = samlc_create(&e, collection, "saml.pict", body);
+    }
+    if (valid) {
+      CHECK(status == 200U);
+      CHECK(sac_has(&e, "\"enabled\":true"));
+      CHECK(sac_has(&e, "\"x509Certificate\":\"opaque-certificate-text\""));
+      CHECK(sac_has(&e, "\"signRequest\":true") == patch);
+      const char *name = tenant ? sa5_fmt(&e, "projects/123456789012/tenants/%s/inboundSamlConfigs/saml.pict", tenant_id)
+                                : "projects/123456789012/inboundSamlConfigs/saml.pict";
+      CHECK(strcmp(sa2_member(&e, "name"), name) == 0);
+      const char *answer = sa2_cstr(&e.arena, e.c.body);
+      CHECK(sac_owner(&e, "GET", resource, "", "") == 200U && sac_body_is(&e, answer));
+    } else {
+      CHECK(status == 400U && sac_has(&e, "\"status\":\"INVALID_ARGUMENT\""));
+      if (patch) {
+        CHECK(sac_owner(&e, "GET", resource, "", "") == 200U && sac_body_is(&e, prior));
+      } else {
+        CHECK(sac_owner(&e, "GET", resource, "", "") == 404U);
+      }
+    }
+    sac_close(&e);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 4U);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_lifecycle(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_STRICT);
+  const char *tenant = sat_create(&e, "{\"displayName\":\"Tenant\"}");
+  const char *tenant_coll = sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant, "inboundSamlConfigs");
+  const char *project_item = SAMLC_PATH "/saml.z-first";
+  const char *tenant_item = sa5_fmt(&e, "%s/saml.z-first", tenant_coll);
+  CHECK(sac_req(&e, "POST", SAMLC_PATH, "inboundSamlConfigId=saml.z-first", NULL, kSamlcValid) != 200U);
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "", "") == 200U && sac_body_is(&e, "{}"));
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.z-first", kSamlcValid) == 200U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.z-first", kSamlcValid) == 409U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.z-first", kSamlcInvalidUrl) == 400U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.a-second", kSamlcValid) == 200U);
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1", "") == 200U);
+  CHECK(strcmp(sa2_member(&e, "nextPageToken"), "saml.z-first") == 0);
+  CHECK(sac_has(&e, "/saml.z-first") && !sac_has(&e, "/saml.a-second"));
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1&pageToken=saml.z-first", "") == 200U);
+  CHECK(sac_has(&e, "/saml.a-second") && !sac_has(&e, "\"nextPageToken\""));
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageToken=saml.absent", "") == 400U);
+  CHECK(sac_body_is(&e, "{\"error\":\"INVALID_ARGUMENT\"}"));
+
+  CHECK(sac_owner(&e, "GET", tenant_item, "", "") == 404U);
+  CHECK(samlc_create(&e, tenant_coll, "saml.z-first", kSamlcValid) == 200U);
+  CHECK(sac_owner(&e, "PATCH", tenant_item, "updateMask=idpConfig.signRequest,enabled", "{\"idpConfig\":{\"signRequest\":true}}") == 200U);
+  CHECK(sac_has(&e, "\"signRequest\":true") && !sac_has(&e, "\"enabled\"") && !sac_has(&e, "\"spCertificates\""));
+  CHECK(sac_owner(&e, "GET", project_item, "", "") == 200U);
+  CHECK(!sac_has(&e, "\"signRequest\"") && sac_has(&e, "\"enabled\":true"));
+  CHECK(sac_owner(&e, "PATCH", tenant_item, "updateMask=idpConfig.signRequest", "{}") == 200U);
+  CHECK(!sac_has(&e, "\"signRequest\""));
+  CHECK(sac_owner(&e, "PATCH", project_item, "updateMask=enabled,", "{\"enabled\":false}") == 400U);
+  CHECK(sac_owner(&e, "PATCH", project_item, "updateMask=enabled&unknown=%GG", "{\"enabled\":false}") == 400U);
+  CHECK(sac_owner(&e, "PATCH", project_item, "", "{\"enabled\":false}") == 200U && sac_has(&e, "\"enabled\":true"));
+  CHECK(sac_owner(&e, "DELETE", project_item, "", "") == 200U && sac_body_is(&e, "{}"));
+  CHECK(sac_owner(&e, "GET", project_item, "", "") == 404U && sac_has(&e, "CONFIGURATION_NOT_FOUND"));
+  CHECK(sac_owner(&e, "GET", tenant_item, "", "") == 200U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.z-first", kSamlcValid) == 200U);
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1", "") == 200U && sac_has(&e, "/saml.a-second"));
+  sac_close(&e);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_certificate_limits(void) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *doc = "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"PEM\\r\\nline\\n\"}]},"
+                    "\"spConfig\":{" SAMLC_SP "}}";
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.lines", doc) == 200U);
+  CHECK(sac_has(&e, "PEM\\r\\nline\\n"));
+  const char *control = "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"a\\u0000b\"}]},"
+                        "\"spConfig\":{" SAMLC_SP "}}";
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.control", control) == 400U);
+  char cert[16386];
+  memset(cert, 'c', sizeof(cert) - 1U);
+  cert[sizeof(cert) - 1U] = '\0';
+  const char *format = "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[{\"x509Certificate\":\"%s\"}]},"
+                       "\"spConfig\":{" SAMLC_SP "}}";
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.over", sa5_fmt(&e, format, cert)) == 400U);
+  cert[sizeof(cert) - 2U] = '\0';
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.at", sa5_fmt(&e, format, cert)) == 200U);
+  static const char *const many[] = {
+      "{\"x509Certificate\":\"a\"}", "{\"x509Certificate\":\"b\"}", "{\"x509Certificate\":\"c\"}",
+      "{\"x509Certificate\":\"d\"}", "{\"x509Certificate\":\"e\"}", "{\"x509Certificate\":\"f\"}",
+      "{\"x509Certificate\":\"g\"}", "{\"x509Certificate\":\"h\"}", "{\"x509Certificate\":\"i\"}",
+  };
+  const char *items = many[0];
+  for (size_t i = 1U; i < 8U; i++) items = sa5_fmt(&e, "%s,%s", items, many[i]);
+  const char *array_format = "{\"idpConfig\":{" SAMLC_IDP ",\"idpCertificates\":[%s]},\"spConfig\":{" SAMLC_SP "}}";
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.eight", sa5_fmt(&e, array_format, items)) == 200U);
+  CHECK(samlc_create(&e, SAMLC_PATH, "saml.nine", sa5_fmt(&e, array_format, sa5_fmt(&e, "%s,%s", items, many[8]))) == 400U);
+  const char *item = SAMLC_PATH "/saml.at";
+  const char *sp_mask = "updateMask=spConfig.callbackUri";
+  CHECK(sac_owner(&e, "PATCH", item, sp_mask, "{\"spConfig\":{\"callbackUri\":\"https://例.example.test/return\"}}") == 200U);
+  CHECK(sac_owner(&e, "PATCH", item, sp_mask, "{\"spConfig\":{\"callbackUri\":\"https://app.example.test/\\u00a0return\"}}") == 400U);
+  sac_close(&e);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_named_reset(void) {
+  a7_env_t a;
+  a7_open(&a, true, false, false);
+  const char *named = "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/inboundSamlConfigs";
+  CHECK(samlc_create(&a.x.e, named, "saml.only", kSamlcValid) == 200U);
+  CHECK(sac_owner(&a.x.e, "GET", SAMLC_PATH, "", "") == 200U && sac_body_is(&a.x.e, "{}"));
+  CHECK(femu_session_scope_reset(&a.x.e.svc, a.reg, femu_slice_from_cstr(A7_P)) == 200U);
+  const char *item = sa5_fmt(&a.x.e, "%s/saml.only", named);
+  CHECK(sac_owner(&a.x.e, "GET", item, "", "") == 200U);
+  CHECK(sac_has(&a.x.e, "opaque-certificate-text"));
+  a7_close(&a);
+}

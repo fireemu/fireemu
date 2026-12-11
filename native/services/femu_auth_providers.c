@@ -97,24 +97,31 @@ static bool idp_route(const femu_rest_path_t *rp,
                       auth_idp_collection_t *out_collection,
                       femu_slice_t *out_project,
                       femu_slice_t *out_id,
-                      bool *out_has_id) {
+                      bool *out_has_id,
+                      bool *out_raw_tenant) {
   const femu_slice_t *s = rp->segments;
   size_t n = rp->segment_count;
   if (rp->custom_method.len > 0U) return false;
   size_t a = n > 0U && idp_is(s[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
   if (a < n && idp_is(s[a], "admin")) a++;
-  if (n != a + 4U && n != a + 5U) return false;
+  size_t k = a + 3U;
+  /* A tenant owner reaches the normalized path. The full SAML path also reaches the owner refusal. */
+  *out_raw_tenant = n >= a + 6U && idp_is(s[k], "tenants") && idp_is(s[k + 2U], "inboundSamlConfigs");
+  if (*out_raw_tenant) k += 2U;
+  if (n != k + 1U && n != k + 2U) return false;
   if (!idp_is(s[a], "v2") || !idp_is(s[a + 1U], "projects") || s[a + 2U].len == 0U) return false;
-  if (idp_is(s[a + 3U], "oauthIdpConfigs")) {
+  if (idp_is(s[k], "oauthIdpConfigs")) {
     *out_collection = AUTH_IDP_OIDC;
-  } else if (idp_is(s[a + 3U], "defaultSupportedIdpConfigs")) {
+  } else if (idp_is(s[k], "defaultSupportedIdpConfigs")) {
     *out_collection = AUTH_IDP_DEFAULT;
+  } else if (idp_is(s[k], "inboundSamlConfigs")) {
+    *out_collection = AUTH_IDP_SAML;
   } else {
     return false;
   }
   *out_project = s[a + 2U];
-  *out_has_id = n == a + 5U;
-  *out_id = *out_has_id ? s[a + 4U] : femu_slice_from_bytes(NULL, 0U);
+  *out_has_id = n == k + 2U;
+  *out_id = *out_has_id ? s[k + 1U] : femu_slice_from_bytes(NULL, 0U);
   return true;
 }
 
@@ -132,7 +139,7 @@ static bool idp_valid_id(femu_slice_t id) {
 }
 
 /* `valid_url` (8372-8381): `http` or `https`, `://`, and a host part with no white space or control character. */
-static bool idp_valid_url(femu_slice_t url, bool https_only) {
+bool auth_idp_valid_url(femu_slice_t url, bool https_only) {
   static const char kHttp[] = "http://";
   static const char kHttps[] = "https://";
   size_t skip = 0U;
@@ -211,7 +218,7 @@ static bool idp_parse_response_type(const femu_json_val_t *v, idp_oidc_t *c) {
 /* `validate_response_type` (8349-8357) and `validate_oidc` (8383-8390). */
 static bool idp_valid_config(const idp_oidc_t *c) {
   if (c->token || (!c->id_token && !c->code) || (c->id_token && c->code)) return false;
-  if (!idp_valid_url(c->issuer, false)) return false;
+  if (!auth_idp_valid_url(c->issuer, false)) return false;
   return !(c->code && (!c->has_client_secret || c->client_secret.len == 0U));
 }
 
@@ -290,9 +297,11 @@ void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t 
    * needed, but the whole is still written as one JSON string. */
   uint8_t text[512];
   size_t n = 0U;
+  const char *collection_path = collection == AUTH_IDP_OIDC ? "/oauthIdpConfigs/"
+                              : collection == AUTH_IDP_SAML ? "/inboundSamlConfigs/" : "/defaultSupportedIdpConfigs/";
   const femu_slice_t parts[6] = {femu_slice_from_cstr("projects/"), shown,
                                  femu_slice_from_cstr(tenant.len > 0U ? "/tenants/" : ""), tenant,
-                                 femu_slice_from_cstr(collection == AUTH_IDP_OIDC ? "/oauthIdpConfigs/" : "/defaultSupportedIdpConfigs/"), id};
+                                 femu_slice_from_cstr(collection_path), id};
   for (size_t i = 0U; i < 6U; i++) {
     size_t take = parts[i].len <= sizeof(text) - n ? parts[i].len : sizeof(text) - n;
     if (take > 0U) memcpy(text + n, parts[i].ptr, take);
@@ -563,7 +572,7 @@ static bool idp_create(femu_services_t *svc,
     return auth_idp_reply_v2(arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
   }
   const femu_json_val_t *jissuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
-  if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !idp_valid_url(jissuer->u.str_val, true)) {
+  if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !auth_idp_valid_url(jissuer->u.str_val, true)) {
     return auth_idp_reply_v2(arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
   }
   const femu_json_val_t *jtypes = femu_json_object_get(&body, femu_slice_from_cstr("responseType"));
@@ -671,19 +680,21 @@ bool femu_auth_providers_route(femu_services_t *svc,
   (void)now;
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return false;
   femu_slice_t project, id;
-  bool has_id = false;
+  bool has_id = false, raw_tenant = false;
   auth_idp_collection_t collection = AUTH_IDP_OIDC;
   if (idp_supported_list_route(rp)) {
     if (!idp_is(req->method, "GET")) return false;
     if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
     return auth_default_idp_reply_supported(arena, AUTH_OUT);
   }
-  if (!idp_route(rp, &collection, &project, &id, &has_id)) return false;
+  if (!idp_route(rp, &collection, &project, &id, &has_id, &raw_tenant)) return false;
   bool post = idp_is(req->method, "POST"), get = idp_is(req->method, "GET"), patch = idp_is(req->method, "PATCH"),
        del = idp_is(req->method, "DELETE");
   if (has_id ? !(get || patch || del) : !(post || get)) return false;
   if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
+  if (raw_tenant) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (collection == AUTH_IDP_DEFAULT) return auth_default_idp_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
+  if (collection == AUTH_IDP_SAML) return auth_saml_config_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
   if (!has_id) {
     return post ? idp_create(svc, project, req, qp, arena, AUTH_OUT) : idp_list(svc, project, qp, arena, AUTH_OUT);
   }

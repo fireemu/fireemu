@@ -103,3 +103,12 @@ Firestore's query proof represents a top-level `IS_NULL` filter as a concrete nu
 These composite paths are checked by the Firestore rule suites, the 16-row null-query PICT table, and the 89 recorded R18 REST and gRPC cases. The existing cryptographic and CEL kernel proofs cover their documented primitives.
 
 For a valid signed foreign caller, the REST RunQuery refusal path also decodes the query and the consistency selector and validates the query structure before choosing the error response. Selector decoding is shared with the ordinary read path. Transaction acquisition, index processing, snapshot access, and clock observation stay in the ordinary read path. The foreign query PICT table checks the request and credential combinations directly, including invalid target IDs, malformed selectors, and signed credentials that expired in their issuer's store.
+
+## Strict inbound SAML provider configuration
+
+The strict management route stores SAML provider settings and returns them in creation order within the selected project or tenant. Supplied IdP certificate text is opaque management data. Assertion verification and generated SP certificates are outside this route.
+
+- The PAL kernel `saml_certificate_text_ok` has an unbounded separation-logic proof for reading the supplied slice and a bound on the length of accepted inputs. HTTP parsing, URL policy and JSON serialization rely on their existing implementations and runtime tests.
+- `verify_auth_saml_config.c` includes the production SAML commit and CoW B-tree bodies. For the first create in an empty tree with bounded B-tree dimensions, the proof checks both stored values on success, the untouched root, version and count on allocation failure, and absence of memory leaks. Populated-tree histories and the HTTP parser are outside this harness.
+- `SamlConfigLifecycle` models CRUD, creation order, failed publication, scope separation and named reset together for two scopes and two provider IDs. TLC checks the transitions and invariants over the bounded model. The deliberately partial create violates `FailedCreateInvisible`.
+- The checked-in `auth-saml-config` PICT table drives project and tenant requests. Focused regression cases verify owner access, exact certificate limits, update masks, ordering after recreation, pagination and the named reset policy.

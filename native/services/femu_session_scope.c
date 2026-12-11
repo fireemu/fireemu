@@ -261,12 +261,12 @@ static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_registry_
 }
 
 /* Whether a session reset keeps the Auth key `key`: the project's configuration (`cfg/...`, `femu_auth_config.c`)
- * and its OIDC and default IdP providers (`femu_auth_providers.c`, `femu_auth_default_idps.c`), as store.rs `clear`
+ * and its provider configurations, as store.rs `clear`
  * keeps the config. The multi-factor configuration goes back to the declared seed when the profile declares one
  * (`restore_mfa_seed`; an absent `cfg/mfa` reads as the seed). Accounts, tokens, codes and tenants go. */
 static bool scope_reset_keeps(const femu_services_t *svc, femu_slice_t key) {
-  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/"};
-  static const char *const kKeys[] = {"oidcseq", "didpseq"};
+  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/", "saml/"};
+  static const char *const kKeys[] = {"oidcseq", "didpseq", "samlseq"};
   if (femu_slice_eq(key, femu_slice_from_cstr("cfg/mfa"))) {
     return femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
   }

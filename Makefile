@@ -41,6 +41,7 @@ IO_SRCS += native/io/femu_firebase_json.c
 SERVICES_SRCS += native/services/femu_profile.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
+SERVICES_SRCS += native/services/femu_auth_saml_config.c
 SERVICES_SRCS += native/services/femu_auth_config.c
 SERVICES_SRCS += native/services/femu_auth_import.c
 SERVICES_SRCS += native/services/femu_auth_tenant.c

@@ -66,7 +66,7 @@ bool femu_auth_config_route(femu_services_t *svc,
                             femu_slice_t *out_body);
 
 /* Shared by the provider configuration collections (`femu_auth_providers.c`, `femu_auth_default_idps.c`). */
-typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT } auth_idp_collection_t;
+typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT, AUTH_IDP_SAML } auth_idp_collection_t;
 /* `{"error":{"code":<c>,"message":<m>,"status":<s>}}` (404 NOT_FOUND, 409 ALREADY_EXISTS, else INVALID_ARGUMENT). */
 bool auth_idp_reply_v2(femu_arena_t *arena,
                        uint16_t code,
@@ -94,6 +94,12 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              const char **out_reason,
                              const char **out_content_type,
                              femu_slice_t *out_body);
+/* The shared provider router has applied the strict profile and owner check. */
+bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
+                             femu_slice_t id, const femu_qparams_t *qp, femu_arena_t *arena, uint16_t *out_status,
+                             const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
+/* URL grammar shared by provider configuration payloads. */
+bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
 bool auth_default_idp_reply_supported(femu_arena_t *arena,
                                       uint16_t *out_status,

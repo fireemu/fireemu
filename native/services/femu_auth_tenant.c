@@ -662,7 +662,7 @@ typedef enum {
   TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
   TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
-  TN_ROUTE_TENANT_IDP     /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] (strict) */
+  TN_ROUTE_TENANT_IDP     /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs,inboundSamlConfigs}[/{id}] (strict) */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -690,11 +690,12 @@ static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tena
     out_rp->segment_count = n - 2U;
     return TN_ROUTE_TENANT_PATH;
   }
-  /* A tenant's provider configurations (OIDC and default IdPs, `admin/` prefixed or not): the path without its
+  /* A tenant's provider configurations (OIDC, SAML and default IdPs, `admin/` prefixed or not): the path without its
    * tenant, run in the tenant's store. */
   size_t v = a < n && tn_is(s[a], "admin") ? a + 1U : a;
   if (n >= v + 6U && tn_is(s[v], "v2") && tn_is(s[v + 1U], "projects") && (n == v + 6U || n == v + 7U) && tn_is(s[v + 3U], "tenants") &&
-      (tn_is(s[v + 5U], "oauthIdpConfigs") || tn_is(s[v + 5U], "defaultSupportedIdpConfigs")) && rp->custom_method.len == 0U) {
+      (tn_is(s[v + 5U], "oauthIdpConfigs") || tn_is(s[v + 5U], "defaultSupportedIdpConfigs") ||
+       tn_is(s[v + 5U], "inboundSamlConfigs")) && rp->custom_method.len == 0U) {
     *out_tenant = s[v + 4U];
     for (size_t i = v + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
     out_rp->segment_count = n - 2U;
