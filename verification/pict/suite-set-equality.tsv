@@ -1,0 +1,10 @@
+Binary	Manifest	Format
+Normal	Normal	Single
+Normal	Unknown	Multiple
+Normal	Missing	Single
+Duplicate	Normal	Multiple
+Missing	Normal	Single
+Missing	Unknown	Single
+Duplicate	Unknown	Single
+Duplicate	Missing	Multiple
+Missing	Missing	Multiple
