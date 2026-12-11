@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -123,6 +124,8 @@ struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
   char runner_script[1024];
+  char **runner_argv;
+  size_t runner_argc;
   char sandbox_dir[256];
   char runner_secret[65];
 
@@ -690,6 +693,30 @@ static bool rt_resolve_node_exe(char *out_path, size_t out_cap) {
   return false;
 }
 
+static bool rt_resolve_custom_runner(const femu_fn_runtime_t *rt, char *path, size_t capacity) {
+  const char *program = rt->runner_argv[0];
+  if (program[0] == '\0') return false;
+  if (strchr(program, '/') != NULL) {
+    int size = snprintf(path, capacity, "%s", program);
+    return size >= 0 && (size_t)size < capacity;
+  }
+
+  const char *entry = getenv("PATH");
+  if (entry == NULL) entry = "/usr/bin:/bin";
+  for (;;) {
+    const char *end = strchr(entry, ':');
+    size_t length = end == NULL ? strlen(entry) : (size_t)(end - entry);
+    int size = length >= capacity ? -1 : length == 0U
+                   ? snprintf(path, capacity, "%s/%s", rt->functions_dir, program)
+                   : snprintf(path, capacity, "%s%s%.*s/%s",
+                              entry[0] == '/' ? "" : rt->functions_dir, entry[0] == '/' ? "" : "/",
+                              (int)length, entry, program);
+    if (size >= 0 && (size_t)size < capacity && access(path, X_OK) == 0) return true;
+    if (end == NULL) return false;
+    entry = end + 1;
+  }
+}
+
 static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap) {
   rt_stop_worker(rt);
   if (!rt_fill_random_secret(rt->runner_secret)) {
@@ -697,11 +724,19 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
 
-  char node_exe[512];
-  if (!rt_resolve_node_exe(node_exe, sizeof(node_exe))) {
-    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "node executable not found in PATH");
+  char executable[PATH_MAX];
+  bool custom = rt->runner_argv != NULL;
+  bool resolved = custom ? rt_resolve_custom_runner(rt, executable, sizeof(executable))
+                         : rt_resolve_node_exe(executable, sizeof(executable));
+  if (!resolved) {
+    if (err_buf && err_cap > 0U) {
+      snprintf(err_buf, err_cap, "%s", custom ? "functions.runner executable not found in PATH"
+                                             : "node executable not found in PATH");
+    }
     return false;
   }
+  char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, NULL};
+  char **argv_exec = custom ? rt->runner_argv : default_argv;
 
   int p_in[2] = {-1, -1};
   int p_out[2] = {-1, -1};
@@ -864,13 +899,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
     (void)chdir(rt->functions_dir);
 
-    char *argv_exec[5];
-    argv_exec[0] = node_exe;
-    argv_exec[1] = rt->runner_script;
-    argv_exec[2] = (char *)"--source";
-    argv_exec[3] = rt->functions_dir;
-    argv_exec[4] = NULL;
-    execve(node_exe, argv_exec, envp);
+    execve(executable, argv_exec, envp);
     _exit(127);
   }
 
@@ -5794,6 +5823,7 @@ static bool rt_locate_runner_script(const char *override_path, char *out_buf, si
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
                                           const char *runner_script_override,
+                                          char *const *runner,
                                           char *err_buf,
                                           size_t err_cap) {
   if (!srv || !functions_dir || functions_dir[0] == '\0') return NULL;
@@ -5822,7 +5852,8 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     rt->proxies[i].fd = -1;
   }
 
-  if (!rt_locate_runner_script(runner_script_override, rt->runner_script, sizeof(rt->runner_script))) {
+  if ((runner == NULL || runner_script_override != NULL) &&
+      !rt_locate_runner_script(runner_script_override, rt->runner_script, sizeof(rt->runner_script))) {
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "femu_runner.mjs not found");
     free(rt);
     return NULL;
@@ -5834,6 +5865,26 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   femu_btree_init(&rt->task_tombstone_index);
   rt->outbox.task_name_retired = rt_task_record_retired_name;
   rt->outbox.task_name_context = rt;
+
+  if (runner != NULL && runner_script_override == NULL) {
+    while (runner[rt->runner_argc] != NULL) rt->runner_argc++;
+    rt->runner_argv = calloc(rt->runner_argc + 5U, sizeof(*rt->runner_argv));
+    if (rt->runner_argv == NULL || rt->runner_argc == 0U) {
+      femu_fn_runtime_destroy(rt);
+      return NULL;
+    }
+    for (size_t i = 0U; i < rt->runner_argc; i++) {
+      rt->runner_argv[i] = strdup(runner[i]);
+      if (rt->runner_argv[i] == NULL) {
+        femu_fn_runtime_destroy(rt);
+        return NULL;
+      }
+    }
+    rt->runner_argv[rt->runner_argc] = "--source";
+    rt->runner_argv[rt->runner_argc + 1U] = rt->functions_dir;
+    rt->runner_argv[rt->runner_argc + 2U] = "--codebase";
+    rt->runner_argv[rt->runner_argc + 3U] = "default";
+  }
 
   if (!femu_fn_dotenv_load_dir(rt->functions_dir, srv->project_id, &rt->user_env, err_buf, err_cap)) {
     femu_fn_runtime_destroy(rt);
@@ -5905,6 +5956,10 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     rt->srv->services.on_auth_stage_event = NULL;
     rt->srv->services.on_trigger_batch_commit = NULL;
     rt->srv->services.on_trigger_batch_abort = NULL;
+  }
+  if (rt->runner_argv != NULL) {
+    for (size_t i = 0U; i < rt->runner_argc; i++) free(rt->runner_argv[i]);
+    free(rt->runner_argv);
   }
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);

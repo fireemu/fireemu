@@ -82,6 +82,7 @@ typedef struct {
   bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
+  char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
   bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
   uint16_t storage_port;     /* Its port (`0` = ephemeral) */

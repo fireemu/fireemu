@@ -252,6 +252,10 @@ static const ci_refusal_t k_ci_refusals[] = {
     {"{\"schemaVersion\":1,\"appCheck\":{\"bogus\":1}}", "unknown config key appCheck.bogus"},
     {"{\"schemaVersion\":1,\"appCheck\":{\"debugTokens\":\"some\"}}", "appCheck.debugTokens must be \"any\" or \"registered\""},
     {"{\"schemaVersion\":1,\"appCheck\":{\"enabled\":\"yes\"}}", "appCheck.enabled must be a boolean"},
+    {"{\"schemaVersion\":1,\"functions\":{\"runner\":\"node\"}}", "functions.runner must be a non-empty array of strings"},
+    {"{\"schemaVersion\":1,\"functions\":{\"runner\":[false]}}", "functions.runner must be a non-empty array of strings"},
+    {"{\"schemaVersion\":1,\"functions\":{\"runner\":[\"node\"],\"isolation\":\"function\"}}",
+     "functions.isolation \"function\" cannot be combined with functions.runner: a custom runner command is started once per codebase"},
     {"{\"schemaVersion\":1,\"auth\":\"x\"}", "auth must be an object"},
     {"{\"schemaVersion\":1,\"auth\":{\"bogus\":1}}", "unknown config key auth.bogus"},
     {"{\"schemaVersion\":1,\"auth\":{\"improvedEmailPrivacy\":\"x\"}}", "auth.improvedEmailPrivacy must be a boolean"},
@@ -281,7 +285,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "\"clockStart\":\"2026-01-02T03:04:05Z\",\"hubPort\":0,\"uiPort\":4000},"
       "\"rules\":{\"source\":\"firestore.rules\"},"
       "\"storage\":{\"rules\":\"/abs/storage.rules\",\"undeclaredBuckets\":\"create\"},"
-      "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":\"x\"},"
+      "\"functions\":{\"source\":\"functions\",\"taskNameReuse\":\"retained\",\"runner\":[\"node\",23,\"runner.mjs\"]},"
       "\"auth\":{\"improvedEmailPrivacy\":false,\"logActionCodes\":true},"
       "\"firestore\":{\"rules\":\"ignored.rules\",\"edition\":\"standard\"},"
       "\"appCheck\":{\"enabled\":true,\"debugTokens\":\"any\",\"apps\":[]}}";
@@ -297,6 +301,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   CHECK(femu_i128_eq(cfg.clock_start, femu_i128_from_sec_nanos(1767323045LL, 0U)));
   CHECK(strcmp(cfg.rules_source, "firestore.rules") == 0 && strcmp(cfg.storage_rules, "/abs/storage.rules") == 0);
   CHECK(strcmp(cfg.functions_source, "functions") == 0);
+  CHECK(cfg.functions_runner != NULL && strcmp(cfg.functions_runner[0], "node") == 0 &&
+        strcmp(cfg.functions_runner[1], "runner.mjs") == 0 && cfg.functions_runner[2] == NULL);
   /* Explicit keys beat productionExact, and are reported as explicit. */
   CHECK(cfg.profile.undeclared_buckets == FEMU_UNDECLARED_BUCKETS_CREATE);
   CHECK(cfg.profile.functions_task_name_reuse == FEMU_TASK_NAME_REUSE_RETAINED);
@@ -312,7 +318,6 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "firebase.json)\n"
       "daemon.hubPort is not implemented by femu_cli and is ignored\n"
       "daemon.uiPort is not implemented by femu_cli and is ignored\n"
-      "functions.runner is not implemented by femu_cli and is ignored\n"
       "auth.logActionCodes is not implemented by femu_cli and is ignored\n";
   if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
   CHECK(strcmp(notes, k_notes) == 0);
