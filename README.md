@@ -104,6 +104,16 @@ The parallel suite runner prints the full combined stdout and stderr of each fai
 
 To measure suite concurrency, build `build/test_main`, `build/test_main_asan`, and `build/femu_cli` once in a dedicated worktree. Save the previous `scripts/run-suites.sh` from Git, then run `python3 scripts/compare-suite-widths.py --reference-runner <saved-script> --output <new-directory>` when other verification jobs are idle. This compares the legacy runner and widths 4, 8, 12, and 80, on the same binaries and exact 80-group manifest, for normal, ASan+UBSan, and platform leak tests. Each phase reports wall and child CPU times and host load, retains full output, and requires the same successful whole-manifest verdict before the measurements can inform a new default.
 
+On an 18-core macOS host without another whole verification running, all 30 runs on the b70fbb1 binaries passed all 80 groups. Two-run mean wall times in seconds were:
+
+| Mode | Legacy | Width 4 | Width 8 | Width 12 | Width 80 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Normal | 20.30 | 43.48 | 27.27 | 23.13 | 20.35 |
+| ASan+UBSan | 47.36 | 72.64 | 51.13 | 48.09 | 47.61 |
+| macOS leaks | 23.94 | 62.15 | 36.36 | 29.56 | 22.86 |
+
+The default remains all groups. Width 12 is an optional cap when other jobs need CPU time. In this measurement it reduced ASan+UBSan child CPU time from 245.51 to 228.67 seconds compared with width 80 and added 0.48 seconds of wall time. Whole verification under contention was outside this comparison.
+
 ### CBMC solver selection
 
 By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.
