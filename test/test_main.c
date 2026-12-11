@@ -20170,6 +20170,12 @@ static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
   femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
   char boundary[1502];
   memset(boundary, 'k', sizeof(boundary));
+  char reserved_limit[1500], reserved_above[1501];
+  memset(reserved_limit, 'r', sizeof(reserved_limit));
+  memcpy(reserved_limit, "__", 2U);
+  memcpy(reserved_limit + sizeof(reserved_limit) - 2U, "__", 2U);
+  memcpy(reserved_above, reserved_limit, sizeof(reserved_limit));
+  reserved_above[sizeof(reserved_above) - 1U] = '_';
   const char *const invalid_entity = "Property m contains an invalid nested entity.";
   const char *const invalid_filter = "value for m is too large to be used in a query";
   const char *const reserved = "field name '__bad__' is reserved.";
@@ -20182,6 +20188,8 @@ static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
     {"a\\u001f", 7U, control, control}, {"ok", 2U, NULL, NULL},
     {boundary, 1498U, NULL, NULL}, {boundary, 1500U, "Property m.", NULL},
     {boundary, 1501U, invalid_entity, invalid_filter},
+    {reserved_limit, sizeof(reserved_limit), "is reserved.", "is reserved."},
+    {reserved_above, sizeof(reserved_above), invalid_entity, invalid_filter},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     char request[2300], value[1800];
