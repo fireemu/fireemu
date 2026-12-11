@@ -102,6 +102,18 @@ exports.minuteMark = onSchedule({schedule: "2 8 * * *", timeZone: "UTC"}, async 
     return [body["status"] for _, body in result]
 
 
+def normalize_causality(causal, ids):
+    events = []
+    seen = set()
+    for event in causal["events"]:
+        raw_id = event["eventId"]
+        assert isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdecimal(), event
+        assert raw_id not in seen, event
+        seen.add(raw_id)
+        events.append({**event, "eventId": ids.setdefault(raw_id, len(ids) + 1)})
+    return {**causal, "events": events}
+
+
 def main():
     native, reference, modules = (Path(arg).resolve() for arg in sys.argv[1:])
     failed = []
@@ -114,11 +126,15 @@ def main():
             assert [status["tasksInFlight"] for status in rust] == [0, 2, 2, 1, 0, 0, 0, 0]
             assert [status["tasks"]["failedTotal"] for status in rust] == [0, 0, 0, 0, 1, 1, 1, 0]
             assert [status["succeeded"] for status in rust] == [0, 0, 0, 0, 0, 0, 1, 1]
+            rust_ids, native_ids = {}, {}
             for phase, expected, actual in zip(PHASES, rust, c):
+                expected = {**expected, "causality": normalize_causality(expected["causality"], rust_ids)}
+                actual = {**actual, "causality": normalize_causality(actual["causality"], native_ids)}
+                if "authEventsPending" not in actual:
+                    expected.pop("authEventsPending")
                 differences = response_differences(expected, actual)
                 print(json.dumps({"profile": profile, "phase": phase, "rust": expected, "c": actual,
                                   "differences": differences}), flush=True)
-                expected = {key: value for key, value in expected.items() if key not in {"authEventsPending", "causality"}}
                 if actual != expected:
                     failed.append((profile, phase))
     assert not failed, failed

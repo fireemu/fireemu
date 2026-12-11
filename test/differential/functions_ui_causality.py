@@ -6,21 +6,18 @@ from pathlib import Path
 import sys
 import tempfile
 
-from functions_ui_status import PHASES, sample
+from functions_ui_status import PHASES, normalize_causality, sample
 
 
 def inspect(binary, reference, root, profile, modules, *, restore):
     observed = {}
+    ids = {}
     for phase, status in zip(PHASES, sample(binary, reference, root, profile, modules, restore=restore)):
         causal = status.get("causality")
         assert causal is not None, (binary, phase, status)
         assert causal["retention"] == 512 and causal["evicted"] == 0 and not causal["truncated"]
         assert causal["retained"] == len(causal["events"])
-        for entry in causal["events"]:
-            # The diagnostics use each runtime's own monotonically assigned event IDs.
-            assert entry["eventId"].isdigit()
-            del entry["eventId"]
-        observed[phase] = causal
+        observed[phase] = normalize_causality(causal, ids)
     assert not observed["empty"]["events"]
     running = observed["event-running"]["events"]
     assert len(running) == 1 and not running[0]["terminal"]
@@ -28,6 +25,7 @@ def inspect(binary, reference, root, profile, modules, *, restore):
     complete = observed["event-completed"]
     assert len(complete["events"]) == 1
     entry = complete["events"][0]
+    assert entry["eventId"] == running[0]["eventId"]
     assert entry["terminal"] and entry["source"] == "scheduler" and entry["function"] == "minuteMark"
     assert [p["phase"] for p in entry["phases"]] == ["registered", "running", "completed"]
     assert not observed["reset"]["events"] and observed["reset"]["resetGaps"] == 1
