@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Depth: document, map, array
+Order: valid, reserved-integer, bytes-integer, integer-bytes, valid-bytes-integer, incomplete-padding, bytes-kind

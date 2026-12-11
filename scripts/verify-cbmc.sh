@@ -298,6 +298,7 @@ harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_f
 
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_ascii_key 0 "-DFEMU_SCALAR_SCANS" "--unwind 10 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_key_policy 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
+harness verification/cbmc/verify_fs_create_bytes.c proof_fs_create_bytes 0 "" "--unwind 67 --unsigned-overflow-check"
 harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"

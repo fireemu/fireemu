@@ -20212,6 +20212,52 @@ static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
   femu_btree_destroy(&tree);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_create_document_diagnostic_oom(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_arena_t normal;
+  CHECK(femu_arena_init(&normal, 16384U));
+  femu_slice_t reply;
+  CHECK(fsc_req(&svc, &normal, now, "POST", FSC_DOCS "/create", "documentId=sample", "owner",
+                "{\"fields\":{\"__name__\":{\"integerValue\":\"1\"},\"z\":{\"integerValue\":\"wrong\"}}}", &reply) == 400U);
+  CHECK(fsc_has(reply, "document.fields[1].value.integer_value"));
+  CHECK(fsc_req(&svc, &normal, now, "POST", FSC_DOCS "/create", "documentId=sample", "owner",
+                "{\"fields\":{\"b\":{\"bytesValue\":\"%%\"},\"z\":{\"integerValue\":\"wrong\"}}}", &reply) == 400U);
+  CHECK(fsc_has(reply, "document.fields[0].value.bytes_value"));
+  CHECK(!fsc_has(reply, "TYPE_INT64"));
+  CHECK(fsc_req(&svc, &normal, now, "GET", FSC_DOCS "/create/sample", "", "owner", NULL, &reply) == 404U);
+  femu_arena_destroy(&normal);
+  char request[1800], rejected[1601];
+  memset(rejected, 'x', sizeof(rejected) - 1U);
+  rejected[sizeof(rejected) - 1U] = '\0';
+  CHECK(snprintf(request, sizeof(request),
+                 "{\"fields\":{\"a\":{\"mapValue\":{\"fields\":{\"x\":{\"integerValue\":\"%s\"},"
+                 "\"y\":{\"booleanValue\":0}}}}}}", rejected) > 0);
+  bool saw_oom = false, saw_message = false;
+  for (size_t budget = 4096U; budget <= 16384U; budget += 64U) {
+    femu_arena_t arena;
+    CHECK(femu_arena_init_bounded(&arena, 4096U, budget));
+    femu_slice_t body;
+    uint16_t status = fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/create", "documentId=sample", "owner", request, &body);
+    if (status == 500U) {
+      CHECK(fsc_has(body, "\"status\":\"INTERNAL\""));
+      saw_oom = true;
+    } else {
+      CHECK(status == 400U);
+      CHECK(fsc_has(body, "document.fields[0].value.map_value.fields[0].value.integer_value"));
+      saw_message = true;
+    }
+    CHECK(!fsc_has(body, "booleanValue must be a boolean"));
+    femu_arena_destroy(&arena);
+  }
+  CHECK(saw_oom && saw_message);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -28218,6 +28264,7 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   X(test_fs_enterprise_pipeline_batch) \
   X(test_fs_enterprise_pipeline_batch_geopoint) \
   X(test_fs_map_key_admission) \
+  X(test_fs_create_document_diagnostic_oom) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
