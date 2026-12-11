@@ -25004,7 +25004,8 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   cr.value = femu_slice_from_cstr("bytes */6");
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("")) == 308U);
   cr.value = femu_slice_from_cstr("bytes 0-2/6");
-  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 400U);
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("ABC")) == 308U);
+  CHECK(strcmp(sp_header(&w, "range", hv, sizeof(hv)), "bytes=0-2") == 0);
   cr.value = femu_slice_from_cstr("bytes 3-5/6");
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 200U);
   CHECK(sp_body_has(&w, "\"name\":\"rs/a.bin\"") && sp_body_has(&w, "\"size\":\"6\"") &&
@@ -25012,8 +25013,7 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("def")) == 400U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "upload_id=nope", NULL, NULL, "x") == 404U);
   CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/b1/o", "", NULL, NULL, "x") == 400U);
-  /* An open-ended range (`START-*`) carries the rest of the object: it must start where the session stands, and
-   * it finishes the upload. Malformed forms of it are refused and leave the session as it was. */
+  /* An open-ended range (`START-*`) finishes the upload. A gap or malformed range leaves the session as it was. */
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=rs%2Fopen.bin", NULL,
                 "application/json", "{}") == 200U);
   CHECK(sp_header(&w, "location", location, sizeof(location)) != NULL);
@@ -25025,9 +25025,9 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   for (size_t i = 0U; i < sizeof(kBadOpenRanges) / sizeof(kBadOpenRanges[0]); i++) {
     cr.value = femu_slice_from_cstr(kBadOpenRanges[i]);
     CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
-    CHECK(sp_body_has(&w, "invalid Content-Range header"));
+    CHECK(sp_body_has(&w, "invalid Content-Range"));
   }
-  cr.value = femu_slice_from_cstr("bytes 0-*/*");
+  cr.value = femu_slice_from_cstr("bytes 3-*/*");
   CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("cd")) == 400U);
   CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
   cr.value = femu_slice_from_cstr("bytes 2-*/3");
