@@ -61,6 +61,7 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "How long the id of a deleted database stays unavailable to databases.create. Production's is 300 seconds; a comparison run may shorten it, because how long a transitional state lasts is not compared (FS-CONFIG-LIFECYCLE scope decision C10)."},
     {"firestore.missingIndexes",
      "What the strict profile does with a query whose composite index is not defined. refuse (the default under the strict profile, as in production): production's FAILED_PRECONDITION with its console link to the index. report (an explicit opt-out for a project that wants the query to run): run the query as if the index existed, but only where production would refuse it (a query production serves by merging indexes is not reported), and print once per database and index production's refusal text, with the console link, and the firestore.indexes.json entry (an index an Admin create is still building, or one that was deleted, also runs, and is reported in production's wording for that state); the query's answer carries the FS_MISSING_INDEX_REPORTED warning. productionExact does not move this key. The emulator profile always runs the query, as the official emulator checks no composite index, and refuse requires the strict profile."},
+    {"functions.runner", "Runner command; default: node tools/runner-node/index.mjs"},
     {"functions.source", "Functions codebase directory loaded by the runner (discovery)."},
     {"functions.taskNameReuse",
      "How long a Cloud Tasks queue refuses a new task whose name belongs to a task that finished, was dropped or was deleted. The strict profile's development default is immediate (the name is free at once, so a test can enqueue the same id again); the emulator profile's default is retained. productionExact selects production, which requires the strict profile: the name is refused for up to 3600 seconds with 'existed too recently' (documented as about one hour; the refusal inside the window is recorded, the expiry was not observed). Both retained and production use completed-name history bounded across queues to 65536 names and 8 MiB of queue and task name text; oldest names are evicted when either limit is exceeded. An explicit value wins over productionExact."},
@@ -279,6 +280,22 @@ static void show_priority_default(show_document_t view, const femu_profile_t *pr
                      femu_profile_development_default_value(profile, default_key, scratch));
 }
 
+static void show_functions_runner(show_document_t view, char *const *runner) {
+  if (runner == NULL) {
+    show_priority_text(view, "functions.runner", NULL, NULL);
+    return;
+  }
+  femu_sbuf_t *out = view.out;
+  (void)femu_sbuf_put_byte(out, ',');
+  show_row(out, view.path, "functions.runner", show_description("functions.runner"), "explicit");
+  (void)femu_sbuf_puts(out, "[");
+  for (size_t i = 0U; runner[i] != NULL; i++) {
+    if (i != 0U) (void)femu_sbuf_put_byte(out, ',');
+    show_string(out, runner[i]);
+  }
+  (void)femu_sbuf_puts(out, "]}");
+}
+
 static void show_priority(show_document_t view, const femu_config_t *cfg) {
   const femu_profile_t *p = &cfg->profile;
   const femu_json_val_t *schema = show_member(view.document, "$schema");
@@ -341,6 +358,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
     show_priority_text(view, "storage.maxStoredBytes", NULL, NULL);
   }
   show_priority_default(view, p, "storage.undeclaredBuckets", FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS);
+  show_functions_runner(view, cfg->functions_runner);
   show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
   show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
   show_priority_number(view, "functions.maxGlobalConcurrency", NULL,
