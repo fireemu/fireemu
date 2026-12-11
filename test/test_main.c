@@ -12256,7 +12256,20 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
           "\"maxRetryMs\":null,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":500}";
     CHECK(strncmp(config, expected_config, strlen(expected_config)) == 0);
   }
-  CHECK(strstr((const char *)resp, "\"name\":\"invalidTask") == NULL);
+  const char *ignored = strstr((const char *)resp, "\"ignored\":[");
+  CHECK(ignored != NULL);
+  const char *invalid = strstr((const char *)resp, "\"name\":\"invalidTask");
+  CHECK(invalid != NULL && invalid > ignored);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskArray\",\"region\":\"us-central1\","
+                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
+                       "\"reason\":\"the export could not be described: taskQueueTrigger.retryConfig must be an object") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskPromise\"") != NULL);
+  CHECK(strstr(ignored, "taskQueueTrigger.rateLimits expression returned an asynchronous value") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskExpression\"") != NULL);
+  CHECK(strstr(ignored, "taskQueueTrigger.retryConfig.maxAttempts expression returned an asynchronous value") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskPlatform\",\"region\":\"us-central1\","
+                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
+                       "\"reason\":\"endpoint platform is not recognised\"") != NULL);
   for (unsigned i = 0U; i < task_count; i++) {
     n = snprintf(req, sizeof(req),
                  "POST /demo-m7/us-central1/task%u HTTP/1.1\r\nHost: localhost\r\n"

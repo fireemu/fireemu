@@ -647,9 +647,8 @@ function isTaskReset(value) {
 
 function taskNumbers(input, fields, label) {
   if (input == null || isTaskReset(input)) return {};
-  if (observeAsyncTaskOption(input) || typeof input !== "object" || Array.isArray(input)) {
-    throw new Error(`${label} must be a synchronous object`);
-  }
+  if (observeAsyncTaskOption(input)) throw new Error(`${label} expression returned an asynchronous value`);
+  if (typeof input !== "object" || Array.isArray(input)) throw new Error(`${label} must be an object`);
   const numbers = Object.create(null);
   for (const [key, value] of Object.entries(input)) {
     if (!fields.includes(key)) {
@@ -662,7 +661,8 @@ function taskNumbers(input, fields, label) {
       continue;
     }
     const resolved = resolveVal(value);
-    if (observeAsyncTaskOption(resolved) || typeof resolved !== "number" || !Number.isFinite(resolved)) {
+    if (observeAsyncTaskOption(resolved)) throw new Error(`${label}.${key} expression returned an asynchronous value`);
+    if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
       throw new Error(`${label}.${key} did not resolve to a finite number`);
     }
     numbers[key] = resolved;
@@ -672,7 +672,7 @@ function taskNumbers(input, fields, label) {
 
 function describeTaskQueue(base, queue) {
   if (observeAsyncTaskOption(queue) || typeof queue !== "object" || Array.isArray(queue)) {
-    throw new Error("taskQueueTrigger must be a synchronous object");
+    throw new Error("taskQueueTrigger must be an object");
   }
   const retryConfig = taskNumbers(queue.retryConfig,
     ["maxAttempts", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
@@ -2162,9 +2162,19 @@ async function main() {
     try {
       desc = describeFunction(name, item.entryPoint, item.fn);
     } catch (err) {
-      const reason = observeAsyncTaskOption(err) ? "asynchronous endpoint metadata failure" : formatDiagnostic(err);
+      let message = "Function invocation failed";
+      if (observeAsyncTaskOption(err)) {
+        message = "asynchronous endpoint metadata failure";
+      } else {
+        try {
+          const value = typeof err === "string" ? err : err?.message;
+          if (typeof value === "string") message = value;
+        } catch {
+          // Keep a fixed message if the value has a throwing getter.
+        }
+      }
       ignored.push({ name, triggerType: "unknown", scope: "unsupported",
-        reason: `the export could not be described: ${reason.split("\n")[0]}` });
+        reason: `the export could not be described: ${boundUtf8(message, 4096)}` });
       continue;
     }
     if (desc.omitted) continue;

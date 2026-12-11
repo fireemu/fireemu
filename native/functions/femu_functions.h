@@ -327,6 +327,7 @@ typedef struct {
   uint32_t count;
   uint32_t cap;
   femu_fn_def_t *defs;
+  char *ignored_json; /* Owned worker diagnostics, published with this registry. */
 } femu_fn_registry_t;
 
 void femu_fn_registry_init(femu_fn_registry_t *reg);

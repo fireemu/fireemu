@@ -252,6 +252,53 @@ static void fn_db_put_json_str(fn_dynbuf_t *b, const char *s, size_t n) {
   fn_db_append(b, "\"", 1U);
 }
 
+/* The runner's ignored exports are status metadata, separate from the raw runner logs. */
+static bool rt_load_ignored_exports(femu_fn_registry_t *registry, const femu_json_val_t *manifest,
+                                    char *error, size_t error_cap) {
+  const femu_json_val_t *ignored = femu_json_object_get(manifest, femu_slice_from_cstr("ignored"));
+  if (ignored == NULL || ignored->kind != FEMU_JSON_ARRAY || ignored->u.array_val.count == 0U) return true;
+
+  static const struct {
+    const char *key;
+    const char *fallback;
+  } fields[] = {{"name", NULL}, {"region", "us-central1"}, {"triggerType", "unknown"},
+                {"scope", NULL}, {"reason", NULL}};
+  fn_dynbuf_t json;
+  fn_db_init(&json, 256U);
+  fn_db_puts(&json, "[");
+  for (size_t i = 0U; i < ignored->u.array_val.count; i++) {
+    const femu_json_val_t *entry = &ignored->u.array_val.items[i];
+    fn_db_puts(&json, i == 0U ? "{" : ",{");
+    for (size_t k = 0U; k < sizeof(fields) / sizeof(fields[0]); k++) {
+      femu_slice_t key = femu_slice_from_cstr(fields[k].key);
+      const femu_json_val_t *field = femu_json_object_get(entry, key);
+      femu_slice_t value;
+      if (field != NULL && field->kind == FEMU_JSON_STRING) {
+        value = field->u.str_val;
+      } else if (fields[k].fallback != NULL) {
+        value = femu_slice_from_cstr(fields[k].fallback);
+      } else {
+        snprintf(error, error_cap, "ignored function entry lacks %s", fields[k].key);
+        fn_db_free(&json);
+        return false;
+      }
+      if (k != 0U) fn_db_puts(&json, ",");
+      fn_db_put_json_str(&json, (const char *)key.ptr, key.len);
+      fn_db_puts(&json, ":");
+      fn_db_put_json_str(&json, (const char *)value.ptr, value.len);
+    }
+    fn_db_puts(&json, "}");
+  }
+  fn_db_puts(&json, "]");
+  if (json.oom) {
+    snprintf(error, error_cap, "out of memory retaining ignored functions");
+    fn_db_free(&json);
+    return false;
+  }
+  registry->ignored_json = json.buf;
+  return true;
+}
+
 static void fn_db_printf(fn_dynbuf_t *b, const char *fmt, ...) {
   char tmp[1024];
   va_list ap;
@@ -899,6 +946,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
                                                 (int64_t)rt_now_virtual_ms(rt),
                                                 merr,
                                                 sizeof(merr)) &&
+            rt_load_ignored_exports(&next_reg, jman, merr, sizeof(merr)) &&
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr))) {
           if (rt->ever_discovered) {
             for (uint32_t ni = 0U; ni < next_reg.count; ni++) {
@@ -3847,7 +3895,9 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       }
       fn_db_puts(&jb, "}");
     }
-    fn_db_puts(&jb, "]}");
+    fn_db_puts(&jb, "],\"ignored\":");
+    fn_db_puts(&jb, rt->registry.ignored_json != NULL ? rt->registry.ignored_json : "[]");
+    fn_db_puts(&jb, "}");
     femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", jb.buf, ka);
     fn_db_free(&jb);
     return true;

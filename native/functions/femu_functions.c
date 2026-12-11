@@ -2134,6 +2134,7 @@ void femu_fn_registry_init(femu_fn_registry_t *reg) {
 void femu_fn_registry_destroy(femu_fn_registry_t *reg) {
   if (!reg) return;
   free(reg->defs);
+  free(reg->ignored_json);
   memset(reg, 0, sizeof(*reg));
 }
 
