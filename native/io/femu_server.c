@@ -800,6 +800,11 @@ static bool init_appcheck(femu_server_t *srv, const char *config_json) {
     fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
     return false;
   }
+  /* The reference prepares the key before publishing a daemon with explicitly enabled App Check. */
+  if (femu_appcheck_is_served(srv->services.appcheck) && femu_appcheck_key_id(srv->services.appcheck) == NULL) {
+    fprintf(stderr, "femu_server_init: cannot prepare the App Check signing key\n");
+    return false;
+  }
   /* Reference `main.rs` `child_environment` 3360-3371: the endpoint carries the capability only while Storage App
    * Check is `enforced` and server-side requests are admitted by capability. */
   srv->storage_capability_published =
