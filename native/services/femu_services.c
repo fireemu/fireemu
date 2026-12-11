@@ -2449,6 +2449,7 @@ static bool build_request_query_value(femu_slice_t database_id,
  * or in the request's arena. */
 /* Production's text for a transaction that is over (reference `store.rs` `TRANSACTION_NO_LONGER_VALID`). */
 static const char kFsTxGone[] = "The referenced transaction has expired or is no longer valid.";
+static const char kFsCountNegative[] = "The `up_to` value in a COUNT aggregation must be greater than or equal to zero.";
 
 static femu_svc_err_t fs_record_error(femu_services_t *svc, femu_svc_err_t err, const char *detail) {
   svc->fs_err_detail = detail;
@@ -4914,6 +4915,19 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
       }
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
+    if (strict) {
+      const femu_query_cursor_t *const cursors[] = {&query->start_at, &query->end_at};
+      for (size_t c = 0U; c < sizeof(cursors) / sizeof(cursors[0]); c++) {
+        const femu_query_cursor_t *cursor = cursors[c];
+        if (!cursor->present) continue;
+        for (size_t i = 0U; i < cursor->value_count; i++) {
+          if (femu_slice_eq(eff_orders[i].field_path, femu_slice_from_cstr("__name__")) &&
+              cursor->values[i].kind != FEMU_VAL_REFERENCE) {
+            return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cursor __key__ value is not a document reference.");
+          }
+        }
+      }
+    }
   }
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
@@ -7091,7 +7105,7 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
           else if (jvv != NULL && jvv->kind == FEMU_JSON_STRING &&
                    !parse_i64_decimal_slice(jvv->u.str_val, &uv)) return false;
         }
-        if (uv < 0LL) return false;
+        if (uv < 0LL) return fs_decode_refuse(kFsCountNegative);
         out_aggs[i].has_up_to = true;
         out_aggs[i].up_to = uv;
       }
@@ -14934,10 +14948,10 @@ static bool pb_parse_structured_agg_query_msg(femu_slice_t pb,
               uint32_t upf = 0U, upl = 0U;
               int64_t uv = 0LL;
               if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, cp, cpl, &upf, &upl) != 0U ||
-                  !pb_parse_int64_wrapper(femu_slice_from_bytes(owned.ptr + upf, (size_t)(upl - upf)), &uv) ||
-                  uv < 0LL) {
+                  !pb_parse_int64_wrapper(femu_slice_from_bytes(owned.ptr + upf, (size_t)(upl - upf)), &uv)) {
                 return false;
               }
+              if (uv < 0LL) return fs_decode_refuse(kFsCountNegative);
               ag->has_up_to = true;
               ag->up_to = uv;
               cp = upl;
