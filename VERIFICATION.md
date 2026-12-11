@@ -199,7 +199,7 @@ The deleted-tenant route authenticates a signed OIDC refresh capability for the 
 - `OidcRefreshAttributes` checks bounded same-second independent handles, scope-local restore, account state, capacity and staged issuance. Its alias and partial-publication variants violate their respective invariants. The focused Auth suites cover public sign-in, refresh and cookie along with disable/re-enable, password and cutoff changes, scoped restore, UID reuse and capacity refusal.
 - The strict ID-token decoder's existing depth limit also bounds cookie issuance from a token with projected attributes. The reference and C both refuse cookies from the same valid boundary cases where wrapping adds two JSON levels. At the next external assertion boundary Rust can sign in while dropping the deeply nested attribute; C refuses that external assertion at its existing limit.
 
-The `OidcMfaAttributes` TLA+ model checks that, for two abstract pending handles, a completed sign-in carries the attributes originally associated with that handle and that expiry cannot produce an issued value. The model abstracts the concrete account store, hooks, namespaces, allocation failures, and token serialization; those behaviors are not established by this model.
+The `OidcMfaAttributes` TLA+ model checks per-handle attribute provenance across two scopes, expiry, reset, scoped snapshot/restore and atomic refusal. It abstracts the concrete account store, hook execution, allocator, and token serialization; those implementations are not established by the model.
 
 ### UI App Check registration summary
 

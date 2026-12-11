@@ -5789,17 +5789,27 @@ static bool auth_find_pending(const auth_user_rec_t *u, femu_slice_t key, femu_i
 }
 
 /* Attributes are tied to the verified pending credential, not the account. */
-static const femu_json_val_t *auth_pending_attributes(const auth_user_rec_t *u, femu_slice_t key) {
-  const femu_json_val_t *result = NULL;
+static bool auth_pending_attributes(const auth_user_rec_t *u, femu_slice_t key, femu_arena_t *arena,
+                                    const femu_json_val_t **out) {
+  const femu_json_val_t *encoded = NULL;
+  *out = NULL;
   for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
     const femu_json_val_t *p = &u->mfa_pending->u.array_val.items[i];
     femu_slice_t k = auth_json_str_member(p, "key");
     if (k.ptr != NULL && femu_ct_slice_eq(k, key)) {
-      const femu_json_val_t *attributes = femu_json_object_get(p, femu_slice_from_cstr("attributes"));
-      result = attributes != NULL && attributes->kind == FEMU_JSON_OBJECT ? attributes : NULL;
+      encoded = femu_json_object_get(p, femu_slice_from_cstr("attributes64"));
+      const femu_json_val_t *legacy = femu_json_object_get(p, femu_slice_from_cstr("attributes"));
+      *out = legacy != NULL && legacy->kind == FEMU_JSON_OBJECT ? legacy : NULL;
     }
   }
-  return result;
+  if (encoded == NULL) return true;
+  if (encoded->kind != FEMU_JSON_STRING) return false;
+  femu_slice_t text;
+  if (femu_base64url_decode(encoded->u.str_val, arena, &text) != FEMU_CRYPTO_OK) return false;
+  femu_json_val_t *attributes = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(*attributes));
+  if (attributes == NULL || femu_json_parse(text, arena, attributes) != FEMU_JSON_OK || attributes->kind != FEMU_JSON_OBJECT) return false;
+  *out = attributes;
+  return true;
 }
 
 /* The account's live pending second-factor sessions (`MfaState::pending_count`): its unfinished sign-ins and its
@@ -5862,13 +5872,14 @@ static bool auth_pending_rebuild(auth_user_rec_t *u,
     (void)femu_sbuf_put(&b, at_buf, (size_t)an);
     (void)femu_sbuf_put_json_str(&b, add_provider);
     if (attributes != NULL) {
-      femu_slice_t text;
-      if (femu_json_write(attributes, arena, &text) != FEMU_JSON_OK) {
+      femu_slice_t text, encoded;
+      if (femu_json_write(attributes, arena, &text) != FEMU_JSON_OK ||
+          femu_base64url_encode(text, arena, &encoded) != FEMU_CRYPTO_OK) {
         femu_sbuf_free(&b);
         return false;
       }
-      (void)femu_sbuf_puts(&b, ",\"attributes\":");
-      (void)femu_sbuf_put(&b, text.ptr, text.len);
+      (void)femu_sbuf_puts(&b, ",\"attributes64\":");
+      (void)femu_sbuf_put_json_str(&b, encoded);
     }
     (void)femu_sbuf_put_byte(&b, '}');
   }
@@ -6944,7 +6955,8 @@ static bool auth_mfa_sign_in_finalize_phone(femu_services_t *svc,
     }
     auth_apply_blocking_delta(&u, &delta);
     if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
-    const femu_json_val_t *attributes = auth_pending_attributes(&u, key);
+    const femu_json_val_t *attributes;
+    if (!auth_pending_attributes(&u, key, arena, &attributes)) return auth_reply_oom(arena, AUTH_OUT);
     if (!auth_pending_rebuild(&u, key, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), NULL, now, arena)) {
       return auth_reply_oom(arena, AUTH_OUT);
     }
@@ -7021,7 +7033,8 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
     }
     auth_apply_blocking_delta(&u, &delta);
     if (u.disabled) return auth_reply_invalid(arena, "USER_DISABLED", AUTH_OUT);
-    const femu_json_val_t *attributes = auth_pending_attributes(&u, key);
+    const femu_json_val_t *attributes;
+    if (!auth_pending_attributes(&u, key, arena, &attributes)) return auth_reply_oom(arena, AUTH_OUT);
     if (!auth_pending_rebuild(&u, key, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), NULL, now, arena) ||
         !auth_factors_with_last_step(&u, enrollment_id, step, arena)) {
       return auth_reply_oom(arena, AUTH_OUT);
