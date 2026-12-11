@@ -447,6 +447,10 @@ typedef struct {
   uint64_t log_bytes;
   femu_fn_log_entry_t *logs;
 
+  /* Optional consumer for terminal Tasks names, independent of retained Functions history. */
+  void (*task_name_retired)(void *context, const femu_fn_event_record_t *record);
+  void *task_name_context;
+
   /* Sliding-window background trigger rate loop detector (`>= 100` in `5000 ms`) */
   uint64_t recent_enqueue_ms[FEMU_FN_LOOP_WARN_THRESHOLD];
   uint32_t recent_head;

@@ -13215,9 +13215,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(fclose(rows) == 0 && name_rows >= 4U);
 
   /* The strict HTTP cap is higher than the strict quota for the Base64 task itself. */
-  static const size_t body_sizes[] = {110000U, 1048600U};
-  for (size_t p = 0U; p < sizeof(body_sizes) / sizeof(body_sizes[0]); p++) {
-    size_t bytes = body_sizes[p];
+  const size_t bytes = 1048573U;
+  for (size_t p = 0U; p < 2U; p++) {
     femu_arena_t body_arena;
     CHECK(femu_arena_init(&body_arena, 4096U));
     uint8_t *raw = femu_arena_alloc_aligned(&body_arena, bytes + 2U, 1U);
@@ -13237,8 +13236,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     char *large_request = femu_arena_alloc_aligned(&body_arena, capacity, 1U);
     CHECK(large_body != NULL && large_request != NULL);
     int size = snprintf(large_body, capacity,
-                        "{\"task\":{\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"%.*s\"}}}",
-                        future, (int)encoded.len, (const char *)encoded.ptr);
+                        "{\"task\":{\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"%.*s\",\"headers\":{\"x\":\"%s\"}}}}",
+                        future, (int)encoded.len, (const char *)encoded.ptr, p == 0U ? "" : "y");
     CHECK(size > 0 && (size_t)size < capacity);
     int length = snprintf(large_request, capacity,
                           "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
