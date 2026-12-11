@@ -5218,6 +5218,7 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
                                  femu_arena_t *arena,
                                  femu_fs_doc_t **out_docs,
                                  size_t *out_count) {
+  if (out_docs == NULL) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   return femu_fs_run_query_ex(
       svc, project_id, database_id, query, NULL, true, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
