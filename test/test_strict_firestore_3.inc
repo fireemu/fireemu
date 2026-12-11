@@ -14,6 +14,7 @@
   X(test_strict_firestore_3_explain_query) \
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_zero_count_pict) \
+  X(test_strict_firestore_3_name_cursor_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
   X(test_strict_firestore_3_grpc_admin_codec) \
@@ -728,6 +729,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
                                     group, read, admission, (unsigned)status, (unsigned)expected, (int)rb.len,
                                     (const char *)rb.ptr);
     CHECK(status == expected);
+    if (groups[g].fields == NULL) {
+      CHECK(fsc_has(rb, "The `up_to` value in a COUNT aggregation must be greater than or equal to zero."));
+    }
     if (status == 200U) {
       CHECK(fsc_has(rb, "\"explainMetrics\"") == (mode == EXPLAIN_PLAN || mode == EXPLAIN_ANALYZE));
       CHECK(fsc_has(rb, "\"transaction\"") == (mode == NEW_TX));
@@ -751,6 +755,49 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
   }
   CHECK(ferror(table) == 0 && fclose(table) == 0);
   CHECK(cases == 31U);
+}
+
+/* Only a strict cursor ordered by the document name requires a reference at that position. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_name_cursor_pict(void) {
+  FILE *table = fopen("verification/pict/firestore-name-cursor.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[16], boundary[16], operand[16], sort[16];
+    CHECK(sscanf(row, "%15s %15s %15s %15s", profile, boundary, operand, sort) == 4);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool start = strcmp(boundary, "Start") == 0;
+    bool string = strcmp(operand, "String") == 0;
+    bool name = strcmp(sort, "Name") == 0;
+    CHECK(strict || strcmp(profile, "Emulator") == 0);
+    CHECK(start || strcmp(boundary, "End") == 0);
+    CHECK(string || strcmp(operand, "Reference") == 0);
+    CHECK(name || strcmp(sort, "Field") == 0);
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf3_put(&c, "items/first", "{\"label\":{\"stringValue\":\"other\"}}");
+    char query[512], agg[640];
+    snprintf(query, sizeof(query),
+             "{\"from\":[{\"collectionId\":\"items\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"%s\"},"
+             "\"direction\":\"ASCENDING\"}],\"%s\":{\"values\":[{\"%s\":\"%s\"}]}}",
+             name ? "__name__" : "label", start ? "startAt" : "endAt",
+             string ? "stringValue" : "referenceValue", string ? "outside/doc" : FSC_NAME "/outside/doc");
+    snprintf(agg, sizeof(agg), "{\"structuredAggregationQuery\":{\"structuredQuery\":%s,\"aggregations\":["
+                               "{\"count\":{\"upTo\":0}}]}}", query);
+    bool invalid = strict && name && string;
+    uint16_t expected = invalid ? 400U : 200U;
+    femu_slice_t rb;
+    CHECK(sf3_run_query(&c, query, &rb) == expected);
+    if (invalid) CHECK(fsc_has(rb, "Cursor __key__ value is not a document reference."));
+    CHECK(sf3_post(&c, "runAggregationQuery", agg, &rb) == expected);
+    if (invalid) CHECK(fsc_has(rb, "Cursor __key__ value is not a document reference."));
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0);
+  CHECK(cases == 9U);
 }
 
 /* `explainOptions` goes through production's transcoder: an unknown member, or an `analyze` that is not a boolean, is
@@ -936,6 +983,19 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     CHECK(sf3_frames(out) == 1U && out.len == 5U + sizeof(result) + en);
     CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
     CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
+
+    /* Explain analyzes the same zero result at the regular read time. */
+    const uint64_t now_secs = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1U;
+    c.now = femu_i128_from_sec_nanos((int64_t)now_secs, 0U);
+    static const uint8_t analyze[] = {0x08U, 0x01U};
+    n = fsc_pb_bytes(req, n, 8U, analyze, sizeof(analyze));
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
+    tn = m5_pb_varint_field(timestamp, 1U, now_secs);
+    en = fsc_pb_bytes(expected, 0U, 3U, timestamp, tn);
+    CHECK(sf3_frames(out) == 1U && out.len > 5U + sizeof(result) + en);
+    CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
+    CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
+    CHECK(sf3_find(out, "index_entries_billable") != SIZE_MAX);
   }
   sf_close(&c);
   /* The emulator profile keeps serving the composite query (no gate without explain). */
