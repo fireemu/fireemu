@@ -304,6 +304,7 @@ schedule_tlc_violation FsWebChannelResume reorder WireOrder
 schedule_tlc_violation FsWebChannelResume staleTicket SameResume
 schedule_tlc_violation FsWebChannelResume blocked NoPausedDispatch
 schedule_tlc_violation FsWebChannelResume budget BoundedBatch
+schedule_tlc FsBatchGetClock "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelBody "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelBody end_at_head SessionEffects
 schedule_tlc_violation FsWebChannelBody declared_cap RejectedAfterRead
