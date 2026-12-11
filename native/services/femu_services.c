@@ -2450,12 +2450,14 @@ static bool build_request_query_value(femu_slice_t database_id,
 /* Production's text for a transaction that is over (reference `store.rs` `TRANSACTION_NO_LONGER_VALID`). */
 static const char kFsTxGone[] = "The referenced transaction has expired or is no longer valid.";
 
-static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const char *detail) {
-  if (svc->profile.kind == FEMU_PROFILE_STRICT) {
-    svc->fs_err_detail = detail;
-    svc->fs_err_detail_code = err;
-  }
+static femu_svc_err_t fs_record_error(femu_services_t *svc, femu_svc_err_t err, const char *detail) {
+  svc->fs_err_detail = detail;
+  svc->fs_err_detail_code = err;
   return err;
+}
+
+static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const char *detail) {
+  return svc->profile.kind == FEMU_PROFILE_STRICT ? fs_record_error(svc, err, detail) : err;
 }
 
 /* `snprintf` into the arena; NULL when out of memory (the reply then uses the generic text). */
@@ -2463,6 +2465,8 @@ static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const ch
  * no service at hand, so they leave it here and `fs_err_text` answers it, under the strict profile, for an
  * INVALID_ARGUMENT that has no detail of its own. Each request starts without one (the services run on one thread). */
 static const char *s_fs_decode_detail;
+static const char kFsNegativeOffset[] = "offset is negative";
+static const char kFsNegativeLimit[] = "limit is negative";
 
 static bool fs_decode_refuse(const char *text) {
   s_fs_decode_detail = text;
@@ -4820,6 +4824,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
                                            const femu_structured_query_t *query,
                                            const femu_cow_btree_t *read_tree_override,
                                            bool apply_select,
+                                           bool rest_run_query,
                                            const femu_cel_auth_t *auth,
                                            bool bypass_rules,
                                            femu_i128_t now,
@@ -4904,8 +4909,10 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
     size_t arity = strict ? query->order_count : eff_cnt;
     if ((query->start_at.present && query->start_at.value_count > arity) ||
         (query->end_at.present && query->end_at.value_count > arity)) {
-      return strict ? fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cursor has too many values.")
-                    : FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (strict || rest_run_query) {
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cursor has too many values.");
+      }
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
   }
 
@@ -5218,7 +5225,7 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
                                  femu_fs_doc_t **out_docs,
                                  size_t *out_count) {
   return femu_fs_run_query_ex(
-      svc, project_id, database_id, query, NULL, true, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
+      svc, project_id, database_id, query, NULL, true, false, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
 
 static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query_t *query,
@@ -5581,7 +5588,7 @@ static femu_svc_err_t fs_explain_scan(femu_services_t *svc,
   size_t skipped = 0U;
   const char *saved_detail = svc->fs_err_detail;
   femu_svc_err_t saved_code = svc->fs_err_detail_code;
-  femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &sub, rtree, false, NULL, true, now, arena, docs, count, &skipped);
+  femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &sub, rtree, false, false, NULL, true, now, arena, docs, count, &skipped);
   svc->fs_err_detail = saved_detail;
   svc->fs_err_detail_code = saved_code;
   return err;
@@ -6110,7 +6117,7 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr = femu_fs_run_query_ex(
-      svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, auth, bypass_rules, now, arena, &docs, &dcnt, NULL);
+      svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, false, auth, bypass_rules, now, arena, &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) return qerr;
 
   femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, agg_count * sizeof(femu_map_entry_t));
@@ -6912,13 +6919,13 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
   if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count)) {
     return false;
   }
-  if (count < 0LL) return fs_decode_refuse("offset is negative");
+  if (count < 0LL) return fs_decode_refuse(kFsNegativeOffset);
   out->offset = (uint32_t)count;
 
   if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count)) {
     return false;
   }
-  if (count < 0LL) return fs_decode_refuse("limit is negative");
+  if (count < 0LL) return fs_decode_refuse(kFsNegativeLimit);
   if (count_present) {
     out->has_limit = true;
     out->limit = (uint32_t)count;
@@ -7164,7 +7171,7 @@ static const char *fs_doc_not_found_msg(femu_arena_t *arena, femu_slice_t doc_na
   return msg;
 }
 
-/* Production's text recorded for `err` by the request being answered (strict only; see `fs_fail`), else `generic`. */
+/* Detail recorded for this request and error. Unforwarded decode detail is only used in the strict profile. */
 static const char *fs_err_text(const femu_services_t *svc, femu_svc_err_t err, const char *generic) {
   if (svc != NULL && svc->fs_err_detail != NULL && svc->fs_err_detail_code == err) return svc->fs_err_detail;
   if (svc != NULL && err == FEMU_SVC_ERR_INVALID_ARGUMENT && s_fs_decode_detail != NULL &&
@@ -8049,7 +8056,7 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr = femu_fs_run_query_ex(
-      svc, proj, db, sq, tree, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL);
+      svc, proj, db, sq, tree, false, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) {
     return qerr;
   }
@@ -10013,7 +10020,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr =
-      femu_fs_run_query_ex(svc, proj, db, &page_query, rtree, false, auth, true, now, arena, &docs, &dcnt, NULL);
+      femu_fs_run_query_ex(svc, proj, db, &page_query, rtree, false, false, auth, true, now, arena, &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) return qerr;
   if (rtx != NULL && !tx_record_query_read(svc, rtx, proj, db, &sq, now, arena)) return FEMU_SVC_ERR_OOM;
 
@@ -10637,7 +10644,7 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
     femu_fs_doc_t *docs = NULL;
     size_t dcnt = 0U;
     femu_svc_err_t qerr =
-        femu_fs_run_query_ex(svc, proj, db, sq, rtree, false, NULL, true, now, arena, &docs, &dcnt, NULL);
+        femu_fs_run_query_ex(svc, proj, db, sq, rtree, false, false, NULL, true, now, arena, &docs, &dcnt, NULL);
     if (qerr != FEMU_SVC_OK) return qerr;
     names = (femu_slice_t *)femu_arena_alloc(arena, (dcnt > 0U ? dcnt : 1U) * sizeof(femu_slice_t));
     if (names == NULL) return FEMU_SVC_ERR_OOM;
@@ -12320,6 +12327,10 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
                                     ? fs_jget(out_json, "structuredQuery")
                                     : NULL;
   if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, out_query)) {
+    /* The REST adapter exposes these signed-count refusals in both profiles. */
+    if (s_fs_decode_detail == kFsNegativeOffset || s_fs_decode_detail == kFsNegativeLimit) {
+      (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
+    }
     (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_ct, out_body);
     return false;
   }
@@ -12779,7 +12790,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       size_t dcnt = 0U;
       size_t skipped = 0U;
       femu_svc_err_t qerr = femu_fs_run_query_ex(
-          svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
+          svc, proj, db, &sq, rtree, true, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
       if (qerr != FEMU_SVC_OK) {
         // tmt:ignore[integer-threshold] a new transaction id is the base64 of its bytes, never a single character
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
@@ -16577,7 +16588,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     size_t dcnt = 0U;
     size_t skipped = 0U;
     femu_svc_err_t qerr = femu_fs_run_query_ex(
-        svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
+        svc, proj, db, &sq, rtree, true, false, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped);
     if (qerr != FEMU_SVC_OK) {
       if (minted_tx && rtx != NULL) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, qerr, out_grpc_msg);
@@ -17562,7 +17573,7 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
     }
   } else {
     femu_svc_err_t qerr = femu_fs_run_query_ex(
-        svc, proj, db, &t->sq, NULL, true, auth, admin_bypass, now, arena, &docs, &dcnt, NULL);
+        svc, proj, db, &t->sq, NULL, true, false, auth, admin_bypass, now, arena, &docs, &dcnt, NULL);
     if (qerr != FEMU_SVC_OK) return qerr;
   }
 

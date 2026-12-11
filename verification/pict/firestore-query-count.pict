@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Field: limit, offset, both
+Format: number, string, wrapper, nested
+Value: negative, min, underflow, zero, positive, max, overflow
