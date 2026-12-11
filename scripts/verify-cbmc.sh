@@ -155,7 +155,8 @@ harness verification/cbmc/verify_rtdb_query_prefix.c proof_rtdb_query_key_prefix
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_index_order 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-Inative/rtdb" "--unwind 2"
-harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 0 "-Inative/rtdb" "--unwind 6"
+# The bounded Java range and remap lookups solve much faster with an external SAT solver.
+harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 1 "-Inative/rtdb" "--unwind 6"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_utf8_units 0 "-Inative/rtdb" "--unwind 7"
 # Realtime Database JSON: the layout of Java's Double.toString against its length kernel, the malformed length of the body decoding.
 harness verification/cbmc/verify_rtdb_json.c proof_rtdb_java_double_layout 0 "" "--unwind 34"
