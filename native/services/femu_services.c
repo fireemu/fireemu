@@ -15741,6 +15741,8 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   return true;
 }
 
+#include "femu_pipeline_grpc.inc"
+
 /* A proto3 `int32` as its varint carries it: a negative value is sign-extended to 64 bits. */
 static int64_t grpc_pb_int32(uint64_t varint) {
   return (int64_t)(int32_t)(uint32_t)varint;
@@ -16244,6 +16246,12 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         return true;
       }
     }
+  }
+
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
+    grpc_execute_pipeline(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg,
+                          out_framed_heap, out_framed_len);
+    return true;
   }
 
   /* 1. `GetDocument` (`1: name`, `2: mask`, `3: transaction`, `5: read_time`) */

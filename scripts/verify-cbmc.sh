@@ -165,6 +165,8 @@ harness verification/cbmc/verify_config_schema.c proof_config_schema_release_num
 harness verification/cbmc/verify_clock_wire.c proof_rest_path_and_pct_safety 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_pipeline_segment.c proof_pipeline_segment 0 "" "--unwind 10"
 harness verification/cbmc/verify_pipeline_batch.c proof_pipeline_batch 0 "" "--unwind 2"
+harness verification/cbmc/verify_pipeline_grpc_reference.c proof_pipeline_grpc_reference 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32"
+harness verification/cbmc/verify_pipeline_grpc_plain.c proof_pipeline_grpc_plain 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40"
 harness verification/cbmc/verify_pipeline_plain_name.c proof_pipeline_plain_name 0 "" "--unwind 7"
 harness verification/cbmc/verify_pipeline_plain_path.c proof_pipeline_plain_path 0 "" "--object-bits 16 --unwind 7"
 harness verification/cbmc/verify_pipeline_geopoint.c proof_pipeline_geopoint 0 "" "--object-bits 16 --unwind 6"

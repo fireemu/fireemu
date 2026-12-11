@@ -242,3 +242,5 @@ Under the `emulator` profile, ID tokens follow the official emulator's trust mod
 ## License
 
 [Apache-2.0](LICENSE)
+
+The Enterprise gRPC adapter writes validated plain ASCII field paths directly into its internal JSON request; other paths continue through the general JSON string writer. In a separate APFS scratch comparison of the same 29 public gRPC cases, outputs agreed before and after this change. A bounded concrete field-reference CBMC harness with a real arena and allocation failure was still in symbolic execution after 12 minutes 25 seconds before the change; afterward it completed in 2.39 seconds with 1,349 checks and both success and OOM reachable. The earlier proof did not finish, so this is not a comparison of two completed proof results.

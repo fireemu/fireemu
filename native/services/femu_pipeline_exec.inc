@@ -36,6 +36,13 @@ static bool fs_pipeline_document_size(const femu_fs_doc_t *doc, bool selected, f
   return ok;
 }
 
+static bool fs_pipeline_empty_options(const femu_json_val_t *object, size_t required) {
+  if (!object || object->kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *options = femu_json_object_get(object, femu_slice_from_cstr("options"));
+  return options ? options->kind == FEMU_JSON_OBJECT && options->u.object_val.count == 0U && object->u.object_val.count == required + 1U :
+                   object->u.object_val.count == required;
+}
+
 static bool fs_pipeline_plain_path(femu_slice_t path) {
   if (!path.ptr || path.len == 0U) return false;
   size_t start = 0U;
@@ -65,7 +72,7 @@ static bool fs_pipeline_sort_refusal_recorded(const femu_json_val_t *stages, con
   const femu_json_val_t *function = femu_json_object_get(param, femu_slice_from_cstr("functionValue"));
   const femu_json_val_t *name = femu_json_object_get(function, femu_slice_from_cstr("name"));
   const femu_json_val_t *args = femu_json_object_get(function, femu_slice_from_cstr("args"));
-  if (!function || function->kind != FEMU_JSON_OBJECT || function->u.object_val.count != 2U ||
+  if (!fs_pipeline_empty_options(function, 2U) ||
       !name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("ascending")) ||
       !args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U) return false;
   const femu_json_val_t *operand = &args->u.array_val.items[0];
@@ -75,7 +82,7 @@ static bool fs_pipeline_sort_refusal_recorded(const femu_json_val_t *stages, con
   const femu_json_val_t *next = &stages->u.array_val.items[2];
   const femu_json_val_t *next_name = femu_json_object_get(next, femu_slice_from_cstr("name"));
   const femu_json_val_t *next_args = femu_json_object_get(next, femu_slice_from_cstr("args"));
-  if (next->kind != FEMU_JSON_OBJECT || next->u.object_val.count != 2U || !next_name ||
+  if (!fs_pipeline_empty_options(next, 2U) || !next_name ||
       next_name->kind != FEMU_JSON_STRING || !femu_slice_eq(next_name->u.str_val, femu_slice_from_cstr("limit")) ||
       !next_args || next_args->kind != FEMU_JSON_ARRAY || next_args->u.array_val.count != 1U) return false;
   const femu_json_val_t *arg = &next_args->u.array_val.items[0];
@@ -129,14 +136,14 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *structured = femu_json_object_get(&root, femu_slice_from_cstr("structuredPipeline"));
   const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
-  if (root.u.object_val.count != 1U || !structured || structured->kind != FEMU_JSON_OBJECT || structured->u.object_val.count != 1U ||
+  if (root.u.object_val.count != 1U || !fs_pipeline_empty_options(structured, 1U) ||
       !pipeline || pipeline->kind != FEMU_JSON_OBJECT || pipeline->u.object_val.count != 1U ||
       !stages || stages->kind != FEMU_JSON_ARRAY || (stages->u.array_val.count < 1U || stages->u.array_val.count > 4U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   const femu_json_val_t *stage = &stages->u.array_val.items[0];
   const femu_json_val_t *name = femu_json_object_get(stage, femu_slice_from_cstr("name"));
   const femu_json_val_t *args = femu_json_object_get(stage, femu_slice_from_cstr("args"));
-  if (!stage || stage->kind != FEMU_JSON_OBJECT || stage->u.object_val.count != 2U ||
+  if (!fs_pipeline_empty_options(stage, 2U) ||
       !name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) ||
       !args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U)
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
@@ -153,7 +160,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     const femu_json_val_t *step = &stages->u.array_val.items[i];
     const femu_json_val_t *op = femu_json_object_get(step, femu_slice_from_cstr("name"));
     const femu_json_val_t *params = femu_json_object_get(step, femu_slice_from_cstr("args"));
-    if (step->kind != FEMU_JSON_OBJECT || step->u.object_val.count != 2U ||
+    if (!fs_pipeline_empty_options(step, 2U) ||
         !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY || params->u.array_val.count != 1U)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
     const femu_json_val_t *param = &params->u.array_val.items[0];
@@ -162,8 +169,16 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       int64_t n = 0;
       if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U || !number ||
           !((number->kind == FEMU_JSON_INT64 && (n = number->u.int64_val, true)) ||
-            (number->kind == FEMU_JSON_STRING && parse_i64_decimal_slice(number->u.str_val, &n))) || n < 0)
+            (number->kind == FEMU_JSON_STRING && parse_i64_decimal_slice(number->u.str_val, &n))))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+      if (n < 0) {
+        char message[128];
+        int written = snprintf(message, sizeof(message), "The 'limit(...)' cannot have a negative value: %lld", (long long)n);
+        if (written < 0 || (size_t)written >= sizeof(message))
+          return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+        bool unrecorded = n != -1 || i != 1U || stages->u.array_val.count != 2U;
+        return fs_pipeline_invalid(svc, arena, message, femu_slice_from_cstr(""), unrecorded, status, reason, ct, out);
+      }
       uint64_t *target = has_sort ? &after_limit : &before_limit;
       if ((uint64_t)n < *target) *target = (uint64_t)n;
     } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL) {
@@ -180,8 +195,24 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
         return fs_pipeline_invalid(svc, arena, message, femu_slice_from_cstr(""), !fs_pipeline_width_recorded(fields, stages), status, reason, ct, out);
       }
-      if (fields->u.object_val.count == 0U)
-        return fs_pipeline_invalid(svc, arena, "The 'select(...)' stage requires at least one field.", femu_slice_from_cstr(""), false, status, reason, ct, out);
+      if (fields->u.object_val.count == 0U) {
+        bool empty_then_limit = false;
+        if (i == 1U && stages->u.array_val.count == 3U) {
+          const femu_json_val_t *next = &stages->u.array_val.items[2];
+          const femu_json_val_t *next_name = femu_json_object_get(next, femu_slice_from_cstr("name"));
+          const femu_json_val_t *next_args = femu_json_object_get(next, femu_slice_from_cstr("args"));
+          if (fs_pipeline_empty_options(next, 2U) && next_name &&
+              next_name->kind == FEMU_JSON_STRING && femu_slice_eq(next_name->u.str_val, femu_slice_from_cstr("limit")) &&
+              next_args && next_args->kind == FEMU_JSON_ARRAY && next_args->u.array_val.count == 1U) {
+            const femu_json_val_t *arg = &next_args->u.array_val.items[0];
+            const femu_json_val_t *integer = femu_json_object_get(arg, femu_slice_from_cstr("integerValue"));
+            int64_t limit_value = 0;
+            empty_then_limit = arg->kind == FEMU_JSON_OBJECT && arg->u.object_val.count == 1U && integer &&
+                (integer->kind == FEMU_JSON_INT64 || (integer->kind == FEMU_JSON_STRING && parse_i64_decimal_slice(integer->u.str_val, &limit_value)));
+          }
+        }
+        return fs_pipeline_invalid(svc, arena, "The 'select(...)' stage requires at least one field.", femu_slice_from_cstr(""), empty_then_limit, status, reason, ct, out);
+      }
       for (size_t j = 0U; j < fields->u.object_val.count; j++) {
         const femu_json_member_t *entry = &fields->u.object_val.members[j];
         const femu_json_val_t *value = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));

@@ -89,7 +89,7 @@ with table.open(newline="") as handle:
 campaign = {}
 for row in rows:
     campaign.setdefault((row['Profile'], row['Edition']), []).append((row['Caller'], row['Database']))
-matches = known_differences = new_differences = 0
+matches = new_differences = 0
 for (profile, edition), cases in campaign.items():
     rust = probe(args.reference.resolve(), True, profile, edition, cases)
     native = probe(args.native.resolve(), False, profile, edition, cases)
@@ -100,14 +100,10 @@ for (profile, edition), cases in campaign.items():
         if actual == expected:
             matches += 1
             print(f"match {case}: {actual['grpc-status']}")
-        elif (edition == 'enterprise' and expected == {'grpc-status': '0'}
-              and actual == {'grpc-status': '12', 'grpc-message': 'Method not implemented'}):
-            known_differences += 1
-            print(f"known difference {case}: Rust={expected!r}, C={actual!r}")
         else:
             new_differences += 1
             print(f"new difference {case}: Rust={expected!r}, C={actual!r}")
-print(f"{matches} matches, {known_differences} known differences, {new_differences} new differences")
+print(f"{matches} matches, {new_differences} new differences")
 for edition in ('x', 5):
     expected = invalid_edition_message(args.reference.resolve(), edition)
     actual = invalid_edition_message(args.native.resolve(), edition)
