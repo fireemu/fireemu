@@ -1302,13 +1302,13 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->observer != NULL && call->observer->committed_put != NULL &&
+  bool observed = call->observer != NULL && call->observer->committed_set != NULL &&
                   !femu_rtdb_path_is_priority(&call->path);
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);
   if (observed) {
-    if (err == FEMU_RTDB_OK) call->observer->committed_put(call->observer->ctx, call->ns, &call->path, &before, tree);
+    if (err == FEMU_RTDB_OK) call->observer->committed_set(call->observer->ctx, call->ns, &call->path, &before, tree, false);
     femu_rtdb_tree_destroy(&before);
   }
   if (err != FEMU_RTDB_OK) {
@@ -1338,7 +1338,9 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_path_t pushed;
-  if (femu_rtdb_path_child(&call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, &pushed) != FEMU_RTDB_OK) {
+  bool has_child_path =
+      femu_rtdb_path_child(&call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, &pushed) == FEMU_RTDB_OK;
+  if (!has_child_path) {
     /* The push child is past what a path holds: the tree refuses it below. */
     pushed = call->path;
   }
@@ -1349,8 +1351,15 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
+  bool observed = has_child_path && call->observer != NULL && call->observer->committed_set != NULL;
+  femu_rtdb_tree_t before;
+  if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err =
       femu_rtdb_tree_set_child(tree, &call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, body->json, context, NULL);
+  if (observed) {
+    if (err == FEMU_RTDB_OK) call->observer->committed_set(call->observer->ctx, call->ns, &pushed, &before, tree, true);
+    femu_rtdb_tree_destroy(&before);
+  }
   if (err != FEMU_RTDB_OK) {
     answer_write_refusal(call, err, body);
     return;
@@ -1368,9 +1377,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
   /* Asked for, the ETag is the new child's. */
   char tag[FEMU_RTDB_HASH_CAP];
   if (call->want_etag) {
-    femu_rtdb_path_t child;
-    if (femu_rtdb_path_child(&call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, &child) != FEMU_RTDB_OK ||
-        femu_rtdb_etag(tree, &child, tag) != FEMU_RTDB_OK) {
+    if (!has_child_path || femu_rtdb_etag(tree, &pushed, tag) != FEMU_RTDB_OK) {
       answer_out_of_memory(call->response);
       return;
     }

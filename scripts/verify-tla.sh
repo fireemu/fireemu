@@ -117,6 +117,11 @@ schedule_tlc_violation RtdbSseNotify reorder Fifo
 schedule_tlc_violation RtdbSseNotify stale SameGeneration
 schedule_tlc_violation RtdbSseNotify unauthorized OnlyOwner
 schedule_tlc_violation RtdbSseNotify stayAttached DetachedWhenExhausted
+schedule_tlc RtdbSsePost "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbSsePost refusal OnlyCommitted
+schedule_tlc_violation RtdbSsePost wrongChild ExactChild
+schedule_tlc_violation RtdbSsePost duplicate ExactlyOnce
+schedule_tlc_violation RtdbSsePost lostOnEcho BeforeAnswer
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 # 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。

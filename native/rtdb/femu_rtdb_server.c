@@ -229,33 +229,35 @@ static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, v
   remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
 }
 
-/* If the write is inside the subscription, compare the write's raw view as well as preserving null writes.
- * Otherwise compare only the subscription's output. The two snapshots bracket just this commit. */
+/* For a containing subscription, pushes count unconditionally and other writes compare the raw value,
+ * counting null writes even when already absent. Otherwise compare the subscription's output across this commit. */
 static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t *sub, const femu_rtdb_path_t *path,
-                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool inside) {
+                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool inside, bool push) {
   femu_arena_t arena;
   if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return false;
-  const femu_rtdb_json_t *old_view, *new_view;
-  bool ok;
-  if (inside) {
-    ok = femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK &&
-         femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK;
-  } else {
-    ok = femu_rtdb_json_output(after, &sub->path, sub->format, &arena, &new_view) == FEMU_RTDB_OK &&
-         femu_rtdb_json_output(before, &sub->path, sub->format, &arena, &old_view) == FEMU_RTDB_OK;
-  }
-  bool different = false;
-  if (ok && inside && new_view->kind == FEMU_RTDB_JSON_NULL) {
-    /* Rust counts successful null writes inside an unfiltered subscription even when already absent. */
-    different = true;
-  } else if (ok) {
-    femu_rtdb_text_t old_text = {0}, new_text = {0};
-    ok = femu_rtdb_json_render(old_view, FEMU_RTDB_JSON_COMPACT, &old_text) &&
-         femu_rtdb_json_render(new_view, FEMU_RTDB_JSON_COMPACT, &new_text);
-    different = ok && !femu_slice_eq(femu_slice_from_bytes(old_text.bytes, old_text.len),
-                                     femu_slice_from_bytes(new_text.bytes, new_text.len));
-    femu_rtdb_text_free(&old_text);
-    femu_rtdb_text_free(&new_text);
+  const femu_rtdb_json_t *new_view = NULL;
+  bool ok = true;
+  bool different = inside && push;
+  if (!different) {
+    const femu_rtdb_json_t *old_view;
+    if (inside) {
+      ok = femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK &&
+           femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK;
+    } else {
+      ok = femu_rtdb_json_output(after, &sub->path, sub->format, &arena, &new_view) == FEMU_RTDB_OK &&
+           femu_rtdb_json_output(before, &sub->path, sub->format, &arena, &old_view) == FEMU_RTDB_OK;
+    }
+    if (ok && inside && new_view->kind == FEMU_RTDB_JSON_NULL) {
+      different = true;
+    } else if (ok) {
+      femu_rtdb_text_t old_text = {0}, new_text = {0};
+      ok = femu_rtdb_json_render(old_view, FEMU_RTDB_JSON_COMPACT, &old_text) &&
+           femu_rtdb_json_render(new_view, FEMU_RTDB_JSON_COMPACT, &new_text);
+      different = ok && !femu_slice_eq(femu_slice_from_bytes(old_text.bytes, old_text.len),
+                                       femu_slice_from_bytes(new_text.bytes, new_text.len));
+      femu_rtdb_text_free(&old_text);
+      femu_rtdb_text_free(&new_text);
+    }
   }
   femu_rtdb_text_t event = {0};
   if (different) {
@@ -278,8 +280,8 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
   return ok;
 }
 
-static void rtdb_observe_put(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                             const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                             const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push) {
   rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     /* Sending can close this socket and remove its subscription. */
@@ -288,7 +290,7 @@ static void rtdb_observe_put(void *ctx, femu_slice_t ns, const femu_rtdb_path_t 
     bool inside = femu_rtdb_path_contains(&sub->path, path);
     if (!inside && !femu_rtdb_path_contains(path, &sub->path)) continue;
     femu_conn_ref_t conn = sub->conn;
-    if (!rtdb_stream_change(server, sub, path, before, after, inside)) femu_product_stream_exhaust(server->srv, conn);
+    if (!rtdb_stream_change(server, sub, path, before, after, inside, push)) femu_product_stream_exhaust(server->srv, conn);
   }
 }
 
@@ -302,7 +304,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   const femu_rtdb_rest_observer_t observer = {
       .ctx = &observation,
       .prepare_owner_stream = rtdb_prepare_owner_stream,
-      .committed_put = server->subscriptions != NULL ? rtdb_observe_put : NULL,
+      .committed_set = server->subscriptions != NULL ? rtdb_observe_set : NULL,
   };
   memset(&response, 0, sizeof(response));
   for (size_t i = 0U; i < req->header_count; i++) {

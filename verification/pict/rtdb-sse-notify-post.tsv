@@ -1,0 +1,15 @@
+relation	value	writer
+direct	scalar	owner
+direct	null	owner
+nested	timestamp	public
+disjoint	scalar	owner
+foreign	scalar	owner
+direct	scalar	denied
+direct	timestamp	owner
+foreign	null	public
+nested	null	denied
+nested	scalar	owner
+disjoint	null	public
+disjoint	timestamp	denied
+direct	scalar	public
+foreign	timestamp	denied

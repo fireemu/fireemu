@@ -9,7 +9,8 @@
   X(test_rtdb_7_stream_notify) \
   X(test_rtdb_7_stream_notify_cases) \
   X(test_rtdb_7_stream_notify_fifo) \
-  X(test_rtdb_7_stream_timer_resume)
+  X(test_rtdb_7_stream_timer_resume) \
+  X(test_rtdb_7_stream_post)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -521,8 +522,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive_limit(void) {
 }
 
 static void rt7_expect_update(femu_server_t *srv, int fd, const char *path, const char *value) {
-  char event[384], wire[416];
-  uint8_t received[416];
+  char event[1024], wire[1056];
+  uint8_t received[1056];
   int event_len = snprintf(event, sizeof(event), "event: put\ndata: {\"path\":\"%s\",\"data\":%s}\n\n", path, value);
   CHECK(event_len > 0 && (size_t)event_len < sizeof(event));
   int wire_len = snprintf(wire, sizeof(wire), "%X\r\n%s\r\n", (unsigned)event_len, event);
@@ -759,4 +760,144 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_timer_resume(void) {
   rt7_close_reader(&srv, fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);
+}
+
+static void rt7_post(femu_server_t *srv, const char *target, const char *headers, const char *value,
+                     uint16_t status, char id[FEMU_RTDB_PUSH_ID_LEN + 1U]) {
+  char received[1024];
+  uint16_t port = srv->bound_product_port[FEMU_PRODUCT_DATABASE];
+  CHECK(rt5_status_of(s3_send(srv, port, "POST", target, headers, value, strlen(value), received, sizeof(received))) == status);
+  if (status != 200U) return;
+  const char *name = strstr(received, "\"name\"");
+  CHECK(name != NULL);
+  const char *start = strchr(name + sizeof("\"name\"") - 1U, '"');
+  CHECK(start != NULL);
+  start++;
+  CHECK(strlen(start) > FEMU_RTDB_PUSH_ID_LEN && start[FEMU_RTDB_PUSH_ID_LEN] == '"');
+  memcpy(id, start, FEMU_RTDB_PUSH_ID_LEN);
+  id[FEMU_RTDB_PUSH_ID_LEN] = '\0';
+}
+
+static void rt7_post_case(const char *relation, const char *value, const char *writer) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char open[] = "{\"rules\":{\".read\":true,\".write\":true}}";
+  static const char locked[] = "{\"rules\":{\".read\":true,\".write\":false}}";
+  bool direct = strcmp(relation, "direct") == 0;
+  bool nested = strcmp(relation, "nested") == 0;
+  bool foreign = strcmp(relation, "foreign") == 0;
+  CHECK(direct || nested || foreign || strcmp(relation, "disjoint") == 0);
+  bool null = strcmp(value, "null") == 0;
+  bool timestamp = strcmp(value, "timestamp") == 0;
+  CHECK(null || timestamp || strcmp(value, "scalar") == 0);
+  bool denied = strcmp(writer, "denied") == 0;
+  bool owner_write = strcmp(writer, "owner") == 0;
+  CHECK(denied || owner_write || strcmp(writer, "public") == 0);
+
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner, denied ? locked : open, 200U);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-other", owner, denied ? locked : open, 200U);
+  int fd = rt7_open_listener(&srv, "/feed.json?ns=demo-test", owner, "null");
+  const char *target = direct ? "/feed.json?ns=demo-test"
+                       : nested ? "/feed/deep.json?ns=demo-test"
+                       : foreign ? "/feed.json?ns=demo-other" : "/feeds.json?ns=demo-test";
+  const char *body = null ? "null" : timestamp ? "{\"time\":{\".sv\":\"timestamp\"}}" : "17";
+  char id[FEMU_RTDB_PUSH_ID_LEN + 1U];
+  rt7_post(&srv, target, owner_write ? owner : "", body, denied ? 401U : 200U, id);
+  if (!denied && (direct || nested)) {
+    char path[FEMU_RTDB_PUSH_ID_LEN + 8U];
+    int n = snprintf(path, sizeof(path), "%s%s", direct ? "/" : "/deep/", id);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    rt7_expect_update(&srv, fd, path, null ? "null" : timestamp ? "{\"time\":1700003000123}" : "17");
+  }
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_post_boundaries(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  femu_rtdb_push_id_gen_t gen;
+  femu_rtdb_push_id_init(&gen, 42ULL ^ 0x52544442ULL);
+  char predicted[FEMU_RTDB_PUSH_ID_LEN + 1U] = {0};
+  femu_rtdb_push_id_next(&gen, 1700003000123ULL, predicted);
+  char existing[128], expected[128];
+  CHECK(snprintf(existing, sizeof(existing), "/feed/%s.json?ns=demo-test", predicted) > 0);
+  CHECK(snprintf(expected, sizeof(expected), "{\"%s\":17}", predicted) > 0);
+  rt7_notify_write(&srv, "PUT", existing, owner, "17", 200U);
+  int fd = rt7_open_listener(&srv, "/feed.json?ns=demo-test", owner, expected);
+  char id[FEMU_RTDB_PUSH_ID_LEN + 1U];
+  rt7_post(&srv, "/feed.json?ns=demo-test", owner, "17", 200U, id);
+  CHECK(strcmp(id, predicted) == 0);
+  CHECK(snprintf(expected, sizeof(expected), "/%s", id) > 0);
+  rt7_expect_update(&srv, fd, expected, "17");
+
+  bool closed = false;
+  rt7_post(&srv, "/feed.json?ns=demo-test", owner, "{", 400U, id);
+  femu_rtdb_push_id_next(&gen, 1700003000123ULL, predicted);
+  femu_rtdb_tree_debug_fail_at(1U);
+  rt7_post(&srv, "/feed.json?ns=demo-test", owner, "19", 500U, id);
+  femu_rtdb_tree_debug_fail_at(0U);
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  femu_rtdb_push_id_next(&gen, 1700003000123ULL, predicted);
+  rt7_post(&srv, "/feed.json?ns=demo-test", owner, "19", 200U, id);
+  CHECK(strcmp(id, predicted) == 0);
+  CHECK(snprintf(expected, sizeof(expected), "/%s", id) > 0);
+  rt7_expect_update(&srv, fd, expected, "19");
+
+  /* The commit sends even if building the requested ETag runs out of memory. */
+  static const char etag[] = "Authorization: Bearer owner\r\nX-Firebase-ETag: true\r\n";
+  femu_rtdb_push_id_next(&gen, 1700003000123ULL, predicted);
+  CHECK(snprintf(existing, sizeof(existing), "/feed/%s/k.json?ns=demo-test", predicted) > 0);
+  int child = rt7_open_listener(&srv, existing, owner, "null");
+  femu_rtdb_hash_debug_fail_at(1U);
+  rt7_post(&srv, "/feed.json?ns=demo-test", etag, "{\"k\":21}", 500U, id);
+  femu_rtdb_hash_debug_fail_at(0U);
+  CHECK(snprintf(expected, sizeof(expected), "/%s", predicted) > 0);
+  rt7_expect_update(&srv, fd, expected, "{\"k\":21}");
+  rt7_expect_update(&srv, child, "/", "21");
+  close(child);
+  rt7_close_reader(&srv, fd);
+
+  fd = rt7_open_listener(&srv, "/.json?ns=demo-edge", owner, "null");
+  for (size_t extra = 0U; extra < 3U; extra++) {
+    char parent[FEMU_RTDB_MAX_PATH_BYTES + 1U], target[FEMU_RTDB_MAX_PATH_BYTES + 24U];
+    size_t len = FEMU_RTDB_MAX_PATH_BYTES - FEMU_RTDB_PUSH_ID_LEN - 1U + extra;
+    memset(parent, 'x', len);
+    parent[len] = '\0';
+    int n = snprintf(target, sizeof(target), "/%s.json?ns=demo-edge", parent);
+    CHECK(n > 0 && (size_t)n < sizeof(target));
+    rt7_post(&srv, target, owner, extra == 0U ? "17" : "null", extra < 2U ? 200U : 400U, id);
+    if (extra < 2U) {
+      char relative[FEMU_RTDB_MAX_PATH_BYTES + 4U];
+      n = snprintf(relative, sizeof(relative), "/%s/%s", parent, id);
+      CHECK(n > 0 && (size_t)n < sizeof(relative));
+      rt7_expect_update(&srv, fd, relative, extra == 0U ? "17" : "null");
+    }
+    if (extra == 1U) rt7_post(&srv, target, owner, "17", 400U, id);
+    CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  }
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_post(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-notify-post.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t cases = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char relation[16], value[16], writer[16];
+    CHECK(sscanf(line, "%15s %15s %15s", relation, value, writer) == 3);
+    rt7_post_case(relation, value, writer);
+    cases++;
+  }
+  CHECK(fclose(rows) == 0 && cases >= 12U);
+  rt7_post_boundaries();
 }

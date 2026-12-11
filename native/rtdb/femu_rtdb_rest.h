@@ -352,12 +352,13 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
 
 /* Hooks run in the reactor while the request and its borrowed values are alive. prepare_owner_stream is
  * called only for an authorized, unfiltered owner subscription. A false return refuses the initial response.
- * committed_put observes an ordinary PUT or DELETE before its response body is built. */
+ * committed_set observes an ordinary PUT, DELETE or POST before its response body is built. A push counts
+ * for subscriptions containing that child, even when its value is unchanged. */
 typedef struct {
   void *ctx;
   bool (*prepare_owner_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format);
-  void (*committed_put)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                        const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
+  void (*committed_set)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                        const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push);
 } femu_rtdb_rest_observer_t;
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,

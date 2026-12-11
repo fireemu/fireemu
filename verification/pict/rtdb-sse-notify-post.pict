@@ -1,0 +1,3 @@
+relation: direct, nested, disjoint, foreign
+value: scalar, null, timestamp
+writer: owner, public, denied
