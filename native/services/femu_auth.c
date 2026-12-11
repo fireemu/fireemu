@@ -1115,6 +1115,28 @@ static const char kOidcRefreshPrefix[] = "or1.";
 static const char kOidcRefreshBudgetKey[] = "or#budget";
 static const char kOidcRefreshDeleted[] = "D";
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static uint64_t g_oidc_refresh_row_limit = FEMU_OIDC_REFRESH_MAX_ROWS;
+static uint64_t g_oidc_refresh_byte_limit = FEMU_OIDC_REFRESH_MAX_BYTES;
+static unsigned g_oidc_refresh_fail_in;
+
+void femu_auth_test_oidc_refresh_limits(uint64_t rows, uint64_t bytes, unsigned fail_in) {
+  g_oidc_refresh_row_limit = rows;
+  g_oidc_refresh_byte_limit = bytes;
+  g_oidc_refresh_fail_in = fail_in;
+}
+#else
+#define g_oidc_refresh_row_limit FEMU_OIDC_REFRESH_MAX_ROWS
+#define g_oidc_refresh_byte_limit FEMU_OIDC_REFRESH_MAX_BYTES
+#endif
+
+static bool auth_oidc_refresh_put(femu_cow_btree_t *staged, femu_slice_t key, femu_slice_t data) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (g_oidc_refresh_fail_in > 0U && --g_oidc_refresh_fail_in == 0U) return false;
+#endif
+  return femu_btree_upsert(staged, key, data, NULL) == FEMU_STORE_OK;
+}
+
 /* The owner's SHA-256 in hex, followed by a delimiter. A binary credential digest completes an exact session key. */
 static void auth_oidc_refresh_owner_prefix(femu_slice_t uid, uint8_t key[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES]) {
   uint8_t digest[32];
@@ -1149,8 +1171,7 @@ static bool auth_oidc_refresh_budget_write(femu_cow_btree_t *staged, uint64_t ro
   uint8_t value[16];
   femu_tx_pack_u64_be(value, rows);
   femu_tx_pack_u64_be(value + 8U, charged);
-  return femu_btree_upsert(staged, femu_slice_from_cstr(kOidcRefreshBudgetKey),
-                          femu_slice_from_bytes(value, sizeof(value)), NULL) == FEMU_STORE_OK;
+  return auth_oidc_refresh_put(staged, femu_slice_from_cstr(kOidcRefreshBudgetKey), femu_slice_from_bytes(value, sizeof(value)));
 }
 
 /* The inner MAC covers UID, account generation, issuance second, tenant and incarnation. Bind it to the
@@ -1191,13 +1212,14 @@ static femu_svc_err_t auth_oidc_refresh_stage(const femu_services_t *svc, femu_c
   uint64_t rows, charged;
   const uint64_t needed = (uint64_t)record.len + AUTH_OIDC_REFRESH_KEY_BYTES + 128U;
   if (!auth_oidc_refresh_budget_read(staged, &rows, &charged)) return FEMU_SVC_ERR_OOM;
-  if (!femu_oidc_refresh_budget_fits(rows, charged, needed)) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  if (!femu_oidc_refresh_budget_fits(rows, charged, needed, g_oidc_refresh_row_limit, g_oidc_refresh_byte_limit)) {
+    return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  }
 
   uint8_t nonce[AUTH_OIDC_REFRESH_NONCE_BYTES], mac[32], key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
   if (!femu_crypto_random_bytes(nonce, sizeof(nonce))) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
   femu_slice_t nonce_slice = femu_slice_from_bytes(nonce, sizeof(nonce));
-  int64_t time_sec = femu_services_i128_to_ts(now).seconds;
-  uint64_t epoch = auth_refresh_epoch(user), issued = time_sec > 0 ? (uint64_t)time_sec : 0ULL;
+  uint64_t epoch = auth_refresh_epoch(user), issued = (uint64_t)femu_services_i128_to_ts(now).seconds;
   if (!auth_oidc_refresh_mac(svc, project, user->uid, epoch, issued, nonce, arena, mac)) return FEMU_SVC_ERR_OOM;
   femu_slice_t uid_b64, nonce_b64, mac_b64;
   if (femu_base64url_encode(user->uid, arena, &uid_b64) != FEMU_CRYPTO_OK ||
@@ -1220,7 +1242,7 @@ static femu_svc_err_t auth_oidc_refresh_stage(const femu_services_t *svc, femu_c
   if (!femu_sbuf_finish_arena(&token, out_token)) return FEMU_SVC_ERR_OOM;
   femu_slice_t key = auth_oidc_refresh_key(user->uid, *out_token, key_bytes);
   if (femu_btree_get(staged, key, NULL)) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
-  if (femu_btree_upsert(staged, key, record, NULL) != FEMU_STORE_OK ||
+  if (!auth_oidc_refresh_put(staged, key, record) ||
       !auth_oidc_refresh_budget_write(staged, rows + 1U, charged + needed)) return FEMU_SVC_ERR_OOM;
   return FEMU_SVC_OK;
 }
@@ -7137,7 +7159,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
   femu_slice_t parts[5], uid, nonce, mac;
   uint64_t epoch, issued;
   if (!femu_oidc_refresh_split(inner, parts) || !auth_parse_refresh_number(parts[1], false, &epoch) ||
-      !auth_parse_refresh_number(parts[2], true, &issued) || issued > (uint64_t)INT64_MAX ||
+      !auth_parse_refresh_number(parts[2], true, &issued) ||
       femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
       femu_base64url_decode(parts[3], arena, &nonce) != FEMU_CRYPTO_OK || nonce.len != AUTH_OIDC_REFRESH_NONCE_BYTES ||
       femu_base64url_decode(parts[4], arena, &mac) != FEMU_CRYPTO_OK || mac.len != 16U) return !arena->allocation_failed;
@@ -7161,7 +7183,8 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
     *out_err = "USER_DISABLED";
     return true;
   }
-  if (out_user->has_valid_since && out_user->valid_since_sec > 0 && issued < (uint64_t)out_user->valid_since_sec) {
+  int64_t began = femu_oidc_refresh_auth_time(issued);
+  if (out_user->has_valid_since && began < out_user->valid_since_sec) {
     *out_err = "TOKEN_EXPIRED";
     return true;
   }
@@ -7175,7 +7198,7 @@ static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t pr
       claims == NULL || claims->kind != FEMU_JSON_OBJECT) return true;
   *session = (auth_oidc_refresh_session_t){provider->u.str_val, attributes, claims};
   *out_uid = uid;
-  *out_began = (int64_t)issued;
+  *out_began = began;
   *out_err = NULL;
   return true;
 }
