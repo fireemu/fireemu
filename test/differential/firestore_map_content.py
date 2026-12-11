@@ -133,11 +133,17 @@ def collect(binary, profile, reference, rows, records, directory):
         recorded_differences = r10(host, records)
     with server(binary, profile, reference) as host:
         for label, entries in (("invalid child", [("__bad__", integer("bad"))]),
-                               ("invalid sibling", [("__type__", integer(1)), ("zzz", integer("bad"))])):
+                               ("invalid sibling", [("__type__", integer(1)), ("zzz", integer("bad"))]),
+                               ("invalid nested array", [("__bad__", {"arrayValue": "bad"})])):
             value = mapping(entries)
             name = RESOURCE + "/precedence/sample"
             observations[("REST", label, "write")] = request(host, "POST", DOCS + ":commit", write(name, value))
             observations[("REST", label, "query")] = request(host, "POST", DOCS + ":runQuery", query("precedence", value))
+        writes = write(name, mapping([("a", {"arrayValue": "bad"})]))
+        writes["writes"].extend(write(name + "2", mapping([("z", integer("bad"))]))["writes"])
+        observations[("REST", "earlier malformed write")] = request(host, "POST", DOCS + ":commit", writes)
+        for size in ("%2B1", "%2B%2B1"):
+            observations[("REST", "page size", size)] = request(host, "GET", DOCS + "/precedence?pageSize=" + size)
         for i, row in enumerate(rows):
             collection = f"mapContent{i}"
             relative = "/" + collection + "/sample"
