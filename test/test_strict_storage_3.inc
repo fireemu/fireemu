@@ -2274,6 +2274,30 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_copy_content_type(void) {
   CHECK(s3_str_is(&s, "contentType", ""));
   CHECK(s3_object(&s, "GET", "source", "", "") == 200U);
   CHECK(s3_str_is(&s, "contentType", "application/json"));
+
+  /* Long stored types survive a legacy PUT that omits the field. A new PUT override keeps its old boundary. */
+  char long_type[257], request[300];
+  memset(long_type, 'x', sizeof(long_type) - 1U);
+  long_type[sizeof(long_type) - 1U] = '\0';
+  snprintf(request, sizeof(request), "{\"contentType\":\"%s\"}", long_type);
+  CHECK(s3_call(&s, "POST", S3_B "/o/source/copyTo/b/" S3_BUCKET "/o/long", request) == 200U);
+  CHECK(s3_object(&s, "PUT", "long", "", "{}") == 200U);
+  CHECK(s3_object(&s, "GET", "long", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", long_type));
+  CHECK(s3_object(&s, "PUT", "long", "", request) == 400U);
+  long_type[255] = '\0';
+  snprintf(request, sizeof(request), "{\"contentType\":\"%s\"}", long_type);
+  CHECK(s3_object(&s, "PUT", "long", "", request) == 200U);
+  CHECK(s3_str_is(&s, "contentType", long_type));
+  CHECK(s3_object(&s, "PUT", "long", "", "{\"contentType\":\"\"}") == 200U);
+  CHECK(s3_str_is(&s, "contentType", "application/octet-stream"));
+
+  static const char *const fields[] = {"contentDisposition", "contentEncoding", "contentLanguage", "cacheControl"};
+  for (size_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+    snprintf(request, sizeof(request), "{\"%s\":\"invalid\\nvalue\"}", fields[i]);
+    CHECK(s3_call(&s, "POST", S3_B "/o/source/rewriteTo/b/" S3_BUCKET "/o/refused", request) == 400U);
+    CHECK(s3_object(&s, "GET", "refused", "", "") == 404U);
+  }
   s2_close(&s);
 }
 
