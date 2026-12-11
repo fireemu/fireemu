@@ -140,6 +140,18 @@ The verifier reads the source cache and completion manifest, checks the local to
 
 On the same 124-harness input on macOS arm64, the unseeded legacy run took 548.97 seconds and the manifest-producing run took 582.38 seconds. A fresh, seeded worktree completed in 12.03 seconds, with the same verdicts and 393,552 checked properties. Changing one harness caused that proof to run again.
 
+### Reusing verified SMT results across worktrees
+
+After a trusted local worktree completes `make verify-smt` with the current verifier, use its success markers in another worktree with the same solver environment.
+
+```sh
+FEMU_SMT_SEED_FROM=/absolute/path/to/completed/worktree make verify-smt
+```
+
+Each receiving proof hashes its own standalone SMT input, expected UNSAT count, Z3 executable bytes and version, platform, and verifier scripts. The verifier only imports a regular marker whose full key and exact success summary match. It reads the source cache and atomically writes missing markers to its own `build/smt-cache`. Cache seeding assumes the source markers came from a trusted run. Use the same local solver and runtime environment, including any wrapper dependencies or options. Use `sh scripts/verify-smt.sh --no-cache` for an independent check, or `python3 scripts/test-smt-cache.py` for the integration fixture.
+
+With three verification jobs on macOS arm64, an empty cache took 117.02 seconds. A fresh worktree seeded from that run took 0.55 seconds. The eight success markers matched exactly and recorded 38 UNSAT results. Changing one proof reran only that proof and took 0.85 seconds. The upgraded verifier generates fresh keys on its first run.
+
 ### Reusing verified PAL results across worktrees
 
 Copy completed PAL success markers from a trusted, already verified worktree before running verification in a fresh one. The PAL verifier recomputes the key from the generated Pulse modules and the tool and script inputs. Missing or changed keys still run the proof.

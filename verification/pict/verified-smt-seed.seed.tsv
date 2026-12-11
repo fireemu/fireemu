@@ -1,0 +1,8 @@
+Receipt	Key	Run
+Valid	Same	Normal
+Valid	Proof	Normal
+Valid	Tool	Normal
+Valid	Same	Forced
+Malformed	Same	Normal
+Symlink	Same	Normal
+Missing	Same	Normal
