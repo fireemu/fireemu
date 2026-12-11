@@ -1,18 +1,29 @@
-"""Compare App Check timestamps through public exchange and management routes."""
+"""Compare App Check metadata through public exchange and management routes."""
 import argparse
+import csv
+import hashlib
 import json
 import pathlib
 import subprocess
 import tempfile
 import time
 import urllib.request
+import uuid
+from contextlib import contextmanager
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 
-def exercise(binary, stamp, reference):
-    project = "demo-observation-time"
-    app = "1:123:web:abc"
-    secret = "abcdef01-2345-4678-9abc-def012345678"
+PROJECT = "demo-appcheck-metadata"
+APP = "1:123:web:abc"
+SECRET = "abcdef01-2345-4678-9abc-def012345678"
+DEBUG_TOKENS = f"/emulator/v1/projects/{PROJECT}/apps/{APP}/debugTokens"
+EXCHANGE = f"/v1/projects/{PROJECT}/apps/{APP}:exchangeDebugToken"
+OBSERVATIONS = "/v1/sessions/default/appCheck/observations"
+
+
+@contextmanager
+def daemon(binary, stamp, reference, *, enabled=True, static_digests=()):
     with tempfile.TemporaryDirectory() as tmp:
         ready = pathlib.Path(tmp, "ready")
         config = pathlib.Path(tmp, "config.json")
@@ -20,11 +31,12 @@ def exercise(binary, stamp, reference):
             "schemaVersion": 1,
             "profile": "emulator",
             "daemon": {"clockStart": stamp},
-            "appCheck": {"enabled": True, "apps": [
-                {"projectId": project, "projectNumber": "123", "appId": app, "enabled": True}
-            ]},
+            "appCheck": {"enabled": enabled, "apps": [
+                {"projectId": PROJECT, "projectNumber": "123", "appId": APP, "enabled": True,
+                 "debugTokenSha256": list(static_digests)}
+            ] if enabled else []},
         }))
-        args = [binary, "up", "--only", "appcheck", "--project", project, "--http-port", "0",
+        args = [binary, "up", "--only", "appcheck", "--project", PROJECT, "--http-port", "0",
                 "--firestore-port", "0", "--ready-file", ready, "--owner-stdin", "--config", config]
         if reference:
             args.extend(["--auth-port", "0", "--ui-port", "0", "--eventarc-port", "0"])
@@ -38,27 +50,19 @@ def exercise(binary, stamp, reference):
             startup = json.loads(ready.read_text())
             base = "http://" + urlsplit(startup["controlUrl"]).netloc
 
-            def request(path, *, body=None, control=False):
+            def request(path, *, body=None, control=False, method=None):
                 headers = {"Content-Type": "application/json"}
                 if control:
                     headers["Authorization"] = "Bearer " + startup["controlToken"]
                 data = json.dumps(body).encode() if body is not None else None
-                with urllib.request.urlopen(urllib.request.Request(base + path, data, headers), timeout=10) as response:
-                    return json.load(response)
+                req = urllib.request.Request(base + path, data, headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as response:
+                        return response.status, json.load(response)
+                except HTTPError as response:
+                    return response.code, json.load(response)
 
-            created = request(f"/emulator/v1/projects/{project}/apps/{app}/debugTokens",
-                              body={"debugToken": secret}, control=True)
-            exchange = request(f"/v1/projects/{project}/apps/{app}:exchangeDebugToken",
-                               body={"debugToken": secret})
-            assert exchange["token"]
-            body = request("/v1/sessions/default/appCheck/observations", control=True)
-            observations = body["observations"]
-            assert len(observations) == 1, observations
-            observation = observations[0]
-            assert (observation["operation"], observation["appId"], observation["admitted"]) == (
-                "exchangeDebugToken", app, True
-            ), observation
-            return observation["at"], created["createdAt"]
+            yield request
         finally:
             child.stdin.close()
             try:
@@ -68,11 +72,138 @@ def exercise(binary, stamp, reference):
                 child.wait(6)
 
 
+def exercise(binary, stamp, reference):
+    with daemon(binary, stamp, reference) as request:
+        status, created = request(DEBUG_TOKENS, body={"debugToken": SECRET}, control=True)
+        assert status == 200
+        status, exchange = request(EXCHANGE, body={"debugToken": SECRET})
+        assert status == 200 and exchange["token"]
+        status, body = request(OBSERVATIONS, control=True)
+        assert status == 200
+        observations = body["observations"]
+        assert len(observations) == 1, observations
+        observation = observations[0]
+        assert (observation["operation"], observation["appId"], observation["admitted"]) == (
+            "exchangeDebugToken", APP, True
+        ), observation
+        return observation["at"], created["createdAt"]
+
+
+def observation_methods(request, availability):
+    table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/appcheck-observation-method.tsv"
+    with table.open(newline="") as stream:
+        rows = [row for row in csv.DictReader(stream, delimiter="\t") if row["Availability"] == availability]
+    results = {}
+    for row in rows:
+        control = row["Control"] == "Authorized"
+        method = row["Method"]
+        status, body = request(OBSERVATIONS, control=control, method=method, body={} if method == "POST" else None)
+        if not control and status == 403:
+            # The existing native and reference error envelopes differ for missing credentials.
+            body = body["error"]["message"]
+        results[f"{availability} {row['Control']} {method}"] = (status, body)
+    # A nonexistent session is still diagnosed before the HTTP method.
+    missing = OBSERVATIONS.replace("/default/", "/missing/")
+    assert request(missing, control=True, method="POST", body={})[0] == 404
+    return results
+
+
+def management(binary, reference):
+    stamp = "2026-02-01T08:00:00Z"
+    with daemon(binary, stamp, reference) as request:
+        registration = request(DEBUG_TOKENS, body={"debugToken": SECRET, "displayName": "Local testing"}, control=True)
+        status, entry = registration
+        assert status == 200, entry
+        listed = request(DEBUG_TOKENS, control=True)
+        metadata = {key: value for key, value in entry.items() if key != "debugToken"}
+        assert listed == (200, {"debugTokens": [metadata]}), listed
+        status, exchange = request(EXCHANGE, body={"debugToken": SECRET})
+        assert status == 200 and exchange["token"]
+        observations = request(OBSERVATIONS, control=True)
+        assert observations[0] == 200 and len(observations[1]["observations"]) == 1, observations
+        token_id = entry["tokenId"]
+        deleted = request(f"{DEBUG_TOKENS}/{token_id}", method="DELETE", control=True)
+        assert deleted == (200, {"deleted": True, "tokenId": token_id}), deleted
+        remaining = request(DEBUG_TOKENS, control=True)
+        assert remaining == (200, {"debugTokens": []}), remaining
+        method_responses = observation_methods(request, "Enabled")
+    with daemon(binary, stamp, reference, enabled=False) as request:
+        assert request(OBSERVATIONS)[0] == 403
+        disabled = request(OBSERVATIONS, control=True)
+        method_responses.update(observation_methods(request, "Disabled"))
+    return {
+        "registration": registration, "listing": listed, "observations": observations,
+        "delete": deleted, "listing after delete": remaining, "observations when disabled": disabled,
+        **method_responses,
+    }
+
+
+def ordered_management(binary, reference):
+    stamp = "2026-02-01T08:00:00Z"
+    fixed = "11234567-89ab-4def-8123-456789abcdef"
+    supplied = [SECRET, "22234567-89ab-4def-8123-456789abcdef", "33234567-89ab-4def-8123-456789abcdef"]
+    fixed_digest = hashlib.sha256(fixed.encode()).hexdigest()
+    with daemon(binary, stamp, reference, static_digests=[fixed_digest]) as request:
+        def exchange(secret):
+            status, response = request(EXCHANGE, body={"debugToken": secret})
+            assert status == 200 and response["token"]
+
+        def create(display_name, secret=None):
+            body = {"displayName": display_name}
+            body.update({"generate": True} if secret is None else {"debugToken": secret})
+            status, row = request(DEBUG_TOKENS, body=body, control=True)
+            assert status == 200 and row["displayName"] == display_name, (status, row)
+            returned_secret = row.pop("debugToken")
+            parsed = uuid.UUID(returned_secret)
+            assert parsed.variant == uuid.RFC_4122 and parsed.version == 4 and str(parsed) == returned_secret
+            assert row["digestPrefix"] == hashlib.sha256(returned_secret.encode()).hexdigest()[:8]
+            if secret is None:
+                exchange(returned_secret)
+            else:
+                assert returned_secret == secret
+            assert set(row) == {"createdAt", "digestPrefix", "displayName", "tokenId"}
+            return row
+
+        def listed(expected):
+            status, response = request(DEBUG_TOKENS, control=True)
+            assert status == 200 and response == {"debugTokens": expected}, (status, response)
+            return response
+
+        exchange(fixed)
+        initial = listed([])
+        first = create("Zulu", supplied[0])
+        generated = create("Alpha")
+        third = create("München", supplied[1])
+        all_rows = listed([first, generated, third])
+        generated_id = generated["tokenId"]
+        deleted = request(f"{DEBUG_TOKENS}/{generated_id}", method="DELETE", control=True)
+        assert deleted == (200, {"deleted": True, "tokenId": generated_id}), deleted
+        remaining = listed([first, third])
+        exchange(fixed)
+        fourth = create("After delete", supplied[2])
+        readded = listed([first, third, fourth])
+        assert [row["tokenId"] for row in (first, generated, third, fourth)] == ["dbg-1", "dbg-2", "dbg-3", "dbg-4"]
+        # The prefix is checked against each implementation's freshly generated UUID above.
+        all_rows["debugTokens"][1]["digestPrefix"] = "<generated>"
+        return {"static-only list": initial, "ordered list": all_rows, "middle delete": deleted,
+                "remaining list": remaining, "list after new registration": readded}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=pathlib.Path)
     parser.add_argument("reference", type=pathlib.Path)
+    parser.add_argument("--management", action="store_true", help="compare management lifecycle metadata")
     args = parser.parse_args()
+    if args.management:
+        rust = management(args.reference.resolve(), True)
+        native = management(args.native.resolve(), False)
+        rust.update(ordered_management(args.reference.resolve(), True))
+        native.update(ordered_management(args.native.resolve(), False))
+        failures = [(name, expected, native[name]) for name, expected in rust.items() if native[name] != expected]
+        assert not failures, ("route, Rust, C", failures)
+        print(f"{len(rust)} App Check management responses match")
+        return
     failures = []
     for fraction in ("", ".125000000", ".000000001"):
         stamp = f"2026-02-01T08:00:00{fraction}Z"

@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def inventory(binary, fixture, scratch, reference, *, configured=True):
+def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=True):
     ready = scratch / "ready.json"
     argv = [str(binary), "up", "--only", "functions" if configured else "firestore",
             "--project", "demo-app", "--http-port", "0", "--firestore-port", "0",
@@ -50,7 +50,14 @@ def inventory(binary, fixture, scratch, reference, *, configured=True):
                 except HTTPError as error:
                     return error.code, json.load(error)
             snapshots = [read()]
-            if not configured:
+            if configured and not enqueue:
+                control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
+                request = Request(control + "/v1/sessions/default/functions", headers=auth)
+                with urlopen(request, timeout=5) as response:
+                    functions = json.load(response)["functions"]
+                control_names = [entry if reference else entry["name"] for entry in functions]
+                assert [entry["name"] for entry in snapshots[0][1]["functions"]] == control_names
+            if not configured or not enqueue:
                 return snapshots
             # Insertion order differs from alphabetical name and schedule order.
             tasks = descriptor["environment"]["CLOUD_TASKS_EMULATOR_HOST"]
@@ -145,6 +152,31 @@ exports.aCallable = onCall(() => "ok");
                 for key in keys:
                     assert ref[1][key] == got[1][key], (profile, phase, key, ref[1][key], got[1][key])
                 assert [f["name"] for f in got[1]["functions"]] == ["zHttp", "mQueue", "aCallable"]
+
+            # A configured manifest replaces the discovered inventory while the same worker serves it.
+            settings_path = directory / "settings.json"
+            settings = json.loads(settings_path.read_text())
+            settings["functions"]["manifest"] = "manifest.json"
+            settings_path.write_text(json.dumps(settings))
+            (directory / "manifest.json").write_text(json.dumps({"functions": [
+                {"name": "mQueue", "generation": 2, "trigger": {"type": "tasks",
+                    "retryConfig": {"maxAttempts": 4}, "rateLimits": {"maxConcurrentDispatches": 7}}},
+                {"name": "zHttp", "generation": 2, "region": "asia-northeast1",
+                 "timeoutSeconds": 29, "trigger": {"type": "http", "callable": False}},
+            ]}))
+            manifests = []
+            for binary, is_reference in ((reference, True), (native, False)):
+                run_dir = directory.parent / ("rust-manifest" if is_reference else "c-manifest")
+                run_dir.mkdir()
+                result, = inventory(binary, directory, run_dir, is_reference, enqueue=False)
+                assert result[0] == 200, result
+                manifests.append(result[1]["functions"])
+            expected, actual = manifests
+            assert actual == expected, (profile, expected, actual)
+            assert [fn["name"] for fn in actual] == ["mQueue", "zHttp"]
+            assert actual[1]["region"] == "asia-northeast1" and actual[1]["timeoutSeconds"] == 29
+            print(json.dumps({"profile": profile, "phase": "configured-manifest",
+                              "inventory": actual}), flush=True)
 
 
 

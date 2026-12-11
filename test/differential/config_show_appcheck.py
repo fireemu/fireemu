@@ -22,7 +22,7 @@ PRIORITY_KEYS = {
     "daemon.pubsubPort", "daemon.tasksPort", "firestore.edition", "firestore.databaseCreateTime",
     "firestore.deletedDatabaseIdCooldownSeconds", "firestore.missingIndexes", "auth.idTokenSigning",
     "auth.improvedEmailPrivacy", "storage.undeclaredBuckets", "functions.clock.tasks", "functions.clock.date",
-    "functions.runner", "functions.source",
+    "functions.manifest", "functions.runner", "functions.source",
     "functions.maxGlobalConcurrency", "functions.taskNameReuse", "database.defaultAccess",
     "pubsub.pushMinimumRedeliveryIntervalMillis",
     "auth.apiKeys", "auth.allowUnsignedCustomTokens",

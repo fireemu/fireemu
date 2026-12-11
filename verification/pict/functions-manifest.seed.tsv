@@ -1,0 +1,6 @@
+Profile	AppCheck	Manifest
+strict	off	Discovery
+strict	off	Subset
+strict	off	BlockingRemoved
+strict	on	UnexportedHttp
+emulator	on	UnexportedHttp
