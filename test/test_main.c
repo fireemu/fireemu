@@ -20523,6 +20523,29 @@ static FEMU_TEST_NOINLINE void test_fs_list_collection_ids_cursor_scope(void) {
   femu_profile_set(&svc.profile, FEMU_PROFILE_STRICT);
   CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", "{\"read_time\":42}", &reply) == 400U);
 
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", "{\"pageSize\":1,\"page_size\":null}", &reply) == 200U);
+  char tok[256], body[512], timestamp[FEMU_RFC3339_MAX_BYTES];
+  CHECK(fsc_has(reply, "\"collectionIds\":[\"alpha\"]") && fsc_json_str(reply, "nextPageToken", tok, sizeof(tok)));
+  CHECK(snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\",\"page_token\":null}", tok) > 0);
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", body, &reply) == 200U);
+  CHECK(fsc_has(reply, "\"collectionIds\":[\"outer\"]") && fsc_has(reply, "nextPageToken"));
+  CHECK(snprintf(body, sizeof(body), "{\"pageToken\":7,\"page_token\":\"%s\"}", tok) > 0);
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", body, &reply) == 400U);
+  CHECK(fsc_has(reply, "\"field\":\"page_token\"") && fsc_has(reply, "(TYPE_STRING), 7"));
+  CHECK(femu_format_rfc3339(now, true, timestamp, NULL) == FEMU_CLOCK_OK);
+  CHECK(snprintf(body, sizeof(body), "{\"readTime\":\"%s\",\"read_time\":null}", timestamp) > 0);
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", body, &reply) == 200U);
+  CHECK(fsc_is(reply, "{\"collectionIds\":[\"alpha\"]}"));
+  CHECK(snprintf(body, sizeof(body), "{\"readTime\":\"%s\",\"read_time\":\"%s\"}", timestamp, timestamp) > 0);
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", body, &reply) == 400U);
+  CHECK(fsc_has(reply, "oneof field 'consistency_selector' is already set. Cannot set 'read_time'"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner",
+                "{\"pageSize\":\"bad\",\"page_size\":1}", &reply) == 400U);
+  CHECK(fsc_has(reply, "\"field\":\"page_size\"") && fsc_has(reply, "(TYPE_INT32)"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner",
+                "{\"requestOptions\":{\"requestTags\":[7]},\"request_options\":{}}", &reply) == 400U);
+  CHECK(fsc_has(reply, "\"field\":\"request_options.request_tags[0]\"") && fsc_has(reply, "(TYPE_STRING), 7"));
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&store);
