@@ -142,6 +142,10 @@ femu_json_err_t femu_json_parse_unsigned(femu_slice_t input, femu_arena_t *arena
  * Bare -0 is negative binary64 zero. Bare positive integers above INT64_MAX through UINT64_MAX are unsigned. */
 femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
 
+/* Compare copies of members from the same parsed object by the first occurrence of each key.
+ * Only parser-owned values have the backing nodes required by this comparator. Never sort the lookup table itself. */
+int femu_json_parsed_member_source_cmp(const void *lhs, const void *rhs);
+
 /* O(log K) binary-search lookup on a parsed `FEMU_JSON_OBJECT` */
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key);
 
