@@ -64,12 +64,17 @@ def exercise(binary, reference, directory, row):
 
         fb = row["Dialect"] == "firebase"
         collection = f"/v0/b/{BUCKET}/o" if fb else f"/storage/v1/b/{BUCKET}/o"
-        if case == "quota":
-            quota = b"k" * 3000
-            media_upload = collection + "?name=quota.bin"
+        def put_media(name, body):
+            media_upload = collection + "?name=" + name
             if not fb:
                 media_upload = "/upload" + media_upload + "&uploadType=media"
-            assert request("POST", media_upload, quota, {"Content-Type": "application/octet-stream"})[0] == 200
+            return request("POST", media_upload, body, {"Content-Type": "application/octet-stream"})
+
+        if case == "quota":
+            quota = b"k" * 3000
+            assert put_media("quota.bin", quota)[0] == 200
+        elif case in ("fault", "promote_fault"):
+            assert put_media("fixture.bin", b"existing bytes")[0] == 200
         baseline = set(files())
         if fb:
             command_headers = {"x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start"}
@@ -135,6 +140,9 @@ def exercise(binary, reference, directory, row):
                 observed.append((failed[0], failed[1].get("Retry-After"), error))
                 observed.append(progress(status()))
                 observed.append(len(session_files()))
+                unchanged = request("GET", obj + "?alt=media")
+                assert unchanged[0] == 200 and unchanged[2] == b"existing bytes"
+                observed.append(unchanged[2])
             if case == "quota":
                 blocked = chunk(len(initial), b"c", final=True)
                 observed.extend([blocked[0], progress(status()), [size for _, size in session_files()],
