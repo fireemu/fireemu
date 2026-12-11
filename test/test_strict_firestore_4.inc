@@ -24,6 +24,7 @@
   X(test_strict_firestore_4_index_canonical_filters) \
   X(test_strict_firestore_4_index_canonical_order) \
   X(test_strict_firestore_4_rules_query_in) \
+  X(test_strict_firestore_4_rules_query_null) \
   X(test_strict_firestore_4_rest_credentials_missing) \
   X(test_strict_firestore_4_rules_list_budget) \
   X(test_strict_firestore_4_rules_budget_then_true) \
@@ -1725,11 +1726,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_many_siblings(void)
 
 /* --- Tokens of a session that signs (`auth.idTokenSigning: session-rsa`) --- */
 
-/* GET of `doc` under the header value `Bearer <token>` (a signed token is longer than `fsc_req`'s buffer). */
-static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, femu_slice_t *rb) {
-  char path[256];
-  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
-  char *value = (char *)femu_arena_alloc(&c->arena, token.len + 8U);
+/* A signed token can exceed the buffer in fsc_req. */
+static uint16_t sf4_signed_request(sf_ctx_t *c, femu_slice_t token, const char *method,
+                                   const char *path, const char *body, femu_slice_t *rb) {
+  char *value = (char *)femu_arena_alloc(&c->arena, token.len + 7U);
   CHECK(value != NULL);
   memcpy(value, "Bearer ", 7U);
   memcpy(value + 7U, token.ptr, token.len);
@@ -1738,7 +1738,13 @@ static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, fem
   hdrs[0].value = femu_slice_from_bytes((const uint8_t *)value, token.len + 7U);
   femu_http_header_t xh[12];
   size_t xhc = 0U;
-  return m6_dispatch_req(&c->svc, &c->arena, c->now, "GET", path, "", hdrs, 1U, femu_slice_from_cstr(""), xh, &xhc, rb);
+  return m6_dispatch_req(&c->svc, &c->arena, c->now, method, path, "", hdrs, 1U, femu_slice_from_cstr(body), xh, &xhc, rb);
+}
+
+static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, femu_slice_t *rb) {
+  char path[256];
+  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
+  return sf4_signed_request(c, token, "GET", path, "", rb);
 }
 
 static femu_slice_t sf4_claims(sf_ctx_t *c, const char *aud, const char *uid, int64_t issued, int64_t expires) {
@@ -1802,6 +1808,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   /* Refused tokens. */
   CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
   CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
+  CHECK(rb.len > 0U && rb.ptr[0] == '{');
+  CHECK(sf4_signed_request(&c, other_project, "POST", FSC_DOCS ":runQuery",
+                           "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}", &rb) == 403U);
+  CHECK(rb.len > 2U && rb.ptr[0] == '[' && rb.ptr[rb.len - 1U] == ']');
+  CHECK(sf_bytes_have(rb.ptr, rb.len, "\"status\":\"PERMISSION_DENIED\""));
   CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U && sf4_get_as(&c, foreign, "own/alice", &rb) == 403U);
   /* An unsigned token of the same claims, and the SDK's mock token even where unsigned tokens are allowed. */
   const char *unsigned_alice = it_unsigned(&c.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", (const char *)alice_claims.ptr);
@@ -3005,6 +3016,57 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
     CHECK(sf4_query(&c, NULL, "qp", both) == 403U);
     sf_close(&c);
   }
+}
+
+/* The reference uses IS_NULL as a concrete null in the rule's abstract resource. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_null(void) {
+  FILE *rows = fopen("verification/pict/firestore-query-null.tsv", "r");
+  CHECK(rows != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), rows) != NULL);
+  CHECK(strcmp(row, "Profile\tOperator\tOwner\n") == 0);
+  size_t count = 0U;
+  while (fgets(row, sizeof(row), rows) != NULL) {
+    char profile[16], op[24], owner[16];
+    CHECK(sscanf(row, "%15s %23s %15s", profile, op, owner) == 3);
+    bool strict = strcmp(profile, "strict") == 0;
+    bool other_field = strcmp(op, "OTHER_FIELD") == 0;
+    bool other_owner = strcmp(owner, "mismatch") == 0;
+    bool duplicate = strcmp(owner, "duplicate") == 0;
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    /* Query planning can report a missing composite index and still run the Rules proof. */
+    c.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+    CHECK(femu_services_set_rules(
+              &c.svc,
+              femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                  "/databases/{db}/documents/c/{d} { allow list: if request.auth != null && "
+                                  "resource.data.owner == request.auth.uid && resource.data.tenant == null; } }"),
+              NULL, NULL) == FEMU_CEL_OK);
+    const char *alice = sf_user(&c, "alice");
+    char unary[144], where[512];
+    int unary_len = snprintf(unary, sizeof(unary),
+                             "{\"unaryFilter\":{\"op\":\"%s\",\"field\":{\"fieldPath\":\"%s\"}}}",
+                             other_field ? "IS_NULL" : op, other_field ? "other" : "tenant");
+    CHECK(unary_len > 0 && (size_t)unary_len < sizeof(unary));
+    int where_len = snprintf(where, sizeof(where),
+                             "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":["
+                             "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"owner\"},\"op\":\"EQUAL\","
+                             "\"value\":{\"stringValue\":\"%s\"}}},%s%s%s]}}",
+                             other_owner ? "bob" : "alice", unary, duplicate ? "," : "", duplicate ? unary : "");
+    CHECK(where_len > 0 && (size_t)where_len < sizeof(where));
+    uint16_t want = strcmp(op, "IS_NULL") == 0 && !other_owner ? 200U : 403U;
+    uint16_t status = sf4_query(&c, alice, "c", where);
+    if (status != want) {
+      fprintf(stderr, "query null case %s %s %s: got %u, want %u\n", profile, op, owner, status, want);
+    }
+    CHECK(status == want);
+    sf_close(&c);
+    count++;
+  }
+  CHECK(feof(rows));
+  CHECK(fclose(rows) == 0);
+  CHECK(count >= 15U);
 }
 
 /* --- The front end's OAuth refusal on REST --- */
