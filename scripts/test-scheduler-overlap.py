@@ -287,6 +287,55 @@ def review_child(scenario):
     print(json.dumps({"review": scenario, **snapshot}), flush=True)
 
 
+WORKER_EXIT_FIXTURE = r"""
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const { onSchedule } = require("firebase-functions/v2/scheduler");
+exports.probe = onSchedule({schedule: "*/5 * * * *", timeZone: "UTC", concurrency: 1}, async event => {
+  fs.appendFileSync("worker-events", event.scheduleTime + "\n");
+  if (Date.parse(event.scheduleTime) !== Date.parse("2026-08-29T12:05:00Z")) return;
+  await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", ""], {stdio: "ignore"});
+    child.once("error", reject);
+    child.once("exit", status => status === 0 ? process.exit(0) : reject(new Error("fixture child failed")));
+  });
+});
+"""
+
+
+def worker_exit_child():
+    control = os.environ["FIREEMU_CONTROL_URL"].rstrip("/") + "/sessions/default"
+    token = os.environ["FIREEMU_CONTROL_TOKEN"]
+    response, _ = request(control + "/clock:advanceTo", {"instant": "2026-08-29T12:10:00Z"}, token)
+    assert response == 200
+    deadline = time.monotonic() + 3
+    while True:
+        status, history = request(control + "/functions/history", token=token)
+        assert status == 200
+        if history["deadLetters"]:
+            break
+        assert time.monotonic() < deadline, history
+        time.sleep(0.02)
+    # C restarts its ordinary worker asynchronously. Read a settled answer rather
+    # than letting an absent worker make the first idle poll look complete.
+    deadline = time.monotonic() + 3
+    while request(control + "/functions", token=token)[1].get("workerReady") is False:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    try:
+        status, report = request(control + ":awaitIdle", {"scope": "runnable", "timeoutSeconds": 0.3}, token)
+    except HTTPError as exc:
+        status, report = exc.code, json.load(exc)
+    terminal_reason = history["deadLetters"][0]
+    description = terminal_reason.get("outcome", terminal_reason.get("lastError", ""))
+    marker = Path("worker-events")
+    result = {"workerExit": True, "terminal": len(history["deadLetters"]),
+              "gone": "runner gone" in description or "worker exited" in description,
+              "callbacks": len(marker.read_text().splitlines()), "status": status, "idle": report.get("idle")}
+    print(json.dumps(result), flush=True)
+    assert result == {"workerExit": True, "terminal": 1, "gone": True, "callbacks": 1, "status": 200, "idle": True}
+
+
 def parent(launcher, sdk, output, mode=None):
     root = Path(__file__).resolve().parent.parent
     output = output.resolve()
@@ -294,7 +343,9 @@ def parent(launcher, sdk, output, mode=None):
     table_name = "scheduler-explicit.tsv" if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")) else ("scheduler-catch-up.tsv" if mode else "scheduler-overlap.tsv")
     with (root / "verification/pict" / table_name).open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
-    if mode == Path("review-probe"):
+    if mode == Path("worker-probe"):
+        rows = [{"Profile": "strict", "Running": "None", "Due": "2"}]
+    elif mode == Path("review-probe"):
         with (root / "verification/pict/scheduler-room-review.tsv").open() as table:
             rows = [{"Profile": "strict", "Running": "Same", "Due": "1", "Review": row["Scenario"],
                      "Overlap": row["Overlap"], "Cap": row["Cap"]}
@@ -331,6 +382,8 @@ def parent(launcher, sdk, output, mode=None):
                 fixture_code = fixture_code.replace("concurrency: 1", "concurrency: 1, timeoutSeconds: 1")
             if scenario == "shared-room":
                 fixture_code = fixture_code.replace("0 0 1 1 *", "*/5 * * * *")
+            if mode == Path("worker-probe"):
+                fixture_code = WORKER_EXIT_FIXTURE
             (fixture / "index.cjs").write_text(fixture_code)
             (fixture / "node_modules").symlink_to(sdk.resolve())
             config = fixture / "fireemu.json"
@@ -339,6 +392,8 @@ def parent(launcher, sdk, output, mode=None):
             }}
             if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
                 settings["scheduler"] = {"overlap": row["Overlap"], "catchUp": row["CatchUp"], "maxCatchUpRuns": 2}
+            if mode == Path("worker-probe"):
+                settings["scheduler"] = {"overlap": "skip-in-flight", "catchUp": "all", "maxCatchUpRuns": 1}
             if scenario is not None:
                 settings["scheduler"] = {
                     "overlap": row["Overlap"],
@@ -367,6 +422,8 @@ def parent(launcher, sdk, output, mode=None):
                 args.extend((row["Overlap"], row["CatchUp"]))
             if scenario is not None:
                 args[-4:] = ["review-child", scenario]
+            elif mode == Path("worker-probe"):
+                args[-4:] = ["worker-exit-child"]
             case_name = "-".join(row.values())
             log_path = output / f"{case_name}.log"
             with log_path.open("wb") as log:
@@ -390,7 +447,9 @@ def parent(launcher, sdk, output, mode=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "review-child":
+    if sys.argv[1] == "worker-exit-child":
+        worker_exit_child()
+    elif sys.argv[1] == "review-child":
         review_child(*sys.argv[2:])
     elif sys.argv[1] == "parallel-child":
         parallel_child(*sys.argv[2:])
