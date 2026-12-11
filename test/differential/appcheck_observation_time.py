@@ -23,7 +23,7 @@ OBSERVATIONS = "/v1/sessions/default/appCheck/observations"
 
 
 @contextmanager
-def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_apps=()):
+def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_apps=(), firestore_mode=None):
     with tempfile.TemporaryDirectory() as tmp:
         ready = pathlib.Path(tmp, "ready")
         config = pathlib.Path(tmp, "config.json")
@@ -31,12 +31,13 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
             "schemaVersion": 1,
             "profile": "emulator",
             "daemon": {"clockStart": stamp},
-            "appCheck": {"enabled": enabled, "apps": [
+            "appCheck": {"enabled": enabled, **({"services": {"firestore": firestore_mode}} if firestore_mode else {}), "apps": [
                 {"projectId": PROJECT, "projectNumber": "123", "appId": APP, "enabled": True,
                  "debugTokenSha256": list(static_digests)}, *extra_apps
             ] if enabled else []},
         }))
-        args = [binary, "up", "--only", "appcheck", "--project", PROJECT, "--http-port", "0",
+        products = "appcheck,firestore" if firestore_mode else "appcheck"
+        args = [binary, "up", "--only", products, "--project", PROJECT, "--http-port", "0",
                 "--firestore-port", "0", "--ready-file", ready, "--owner-stdin", "--config", config]
         if reference:
             args.extend(["--auth-port", "0", "--ui-port", "0", "--eventarc-port", "0"])
@@ -67,7 +68,10 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
                     result = response.code, json.load(response)
                     return (*result, response.headers.get("Cache-Control")) if cache_header else result
 
-            yield request
+            if firestore_mode:
+                yield request, startup["environment"]["FIRESTORE_EMULATOR_HOST"]
+            else:
+                yield request
         finally:
             child.stdin.close()
             try:
