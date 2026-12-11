@@ -11,23 +11,22 @@
 
 #include "femu_fs_webchannel.h"
 #include "femu_server.h"
+#include "femu_wc_resume_policy.h"
 
-/* A connection whose held response the hub completed while it was handling another request: its pipelined requests
- * are read once the hub is no longer running (`femu_server_resume_conn` re-enters the hub). */
-#define WC_MAX_DEFERRED_RESUMES 64U
+#define WC_RESUME_BUDGET 64U
 
 typedef struct {
-  femu_server_t *srv;
-  size_t resume_count;
-  femu_conn_t *resume[WC_MAX_DEFERRED_RESUMES];
-  uint64_t resume_gen[WC_MAX_DEFERRED_RESUMES];
-} wc_glue_t;
+  size_t slot;
+  uint64_t gen;
+} wc_resume_ref_t;
 
-/* The hub keeps a pointer to the glue as its send context; the glue is allocated with the hub. */
+/* Pending resumes belong to live connection slots. The count avoids scanning or waking on an idle reactor. */
 typedef struct {
   femu_wc_hub_t *hub;
+  femu_server_t *srv;
   size_t pending_discards;
-  wc_glue_t glue;
+  size_t pending_resumes;
+  size_t resume_cursor;
 } wc_server_state_t;
 
 static uint64_t monotonic_ms(void) {
@@ -94,32 +93,53 @@ static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, 
   femu_arena_destroy(&arena);
 }
 
-/* The hub completed a held back channel. */
+/* The hub completed a held back channel. Defer buffered HTTP input without changing how the reply is written. */
 static void on_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origin, bool keep_alive,
                     const femu_wc_reply_t *reply) {
-  wc_glue_t *glue = (wc_glue_t *)ctx;
+  wc_server_state_t *st = (wc_server_state_t *)ctx;
   femu_conn_t *c = (femu_conn_t *)conn;
   if (c == NULL || !c->active || c->gen != conn_gen || !c->paused_webchannel) return;
   c->paused_webchannel = false;
-  send_reply(glue->srv, c, origin, keep_alive, reply);
-  if (!c->active) return;
-  if (glue->resume_count < WC_MAX_DEFERRED_RESUMES) {
-    glue->resume[glue->resume_count] = c;
-    glue->resume_gen[glue->resume_count] = conn_gen;
-    glue->resume_count++;
+  if (keep_alive && !c->close_after_write && c->rlen != 0U) {
+    c->wc_resume_pending = true;
+    st->pending_resumes++;
   }
-}
-
-static void run_deferred_resumes(wc_glue_t *glue) {
-  while (glue->resume_count > 0U) {
-    glue->resume_count--;
-    femu_conn_t *c = glue->resume[glue->resume_count];
-    if (c->active && c->gen == glue->resume_gen[glue->resume_count]) femu_server_resume_conn(glue->srv, c);
-  }
+  send_reply(st->srv, c, origin, keep_alive, reply);
 }
 
 static wc_server_state_t *state_of(femu_server_t *srv) {
   return (wc_server_state_t *)srv->webchannel;
+}
+
+static void clear_pending_resume(wc_server_state_t *st, femu_conn_t *c) {
+  if (!c->wc_resume_pending) return;
+  c->wc_resume_pending = false;
+  st->pending_resumes--;
+}
+
+bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
+  wc_server_state_t *st = state_of(srv);
+  if (st == NULL || st->pending_resumes == 0U) return false;
+
+  /* Capture the eligible batch before dispatch: a resumed request can complete another back channel.
+   * Round-robin selection prevents a busy slot from monopolizing the budget. */
+  wc_resume_ref_t ready[WC_RESUME_BUDGET];
+  size_t count = 0U;
+  for (size_t scanned = 0U; scanned < srv->max_conns && count < WC_RESUME_BUDGET; scanned++) {
+    size_t at = st->resume_cursor;
+    st->resume_cursor = femu_wc_resume_next_slot(at, srv->max_conns);
+    const femu_conn_t *c = &srv->conns[at];
+    if (c->active && c->wc_resume_pending) ready[count++] = (wc_resume_ref_t){at, c->gen};
+  }
+  for (size_t i = 0U; i < count && !srv->stop_requested; i++) {
+    wc_resume_ref_t ref = ready[i];
+    femu_conn_t *c = &srv->conns[ref.slot];
+    if (c->active && c->gen == ref.gen && c->wc_resume_pending) {
+      clear_pending_resume(st, c);
+      femu_server_resume_conn(srv, c);
+    }
+  }
+  return count != 0U;
 }
 
 /* The hub, made on first use for the server's profile (production's shapes when Firestore enforces its limits). */
@@ -128,8 +148,8 @@ static femu_wc_hub_t *hub_of(femu_server_t *srv) {
   if (st != NULL) return st->hub;
   st = (wc_server_state_t *)calloc(1U, sizeof(*st));
   if (st == NULL) return NULL;
-  st->glue.srv = srv;
-  st->hub = femu_wc_hub_create(srv->services.profile.enforce_limits, on_send, &st->glue, NULL, NULL, NULL);
+  st->srv = srv;
+  st->hub = femu_wc_hub_create(srv->services.profile.enforce_limits, on_send, st, NULL, NULL, NULL);
   if (st->hub == NULL) {
     free(st);
     return NULL;
@@ -182,7 +202,6 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
   } else {
     send_reply(srv, c, origin, req->keep_alive, &reply);
   }
-  run_deferred_resumes(&state_of(srv)->glue);
   return true;
 }
 
@@ -252,7 +271,9 @@ bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const 
 
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
   const wc_server_state_t *st = state_of(srv);
-  if (st == NULL || st->pending_discards == 0U || timeout_ms == 0) return timeout_ms;
+  if (st == NULL || timeout_ms == 0) return timeout_ms;
+  if (st->pending_resumes != 0U) return 0;
+  if (st->pending_discards == 0U) return timeout_ms;
   uint64_t now_ms = monotonic_ms();
   for (size_t i = 0U; i < srv->max_conns; i++) {
     const femu_conn_t *c = &srv->conns[i];
@@ -288,12 +309,12 @@ void femu_fs_webchannel_tick(femu_server_t *srv) {
     }
   }
   femu_wc_tick(st->hub, now_ms);
-  run_deferred_resumes(&st->glue);
 }
 
 void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c) {
   wc_server_state_t *st = state_of(srv);
   if (st == NULL) return;
+  clear_pending_resume(st, c);
   if (c->wc_discard_deadline_ms != 0U) (void)finish_discard(st, c);
   if (!c->paused_webchannel) return;
   c->paused_webchannel = false;

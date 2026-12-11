@@ -61,6 +61,12 @@ Time zones: scheduled functions resolve IANA zones only from the database compil
 4. **Toolchains & Runtime**:
    - Clang/C11 compiler, OS `malloc`/`free`, F\*, Pulse, KaRaMeL, PAL, CBMC, Z3, and TLC constitute the toolchain TCB.
 
+## Firestore WebChannel CI=1 HTTP/1 resumption
+
+Completing a held WebChannel response sends it through the existing HTTP connection output queue. If the live connection has buffered input, its slot is marked pending. The next outer reactor turn captures a bounded round-robin batch of slot and generation pairs. Only still-live matching generations drain buffered HTTP requests. Requests completed by that dispatch can become eligible in a following turn. Closing clears a pending slot, and pending input alone makes the next reactor poll nonblocking. The virtual clock and monotonic WebChannel deadlines retain their existing roles.
+
+`FsWebChannelResume` checks later-turn dispatch, HTTP reply ordering, and slot generation ownership with two abstract sockets. Its tracked negative configurations dispatch immediately, dispatch a stale generation, or reverse the HTTP replies. PAL proves the portable slot rotation and CBMC checks rotation and exact coverage on up to four slots, with cursor bounds also checked over the symbolic machine-size range. Loopback tests exercise real HTTP replacement, termination, and ordinary forward-map completion, including two pipelined requests behind the held response. In the native and Rust daemons, a superseded or terminated empty CI=1 body ends before the buffered readiness and missing-document responses. The native held response uses Content-Length; the Rust streamed response uses chunked framing. The socket loop and the connection-to-hub ownership mapping remain the runtime boundary. Continuous response bodies and Listen/Write service delivery are outside this extension.
+
 ## Firestore WebChannel oversized HTTP/1 body reads
 
 `FsWebChannelBody.tla` and its TLC configurations check the receive, expire, and close transitions for oversized Content-Length bodies with a symbolic form limit of one byte and drain cap of three bytes. The model checks that a strict session is removed only after an oversized read completes or the peer interrupts its input, and the final results are exclusive. It also checks that the interim response is limited to requests that expect it and still need a read. The configurations that classify the body from its declared cap or end the session at header admission each violate an invariant.

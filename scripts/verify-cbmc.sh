@@ -221,5 +221,7 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "" "--obje
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
+harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

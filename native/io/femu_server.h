@@ -218,6 +218,7 @@ typedef struct {
    * completes it; a form body over the bound is read and discarded (`wc_discard_remaining` bytes more) before its
    * refusal is answered. */
   bool paused_webchannel;
+  bool wc_resume_pending; /* A completed back channel left buffered HTTP input for the next outer turn. */
   uint64_t wc_discard_remaining;
   uint64_t wc_discard_deadline_ms;
   /* These slices borrow rbuf, which the socket reader does not change while it discards the body. */
@@ -454,6 +455,8 @@ size_t femu_fs_webchannel_max_body(femu_server_t *srv);
 bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
 void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c);
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms);
+/* Resume at most one batch from the previous turn; true forces this turn's poll to be nonblocking. */
+bool femu_fs_webchannel_resume_pending(femu_server_t *srv);
 void femu_fs_webchannel_tick(femu_server_t *srv);
 void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c);
 void femu_fs_webchannel_destroy(femu_server_t *srv);

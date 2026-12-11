@@ -1,0 +1,10 @@
+Completion	Buffered	Disposition
+replace	readiness	keep
+terminate	missing	keep
+forward	readiness	close
+forward	none	keep
+replace	none	close
+terminate	none	close
+replace	missing	close
+terminate	readiness	close
+forward	missing	close

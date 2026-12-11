@@ -322,9 +322,13 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   c->fd = -1;
 }
 
+static bool webchannel_input_paused(const femu_conn_t *c) {
+  return c->paused_webchannel || c->wc_resume_pending;
+}
+
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
-  bool paused = (c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel);
+  bool paused = (c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
   bool want_write = (c->wpos < c->wlen);
   bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
   uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
@@ -3460,7 +3464,7 @@ static void queue_http1_continue(femu_server_t *srv, femu_conn_t *c, const femu_
 
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
-         !c->paused_tx_lock && !c->paused_webchannel && c->rlen > 0U) {
+         !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
@@ -3586,7 +3590,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       memmove(c->rbuf, c->rbuf + consumed, rem);
     }
     c->rlen = rem;
-    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel) {
+    if (c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
       break;
     }
@@ -3602,7 +3606,7 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
   femu_server_sync_conn_events(srv, c);
-  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !c->paused_webchannel &&
+  if (!c->paused_fn_proxy && !c->paused_await_idle && !c->paused_tx_lock && !webchannel_input_paused(c) &&
       !c->close_after_write && c->rlen > 0U) {
     drain_http1_buffer(srv, c);
   }
@@ -3626,7 +3630,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
   for (size_t chunks = 0U;
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
-       !((c->paused_fn_proxy || c->paused_await_idle || c->paused_webchannel) && c->rlen > 0U);
+       !((c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
        chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
@@ -3705,7 +3709,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
-    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || c->paused_webchannel) {
+    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || webchannel_input_paused(c)) {
       break;
     }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {
@@ -3735,8 +3739,8 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     }
     return;
   }
-  if (c->paused_webchannel) {
-    /* A held back channel whose client went away: closing releases it. */
+  if (webchannel_input_paused(c)) {
+    /* Closing releases a held back channel or discards its pending resume. */
     if (c->peer_eof) {
       conn_close(srv, c);
       return;
@@ -4307,12 +4311,15 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv->stop_requested) {
     return false;
   }
+  bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
+  if (srv->stop_requested) return false;
+
   /* Fire any virtual timers already due, and clamp `timeout_ms` when following real time */
   femu_i128_t now_pre = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(
       &srv->timers, now_pre, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
 
-  int eff_timeout = timeout_ms;
+  int eff_timeout = resumed_webchannel ? 0 : timeout_ms;
   femu_i128_t next_dl;
   if (eff_timeout != 0 && femu_timer_queue_peek_deadline(&srv->timers, &next_dl)) {
     if (femu_i128_cmp(next_dl, now_pre) <= 0) {

@@ -29,7 +29,9 @@
   X(test_fs_webchannel_server_live) \
   X(test_fs_webchannel_pict_rows) \
   X(test_fs_webchannel_server_body_limits) \
-  X(test_fs_webchannel_body_refusal_pict)
+  X(test_fs_webchannel_body_refusal_pict) \
+  X(test_fs_webchannel_resume_pict) \
+  X(test_fs_webchannel_resume_public)
 
 /* --- Fixtures --- */
 
@@ -1836,4 +1838,209 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
   CHECK(feof(table));
   CHECK(fclose(table) == 0);
   CHECK(rows >= 6U);
+}
+
+/* The glue completes a held response inline but dispatches any buffered request from the reactor boundary. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_pict(void) {
+  FILE *table = fopen("verification/pict/fs-webchannel-resume.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL && strcmp(row, "Completion\tBuffered\tDisposition\n") == 0);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char completion[16], input[16], disposition[8];
+    CHECK(sscanf(row, "%15s\t%15s\t%7s", completion, input, disposition) == 3);
+    bool replace = strcmp(completion, "replace") == 0;
+    bool terminate = strcmp(completion, "terminate") == 0;
+    bool readiness = strcmp(input, "readiness") == 0;
+    bool missing = strcmp(input, "missing") == 0;
+    bool close_pending = strcmp(disposition, "close") == 0;
+    CHECK(replace || terminate || strcmp(completion, "forward") == 0);
+    CHECK(readiness || missing || strcmp(input, "none") == 0);
+    CHECK(close_pending || strcmp(disposition, "keep") == 0);
+
+    static const char kReady[] = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    static const char kMissing[] =
+        "GET /v1/projects/demo-wc/databases/(default)/documents/c/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const char *buffered = readiness ? kReady : missing ? kMissing : "";
+
+    femu_server_t srv;
+    femu_profile_t profile;
+    fswc_server_open(&srv, &profile, false);
+    char req[1024], resp[4096];
+    snprintf(req, sizeof(req),
+             "POST %s&RID=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 7\r\n\r\ncount=0", FSWC_PATH);
+    size_t got = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, strlen(req),
+                                   (uint8_t *)resp, sizeof(resp));
+    CHECK(got > 0U && fswc_live_status(resp) == 200U);
+    const char *hdr = strcasestr(resp, "X-HTTP-Session-Id: ");
+    char sid[33];
+    CHECK(hdr != NULL && sscanf(hdr, "X-HTTP-Session-Id: %32s", sid) == 1 && strlen(sid) == 32U);
+
+    /* First GET holds its response, the next request belongs to the same HTTP connection. */
+    snprintf(req, sizeof(req),
+             "GET %s&RID=rpc&SID=%s&AID=0&TYPE=xmlhttp&CI=1&TO=60000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n%s",
+             FSWC_PATH, sid, buffered);
+    int back_fd = fswc_live_send(&srv, req);
+    got = 0U;
+    fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 20, false);
+    CHECK(got == 0U);
+    femu_conn_t *held = NULL;
+    for (size_t i = 0U; i < srv.max_conns; i++) {
+      if (srv.conns[i].active && srv.conns[i].paused_webchannel) {
+        CHECK(held == NULL);
+        held = &srv.conns[i];
+      }
+    }
+    CHECK(held != NULL && held->rlen == strlen(buffered));
+
+    /* Dispatch the ordinary completion from the glue seam so the test can inspect the boundary before stepping. */
+    int trigger_fd = fswc_live_send(&srv, kReady);
+    got = 0U;
+    fswc_live_read(&srv, trigger_fd, resp, sizeof(resp), &got, 2000, true);
+    CHECK(got > 0U && fswc_live_status(resp) == 200U);
+    femu_conn_t *trigger = NULL;
+    for (size_t i = 0U; i < srv.max_conns; i++) {
+      if (srv.conns[i].active && &srv.conns[i] != held && srv.conns[i].proto == FEMU_CONN_PROTO_HTTP1) {
+        CHECK(trigger == NULL);
+        trigger = &srv.conns[i];
+      }
+    }
+    CHECK(trigger != NULL);
+    if (replace || terminate) {
+      snprintf(req, sizeof(req),
+               "GET %s&RID=rpc&SID=%s&AID=0&CI=1&TYPE=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+               FSWC_PATH, sid, replace ? "xmlhttp" : "terminate");
+    } else {
+      static const char kForm[] = "count=1&ofs=0&req0___data__=%7B%7D";
+      snprintf(req, sizeof(req),
+               "POST %s&RID=2&SID=%s&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %zu\r\n\r\n%s",
+               FSWC_PATH, sid, sizeof(kForm) - 1U, kForm);
+    }
+    femu_http1_req_t request;
+    CHECK(femu_http1_parse_request(femu_slice_from_cstr(req), 4096U, false, &request) == FEMU_WIRE_OK);
+    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request));
+    CHECK(held->active && !held->paused_webchannel && held->rlen == strlen(buffered));
+    CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == (*buffered ? 0 : -1));
+    if (close_pending) {
+      uint64_t old_gen = held->gen;
+      femu_server_close_conn(&srv, held);
+      CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+      int reopened[2], reopen_count = 0;
+      while (!held->active && reopen_count < 2) {
+        int fd = fswc_live_send(&srv, kReady);
+        reopened[reopen_count++] = fd;
+        got = 0U;
+        fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 30, false);
+        CHECK(got > 0U && fswc_live_status(resp) == 200U);
+        const char *end = strstr(resp, "\r\n\r\n");
+        const char *length = strcasestr(resp, "Content-Length: ");
+        CHECK(end != NULL && length != NULL && length < end);
+        CHECK((size_t)(end + 4 - resp) + strtoul(length + 16, NULL, 10) == got);
+      }
+      CHECK(held->active && held->gen != old_gen && !held->wc_resume_pending);
+      for (int i = 0; i < reopen_count; i++) close(reopened[i]);
+    } else {
+      got = 0U;
+      fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 30, false);
+      CHECK(got > 0U && fswc_live_status(resp) == 200U);
+      const char *end = strstr(resp, "\r\n\r\n");
+      const char *length = strcasestr(resp, "Content-Length: ");
+      CHECK(end != NULL && length != NULL && length < end);
+      size_t first = (size_t)(end + 4 - resp) + strtoul(length + 16, NULL, 10);
+      CHECK(first <= got);
+      if (*buffered) {
+        CHECK(first < got && fswc_live_status(resp + first) == (readiness ? 200U : 404U));
+      } else {
+        CHECK(first == got);
+      }
+    }
+    close(back_fd);
+    close(trigger_fd);
+    femu_server_destroy(&srv);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 9U);
+}
+
+/* A normal HTTP completion may end a different connection's back channel. That socket's two pending
+ * requests remain in the HTTP input buffer until the next outer reactor turn. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_public(void) {
+  static const char requests[] =
+      "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+      "GET /v1/projects/demo-wc/databases/(default)/documents/c/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  static const char form[] = "count=1&ofs=0&req0___data__=%7B%7D";
+  for (unsigned trigger = 0U; trigger < 3U; trigger++) {
+    femu_server_t srv;
+    femu_profile_t profile;
+    fswc_server_open(&srv, &profile, false);
+    char req[1024], resp[4096] = {0}, sid[33];
+    int n = snprintf(req, sizeof(req),
+                     "POST %s&RID=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 7\r\n\r\ncount=0", FSWC_PATH);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    int open_fd = fswc_live_send(&srv, req);
+    size_t got = 0U;
+    fswc_live_read(&srv, open_fd, resp, sizeof(resp), &got, 2000, true);
+    CHECK(got > 0U && fswc_live_status(resp) == 200U);
+    const char *header = strcasestr(resp, "X-HTTP-Session-Id: ");
+    CHECK(header != NULL && sscanf(header, "X-HTTP-Session-Id: %32s", sid) == 1 && strlen(sid) == 32U);
+    close(open_fd);
+
+    n = snprintf(req, sizeof(req),
+                 "GET %s&RID=rpc&SID=%s&AID=0&TYPE=xmlhttp&CI=1&TO=60000 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n%s",
+                 FSWC_PATH, sid, requests);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    int back_fd = fswc_live_send(&srv, req);
+    femu_conn_t *back = NULL;
+    for (unsigned spins = 0U; spins < 100U && back == NULL; spins++) {
+      CHECK(femu_server_step(&srv, 1));
+      for (size_t i = 0U; i < srv.max_conns; i++) {
+        femu_conn_t *candidate = &srv.conns[i];
+        if (candidate->active && candidate->paused_webchannel && candidate->rlen == sizeof(requests) - 1U) {
+          back = candidate;
+          break;
+        }
+      }
+    }
+    CHECK(back != NULL);
+    uint64_t generation = back->gen;
+    if (trigger == 2U) {
+      n = snprintf(req, sizeof(req),
+                   "POST %s&RID=2&SID=%s&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %zu\r\n\r\n%s",
+                   FSWC_PATH, sid, sizeof(form) - 1U, form);
+    } else {
+      n = snprintf(req, sizeof(req),
+                   "GET %s&RID=rpc&SID=%s&AID=0&CI=1&TYPE=%s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                   FSWC_PATH, sid, trigger == 0U ? "xmlhttp" : "terminate");
+    }
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    int trigger_fd = fswc_live_send(&srv, req);
+    for (unsigned spins = 0U; spins < 100U && back->paused_webchannel; spins++) CHECK(femu_server_step(&srv, 1));
+    CHECK(back->active && back->gen == generation && !back->paused_webchannel);
+    CHECK(back->rlen == sizeof(requests) - 1U && memcmp(back->rbuf, requests, back->rlen) == 0);
+    CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == 0);
+    CHECK(femu_server_step(&srv, 0));
+    CHECK(back->active && back->gen == generation && back->rlen == 0U);
+    CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+
+    got = 0U;
+    fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 30, false);
+    size_t pos = 0U;
+    const uint16_t expected[] = {200U, 200U, 404U};
+    for (size_t i = 0U; i < sizeof(expected) / sizeof(expected[0]); i++) {
+      CHECK(pos < got && fswc_live_status(resp + pos) == expected[i]);
+      const char *head_end = strstr(resp + pos, "\r\n\r\n");
+      const char *len = strcasestr(resp + pos, "Content-Length: ");
+      CHECK(head_end != NULL && len != NULL && len < head_end);
+      size_t body_len = strtoul(len + 16, NULL, 10);
+      if (i == 0U && trigger != 2U) CHECK(body_len == 0U);
+      pos = (size_t)(head_end + 4 - resp) + body_len;
+    }
+    CHECK(pos == got);
+    close(back_fd);
+    close(trigger_fd);
+    femu_server_destroy(&srv);
+  }
 }
