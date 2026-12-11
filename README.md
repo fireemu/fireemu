@@ -146,6 +146,10 @@ make verify-pal
 
 For the same arena changes and three PAL jobs on macOS, a cold run took 925 seconds and a fresh worktree seeded with its 37 success markers took 43 seconds. Both runs reported 145 verified kernels and zero assumptions. Use `sh scripts/verify-pal.sh --no-cache` for an independent run.
 
+### Reusing TLC checks across worktrees
+
+The supported local `tla2tools` launcher reuses completed checks in the canonical checkout's `build/tla-verified-v1/`. The key covers transitive module inputs, the configuration, the selected TLC and Java runtime, and worker settings. Each worktree keeps separate TLC scratch directories. An unknown launcher, unresolved module, or external Java option runs the check without a shared receipt. Mismatched or damaged receipts also cause a fresh check. Keep the directory on trusted local storage. Set `FEMU_TLA_CACHE_DIR` to override it, or set it to an empty value to disable the shared store. Use `sh scripts/verify-tla.sh --no-cache` for independent execution and `python3 scripts/test-tla-cache.py` for the launcher fixture.
+
 ### Mutation testing
 
 `sh scripts/run-mutation.sh [tmtc analyze options]` (what `make verify-mutation` runs) prepares the tree and runs `tmtc`. The test suites are grouped in `test/suites/*.suite` (each suite in exactly one group, checked by `scripts/check-test-suites.sh`); `tmtc` runs each group once to record which mutation sites it reaches, then replays a mutant against only those groups and stops at the first that kills it. Builds are incremental (objects under `build/obj/<compiler>/`), so a mutant that needs a rebuild recompiles one file, and `tmt.toml` runs 16 jobs, since the suites mostly wait on sockets and the Node worker. On the first 781 mutants of the compatibility work this took 5 min 45 s instead of 34 min 54 s, with identical verdicts. Do not rebuild `build/` in the same tree while `tmtc` runs: the probes run the instrumented binaries there.

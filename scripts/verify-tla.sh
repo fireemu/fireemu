@@ -11,9 +11,21 @@ fi
 
 femu_verify_init tla build/tla-cache "$@"
 
-# ラッパースクリプトの内容と、既定の場所にあるjarの内容をツール識別子にする。
-tla_jar=${TLA2TOOLS_JAR:-"$HOME/.agents/tools/issue-mece-agent/jars/tla2tools.jar"}
-TLA_ID=$({ cat "$tla_bin"; if [ -f "$tla_jar" ]; then cat "$tla_jar"; fi; } | femu_sha256_stdin)
+# A receipt covers this check's exact semantic inputs and the supported JVM invocation.
+# Leave legacy per-checkout stamps untouched. Their keys did not include the JVM or workers.
+TLC_SHARED_CACHE=
+if TLC_TOOL_ID=$(python3 scripts/tla-cache-key.py "$tla_bin" "$FEMU_SCRATCH"); then
+  common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common_dir=
+  if [ -n "$common_dir" ]; then
+    canonical=$(cd "$(dirname "$common_dir")" && pwd)
+    shared=${FEMU_TLA_CACHE_DIR-"$canonical/build/tla-verified-v1"}
+    if [ -n "$shared" ] && mkdir -p "$shared" 2>/dev/null &&
+       IFS= read -r TLC_JAVA <"$FEMU_SCRATCH/java.path" && IFS= read -r TLC_JAR <"$FEMU_SCRATCH/jar.path"; then
+      TLC_SHARED_CACHE=$shared
+    fi
+  fi
+fi
+
 # モデルを並列に走らせるので軽いモデルのワーカー数は抑え、状態数が桁違いに多いモデルだけ全コアを使う。
 TLC_WORKERS_LIGHT=${FEMU_TLC_WORKERS:-2}
 TLC_WORKERS_HEAVY=${FEMU_TLC_WORKERS_HEAVY:-auto}
@@ -26,7 +38,11 @@ tlc() {
   tmp="$FEMU_SCRATCH/jtmp-$1"
   shift
   mkdir -p "$tmp"
-  JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
+  if [ -n "$TLC_SHARED_CACHE" ]; then
+    JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$tmp" "$TLC_JAVA" -jar "$TLC_JAR" "$@"
+  else
+    JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
+  fi
 }
 
 run_tlc() {
@@ -44,14 +60,81 @@ run_tlc() {
   printf '%s\n' "$out" | grep -E 'states generated, .* distinct states found' | tail -n 1 | sed 's/^/tla-summary: /'
 }
 
-# 3番目以降の引数は、モデルがEXTENDSする別のモジュールのファイル（変わったら検査し直す）。
+# The scratch paths are unique per execution. The model, config and worker arguments are stable.
+tlc_receipt_key() {
+  name=$1
+  config=$2
+  mode=$3
+  workers=$4
+  expected=$5
+  shift 5
+  case "$workers" in
+    auto) ;;
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if [ -z "$TLC_SHARED_CACHE" ] || ! IFS= read -r closure <"$FEMU_SCRATCH/closure-$name.sha256"; then
+    return 1
+  fi
+  cfg=$(femu_sha256_stdin <"$config") || return 1
+  supplemental=
+  for dependency do
+    digest=$(femu_sha256_stdin <"$dependency") || return 1
+    supplemental="$supplemental $dependency=$digest"
+  done
+  printf '%s\n' "$TLC_TOOL_ID" "$FEMU_SCRIPT_ID" "$name" "$config" "$mode" "$workers" "$expected" "$closure" "$cfg" "$supplemental" |
+    femu_sha256_stdin
+}
+
+tlc_receipt_checksum() {
+  printf '%s\n%s\n' "${1##*/}" "$2" | femu_sha256_stdin
+}
+
+run_tlc_with_receipt() {
+  receipt=$1
+  shift
+  if [ -z "$receipt" ]; then
+    "$@"
+    return
+  fi
+  if [ "$FEMU_NO_CACHE" = 0 ] && [ -f "$receipt" ] &&
+     { IFS= read -r summary && IFS= read -r checksum && ! IFS= read -r extra && [ -z "$extra" ]; } <"$receipt"; then
+    case "$summary" in
+      'tla-summary: '*)
+        if [ "$(tlc_receipt_checksum "$receipt" "$summary")" = "$checksum" ]; then
+          printf '%s (shared TLC receipt)\n' "$summary"
+          return
+        fi
+        ;;
+    esac
+  fi
+  if output=$("$@"); then
+    printf '%s\n' "$output"
+  else
+    printf '%s\n' "$output"
+    return 1
+  fi
+  case "$output" in
+    'tla-summary: '*)
+      if pending=$(mktemp "$TLC_SHARED_CACHE/.publish.XXXXXX" 2>/dev/null); then
+        trap 'rm -f "$pending"' EXIT
+        if checksum=$(tlc_receipt_checksum "$receipt" "$output") &&
+           printf '%s\n%s\n' "$output" "$checksum" >"$pending"; then
+          mv -f "$pending" "$receipt" || true
+        fi
+      fi
+      ;;
+  esac
+}
+
 schedule_tlc() {
   name=$1
   workers=$2
   shift 2
-  digest=$({ printf 'tla=%s\n' "$TLA_ID"
-             cat "verification/tla/$name.tla" "verification/tla/$name.cfg" "$@"; } | femu_sha256_stdin)
-  femu_schedule "$name" "$digest" run_tlc "$name" "$workers"
+  receipt=
+  if key=$(tlc_receipt_key "$name" "verification/tla/$name.cfg" positive "$workers" "" "$@"); then
+    receipt="$TLC_SHARED_CACHE/$name@$key.ok"
+  fi
+  femu_schedule "$name" - run_tlc_with_receipt "$receipt" run_tlc "$name" "$workers"
 }
 
 # 不具合版の設定（`<モデル>.<不具合>.cfg`）では、名前を挙げた不変条件が破れることを確かめる。
@@ -60,9 +143,10 @@ run_tlc_expect_violation() {
   name=$1
   variant=$2
   invariant=$3
+  rc=0
   out=$(tlc "$name-$variant" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
-    -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || true
-  if ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
+    -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || rc=$?
+  if [ "$rc" -ne 12 ] || ! printf '%s\n' "$out" | grep -Fq "Error: Invariant $invariant is violated"; then
     printf '%s\n' "$out"
     echo "$name.$variant: expected $invariant to be violated" >&2
     return 1
@@ -74,13 +158,17 @@ schedule_tlc_violation() {
   name=$1
   variant=$2
   invariant=$3
-  digest=$({ printf 'tla=%s\nexpect=%s\n' "$TLA_ID" "$invariant"
-             cat "verification/tla/$name.tla" "verification/tla/$name.$variant.cfg"; } | femu_sha256_stdin)
-  femu_schedule "$name.$variant" "$digest" run_tlc_expect_violation "$name" "$variant" "$invariant"
+  receipt=
+  if key=$(tlc_receipt_key "$name" "verification/tla/$name.$variant.cfg" negative "$TLC_WORKERS_LIGHT" "$invariant"); then
+    receipt="$TLC_SHARED_CACHE/$name.$variant@$key.ok"
+  fi
+  femu_schedule "$name.$variant" - run_tlc_with_receipt "$receipt" run_tlc_expect_violation "$name" "$variant" "$invariant"
 }
 
 FEMU_SUMMARY_RE='^tla-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
+schedule_tlc TlaCachePublication "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TlaCachePublication partial VerifiedReceiptsOnly
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
             FirestoreTxListen FirestoreZeroCountClock FirestoreOrdinaryCountClock FirestoreNamespaceClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity FunctionsTaskNameRetention FunctionsTaskTombstoneBudget FunctionsTaskDelete FunctionsTaskRegionIdentity FunctionsTaskStatistics BlockingAuthRevalidation RunnerSecretEnvQueue \
