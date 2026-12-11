@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_appcheck.h"
 #include "femu_clock.h"
 #include "femu_json.h"
 #include "femu_services.h"
@@ -360,12 +361,19 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
     session_release(&row);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }
+  femu_appcheck_t *appcheck = services != NULL ? services->appcheck : NULL;
+  femu_appcheck_project_restore_t *prepared;
+  if (!femu_appcheck_prepare_session_transition(appcheck, project, &prepared)) {
+    session_release(&row);
+    return refuse(message, message_cap, 500U, "INTERNAL");
+  }
   row.serial = ++reg->last_serial;
   size_t at = 0U;
   while (at < reg->count && strcmp(reg->rows[at].name, row.name) < 0) at++;
   memmove(&reg->rows[at + 1U], &reg->rows[at], (reg->count - at) * sizeof(reg->rows[0]));
   reg->rows[at] = row;
   reg->count++;
+  femu_appcheck_commit_session_creation(appcheck, prepared);
   return 200U;
 }
 
@@ -622,11 +630,13 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
 
 /* `NOT_FOUND : no session "<name>" (POST /v1/sessions creates one)`. The name comes from the request path, so it is
  * repeated only when it is short printable ASCII (Rust's `{:?}` then only escapes `"` and `\`). */
-static bool reply_no_session(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session) {
+bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session) {
   char message[2U * 128U + 96U];
   size_t n = 0U;
-  bool repeat = session.len <= 128U;
-  for (size_t i = 0U; repeat && i < session.len; i++) repeat = session.ptr[i] >= 0x20U && session.ptr[i] < 0x7FU;
+  bool repeat = session.len > 0U && session.len <= 128U;
+  for (size_t i = 0U; repeat && i < session.len; i++) {
+    repeat = session.ptr[i] >= 0x20U && session.ptr[i] < 0x7FU && session.ptr[i] != '/';
+  }
   if (!repeat) return route_error(srv, reply, 404U, "NOT_FOUND");
   n = (size_t)snprintf(message, sizeof(message), "NOT_FOUND : no session \"");
   for (size_t i = 0U; i < session.len; i++) {
@@ -864,7 +874,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
   if (action_len == 1U && rest.ptr[name_len] == '/') action_len = 0U;
   if (session.len == 0U) return route_error(srv, reply, 404U, "NOT_FOUND");
   const char *project = femu_sessions_project(reg, session);
-  if (project == NULL) return reply_no_session(srv, reply, session);
+  if (project == NULL) return femu_control_session_not_found(srv, reply, session);
   if (action_len > 0U) {
     if (strcmp(project, reg->default_project) == 0) return false; /* the server's own routes */
     return named_session_route(srv, req, reply, reg, session, project,

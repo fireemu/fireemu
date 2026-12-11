@@ -506,8 +506,14 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
-  if (!scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) return 500U;
+  femu_appcheck_project_restore_t *appcheck;
+  if (!femu_appcheck_prepare_session_transition(svc->appcheck, project, &appcheck)) return 500U;
+  if (!scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) {
+    femu_appcheck_project_restore_destroy(appcheck);
+    return 500U;
+  }
   femu_fs_timeline_replace(svc, &project, NULL);
+  femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   return femu_sessions_remove(reg, session);
 }
 

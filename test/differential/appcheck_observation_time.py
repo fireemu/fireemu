@@ -23,7 +23,7 @@ OBSERVATIONS = "/v1/sessions/default/appCheck/observations"
 
 
 @contextmanager
-def daemon(binary, stamp, reference, *, enabled=True, static_digests=()):
+def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_apps=()):
     with tempfile.TemporaryDirectory() as tmp:
         ready = pathlib.Path(tmp, "ready")
         config = pathlib.Path(tmp, "config.json")
@@ -33,7 +33,7 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=()):
             "daemon": {"clockStart": stamp},
             "appCheck": {"enabled": enabled, "apps": [
                 {"projectId": PROJECT, "projectNumber": "123", "appId": APP, "enabled": True,
-                 "debugTokenSha256": list(static_digests)}
+                 "debugTokenSha256": list(static_digests)}, *extra_apps
             ] if enabled else []},
         }))
         args = [binary, "up", "--only", "appcheck", "--project", PROJECT, "--http-port", "0",
@@ -189,12 +189,93 @@ def ordered_management(binary, reference):
                 "remaining list": remaining, "list after new registration": readded}
 
 
+def named_sessions(binary, reference):
+    stamp = "2026-02-01T08:00:00Z"
+    other_project = "demo-appcheck-second"
+    other_app = "1:456:web:def"
+    name = "test-run-two"
+    scope = f"/v1/sessions/{name}"
+    named_observations = f"{scope}/appCheck/observations"
+    named_tokens = f"/emulator/v1/projects/{other_project}/apps/{other_app}/debugTokens"
+    fixed_secret = "11234567-89ab-4def-8123-456789abcdef"
+    digest = hashlib.sha256(fixed_secret.encode()).hexdigest()
+    apps = [{"projectId": other_project, "projectNumber": "456", "appId": other_app, "enabled": True,
+             "debugTokenSha256": [digest]}]
+    with daemon(binary, stamp, reference, extra_apps=apps) as request:
+        def control(path, *, body=None, method=None):
+            return request(path, control=True, body=body, method=method)
+
+        def exchange(project, app, secret=SECRET):
+            status, payload = request(f"/v1/projects/{project}/apps/{app}:exchangeDebugToken",
+                                      body={"debugToken": secret})
+            assert status == 200 and payload["token"]
+
+        def clock(path):
+            status, payload = control(path)
+            assert status == 200, (path, payload)
+            return payload["clock"]
+
+        def create():
+            response = control("/v1/sessions", body={"name": name, "project": other_project})
+            assert response[0] == 200, response
+            return response
+
+        assert control(named_tokens, body={"debugToken": SECRET})[0] == 200
+        exchange(other_project, other_app)
+        before_creation = control(named_observations)
+        created = create()
+        named_tokens_created = control(named_tokens)
+        assert control(DEBUG_TOKENS, body={"debugToken": SECRET})[0] == 200
+        exchange(PROJECT, APP)
+        default_before = control(OBSERVATIONS)
+        named_before = control(named_observations)
+        first_clocks = (clock("/v1/sessions/default"), clock(scope))
+        assert first_clocks[0] == first_clocks[1] and first_clocks[0]["clock"] == stamp
+        advance_status, advance = control("/v1/sessions/default/clock:advance", body={"seconds": 9})
+        assert advance_status == 200, advance
+        exchange(other_project, other_app)
+        named_after = control(named_observations)
+        default_after = control(OBSERVATIONS)
+        next_clocks = (clock("/v1/sessions/default"), clock(scope))
+        assert next_clocks[0] == next_clocks[1] and next_clocks[0]["clock"] == "2026-02-01T08:00:09Z"
+        deleted = control(scope, method="DELETE")
+        after_deleted = control(named_observations)
+        recreated = create()
+        after_recreate = control(named_observations)
+        named_tokens_recreated = control(named_tokens)
+        exchange(other_project, other_app, fixed_secret)
+        default_last = control(OBSERVATIONS)
+    with daemon(binary, stamp, reference, enabled=False) as request:
+        opened_disabled = request("/v1/sessions", control=True, body={"name": name, "project": other_project})
+        assert opened_disabled[0] == 200, opened_disabled
+        disabled_named = request(named_observations, control=True)
+    return {
+        "before creation": before_creation, "create": created,
+        "default observations before": default_before, "named observations before": named_before,
+        "starting clocks": first_clocks, "named observations after": named_after,
+        "default observations after": default_after, "clocks after advance": next_clocks,
+        "delete": deleted, "after delete": after_deleted, "recreate": recreated,
+        "after recreate": after_recreate, "default observations after lifecycle": default_last,
+        "dynamic registrations on create": named_tokens_created,
+        "dynamic registrations after recreate": named_tokens_recreated,
+        "named observations with App Check disabled": disabled_named,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=pathlib.Path)
     parser.add_argument("reference", type=pathlib.Path)
     parser.add_argument("--management", action="store_true", help="compare management lifecycle metadata")
+    parser.add_argument("--sessions", action="store_true", help="compare named-session observations and clocks")
     args = parser.parse_args()
+    if args.sessions:
+        rust = named_sessions(args.reference.resolve(), True)
+        native = named_sessions(args.native.resolve(), False)
+        failures = [(name, expected, native[name]) for name, expected in rust.items() if native[name] != expected]
+        assert not failures, ("case, Rust, C", failures)
+        print(f"{len(rust)} App Check named-session checks match")
+        return
     if args.management:
         rust = management(args.reference.resolve(), True)
         native = management(args.native.resolve(), False)
