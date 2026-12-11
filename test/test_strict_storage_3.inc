@@ -18,6 +18,7 @@
   X(test_strict_storage3_versioned_copy)        \
   X(test_strict_storage3_versioned_patch)       \
   X(test_storage_gcs_versioned_paging)          \
+  X(test_storage_gcs_version_toggle)             \
   X(test_strict_storage3_versions_listing)      \
   X(test_strict_storage3_versions_filters)      \
   X(test_strict_storage3_list_filters)          \
@@ -596,8 +597,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
   second = s3_upload(&s, "o.txt", "updated");
   CHECK(strstr(s3_drain(), "archived") == NULL);
   CHECK(s3_object(&s, "GET", "o.txt", s3_gq(q, sizeof(q), first), "") == 404U);
-  /* The emulator profile keeps the official emulator's bucket answers: no versioning to switch on. */
-  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") != 200U);
+  /* The short emulator route does not enable versioning. */
+  CHECK(s3_call(&s, "PATCH", "/b/" S3_BUCKET, "{\"versioning\":{\"enabled\":true}}") == 501U);
   s2_close(&s);
 }
 
@@ -1036,6 +1037,63 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_versioned_paging(void) {
     char profile[16], delimiter[16], page[16];
     CHECK(sscanf(line, "%15s %15s %15s", profile, delimiter, page) == 3);
     s3_versioned_paging_row(strcmp(profile, "Strict") == 0, strcmp(delimiter, "Slash") == 0, page);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 6U);
+  CHECK(fclose(table) == 0);
+}
+
+static void s3_version_toggle_row(bool strict, const char *phase, bool versions) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  s3_set_versioning(&s, true);
+  const femu_json_val_t *flag = s3_at(s3_body(&s), "versioning.enabled");
+  CHECK(flag != NULL && flag->kind == FEMU_JSON_BOOL && flag->u.bool_val);
+  CHECK(strict ? s3_str_is(&s, "metageneration", "2") : s3_str_is(&s, "metageneration", "1"));
+  CHECK(s3_has(&s, "iamConfiguration") == strict);
+  if (!strict) {
+    CHECK(s3_str_is(&s, "etag", "===="));
+    if (strcmp(phase, "EnabledOverwrite") == 0) {
+      CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false},\"labels\":{}}") == 400U);
+      CHECK(s3_str_is(&s, "error.message", "unsupported bucket field: labels"));
+      CHECK(s3_call(&s, "PATCH", S3_B,
+                    "{\"versioning\":{\"enabled\":false},\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") ==
+            400U);
+      CHECK(s3_str_is(&s, "error.message", "unsupported bucket field: iamConfiguration"));
+    }
+  }
+  uint64_t archived = s3_upload(&s, "history.txt", "archived");
+  uint64_t live = s3_upload(&s, "history.txt", "live");
+  if (strcmp(phase, "EnabledOverwrite") != 0) {
+    CHECK(s3_call(&s, "PATCH", S3_B "?fields=versioning", "{\"versioning\":{\"enabled\":false}}") == 200U);
+    flag = s3_at(s3_body(&s), "versioning.enabled");
+    CHECK(flag != NULL && flag->kind == FEMU_JSON_BOOL && !flag->u.bool_val);
+    CHECK(!s3_has(&s, "metageneration"));
+    if (strcmp(phase, "DisabledOverwrite") == 0) live = s3_upload(&s, "history.txt", "latest");
+  }
+  const char *query = versions ? "prefix=history&versions=true" : "prefix=history";
+  char expected[128];
+  if (versions) {
+    snprintf(expected, sizeof(expected), "history.txt@%" PRIu64 ",history.txt@%" PRIu64, archived, live);
+  } else {
+    snprintf(expected, sizeof(expected), "history.txt@%" PRIu64, live);
+  }
+  CHECK(s3_walk_is(&s, query, expected));
+  CHECK(s3_has(&s, "items.0.timeDeleted") == versions);
+  CHECK(!s3_has(&s, "items.1.timeDeleted"));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_version_toggle(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-version-toggle.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tPhase\tListing\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], phase[32], listing[16];
+    CHECK(sscanf(line, "%15s %31s %15s", profile, phase, listing) == 3);
+    s3_version_toggle_row(strcmp(profile, "Strict") == 0, phase, strcmp(listing, "Versions") == 0);
     rows++;
   }
   CHECK(feof(table) && rows >= 6U);
