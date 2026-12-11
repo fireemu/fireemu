@@ -2136,9 +2136,11 @@ static FEMU_TEST_NOINLINE void test_mut_storage_resumable(void) {
     CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/b1/o", query + 1, &cr, 1U, femu_slice_from_cstr("abc")) == 200U);
     CHECK(sp_body_has(&w, "\"contentType\":\"text/b\""));
   }
-  /* An empty upload_id is no ID; a one-byte one is looked up. */
-  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=", NULL, NULL, NULL) == 400U);
+  /* A missing ID is a bad request. Present IDs, including the empty string, are looked up. */
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "", NULL, NULL, NULL) == 400U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
+  CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=", NULL, NULL, NULL) == 404U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Found")));
   CHECK(sp_text(&w, "DELETE", "/upload/storage/v1/b/b1/o", "upload_id=x", NULL, NULL, NULL) == 404U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Found")));
 
