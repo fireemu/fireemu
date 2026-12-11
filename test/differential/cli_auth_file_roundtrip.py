@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import csv
+import errno
 import http.client
 import json
 import os
@@ -57,7 +58,7 @@ def launch(binary, reference, config, ready, flags, portctl):
 
 
 @contextmanager
-def running(binary, reference, config, flags, portctl, *, terminate=False):
+def running(binary, reference, config, flags, portctl, *, stop_signal=None, exit_codes=(0,), killed=False):
     root = config.parent
     ready, log = root / "ready.json", root / "daemon.log"
     with log.open("wb") as diagnostic:
@@ -71,9 +72,9 @@ def running(binary, reference, config, flags, portctl, *, terminate=False):
                     raise RuntimeError(log.read_text())
                 time.sleep(0.02)
             yield json.loads(ready.read_text())["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
-            if terminate:
+            if stop_signal is not None:
                 actual_pid = int(ready.with_suffix(".pid").read_text()) if portctl else child.pid
-                os.kill(actual_pid, signal.SIGTERM)
+                os.kill(actual_pid, stop_signal)
                 child.wait(timeout=5)
         finally:
             child.stdin.close()
@@ -86,7 +87,11 @@ def running(binary, reference, config, flags, portctl, *, terminate=False):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=3)
-        assert child.returncode == 0 and not ready.exists(), log.read_text()
+        assert child.returncode in exit_codes, (child.returncode, log.read_text())
+        if killed:
+            ready.unlink(missing_ok=True)
+        else:
+            assert not ready.exists(), log.read_text()
 
 
 def artifact(path):
@@ -150,7 +155,8 @@ def matrix_case(root, case, binaries, portctl, expected):
     else:
         stop_with_term = case["Lifecycle"] == "Term"
         for binary, reference in ((binaries[0], True), (binaries[1], False)):
-            with running(binary, reference, config, flags, portctl, terminate=stop_with_term) as address:
+            with running(binary, reference, config, flags, portctl,
+                         stop_signal=signal.SIGTERM if stop_with_term else None) as address:
                 status, response = request(address, ":lookup", {"localId": [ACCOUNT["localId"]]})
                 assert status == 200 and response["users"][0]["email"] == ACCOUNT["email"], status
             if case["Destination"] == "Fresh":
@@ -164,6 +170,203 @@ def matrix_case(root, case, binaries, portctl, expected):
         shutil.rmtree(out)
 
 
+
+def persisted_case(root, index, case, binary, rust, portctl, initial):
+    profile = case["Profile"].lower()
+    destination, shutdown = case["Destination"], case["Shutdown"]
+    base = root / f"persist-{index}-{'rust' if rust else 'native'}"
+    base.mkdir()
+    config = base / "fireemu.json"
+    config.write_text(json.dumps({"schemaVersion": 1, "profile": profile, "daemon": {"clockStart": CLOCK}}))
+    relative = "parents/parent/persisted" if destination == "NestedMissing" else "persisted"
+    path = base / relative
+    if destination == "Existing":
+        shutil.copytree(root / "rust", path)
+    if destination == "Empty":
+        path.mkdir()
+    flags = ["--import", relative, "--export-on-exit"]
+    if case["Form"] == "Explicit":
+        flags.append(f"./{relative}")
+    if shutdown == "KillThenRetry":
+        with running(binary, rust, config, flags, portctl, stop_signal=signal.SIGKILL, exit_codes=(-9, 137, 247),
+                     killed=True) as address:
+            status, body = request(address, ":batchCreate", {"allowOverwrite": True, "users": [ACCOUNT | {"displayName": "Lost on signal"}]})
+            assert status == 200 and "error" not in body
+        assert artifact(path) == initial
+        assert not list(base.glob(".femu-auth-artifact-*"))
+
+    with running(binary, rust, config, flags, portctl,
+                 stop_signal=signal.SIGTERM if shutdown == "Term" else None) as address:
+        if destination == "Existing":
+            assert artifact(path) == initial
+            status, body = request(address, ":lookup", {"localId": [ACCOUNT["localId"]]})
+            assert status == 200 and body["users"][0]["displayName"] == ACCOUNT["displayName"]
+        else:
+            assert not artifact(path)
+            if destination == "NestedMissing":
+                assert not (base / "parents").exists()
+        after = ACCOUNT | {"displayName": "Persisted update"}
+        status, body = request(address, ":batchCreate", {"allowOverwrite": True, "users": [after]})
+        assert status == 200 and "error" not in body
+        if destination == "Existing":
+            assert artifact(path) == initial
+    result = artifact(path)
+    user = result["auth_export/accounts.json"]["users"][0]
+    assert user["displayName"] == "Persisted update"
+    with running(binary, rust, config, ["--import", relative], portctl) as address:
+        status, body = request(address, ":lookup", {"localId": [ACCOUNT["localId"]]})
+        assert status == 200 and body["users"][0]["displayName"] == "Persisted update"
+    return result
+
+
+def write_config(path, profile, override=None):
+    config = {"schemaVersion": 1, "profile": profile, "daemon": {"clockStart": CLOCK}}
+    if override is not None:
+        config["auth"] = {"improvedEmailPrivacy": override}
+    path.write_text(json.dumps(config))
+
+
+def project_config(address, update=None):
+    path = f"/emulator/v1/projects/{PROJECT}/config"
+    connection = http.client.HTTPConnection(address, timeout=5)
+    try:
+        connection.request("PATCH" if update else "GET", path, json.dumps(update) if update else None, HEADERS)
+        response = connection.getresponse()
+        assert response.status == 200, response.status
+        return json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def privacy_roundtrip(root, reference, native, portctl):
+    config = root / "privacy.json"
+    profiles = ("strict", "emulator")
+    for source_profile, target_profile in (profiles, profiles[::-1]):
+        for original in (True, False):
+            source = root / f"from-{source_profile}-{original}"
+            write_config(config, source_profile, original)
+            for binary, rust in ((reference, True), (native, False)):
+                with running(binary, rust, config, ["--export-on-exit", str(source)], portctl) as address:
+                    assert project_config(address)["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is original
+                source_artifact = artifact(source)
+                assert source_artifact["auth_export/accounts.json"]["users"] == []
+                assert source_artifact["auth_export/config.json"]["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is original
+                if rust:
+                    initial = source_artifact
+                    source.rename(root / "rust-privacy")
+                else:
+                    assert source_artifact == initial
+            shutil.rmtree(source)
+            (root / "rust-privacy").rename(source)
+            for override in (None, not original):
+                expected_value = original if override is None else override
+                write_config(config, target_profile, override)
+                outputs = []
+                for binary, rust in ((reference, True), (native, False)):
+                    out = root / "privacy-output"
+                    with running(binary, rust, config, ["--import", str(source), "--export-on-exit", str(out)], portctl) as address:
+                        assert project_config(address)["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is expected_value
+                    exported = artifact(out)
+                    assert exported["auth_export/config.json"]["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is expected_value
+                    outputs.append(exported)
+                    shutil.rmtree(out)
+                assert outputs[0] == outputs[1]
+
+
+def publication_failures(root, native, portctl):
+    config = root / "failures.json"
+    write_config(config, "emulator")
+    destination = root / "arrived"
+    with running(native, False, config, ["--export-on-exit", str(destination)], portctl, exit_codes=(1,)):
+        destination.mkdir()
+        (destination / "sentinel").write_text("untouched")
+    assert list(destination.iterdir()) == [destination / "sentinel"]
+    assert (destination / "sentinel").read_text() == "untouched"
+    log = (root / "daemon.log").read_text()
+    assert str(destination) in log and os.strerror(errno.EEXIST) in log
+
+    source = root / "emulator/rust"
+    original = artifact(source)
+    blocked = root / "read-only"
+    blocked.mkdir()
+    previous = blocked / "previous"
+    shutil.copytree(source, previous)
+    try:
+        with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)):
+            blocked.chmod(0o500)
+        assert artifact(previous) == original
+        assert list(blocked.iterdir()) == [previous]
+        log = (root / "daemon.log").read_text()
+        assert str(previous) in log and os.strerror(errno.EACCES) in log
+    finally:
+        blocked.chmod(0o700)
+    with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
+        response = project_config(address, {"emailPrivacyConfig": {"enableImprovedEmailPrivacy": True}})
+        assert response["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is True
+    assert artifact(previous) == original
+    log = (root / "daemon.log").read_text()
+    assert str(previous) in log and "unsupported Auth project settings edited during the run" in log
+
+
+
+def partial_write_failure(root, native, portctl):
+    # Set a per-file limit in the daemon only. Its HTTP response and diagnostics use sockets and pipes.
+    config = root / "limited.json"
+    write_config(config, "emulator")
+    prior = root / "partial-existing"
+    shutil.copytree(root / "emulator/rust", prior)
+    original = artifact(prior)
+    selected_port = root / "limited-port"
+    command = [str(native), "up", "--only", "auth", "--project", PROJECT, "--config", str(config),
+               "--http-port", "$PORT", "--firestore-port", "0", "--owner-stdin",
+               "--import", str(prior), "--export-on-exit", str(prior)]
+    launcher = ("import os,resource,signal,socket,sys; from pathlib import Path;"
+                " listener=socket.socket() if 'PORT' not in os.environ else None;"
+                " listener.bind(('127.0.0.1',0)) if listener else None;"
+                " port=str(listener.getsockname()[1]) if listener else os.environ['PORT'];"
+                " listener.close() if listener else None;"
+                " Path(sys.argv[1]).write_text(port);"
+                " resource.setrlimit(resource.RLIMIT_FSIZE,(512,512));"
+                " signal.signal(signal.SIGXFSZ,signal.SIG_IGN);"
+                " args=[port if arg=='$PORT' else arg for arg in sys.argv[2:]]; os.execv(args[0],args)")
+    command = [sys.executable, "-c", launcher, str(selected_port), *command]
+    if portctl:
+        command = [sys.executable, str(portctl), "run", "--service", "cli-auth-artifact-probe",
+                   "--range", "24100-24299", "--random", "--", *command]
+    child = subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and child.poll() is None:
+            port = selected_port.read_text() if selected_port.exists() else ""
+            if port:
+                try:
+                    address = f"127.0.0.1:{port}"
+                    status, body = request(address, ":lookup", {"localId": [ACCOUNT["localId"]]})
+                except ConnectionRefusedError:
+                    pass
+                else:
+                    assert status == 200 and body["users"][0]["displayName"] == ACCOUNT["displayName"]
+                    break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("limited daemon failed to start")
+        status, body = request(address, ":batchCreate", {
+            "allowOverwrite": True, "users": [ACCOUNT | {"displayName": "x" * 750}],
+        })
+        assert status == 200 and "error" not in body
+        output, _ = child.communicate(b"", timeout=8)
+        assert child.returncode == 1 and str(prior).encode() in output and os.strerror(errno.EFBIG).encode() in output, output
+        assert artifact(prior) == original
+        assert not list(root.glob(".femu-auth-artifact-*"))
+    finally:
+        if child.poll() is None:
+            try:
+                child.communicate(b"", timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=3)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
@@ -172,6 +375,8 @@ def main():
     args = parser.parse_args()
     with (ROOT / "verification/pict/cli-auth-file-roundtrip.tsv").open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
+    with (ROOT / "verification/pict/cli-auth-artifact-replacement.tsv").open() as table:
+        replacements = list(csv.DictReader(table, delimiter="\t"))
     with tempfile.TemporaryDirectory(prefix="auth-cli-file-roundtrip-") as scratch:
         root = Path(scratch)
         for profile in ("emulator", "strict"):
@@ -182,7 +387,17 @@ def main():
             for case in cases:
                 if case["Profile"].lower() == profile:
                     matrix_case(directory, case, binaries, args.portctl, expected["rust"])
-    print(f"Rust-to-C and C-to-Rust Auth account artifacts match in both profiles, {len(cases)} PICT rows passed")
+            for index, case in enumerate(replacements, 1):
+                if case["Profile"].lower() != profile:
+                    continue
+                result = [persisted_case(directory, index, case, binary, rust, args.portctl, expected["rust"])
+                          for binary, rust in ((binaries[0], True), (binaries[1], False))]
+                assert result[0] == result[1], case
+        privacy_roundtrip(root, *binaries, args.portctl)
+        publication_failures(root, binaries[1], args.portctl)
+        partial_write_failure(root, binaries[1], args.portctl)
+    print(f"Auth artifacts match in both profiles, {len(cases) + len(replacements)} PICT rows and settings/failure checks passed")
+
 
 
 if __name__ == "__main__":

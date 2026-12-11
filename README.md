@@ -17,7 +17,9 @@ A Firebase emulator operates under a **closed-world specification**: RPC endpoin
 
 ## Auth file artifacts
 
-Use `build/femu_cli up --only auth --import input --export-on-exit output` to restore an Auth artifact before the listeners start and export it to a new directory on clean shutdown. Either flag can be used independently. The supported artifact contains default project settings and zero or one credential-free account, with its ID, email and verification flag, display name, photo URL, disabled flag, creation time, and token validity time. The CLI refuses unsupported account state, additional products, or an existing destination. The files follow the Rust emulator's Auth layout and can be read by its CLI.
+Use `build/femu_cli up --only auth --import input --export-on-exit output` to restore an Auth artifact before the listeners start and write it on clean shutdown. Omitting the output argument from `--export-on-exit` uses the import directory. An empty import directory starts with no accounts. The CLI also starts with no accounts if the specified import directory does not yet exist and is the exit export destination.
+
+The artifact supports zero or one credential-free account with its ID, email and verification flag, display name, photo URL, disabled flag, creation time, and token validity time. It preserves the supported email privacy setting across profiles. An explicit startup setting takes precedence. Additional products, credentials, and unsupported Auth settings cause an error. Export writes private files on the destination filesystem and atomically publishes the complete directory on macOS and Linux. It accepts a fresh or empty destination or a supported Auth artifact, and preserves other existing directories.
 
 ## Reference Benchmarks vs. Rust `fireemu` (Milestones 1–4)
 

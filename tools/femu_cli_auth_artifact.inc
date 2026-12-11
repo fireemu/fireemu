@@ -3,8 +3,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
 
 #define AUTH_ARTIFACT_MAX_FILE (128U * 1024U)
 
@@ -17,8 +22,8 @@ static const char k_artifact_manifest_json[] = "{\"auth\":{\"path\":\"auth_expor
 static const char k_auth_config_emulator[] = "{\"client\":{\"permissions\":{\"disabledUserDeletion\":false,\"disabledUserSignup\":false}},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false},\"signIn\":{\"allowDuplicateEmails\":false}}";
 static const char k_auth_config_strict[] = "{\"client\":{\"permissions\":{\"disabledUserDeletion\":false,\"disabledUserSignup\":false}},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true},\"signIn\":{\"allowDuplicateEmails\":false}}";
 
-static const char *artifact_default_auth_config(bool strict) {
-  return strict ? k_auth_config_strict : k_auth_config_emulator;
+static const char *artifact_auth_config(bool improved_privacy) {
+  return improved_privacy ? k_auth_config_strict : k_auth_config_emulator;
 }
 
 static bool artifact_default_auth_settings(const char *project, char *out, size_t cap) {
@@ -93,7 +98,7 @@ static bool artifact_read_manifest(int root, femu_arena_t *arena) {
 }
 
 static bool artifact_entries_known(int fd, const char *first, const char *second, const char *third) {
-  int copy = dup(fd);
+  int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (copy < 0) return false;
   DIR *directory = fdopendir(copy);
   if (directory == NULL) {
@@ -110,7 +115,7 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
     }
     const char *name = entry->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-        strcmp(name, first) == 0 || strcmp(name, second) == 0 ||
+        (first != NULL && strcmp(name, first) == 0) || (second != NULL && strcmp(name, second) == 0) ||
         (third != NULL && strcmp(name, third) == 0)) {
       continue;
     }
@@ -121,28 +126,46 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
   return known;
 }
 
-static char *artifact_load_auth(const char *path, const char *project, bool strict, femu_slice_t *accounts) {
-  int root = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (root < 0) return NULL;
+typedef struct {
+  bool has_privacy;
+  bool improved_privacy;
+  bool has_settings;
+} artifact_auth_config_t;
+
+static bool artifact_load_config_at(int auth, femu_arena_t *arena, artifact_auth_config_t *config) {
+  struct stat st;
+  if (fstatat(auth, k_artifact_config, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno == ENOENT;
+  if (!S_ISREG(st.st_mode)) return false;
+  if (artifact_canonical_file_matches(auth, k_artifact_config, artifact_auth_config(true), arena)) {
+    config->has_privacy = true;
+    config->improved_privacy = true;
+    return true;
+  }
+  if (!artifact_canonical_file_matches(auth, k_artifact_config, artifact_auth_config(false), arena)) return false;
+  config->has_privacy = true;
+  config->improved_privacy = false;
+  return true;
+}
+
+static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *accounts,
+                                  artifact_auth_config_t *config) {
   int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   char *data = NULL;
   femu_arena_t arena;
   if (auth >= 0 && femu_arena_init(&arena, 4096U)) {
     struct stat settings;
-    bool no_settings = fstatat(auth, k_artifact_settings, &settings, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    config->has_settings = fstatat(auth, k_artifact_settings, &settings, AT_SYMLINK_NOFOLLOW) == 0;
     char expected[512];
     if (artifact_entries_known(root, k_artifact_manifest, k_artifact_auth, NULL) &&
-        artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, strict ? k_artifact_settings : NULL) &&
-        artifact_read_manifest(root, &arena) &&
-        artifact_canonical_file_matches(auth, k_artifact_config, artifact_default_auth_config(strict), &arena) &&
-        (no_settings || (strict && artifact_default_auth_settings(project, expected, sizeof(expected)) &&
-                         artifact_canonical_file_matches(auth, k_artifact_settings, expected, &arena)))) {
+        artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
+        artifact_read_manifest(root, &arena) && artifact_load_config_at(auth, &arena, config) &&
+        (!config->has_settings || (artifact_default_auth_settings(project, expected, sizeof(expected)) &&
+                                   artifact_canonical_file_matches(auth, k_artifact_settings, expected, &arena)))) {
       data = artifact_read_at(auth, k_artifact_accounts, accounts);
     }
     femu_arena_destroy(&arena);
   }
   if (auth >= 0) (void)close(auth);
-  (void)close(root);
   return data;
 }
 
@@ -156,48 +179,255 @@ static bool artifact_write_at(int parent, const char *name, femu_slice_t text) {
     if (n <= 0) break;
     sent += (size_t)n;
   }
-  return close(fd) == 0 && sent == text.len;
+  bool complete = sent == text.len;
+  if (complete) complete = fsync(fd) == 0;
+  int failure = complete ? 0 : errno;
+  if (close(fd) != 0 && complete) return false;
+  if (!complete) errno = failure == 0 ? EIO : failure;
+  return complete;
 }
 
-/* A fresh directory is reserved exclusively. The manifest is installed only after both account files close. */
-static bool artifact_publish_auth(const char *path, const char *project, bool strict, femu_slice_t accounts) {
-  const char *pending_manifest = ".firebase-export-metadata.tmp";
-  if (mkdir(path, 0700) != 0) return false;
-  int root = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  int auth = root >= 0 && mkdirat(root, k_artifact_auth, 0700) == 0
+typedef struct {
+  int parent;
+  char name[NAME_MAX + 1U];
+  char missing_parents[PATH_MAX];
+  bool present;
+  struct stat expected;
+} artifact_destination_t;
+
+/* Capture the nearest existing parent and record the remaining components without creating them. */
+static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char missing[PATH_MAX]) {
+  char text[PATH_MAX];
+  size_t length = strlen(path);
+  if (length == 0U || length >= sizeof(text)) { errno = EINVAL; return -1; }
+  memcpy(text, path, length + 1U);
+  while (length > 1U && text[length - 1U] == '/') text[--length] = '\0';
+  char *slash = strrchr(text, '/');
+  const char *leaf = slash == NULL ? text : slash + 1;
+  size_t size = strlen(leaf);
+  if (size == 0U || size > NAME_MAX || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+    errno = EINVAL;
+    return -1;
+  }
+  memcpy(name, leaf, size + 1U);
+  missing[0] = '\0';
+  if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  *slash = '\0';
+  for (;;) {
+    int fd = open(text, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0 || errno != ENOENT) return fd;
+    size_t n = strlen(text);
+    while (n > 1U && text[n - 1U] == '/') text[--n] = '\0';
+    slash = strrchr(text, '/');
+    leaf = slash == NULL ? text : slash + 1;
+    size = strlen(leaf);
+    size_t previous = strlen(missing);
+    if (size == 0U || size > NAME_MAX || size + previous + 2U > PATH_MAX ||
+        strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) {
+      errno = EINVAL;
+      return -1;
+    }
+    memmove(missing + size + (previous != 0U), missing, previous + 1U);
+    memcpy(missing, leaf, size);
+    if (previous != 0U) missing[size] = '/';
+    if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    *slash = '\0';
+  }
+}
+
+static int artifact_make_parents(int anchor, const char *missing) {
+  int parent = dup(anchor);
+  while (parent >= 0 && *missing != '\0') {
+    size_t n = strcspn(missing, "/");
+    char component[NAME_MAX + 1U];
+    memcpy(component, missing, n);
+    component[n] = '\0';
+    int next = mkdirat(parent, component, 0700) == 0
+                   ? openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    int failure = errno;
+    (void)close(parent);
+    if (next < 0) errno = failure;
+    parent = next;
+    missing += n + (missing[n] == '/');
+  }
+  return parent;
+}
+
+static bool artifact_open_same_identity(int directory, const char *name, const struct stat *expected) {
+  struct stat current;
+  return fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+         S_ISDIR(current.st_mode) && current.st_dev == expected->st_dev && current.st_ino == expected->st_ino;
+}
+
+static bool artifact_target_allowed(int root, const char *project) {
+  if (artifact_entries_known(root, NULL, NULL, NULL)) return true;
+  femu_slice_t accounts = {0};
+  artifact_auth_config_t config = {0};
+  char *data = artifact_load_auth_at(root, project, &accounts, &config);
+  bool accepted = data != NULL;
+  free(data);
+  return accepted;
+}
+
+static bool artifact_prepare_destination(artifact_destination_t *target, const char *path,
+                                         const char *project) {
+  target->parent = artifact_open_parent(path, target->name, target->missing_parents);
+  if (target->parent < 0) return false;
+  if (target->missing_parents[0] != '\0') return true;
+  if (fstatat(target->parent, target->name, &target->expected, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
+  target->present = true;
+  if (!S_ISDIR(target->expected.st_mode)) { errno = ENOTDIR; return false; }
+  char current[PATH_MAX], resolved[PATH_MAX];
+  if (getcwd(current, sizeof(current)) == NULL || realpath(path, resolved) == NULL) return false;
+  size_t n = strlen(resolved);
+  if (strcmp(resolved, "/") == 0 || (strncmp(resolved, current, n) == 0 && (current[n] == '/' || current[n] == '\0'))) {
+    errno = EINVAL;
+    return false;
+  }
+  int root = openat(target->parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (root < 0) return false;
+  bool allowed = artifact_target_allowed(root, project);
+  (void)close(root);
+  if (!allowed) errno = EEXIST;
+  return allowed;
+}
+
+/* An empty source is a first run. A missing source is a first run only when the exit export names it. */
+static bool artifact_load_auth(const char *path, const char *project, const artifact_destination_t *target,
+                               femu_slice_t *accounts, char **data, artifact_auth_config_t *config) {
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  int parent = artifact_open_parent(path, name, missing);
+  if (parent < 0) return false;
+  int root = missing[0] == '\0' ? openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+  if (missing[0] != '\0') errno = ENOENT;
+  bool allowed = false;
+  if (root >= 0) {
+    allowed = artifact_entries_known(root, NULL, NULL, NULL);
+    if (!allowed) {
+      *data = artifact_load_auth_at(root, project, accounts, config);
+      allowed = *data != NULL;
+    }
+    (void)close(root);
+  } else if (errno == ENOENT && target->parent >= 0 && !target->present &&
+             strcmp(name, target->name) == 0 && strcmp(missing, target->missing_parents) == 0) {
+    struct stat source_parent, target_parent;
+    allowed = fstat(parent, &source_parent) == 0 && fstat(target->parent, &target_parent) == 0 &&
+              source_parent.st_dev == target_parent.st_dev && source_parent.st_ino == target_parent.st_ino;
+  }
+  (void)close(parent);
+  return allowed;
+}
+
+static void artifact_remove_known_tree(int parent, const char *name) {
+  int root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (root < 0) return;
+  int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (auth >= 0) {
+    (void)unlinkat(auth, k_artifact_accounts, 0);
+    (void)unlinkat(auth, k_artifact_config, 0);
+    (void)unlinkat(auth, k_artifact_settings, 0);
+    (void)close(auth);
+    (void)unlinkat(root, k_artifact_auth, AT_REMOVEDIR);
+  }
+  (void)unlinkat(root, k_artifact_manifest, 0);
+  (void)close(root);
+  (void)unlinkat(parent, name, AT_REMOVEDIR);
+}
+
+static bool artifact_atomic_publish(int parent, const char *stage, const char *name, bool exchange) {
+#if defined(__APPLE__)
+  return renameatx_np(parent, stage, parent, name, exchange ? RENAME_SWAP : RENAME_EXCL) == 0;
+#elif defined(__linux__) && defined(SYS_renameat2)
+  return syscall(SYS_renameat2, parent, stage, parent, name, exchange ? RENAME_EXCHANGE : RENAME_NOREPLACE) == 0;
+#else
+  (void)parent;
+  (void)stage;
+  (void)name;
+  (void)exchange;
+  errno = ENOTSUP;
+  return false;
+#endif
+}
+
+static bool artifact_fill_stage(int parent, const char *stage, const char *project,
+                                bool write_settings, bool improved_privacy, femu_slice_t accounts) {
+  int root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (root < 0) return false;
+  int auth = mkdirat(root, k_artifact_auth, 0700) == 0
                  ? openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
   char settings[512];
   bool ok = auth >= 0 &&
             artifact_write_at(auth, k_artifact_accounts, accounts) &&
-            artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(artifact_default_auth_config(strict))) &&
-            (!strict || (artifact_default_auth_settings(project, settings, sizeof(settings)) &&
+            artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(artifact_auth_config(improved_privacy))) &&
+            (!write_settings || (artifact_default_auth_settings(project, settings, sizeof(settings)) &&
                          artifact_write_at(auth, k_artifact_settings, femu_slice_from_cstr(settings)))) &&
-            artifact_write_at(root, pending_manifest, femu_slice_from_cstr(k_artifact_manifest_json)) &&
-            renameat(root, pending_manifest, root, k_artifact_manifest) == 0;
-  if (!ok && root >= 0) {
-    if (auth >= 0) {
-      (void)unlinkat(auth, k_artifact_accounts, 0);
-      (void)unlinkat(auth, k_artifact_config, 0);
-      (void)unlinkat(auth, k_artifact_settings, 0);
-    }
-    (void)unlinkat(root, k_artifact_auth, AT_REMOVEDIR);
-    (void)unlinkat(root, pending_manifest, 0);
-  }
+            artifact_write_at(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json));
+  int failure = errno;
   if (auth >= 0) (void)close(auth);
-  if (root >= 0) (void)close(root);
-  if (!ok) (void)rmdir(path);
+  (void)close(root);
+  if (!ok) errno = failure == 0 ? EIO : failure;
   return ok;
 }
 
-static bool artifact_export_auth(const femu_server_t *srv, const char *path) {
+/* Write privately, then either reserve the destination or exchange it atomically with the captured target. */
+static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *project,
+                                     bool write_settings, bool improved_privacy, femu_slice_t accounts) {
+  if (target->present) {
+    if (!artifact_open_same_identity(parent, target->name, &target->expected)) { errno = ESTALE; return false; }
+    int root = openat(parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0) return false;
+    bool allowed = artifact_target_allowed(root, project);
+    (void)close(root);
+    if (!allowed) { errno = EEXIST; return false; }
+  }
+  uint64_t nonce;
+  if (!femu_crypto_random_bytes((uint8_t *)&nonce, sizeof(nonce))) { errno = EIO; return false; }
+  char stage[64];
+  (void)snprintf(stage, sizeof(stage), ".femu-auth-artifact-%016" PRIx64, nonce);
+  if (mkdirat(parent, stage, 0700) != 0) return false;
+  if (!artifact_fill_stage(parent, stage, project, write_settings, improved_privacy, accounts) ||
+      !artifact_atomic_publish(parent, stage, target->name, target->present)) {
+    int failure = errno;
+    artifact_remove_known_tree(parent, stage);
+    errno = failure;
+    return false;
+  }
+  if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
+    /* A replacement appeared between the identity check and exchange. Keep the prior directory if rollback fails. */
+    if (artifact_atomic_publish(parent, stage, target->name, true)) artifact_remove_known_tree(parent, stage);
+    errno = ESTALE;
+    return false;
+  }
+  if (target->present) artifact_remove_known_tree(parent, stage);
+  return true;
+}
+
+static bool artifact_export_auth(const femu_server_t *srv, const artifact_destination_t *target,
+                                 const char *path, bool preserve_settings) {
   femu_arena_t arena;
-  if (!femu_arena_init(&arena, 4096U)) return false;
+  if (!femu_arena_init(&arena, 4096U)) {
+    fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': out of memory\n", path);
+    return false;
+  }
   femu_slice_t accounts;
   const char *refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
-  bool ok = refusal == NULL && artifact_publish_auth(path, srv->project_id,
-                srv->services.profile.kind == FEMU_PROFILE_STRICT, accounts);
-  if (!ok) fprintf(stderr, "femu_cli up: cannot export Auth accounts: %s\n",
-                   refusal != NULL ? refusal : "cannot publish the artifact at the new destination");
+  bool ok = false;
+  if (refusal == NULL) {
+    int parent = artifact_make_parents(target->parent, target->missing_parents);
+    if (parent >= 0) {
+      const femu_profile_t *profile = &srv->services.profile;
+      ok = artifact_publish_auth_at(target, parent, srv->project_id,
+                                    preserve_settings || profile->kind == FEMU_PROFILE_STRICT,
+                                    profile->auth_improved_email_privacy, accounts);
+      int failure = errno;
+      (void)close(parent);
+      errno = failure;
+    }
+  }
+  if (!ok) fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s\n",
+                   path, refusal != NULL ? refusal : strerror(errno));
   femu_arena_destroy(&arena);
   return ok;
 }

@@ -1,0 +1,5 @@
+Profile: Emulator, Strict
+Destination: Existing, Empty, Missing, NestedMissing
+Form: Implicit, Explicit
+Shutdown: OwnerEof, Term, KillThenRetry
+IF [Shutdown] = "KillThenRetry" THEN [Destination] = "Existing";
