@@ -662,7 +662,8 @@ typedef enum {
   TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
   TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
-  TN_ROUTE_TENANT_IDP     /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs,inboundSamlConfigs}[/{id}] (strict) */
+  TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] (strict) */
+  TN_ROUTE_TENANT_SAML   /* [admin/]v2/projects/{p}/tenants/{t}/inboundSamlConfigs[/{id}] (strict) */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -699,7 +700,7 @@ static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tena
     *out_tenant = s[v + 4U];
     for (size_t i = v + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
     out_rp->segment_count = n - 2U;
-    return TN_ROUTE_TENANT_IDP;
+    return tn_is(s[v + 5U], "inboundSamlConfigs") ? TN_ROUTE_TENANT_SAML : TN_ROUTE_TENANT_IDP;
   }
   if (tn_is(s[a], "v1") && tn_is(s[a + 1U], "accounts") && n == a + 2U) return TN_ROUTE_END_USER;
   if (a == 1U && n == 4U && tn_is(s[1], "v2") && tn_is(s[2], "accounts")) return TN_ROUTE_END_USER;
@@ -936,7 +937,6 @@ bool auth_tenant_enter(femu_services_t *svc,
                        const char **out_reason,
                        const char **out_content_type,
                        femu_slice_t *out_body) {
-  (void)default_project_id;
   (void)now;
   memset(scope, 0, sizeof(*scope));
   g_tenant.active = false;
@@ -944,12 +944,19 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
-  if (route == TN_ROUTE_TENANT_IDP) {
+  if (route == TN_ROUTE_TENANT_IDP || route == TN_ROUTE_TENANT_SAML) {
     /* Served under strict only, and only to the owner (any other caller gets the route's own refusal, which says
      * nothing of the tenant): the named tenant must exist. */
     if (!strict) return false;
     scope->rp = *rp;
     if (!admin_bypass) return false;
+    if (route == TN_ROUTE_TENANT_SAML) {
+      size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+      if (tn_is(rp->segments[v], "admin")) v++;
+      if (!femu_slice_eq(rp->segments[v + 2U], default_project_id)) {
+        return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+      }
+    }
     uint64_t inc;
     const femu_json_val_t *doc;
     if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {

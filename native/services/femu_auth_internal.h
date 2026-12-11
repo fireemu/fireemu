@@ -323,6 +323,8 @@ bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena)
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project);
+bool auth_config_reply_invalid_project(femu_arena_t *arena, femu_slice_t project, bool v2, uint16_t *out_status,
+                                       const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
 
 /* The store keys of the configuration, which an account wipe keeps (`AuthStore::clear` leaves the config). */
 size_t auth_config_store_key_count(void);

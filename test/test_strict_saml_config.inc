@@ -4,7 +4,8 @@
   X(test_strict_saml_config_pict)              \
   X(test_strict_saml_config_lifecycle)         \
   X(test_strict_saml_config_certificate_limits) \
-  X(test_strict_saml_config_named_reset)
+  X(test_strict_saml_config_named_reset)       \
+  X(test_strict_saml_config_project_dispatch)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -176,5 +177,27 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_named_reset(void) {
   const char *item = sa5_fmt(&a.x.e, "%s/saml.only", named);
   CHECK(sac_owner(&a.x.e, "GET", item, "", "") == 200U);
   CHECK(sac_has(&a.x.e, "opaque-certificate-text"));
+  a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_project_dispatch(void) {
+  a7_env_t a;
+  a7_open(&a, true, false, false);
+  sac_env_t *e = &a.x.e;
+  const char *named = "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/inboundSamlConfigs";
+  const char *named_item = "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/inboundSamlConfigs/saml.shared";
+  const char *unregistered = "/identitytoolkit.googleapis.com/v2/projects/unregistered/inboundSamlConfigs";
+  const char *unregistered_item = "/identitytoolkit.googleapis.com/v2/projects/unregistered/inboundSamlConfigs/saml.shared";
+  CHECK(samlc_create(e, SAMLC_PATH, "saml.shared", kSamlcValid) == 200U);
+  CHECK(sac_owner(e, "GET", named_item, "", "") == 404U);
+  CHECK(samlc_create(e, named, "saml.shared", kSamlcValid) == 200U);
+  CHECK(sac_owner(e, "PATCH", named_item, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+  CHECK(sac_owner(e, "GET", named_item, "", "") == 200U && !sac_has(e, "\"enabled\""));
+  const char *invalid = "INVALID_PROJECT_ID : this runtime serves project p1";
+  CHECK(sac_owner(e, "GET", unregistered_item, "", "") == 400U && sac_has(e, invalid));
+  CHECK(sac_owner(e, "GET", unregistered, "", "") == 400U && sac_has(e, invalid));
+  CHECK(samlc_create(e, unregistered, "saml.unregistered", kSamlcValid) == 400U && sac_has(e, invalid));
+  CHECK(sac_owner(e, "GET", SAMLC_PATH "/saml.shared", "", "") == 200U && sac_has(e, "\"enabled\":true"));
+  CHECK(sac_owner(e, "GET", SAMLC_PATH "/saml.unregistered", "", "") == 404U);
   a7_close(&a);
 }

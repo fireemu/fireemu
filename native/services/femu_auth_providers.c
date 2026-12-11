@@ -676,7 +676,6 @@ bool femu_auth_providers_route(femu_services_t *svc,
                                const char **out_reason,
                                const char **out_content_type,
                                femu_slice_t *out_body) {
-  (void)default_project_id;
   (void)now;
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return false;
   femu_slice_t project, id;
@@ -694,7 +693,13 @@ bool femu_auth_providers_route(femu_services_t *svc,
   if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
   if (raw_tenant) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (collection == AUTH_IDP_DEFAULT) return auth_default_idp_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
-  if (collection == AUTH_IDP_SAML) return auth_saml_config_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
+  if (collection == AUTH_IDP_SAML) {
+    /* Auth dispatch passes the installed project's ID. An unregistered path still has the daemon's ID there. */
+    if (!femu_slice_eq(project, default_project_id)) {
+      return auth_config_reply_invalid_project(arena, default_project_id, true, AUTH_OUT);
+    }
+    return auth_saml_config_handle(svc, req, project, has_id, id, qp, arena, AUTH_OUT);
+  }
   if (!has_id) {
     return post ? idp_create(svc, project, req, qp, arena, AUTH_OUT) : idp_list(svc, project, qp, arena, AUTH_OUT);
   }
