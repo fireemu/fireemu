@@ -111,6 +111,12 @@ RTDB reads the diagnostic when building the request's identity. Its ID-token cal
 
 `UiProxyConnect` checks the interleaving of one nonblocking connection and the first relay write. A refused connection produces the refusal outcome even when the socket initially has no pending error. The negative control bypasses the write-readiness check and reproduces the refusal between observing the socket error and attempting the first write. TLC also checks that sending requires a successful connection. The model abstracts the kernel's write readiness and socket errors. The C mapping is checked by the loopback UI suites, including the closed destination's exact 502 response and complete forwarding of a large request. The Rust Firestore UI dispatches directly to the REST backend, so the closed destination case is specific to the C relay.
 
+## Firestore zero-capped counts
+
+PAL checks the explicit zero-cap predicate and the exact minimum used to clamp a count. CBMC checks the same production definitions symbolically, including that an explicit zero cap yields zero for every supported match count. The query validates and authorizes the request before omitting document reads when every aggregation is a zero-capped count. An ordinary successful response in that case uses the timestamp one microsecond before the Unix epoch. Explicit read time, transactions, and Explain retain their own response timing.
+
+The REST query integration is checked against the Rust daemon on loopback and with a PICT matrix of aggregation composition, read options, and authorization. A protobuf response test checks the shared gRPC timestamp and result. These adapter tests cover the sequencing between the verified predicate and existing query admission.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:

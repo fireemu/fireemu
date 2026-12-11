@@ -1,0 +1,13 @@
+Aggregations	Read	Admission
+Zero	Latest	Owner
+BothZero	Latest	Owner
+Mixed	Latest	Owner
+Positive	Latest	Owner
+Negative	Latest	Owner
+Zero	Latest	Denied
+Zero	ReadTime	Owner
+Zero	NewTransaction	Owner
+Zero	Transaction	Owner
+Zero	ExplainPlan	Owner
+Zero	ExplainAnalyze	Owner
+BothZero	ReadTime	Denied

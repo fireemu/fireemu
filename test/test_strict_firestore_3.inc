@@ -13,6 +13,7 @@
   X(test_strict_firestore_3_override_refusals) \
   X(test_strict_firestore_3_explain_query) \
   X(test_strict_firestore_3_explain_aggregation) \
+  X(test_strict_firestore_3_zero_count_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
   X(test_strict_firestore_3_grpc_admin_codec) \
@@ -661,6 +662,93 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_explain_aggregation(void)
   sf_close(&c);
 }
 
+/* The reference reserves a pre-epoch read time for an ordinary result made only of zero-capped counts. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
+  static const struct {
+    const char *name, *aggregations, *fields;
+    bool all_zero;
+  } groups[] = {
+      {"Zero", "{\"alias\":\"c\",\"count\":{\"upTo\":0}}", "\"c\":{\"integerValue\":\"0\"}", true},
+      {"BothZero", "{\"alias\":\"c\",\"count\":{\"upTo\":\"0\"}},{\"alias\":\"d\",\"count\":{\"upTo\":{\"value\":0}}}",
+       "\"c\":{\"integerValue\":\"0\"},\"d\":{\"integerValue\":\"0\"}", true},
+      {"Mixed", "{\"alias\":\"c\",\"count\":{\"upTo\":0}},{\"alias\":\"d\",\"count\":{}}",
+       "\"c\":{\"integerValue\":\"0\"},\"d\":{\"integerValue\":\"2\"}", false},
+      {"Positive", "{\"alias\":\"c\",\"count\":{\"upTo\":1}}", "\"c\":{\"integerValue\":\"1\"}", false},
+      {"Negative", "{\"alias\":\"c\",\"count\":{\"upTo\":-1}}", NULL, false},
+  };
+  enum { LATEST, READ_TIME, NEW_TX, TX, EXPLAIN_PLAN, EXPLAIN_ANALYZE };
+  static const char *const reads[] = {"Latest", "ReadTime", "NewTransaction", "Transaction", "ExplainPlan", "ExplainAnalyze"};
+  FILE *table = fopen("verification/pict/firestore-zero-count.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char group[24], read[24], admission[24];
+    CHECK(sscanf(row, "%23s %23s %23s", group, read, admission) == 3);
+    size_t g = 0U, mode = 0U;
+    while (g < sizeof(groups) / sizeof(groups[0]) && strcmp(group, groups[g].name) != 0) g++;
+    while (mode < sizeof(reads) / sizeof(reads[0]) && strcmp(read, reads[mode]) != 0) mode++;
+    CHECK(g < sizeof(groups) / sizeof(groups[0]) && mode < sizeof(reads) / sizeof(reads[0]));
+    bool owner = strcmp(admission, "Owner") == 0;
+    CHECK(owner || strcmp(admission, "Denied") == 0);
+
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(FSC_RULES_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+    sf3_put(&c, "items/a", "{\"n\":{\"integerValue\":\"1\"}}");
+    c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1, 0U);
+    sf3_put(&c, "items/b", "{\"n\":{\"integerValue\":\"2\"}}");
+    char read_time[FEMU_RFC3339_MAX_BYTES];
+    CHECK(femu_format_rfc3339(c.now, true, read_time, NULL) == FEMU_CLOCK_OK);
+    c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 2, 0U);
+    char options[256] = "";
+    femu_slice_t rb;
+    if (mode == READ_TIME) {
+      snprintf(options, sizeof(options), ",\"readTime\":\"%s\"", read_time);
+    } else if (mode == NEW_TX) {
+      snprintf(options, sizeof(options), ",\"newTransaction\":{\"readOnly\":{}}");
+    } else if (mode == TX) {
+      char token[128];
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", owner ? "owner" : NULL,
+                    "{\"options\":{\"readOnly\":{}}}", &rb) == 200U);
+      CHECK(fsc_json_str(rb, "transaction", token, sizeof(token)));
+      snprintf(options, sizeof(options), ",\"transaction\":\"%s\"", token);
+    } else if (mode == EXPLAIN_PLAN || mode == EXPLAIN_ANALYZE) {
+      snprintf(options, sizeof(options), ",\"explainOptions\":{\"analyze\":%s}", mode == EXPLAIN_ANALYZE ? "true" : "false");
+    }
+    char body[640];
+    snprintf(body, sizeof(body),
+             "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+             "\"aggregations\":[%s]}%s}", groups[g].aggregations, options);
+    uint16_t status = fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "",
+                              owner ? "owner" : NULL, body, &rb);
+    uint16_t expected = groups[g].fields == NULL ? 400U : owner ? 200U : 403U;
+    if (status != expected) fprintf(stderr, "zero-count PICT %s %s %s: got %u expected %u: %.*s\n",
+                                    group, read, admission, (unsigned)status, (unsigned)expected, (int)rb.len,
+                                    (const char *)rb.ptr);
+    CHECK(status == expected);
+    if (status == 200U) {
+      CHECK(fsc_has(rb, "\"explainMetrics\"") == (mode == EXPLAIN_PLAN || mode == EXPLAIN_ANALYZE));
+      CHECK(fsc_has(rb, "\"transaction\"") == (mode == NEW_TX));
+      if (mode == EXPLAIN_PLAN) {
+        CHECK(!fsc_has(rb, "\"result\"") && !fsc_has(rb, "\"readTime\""));
+      } else {
+        char got_read_time[FEMU_RFC3339_MAX_BYTES];
+        CHECK(fsc_has(rb, groups[g].fields));
+        CHECK(fsc_json_str(rb, "readTime", got_read_time, sizeof(got_read_time)));
+        CHECK((strcmp(got_read_time, "1969-12-31T23:59:59.999999Z") == 0) ==
+              (groups[g].all_zero && mode == LATEST));
+        if (mode == READ_TIME) CHECK(strcmp(got_read_time, read_time) == 0);
+      }
+    }
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0);
+  CHECK(cases == 31U);
+}
+
 /* `explainOptions` goes through production's transcoder: an unknown member, or an `analyze` that is not a boolean, is
  * refused in its words; `"true"` and `"false"` read as booleans. */
 /* A gRPC call; `out` (optional) receives a copy of the framed answer in the arena. */
@@ -824,6 +912,26 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     static const uint8_t k_bad[] = {0x08U, 0x80U};
     n = fsc_pb_bytes(req, n, 8U, k_bad, sizeof(k_bad));
     CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, NULL) == 3U);
+  }
+  /* The shared zero-cap behavior has the same result and timestamp on the protobuf route. */
+  {
+    static const uint8_t zero_cap[] = {0x0aU, 0x00U}; /* Count.up_to is a present Int64Value containing 0. */
+    static const uint8_t result[] = {0x0aU, 0x09U, 0x12U, 0x07U, 0x0aU, 0x01U, 'c', 0x12U, 0x02U, 0x10U, 0x00U};
+    uint8_t agg[32], saq[600], timestamp[32], expected[40];
+    size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
+    size_t an = fsc_pb_bytes(agg, 0U, 1U, zero_cap, sizeof(zero_cap));
+    an = fsc_pb_str(agg, an, 7U, "c");
+    size_t sqn = fsc_pb_bytes(saq, 0U, 1U, sq, qn);
+    sqn = fsc_pb_bytes(saq, sqn, 3U, agg, an);
+    size_t n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+    n = fsc_pb_bytes(req, n, 2U, saq, sqn);
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
+    size_t tn = m5_pb_varint_field(timestamp, 1U, UINT64_MAX);
+    tn += m5_pb_varint_field(timestamp + tn, 2U, 999999000U);
+    size_t en = fsc_pb_bytes(expected, 0U, 3U, timestamp, tn);
+    CHECK(sf3_frames(out) == 1U && out.len == 5U + sizeof(result) + en);
+    CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
+    CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
   }
   sf_close(&c);
   /* The emulator profile keeps serving the composite query (no gate without explain). */

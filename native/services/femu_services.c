@@ -4827,10 +4827,10 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
                                            femu_fs_doc_t **out_docs,
                                            size_t *out_count,
                                            size_t *out_skipped) {
-  if (svc == NULL || query == NULL || arena == NULL || out_docs == NULL || out_count == NULL) {
+  if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
-  *out_docs = NULL;
+  if (out_docs != NULL) *out_docs = NULL;
   *out_count = 0U;
   if (out_skipped != NULL) *out_skipped = 0U;
 
@@ -4916,6 +4916,38 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
     return qauth_err;
   }
 
+  femu_slice_t start_key = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t end_key = femu_slice_from_bytes(NULL, 0U);
+  if (query->start_at.present) {
+    bool cur_oom = false;
+    if (!build_composite_order_key(eff_orders,
+                                   eff_cnt,
+                                   NULL,
+                                   query->start_at.values,
+                                   query->start_at.value_count,
+                                   arena,
+                                   &start_key,
+                                   &cur_oom)) {
+      return cur_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+  }
+  if (query->end_at.present) {
+    bool cur_oom = false;
+    if (!build_composite_order_key(eff_orders,
+                                   eff_cnt,
+                                   NULL,
+                                   query->end_at.values,
+                                   query->end_at.value_count,
+                                   arena,
+                                   &end_key,
+                                   &cur_oom)) {
+      return cur_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+  }
+
+  /* A zero-capped aggregation needs the same validation and authorization, without reading documents. */
+  if (out_docs == NULL) return FEMU_SVC_OK;
+
   /* Tight B+Tree prefix scan bounds over `"projects/{p}/databases/{db}/documents/..."`, in the arena: a parent path
    * and a collection id of up to 1500 bytes each fit. */
   const char *pfx;
@@ -4963,37 +4995,6 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
 
   if (sctx.count > 1U) {
     qsort(sctx.cands, sctx.count, sizeof(query_cand_t), cmp_query_cand);
-  }
-
-  femu_slice_t start_key = femu_slice_from_bytes(NULL, 0U);
-  femu_slice_t end_key = femu_slice_from_bytes(NULL, 0U);
-  if (query->start_at.present) {
-    bool cur_oom = false;
-    if (!build_composite_order_key(eff_orders,
-                                   eff_cnt,
-                                   NULL,
-                                   query->start_at.values,
-                                   query->start_at.value_count,
-                                   arena,
-                                   &start_key,
-                                   &cur_oom)) {
-      free(sctx.cands);
-      return cur_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
-  }
-  if (query->end_at.present) {
-    bool cur_oom = false;
-    if (!build_composite_order_key(eff_orders,
-                                   eff_cnt,
-                                   NULL,
-                                   query->end_at.values,
-                                   query->end_at.value_count,
-                                   arena,
-                                   &end_key,
-                                   &cur_oom)) {
-      free(sctx.cands);
-      return cur_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
   }
 
   femu_fs_doc_t *stage_arr = NULL;
@@ -5221,6 +5222,13 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
       svc, project_id, database_id, query, NULL, true, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
 
+static bool fs_all_counts_capped_at_zero(const femu_aggregation_t *aggs, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (!femu_agg_is_zero_count(aggs[i].op == FEMU_AGG_COUNT, aggs[i].has_up_to, aggs[i].up_to)) return false;
+  }
+  return true;
+}
+
 static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query_t *query,
                                                      const femu_aggregation_t *aggs,
                                                      size_t agg_count,
@@ -5241,7 +5249,7 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
   size_t unnamed_idx = 0U;
   for (size_t i = 0U; i < agg_count; i++) {
     if (aggs[i].op == FEMU_AGG_COUNT) {
-      if (aggs[i].has_up_to && aggs[i].up_to <= 0LL) {
+      if (aggs[i].has_up_to && aggs[i].up_to < 0LL) {
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
     } else if (aggs[i].op == FEMU_AGG_SUM || aggs[i].op == FEMU_AGG_AVG) {
@@ -6109,8 +6117,10 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
    * whereas ordinary queries fold unprojected documents (`store.rs:6531`)! */
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
+  bool zero_count = fs_all_counts_capped_at_zero(aggs, agg_count);
   femu_svc_err_t qerr = femu_fs_run_query_ex(
-      svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, auth, bypass_rules, now, arena, &docs, &dcnt, NULL);
+      svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, auth, bypass_rules, now,
+      arena, zero_count ? NULL : &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) return qerr;
 
   femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, agg_count * sizeof(femu_map_entry_t));
@@ -12980,6 +12990,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return true;
       }
 
+      /* The reference uses a pre-epoch read time for an ordinary result that needed no document reads. */
+      if (rtx == NULL && fs_jnull(fs_jget(&jbody, "readTime")) && fs_all_counts_capped_at_zero(aggs, agg_cnt)) {
+        read_ns = femu_i128_from_i64(-1000LL);
+      }
       char rtime[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(read_ns, true, rtime, NULL);
       svc_buf_t rb;
@@ -16849,6 +16863,9 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     if (minted_tx) {
       (void)sbuf_put_tag_len(&resp_pb, 2U, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put(&resp_pb, new_tok, FEMU_TX_TOKEN_BYTES);
+    }
+    if (explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt && fs_all_counts_capped_at_zero(aggs, agg_cnt)) {
+      read_ns = femu_i128_from_i64(-1000LL);
     }
     if (explain != FS_EXPLAIN_PLAN) (void)encode_pb_timestamp_msg(&resp_pb, 3U, i128_to_ts(read_ns));
     if (explain != FS_EXPLAIN_NONE) fs_explain_put_pb(&resp_pb, 10U, &metrics);
