@@ -12038,6 +12038,80 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
   CHECK(end != NULL && entry != NULL && entry < end);
 }
 
+static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, uint16_t function_port,
+                                        uint16_t control_port, const char *source) {
+  static const char initial_queue[] = "/projects/demo-m7/locations/us-central1/queues/taskRestartQueue";
+  static const char changed_queue[] = "/projects/demo-m7/locations/europe-west1/queues/taskRestartQueue";
+  char request[1024], body[512];
+  uint8_t response[16384];
+  femu_i128_t future;
+  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv->clock, femu_i128_zero()),
+                              femu_i128_from_sec_nanos(2, 0U), &future));
+  char schedule[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(future, true, schedule, NULL) == FEMU_CLOCK_OK);
+  int size = snprintf(body, sizeof(body),
+                      "{\"task\":{\"scheduleTime\":\"%s\",\"name\":\"%s/tasks/stable-id\","
+                      "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", schedule, initial_queue + 1U);
+  CHECK(size > 0 && (size_t)size < sizeof(body));
+  int length = snprintf(request, sizeof(request),
+                        "POST %s/tasks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                        "Content-Length: %d\r\nConnection: close\r\n\r\n%s", initial_queue, size, body);
+  CHECK(length > 0 && (size_t)length < sizeof(request));
+  srv->functions_task_name_hold_configured = true;
+  srv->functions_task_name_hold_ms = 3600000U;
+  size_t got = loopback_exchange_eof(srv, task_port, (const uint8_t *)request, (size_t)length, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  char marker[384];
+  CHECK(snprintf(marker, sizeof(marker), "%s/task-queue-region", source) > 0);
+  FILE *switch_region = fopen(marker, "w");
+  CHECK(switch_region != NULL && fputs("europe-west1", switch_region) >= 0 && fclose(switch_region) == 0);
+
+  static const char bounce[] =
+      "POST /demo-m7/us-central1/taskWorkerBounce HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  (void)loopback_exchange_eof(srv, function_port, (const uint8_t *)bounce, sizeof(bounce) - 1U, response, sizeof(response));
+  static const char probe[] =
+      "POST /demo-m7/us-central1/taskWorkerRevision HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  bool restarted = false;
+  for (unsigned poll = 0U; poll < 250U; poll++) {
+    got = loopback_exchange_eof(srv, function_port, (const uint8_t *)probe, sizeof(probe) - 1U, response, sizeof(response));
+    if (got > 0U && strstr((const char *)response, "\"workerRegion\":\"europe-west1\"") != NULL) {
+      restarted = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  CHECK(restarted);
+  const char *paths[] = {initial_queue, changed_queue};
+  for (unsigned i = 0U; i < 2U; i++) {
+    length = snprintf(request, sizeof(request),
+                      "POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", paths[i]);
+    got = loopback_exchange_eof(srv, task_port, (const uint8_t *)request, (size_t)length, response, sizeof(response));
+    CHECK(got > 0U && strstr((const char *)response, i == 0U ? "200 OK" : "404 Not Found") != NULL);
+  }
+
+  static const char advance[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":2}";
+  got = loopback_exchange_eof(srv, control_port, (const uint8_t *)advance, sizeof(advance) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  static const char idle[] =
+      "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+  got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  got = loopback_exchange_eof(srv, function_port, (const uint8_t *)probe, sizeof(probe) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "\"workerRegion\":\"europe-west1\",\"deliveries\":0") != NULL);
+  length = snprintf(request, sizeof(request),
+                    "POST %s/tasks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                    "Content-Length: %d\r\nConnection: close\r\n\r\n%s", initial_queue, size, body);
+  got = loopback_exchange_eof(srv, task_port, (const uint8_t *)request, (size_t)length, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "409 Conflict") != NULL &&
+        strstr((const char *)response, "existed too recently") != NULL);
+  CHECK(unlink(marker) == 0);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
   check_functions_task_manifest();
   check_functions_task_retry();
@@ -12387,6 +12461,17 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(fputs(
       "\nexport function taskManage(_req,res){res.status(204).end()}\n"
       "taskManage.__endpoint={platform:'gcfv2',taskQueueTrigger:{}};\n", source) >= 0);
+  CHECK(fputs(
+      "\nimport {readFileSync as readTaskRegion} from 'node:fs';\n"
+      "const workerRegionMarker = new URL('./task-queue-region', import.meta.url);\n"
+      "const workerRegion=taskMarkerExists(workerRegionMarker)?readTaskRegion(workerRegionMarker,'utf8'):'us-central1';\n"
+      "let restartedTaskDeliveries=0;\n"
+      "export function taskRestartQueue(_req,res){restartedTaskDeliveries++;res.status(204).end()}\n"
+      "taskRestartQueue.__endpoint={platform:'gcfv2',region:[workerRegion],taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
+      "export function taskWorkerRevision(_req,res){res.json({workerRegion,deliveries:restartedTaskDeliveries})}\n"
+      "taskWorkerRevision.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n"
+      "export function taskWorkerBounce(_req,res){res.status(204).end();setImmediate(()=>process.exit(7))}\n"
+      "taskWorkerBounce.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -13297,6 +13382,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     name_rows++;
   }
   CHECK(fclose(rows) == 0 && name_rows >= 4U);
+
+  check_task_restart_identity(&srv, task_port, fnport, cport, fn_dir);
 
   /* The strict HTTP cap is higher than the strict quota for the Base64 task itself. */
   const size_t bytes = 1048573U;

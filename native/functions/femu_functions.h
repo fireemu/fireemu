@@ -385,6 +385,7 @@ typedef struct {
   uint64_t created_ms;
   uint64_t next_due_ms;
   bool task_dispatch;
+  char task_region[64];
   bool task_strict;
   bool task_name_released;
   uint64_t task_accepted_ms;

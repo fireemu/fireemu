@@ -555,6 +555,7 @@ static void observe_task_name_retirement(void *context, const femu_fn_event_reco
   assert(*calls == 0U);
   (*calls)++;
   assert(record->task_finished_ms == 150U && record->task_extended_id != NULL);
+  assert(strcmp(record->task_region, "us-central1") == 0);
 }
 
 void proof_functions_task_long_name_transfer(void) {
@@ -563,7 +564,7 @@ void proof_functions_task_long_name_transfer(void) {
   if (name == NULL) return;
   memcpy(name, text, sizeof(text));
   femu_fn_event_record_t event = {.state = FEMU_FN_EV_RUNNING, .attempt = 1U, .seq_id = 1U,
-                                  .task_dispatch = true, .task_extended_id = name,
+                                  .task_dispatch = true, .task_region = "us-central1", .task_extended_id = name,
                                   .retry = {.max_attempts = 1U}};
   femu_fn_event_record_t history = {0};
   uint32_t calls = 0U;
@@ -575,6 +576,7 @@ void proof_functions_task_long_name_transfer(void) {
   assert(outbox.active_count == 0U && outbox.active_bytes == 0U && event.task_extended_id == NULL);
   assert(history.task_finished_ms == 150U && history.task_extended_id == name);
   assert(strcmp(history.task_extended_id, text) == 0);
+  assert(strcmp(history.task_region, "us-central1") == 0);
   free(history.task_extended_id);
 }
 #endif
