@@ -2667,7 +2667,8 @@ static bool bidi_stream_input_refused(femu_server_t *srv, femu_conn_t *c, femu_h
  * `retry_tx_lock_waiters` until the write goes through or its wait passes (the stream then ends
  * ABORTED). While held, the stream takes no input: what arrives is buffered, its receive window is
  * not replenished, and a half-close is acted on only once the held write is answered. */
-static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, bool buffered_input) {
+  st->write_check_after_input = false;
   if (!c->active || !st->active || st->bidi_close_after_data || st->paused_tx_lock) return;
   /* A held write being dispatched again is answered before anything that arrived behind it. */
   const bool resuming_held = st->tx_wait_owner != 0ULL;
@@ -2745,6 +2746,12 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       if (terminal != FEMU_WRITE_TERMINAL_ORDINARY && last_request && st->end_stream_seen) {
         st->write_token_deadline_ms = 0U;
         close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
+        return;
+      }
+      /* Rust polls inbound once for an empty operation. Decode frames already in this read
+         before deciding whether its following item is the end, without waiting for more bytes. */
+      if (femu_write_poll_buffered_end(terminal == FEMU_WRITE_TERMINAL_EMPTY_OPERATION, last_request, buffered_input)) {
+        st->write_check_after_input = true;
         return;
       }
       if (terminal == FEMU_WRITE_TERMINAL_FIRST_TOKEN) {
@@ -3017,7 +3024,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     st->hdr_cap = 0U;
     st->end_stream_seen = true;
     if (st->is_bidi) {
-      process_bidi_stream_data(srv, c, st);
+      process_bidi_stream_data(srv, c, st, false);
     } else {
       dispatch_grpc_unary(srv, c, st);
     }
@@ -3109,7 +3116,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     st->route_state = state;
     st->resp_waiting_window = true;
     try_flush_h2_stream_response(srv, c, st);
-    if (c->active && st->active && st->end_stream_seen) process_bidi_stream_data(srv, c, st);
+    if (c->active && st->active && st->end_stream_seen) process_bidi_stream_data(srv, c, st, false);
     return c->active;
   }
 
@@ -3144,7 +3151,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     st->resp_waiting_window = true;
     try_flush_h2_stream_response(srv, c, st);
     if (c->active && st->active && st->end_stream_seen) {
-      process_bidi_stream_data(srv, c, st);
+      process_bidi_stream_data(srv, c, st, false);
     }
     return c->active;
   }
@@ -3178,6 +3185,7 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
 
 static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
   size_t off = 0U;
+  bool check_writes_after_input = false;
   if (!c->h2_preface_done) {
     if (c->rlen < 24U) {
       if (c->peer_eof) conn_close(srv, c);
@@ -3624,7 +3632,8 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         st->end_stream_seen = true;
       }
       if (st->is_bidi) {
-        process_bidi_stream_data(srv, c, st);
+        process_bidi_stream_data(srv, c, st, c->rlen - off >= 9U);
+        if (c->active && st->active && st->write_check_after_input) check_writes_after_input = true;
       } else if (st->end_stream_seen) {
         dispatch_grpc_unary(srv, c, st);
       }
@@ -3634,6 +3643,12 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     }
   }
 
+  if (check_writes_after_input && !c->h2_closing) {
+    for (size_t i = 0U; c->active && i < c->h2_stream_slots; i++) {
+      femu_h2_stream_t *st = &c->h2_streams[i];
+      if (st->active && st->write_check_after_input) process_bidi_stream_data(srv, c, st, false);
+    }
+  }
   if (off > 0U && c->active) {
     size_t rem = c->rlen - off;
     if (rem > 0U) {
@@ -4656,7 +4671,7 @@ static void retry_tx_lock_waiters(femu_server_t *srv) {
       if (!st->active || (!st->paused_tx_lock && st->write_token_deadline_ms == 0U)) continue;
       st->paused_tx_lock = false;
       if (st->is_bidi) {
-        process_bidi_stream_data(srv, c, st);
+        process_bidi_stream_data(srv, c, st, false);
       } else {
         dispatch_grpc_unary(srv, c, st);
       }

@@ -39,6 +39,9 @@ void proof_product_initial_flow(void) {
   bool empty_write = nondet_bool(), too_big = nondet_bool();
   bool attachment = femu_write_attach_terminal(production, responded, ok, empty_write, too_big);
   assert(!attachment == (!production || !responded || (!ok && !empty_write && !too_big)));
+  bool buffered_input = nondet_bool();
+  bool poll_buffer = femu_write_poll_buffered_end(empty_write, last_request, buffered_input);
+  assert(!poll_buffer == (!empty_write || !last_request || !buffered_input));
 #ifdef FEMU_H2_PULL_CBMC_REACH
   if (pull && budget - used == 10U && stream == 1 && connection == 1) assert(false);
 #endif

@@ -49,4 +49,10 @@ static inline bool femu_write_attach_terminal(bool production, bool responded, b
   return production && responded && (ok || empty_write || transaction_too_big);
 }
 
+static inline bool femu_write_poll_buffered_end(bool empty_operation, bool last_request, bool buffered_input)
+  _ensures(return == (empty_operation && last_request && buffered_input))
+{
+  return empty_operation && last_request && buffered_input;
+}
+
 #endif

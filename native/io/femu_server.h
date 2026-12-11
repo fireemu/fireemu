@@ -151,6 +151,7 @@ typedef struct {
   femu_grpc_write_stream_t *write_state;
   uint64_t write_token_deadline_ms;
   bool write_responded;
+  bool write_check_after_input;
   /* A stream a product's route serves (`femu_grpc_stream_route_t`), with the state its `on_open` made. */
   const struct femu_grpc_stream_route *route;
   void *route_state;
