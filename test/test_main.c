@@ -7787,16 +7787,18 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
   size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Also verify `upTo: "0"` is rejected (`400`) and omitted alias after named alias becomes `"field_1"`! */
-  static const char kBadUpTo0[] =
+  /* An ordinary zero-capped count returns zero at the reference's pre-epoch read time. */
+  static const char kZeroUpTo[] =
       "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"aggtx\"}]},"
       "\"aggregations\":[{\"alias\":\"c\",\"count\":{\"upTo\":\"0\"}}]}}";
   n = snprintf(req, sizeof(req),
                "POST /v1/projects/demo-m5r1/databases/(default)/documents:runAggregationQuery HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kBadUpTo0) - 1U, kBadUpTo0);
+               sizeof(kZeroUpTo) - 1U, kZeroUpTo);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"c\":{\"integerValue\":\"0\"}") != NULL);
+  CHECK(strstr((const char *)resp, "\"readTime\":\"1969-12-31T23:59:59.999999Z\"") != NULL);
 
   /* Start RW transaction via `newTransaction` on `:runAggregationQuery(SUM(x), limit=1)` with default alias `field_1` */
   static const char kAggNewTx[] =

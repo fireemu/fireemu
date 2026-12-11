@@ -49,8 +49,14 @@ void proof_tx_agg_and_pal_kernels(void) {
   __CPROVER_assume(matched <= (uint64_t)INT64_MAX);
   bool has_up_to = nondet_bool();
   int64_t up_to = nondet_i64();
+  bool is_count = nondet_bool();
+  assert(femu_agg_is_zero_count(is_count, has_up_to, up_to) == (is_count && has_up_to && up_to == 0));
   __CPROVER_assume(!has_up_to || up_to >= 0LL);
   int64_t clamped = femu_agg_clamp_up_to(matched, has_up_to, up_to);
+  assert(clamped == (has_up_to && up_to < (int64_t)matched ? up_to : (int64_t)matched));
+  if (femu_agg_is_zero_count(is_count, has_up_to, up_to)) {
+    assert(clamped == 0LL);
+  }
   assert(clamped >= 0LL && (uint64_t)clamped <= matched);
   if (has_up_to) {
     assert(clamped <= up_to);

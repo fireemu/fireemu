@@ -43,10 +43,17 @@ static inline uint64_t femu_tx_unpack_u64_be(_array const uint8_t *src)
          ((uint64_t)src[7]);
 }
 
+/* An explicit zero cap makes a count independent of the matched rows. */
+static inline bool femu_agg_is_zero_count(bool is_count, bool has_up_to, int64_t up_to)
+  _ensures(return == (is_count && has_up_to && up_to == 0))
+{
+  return is_count && has_up_to && up_to == 0LL;
+}
+
 /* Clamp `COUNT` matched row count against optional `up_to >= 0` (`store.rs:6683`) */
 static inline int64_t femu_agg_clamp_up_to(uint64_t matched, bool has_up_to, int64_t up_to)
   _requires(matched <= 9223372036854775807ULL && (!has_up_to || up_to >= 0LL))
-  _ensures(return >= 0LL && (uint64_t)return <= matched && (!has_up_to || return <= up_to))
+  _ensures(return == (has_up_to && up_to < (int64_t)matched ? up_to : (int64_t)matched))
 {
   int64_t m = (int64_t)matched;
   if (has_up_to && up_to < m) {

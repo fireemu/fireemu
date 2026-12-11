@@ -97,6 +97,12 @@ The arena records an unsuccessful allocation until the arena is destroyed or rei
 
 RTDB reads the diagnostic when building the request's identity. Its ID-token callback also distinguishes successful verification, rejection, and resource failure. The shared project-aware helper reports a failure to prepare a named Auth store, which allocates outside the request arena. Other users of the shared Boolean credential helpers keep their existing verdicts. The composite authorization routing is checked with a REST PICT table and bounded resource fixtures for local decoding and signed/unsigned bearer verification.
 
+### Firestore zero-capped counts
+
+PAL checks the explicit zero-cap predicate and the exact minimum used to clamp a count. CBMC checks the same production definitions symbolically, including that an explicit zero cap yields zero for every supported match count. The query validates and authorizes the request before omitting document reads when every aggregation is a zero-capped count. An ordinary successful response in that case uses the timestamp one microsecond before the Unix epoch. Explicit read time, transactions, and Explain retain their own response timing.
+
+The REST query integration is checked against the Rust daemon on loopback and with a PICT matrix of aggregation composition, read options, and authorization. A protobuf response test checks the shared gRPC timestamp and result. These adapter tests cover the sequencing between the verified predicate and existing query admission.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:
