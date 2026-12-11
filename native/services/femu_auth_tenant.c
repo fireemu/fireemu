@@ -366,8 +366,10 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
   femu_slice_t size_text, token;
   tn_list_select_query(query, &size_text, &token);
   if (size_text.len != 0U) (void)femu_svc_percent_decode_ex(size_text, true, arena, &size_text);
-  if (token.len != 0U) (void)femu_svc_percent_decode_ex(token, true, arena, &token);
-  if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+  if (arena->allocation_failed ||
+      (token.len != 0U && !femu_rtdb_percent_decode(token.ptr, token.len, true, arena, &token))) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
   size_t page_size = tn_list_page_size(size_text);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
   if (token.len > 0U) {
