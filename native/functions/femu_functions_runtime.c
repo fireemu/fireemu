@@ -258,6 +258,9 @@ struct femu_fn_runtime {
   rt_auth_pending_t *auth_pending_head;
   rt_auth_pending_t *auth_pending_tail;
   uint32_t auth_pending_count;
+  const char *auth_drop_staged;
+  uint64_t auth_deferred_total;
+  uint64_t auth_dropped_total;
 
   /* Non-blocking upstream HTTP/Callable proxy slots & active Blocking Auth depth */
   uint32_t active_http_count;
@@ -3345,6 +3348,7 @@ static void rt_ensure_staged_tx(femu_fn_runtime_t *rt) {
 static void rt_auth_pending_clear(femu_fn_runtime_t *rt) {
   free(rt->auth_pending_staged);
   rt->auth_pending_staged = NULL;
+  rt->auth_drop_staged = NULL;
   while (rt->auth_pending_head != NULL) {
     rt_auth_pending_t *head = rt->auth_pending_head;
     rt->auth_pending_head = head->next;
@@ -3364,6 +3368,12 @@ static void rt_cb_trigger_batch_commit(void *ctx) {
     rt->auth_pending_tail = held;
     rt->auth_pending_staged = NULL;
     rt->auth_pending_count++;
+    rt->auth_deferred_total += rt->auth_deferred_total != UINT64_MAX;
+  }
+  if (rt->auth_drop_staged != NULL) {
+    rt->auth_dropped_total += rt->auth_dropped_total != UINT64_MAX;
+    fprintf(stderr, "[functions] an Auth user event was dropped: %s\n", rt->auth_drop_staged);
+    rt->auth_drop_staged = NULL;
   }
   if (!rt->has_staged_tx) return;
   rt_commit_trigger_batch(rt, &rt->staged_tx);
@@ -3378,6 +3388,7 @@ static void rt_cb_trigger_batch_abort(void *ctx) {
   if (!rt) return;
   free(rt->auth_pending_staged);
   rt->auth_pending_staged = NULL;
+  rt->auth_drop_staged = NULL;
   if (!rt->has_staged_tx) return;
   femu_fn_outbox_stage_abort(&rt->staged_tx);
   rt->has_staged_tx = false;
@@ -3808,15 +3819,23 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   }
   char time[40];
   rt_format_rfc3339_ms_cut(at, time);
-  if (rt->auth_pending_count == FEMU_FN_MAX_ACTIVE_RECORDS ||
-      rt_auth_delivery_bytes(rt, user, rt_auth_event_type(kind), time) > FEMU_FN_MAX_ACTIVE_BYTES / count) {
+  if (rt_auth_delivery_bytes(rt, user, rt_auth_event_type(kind), time) > FEMU_FN_MAX_ACTIVE_BYTES / count) {
+    rt->auth_drop_staged = "its deliveries can never fit the event queue";
+    return true;
+  }
+  if (rt->auth_pending_count == FEMU_FN_MAX_ACTIVE_RECORDS) {
+    rt->auth_drop_staged = "the event queue is full and the held backlog is at its bound";
     return true; /* The user change is independent of an exhausted notification backlog. */
   }
 
   size_t target_bytes = (size_t)count * FEMU_FN_REC_NAME_CAP;
-  if (user.len > SIZE_MAX - sizeof(rt_auth_pending_t) - target_bytes) return true;
-  rt_auth_pending_t *held = malloc(sizeof(*held) + target_bytes + user.len);
-  if (held == NULL) return true;
+  rt_auth_pending_t *held = user.len <= SIZE_MAX - sizeof(*held) - target_bytes
+                                ? malloc(sizeof(*held) + target_bytes + user.len)
+                                : NULL;
+  if (held == NULL) {
+    rt->auth_drop_staged = "the held event could not be allocated";
+    return true;
+  }
   held->next = NULL;
   held->at = at;
   held->kind = kind;
@@ -4427,6 +4446,8 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
   rt_auth_pending_clear(rt);
+  rt->auth_deferred_total = 0U;
+  rt->auth_dropped_total = 0U;
   rt->causal_head = 0U;
   rt->causal_count = 0U;
   rt->causal_reset_gaps += rt->causal_reset_gaps != UINT64_MAX;
@@ -4746,6 +4767,26 @@ static void rt_ui_worker_logs(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
                  logs->runner, logs->next_cursor, first_cursor != 0U ? "true" : "false");
   }
   fn_db_puts(out, "]");
+}
+
+char *femu_fn_runtime_resources(const femu_fn_runtime_t *rt) {
+  fn_dynbuf_t out;
+  fn_db_init(&out, 768U);
+  fn_db_puts(&out, "{\"schemaVersion\":1,\"session\":\"default\",\"project\":");
+  fn_db_put_json_str(&out, rt->srv->project_id, strlen(rt->srv->project_id));
+  fn_db_printf(&out, ",\"complete\":false,\"rootBudget\":64,\"services\":[{\"service\":\"functions\","
+                     "\"gauges\":[],\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
+               rt->schedule_overlap_rejected);
+  if (rt->auth_deferred_total != 0U) {
+    fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_deferred\",\"count\":%" PRIu64 "}", rt->auth_deferred_total);
+  }
+  if (rt->auth_dropped_total != 0U) {
+    fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_dropped\",\"count\":%" PRIu64 "}", rt->auth_dropped_total);
+  }
+  fn_db_puts(&out, "],\"roots\":{\"total\":0,\"truncated\":true,\"items\":[]}}],"
+                   "\"errors\":[{\"service\":\"resources\",\"message\":\"Only Functions admission refusals are reported\"}]}");
+  if (out.oom) fn_db_free(&out);
+  return out.buf;
 }
 
 char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {

@@ -1022,25 +1022,41 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
+  bool reads_resources = false;
   if (!is_privileged && !is_health) {
-    /* `GET /v1/sessions/default/functions/history` & `/logs` expose sensitive payloads/worker logs
-     * and therefore require `Bearer <controlToken>` for browser callers even on `GET`! */
+    /* Resource reports and Functions history/logs require a control token for browser callers. */
     femu_rest_path_t adm_rp;
     memset(&adm_rp, 0, sizeof(adm_rp));
     if (femu_rest_split_and_decode_path(p, &srv->scratch_arena, &adm_rp) == FEMU_WIRE_OK &&
-        adm_rp.segment_count == 5U &&
+        adm_rp.segment_count >= 4U &&
         femu_slice_eq(adm_rp.segments[0], femu_slice_from_cstr("v1")) &&
         femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions")) &&
-        femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default")) &&
-        femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
-        (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
-         femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs")))) {
-      is_privileged = true;
+        femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default"))) {
+      reads_resources = adm_rp.segment_count == 4U && adm_rp.custom_method.len == 0U &&
+                        femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("resources"));
+      is_privileged = reads_resources ||
+                      (adm_rp.segment_count == 5U &&
+                       femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
+                       (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
+                        femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs"))));
     }
   }
 
   if (!enforce_admission_or_reply(
           srv, c, req, !is_health && srv->require_control_auth, is_privileged)) {
+    return;
+  }
+
+  if (reads_resources && srv->fn_rt != NULL) {
+    static const femu_http_header_t k_no_store[] = {
+        {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+    char *body = femu_fn_runtime_resources(srv->fn_rt);
+    if (body != NULL) {
+      send_http1_slice(srv, c, 200U, "OK", "application/json", k_no_store, 1U, femu_slice_from_cstr(body), ka);
+      free(body);
+    } else {
+      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+    }
     return;
   }
 

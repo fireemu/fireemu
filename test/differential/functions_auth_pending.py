@@ -2,6 +2,7 @@
 
 import csv
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -49,8 +50,19 @@ def sample(binary, reference, root, modules, profile, action):
 const fs = require("node:fs");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { auth } = require("firebase-functions/v1");
+if (fs.existsSync(__dirname + "/crashed")) {
+    fs.writeFileSync(__dirname + "/replacement", "");
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!fs.existsSync(__dirname + "/resume")) Atomics.wait(wait, 0, 0, 25);
+}
 exports.fill = onSchedule({schedule: "* * * * *", timeZone: "UTC"}, async () => {
-    while (!fs.existsSync(__dirname + "/release")) await new Promise(setImmediate);
+    while (!fs.existsSync(__dirname + "/release")) {
+        if (fs.existsSync(__dirname + "/crash") && !fs.existsSync(__dirname + "/crashed")) {
+            fs.writeFileSync(__dirname + "/crashed", String(process.pid));
+            process.exit(21);
+        }
+        await new Promise(setImmediate);
+    }
 });
 exports.first = auth.user().onCreate(user => fs.appendFileSync(__dirname + "/delivered", "first:" + user.uid + "\\n"));
 exports.second = auth.user().onCreate(user => fs.appendFileSync(__dirname + "/delivered", "second:" + user.uid + "\\n"));
@@ -76,7 +88,6 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
             control = desc["controlUrl"].split("/v1")[0].rstrip("/") + "/v1/sessions/default"
             base = desc.get("uiUrl")
             if not base:
-                import re
                 base = await_value(lambda: re.search(r"Emulator UI: (http://127\.0\.0\.1:[0-9]+)", log.read_text()))[1]
             ui = base.rstrip("/").removesuffix("/ui") + "/ui/api/functions"
             auth = "http://" + desc["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
@@ -89,10 +100,46 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
                 code, doc = request(control + path, body, token)
                 assert 200 <= code < 300, (path, code, doc)
                 return doc
+            def refusals():
+                try:
+                    with urlopen(Request(control + "/resources", headers={"Authorization": "Bearer " + token}),
+                                 timeout=10) as response:
+                        assert response.status == 200
+                        assert response.headers["Cache-Control"] == "no-store"
+                        report = json.load(response)
+                except HTTPError as error:
+                    return {"status": error.code}
+                assert report["complete"] == reference, report
+                if not reference:
+                    assert report["errors"][0]["service"] == "resources", report
+                services = [s for s in report["services"] if s["service"] == "functions"]
+                assert len(services) == 1, report
+                assert report["schemaVersion"] == 1 and report["session"] == "default"
+                assert report["project"] == "demo-app" and report["rootBudget"] == 64
+                return {refusal["reason"]: refusal["count"] for refusal in services[0]["refusals"]
+                        if refusal["reason"].startswith("admission.auth_event_")}
             initial = status().get("authEventsPending")
             post("/clock:advance", {"seconds": 4096 * 60})
             filled = await_value(lambda: (s if s["pending"] + s["running"] == 4096 else None) if (s := status()) else None)
             assert filled["running"] == 1, filled
+            if action == "overflow":
+                initial_refusals = refusals()
+                try:
+                    urlopen(Request(control + "/resources", headers={"Origin": "http://localhost:5173"}), timeout=10)
+                except HTTPError as error:
+                    assert error.code == 403, error
+                else:
+                    raise AssertionError("browser resource request accepted without a control token")
+                admin = auth.removesuffix("/v1/accounts") + "/v1/projects/demo-app/accounts"
+                for ordinal in range(4097):
+                    code, result = request(admin, {"localId": "user-" + str(ordinal)}, token="owner")
+                    assert code == 200, (ordinal, code, result)
+                held = status()["authEventsPending"]
+                saturated = refusals()
+                warning = log.read_text().count("an Auth user event was dropped: the event queue is full and the held backlog is at its bound")
+                post("/reset", {"waitForFunctions": True})
+                return {"initial": initial, "before": initial_refusals, "held": held,
+                        "saturated": saturated, "warning": warning, "after": refusals()}
             users = []
             codes = []
             tokens = []
@@ -106,6 +153,13 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
                 code, _ = request(auth + ":delete?key=fake-api-key", {"idToken": tokens[0]})
                 codes.append(code)
             waiting = status().get("authEventsPending")
+            down = None
+            if action == "crash":
+                (root / "crash").touch()
+                await_value(lambda: (root / "replacement").is_file())
+                down = status()
+                assert not down["runnerAlive"], down
+                (root / "resume").touch()
             if action == "reset":
                 post("/reset", {"waitForFunctions": True})
             else:
@@ -115,8 +169,12 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
             delivered = (root / "delivered").read_text().splitlines() if (root / "delivered").exists() else []
             # Normalize backend-specific account IDs by their creation order.
             mapped = [[name, users.index(uid)] for name, uid in (line.split(":") for line in delivered)]
-            return {"initial": initial, "held": {"count": waiting, "codes": codes},
-                    "cleared": {"count": end, "deliveries": mapped}}
+            result = {"initial": initial, "held": {"count": waiting, "codes": codes},
+                      "cleared": {"count": end, "deliveries": mapped}}
+            if down is not None:
+                result["duringCrash"] = down["authEventsPending"]
+                result["recovered"] = status()["runnerAlive"]
+            return result
         finally:
             child.stdin.close()
             try:
@@ -127,7 +185,27 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
 
 
 def main():
-    native, rust, modules = (Path(arg).resolve() for arg in sys.argv[1:])
+    native, rust, modules = (Path(arg).resolve() for arg in sys.argv[1:4])
+    if len(sys.argv) > 4:
+        action = sys.argv[4]
+        assert action in {"overflow", "crash"}
+        for profile in ("strict", "emulator"):
+            with tempfile.TemporaryDirectory(prefix="femu-auth-diagnostics-") as directory:
+                root = Path(directory)
+                expected = sample(rust, True, root / "rust", modules, profile, action)
+                print("reference", profile, expected, flush=True)
+                if action == "overflow":
+                    assert expected == {"initial": 0, "before": {}, "held": 4096,
+                        "saturated": {"admission.auth_event_deferred": 4096, "admission.auth_event_dropped": 1},
+                        "warning": 1, "after": {}}, expected
+                else:
+                    assert expected["duringCrash"] == 3 and expected["recovered"], expected
+                    assert expected["cleared"] == {"count": 0, "deliveries":
+                        [["first", 0], ["second", 0], ["first", 1], ["second", 1], ["deleteFirst", 0], ["deleteSecond", 0]]}
+                actual = sample(native, False, root / "c", modules, profile, action)
+                assert actual == expected, (profile, action, expected, actual)
+                print(profile, action, json.dumps(actual), flush=True)
+        return
     matrix = Path(__file__).resolve().parents[2] / "verification/pict/functions-auth-pending.tsv"
     with matrix.open(newline="") as fixture:
         rows = list(csv.DictReader(fixture, delimiter="\t"))
