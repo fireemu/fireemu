@@ -15003,6 +15003,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
 
   /* E. `/v1/sessions/default/reset` bumps epoch (invalidating epoch-1 `good_ac` App Check token -> `401`),
    *    and a broken `index.mjs` on `/reset` returns `503` AND fails Blocking Auth closed with `503`! */
+  CHECK(!femu_appcheck_is_served(srv.services.appcheck));
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -15014,6 +15015,11 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  if (rlen > 0U && strstr((const char *)resp, "401 Unauthorized") == NULL) {
+    unsigned status = 0U;
+    (void)sscanf((const char *)resp, "HTTP/1.1 %u", &status);
+    fprintf(stderr, "Callable after reset returned HTTP %u, expected 401\n", status);
+  }
   CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
 
   m7_write_text_file(fn_dir, "index.mjs", "throw new Error('broken-reload');\n");
