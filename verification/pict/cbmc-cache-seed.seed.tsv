@@ -1,6 +1,8 @@
-Environment	Evidence	Destination
-Match	Regular	Absent
-Match	Regular	Existing
-Match	Symlink	Absent
-Match	Pipe	Absent
-Mismatch	Regular	Absent
+Environment	Evidence	Destination	Freshness
+Match	Regular	Absent	Latest
+Match	Regular	Existing	Latest
+Match	Symlink	Absent	Latest
+Match	Pipe	Absent	Latest
+Mismatch	Regular	Absent	Latest
+Match	Regular	Absent	Superseded
+Match	Regular	Existing	Superseded

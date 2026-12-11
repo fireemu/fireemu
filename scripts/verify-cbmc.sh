@@ -3,6 +3,24 @@ set -eu
 cd "$(dirname "$0")/.."
 . scripts/verify-lib.sh
 
+femu_verify_init cbmc build/cbmc-cache "$@"
+cache_helper=scripts/cbmc-cache-seed.py
+cbmc_run=${FEMU_SCRATCH##*/}
+CBMC_ATTEMPT=""
+if state=$(python3 "$cache_helper" begin "$cbmc_run"); then
+  CBMC_ATTEMPT=${state%% *}
+  if [ "${state#* }" = 1 ]; then
+    echo "[cbmc] previous or concurrent attempt is incomplete; rerunning proofs" >&2
+    FEMU_NO_CACHE=1
+  fi
+else
+  # Without the helper, old evidence must be ineligible before uncached proofs are run.
+  if [ ! -L build ] && [ ! -L "$FEMU_CACHE_DIR" ]; then
+    rm -f "$FEMU_CACHE_DIR/seed-attempt"
+  fi
+  FEMU_NO_CACHE=1
+fi
+
 if [ -x /usr/bin/clang ]; then
   PATH="/usr/bin:$PATH"
   export PATH
@@ -15,7 +33,6 @@ if [ ! -x "$cbmc_bin" ]; then
 fi
 cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
-femu_verify_init cbmc build/cbmc-cache "$@"
 
 # 外部CDCL SATソルバ。FEMU_CBMC_SOLVER は auto（既定）/ cadical / kissat / builtin。
 # autoでは heavy=1 のハーネスだけを外部ソルバへ回し、軽いハーネスは内蔵MiniSATで解く
@@ -52,11 +69,10 @@ case "$solver_pref" in
 esac
 
 CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
-cache_helper=scripts/cbmc-cache-seed.py
 cbmc_environment() {
   python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin"
 }
-if ! CBMC_ENV_ID=$(cbmc_environment); then
+if [ -z "$CBMC_ATTEMPT" ] || ! CBMC_ENV_ID=$(cbmc_environment); then
   echo "[cbmc] tool identity unavailable; running proofs without reusable success markers" >&2
   FEMU_NO_CACHE=1
   CBMC_ENV_ID=""
@@ -318,6 +334,6 @@ harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwin
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
-  python3 "$cache_helper" record "$CBMC_ENV_ID" ||
+  python3 "$cache_helper" record "$CBMC_ENV_ID" "$CBMC_ATTEMPT" "$cbmc_run" ||
     echo "[cbmc] could not publish a reusable completion manifest" >&2
 fi
