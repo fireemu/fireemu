@@ -2709,27 +2709,32 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
   FILE *table = fopen("verification/pict/auth-mfa-display.tsv", "r");
   CHECK(table != NULL);
   char line[128];
-  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Timing\tSurface\tName\n") == 0);
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Timing\tSurface\tName\tCount\n") == 0);
   size_t rows = 0U;
   while (fgets(line, sizeof(line), table) != NULL) {
-    char timing[16], surface[16], name[16];
-    CHECK(sscanf(line, "%15s %15s %15s", timing, surface, name) == 3);
+    char timing[16], surface[16], name[16], count[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", timing, surface, name, count) == 4);
     bool backward = strcmp(timing, "backward") == 0, forward = strcmp(timing, "forward") == 0;
     bool pending = strcmp(surface, "pending") == 0, list = strcmp(surface, "list") == 0;
-    bool named = strcmp(name, "present") == 0;
+    bool named = strcmp(name, "present") == 0, five = strcmp(count, "five") == 0;
+    CHECK(five || strcmp(count, "two") == 0);
     CHECK(backward || forward || strcmp(timing, "same") == 0);
     CHECK(pending || list || strcmp(surface, "lookup") == 0);
     CHECK(named || strcmp(name, "omitted") == 0);
     sac_env_t e;
     sac_open(&e, SAC_STRICT);
     sa2_at(&e, 1700004000LL, 0U);
-    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}}}") == 200U);
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber", "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\",\"+16505550101\":\"123456\",\"+16505550102\":\"123456\",\"+16505550103\":\"123456\"}}}}") == 200U);
     const char *token = sa5_account(&e, "display", "display@example.test");
     CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"display\",\"emailVerified\":true}")));
-    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550100\"}}", token))));
-    const char *session = sa5_field(&e, "sessionInfo");
-    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}%s}", token, session, named ? ",\"displayName\":\"Phone\"" : ""))));
-    token = sa2_member(&e, "idToken");
+    size_t phones = five ? 4U : 1U;
+    const char *session;
+    for (size_t n = 0U; n < phones; n++) {
+      CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+1650555010%zu\"}}", token, n))));
+      session = sa5_field(&e, "sessionInfo");
+      CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}%s}", token, session, named ? ",\"displayName\":\"Phone\"" : ""))));
+      token = sa2_member(&e, "idToken");
+    }
     CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"enabledProviders\":[\"PHONE_SMS\"],\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
     int64_t at = 1700004000LL + (forward ? 30 : backward ? -30 : 0);
     if (backward) {
@@ -2757,18 +2762,20 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
       user = &users->u.array_val.items[0];
     }
     const femu_json_val_t *factors = femu_json_object_get(user, femu_slice_from_cstr("mfaInfo"));
-    CHECK(factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count == 2U);
-    const femu_json_val_t *first = &factors->u.array_val.items[0], *second = &factors->u.array_val.items[1];
-    const femu_json_val_t *phone = forward ? first : second, *totp = forward ? second : first;
+    CHECK(factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count == phones + 1U);
+    const femu_json_val_t *totp = &factors->u.array_val.items[forward ? phones : 0U];
     CHECK(femu_json_object_get(totp, femu_slice_from_cstr("totpInfo")) != NULL);
-    const femu_json_val_t *number = femu_json_object_get(phone, femu_slice_from_cstr("phoneInfo"));
-    CHECK(number != NULL && number->kind == FEMU_JSON_STRING);
-    CHECK(femu_slice_eq(number->u.str_val, femu_slice_from_cstr(pending ? "+*******0100" : "+16505550100")));
-    const femu_json_val_t *display = femu_json_object_get(phone, femu_slice_from_cstr("displayName"));
-    CHECK(named ? display != NULL && display->kind == FEMU_JSON_STRING && femu_slice_eq(display->u.str_val, femu_slice_from_cstr("Phone")) : display == NULL);
     CHECK(femu_json_object_get(totp, femu_slice_from_cstr("totpSecret")) == NULL);
+    for (size_t n = 0U; n < phones; n++) {
+      const femu_json_val_t *phone = &factors->u.array_val.items[n + (forward ? 0U : 1U)];
+      const femu_json_val_t *number = femu_json_object_get(phone, femu_slice_from_cstr("phoneInfo"));
+      CHECK(number != NULL && number->kind == FEMU_JSON_STRING);
+      CHECK(femu_slice_eq(number->u.str_val, femu_slice_from_cstr(sa5_fmt(&e, pending ? "+*******010%zu" : "+1650555010%zu", n))));
+      const femu_json_val_t *display = femu_json_object_get(phone, femu_slice_from_cstr("displayName"));
+      CHECK(named ? display != NULL && display->kind == FEMU_JSON_STRING && femu_slice_eq(display->u.str_val, femu_slice_from_cstr("Phone")) : display == NULL);
+    }
     sac_close(&e);
     rows++;
   }
-  CHECK(feof(table) && fclose(table) == 0 && rows == 11U);
+  CHECK(feof(table) && fclose(table) == 0 && rows == 12U);
 }
