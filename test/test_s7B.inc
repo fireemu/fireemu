@@ -23,6 +23,7 @@
 #endif
 
 #define FEMU_TEST_SUITES_S7B(X) \
+  X(test_storage_gcs_multipart_content_type) \
   X(test_s7b_set_rules_admission) \
   X(test_s7b_set_rules_body_limit) \
   X(test_s7b_set_rules_chunked_cut_off) \
@@ -2637,3 +2638,54 @@ static FEMU_TEST_NOINLINE void test_s7b_signed_xml_put_pict_cases(void) {
   }
 }
 
+
+static void s7b_multipart_type_row(bool strict, bool multipart, const char *resource_type, bool header) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  s.e.svc.on_st_stage_event = s7a_on_event;
+  g_s7a_event_count = 0U;
+  bool resource_value = strcmp(resource_type, "Value") == 0;
+  const char *expected = "application/octet-stream";
+  if (multipart) {
+    const char *resource = resource_value ? "{\"contentType\":\"application/pdf\"}" :
+                           strcmp(resource_type, "Null") == 0 ? "{\"contentType\":null}" : "{}";
+    size_t len = s7a_multipart("\r\n", resource, "text/plain", (const uint8_t *)"body", 4U, "");
+    const s2_hdr_t headers[] = {{"content-type", "multipart/related; boundary=fireemu-boundary"},
+                                {"x-upload-content-type", header ? "image/png" : NULL}};
+    CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=multipart&name=typed.txt",
+                       headers, 2U, g_s7a_body, len) == 200U);
+    if (resource_value) expected = "application/pdf";
+    else if (strict) expected = "text/plain";
+    else if (header) expected = "image/png";
+  } else {
+    const s2_hdr_t headers[] = {{"content-type", header ? "text/plain" : NULL}};
+    CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=typed.txt",
+                       headers, 1U, "body", 4U) == 200U);
+    if (header) expected = "text/plain";
+  }
+  CHECK(s3_str_is(&s, "contentType", expected));
+  CHECK(s3_object(&s, "GET", "typed.txt", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", expected));
+  CHECK(g_s7a_event_count == 1U && g_s7a_events[0].kind == 0U);
+  char event_type[80];
+  snprintf(event_type, sizeof(event_type), "\"contentType\":\"%s\"", expected);
+  CHECK(s7a_event_has(0U, event_type));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_multipart_content_type(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-multipart-type.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tUpload\tResourceType\tHeader\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], upload[16], resource[16], header[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, upload, resource, header) == 4);
+    s7b_multipart_type_row(strcmp(profile, "Strict") == 0, strcmp(upload, "Multipart") == 0,
+                           resource, strcmp(header, "Present") == 0);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 8U);
+  CHECK(fclose(table) == 0);
+}

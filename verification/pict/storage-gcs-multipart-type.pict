@@ -1,0 +1,6 @@
+Profile: Strict, Emulator
+Upload: Media, Multipart
+ResourceType: Absent, Null, Value
+Header: None, Present
+
+IF [Upload] = "Media" THEN [ResourceType] = "Absent";
