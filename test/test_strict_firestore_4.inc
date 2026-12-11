@@ -1726,11 +1726,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_many_siblings(void)
 
 /* --- Tokens of a session that signs (`auth.idTokenSigning: session-rsa`) --- */
 
-/* GET of `doc` under the header value `Bearer <token>` (a signed token is longer than `fsc_req`'s buffer). */
-static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, femu_slice_t *rb) {
-  char path[256];
-  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
-  char *value = (char *)femu_arena_alloc(&c->arena, token.len + 8U);
+/* A signed token can exceed the buffer in fsc_req. */
+static uint16_t sf4_signed_request(sf_ctx_t *c, femu_slice_t token, const char *method,
+                                   const char *path, const char *body, femu_slice_t *rb) {
+  char *value = (char *)femu_arena_alloc(&c->arena, token.len + 7U);
   CHECK(value != NULL);
   memcpy(value, "Bearer ", 7U);
   memcpy(value + 7U, token.ptr, token.len);
@@ -1739,7 +1738,13 @@ static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, fem
   hdrs[0].value = femu_slice_from_bytes((const uint8_t *)value, token.len + 7U);
   femu_http_header_t xh[12];
   size_t xhc = 0U;
-  return m6_dispatch_req(&c->svc, &c->arena, c->now, "GET", path, "", hdrs, 1U, femu_slice_from_cstr(""), xh, &xhc, rb);
+  return m6_dispatch_req(&c->svc, &c->arena, c->now, method, path, "", hdrs, 1U, femu_slice_from_cstr(body), xh, &xhc, rb);
+}
+
+static uint16_t sf4_get_as(sf_ctx_t *c, femu_slice_t token, const char *doc, femu_slice_t *rb) {
+  char path[256];
+  snprintf(path, sizeof(path), FSC_DOCS "/%s", doc);
+  return sf4_signed_request(c, token, "GET", path, "", rb);
 }
 
 static femu_slice_t sf4_claims(sf_ctx_t *c, const char *aud, const char *uid, int64_t issued, int64_t expires) {
@@ -1803,6 +1808,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   /* Refused tokens. */
   CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
   CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
+  CHECK(rb.len > 0U && rb.ptr[0] == '{');
+  CHECK(sf4_signed_request(&c, other_project, "POST", FSC_DOCS ":runQuery",
+                           "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}", &rb) == 403U);
+  CHECK(rb.len > 2U && rb.ptr[0] == '[' && rb.ptr[rb.len - 1U] == ']');
+  CHECK(sf_bytes_have(rb.ptr, rb.len, "\"status\":\"PERMISSION_DENIED\""));
   CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U && sf4_get_as(&c, foreign, "own/alice", &rb) == 403U);
   /* An unsigned token of the same claims, and the SDK's mock token even where unsigned tokens are allowed. */
   const char *unsigned_alice = it_unsigned(&c.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", (const char *)alice_claims.ptr);
