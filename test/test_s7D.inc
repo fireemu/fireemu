@@ -4,8 +4,7 @@
 
    Reference files (crates/fireemu-adapter-http/tests): storage_http_range_lean_corpus.rs, storage_object_cap.rs,
    storage_s9_replay.rs, storage_unsigned_id_tokens.rs, storage_versioning.rs. Every test below names the reference
-   test it ports. A `test_s7d_gap_*` function asserts the REFERENCE answer where this build answers differently; it is
-   not registered, so the registered tests all pass. No test prints a token. */
+   test it ports. No test prints a token. */
 
 #define FEMU_TEST_SUITES_S7D(X) \
   X(test_s7d_range_corpus) \
@@ -251,33 +250,11 @@ static bool s7d_range_row(const s7d_range_row_t *row) {
   return ok;
 }
 
-/* The rows this build answers differently (see `test_s7d_gap_range_corpus`). */
-static const char *const k_s7d_range_gaps[] = {
-    "strict/retries", "strict/body-mismatch", "strict/beyond-total", "strict/invalid",
-    "emulator/retries", "emulator/body-mismatch", "emulator/beyond-total", "emulator/invalid",
-};
-
-static bool s7d_is_range_gap(const char *id) {
-  for (size_t i = 0U; i < sizeof(k_s7d_range_gaps) / sizeof(k_s7d_range_gaps[0]); i++) {
-    if (strcmp(k_s7d_range_gaps[i], id) == 0) return true;
-  }
-  return false;
-}
-
-/* Ports `storage_ranges_follow_the_lean_reference_without_listening` (storage_http_range_lean_corpus.rs:177): the 94
- * rows of the lean corpus, each on a fresh port in its profile, except the rows of `k_s7d_range_gaps`. */
+/* Ports the 94 rows of the lean reference corpus, each on a fresh port in its profile. */
 static FEMU_TEST_NOINLINE void test_s7d_range_corpus(void) {
   CHECK(sizeof(k_s7d_range_rows) / sizeof(k_s7d_range_rows[0]) == 94U);
   for (size_t i = 0U; i < sizeof(k_s7d_range_rows) / sizeof(k_s7d_range_rows[0]); i++) {
-    if (!s7d_is_range_gap(k_s7d_range_rows[i].id)) CHECK(s7d_range_row(&k_s7d_range_rows[i]));
-  }
-}
-
-/* The rows of the lean corpus this build answers differently from the reference. Not registered. */
-static FEMU_TEST_NOINLINE void test_s7d_gap_range_corpus(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7d_gap_range_corpus(void) {
-  for (size_t i = 0U; i < sizeof(k_s7d_range_rows) / sizeof(k_s7d_range_rows[0]); i++) {
-    if (s7d_is_range_gap(k_s7d_range_rows[i].id)) CHECK(s7d_range_row(&k_s7d_range_rows[i]));
+    CHECK(s7d_range_row(&k_s7d_range_rows[i]));
   }
 }
 

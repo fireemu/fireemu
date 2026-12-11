@@ -10,6 +10,18 @@ uint32_t nondet_u32(void);
 uint8_t nondet_u8(void);
 bool nondet_bool(void);
 
+void proof_storage_replay_prefix(void) {
+  uint64_t received = nondet_u64();
+  uint64_t offset = nondet_u64();
+  uint64_t length = nondet_u64();
+  __CPROVER_assume(offset <= received);
+  uint64_t prefix = femu_storage_replay_prefix(received, offset, length);
+  assert(prefix <= length);
+  assert(prefix <= received - offset);
+  assert(prefix == length || offset + prefix == received);
+  assert(length - prefix == 0U || prefix < length);
+}
+
 void proof_storage_patch_blank_position(void) {
   uint8_t bytes[4];
   uint32_t len = nondet_u32();

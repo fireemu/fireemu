@@ -9,6 +9,17 @@
 
 /* --- C-with-PAL Verified Storage & Auth Extended Kernels (Milestone 6) --- */
 
+/* The prefix of a retried chunk already present in the session. */
+static inline uint64_t femu_storage_replay_prefix(uint64_t received, uint64_t offset, uint64_t length)
+  _requires(offset <= received)
+  _ensures(return <= length)
+  _ensures(return <= received - offset)
+  _ensures(return == length || return == received - offset)
+{
+  uint64_t overlap = received - offset;
+  return overlap < length ? overlap : length;
+}
+
 /* RFC 2046 §5.1.1 MIME multipart boundary length check (`1..=70`, `storage.rs:60`) */
 static inline bool femu_storage_boundary_len_valid(uint64_t blen)
   _ensures(return == (blen >= 1ULL && blen <= 70ULL))

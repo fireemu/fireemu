@@ -2493,8 +2493,9 @@ static FEMU_TEST_NOINLINE void test_mut_storage_resumable_chunks(void) {
   CHECK(mst_gcs_put(&w, query, "bytes 1-1/*", "b") == 308U);
   CHECK(sp_header(&w, "range", hv, sizeof(hv)) != NULL && strcmp(hv, "bytes=0-1") == 0);
   CHECK(mst_gcs_put(&w, query, "bytes 2-1/*", "") == 400U);
-  CHECK(sp_body_has(&w, "upload offset mismatch, expected 2"));
-  CHECK(mst_gcs_put(&w, query, "bytes 1-1/*", "b") == 400U);
+  CHECK(sp_body_has(&w, "invalid Content-Range"));
+  CHECK(mst_gcs_put(&w, query, "bytes 1-1/*", "B") == 308U);
+  CHECK(sp_header(&w, "range", hv, sizeof(hv)) != NULL && strcmp(hv, "bytes=0-1") == 0);
   CHECK(mst_gcs_put(&w, query, "bytes 2-2/3", "c") == 200U);
   CHECK(sp_body_has(&w, "\"size\":\"3\""));
   CHECK(mst_field(&w, "generation", gen, sizeof(gen)));

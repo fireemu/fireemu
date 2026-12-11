@@ -7668,9 +7668,18 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   uint64_t start = 0ULL, end = 0ULL, total = 0ULL;
   /* `bytes START-*`/`*` is how `@google-cloud/storage` streams an object of unknown length in one request. */
   bool open_ended = has_range && parse_gcs_open_ended_range(range, &start, &has_total, &total);
+  femu_slice_t trimmed = trim_ascii_ws(range);
   if (has_range && !open_ended &&
-      !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total)) {
-    return se_gcs_err(c, 400U, femu_slice_from_cstr("invalid Content-Range header"), "invalid");
+      (trimmed.len < 6U || memcmp(trimmed.ptr, "bytes ", 6U) != 0 ||
+       !parse_gcs_content_range(range, &probe, &star_zero, &start, &end, &has_total, &total) ||
+       end < start || end == UINT64_MAX)) {
+    femu_sbuf_t message;
+    femu_sbuf_init(&message, c->arena, 128U);
+    (void)femu_sbuf_puts(&message, "invalid Content-Range ");
+    (void)femu_sbuf_put_json_str(&message, range);
+    femu_slice_t text;
+    if (!femu_sbuf_finish_arena(&message, &text)) return se_oom(c);
+    return se_gcs_err(c, 400U, text, "invalid");
   }
   /* A cancelled session answers 499 to a status query and to a chunk alike (recorded); only a finalized session has
    * an object to report, and a chunk sent into any other ended session is the bare 400. */
@@ -7690,8 +7699,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   if (status_check) return se_gcs_incomplete(c, u);
   bool finite_span = has_range && !open_ended;
-  if (finite_span && (end < start || end == UINT64_MAX || end - start + 1ULL != (uint64_t)c->req->body.len)) {
-    return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
+  if (finite_span && end - start + 1ULL != (uint64_t)c->req->body.len) {
+    return se_gcs_err(c, 400U, se_fmt(c, "Content-Range spans %" PRIu64 " bytes but the body has %zu",
+                                    end - start + 1ULL, c->req->body.len), "invalid");
   }
   if (finite_span && has_total && end >= total) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("Content-Range exceeds the declared total"), "invalid");
@@ -7711,20 +7721,26 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     u->has_declared_total = true;
     u->declared_total = total;
   }
-  if (start != (uint64_t)u->received) {
+  if (start > (uint64_t)u->received) {
     return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   bool finalize = !has_range || open_ended || (has_total && end + 1ULL == total);
+  /* Retries may cover retained bytes. Only the unseen suffix can affect the object or its digests. */
+  size_t overlap = (size_t)femu_storage_replay_prefix((uint64_t)u->received, start, (uint64_t)c->req->body.len);
+  femu_slice_t chunk = femu_slice_from_bytes(NULL, 0U);
+  if (overlap < c->req->body.len) {
+    chunk = femu_slice_from_bytes(c->req->body.ptr + overlap, c->req->body.len - overlap);
+  }
   uint64_t declared_next;
-  if (u->has_declared_total &&
-      FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, start, (uint64_t)c->req->body.len,
+  if (chunk.len > 0U && u->has_declared_total &&
+      FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, (uint64_t)u->received, (uint64_t)chunk.len,
                                                  u->declared_total, &declared_next) != 0U) {
     se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
     u->received = 0U;
     return se_gcs_err(c, 400U, size_mismatch, "invalid");
   }
   se_session_mark_t mark = se_session_mark(u);
-  upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
+  upload_append_result_t appended = upload_append_bytes(c->svc, u, chunk);
   if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   if (!finalize) return se_gcs_incomplete(c, u);
   if (u->has_declared_total && (uint64_t)u->received != u->declared_total) {
