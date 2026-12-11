@@ -27,7 +27,8 @@
   X(test_strict_auth_8_create_auth_uri)           \
   X(test_strict_auth_8_sign_in_attributes)       \
   X(test_strict_auth_8_continuation_generation)  \
-  X(test_strict_auth_8_prune_retired_pending)
+  X(test_strict_auth_8_prune_retired_pending) \
+  X(test_strict_auth_8_hook_configuration)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -1218,4 +1219,92 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_sign_in_attributes(void) {
   CHECK(feof(table));
   CHECK(fclose(table) == 0);
   CHECK(rows >= 3U);
+}
+
+typedef struct {
+  a8_env_t *auth;
+  uint8_t hook;
+  const char *provider;
+  const char *mask;
+  const char *body;
+  bool called;
+} a8_provider_update_t;
+
+static bool a8_provider_update_hook(void *opaque, uint8_t hook, femu_slice_t user, femu_slice_t event,
+                                    uint16_t *status, char *error_status, size_t error_status_cap,
+                                    char *error_message, size_t error_message_cap, char *overrides, size_t overrides_cap) {
+  (void)user;
+  (void)event;
+  (void)status;
+  (void)error_status;
+  (void)error_status_cap;
+  (void)error_message;
+  (void)error_message_cap;
+  a8_provider_update_t *change = opaque;
+  if (hook == change->hook) {
+    CHECK(!change->called);
+    change->called = true;
+    if (change->mask != NULL) {
+      sac_env_t *env = &change->auth->e;
+      const char *item = sa5_fmt(env, "/identitytoolkit.googleapis.com/v2/projects/p1/oauthIdpConfigs/%s", change->provider);
+      const char *params = sa5_fmt(env, "updateMask=%s", change->mask);
+      CHECK(sac_owner(env, "PATCH", item, params, change->body) == 200U);
+    }
+  }
+  CHECK(overrides_cap >= 3U);
+  memcpy(overrides, "{}", 3U);
+  return true;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_8_hook_configuration(void) {
+  FILE *rows = fopen("verification/pict/auth-oidc-hook-configuration.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL && strcmp(line, "Hook\tUpdate\tProfile\n") == 0);
+  size_t seen = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char hook[24], update[16], profile[12];
+    CHECK(sscanf(line, "%23s %15s %11s", hook, update, profile) == 3);
+    bool before_sign_in = strcmp(hook, "beforeSignIn") == 0;
+    bool exact = strcmp(profile, "exact") == 0;
+    CHECK(before_sign_in || strcmp(hook, "beforeCreate") == 0);
+    CHECK(exact || strcmp(profile, "strict") == 0);
+    a8_env_t x;
+    a8_open(&x, exact ? SAC_EXACT : SAC_STRICT);
+    a8_provider_update_t change = {.auth = &x, .hook = before_sign_in ? 1U : 0U, .provider = A8_PROVIDER};
+    bool accepted = true;
+    if (strcmp(update, "disabled") == 0) {
+      change.mask = "enabled";
+      change.body = "{\"enabled\":false}";
+      accepted = false;
+    } else if (strcmp(update, "issuer") == 0) {
+      change.mask = "issuer";
+      change.body = "{\"issuer\":\"https://other.example.test/oidc\"}";
+      accepted = false;
+    } else if (strcmp(update, "client") == 0) {
+      change.mask = "clientId";
+      change.body = "{\"clientId\":\"replacement-client\"}";
+      accepted = false;
+    } else if (strcmp(update, "unrelated") == 0) {
+      change.provider = "oidc.other";
+      change.mask = "enabled";
+      change.body = "{\"enabled\":false}";
+      CHECK(a8_provider(&x, NULL, change.provider, A8_ISSUER, true) == 200U);
+    } else {
+      CHECK(strcmp(update, "unchanged") == 0);
+    }
+    const char *request = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", "");
+    if (before_sign_in) CHECK(a8_signed_in(&x, request));
+    x.e.svc.trigger_ctx = &change;
+    x.e.svc.on_auth_blocking = a8_provider_update_hook;
+    CHECK(accepted ? a8_signed_in(&x, request) : a8_refused(&x, request, kA8Unobserved));
+    CHECK(change.called);
+    x.e.svc.on_auth_blocking = NULL;
+    x.e.svc.trigger_ctx = NULL;
+    CHECK(a8_users(&x) == (accepted || before_sign_in ? 1L : 0L));
+    sac_close(&x.e);
+    seen++;
+  }
+  CHECK(feof(rows) && seen >= 5U);
+  CHECK(fclose(rows) == 0);
 }

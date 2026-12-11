@@ -175,6 +175,9 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
                                            femu_arena_t *arena,
                                            auth_oidc_verified_t *out,
                                            femu_slice_t *out_message);
+/* Rechecks the verified credential's scope and provider after a blocking hook, before issuing tokens. */
+auth_oidc_outcome_t auth_oidc_recheck_provider(const femu_services_t *svc, const auth_oidc_verified_t *verified,
+                                              femu_arena_t *arena);
 /* Reserves the verified nonce-bearing credential (a sign-in checked while this one runs a blocking function sees
  * it): `AUTH_OIDC_REFUSED` with the duplicate's message when another sign-in took it meanwhile. */
 auth_oidc_outcome_t auth_oidc_reserve(femu_services_t *svc, const auth_oidc_verified_t *v, femu_i128_t now,

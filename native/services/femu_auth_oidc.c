@@ -1113,16 +1113,38 @@ auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slic
   return verdict;
 }
 
-/* Resolve the exact scope again after the request's project and tenant staging scopes have been left. */
-static bool oidc_current_scope(const femu_services_t *svc, const auth_oidc_request_t *ctx) {
+static bool oidc_scope_generation_matches(const femu_services_t *svc, const auth_oidc_request_t *ctx) {
   if (ctx->invalidated || (ctx->daemon && svc->oidc_daemon_generation != ctx->generation)) return false;
   uint8_t current[32];
   bool daemon;
   oidc_namespace(svc, ctx->project, ctx->tenant, ctx->tenant_incarnation, current, &daemon);
-  if (daemon != ctx->daemon || memcmp(current, ctx->ns, sizeof(current)) != 0) return false;
+  return daemon == ctx->daemon && memcmp(current, ctx->ns, sizeof(current)) == 0;
+}
+
+auth_oidc_outcome_t auth_oidc_recheck_provider(const femu_services_t *svc, const auth_oidc_verified_t *verified,
+                                              femu_arena_t *arena) {
+  const auth_oidc_request_t *ctx = svc->oidc_request;
+  if (ctx == NULL || !oidc_scope_generation_matches(svc, ctx) ||
+      !femu_slice_eq(ctx->tenant, auth_tenant_current()) ||
+      ctx->tenant_incarnation != auth_tenant_current_incarnation()) {
+    return AUTH_OIDC_REFUSED;
+  }
+  auth_oidc_config_t current;
+  bool found;
+  if (!auth_oidc_config_get(svc, verified->provider_id, arena, &found, &current) || arena->allocation_failed) {
+    return AUTH_OIDC_OOM;
+  }
+  bool matches = found && current.enabled && femu_slice_eq(current.issuer, verified->issuer) &&
+                 femu_slice_eq(current.client_id, verified->client_id);
+  return matches ? AUTH_OIDC_VERIFIED : AUTH_OIDC_REFUSED;
+}
+
+/* Resolve the exact scope again after the request's project and tenant staging scopes have been left. */
+static bool oidc_current_scope(const femu_services_t *svc, const auth_oidc_request_t *ctx) {
+  if (!oidc_scope_generation_matches(svc, ctx)) return false;
   if (ctx->tenant.len == 0U) return true;
   femu_session_registry_t *reg = (femu_session_registry_t *)(uintptr_t)svc->profile.auth_sessions;
-  const femu_cow_btree_t *project_store = daemon ? &svc->auth_store : femu_sessions_auth_store(reg, ctx->project);
+  const femu_cow_btree_t *project_store = ctx->daemon ? &svc->auth_store : femu_sessions_auth_store(reg, ctx->project);
   return auth_tenant_live_matches(project_store, ctx->tenant, ctx->tenant_incarnation);
 }
 

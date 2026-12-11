@@ -9364,6 +9364,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const femu_json_val_t *idp_sess_claims = NULL;
     auth_blocking_delta_t idp_delta;
     memset(&idp_delta, 0, sizeof(idp_delta));
+    bool oidc_recheck = oidc_verified && svc->on_auth_blocking != NULL;
     if (is_new_user) {
       if (!auth_run_blocking_hook(svc,
                                   0U, /* beforeCreate */
@@ -9385,6 +9386,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (!auth_run_before_sign_in(svc, is_new_user, &target_u, now, arena, &idp_sess_claims, &idp_delta, &idp_refusal,
                                  out_status, out_reason, out_content_type, out_body)) {
       return true;
+    }
+    if (oidc_recheck) {
+      auth_oidc_outcome_t trust = auth_oidc_recheck_provider(svc, &oidc, arena);
+      if (trust == AUTH_OIDC_OOM) return auth_reply_oom(arena, AUTH_OUT);
+      if (trust != AUTH_OIDC_VERIFIED) return auth_reply_invalid(arena, "INVALID_IDP_RESPONSE", AUTH_OUT);
     }
     if (!is_new_user && target_u.disabled) {
       return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
