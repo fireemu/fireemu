@@ -323,12 +323,52 @@ static size_t tn_list_page_size(femu_slice_t text) {
   return wanted > 1000 ? 1000U : (size_t)wanted;
 }
 
-static bool tn_list(const femu_services_t *svc, const femu_qparams_t *qp, femu_slice_t project, bool strict, femu_arena_t *arena,
+/* Compare the ASCII query name in place, including equivalent percent escapes. */
+static bool tn_list_key_is(femu_slice_t key, const char *name) {
+  size_t i = 0U;
+  for (; *name != '\0'; name++) {
+    if (i == key.len) return false;
+    uint8_t c = key.ptr[i++];
+    if (c == '%') {
+      if (key.len - i < 2U) return false;
+      int hi = femu_svc_hex_nibble(key.ptr[i]);
+      int lo = femu_svc_hex_nibble(key.ptr[i + 1U]);
+      if (hi < 0 || lo < 0) return false;
+      c = (uint8_t)(hi * 16 + lo);
+      i += 2U;
+    }
+    if (c != (uint8_t)*name) return false;
+  }
+  return i == key.len;
+}
+
+/* The Rust map keeps the last value for each decoded name. Scan the full query before decoding the selected values. */
+static void tn_list_select_query(femu_slice_t query, femu_slice_t *size_text, femu_slice_t *token) {
+  *size_text = femu_slice_from_cstr("");
+  *token = femu_slice_from_cstr("");
+  size_t at = 0U;
+  while (at < query.len) {
+    size_t start = at;
+    while (at < query.len && query.ptr[at] != '&' && query.ptr[at] != '=') at++;
+    femu_slice_t key = femu_slice_from_bytes(query.ptr + start, at - start);
+    if (at < query.len && query.ptr[at] == '=') at++;
+    start = at;
+    while (at < query.len && query.ptr[at] != '&') at++;
+    femu_slice_t value = femu_slice_from_bytes(query.ptr + start, at - start);
+    if (tn_list_key_is(key, "pageSize")) *size_text = value;
+    else if (tn_list_key_is(key, "pageToken")) *token = value;
+    if (at < query.len) at++;
+  }
+}
+
+static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t project, bool strict, femu_arena_t *arena,
                     uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
-  femu_slice_t size_text = femu_slice_from_cstr(""), token = femu_slice_from_cstr("");
-  (void)femu_svc_get_qparam(qp, "pageSize", &size_text);
+  femu_slice_t size_text, token;
+  tn_list_select_query(query, &size_text, &token);
+  if (size_text.len != 0U) (void)femu_svc_percent_decode_ex(size_text, true, arena, &size_text);
+  if (token.len != 0U) (void)femu_svc_percent_decode_ex(token, true, arena, &token);
+  if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   size_t page_size = tn_list_page_size(size_text);
-  (void)femu_svc_get_qparam(qp, "pageToken", &token);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
   if (token.len > 0U) {
     /* `t<hex of the last id>`; another token lists nothing under strict (manage#list-bad-token) and is the last
@@ -684,7 +724,7 @@ bool femu_auth_tenant_route(femu_services_t *svc,
     return auth_config_reply_v2(arena, 400U, "INVALID_PROJECT_ID", AUTH_OUT);
   }
   if (!named) {
-    return get ? tn_list(svc, qp, project, strict, arena, AUTH_OUT) : tn_create(svc, req, qp, project, strict, now, arena, AUTH_OUT);
+    return get ? tn_list(svc, req->query_raw, project, strict, arena, AUTH_OUT) : tn_create(svc, req, qp, project, strict, now, arena, AUTH_OUT);
   }
   uint64_t inc = 0ULL;
   const femu_json_val_t *doc = NULL;
