@@ -1971,7 +1971,10 @@ function invokeTask(spec, msg, server) {
     });
     const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, () => {
       const error = new Error("task dispatch deadline exceeded");
-      if (msg.taskStrict) error.taskStatus = 504;
+      if (msg.taskStrict) {
+        error.taskStatus = 504;
+        error.taskTimedOut = true;
+      }
       req.destroy(error);
     });
     req.once("error", fail);
@@ -2238,6 +2241,7 @@ async function main() {
             ok: false,
             error: diag,
             taskStatus: msg.trigger === "tasks" ? err?.taskStatus : undefined,
+            taskTimedOut: msg.trigger === "tasks" && err?.taskTimedOut === true ? true : undefined,
           });
         });
     }

@@ -394,6 +394,16 @@ typedef struct {
   bool task_has_schedule;
   uint16_t task_previous_response;
   uint32_t task_execution_count;
+  uint32_t task_dispatch_count;
+  uint32_t task_response_count;
+  uint16_t task_response_status;
+  bool task_has_retry_schedule;
+  bool task_last_used_retry_schedule;
+  femu_i128_t task_retry_schedule;
+  femu_i128_t task_last_schedule;
+  femu_i128_t task_first_dispatch;
+  femu_i128_t task_last_dispatch;
+  femu_i128_t task_last_response;
   uint64_t task_deadline_seconds;
   uint64_t task_finished_ms;
   char *task_extended_id;
