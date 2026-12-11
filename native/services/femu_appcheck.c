@@ -2128,10 +2128,10 @@ static const char *ac_http_reason(uint16_t status) {
   }
 }
 
-static bool ac_reply_error(femu_arena_t *arena,
+static bool ac_reply_error_slice(femu_arena_t *arena,
                            uint16_t status,
                            const char *status_name,
-                           const char *message,
+                           femu_slice_t message,
                            const char *reason_code,
                            uint16_t *out_status,
                            const char **out_reason,
@@ -2141,7 +2141,7 @@ static bool ac_reply_error(femu_arena_t *arena,
   char code[48];
   snprintf(code, sizeof(code), "{\"error\":{\"code\":%u,\"message\":", (unsigned)status);
   (void)femu_sbuf_puts(&b, code);
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(message));
+  (void)femu_sbuf_put_json_str(&b, message);
   if (reason_code != NULL) {
     (void)femu_sbuf_puts(&b, ",\"reason\":\"");
     (void)femu_sbuf_puts(&b, reason_code);
@@ -2158,6 +2158,18 @@ static bool ac_reply_error(femu_arena_t *arena,
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}");
   }
   return true;
+}
+
+static bool ac_reply_error(femu_arena_t *arena,
+                           uint16_t status,
+                           const char *status_name,
+                           const char *message,
+                           const char *reason_code,
+                           uint16_t *out_status,
+                           const char **out_reason,
+                           femu_slice_t *out_body) {
+  return ac_reply_error_slice(arena, status, status_name, femu_slice_from_cstr(message), reason_code,
+                              out_status, out_reason, out_body);
 }
 
 #define AC_INVALID(msg) ac_reply_error(arena, 400U, "INVALID_ARGUMENT", (msg), NULL, out_status, out_reason, out_body)
@@ -2411,34 +2423,51 @@ static bool ac_create_debug_token(ac_registry_t *reg,
                                   uint16_t *out_status,
                                   const char **out_reason,
                                   femu_slice_t *out_body) {
+  if (req->body.len > FEMU_APPCHECK_MAX_EXCHANGE_BODY_BYTES) {
+    return AC_INVALID("the request body is limited to 16 KiB");
+  }
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
     return AC_INVALID("the request body must be one JSON object");
   }
-  femu_slice_t default_name = femu_slice_from_cstr("debug token");
-  femu_slice_t display_name = default_name;
+  const femu_json_val_t *name_field = NULL;
   const femu_json_val_t *supplied = NULL;
-  bool generate = false;
+  const femu_json_val_t *generate_field = NULL;
+  /* Object members are sorted by key. Reject unknown keys before validating any field values. */
   for (size_t i = 0U; i < body.u.object_val.count; i++) {
     femu_slice_t key = body.u.object_val.members[i].key;
     const femu_json_val_t *v = body.u.object_val.members[i].value;
     if (ac_slice_is(key, "displayName")) {
-      if (v->kind == FEMU_JSON_STRING) {
-        if (!ac_text_ok(v->u.str_val, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
-          return AC_INVALID("displayName must be 1 to 128 bytes without control characters");
-        }
-        display_name = v->u.str_val;
-      } else {
-        display_name = default_name;
-      }
+      name_field = v;
     } else if (ac_slice_is(key, "debugToken")) {
       supplied = v->kind == FEMU_JSON_STRING ? v : NULL;
     } else if (ac_slice_is(key, "generate")) {
-      if (v->kind != FEMU_JSON_BOOL) return AC_INVALID("generate must be a boolean");
-      generate = v->u.bool_val;
+      generate_field = v;
     } else {
-      return AC_INVALID("unknown request field");
+      static const char prefix[] = "unknown request field ";
+      size_t prefix_len = sizeof(prefix) - 1U;
+      size_t len = prefix_len + key.len;
+      uint8_t *msg = femu_arena_alloc(arena, len);
+      if (msg == NULL) {
+        return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
+      }
+      memcpy(msg, prefix, prefix_len);
+      if (key.len != 0U) memcpy(msg + prefix_len, key.ptr, key.len);
+      return ac_reply_error_slice(arena, 400U, "INVALID_ARGUMENT", femu_slice_from_bytes(msg, len), NULL,
+                                  out_status, out_reason, out_body);
     }
+  }
+  femu_slice_t display_name = femu_slice_from_cstr("debug token");
+  if (name_field != NULL && name_field->kind == FEMU_JSON_STRING) {
+    display_name = name_field->u.str_val;
+    if (!ac_text_ok(display_name, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
+      return AC_INVALID("the display name must be non-empty and at most 128 UTF-8 bytes");
+    }
+  }
+  bool generate = false;
+  if (generate_field != NULL) {
+    if (generate_field->kind != FEMU_JSON_BOOL) return AC_INVALID("generate must be a boolean");
+    generate = generate_field->u.bool_val;
   }
   if (generate && supplied != NULL) return AC_INVALID("pass either debugToken or generate, not both");
   char secret[37];

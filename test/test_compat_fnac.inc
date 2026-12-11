@@ -1683,6 +1683,44 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_debug_management_input(void) {
   }
   CHECK(!ferror(table));
   fclose(table);
+  femu_arena_reset_state(&arena);
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char error[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_ac_config), error, sizeof(error)));
+  const char *const paths[] = {known, unknown};
+  const struct {
+    const char *request;
+    const char *message;
+  } invalid_requests[] = {
+      {"{\"zeta\":true,\"generate\":null,\"displayName\":\"\",\"alpha\":false}",
+       "unknown request field alpha"},
+      {"{\"generate\":null,\"displayName\":\"\",\"debugToken\":\"invalid\"}",
+       "the display name must be non-empty and at most 128 UTF-8 bytes"},
+      {"{\"generate\":null,\"debugToken\":\"invalid\"}", "generate must be a boolean"},
+  };
+  femu_slice_t body;
+  for (size_t i = 0U; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+    for (size_t j = 0U; j < sizeof(invalid_requests) / sizeof(invalid_requests[0]); ++j) {
+      CHECK(ac_http(ac, &arena, true, "POST", paths[i], invalid_requests[j].request, &body) == 400U);
+      CHECK(ac_body_has(body, invalid_requests[j].message));
+    }
+  }
+  char padded[16384U + 2U];
+  static const char generation[] = "{\"generate\":true}";
+  memset(padded, ' ', sizeof(padded));
+  memcpy(padded, generation, sizeof(generation) - 1U);
+  padded[16384U] = '\0';
+  CHECK(ac_http(ac, &arena, true, "POST", unknown, padded, &body) == 404U);
+  padded[16384U] = ' ';
+  padded[16385U] = '\0';
+  for (size_t i = 0U; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+    CHECK(ac_http(ac, &arena, true, "POST", paths[i], padded, &body) == 400U);
+    CHECK(ac_body_has(body, "the request body is limited to 16 KiB"));
+  }
+  padded[16384U] = '\0';
+  CHECK(ac_http(ac, &arena, true, "POST", known, padded, &body) == 200U);
+  fnac_check_debug_metadata(&arena, body, 1U, "debug token");
+  femu_appcheck_destroy(ac);
   femu_arena_destroy(&arena);
 }
 
