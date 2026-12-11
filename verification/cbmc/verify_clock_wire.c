@@ -221,3 +221,13 @@ void proof_grpc_unary_metadata_capacity(void) {
   }
   assert(cap <= 16384);
 }
+
+void proof_grpc_read_nanos_class(void) {
+  const uint32_t nanos = nondet_u32();
+  const uint32_t outcome = femu_grpc_read_nanos_class(nanos);
+  const bool range_ok = nanos < 1000000000U;
+  const bool aligned = nanos % 1000U == 0U;
+  assert((outcome == 0U) == (range_ok && aligned));
+  assert((outcome == 1U) == !range_ok);
+  assert((outcome == 2U) == (range_ok && !aligned));
+}

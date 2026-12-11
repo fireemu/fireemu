@@ -1116,6 +1116,8 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     cfg->clock_start = c->has_clock_start ? c->clock_start : femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
     cfg->pinned_clock = c->clock_frozen;
   }
+  cfg->has_firestore_create_time = c->has_firestore_create_time;
+  cfg->firestore_create_time = c->firestore_create_time;
   if (c->rules_source[0] != '\0') {
     size_t n = 0U;
     o->firestore_rules = read_config_rules(c->rules_source, &n);

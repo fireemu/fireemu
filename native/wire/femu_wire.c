@@ -102,6 +102,15 @@ uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t 
   return next;
 }
 
+uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
+  _ensures(nanos >= 1000000000 ==> return == 1)
+  _ensures(nanos < 1000000000 && nanos % 1000 != 0 ==> return == 2)
+  _ensures(nanos < 1000000000 && nanos % 1000 == 0 ==> return == 0)
+{
+  if (nanos >= 1000000000U) return 1U;
+  return nanos % 1000U != 0U ? 2U : 0U;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>

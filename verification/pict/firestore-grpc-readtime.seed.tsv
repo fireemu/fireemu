@@ -1,0 +1,17 @@
+Profile	Method	Instant
+emulator	GetDocument	current
+emulator	GetDocument	before-creation
+emulator	GetDocument	future
+emulator	GetDocument	submicrosecond
+emulator	GetDocument	invalid-nanos
+emulator	GetDocument	oldest
+emulator	GetDocument	older
+emulator	GetDocument	inside
+strict	GetDocument	current
+strict	GetDocument	before-creation
+strict	GetDocument	future
+strict	GetDocument	submicrosecond
+strict	GetDocument	invalid-nanos
+strict	GetDocument	oldest
+strict	GetDocument	older
+strict	GetDocument	inside
