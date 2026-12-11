@@ -240,34 +240,6 @@ static void ac_split_instant(femu_i128_t instant, int64_t *out_seconds, uint32_t
   *out_nanos = (uint32_t)r;
 }
 
-/* RFC 3339 in UTC with a nine-digit fraction, the reference's rendering of a logical instant. */
-static void ac_format_instant(femu_i128_t instant, char out[40]) {
-  int64_t seconds;
-  uint32_t nanos;
-  ac_split_instant(instant, &seconds, &nanos);
-  int64_t days = seconds / 86400;
-  int64_t rem = seconds % 86400;
-  if (rem < 0) {
-    rem += 86400;
-    days -= 1;
-  }
-  /* Days to civil date (proleptic Gregorian). */
-  int64_t z = days + 719468;
-  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  int64_t doe = z - era * 146097;
-  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  int64_t y = yoe + era * 400;
-  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  int64_t mp = (5 * doy + 2) / 153;
-  int64_t d = doy - (153 * mp + 2) / 5 + 1;
-  int64_t m = mp < 10 ? mp + 3 : mp - 9;
-  if (m <= 2) y += 1;
-  if (y < 0) y = 0;
-  if (y > 9999) y = 9999;
-  snprintf(out, 40U, "%04d-%02d-%02dT%02d:%02d:%02d.%09uZ", (int)y, (int)m, (int)d, (int)(rem / 3600),
-           (int)((rem % 3600) / 60), (int)(rem % 60), (unsigned)nanos);
-}
-
 static const char *ac_service_label(uint8_t service) {
   switch ((femu_appcheck_service_t)service) {
     case FEMU_APPCHECK_SVC_AUTH: return "auth";
@@ -1196,8 +1168,8 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
   (void)femu_sbuf_puts(&b, "],\"observations\":[");
   for (size_t i = 0U; entry != NULL && i < entry->count; i++) {
     const ac_observation_t *o = &entry->ring[(entry->head + i) % FEMU_APPCHECK_MAX_OBSERVATIONS_PER_PROJECT];
-    char at[40];
-    ac_format_instant(o->at, at);
+    char at[FEMU_RFC3339_MAX_BYTES];
+    (void)femu_format_rfc3339(o->at, false, at, NULL);
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
     (void)femu_sbuf_puts(&b, "{\"service\":\"");
     (void)femu_sbuf_puts(&b, ac_service_label(o->service));

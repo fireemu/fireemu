@@ -25425,10 +25425,10 @@ static FEMU_TEST_NOINLINE void test_appcheck_admission_and_observations(void) {
   CHECK(ac_body_has(obs, "\"policyGeneration\":1"));
   CHECK(ac_body_has(obs, "{\"service\":\"app-check\",\"transport\":\"http\",\"operation\":\"exchangeDebugToken\","
                          "\"mode\":\"off\",\"category\":\"valid\",\"reason\":null,\"appId\":\"" AC_APP "\","
-                         "\"at\":\"2026-01-02T03:04:05.000000000Z\",\"policyGeneration\":1,\"admitted\":true}"));
+                         "\"at\":\"2026-01-02T03:04:05Z\",\"policyGeneration\":1,\"admitted\":true}"));
   CHECK(ac_body_has(obs, "{\"service\":\"firestore\",\"transport\":\"http\",\"operation\":\"get\",\"mode\":\"enforced\","
                          "\"category\":\"missing\",\"reason\":null,\"appId\":\"unknown\","
-                         "\"at\":\"2026-01-02T03:04:05.000000000Z\",\"policyGeneration\":1,\"admitted\":false}"));
+                         "\"at\":\"2026-01-02T03:04:05Z\",\"policyGeneration\":1,\"admitted\":false}"));
   CHECK(ac_body_has(obs, "\"category\":\"invalid\",\"reason\":\"APP_CHECK_MALFORMED\",\"appId\":\"unknown\""));
   CHECK(ac_body_has(obs, "\"category\":\"bypass\",\"reason\":null,\"appId\":\"unknown\""));
   CHECK(ac_body_has(obs, "{\"service\":\"firestore\",\"appId\":\"unknown\",\"function\":null,\"category\":\"invalid\","
