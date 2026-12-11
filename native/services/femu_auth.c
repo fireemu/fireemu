@@ -2050,7 +2050,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
                              overrides_buf,
                              kOverridesCap)) {
     if (out_function_refused) *out_function_refused = true;
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    if (svc->profile.kind == FEMU_PROFILE_STRICT || b_http == FEMU_SVC_AUTH_BLOCKING_CAPACITY) {
       (void)auth_reply_strict_blocking_refusal(arena, b_http, b_err_status, b_err_msg, AUTH_OUT);
       return false;
     }
