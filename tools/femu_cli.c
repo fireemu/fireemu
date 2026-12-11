@@ -1126,6 +1126,11 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
   }
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
+  cfg->functions_date_configured = c->functions_date_configured;
+  cfg->functions_date_virtual = c->functions_date_virtual;
+  cfg->functions_task_deadline_seconds = c->functions_task_deadline_seconds;
+  cfg->functions_task_name_hold_ms = c->functions_task_name_hold_ms;
+  cfg->functions_task_name_hold_configured = c->functions_task_name_hold_configured;
   cfg->task_clock_only_caller_times = c->task_clock_only_caller_times;
   if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
   if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;

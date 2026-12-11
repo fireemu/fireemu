@@ -12285,7 +12285,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "export function taskDelivery(req,res) { "
       "taskCalls.push({body:req.body,raw:req.rawBody.toString(),queue:req.headers['x-cloudtasks-queuename'],"
       "id:req.headers['x-cloudtasks-taskname'],attempt:req.headers['x-cloudtasks-taskretrycount'],"
-      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret']});"
+      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret'],agent:req.headers['user-agent'],auth:req.headers.authorization});"
       "if (!req.body.data.hang) res.status(204).end(); }\n"
       "taskDelivery.run=()=>{throw Error('use the SDK HTTP wrapper')};\n"
       "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
@@ -13033,6 +13033,227 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)late_get, sizeof(late_get) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "[{\"retry\":\"0\",\"exec\":\"0\"},{\"retry\":\"1\",\"exec\":\"0\"}]") != NULL);
   CHECK(unlink(release_path) == 0);
+
+  femu_server_destroy(&srv);
+
+  femu_profile_t strict_profile;
+  femu_profile_set(&strict_profile, FEMU_PROFILE_STRICT);
+  cfg.profile = &strict_profile;
+  cfg.functions_task_deadline_seconds = 45U;
+  CHECK(femu_server_init(&srv, &cfg));
+  cport = srv.bound_http_port;
+  fnport = srv.bound_functions_port;
+  task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
+  rows = fopen("verification/pict/functions-tasks-strict.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned strict_rows = 0U;
+  unsigned immediate = 0U;
+  unsigned deferred = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char view[16], name_kind[16], when[16], deadline_kind[16], location[16];
+    CHECK(sscanf(task_row, "%15s %15s %15s %15s %15s", view, name_kind, when, deadline_kind, location) == 5);
+    bool full = strcmp(view, "Full") == 0;
+    bool named = strcmp(name_kind, "Explicit") == 0;
+    bool someday = strcmp(when, "Future") == 0;
+    bool foreign = strcmp(location, "Foreign") == 0;
+    bool bad_deadline = strcmp(deadline_kind, "TooShort") == 0;
+    bool regular_deadline = strcmp(deadline_kind, "Explicit") == 0;
+    char name_field[256] = "\"name\":\"\",";
+    if (named) {
+      const char *extension = someday ? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" : "";
+      CHECK(snprintf(name_field, sizeof(name_field),
+                     "\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/strict-%s%u\",",
+                     extension, strict_rows) > 0);
+    }
+    const char *schedule_field = someday ? "\"scheduleTime\":\"2023-11-14T22:15:02Z\"," :
+                                 strcmp(when, "Past") == 0 ? "\"scheduleTime\":\"2023-11-14T22:14:59Z\"," : "";
+    const char *deadline_field = bad_deadline ? "\"dispatchDeadline\":\"14.999s\"," :
+                                regular_deadline ? "\"dispatchDeadline\":\"15.5s\"," : "";
+    const char *headers_field = named && someday ? ",\"headers\":{\"X-CloudTasks-TaskName\":\"caller-task-name\"}" : "";
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"responseView\":\"%s\",\"task\":{%s%s%s\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"%s}}}",
+                        full ? "FULL" : "BASIC", name_field, schedule_field, deadline_field, headers_field);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/%s/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 foreign ? "europe-west1" : "us-central1", size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "application/json; charset=UTF-8") != NULL);
+    if (foreign) {
+      CHECK(strstr((const char *)resp, "404 Not Found") != NULL && strstr((const char *)resp, "\"status\": \"NOT_FOUND\"") != NULL);
+    } else if (bad_deadline) {
+      CHECK(strstr((const char *)resp, "400 Bad Request") != NULL &&
+            strstr((const char *)resp, "Task.dispatchDeadline must be between [15s, 30m].") != NULL);
+    } else {
+      CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"httpMethod\": \"POST\"") != NULL);
+      CHECK(strstr((const char *)resp, regular_deadline ? "\"dispatchDeadline\": \"15.500s\"" : "\"dispatchDeadline\": \"45s\"") != NULL);
+      CHECK(strstr((const char *)resp, someday ? "\"scheduleTime\": \"2023-11-14T22:15:02Z\"" :
+                                                "\"scheduleTime\": \"2023-11-14T22:15:00Z\"") != NULL);
+      CHECK((strstr((const char *)resp, "\"body\": \"eyJkYXRhIjp7IngiOjd9fQ==\"") != NULL) == full);
+      if (someday) {
+        deferred++;
+        if (named) {
+          rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+          CHECK(rlen > 0U && strstr((const char *)resp, "409 Conflict") != NULL &&
+                strstr((const char *)resp, "Requested entity already exists") != NULL);
+          size = snprintf(task_body, sizeof(task_body),
+                          "{\"task\":{%s\"scheduleTime\":\"malformed\",\"dispatchDeadline\":\"malformed\","
+                          "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", name_field);
+          CHECK(size > 0 && (size_t)size < sizeof(task_body));
+          n = snprintf(req, sizeof(req),
+                       "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                       "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                       size, task_body);
+          rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+          CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL &&
+                strstr((const char *)resp, "\"field\": \"task.schedule_time\"") != NULL &&
+                strstr((const char *)resp, "\"field\": \"task.dispatch_deadline\"") != NULL);
+        }
+      } else immediate++;
+    }
+    strict_rows++;
+  }
+  CHECK(fclose(rows) == 0 && strict_rows >= 5U && immediate > 0U && deferred > 0U);
+  static const char strict_get[] =
+      "POST /demo-m7/us-central1/taskReadback HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  for (unsigned phase = 0U; phase < 2U; phase++) {
+    if (phase == 1U) {
+      static const char advance[] =
+          "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+          "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":2}";
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance, sizeof(advance) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)strict_get, sizeof(strict_get) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, "\"queue\":\"taskDelivery\"") != NULL);
+    const char *record = (const char *)resp;
+    unsigned dispatched = 0U;
+    while ((record = strstr(record, "\"agent\":\"Google-Cloud-Tasks\"")) != NULL) {
+      record++;
+      dispatched++;
+    }
+    CHECK(dispatched == immediate + (phase == 0U ? 0U : deferred));
+    CHECK((strstr((const char *)resp, "\"id\":\"caller-task-name, strict-") != NULL) == (phase == 1U));
+  }
+  static const char oidc_task[] =
+      "{\"task\":{\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\","
+      "\"headers\":{\"Authorization\":\"Bearer task-caller\"},"
+      "\"oidcToken\":{\"serviceAccountEmail\":\"task-worker@example.iam.gserviceaccount.com\"}}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(oidc_task) - 1U, oidc_task);
+  rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "Bearer task-caller") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)strict_get, sizeof(strict_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "Bearer task-caller") == NULL);
+  static const char oidc_prefix[] = "\"auth\":\"Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.";
+  const char *claims = strstr((const char *)resp, oidc_prefix);
+  CHECK(claims != NULL);
+  claims += sizeof(oidc_prefix) - 1U;
+  const char *signature = strchr(claims, '.');
+  CHECK(signature != NULL && signature[1] == '"');
+  femu_arena_t token_arena;
+  CHECK(femu_arena_init(&token_arena, 1024U));
+  femu_slice_t jwt_payload;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)claims, (size_t)(signature - claims)),
+                              &token_arena, &jwt_payload) == FEMU_CRYPTO_OK);
+  femu_json_val_t jwt_claims;
+  CHECK(femu_json_parse(jwt_payload, &token_arena, &jwt_claims) == FEMU_JSON_OK);
+  const femu_json_val_t *audience = femu_json_object_get(&jwt_claims, femu_slice_from_cstr("aud"));
+  const femu_json_val_t *issued = femu_json_object_get(&jwt_claims, femu_slice_from_cstr("iat"));
+  CHECK(issued != NULL && issued->kind == FEMU_JSON_INT64 && issued->u.int64_val == 1700000102);
+  char task_audience[160];
+  CHECK(snprintf(task_audience, sizeof(task_audience),
+                 "http://127.0.0.1:%u/demo-m7/us-central1/taskDelivery", (unsigned)fnport) > 0);
+  CHECK(audience != NULL && audience->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(audience->u.str_val, femu_slice_from_cstr(task_audience)));
+  femu_arena_destroy(&token_arena);
+  rows = fopen("verification/pict/functions-tasks-name-retention.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned name_rows = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char length[16], retention[16], moment[16];
+    CHECK(sscanf(task_row, "%15s %15s %15s", length, retention, moment) == 3);
+    bool hold = strcmp(retention, "Production") == 0;
+    bool expiry = strcmp(moment, "AtExpiry") == 0;
+    unsigned seconds = expiry ? 3600U : strcmp(moment, "BeforeExpiry") == 0 ? 3599U : 0U;
+    srv.functions_task_name_hold_configured = true;
+    srv.functions_task_name_hold_ms = hold ? 3600000U : 0U;
+    const char *tag = strcmp(length, "Long") == 0 ? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" : "";
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"task\":{\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/reuse-%s%u\","
+                        "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", tag, name_rows);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    char advance[384];
+    if (seconds > 0U) {
+      char delta[32];
+      int dlen = snprintf(delta, sizeof(delta), "{\"seconds\":%u}", seconds);
+      int alen = snprintf(advance, sizeof(advance),
+                          "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+                          "Content-Length: %d\r\nConnection: close\r\n\r\n%s", dlen, delta);
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance, (size_t)alen, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, hold && !expiry ? "409 Conflict" : "200 OK") != NULL);
+    if (hold && !expiry) CHECK(strstr((const char *)resp, "existed too recently") != NULL);
+    name_rows++;
+  }
+  CHECK(fclose(rows) == 0 && name_rows >= 4U);
+
+  /* The strict HTTP cap is higher than the strict quota for the Base64 task itself. */
+  static const size_t body_sizes[] = {110000U, 1048600U};
+  for (size_t p = 0U; p < sizeof(body_sizes) / sizeof(body_sizes[0]); p++) {
+    size_t bytes = body_sizes[p];
+    femu_arena_t body_arena;
+    CHECK(femu_arena_init(&body_arena, 4096U));
+    uint8_t *raw = femu_arena_alloc_aligned(&body_arena, bytes + 2U, 1U);
+    CHECK(raw != NULL);
+    raw[0] = '"';
+    memset(raw + 1U, 'x', bytes);
+    raw[bytes + 1U] = '"';
+    femu_slice_t encoded;
+    CHECK(femu_base64_std_encode(femu_slice_from_bytes(raw, bytes + 2U), &body_arena, &encoded) == FEMU_CRYPTO_OK);
+    femu_i128_t deadline;
+    CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
+                                femu_i128_from_sec_nanos(5, 0U), &deadline));
+    char future[FEMU_RFC3339_MAX_BYTES];
+    CHECK(femu_format_rfc3339(deadline, true, future, NULL) == FEMU_CLOCK_OK);
+    size_t capacity = encoded.len + 512U;
+    char *large_body = femu_arena_alloc_aligned(&body_arena, capacity, 1U);
+    char *large_request = femu_arena_alloc_aligned(&body_arena, capacity, 1U);
+    CHECK(large_body != NULL && large_request != NULL);
+    int size = snprintf(large_body, capacity,
+                        "{\"task\":{\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"%.*s\"}}}",
+                        future, (int)encoded.len, (const char *)encoded.ptr);
+    CHECK(size > 0 && (size_t)size < capacity);
+    int length = snprintf(large_request, capacity,
+                          "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                          "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                          size, large_body);
+    CHECK(length > 0 && (size_t)length < capacity);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)large_request, (size_t)length, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, p == 0U ? "200 OK" : "400 Bad Request") != NULL);
+    if (p != 0U) CHECK(strstr((const char *)resp, "Task size too large") != NULL);
+    femu_arena_destroy(&body_arena);
+  }
 
   femu_server_destroy(&srv);
 

@@ -529,3 +529,42 @@ void proof_functions_task_retry_ignores_initial_schedule(void) {
   assert(leased == &event && event.attempt == 2U && event.state == FEMU_FN_EV_RUNNING);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_strict_fields(void) {
+  uint32_t choice = nondet_u32();
+  __CPROVER_assume(choice < 8U);
+  const char *const durations[] = {"15s", "15.5s", "-0.1s", "1800.000000001s", "15.s", "+15s", "1000000000000s", "0s"};
+  const size_t lengths[] = {3U, 5U, 5U, 15U, 4U, 4U, 14U, 2U};
+  const int64_t sec[] = {15, 15, -1, 1800, 0, 0, 0, 0};
+  const uint32_t nanos[] = {0U, 500000000U, 100000000U, 1U, 0U, 0U, 0U, 0U};
+  int64_t whole = 0;
+  uint32_t frac = 0U;
+  bool valid = femu_fn_task_strict_duration(femu_slice_from_bytes((const uint8_t *)durations[choice], lengths[choice]),
+                                             &whole, &frac);
+  assert(valid == (choice < 4U || choice == 7U));
+  if (valid) assert(whole == sec[choice] && frac == nanos[choice]);
+  uint64_t id = femu_fn_task_strict_id(nondet_u64(), nondet_u64());
+  assert(id >= UINT64_C(1000000000000000000) && id < UINT64_C(9000000000000000000));
+}
+#endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_long_name_transfer(void) {
+  const char text[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-task";
+  char *name = (char *)malloc(sizeof(text));
+  if (name == NULL) return;
+  memcpy(name, text, sizeof(text));
+  femu_fn_event_record_t event = {.state = FEMU_FN_EV_RUNNING, .attempt = 1U, .seq_id = 1U,
+                                  .task_dispatch = true, .task_extended_id = name,
+                                  .retry = {.max_attempts = 1U}};
+  femu_fn_event_record_t history = {0};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .running_count = 1U,
+                             .active_bytes = sizeof(text), .history = &history};
+  assert(femu_fn_outbox_complete_at(&outbox, 1U, true, NULL, 100U, 150U, 0U));
+  assert(outbox.active_count == 0U && outbox.active_bytes == 0U && event.task_extended_id == NULL);
+  assert(history.task_finished_ms == 150U && history.task_extended_id == name);
+  assert(strcmp(history.task_extended_id, text) == 0);
+  free(history.task_extended_id);
+}
+#endif

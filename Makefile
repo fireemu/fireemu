@@ -175,12 +175,12 @@ build/femu_cli: $(CLI_OBJS)
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
 test:
-	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs; fi
+	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
 test-serial:
-	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs; fi
+	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
 

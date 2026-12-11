@@ -64,6 +64,11 @@ typedef struct {
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   bool functions_tasks_virtual;
+  bool functions_date_virtual;
+  bool functions_date_configured;
+  uint32_t functions_task_deadline_seconds;
+  uint64_t functions_task_name_hold_ms;
+  bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
@@ -287,6 +292,11 @@ typedef struct {
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
   bool functions_tasks_virtual;
+  bool functions_date_virtual;
+  bool functions_date_configured;
+  uint32_t functions_task_deadline_seconds;
+  uint64_t functions_task_name_hold_ms;
+  bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
   struct femu_session_registry *sessions;

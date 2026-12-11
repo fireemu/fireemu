@@ -662,10 +662,45 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       }
       c->cfg->functions_tasks_virtual = femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual"));
     }
-    static const char *const k_clock_read[] = {"tasks"};
+    const femu_json_val_t *date = member(clock, "date");
+    if (date != NULL) {
+      if (date->kind != FEMU_JSON_STRING ||
+          (!femu_slice_eq(date->u.str_val, femu_slice_from_cstr("real")) &&
+           !femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual")))) {
+        return cfg_fail(c, "functions.clock.date must be \"real\" or \"virtual\"");
+      }
+      c->cfg->functions_date_configured = true;
+      c->cfg->functions_date_virtual = femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual"));
+    }
+    static const char *const k_clock_read[] = {"tasks", "date"};
     note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
   }
-  static const char *const k_read[] = {"source", "taskNameReuse", "clock"};
+  const femu_json_val_t *reuse = member(f, "taskNameReuse");
+  if (reuse != NULL) {
+    const char *invalid = "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\"";
+    if (reuse->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s", invalid);
+    femu_slice_t value = reuse->u.str_val;
+    if (femu_slice_eq(value, femu_slice_from_cstr("retained"))) c->cfg->functions_task_name_hold_ms = UINT64_MAX;
+    else if (femu_slice_eq(value, femu_slice_from_cstr("immediate"))) c->cfg->functions_task_name_hold_ms = 0U;
+    else if (femu_slice_eq(value, femu_slice_from_cstr("production"))) {
+      if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+        return cfg_fail(c, "functions.taskNameReuse \"production\" requires the strict profile");
+      }
+      c->cfg->functions_task_name_hold_ms = 3600000U;
+    } else return cfg_fail(c, "%s", invalid);
+    c->cfg->functions_task_name_hold_configured = true;
+  }
+  const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");
+  if (deadline != NULL) {
+    if (deadline->kind != FEMU_JSON_INT64 || deadline->u.int64_val < 15 || deadline->u.int64_val > 1800) {
+      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds must be an integer from 15 to 1800");
+    }
+    if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds requires the strict profile (the emulator profile keeps the official emulator's deadline)");
+    }
+    c->cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
+  }
+  static const char *const k_read[] = {"source", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

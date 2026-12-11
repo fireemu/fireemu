@@ -2241,6 +2241,55 @@ uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds) {
   return now_ms + seconds * 1000U + 1000U;
 }
 
+bool femu_fn_task_strict_id_valid(femu_slice_t id) {
+  if (id.len == 0U || id.len > 500U) return false;
+  for (size_t i = 0U; i < id.len; i++) {
+    uint8_t c = id.ptr[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '-')) return false;
+  }
+  return true;
+}
+
+uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter) {
+  uint64_t x = instant_residue;
+  x ^= counter * UINT64_C(0x9E3779B97F4A7C15);
+  x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
+  x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
+  x ^= x >> 31U;
+  return UINT64_C(1000000000000000000) + x % UINT64_C(8000000000000000000);
+}
+
+bool femu_fn_task_strict_duration(femu_slice_t text, int64_t *out_seconds, uint32_t *out_nanos) {
+  if (text.len < 2U || text.ptr[text.len - 1U] != 's') return false;
+  size_t i = text.ptr[0] == '-' ? 1U : 0U;
+  size_t start = i;
+  uint64_t seconds = 0U;
+  while (i < text.len - 1U && text.ptr[i] != '.') {
+    uint8_t c = text.ptr[i++];
+    if (c < '0' || c > '9') return false;
+    seconds = seconds * 10U + (uint64_t)(c - '0');
+    if (seconds > UINT64_C(315576000000)) return false;
+  }
+  if (i == start) return false;
+  uint32_t fraction = 0U;
+  unsigned digits = 0U;
+  if (i < text.len - 1U) {
+    i++;
+    while (i < text.len - 1U) {
+      uint8_t c = text.ptr[i++];
+      if (c < '0' || c > '9' || digits == 9U) return false;
+      fraction = fraction * 10U + (uint32_t)(c - '0');
+      digits++;
+    }
+    if (digits == 0U) return false;
+    while (digits++ < 9U) fraction *= 10U;
+  }
+  *out_seconds = text.ptr[0] == '-' && (seconds != 0U || fraction != 0U) ? -1 : (int64_t)seconds;
+  *out_nanos = fraction;
+  return true;
+}
+
 static uint64_t fn_task_duration_ms(double seconds) {
   double rounded = round(fmax(seconds, 0.0) * 1000.0);
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
@@ -2583,6 +2632,8 @@ static void fn_record_free_payloads(femu_fn_event_record_t *rec) {
   free(rec->params_json);
   rec->params_json = NULL;
   rec->params_json_len = 0U;
+  free(rec->task_extended_id);
+  rec->task_extended_id = NULL;
 }
 
 static void fn_record_clone_meta(femu_fn_event_record_t *dst, const femu_fn_event_record_t *src) {
@@ -2592,9 +2643,10 @@ static void fn_record_clone_meta(femu_fn_event_record_t *dst, const femu_fn_even
   dst->event_json_len = 0U;
   dst->params_json = NULL;
   dst->params_json_len = 0U;
+  dst->task_extended_id = NULL;
 }
 
-static void fn_outbox_push_history(femu_fn_outbox_t *ob, const femu_fn_event_record_t *rec) {
+static void fn_outbox_push_history(femu_fn_outbox_t *ob, femu_fn_event_record_t *rec) {
   if (!ob->history) {
     ob->history = (femu_fn_event_record_t *)calloc(FEMU_FN_MAX_HISTORY_RECORDS, sizeof(*ob->history));
     if (!ob->history) return;
@@ -2608,6 +2660,8 @@ static void fn_outbox_push_history(femu_fn_outbox_t *ob, const femu_fn_event_rec
     ob->history_head = femu_fn_ring_slot_index(ob->history_head, 1U, FEMU_FN_MAX_HISTORY_RECORDS);
   }
   fn_record_clone_meta(&ob->history[slot], rec);
+  ob->history[slot].task_extended_id = rec->task_extended_id;
+  rec->task_extended_id = NULL;
 }
 
 static void fn_outbox_push_dead_letter(femu_fn_outbox_t *ob, const femu_fn_event_record_t *rec) {
@@ -3001,6 +3055,7 @@ static uint64_t fn_outbox_saturating_time(uint64_t base, uint64_t offset) {
 static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   femu_fn_event_record_t *rec = &ob->active[idx];
   uint64_t bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len;
+  if (rec->task_extended_id != NULL) bytes += (uint64_t)strlen(rec->task_extended_id) + 1U;
   if (ob->active_bytes >= bytes) ob->active_bytes -= bytes;
   else ob->active_bytes = 0ULL;
 
@@ -3033,6 +3088,7 @@ static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t ind
   fn_outbox_dec_counter(outbox, rec->state);
   rec->state = (femu_fn_event_state_t)state;
   rec->finished_ms = now_ms;
+  rec->task_finished_ms = task_now_ms;
   fn_outbox_retire_active_at(outbox, index);
   return true;
 }
@@ -3127,6 +3183,7 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     rec->state = (femu_fn_event_state_t)st;
     rec->attempt = att;
     rec->finished_ms = now_ms;
+    if (rec->task_dispatch) rec->task_finished_ms = task_now_ms;
     if (!ok && rec->task_dispatch && task_status != 0U) {
       rec->task_previous_response = task_status;
       if (task_status < 500U || task_status >= 600U) rec->task_execution_count++;
@@ -3138,7 +3195,7 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     if (FemuFunctionsSpec_fn_event_is_terminal(st)) {
       fn_outbox_retire_active_at(ob, i);
     } else {
-      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt)
+      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - (rec->task_strict ? 1U : 0U))
                                             : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
       uint64_t current = rec->task_dispatch ? task_now_ms : now_ms;
       uint64_t due = fn_outbox_saturating_time(current, backoff);
