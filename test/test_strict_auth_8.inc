@@ -26,6 +26,7 @@
   X(test_strict_auth_8_answer_shape)              \
   X(test_strict_auth_8_create_auth_uri)           \
   X(test_strict_auth_8_sign_in_attributes)       \
+  X(test_strict_auth_8_mfa_attributes)           \
   X(test_strict_auth_8_continuation_generation)  \
   X(test_strict_auth_8_prune_retired_pending) \
   X(test_strict_auth_8_hook_configuration) \
@@ -1436,4 +1437,74 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_profile_text(void) {
   }
   CHECK(feof(rows) && seen >= 4U);
   CHECK(fclose(rows) == 0);
+}
+
+/* Verified OIDC attributes belong to the pending MFA sign-in and its completed ID token. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  sa2_at(&x.e, A8_NOW, 0U);
+  CHECK(sac_owner(&x.e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber",
+                  "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}}}") == 200U);
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"email\":\"mfa@example.test\",\"email_verified\":true")), "", "")));
+  const char *id = sa2_member(&x.e, "idToken");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550100\"}}", id))));
+  const char *session = sa5_field(&x.e, "sessionInfo");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", id, session))));
+  const char *claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  const char *factor_at = strstr(claims, "\"second_factor_identifier\":\"");
+  CHECK(factor_at != NULL);
+  const char *factor = sa5_fmt(&x.e, "%.36s", factor_at + strlen("\"second_factor_identifier\":\""));
+  CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"engineering\"")), "", "")) == 200U);
+  const char *pending = sa2_member(&x.e, "mfaPendingCredential");
+  CHECK(pending[0] != '\0');
+  CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"second\"")), "", "")) == 200U);
+  const char *pending2 = sa2_member(&x.e, "mfaPendingCredential");
+  CHECK(pending2[0] != '\0' && strcmp(pending, pending2) != 0);
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending, factor))));
+  session = sa5_field(&x.e, "sessionInfo");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", pending, session))));
+  claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  CHECK(strstr(claims, "\"sign_in_attributes\":{\"department\":\"engineering\"}") != NULL);
+  const char *rt_engineering = sa2_member(&x.e, "refreshToken");
+  CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_engineering))));
+  const char *refreshed_engineering = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
+  CHECK(strstr(refreshed_engineering, "\"sign_in_attributes\":{\"department\":\"engineering\"}") != NULL);
+  CHECK(strstr(refreshed_engineering, "\"sign_in_second_factor\":\"phone\"") != NULL);
+  CHECK(strstr(refreshed_engineering, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending2, factor))));
+  session = sa5_field(&x.e, "sessionInfo");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", pending2, session))));
+  claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  CHECK(strstr(claims, "\"sign_in_attributes\":{\"department\":\"second\"}") != NULL);
+  const char *rt_second = sa2_member(&x.e, "refreshToken");
+  CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_second))));
+  const char *refreshed_second = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
+  CHECK(strstr(refreshed_second, "\"sign_in_attributes\":{\"department\":\"second\"}") != NULL);
+  CHECK(strstr(refreshed_second, "\"sign_in_second_factor\":\"phone\"") != NULL);
+  CHECK(strstr(refreshed_second, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
+  id = sa2_member(&x.e, "id_token");
+  CHECK(sac_owner(&x.e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", id))));
+  const char *secret = sa5_field(&x.e, "sharedSecretKey");
+  session = sa5_field(&x.e, "sessionInfo");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", id, session, mf_totp_code(secret, A8_NOW)))));
+  claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  factor_at = strstr(claims, "\"second_factor_identifier\":\"");
+  CHECK(factor_at != NULL);
+  factor = sa5_fmt(&x.e, "%.36s", factor_at + strlen("\"second_factor_identifier\":\""));
+  sa2_at(&x.e, A8_NOW + 30, 0U);
+  CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"research\"")), "", "")) == 200U);
+  pending = sa2_member(&x.e, "mfaPendingCredential");
+  CHECK(pending[0] != '\0');
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"totpVerificationInfo\":{\"verificationCode\":\"%s\"}}", pending, factor, mf_totp_code(secret, A8_NOW + 30)))));
+  claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  CHECK(strstr(claims, "\"sign_in_attributes\":{\"department\":\"research\"}") != NULL);
+  const char *rt_research = sa2_member(&x.e, "refreshToken");
+  CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_research))));
+  const char *refreshed_research = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
+  CHECK(strstr(refreshed_research, "\"sign_in_attributes\":{\"department\":\"research\"}") != NULL);
+  CHECK(strstr(refreshed_research, "\"sign_in_second_factor\":\"totp\"") != NULL);
+  CHECK(strstr(refreshed_research, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
+  sac_close(&x.e);
 }

@@ -1,0 +1,10 @@
+Attributes	Factor	Lifecycle
+scalar	phone	valid
+nested	totp	valid
+empty	phone	valid
+scalar	totp	expired
+nested	phone	consumed
+empty	totp	consumed
+scalar	phone	consumed
+nested	phone	expired
+empty	totp	expired

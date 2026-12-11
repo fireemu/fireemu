@@ -262,6 +262,7 @@ schedule_tlc_violation SamlParentAdmission clear TogglePreserves
 schedule_tlc OidcGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcGeneration stale-publish CurrentPublication
 schedule_tlc_violation OidcGeneration key-release ExactRelease
+schedule_tlc OidcMfaAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc OidcPendingPrune "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcPendingPrune keep-retired NoRetiredOnIssuance
 schedule_tlc OidcProviderCommit "$TLC_WORKERS_LIGHT"
