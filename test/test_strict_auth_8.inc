@@ -758,7 +758,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
        "auth.idpSigners: https://idp.example: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, digits and ._:/-"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpAssertions\":\"maybe\"}}", "auth.idpAssertions must be \"fixture\" or \"signed\""},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpAssertions\":true}}", "auth.idpAssertions must be \"fixture\" or \"signed\""},
-      {"{\"schemaVersion\":1,\"auth\":{\"idpAssertions\":\"signed\"}}", "auth.idpAssertions \"signed\" requires the strict profile"},
+      {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"auth\":{\"idpAssertions\":\"signed\"}}", "auth.idpAssertions \"signed\" requires the strict profile"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{},\"idpAssertions\":\"fixture\"}}",
        "auth.idpSigners requires auth.idpAssertions \"signed\""},
   };
@@ -789,8 +789,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
        "explicit"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true}", true, 0U, 0U, "productionExact"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\"}", false, 0U, 0U, "default"},
+      {"{\"schemaVersion\":1,\"auth\":{\"idpAssertions\":\"signed\"}}", true, 0U, 0U, "explicit"},
+      {"{\"schemaVersion\":1,\"auth\":{\"idpSigners\":{}}}", true, 0U, 0U, "derived from auth.idpSigners"},
       /* The emulator profile reads the keys and keeps the fixture. */
-      {"{\"schemaVersion\":1,\"auth\":{\"idpSigners\":{}}}", false, 0U, 0U, "default"},
+      {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"auth\":{\"idpSigners\":{}}}", false, 0U, 0U, "default"},
   };
   for (size_t i = 0U; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
     femu_config_t cfg;
