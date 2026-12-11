@@ -118,6 +118,17 @@ typedef struct {
   size_t app_count;
 } ac_capture_t;
 
+struct femu_appcheck_project_snapshot {
+  char project[FEMU_APPCHECK_MAX_PROJECT_ID_BYTES + 1U];
+  ac_capture_t data;
+};
+
+struct femu_appcheck_project_restore {
+  femu_appcheck_project_snapshot_t copy;
+  bool rotate;
+  uint8_t epoch[AC_EPOCH_BYTES];
+};
+
 typedef enum { AC_KEY_EMPTY, AC_KEY_PREPARING, AC_KEY_READY, AC_KEY_FAILED } ac_key_state_t;
 
 struct femu_appcheck {
@@ -472,36 +483,84 @@ static void ac_capture_free(ac_capture_t *capture) {
   memset(capture, 0, sizeof(*capture));
 }
 
-bool femu_appcheck_capture_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
-  if (ac == NULL) return true;
-  if (slot >= FEMU_APPCHECK_MAX_CAPTURES) return false;
-  ac_capture_t next;
-  memset(&next, 0, sizeof(next));
-  next.valid = true;
-  if (ac->reg.app_count > 0U) {
-    next.apps = (ac_captured_app_t *)calloc(ac->reg.app_count, sizeof(ac_captured_app_t));
-    if (next.apps == NULL) return false;
+static bool ac_capture_app(ac_captured_app_t *out, femu_slice_t project, femu_slice_t app_id,
+                           const ac_dynamic_token_t *tokens, size_t count) {
+  memcpy(out->project, project.ptr, project.len);
+  out->app_id = (char *)malloc(app_id.len + 1U);
+  out->tokens = count > 0U ? (ac_dynamic_token_t *)malloc(count * sizeof(*out->tokens)) : NULL;
+  if (out->app_id == NULL || (count > 0U && out->tokens == NULL)) return false;
+  memcpy(out->app_id, app_id.ptr, app_id.len);
+  out->app_id[app_id.len] = '\0';
+  out->app_id_len = app_id.len;
+  if (count > 0U) memcpy(out->tokens, tokens, count * sizeof(*out->tokens));
+  out->count = count;
+  return true;
+}
+
+static bool ac_capture_read(const femu_appcheck_t *ac, const femu_slice_t *filter, ac_capture_t *out) {
+  size_t count = 0U;
+  for (size_t i = 0U; i < ac->reg.app_count; i++) {
+    const char *project = ac->reg.projects[ac->reg.apps[i].project].id;
+    if (filter == NULL || ac_slice_is(*filter, project)) count++;
+  }
+  if (count > 0U) {
+    out->apps = (ac_captured_app_t *)calloc(count, sizeof(*out->apps));
+    if (out->apps == NULL) return false;
   }
   for (size_t i = 0U; i < ac->reg.app_count; i++) {
     const ac_app_t *app = &ac->reg.apps[i];
-    ac_captured_app_t *out = &next.apps[next.app_count++];
-    memcpy(out->project, ac->reg.projects[app->project].id, sizeof(out->project));
-    out->app_id = (char *)malloc(app->app_id_len + 1U);
-    out->tokens = app->dynamic_count > 0U ? (ac_dynamic_token_t *)malloc(app->dynamic_count * sizeof(ac_dynamic_token_t))
-                                          : NULL;
-    if (out->app_id == NULL || (app->dynamic_count > 0U && out->tokens == NULL)) {
-      ac_capture_free(&next);
-      return false;
-    }
-    memcpy(out->app_id, app->app_id, app->app_id_len);
-    out->app_id[app->app_id_len] = '\0';
-    out->app_id_len = app->app_id_len;
-    if (app->dynamic_count > 0U) memcpy(out->tokens, app->dynamic, app->dynamic_count * sizeof(ac_dynamic_token_t));
-    out->count = app->dynamic_count;
+    const char *project = ac->reg.projects[app->project].id;
+    if (filter != NULL && !ac_slice_is(*filter, project)) continue;
+    if (!ac_capture_app(&out->apps[out->app_count++], femu_slice_from_cstr(project),
+                        femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len),
+                        app->dynamic, app->dynamic_count)) return false;
+  }
+  out->valid = true;
+  return true;
+}
+
+bool femu_appcheck_capture_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
+  if (ac == NULL) return true;
+  if (slot >= FEMU_APPCHECK_MAX_CAPTURES) return false;
+  ac_capture_t next = {0};
+  if (!ac_capture_read(ac, NULL, &next)) {
+    ac_capture_free(&next);
+    return false;
   }
   ac_capture_free(&ac->captures[slot]);
   ac->captures[slot] = next;
   return true;
+}
+
+bool femu_appcheck_capture_project(femu_appcheck_t *ac, femu_slice_t project, femu_appcheck_project_snapshot_t **out) {
+  *out = NULL;
+  if (!femu_appcheck_is_served(ac)) return true;
+  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES) return false;
+  femu_appcheck_project_snapshot_t *snapshot = calloc(1U, sizeof(*snapshot));
+  if (snapshot == NULL) return false;
+  memcpy(snapshot->project, project.ptr, project.len);
+  if (!ac_capture_read(ac, &project, &snapshot->data)) {
+    femu_appcheck_project_snapshot_destroy(snapshot);
+    return false;
+  }
+  *out = snapshot;
+  return true;
+}
+
+uint64_t femu_appcheck_project_snapshot_bytes(const femu_appcheck_project_snapshot_t *snapshot) {
+  if (snapshot == NULL) return 0U;
+  uint64_t bytes = sizeof(*snapshot);
+  for (size_t i = 0U; i < snapshot->data.app_count; i++) {
+    const ac_captured_app_t *app = &snapshot->data.apps[i];
+    bytes += sizeof(*app) + app->app_id_len + 1U + app->count * sizeof(*app->tokens);
+  }
+  return bytes;
+}
+
+void femu_appcheck_project_snapshot_destroy(femu_appcheck_project_snapshot_t *snapshot) {
+  if (snapshot == NULL) return;
+  ac_capture_free(&snapshot->data);
+  free(snapshot);
 }
 
 bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
@@ -655,23 +714,102 @@ bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_app
   return true;
 }
 
+static void ac_install_project_epoch(ac_project_t *project, const uint8_t fresh[AC_EPOCH_BYTES]) {
+  memcpy(project->epoch, fresh, AC_EPOCH_BYTES);
+  project->jti_counter = 0U;
+  project->generation += 1U;
+}
+
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
   if (ac == NULL) return;
   for (size_t i = 0U; i < ac->reg.project_count; i++) {
     ac_project_t *p = &ac->reg.projects[i];
     uint8_t fresh[AC_EPOCH_BYTES];
-    if (femu_crypto_random_bytes(fresh, sizeof(fresh))) {
-      memcpy(p->epoch, fresh, sizeof(fresh));
-    } else {
+    if (!femu_crypto_random_bytes(fresh, sizeof(fresh))) {
       /* No entropy: still never keep the old epoch. Hash it forward; old tokens stop verifying. */
       uint8_t digest[AC_DIGEST_BYTES];
       femu_sha256(femu_slice_from_bytes(p->epoch, sizeof(p->epoch)), digest);
-      memcpy(p->epoch, digest, sizeof(p->epoch));
+      memcpy(fresh, digest, sizeof(fresh));
     }
-    p->jti_counter = 0U;
-    p->generation += 1U;
+    ac_install_project_epoch(p, fresh);
   }
   ac_observations_clear(ac);
+}
+
+bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appcheck_project_snapshot_t *snapshot,
+                                          femu_appcheck_project_restore_t **out) {
+  *out = NULL;
+  if (snapshot == NULL) return true;
+  femu_appcheck_project_restore_t *restore = calloc(1U, sizeof(*restore));
+  if (restore == NULL) return false;
+  memcpy(restore->copy.project, snapshot->project, sizeof(restore->copy.project));
+  femu_slice_t project = femu_slice_from_cstr(snapshot->project);
+  restore->rotate = ac_project_by_id(&ac->reg, project) != NULL;
+  if (restore->rotate && !femu_crypto_random_bytes(restore->epoch, sizeof(restore->epoch))) {
+    free(restore);
+    return false;
+  }
+  ac_capture_t *copy = &restore->copy.data;
+  if (snapshot->data.app_count > 0U) {
+    copy->apps = calloc(snapshot->data.app_count, sizeof(*copy->apps));
+    if (copy->apps == NULL) {
+      free(restore);
+      return false;
+    }
+  }
+  for (size_t i = 0U; i < snapshot->data.app_count; i++) {
+    const ac_captured_app_t *app = &snapshot->data.apps[i];
+    if (!ac_capture_app(&copy->apps[copy->app_count++], project,
+                        femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len), app->tokens, app->count)) {
+      femu_appcheck_project_restore_destroy(restore);
+      return false;
+    }
+  }
+  *out = restore;
+  return true;
+}
+
+void femu_appcheck_project_restore_destroy(femu_appcheck_project_restore_t *restore) {
+  if (restore == NULL) return;
+  ac_capture_free(&restore->copy.data);
+  free(restore);
+}
+
+static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t project) {
+  for (size_t i = 0U; i < ac->observed_count; i++) {
+    ac_observed_project_t *entry = &ac->observed[i];
+    if (!ac_slice_is(project, entry->project)) continue;
+    free(entry->ring);
+    free(entry->counters);
+    memmove(entry, entry + 1U, (ac->observed_count - i - 1U) * sizeof(*entry));
+    memset(&ac->observed[--ac->observed_count], 0, sizeof(*entry));
+    return;
+  }
+}
+
+void femu_appcheck_commit_project_restore(femu_appcheck_t *ac, femu_appcheck_project_restore_t *restore) {
+  if (restore == NULL) return;
+  femu_slice_t project = femu_slice_from_cstr(restore->copy.project);
+  ac_project_t *owner = ac_project_by_id(&ac->reg, project);
+  for (size_t i = 0U; i < ac->reg.app_count; i++) {
+    ac_app_t *app = &ac->reg.apps[i];
+    if (&ac->reg.projects[app->project] != owner) continue;
+    if (app->dynamic != NULL) memset(app->dynamic, 0, app->dynamic_count * sizeof(*app->dynamic));
+    free(app->dynamic);
+    app->dynamic = NULL;
+    app->dynamic_count = 0U;
+    for (size_t j = 0U; j < restore->copy.data.app_count; j++) {
+      ac_captured_app_t *captured = &restore->copy.data.apps[j];
+      if (captured->app_id_len != app->app_id_len || memcmp(captured->app_id, app->app_id, app->app_id_len) != 0) continue;
+      app->dynamic = captured->tokens;
+      app->dynamic_count = captured->count;
+      captured->tokens = NULL;
+      break;
+    }
+  }
+  if (restore->rotate) ac_install_project_epoch(owner, restore->epoch);
+  ac_clear_project_observations(ac, project);
+  femu_appcheck_project_restore_destroy(restore);
 }
 
 bool femu_appcheck_project_epoch_text(const femu_appcheck_t *ac, femu_slice_t project_id, char out[33]) {

@@ -636,8 +636,10 @@ static bool reply_no_session(femu_server_t *srv, femu_server_route_reply_t *repl
  * not found here. --- */
 
 /* The parts a snapshot names (the reference's list, whatever this build holds of them). */
-static const char kSnapshotParts[] =
-    "[\"firestore\",\"firestore field config\",\"storage\",\"database\",\"auth\",\"faults\",\"text indexes\",\"pubsub\"]";
+#define NAMED_SNAPSHOT_PARTS "\"firestore\",\"firestore field config\",\"storage\",\"database\",\"auth\",\"faults\",\"text indexes\",\"pubsub\""
+static const char kSnapshotParts[] = "[" NAMED_SNAPSHOT_PARTS "]";
+static const char kSnapshotPartsWithAppCheck[] = "[" NAMED_SNAPSHOT_PARTS ",\"app check\"]";
+#undef NAMED_SNAPSHOT_PARTS
 #define SNAPSHOT_PART_COUNT 8U
 
 static const char kSnapshotNameRequired[] = "INVALID_ARGUMENT : name ([A-Za-z0-9._-], at most 64 characters) is required";
@@ -687,7 +689,7 @@ static bool reply_snapshot_list(femu_server_t *srv, femu_server_route_reply_t *r
     char item[192U + FEMU_SESSION_SNAPSHOT_NAME_MAX];
     (void)snprintf(item, sizeof(item), "%s{\"bytes\":%llu,\"clock\":\"%s\",\"name\":\"%.*s\",\"parts\":%u}", i == 0U ? "" : ",",
                    (unsigned long long)femu_session_snap_bytes(snap), femu_session_snap_clock(snap), (int)name.len,
-                   (const char *)name.ptr, SNAPSHOT_PART_COUNT);
+                   (const char *)name.ptr, SNAPSHOT_PART_COUNT + (unsigned)femu_session_snap_has_appcheck(snap));
     out_puts(&o, item);
   }
   out_puts(&o, "]}");
@@ -723,15 +725,21 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   if (st == 429U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
   if (st != 200U || snaps == NULL) return route_error(srv, reply, st == 200U ? 500U : st, st == 400U ? kSnapshotNameRequired : "INTERNAL");
   uint64_t bytes = 0U;
+  bool has_appcheck = false;
   for (size_t i = 0U; i < snaps->count; i++) {
-    if (femu_slice_eq(femu_session_snap_name(snaps->items[i]), name->u.str_val)) bytes = femu_session_snap_bytes(snaps->items[i]);
+    const femu_session_snap_t *snap = snaps->items[i];
+    if (femu_slice_eq(femu_session_snap_name(snap), name->u.str_val)) {
+      bytes = femu_session_snap_bytes(snap);
+      has_appcheck = femu_session_snap_has_appcheck(snap);
+      break;
+    }
   }
   char text[640U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text),
                  "{\"byteLimit\":%llu,\"bytes\":%llu,\"clock\":\"%s\",\"limit\":%u,\"name\":\"%.*s\",\"parts\":%s,\"replaced\":%s,"
                  "\"retained\":%u,\"retainedBytes\":%llu,\"session\":\"%.*s\"}",
                  (unsigned long long)FEMU_SESSION_SNAPSHOT_BYTES_MAX, (unsigned long long)bytes, clock, (unsigned)FEMU_SESSION_SNAPSHOTS_MAX,
-                 (int)name->u.str_val.len, (const char *)name->u.str_val.ptr, kSnapshotParts, replaced ? "true" : "false",
+                 (int)name->u.str_val.len, (const char *)name->u.str_val.ptr, has_appcheck ? kSnapshotPartsWithAppCheck : kSnapshotParts, replaced ? "true" : "false",
                  (unsigned)retained, (unsigned long long)femu_session_snapshots_bytes(snaps), (int)session.len,
                  (const char *)session.ptr);
   return reply_json(srv, reply, 200U, text);

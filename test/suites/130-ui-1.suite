@@ -13,6 +13,7 @@ test_ui_1_storage_front
 test_ui_1_control_front
 test_ui_1_unwired
 test_ui_1_appcheck_summary
+test_ui_1_appcheck_named_snapshot
 test_ui_1_appcheck_implicit
 test_ui_1_appcheck_startup_pict
 test_ui_1_forward_path

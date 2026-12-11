@@ -1,0 +1,4 @@
+Captured: Empty, Registered
+Change: Add, Delete
+Restore: Success, EntropyFailure
+IF [Captured] = "Empty" THEN [Change] = "Add";
