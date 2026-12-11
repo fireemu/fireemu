@@ -151,6 +151,12 @@ Completing a held WebChannel response sends it through the existing HTTP connect
 
 The C transport applies the 64 MiB drain cap to observed bytes and uses a 30-second monotonic read deadline. Its correspondence to the model is checked by review and loopback PICT tests, including the cutoff, final status and body, session state, and deadline cancellation. These checks rely on the HTTP parser's validated request slices, the socket and event loop, and the operating system's monotonic clock.
 
+## GCS object metadata PATCH and GET
+
+GCS object PATCH retains explicit empty content types and cache controls, stores ordinary content types beyond 255 bytes, and leaves the custom map unchanged when its metadata value is an array or Boolean. A null content type resets to the default, a null cache control removes its field, and null custom metadata clears the map. An omitted field preserves its stored value. Internal presence markers preserve explicit emptiness in newly written records. Older records and the Firebase metadata view retain their existing empty-header behavior.
+
+`StorageGcsObjectMetadata` checks a bounded initial patch, omission-only patch, and null reset, with a read after each write and metageneration checked throughout. Its negative controls drop empty content type, drop empty cache control, or clear the map for an unsupported metadata value. The PICT matrix exercises both profiles, 255-, 256-, and 257-byte content types, structured metadata values, and the full PATCH/GET path. The HTTP differential compares the resulting field presence and values against Rust. The TLA+ model abstracts the store and JSON codec. The runtime tests exercise their composition.
+
 ## Reproducing Locally
 
 ```sh
