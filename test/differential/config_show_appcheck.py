@@ -49,31 +49,6 @@ def run(binary, config, only=None):
     return result
 
 
-def known_profile_default(row, key, reference, native):
-    if row["Profile"] != "default":
-        return False
-    expected_values = {
-        "profile": ("strict", "emulator"),
-        "firestore.missingIndexes": ("refuse", "report"),
-        "auth.improvedEmailPrivacy": (True, False),
-        "storage.undeclaredBuckets": ("warn", "create"),
-        "functions.taskNameReuse": ("immediate", "retained"),
-    }
-    if key in expected_values and reference["source"] != "explicit":
-        rust, c = expected_values[key]
-        return reference["value"] == rust and native == {**reference, "value": c}
-    if row["Block"] != "missing":
-        return False
-    if key == "appCheck.debugTokens":
-        return reference["value"] == "any" and native == {**reference, "value": "registered"}
-    if key == "appCheck.enabled":
-        effective = reference["effective"]
-        return (effective["exchange"] == 'on: any well-formed debug token (appCheck.debugTokens "any")'
-                and effective["callables"] == "on: enforceAppCheck is honoured per function"
-                and native == {**reference, "effective": {**effective, "exchange": "off", "callables": "off"}})
-    return False
-
-
 def validate_refusal(binary, config):
     completed = subprocess.run([binary, "config", "show", "--config", config, "--json"],
                                capture_output=True, text=True, timeout=5)
@@ -177,7 +152,6 @@ with (root / "verification/pict/config-show-appcheck.tsv").open(newline="") as t
 
 omissions = set()
 matches = 0
-known_differences = 0
 with tempfile.TemporaryDirectory() as directory:
     config = pathlib.Path(directory) / "fireemu.json"
     for row in rows:
@@ -188,13 +162,8 @@ with tempfile.TemporaryDirectory() as directory:
         assert native.keys() <= reference.keys() and not RUNTIME_GAPS & native.keys(), row
         omissions.update(reference.keys() - native.keys())
         for key in native:
-            if native[key] == reference[key]:
-                matches += 1
-            elif known_profile_default(row, key, reference[key], native[key]):
-                known_differences += 1
-                print(f"known profile default difference {row}: {key}")
-            else:
-                raise AssertionError((row, key, reference[key], native[key]))
+            assert native[key] == reference[key], (row, key, reference[key], native[key])
+            matches += 1
     config.write_text(json.dumps({"schemaVersion": 1, "appCheck": {"tokenTtlSeconds": 1799, "apps": [APP]}}))
     for binary in (args.reference, args.native):
         validate_refusal(binary.resolve(), config)
@@ -239,5 +208,5 @@ with tempfile.TemporaryDirectory() as directory:
     print("Firebase overlay: displayed rows match; six unresolved port rows stay omitted")
     verify_schema(args, config)
 
-print(f"{len(rows)} cases, {matches} matching rows, {known_differences} known profile default differences")
+print(f"{len(rows)} cases, {matches} matching rows, no differences")
 print(f"{len(omissions)} omitted Rust keys: {', '.join(sorted(omissions))}")
