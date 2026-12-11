@@ -18,6 +18,7 @@
 #include "femu_event_loop.h"
 #include "femu_json.h"
 #include "femu_profile.h"
+#include "femu_rtdb_rest.h"
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
 #include "femu_wire.h"
@@ -258,35 +259,42 @@ static femu_slice_t slice_after(femu_slice_t s, size_t n) { return femu_slice_fr
 
 static bool method_is(const femu_http1_req_t *req, const char *m) { return femu_slice_eq(req->method, femu_slice_from_cstr(m)); }
 
-/* The first `name=` parameter of `query`, percent-decoded (`+` stays a plus, a malformed escape stays as it is),
- * into `out` (at most `cap - 1` bytes); false when absent. */
-static bool query_param(femu_slice_t query, const char *name, char *out, size_t cap, size_t *out_len) {
+/* The first value for a literal parameter name. A bare name has an empty value. */
+static bool query_param_raw(femu_slice_t query, const char *name, femu_slice_t *value) {
   size_t nlen = strlen(name);
   size_t at = 0U;
-  while (at <= query.len) {
+  while (at < query.len) {
     size_t end = at;
     while (end < query.len && query.ptr[end] != (uint8_t)'&') end++;
     femu_slice_t kv = femu_slice_from_bytes(query.ptr + at, end - at);
     size_t eq = 0U;
     while (eq < kv.len && kv.ptr[eq] != (uint8_t)'=') eq++;
     if (kv.len > 0U && eq == nlen && memcmp(kv.ptr, name, nlen) == 0) {
-      size_t o = 0U;
-      for (size_t i = eq < kv.len ? eq + 1U : kv.len; i < kv.len; i++) {
-        uint8_t c = kv.ptr[i];
-        if (c == '%' && i + 2U < kv.len && hex_value(kv.ptr[i + 1U]) >= 0 && hex_value(kv.ptr[i + 2U]) >= 0) {
-          c = (uint8_t)(hex_value(kv.ptr[i + 1U]) * 16 + hex_value(kv.ptr[i + 2U]));
-          i += 2U;
-        }
-        if (o + 1U >= cap) return false;
-        out[o++] = (char)c;
-      }
-      out[o] = '\0';
-      *out_len = o;
+      *value = slice_after(kv, eq < kv.len ? eq + 1U : eq);
       return true;
     }
     at = end + 1U;
   }
   return false;
+}
+
+/* The first value percent-decoded into at most `cap - 1` bytes. A plus and a malformed escape stay literal. */
+static bool query_param(femu_slice_t query, const char *name, char *out, size_t cap, size_t *out_len) {
+  femu_slice_t value;
+  if (!query_param_raw(query, name, &value)) return false;
+  size_t o = 0U;
+  for (size_t i = 0U; i < value.len; i++) {
+    uint8_t c = value.ptr[i];
+    if (c == '%' && i + 2U < value.len && hex_value(value.ptr[i + 1U]) >= 0 && hex_value(value.ptr[i + 2U]) >= 0) {
+      c = (uint8_t)(hex_value(value.ptr[i + 1U]) * 16 + hex_value(value.ptr[i + 2U]));
+      i += 2U;
+    }
+    if (o + 1U >= cap) return false;
+    out[o++] = (char)c;
+  }
+  out[o] = '\0';
+  *out_len = o;
+  return true;
 }
 
 /* --- Answers --- */
@@ -1165,15 +1173,23 @@ static femu_product_verdict_t app_check_summary(femu_server_t *srv, femu_conn_re
                                                  const femu_http1_req_t *req) {
   const femu_appcheck_t *ac = srv->services.appcheck;
   femu_appcheck_summary_t summary = femu_appcheck_summary(ac);
-  char project[FEMU_HTTP1_MAX_HEADER_BYTES + 1U];
-  size_t project_len = 0U;
-  bool filtered = req->query_raw.len > 0U &&
-                  query_param(req->query_raw, "project", project, sizeof(project), &project_len);
-  femu_slice_t selected = femu_slice_from_bytes((const uint8_t *)project, project_len);
+  femu_slice_t selected = {0};
+  bool filtered = query_param_raw(req->query_raw, "project", &selected);
+  femu_arena_t decoded = {0};
+  /* A percent escape consumes at most three input bytes per decoded byte, and UTF-8 replacement never shrinks. */
+  if (filtered && selected.len > 0U && selected.len <= 3U * FEMU_APPCHECK_MAX_PROJECT_ID_BYTES &&
+      (!femu_arena_init(&decoded, 1024U) ||
+       !femu_rtdb_percent_decode(selected.ptr, selected.len, false, &decoded, &selected))) {
+    femu_arena_destroy(&decoded);
+    return answered_error(srv, conn, req, 500U, "INTERNAL");
+  }
   femu_appcheck_app_summary_t *apps = NULL;
   if (summary.app_count > 0U) {
     apps = calloc(summary.app_count, sizeof(*apps));
-    if (apps == NULL) return answered_error(srv, conn, req, 500U, "INTERNAL");
+    if (apps == NULL) {
+      femu_arena_destroy(&decoded);
+      return answered_error(srv, conn, req, 500U, "INTERNAL");
+    }
   }
   size_t count = 0U;
   for (size_t i = 0U; i < summary.app_count; i++) {
@@ -1183,6 +1199,7 @@ static femu_product_verdict_t app_check_summary(femu_server_t *srv, femu_conn_re
       apps[count++] = app;
     }
   }
+  femu_arena_destroy(&decoded);
   if (count > 1U) qsort(apps, count, sizeof(*apps), app_summary_cmp);
   ui_buf_t body = {0};
   buf_puts(&body, "{\"apps\":[");

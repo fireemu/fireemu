@@ -5,3 +5,6 @@ exact	dynamic	cold
 empty	static	cold
 first	static	cold
 oversize	static	cold
+lossy	static	cold
+truncated	dynamic	ready
+replacement	static	ready
