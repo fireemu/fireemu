@@ -139,9 +139,9 @@ run_tlc_expect_violation() {
   invariant=$3
   workers=$4
   rc=0
-  out=$(tlc "$name-$variant" -workers "$workers" -metadir "$TLC_SCRATCH/meta-$name-$variant" \
+  out=$(tlc "$name-$variant" -tool -workers "$workers" -metadir "$TLC_SCRATCH/meta-$name-$variant" \
     -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || rc=$?
-  if [ "$rc" -ne 12 ] || ! printf '%s\n' "$out" | grep -Fq "Error: Invariant $invariant is violated"; then
+  if [ "$rc" -ne 12 ] || ! printf '%s\n' "$out" | python3 scripts/tla-cache-key.py expect-violation "$invariant"; then
     printf '%s\n' "$out"
     echo "$name.$variant: expected $invariant to be violated" >&2
     return 1

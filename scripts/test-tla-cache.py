@@ -19,7 +19,7 @@ import shlex
 import sys
 import zipfile
 if sys.argv[1] == "-XshowSettings:properties":
-    print("    java.home = " + os.environ["HOME"] + "/jdk", file=sys.stderr)
+    print("    java.home = " + str(Path(sys.argv[0]).resolve().parent.parent), file=sys.stderr)
     print("4")
     sys.exit(0)
 options = [arg for arg in sys.argv[1:] if arg.startswith("-Djava.io.tmpdir=")]
@@ -45,13 +45,29 @@ if jar_link := os.environ.get("FEMU_TLA_FIXTURE_JAR_LINK"):
     with zipfile.ZipFile(sys.argv[sys.argv.index("-jar") + 1]) as archive:
         assert "changed-after-capture" not in archive.namelist()
 config = config_path.read_text()
+if regular_aba := os.environ.get("FEMU_TLA_FIXTURE_REGULAR_ABA"):
+    installed = Path(regular_aba)
+    saved = installed.with_suffix(".saved")
+    used = Path(sys.argv[0]).resolve().parents[1] / "lib/modules"
+    installed.rename(saved)
+    try:
+        installed.write_text("temporarily replaced regular file")
+        assert used.read_text() != installed.read_text()
+    finally:
+        saved.replace(installed)
 if runtime_edit := os.environ.get("FEMU_TLA_FIXTURE_RUNTIME_EDIT"):
     Path(runtime_edit).write_text("changed JVM while running")
 if "FAKE_FAIL" in config or (os.environ.get("FEMU_TLA_FIXTURE_REFUSE") and "FAKE_PASS" in config):
     print("Error: unexpected failure")
     sys.exit(1)
 if "FAKE_VIOLATION" in config:
-    print("Error: Invariant Safe is violated.")
+    invariant = "Safe"
+    if "FAKE_PRINT" in config:
+        print("Error: Invariant Safe is violated.")
+        invariant = "Wrong"
+    print("@!@!@STARTMSG 2110:1 @!@!@")
+    print(f"Invariant {invariant} is violated.")
+    print("@!@!@ENDMSG 2110 @!@!@")
     sys.exit(0 if "FAKE_SUCCESS" in config else 12)
 print("Model checking completed. No error has been found.")
 print("4 states generated, 2 distinct states found, 0 states left on queue.")
@@ -171,6 +187,9 @@ def main():
         write(peer, "verification/tla/Top.negative.cfg", "FAKE_VIOLATION FAKE_SUCCESS\n")
         bogus = run(peer, env)
         assert bogus.returncode == 1 and "expected Safe to be violated" in bogus.stdout
+        write(peer, "verification/tla/Top.negative.cfg", "FAKE_VIOLATION FAKE_PRINT\n")
+        wrong = run(peer, env)
+        assert wrong.returncode == 1 and "expected Safe to be violated" in wrong.stdout
         write(peer, "verification/tla/Top.negative.cfg", "FAKE_VIOLATION\n")
         write(peer, "verification/tla/Other.tla", "---- MODULE Other ----\nB == 2\n====\n")
         assert cached(run(peer, env)) == 0
@@ -203,7 +222,7 @@ def main():
         entries_before = set(proof_cache.glob("*.ok"))
         runtime_file = base / "jdk/lib/modules"
         assert cached(run(peer, env | {"FEMU_TLA_FIXTURE_RUNTIME_EDIT": str(runtime_file)})) == 1
-        assert set(proof_cache.glob("*.ok")) == entries_before
+        assert len(set(proof_cache.glob("*.ok")) - entries_before) == 1
         assert cached(run(peer, env)) == 0
         assert cached(run(peer, env)) == 2
 
@@ -221,6 +240,10 @@ def main():
         })) == 1
         assert jar.resolve() == new_jar
         assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+
+        cfg.write_text("FAKE_PASS regular runtime file rebound during proof\n")
+        assert cached(run(peer, env | {"FEMU_TLA_FIXTURE_REGULAR_ABA": str(runtime_file)})) == 1
         assert cached(run(peer, env)) == 2
 
         installed_modules = base / "jdk/lib/modules"

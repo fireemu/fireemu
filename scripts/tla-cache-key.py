@@ -124,22 +124,43 @@ def java_key(scratch):
     if selected is None:
         raise ValueError("missing Java")
     java = Path(selected).resolve()
+    installed = java.parent.parent
+    if java != installed / "bin/java" or not (installed / "lib/modules").is_file():
+        raise ValueError("unknown JVM layout or launcher shim")
+    runtime = scratch / "jdk"
+    runtime.mkdir()
+    for name in ("bin", "lib", "conf"):
+        source = installed / name
+        if source.is_symlink():
+            raise ValueError("unknown JVM link layout")
+        if source.is_dir():
+            destination = runtime / name
+            shutil.copytree(source, destination, symlinks=True)
+            for directory, _, _ in os.walk(destination, followlinks=False):
+                Path(directory).chmod(0o700)
+    release = installed / "release"
+    if release.is_symlink():
+        raise ValueError("unknown JVM link layout")
+    shutil.copyfile(release, runtime / "release")
+    identity = runtime_identity(runtime)
+    for member in identity:
+        if member[-1] != "directory":
+            path = Path(member[0])
+            path.chmod(path.stat().st_mode & ~0o222)
+    identity = runtime_identity(runtime)
     probe = scratch / "TlcProcessors.java"
     probe.write_text(
         "class TlcProcessors { public static void main(String[] args) {"
         "System.out.println(Runtime.getRuntime().availableProcessors()); } }\n"
     )
-    observed = subprocess.run([java, "-XshowSettings:properties", str(probe)],
+    java = runtime / "bin/java"
+    observed = subprocess.run([str(java), "-XshowSettings:properties", str(probe)],
                               capture_output=True, text=True, check=True)
     home = re.search(r"^\s*java\.home = (.+)$", observed.stderr, re.MULTILINE)
     processors = int(observed.stdout)
-    if home is None or processors < 1:
-        raise ValueError("unknown Java runtime")
-    runtime = Path(home[1]).resolve()
-    vm = sorted((runtime / "lib/server").glob("libjvm.*"))
-    if not vm or java != (runtime / "bin/java").resolve():
-        raise ValueError("unknown JVM layout or launcher shim")
-    return java, processors, runtime_identity(runtime)
+    if home is None or Path(home[1]).resolve() != runtime or processors < 1 or identity != runtime_identity(runtime):
+        raise ValueError("private Java runtime did not stay selected")
+    return java, processors, identity
 
 
 def runtime_identity(runtime):
@@ -306,10 +327,14 @@ def prepare(launcher, scratch):
     jars, standard = snapshot_jars(supplied, scratch)
     java, processors, identity = java_key(scratch)
     harness = harness_key()
-    digest = fields(b"femu-shared-tlc-v3", file_hash(launcher), harness.encode(),
+    system = os.uname()
+    digest = fields(b"femu-shared-tlc-v4", file_hash(launcher), harness.encode(),
+                    os.fsencode(system.sysname), os.fsencode(system.release), os.fsencode(system.version),
+                    os.fsencode(system.machine),
                     str(processors).encode(),
                     *(part.encode() for name, digest in sorted(jars.items()) for part in (name, digest or "missing")),
-                    *(part.encode() for entry in identity for part in (entry[0], entry[-1]))).hexdigest()
+                    *(part.encode() for entry in identity
+                      for part in (str(Path(entry[0]).relative_to(java.parent.parent)), entry[-1]))).hexdigest()
     models = Path("verification/tla")
     snapshot = scratch / "inputs" / models
     snapshot.mkdir(parents=True)
@@ -325,7 +350,25 @@ def prepare(launcher, scratch):
     return 0
 
 
+def expected_violation(expected):
+    output = sys.stdin.read()
+    diagnostic = re.compile(
+        r"^@!@!@STARTMSG (2107|2110):1 @!@!@\n(.*?)^@!@!@ENDMSG \1 @!@!@$",
+        re.MULTILINE | re.DOTALL,
+    )
+    frames = diagnostic.findall(output)
+    if len(frames) != 1:
+        return 1
+    code, message = frames[0]
+    first = message.partition("\n")[0]
+    if code == "2110":
+        return 0 if first == f"Invariant {expected} is violated." else 1
+    return 0 if first == f"Invariant {expected} is violated by the initial state:" else 1
+
+
 def main(args):
+    if args[0] == "expect-violation":
+        return expected_violation(args[1])
     if args[0] == "prepare":
         return prepare(Path(args[1]), Path(args[2]))
     if args[0] == "lookup":
