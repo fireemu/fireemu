@@ -2272,8 +2272,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}");
     CHECK(sf4_fields_case(&c, "map-held key of 1495 bytes", f, 200U, NULL));
 
-    /* A path the document implies: `o...o.p...p` of 1,500 bytes is written, 1,501 is refused under the strict
-     * profile only, with "Property " and the first 391 bytes of the path. */
+    /* A path the document implies: `o...o.p...p` of 1,500 bytes is written, 1,501 is refused by both profiles with "Property " and the first 391 bytes of the path. */
     n = sf4_appendf(f, CAP, 0U, "{\"");
     n = sf4_fill(f, CAP, n, 'o', 700U);
     n = sf4_appendf(f, CAP, n, "\":{\"mapValue\":{\"fields\":{\"");
@@ -2288,7 +2287,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     size_t w = sf4_appendf(want, 4096U, 0U, "\"Property ");
     w = sf4_fill(want, 4096U, w, 'o', 391U);
     (void)sf4_appendf(want, 4096U, w, "\"");
-    CHECK(sf4_fields_case(&c, "implied path of 1501 bytes", f, strict ? 400U : 200U, SF4_WORDED(want)));
+    CHECK(sf4_fields_case(&c, "implied path of 1501 bytes", f, 400U, want));
     /* Of two properties with such a path the first in name order is the one named. */
     n = sf4_appendf(f, CAP, 0U, "{");
     for (int which = 0; which < 2; which++) {
@@ -2302,7 +2301,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     w = sf4_appendf(want, 4096U, 0U, "\"Property ");
     w = sf4_fill(want, 4096U, w, 'k', 391U);
     (void)sf4_appendf(want, 4096U, w, "\"");
-    CHECK(sf4_fields_case(&c, "two implied paths", f, strict ? 400U : 200U, SF4_WORDED(want)));
+    CHECK(sf4_fields_case(&c, "two implied paths", f, 400U, want));
     /* The path runs through an array, and its segments are written as a field path writes them. */
     n = sf4_appendf(f, CAP, 0U, "{\"a b\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"k\":{\"mapValue\":{\"fields\":{\"");
     n = sf4_fill(f, CAP, n, 'q', 1494U);
