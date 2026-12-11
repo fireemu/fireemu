@@ -81,8 +81,8 @@ function main([directory, code]) {
   writeFileSync(files("result.json"), JSON.stringify({ ...result, stockExit: Number(code), allowance }, null, 2) + "\n");
   console.log(`storage-probe ok: ${result.checked} checks, ${result.recordedMatches} unchanged expectations, ${result.reviewed} reviewed Rust matches against differing official recordings`);
   for (const row of differences.values()) {
-    const rustMeta = row.rust.headers["x-goog-metageneration"];
-    const officialMeta = row.official.headers["x-goog-metageneration"];
+    const rustMeta = row.rust.headers["x-goog-metadatageneration"];
+    const officialMeta = row.official.headers["x-goog-metadatageneration"];
     const metadata = rustMeta === officialMeta ? "" : `, metageneration Rust ${rustMeta}, official ${officialMeta}`;
     console.log(`  ${keyOf(row)}: Rust ${row.rust.status}, official recording ${row.official.status}${metadata}`);
   }

@@ -55,7 +55,9 @@ const remaining = {
   },
   "different subsequent metageneration": (e) => {
     const { program, step } = allowance.differences.find((row) => row.step === "signed-url-style-query");
-    e.observed.programs[program].steps[step].headers["x-goog-metageneration"] = "1";
+    const headers = e.observed.programs[program].steps[step].headers;
+    assert.equal(headers["x-goog-metadatageneration"], "2");
+    headers["x-goog-metadatageneration"] = "1";
   },
   "different Rust body": (e) => { e.observed.programs[allowance.differences[0].program].steps[allowance.differences[0].step].body.name = "other"; },
   "unreported documented drift": (e) => { e.observed.programs.other.steps["step-109"].value = -1; },
