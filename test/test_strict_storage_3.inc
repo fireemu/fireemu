@@ -1290,6 +1290,28 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
   s3_remove(&s, "pg%2Fc");
   CHECK(s3_list(&s, "matchGlob=pg%2F*&maxResults=2", token) == 200U && s3_names_are(&s, "items", "pg/d,pg/e"));
   s2_close(&s);
+
+  /* The emulator accepts a current object or folded prefix as the next entry and restarts once it disappears. */
+  s3_open_profile(&s, false);
+  s3_put_names(&s, k_s3_paging, 5U);
+  CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/c,pg/d"));
+  s3_remove(&s, "pg%2Fc");
+  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
+  CHECK(s3_str_is(&s, "nextPageToken", "pg/d"));
+  CHECK(s3_list(&s, q, "zz") == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
+
+  const char *folded = "prefix=tl%2F&delimiter=%2F&maxResults=1";
+  s3_put_names(&s, k_s3_trailing, 4U);
+  CHECK(s3_list(&s, folded, "") == 200U && s3_names_are(&s, "prefixes", "tl/d1/"));
+  snprintf(token, sizeof(token), "%s", s3_token(&s));
+  CHECK(s3_list(&s, folded, token) == 200U && s3_names_are(&s, "prefixes", "tl/d2/"));
+  s3_remove(&s, "tl%2Fd2%2Fa.txt");
+  CHECK(s3_list(&s, folded, token) == 200U && s3_names_are(&s, "prefixes", "tl/d1/"));
+  CHECK(s3_str_is(&s, "nextPageToken", "tl/f.txt"));
+  CHECK(s3_list(&s, "prefix=missing%2F&maxResults=1", token) == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+  s2_close(&s);
 }
 
 /* Ports `strict_match_glob_longer_than_1024_bytes_is_refused` (storage_obs_v41.rs:468),

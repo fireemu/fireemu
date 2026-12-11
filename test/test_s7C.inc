@@ -229,8 +229,7 @@ static FEMU_TEST_NOINLINE void test_s7c_bucket_delete(void) {
 
 /* --- Paging under the emulator profile (storage_obs_v41.rs) --- */
 
-/* Ports the first two pages of `the_emulator_profile_still_restarts_after_a_token_whose_entry_was_deleted`
- * (storage_obs_v41.rs:434); the restart after the deletion is in `test_s7c_gap_emulator_restart_after_deletion`. */
+/* Ports `the_emulator_profile_still_restarts_after_a_token_whose_entry_was_deleted` (storage_obs_v41.rs:434). */
 static FEMU_TEST_NOINLINE void test_s7c_emulator_paging(void) {
   s2_env_t s;
   char token[256];
@@ -240,27 +239,11 @@ static FEMU_TEST_NOINLINE void test_s7c_emulator_paging(void) {
   CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
   snprintf(token, sizeof(token), "%s", s3_token(&s));
   CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/c,pg/d"));
-  s2_close(&s);
-}
-
-/* GAP (not registered): `GET /storage/v1/b/demo-app.appspot.com/o?prefix=pg%2F&maxResults=2&pageToken=<token>` under
- * the emulator profile, with five objects `pg/a`..`pg/e`, after the token of the second page (naming `pg/e`) was
- * taken and `pg/e` was deleted. Reference: the official emulator starts over, items `pg/a`, `pg/b`
- * (storage_obs_v41.rs:441-446). This build: continues after the token's entry, an empty page
- * `{"kind":"storage#objects"}` (the resume of `se_gcs_list`, femu_storage.c, which does not branch on the profile
- * for a vanished entry). */
-static __attribute__((unused)) FEMU_TEST_NOINLINE void test_s7c_gap_emulator_restart_after_deletion(void) {
-  s2_env_t s;
-  char token[256];
-  s3_open_profile(&s, false);
-  s3_put_names(&s, k_s3_paging, 5U);
-  const char *q = "prefix=pg%2F&maxResults=2";
-  CHECK(s3_list(&s, q, "") == 200U);
-  snprintf(token, sizeof(token), "%s", s3_token(&s));
-  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/c,pg/d"));
+  CHECK(s3_str_is(&s, "nextPageToken", "pg/e"));
   snprintf(token, sizeof(token), "%s", s3_token(&s));
   s3_remove(&s, "pg%2Fe");
   CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
+  CHECK(s3_str_is(&s, "nextPageToken", "pg/c"));
   s2_close(&s);
 }
 

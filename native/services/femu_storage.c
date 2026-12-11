@@ -5808,11 +5808,13 @@ static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
   (void)se_q(c, "delimiter", &delimiter);
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, false, &l)) return se_oom(c);
+  uint64_t max = se_page_size(c);
   size_t from = 0U;
   if (se_q(c, "pageToken", &token) && token.len > 0U) {
     while (from < l.count && femu_slice_cmp(l.entries[from], token) < 0) from++;
+    /* A positive emulator page accepts only tokens naming an entry of the current listing. */
+    if (max != 0U && (from == l.count || !femu_slice_eq(l.entries[from], token))) from = 0U;
   }
-  uint64_t max = se_page_size(c);
   size_t to = (uint64_t)(l.count - from) > max ? from + (size_t)max : l.count;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512U);
