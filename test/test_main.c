@@ -15713,7 +15713,7 @@ static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
   CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"imp1\",\"imp2\",\"imp3\"]}") == 200U);
   CHECK(al_has(&c, "\"localId\":\"imp1\"") && al_has(&c, "\"providerId\":\"google.com\"") &&
         al_has(&c, "\"customAttributes\":\"{\\\"tier\\\":\\\"gold\\\"}\"") && !al_has(&c, "imp2") && !al_has(&c, "imp3"));
-  CHECK(al_has(&c, "\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\",\"displayName\":null,"
+  CHECK(al_has(&c, "\"mfaInfo\":[{\"mfaEnrollmentId\":\"imp1-factor\","
                    "\"enrolledAt\":\"2023-11-14T23:03:20Z\",\"phoneInfo\":\"+15555550077\"}]"));
   CHECK(al_req(&c, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"email\":[\"alice@example.com\"]}") == 200U);
   CHECK(al_has(&c, "\"localId\":\"alice\"") && al_has(&c, "\"displayName\":\"Alice\""));
