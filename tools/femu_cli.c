@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1306,6 +1309,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.project_id = "demo-fireemu";
   const char *only_arg = NULL;
   const char *import_dir = NULL, *export_dir = NULL;
+  bool export_to_import = false;
   char auto_fn_dir[512] = {0};
   up_owned_t owned;
   memset(&owned, 0, sizeof(owned));
@@ -1393,8 +1397,9 @@ static int cmd_up(int argc, char **argv) {
       cfg.functions_runner_script = argv[++i];
     } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
       import_dir = argv[++i];
-    } else if (strcmp(argv[i], "--export-on-exit") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
-      export_dir = argv[++i];
+    } else if (strcmp(argv[i], "--export-on-exit") == 0) {
+      export_to_import = i + 1 >= argc || argv[i + 1][0] == '-';
+      export_dir = export_to_import ? NULL : argv[++i];
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
@@ -1451,12 +1456,20 @@ static int cmd_up(int argc, char **argv) {
     return 2;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
+  if (export_to_import) {
+    if (import_dir == NULL) {
+      fprintf(stderr, "femu_cli up: --export-on-exit requires --import or a destination\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 2;
+    }
+    export_dir = import_dir;
+  }
   if (import_dir != NULL || export_dir != NULL) {
     bool auth_only = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
     for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only = auth_only && !selection.named[i];
-    struct stat destination;
-    if (!auth_only || (export_dir != NULL && (lstat(export_dir, &destination) == 0 || errno != ENOENT))) {
-      fprintf(stderr, "femu_cli up: file artifacts require --only auth and a new export destination\n");
+    if (!auth_only) {
+      fprintf(stderr, "femu_cli up: file artifacts require --only auth\n");
       free(appcheck_config);
       up_owned_free(&owned);
       return 2;
@@ -1580,23 +1593,38 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  artifact_destination_t destination = {.parent = -1};
+  if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir, cfg.project_id)) {
+    fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
+    if (destination.parent >= 0) (void)close(destination.parent);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
+  }
   char *import_accounts = NULL;
   femu_slice_t import_document = {0};
-  if (import_dir != NULL) {
-    import_accounts = artifact_load_auth(import_dir, cfg.project_id, kind == FEMU_PROFILE_STRICT,
-                                         &import_document);
-    if (import_accounts == NULL) {
-      fprintf(stderr, "femu_cli up: cannot read the supported Auth-only artifact or its default configuration\n");
-      free(appcheck_config);
-      up_owned_free(&owned);
-      return 2;
-    }
+  artifact_auth_config_t artifact_config = {0};
+  if (import_dir != NULL && !artifact_load_auth(import_dir, cfg.project_id, &destination,
+                                                &import_document, &import_accounts, &artifact_config)) {
+    fprintf(stderr, "femu_cli up: cannot read supported Auth accounts or settings in '%s'\n", import_dir);
+    if (destination.parent >= 0) (void)close(destination.parent);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
+  }
+
+  femu_profile_t restored_profile;
+  if (artifact_config.has_privacy && !cfg.profile->auth_improved_email_privacy_explicit) {
+    restored_profile = *cfg.profile;
+    restored_profile.auth_improved_email_privacy = artifact_config.improved_privacy;
+    cfg.profile = &restored_profile;
   }
 
   femu_server_t srv;
   bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document);
   free(import_accounts);
   if (!started) {
+    if (destination.parent >= 0) (void)close(destination.parent);
     fprintf(stderr, "femu_cli up: failed to initialize server\n");
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1606,6 +1634,7 @@ static int cmd_up(int argc, char **argv) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
   if (!up_declare_firebase_json(&srv, &owned)) {
+    if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1617,8 +1646,9 @@ static int cmd_up(int argc, char **argv) {
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    if (!artifact_export_auth(&srv, export_dir)) rc = 1;
+    if (!artifact_export_auth(&srv, &destination, export_dir, artifact_config.has_settings)) rc = 1;
   }
+  if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);
   free(appcheck_config);
   up_owned_free(&owned);
