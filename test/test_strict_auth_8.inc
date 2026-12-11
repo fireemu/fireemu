@@ -1452,6 +1452,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
                   "{\"signIn\":{\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}}}") == 200U);
   CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"email\":\"mfa@example.test\",\"email_verified\":true")), "", "")));
   const char *id = sa2_member(&x.e, "idToken");
+  const char *uid = sa2_member(&x.e, "localId");
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":\"+16505550100\"}}", id))));
   const char *session = sa5_field(&x.e, "sessionInfo");
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollFinalize, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", id, session))));
@@ -1460,12 +1461,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(factor_at != NULL);
   const char *factor = sa5_fmt(&x.e, "%.36s", factor_at + strlen("\"second_factor_identifier\":\""));
   const char *phone_factor = factor;
+  CHECK(sa5_ok(&x.e, sac_owner_post(&x.e, kSa5Update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"password\":\"password123\"}", uid))));
   CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"engineering\"")), "", "")) == 200U);
   const char *pending = sa2_member(&x.e, "mfaPendingCredential");
   CHECK(pending[0] != '\0');
   CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"second\"")), "", "")) == 200U);
   const char *pending2 = sa2_member(&x.e, "mfaPendingCredential");
   CHECK(pending2[0] != '\0' && strcmp(pending, pending2) != 0);
+  CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"department\":\"third\"")), "", "")) == 200U);
+  const char *pending3 = sa2_member(&x.e, "mfaPendingCredential");
+  CHECK(pending3[0] != '\0' && strcmp(pending2, pending3) != 0);
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending, factor))));
   session = sa5_field(&x.e, "sessionInfo");
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -1488,6 +1493,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_engineering))));
   const char *refreshed_engineering = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
   CHECK(strstr(refreshed_engineering, "\"sign_in_attributes\":{\"department\":\"engineering\"}") != NULL);
+  CHECK(strstr(refreshed_engineering, "\"sign_in_provider\":\"oidc.strict\"") != NULL);
   CHECK(strstr(refreshed_engineering, "\"sign_in_second_factor\":\"phone\"") != NULL);
   CHECK(strstr(refreshed_engineering, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending2, factor))));
@@ -1499,9 +1505,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_second))));
   const char *refreshed_second = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
   CHECK(strstr(refreshed_second, "\"sign_in_attributes\":{\"department\":\"second\"}") != NULL);
+  CHECK(strstr(refreshed_second, "\"sign_in_provider\":\"oidc.strict\"") != NULL);
   CHECK(strstr(refreshed_second, "\"sign_in_second_factor\":\"phone\"") != NULL);
   CHECK(strstr(refreshed_second, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
-  id = sa2_member(&x.e, "id_token");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending3, factor))));
+  session = sa5_field(&x.e, "sessionInfo");
+  CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", pending3, session))));
+  claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "idToken")).claims;
+  CHECK(strstr(claims, "\"sign_in_attributes\":{\"department\":\"third\"}") != NULL);
+  CHECK(strstr(claims, "\"sign_in_provider\":\"oidc.strict\"") != NULL);
+  id = sa2_member(&x.e, "idToken");
   CHECK(sac_owner(&x.e, "PATCH", kSacConfig, "updateMask=mfa", "{\"mfa\":{\"state\":\"ENABLED\",\"providerConfigs\":[{\"state\":\"ENABLED\",\"totpProviderConfig\":{\"adjacentIntervals\":1}}]}}") == 200U);
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaEnrollStart, sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"totpEnrollmentInfo\":{}}", id))));
   const char *secret = sa5_field(&x.e, "sharedSecretKey");
@@ -1522,6 +1535,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, rt_research))));
   const char *refreshed_research = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
   CHECK(strstr(refreshed_research, "\"sign_in_attributes\":{\"department\":\"research\"}") != NULL);
+  CHECK(strstr(refreshed_research, "\"sign_in_provider\":\"oidc.strict\"") != NULL);
   CHECK(strstr(refreshed_research, "\"sign_in_second_factor\":\"totp\"") != NULL);
   CHECK(strstr(refreshed_research, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
   /* The account's pending wrapper must not consume the verified assertion's depth budget. */
