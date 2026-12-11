@@ -444,6 +444,8 @@ typedef struct {
   uint32_t loop_warnings_emitted;
 } femu_fn_outbox_t;
 
+uint32_t femu_fn_task_emulator_deadline_ms(femu_slice_t text);
+
 void femu_fn_outbox_init(femu_fn_outbox_t *ob);
 void femu_fn_outbox_destroy(femu_fn_outbox_t *ob);
 

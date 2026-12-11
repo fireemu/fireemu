@@ -1900,16 +1900,22 @@ function invokeTask(spec, msg, server) {
   headers["content-length"] = String(body.length);
   return new Promise((resolveDelivery, rejectDelivery) => {
     const target = "/" + [project, spec.region, spec.name].map(encodeURIComponent).join("/");
+    const fail = (error) => {
+      nativeClearTimeout(timer);
+      rejectDelivery(error);
+    };
     const req = localHttpRequest({ host: "127.0.0.1", port: server.address().port, method: "POST",
       path: target, headers, agent: false }, (response) => {
       response.resume();
-      response.once("error", rejectDelivery);
+      response.once("error", fail);
       response.once("end", () => {
+        nativeClearTimeout(timer);
         if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery();
         else rejectDelivery(new Error(`task dispatch returned HTTP ${response.statusCode}`));
       });
     });
-    req.once("error", rejectDelivery);
+    const timer = nativeSetTimeout(() => req.destroy(new Error("task dispatch deadline exceeded")), msg.dispatchDeadlineMs);
+    req.once("error", fail);
     req.end(body);
   });
 }

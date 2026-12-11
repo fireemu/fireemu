@@ -2218,6 +2218,22 @@ static uint32_t fn_task_count(double value) {
   return (uint32_t)fmin(fmax(value, 0.0), (double)UINT32_MAX);
 }
 
+uint32_t femu_fn_task_emulator_deadline_ms(femu_slice_t text) {
+  size_t length = text.len;
+  while (length > 0U && text.ptr[length - 1U] == 's') length--;
+  size_t start = length > 0U && text.ptr[0] == '+' ? 1U : 0U;
+  if (start == length) return 60000U;
+  uint64_t seconds = 0U;
+  for (size_t i = start; i < length; i++) {
+    uint8_t byte = text.ptr[i];
+    if (byte < '0' || byte > '9') return 60000U;
+    uint64_t digit = (uint64_t)(byte - '0');
+    if (seconds > (UINT64_MAX - digit) / 10U) return 60000U;
+    seconds = seconds * 10U + digit;
+  }
+  return seconds <= INT32_MAX / 1000U ? (uint32_t)(seconds * 1000U) : (uint32_t)INT32_MAX;
+}
+
 static uint64_t fn_task_duration_ms(double seconds) {
   double rounded = round(fmax(seconds, 0.0) * 1000.0);
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;

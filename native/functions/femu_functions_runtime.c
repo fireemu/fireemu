@@ -134,6 +134,7 @@ struct femu_fn_runtime {
   uint64_t inflight_bg_seq_id;
   char inflight_bg_inv_id[64];
   uint64_t inflight_bg_deadline_mono_ms;
+  bool inflight_bg_task;
 
   /* Pending `clock:runDue` IPC reply */
   bool waiting_clock_ran;
@@ -3454,7 +3455,13 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 2. Check active background invocation deadline */
   if (rt->has_inflight_bg && now_m_ms >= rt->inflight_bg_deadline_mono_ms) {
-    rt_recover_after_worker_death(rt, "background function execution timed out");
+    if (rt->inflight_bg_task) {
+      rt->has_inflight_bg = false;
+      (void)femu_fn_outbox_complete(&rt->outbox, rt->inflight_bg_seq_id, false,
+                                    "task dispatch deadline exceeded", now_v_ms);
+    } else {
+      rt_recover_after_worker_death(rt, "background function execution timed out");
+    }
   }
 
   /* 3. Check active HTTP/Callable proxy deadlines */
@@ -3483,7 +3490,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       fn_db_put_json_str(&inv, rec->entry_point, strlen(rec->entry_point));
       fn_db_puts(&inv, ",\"trigger\":");
       fn_db_put_json_str(&inv, rec->trigger_type, strlen(rec->trigger_type));
+      bool task = strcmp(rec->trigger_type, "tasks") == 0;
       fn_db_printf(&inv, ",\"attempt\":%u", rec->attempt);
+      if (task) fn_db_printf(&inv, ",\"dispatchDeadlineMs\":%u", rec->timeout_ms);
       fn_db_puts(&inv, ",\"event\":");
       fn_db_append(&inv, rec->event_json, rec->event_json_len);
       if (rec->params_json && rec->params_json_len > 0U) {
@@ -3496,7 +3505,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rt->has_inflight_bg = true;
         rt->inflight_bg_seq_id = rec->seq_id;
         snprintf(rt->inflight_bg_inv_id, sizeof(rt->inflight_bg_inv_id), "%s", rec->invocation_id);
-        rt->inflight_bg_deadline_mono_ms = now_m_ms + (uint64_t)rec->timeout_ms;
+        rt->inflight_bg_task = task;
+        /* Give the runner time to report its per-request timer before releasing the slot locally. */
+        rt->inflight_bg_deadline_mono_ms = now_m_ms + (uint64_t)rec->timeout_ms + (task ? 1000U : 0U);
       } else {
         (void)femu_fn_outbox_complete(&rt->outbox, rec->seq_id, false, "IPC write failed", now_v_ms);
       }
@@ -3834,6 +3845,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   fn_db_puts(answer, "}}");
 
   femu_fn_def_t delivery = *queue;
+  const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
+  delivery.timeout_ms = femu_fn_task_emulator_deadline_ms(
+      deadline != NULL && deadline->kind == FEMU_JSON_STRING ? deadline->u.str_val : (femu_slice_t){0});
   delivery.retry_policy = (femu_fn_retry_policy_t){
       .max_attempts = queue->task_queue.max_attempts == 0U ? 1U : queue->task_queue.max_attempts,
       .min_backoff_ms = queue->task_queue.min_backoff_ms,
