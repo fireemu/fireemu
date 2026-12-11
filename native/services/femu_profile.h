@@ -124,6 +124,7 @@ typedef struct {
   bool production_exact;
 
   /* `set_profile` (`config.rs` `CompatibilityProfile` methods). */
+  bool firestore_enterprise;                /* Configured gateway edition, independent of Admin catalog rows. */
   bool enforce_limits;                       /* Firestore: a Standard limit refuses rather than reports */
   femu_missing_indexes_t missing_indexes;    /* Firestore: a missing composite index */
   femu_undeclared_buckets_t undeclared_buckets; /* Storage */

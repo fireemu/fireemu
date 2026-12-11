@@ -277,6 +277,13 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (fs == NULL) return true;
   if (fs->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore must be an object, found %s", kind_phrase(fs));
   if (!check_known(c, "firestore", fs, k_firestore_keys, COUNT_OF(k_firestore_keys))) return false;
+  const femu_json_val_t *edition = member(fs, "edition");
+  if (edition != NULL && edition->kind == FEMU_JSON_STRING) {
+    bool standard = femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("standard"));
+    bool enterprise = femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("enterprise"));
+    if (!standard && !enterprise) return cfg_fail(c, "firestore.edition must be \"standard\" or \"enterprise\"");
+    c->cfg->profile.firestore_enterprise = enterprise;
+  }
   const femu_json_val_t *rules = member(fs, "rules");
   if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
@@ -311,6 +318,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {

@@ -2247,14 +2247,17 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
     }
     memcpy(msg_copy, msg, msg_len);
   }
+  femu_http_header_t headers[2];
+  size_t header_count = femu_services_grpc_error_headers(msg, headers);
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
-  bool sent = femu_grpc_encode_unary_response(&srv->scratch_arena,
-                                              st->sid,
-                                              grpc_status,
-                                              femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len),
-                                              NULL,
-                                              &frames) &&
+  bool sent = femu_grpc_encode_unary_refusal(&srv->scratch_arena,
+                                             st->sid,
+                                             grpc_status,
+                                             femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len),
+                                             headers,
+                                             header_count,
+                                             &frames) &&
               conn_queue_write(srv, c, frames.ptr, frames.len);
   free(msg_copy);
   if (!sent) {

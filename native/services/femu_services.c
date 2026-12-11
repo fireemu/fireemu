@@ -16103,6 +16103,30 @@ static void grpc_batch_write(femu_services_t *svc,
   grpc_reply(&results, arena, out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len);
 }
 
+static const char kPipelineStandardEmulator[] = "pipelines require firestore.edition = enterprise (Enterprise Native)";
+static const char kPipelineStandardStrict[] =
+    "Pipeline Operations are only available for Firestore databases in Enterprise edition.\n\n"
+    "Please switch to an Enterprise edition database to take advantage of such functionality.";
+
+size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t headers[2]) {
+  if (message != kPipelineStandardEmulator && message != kPipelineStandardStrict) return 0U;
+  headers[0] = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr("FS_PIPE_EDITION")};
+  if (message == kPipelineStandardEmulator) return 1U;
+  /* Unpadded Base64 of the production google.rpc.Status with a PIPELINE_REQUIRES_ENTERPRISE_EDITION ErrorInfo
+   * and the Firestore database editions Help link. The public differential fixture compares its decoded bytes. */
+  headers[1] = (femu_http_header_t){
+      femu_slice_from_cstr("grpc-status-details-bin"),
+      femu_slice_from_cstr(
+          "CAkSrwFQaXBlbGluZSBPcGVyYXRpb25zIGFyZSBvbmx5IGF2YWlsYWJsZSBmb3IgRmlyZXN0b3JlIGRhdGFiYXNl"
+          "cyBpbiBFbnRlcnByaXNlIGVkaXRpb24uCgpQbGVhc2Ugc3dpdGNoIHRvIGFuIEVudGVycHJpc2UgZWRpdGlvbiBk"
+          "YXRhYmFzZSB0byB0YWtlIGFkdmFudGFnZSBvZiBzdWNoIGZ1bmN0aW9uYWxpdHkuGmwKKHR5cGUuZ29vZ2xlYXBp"
+          "cy5jb20vZ29vZ2xlLnJwYy5FcnJvckluZm8SQAokUElQRUxJTkVfUkVRVUlSRVNfRU5URVJQUklTRV9FRElUSU9O"
+          "EhhmaXJlc3RvcmUuZ29vZ2xlYXBpcy5jb20aiQEKI3R5cGUuZ29vZ2xlYXBpcy5jb20vZ29vZ2xlLnJwYy5IZWxw"
+          "EmIKYAosTGVhcm4gbW9yZSBhYm91dCBGaXJlc3RvcmUgZGF0YWJhc2UgZWRpdGlvbnMSMGh0dHBzOi8vY2xvdWQu"
+          "Z29vZ2xlLmNvbS9maXJlc3RvcmUvZG9jcy9lZGl0aW9ucw")};
+  return 2U;
+}
+
 bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
                                         femu_slice_t grpc_path,
                                         femu_slice_t auth_header,
@@ -16151,6 +16175,18 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;
       }
+    }
+  }
+
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
+    if (fs_owner_only_refuses(svc, admin_bypass)) {
+      *out_grpc_status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_msg);
+      return true;
+    }
+    if (!svc->profile.firestore_enterprise) {
+      *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
+      *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kPipelineStandardStrict : kPipelineStandardEmulator;
+      return true;
     }
   }
 
