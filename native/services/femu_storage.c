@@ -4183,7 +4183,6 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
 
 /* Writes `m` and stages its event, whose payload shows `event_view` when one is given. On failure
  * the 500 is written. */
-static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live);
 static bool se_versioned(se_ctx_t *c, femu_slice_t bucket);
 
 /* What a receiving session holds before a chunk is appended (`upload_checkpoint`). */
@@ -4227,6 +4226,29 @@ static bool se_stored_bytes_admit(se_ctx_t *c, femu_slice_t key, uint64_t size, 
   return false;
 }
 
+static bool se_prepare_archive(se_ctx_t *c, const se_obj_meta_t *live, se_obj_meta_t *archived,
+                               femu_slice_t *version_key, femu_slice_t *version_record) {
+  *archived = *live;
+  archived->time_deleted = se_now_rfc3339(c);
+  return archived->time_deleted.ptr != NULL &&
+         femu_st_version_key(archived->bucket, archived->name, archived->generation, c->arena, version_key) &&
+         se_serialize_stored(archived, c->arena, version_record);
+}
+
+/* The live and noncurrent records share one root. Either both writes become visible or the fork is dropped. */
+static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_slice_t value,
+                               femu_slice_t version_key, femu_slice_t version_record) {
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(store, &staged);
+  if (femu_btree_upsert(&staged, key, value, NULL) != FEMU_STORE_OK ||
+      femu_btree_upsert(&staged, version_key, version_record, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&staged);
+    return false;
+  }
+  femu_btree_adopt_fork(store, &staged);
+  return true;
+}
+
 static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
   femu_services_t *svc = c->svc;
   femu_slice_t key, stored, event_stored;
@@ -4261,19 +4283,28 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
     (void)se_oom(c);
     return false;
   }
-  if ((replacing && !versioned && !se_stage_event(c, SE_EV_DELETE, &replaced, ref)) ||
-      !se_stage_event(c, kind, m, event_stored)) {
+  se_obj_meta_t archived;
+  femu_slice_t version_key, version_record;
+  if (archive && !se_prepare_archive(c, &replaced, &archived, &version_key, &version_record)) {
     (void)se_oom(c);
     return false;
   }
-  if (femu_btree_upsert(&svc->storage_store, key, stored, NULL) != FEMU_STORE_OK) {
+  if ((replacing && !versioned && !se_stage_event(c, SE_EV_DELETE, &replaced, ref)) ||
+      !se_stage_event(c, kind, m, event_stored) ||
+      (archive && !se_stage_event(c, SE_EV_ARCHIVE, &archived, version_record))) {
+    (void)se_oom(c);
+    return false;
+  }
+  bool written = archive ? se_put_with_archive(&svc->storage_store, key, stored, version_key, version_record)
+                         : femu_btree_upsert(&svc->storage_store, key, stored, NULL) == FEMU_STORE_OK;
+  if (!written) {
     if (kind != SE_EV_NONE && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     (void)se_oom(c);
     return false;
   }
   if (kind == SE_EV_FINALIZE) svc->next_storage_gen = m->generation + 1ULL;
   if (kind != SE_EV_NONE && svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
-  return !archive || se_archive(c, &replaced, false);
+  return true;
 }
 
 static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m) {
@@ -4315,21 +4346,19 @@ static bool se_versioned(se_ctx_t *c, femu_slice_t bucket) {
   return se_bucket_conf(c, bucket, &conf) && conf.versioning > 0;
 }
 
-/* Keeps `live` as a noncurrent generation archived now and announces it (`StorageEvent::Archived`); `remove_live`
- * also removes the live object (a plain delete in a versioned bucket). On failure the 500 is written. */
-static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live) {
+/* A plain delete in a versioned bucket archives the live object. */
+static bool se_archive_deleted(se_ctx_t *c, const se_obj_meta_t *live) {
   femu_services_t *svc = c->svc;
-  se_obj_meta_t kept = *live;
-  kept.time_deleted = se_now_rfc3339(c);
+  se_obj_meta_t kept;
   femu_slice_t vkey, lkey, stored;
-  if (kept.time_deleted.ptr == NULL || !femu_st_version_key(kept.bucket, kept.name, kept.generation, c->arena, &vkey) ||
-      !build_storage_key(kept.bucket, kept.name, c->arena, &lkey) || !se_serialize_stored(&kept, c->arena, &stored) ||
+  if (!se_prepare_archive(c, live, &kept, &vkey, &stored) ||
+      !build_storage_key(kept.bucket, kept.name, c->arena, &lkey) ||
       !se_stage_event(c, SE_EV_ARCHIVE, &kept, stored)) {
     (void)se_oom(c);
     return false;
   }
   if (femu_btree_upsert(&svc->storage_store, vkey, stored, NULL) != FEMU_STORE_OK ||
-      (remove_live && femu_btree_remove(&svc->storage_store, lkey, NULL) != FEMU_STORE_OK)) {
+      femu_btree_remove(&svc->storage_store, lkey, NULL) != FEMU_STORE_OK) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     (void)se_oom(c);
     return false;
@@ -4341,7 +4370,7 @@ static bool se_archive(se_ctx_t *c, const se_obj_meta_t *live, bool remove_live)
 /* A delete of the live object without a generation: archived in a versioned bucket (no Deleted event), removed
  * otherwise. */
 static bool se_remove_live(se_ctx_t *c, const se_obj_meta_t *m, bool supports_versioning) {
-  if (supports_versioning && se_versioned(c, m->bucket)) return se_archive(c, m, true);
+  if (supports_versioning && se_versioned(c, m->bucket)) return se_archive_deleted(c, m);
   return se_remove(c, m);
 }
 
@@ -6435,10 +6464,11 @@ static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
   if ((uint64_t)bytes.len > FEMU_MAX_STORAGE_OBJ_BYTES) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
-  if (!se_finish_new(c, m, bytes)) return se_oom(c);
+  femu_slice_t reply;
+  if (!se_finish_new(c, m, bytes) || !se_gcs_json(m, c->host, c->arena, &reply)) return se_oom(c);
   c->gcs_upload_event = true;
   if (!se_put(c, m, SE_EV_FINALIZE, NULL)) return true;
-  return se_reply_gcs_object(c, m);
+  return se_reply_json(c, 200U, reply);
 }
 
 static bool se_gcs_parse_error(se_ctx_t *c) {

@@ -291,8 +291,15 @@ static uint64_t s3_generation_in(femu_slice_t json) {
   return 0ULL;
 }
 
-static bool g_s3_reject_finalize;
+static uint8_t g_s3_reject_event = UINT8_MAX;
+static femu_arena_t *g_s3_bound_after_finalize;
 static size_t g_s3_abort_count;
+static size_t g_s3_commit_count;
+
+static void s3_commit_events(void *ctx) {
+  (void)ctx;
+  g_s3_commit_count++;
+}
 
 static void s3_abort_events(void *ctx) {
   (void)ctx;
@@ -309,7 +316,10 @@ static bool s3_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice
   (void)deleted;
   (void)admitted;
   (void)gcs_upload;
-  if (g_s3_reject_finalize && kind == 0U) return false;
+  if (kind == g_s3_reject_event) return false;
+  if (kind == 0U && g_s3_bound_after_finalize != NULL) {
+    g_s3_bound_after_finalize->max_total_bytes = g_s3_bound_after_finalize->total_used;
+  }
   if (g_s3_event_count < 64U) {
     g_s3_events[g_s3_event_count++] = (s3_event_t){
         kind, s3_generation_in(json), has_deleted,
@@ -1910,15 +1920,28 @@ static void s3_upload_event_row(bool strict, const char *upload, const char *lif
     CHECK(g_s3_event_count == 1U && g_s3_events[0].empty_disposition);
     (void)s3_drain();
   }
-  if (replace && !versioned) {
+  if (replace) {
     s.e.svc.on_trigger_batch_abort = s3_abort_events;
-    g_s3_abort_count = 0U;
-    g_s3_reject_finalize = true;
-    uint16_t status = s3_multipart(&s, "&name=event-disposition.txt", resource, "rejected");
-    g_s3_reject_finalize = false;
-    CHECK(status == 500U && g_s3_event_count == 0U && g_s3_abort_count == 1U);
-    CHECK(s3_media_is(&s, name, "", "old"));
-    CHECK(s3_object(&s, "GET", name, "", "") == 200U && s3_gen_of(s3_body(&s)) == old);
+    s.e.svc.on_trigger_batch_commit = s3_commit_events;
+    for (size_t failure = 0U; failure < (versioned ? 3U : 1U); failure++) {
+      g_s3_abort_count = 0U;
+      g_s3_commit_count = 0U;
+      g_s3_reject_event = failure == 0U ? 0U : failure == 1U ? 3U : UINT8_MAX;
+      size_t original_limit = s.e.arena.max_total_bytes;
+      if (failure == 2U) g_s3_bound_after_finalize = &s.e.arena;
+      uint16_t status = s3_multipart(&s, "&name=event-disposition.txt", resource, "rejected");
+      s.e.arena.max_total_bytes = original_limit;
+      g_s3_bound_after_finalize = NULL;
+      g_s3_reject_event = UINT8_MAX;
+      if (failure == 2U) CHECK(s.e.arena.allocation_failed);
+      CHECK(status == 500U && g_s3_event_count == 0U && g_s3_abort_count == 1U);
+      CHECK(g_s3_commit_count == 0U);
+      CHECK(s3_media_is(&s, name, "", "old"));
+      CHECK(s3_object(&s, "GET", name, "", "") == 200U && s3_gen_of(s3_body(&s)) == old);
+      CHECK(s.e.svc.next_storage_gen == old + 1U);
+      CHECK(s3_list(&s, "versions=true", "") == 200U);
+      CHECK(s3_names_are(&s, "items", name));
+    }
   }
   uint64_t live;
   if (media) {
@@ -1933,6 +1956,7 @@ static void s3_upload_event_row(bool strict, const char *upload, const char *lif
   CHECK(finalized.has_disposition == (value || empty));
   CHECK(finalized.empty_disposition == empty);
   if (replace) {
+    CHECK(g_s3_commit_count == 1U && live == old + 1U);
     s3_event_t replaced = g_s3_events[versioned ? 1U : 0U];
     CHECK(replaced.kind == (versioned ? 3U : 1U) && replaced.generation == old);
     CHECK(replaced.has_deleted == versioned && replaced.empty_disposition);
