@@ -6,6 +6,8 @@
 
 #include "femu_services.h"
 #include "femu_services_internal.h"
+#include "femu_fs_create_collection_path.h"
+#include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
 #include "femu_appcheck.h"
@@ -7823,7 +7825,8 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
                                      femu_arena_t *arena,
                                      femu_value_t *out_fields_map,
                                      bool *out_is_legacy_raw,
-                                     bool *out_oom) {
+                                     bool *out_oom,
+                                     const char **create_problem) {
   if (out_oom != NULL) *out_oom = false;
   memset(out_fields_map, 0, sizeof(*out_fields_map));
   out_fields_map->kind = FEMU_VAL_MAP;
@@ -7850,7 +7853,23 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
     for (size_t i = 0U; i < cnt; i++) {
       femu_slice_t k = jf->u.object_val.members[i].key;
       if (femu_firestore_validate_field_name(k, false) != FEMU_PATH_OK) return false;
-      if (!fs_json_to_value_ex(jf->u.object_val.members[i].value, arena, &vs[i], out_oom)) return false;
+      const femu_json_val_t *value = jf->u.object_val.members[i].value;
+      if (!fs_json_to_value_ex(value, arena, &vs[i], out_oom)) {
+        if (create_problem && !*out_oom && value->kind == FEMU_JSON_OBJECT && value->u.object_val.count == 1U) {
+          const femu_json_val_t *integer = femu_json_object_get(value, femu_slice_from_cstr("integerValue"));
+          if (integer && integer->kind == FEMU_JSON_STRING) {
+            femu_slice_t quoted;
+            if (femu_json_write(integer, arena, &quoted) == FEMU_JSON_OK)
+              *create_problem = fs_fmt(arena, "Invalid value at 'document.fields[%zu].value.integer_value' (TYPE_INT64), %.*s",
+                                       i, (int)quoted.len, (const char *)quoted.ptr);
+            if (!*create_problem) *out_oom = true;
+          } else if (integer) {
+            *create_problem = integer->kind == FEMU_JSON_DOUBLE ? "integerValue must be an int64" :
+                                                                  "integerValue must be a string or number";
+          }
+        }
+        return false;
+      }
       ents[i].key = svc_arena_dup(arena, k);
       if (ents[i].key.ptr == NULL) {
         if (out_oom != NULL) *out_oom = true;
@@ -7876,7 +7895,7 @@ static bool parse_doc_fields_body(femu_slice_t body,
                                   femu_arena_t *arena,
                                   femu_value_t *out_fields_map,
                                   bool *out_is_legacy_raw) {
-  return parse_doc_fields_body_ex(body, arena, out_fields_map, out_is_legacy_raw, NULL);
+  return parse_doc_fields_body_ex(body, arena, out_fields_map, out_is_legacy_raw, NULL, NULL);
 }
 
 typedef struct {
@@ -9712,7 +9731,7 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
       if (out_oom != NULL) *out_oom = true;
       return false;
     }
-    if (!parse_doc_fields_body_ex(upd_json, arena, &out_op->update_fields, NULL, out_oom)) {
+    if (!parse_doc_fields_body_ex(upd_json, arena, &out_op->update_fields, NULL, out_oom, NULL)) {
       return false;
     }
     if (jutr != NULL &&
@@ -13089,6 +13108,119 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
   return true;
 }
 
+/* A REST create validates the decoded body before CollectionId::try_new. */
+static const char *fs_create_collection_problem(femu_slice_t collection, char diagnostic[128]) {
+  if (collection.len > FEMU_MAX_ID_UTF8_BYTES) {
+    (void)snprintf(diagnostic, 128U, "identifier is %zu UTF-8 bytes, maximum is %u", collection.len, FEMU_MAX_ID_UTF8_BYTES);
+    return diagnostic;
+  }
+  switch (femu_firestore_validate_id(collection)) {
+  case FEMU_PATH_OK: return NULL;
+  case FEMU_PATH_ERR_EMPTY_ID: return "identifier is empty";
+  case FEMU_PATH_ERR_DOT_RESERVED: return "identifier must not be '.' or '..'";
+  case FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED: return "identifier matches reserved pattern __.*__";
+  case FEMU_PATH_ERR_CONTROL_CHAR:
+    for (size_t i = 0U; i < collection.len;) {
+      size_t width = femu_utf8_step(collection.ptr, collection.len, i);
+      if (femu_utf8_has_control_char(femu_slice_from_bytes(collection.ptr + i, width))) {
+        (void)snprintf(diagnostic, 128U, "identifier contains a control character at byte offset %zu", i);
+        return diagnostic;
+      }
+      i += width;
+    }
+    break;
+  default: break;
+  }
+  return "Invalid collection id";
+}
+
+/* Resolve Firestore REST path decoding failures before reading credentials or a document.
+ * The generic splitter also serves other products and rejects NUL immediately. Here each
+ * segment first checks all escapes, then UTF-8, then slashes, in the Firestore order. */
+static bool fs_reply_path_decode_error(const femu_http1_req_t *req, bool production, femu_rest_path_t *route,
+                                       femu_wire_err_t *route_error, femu_arena_t *arena,
+                                       uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+  femu_slice_t raw = req->path_raw;
+  static const char documents[] = "/documents/";
+  size_t rel = 0U;
+  for (size_t i = 0U; raw.len - i >= sizeof(documents) - 1U; i++) {
+    if (memcmp(raw.ptr + i, documents, sizeof(documents) - 1U) == 0) {
+      rel = i + sizeof(documents) - 1U;
+      break;
+    }
+  }
+  if (!rel) return false;
+  bool custom_method = false;
+  for (size_t i = raw.len; i > 0U && raw.ptr[i - 1U] != '/'; i--) {
+    if (raw.ptr[i - 1U] != ':') continue;
+    femu_slice_t method = femu_slice_from_bytes(raw.ptr + i, raw.len - i);
+    if (!fs_is_known_custom_method(method)) return reply_not_found_text(status, reason, ct, out);
+    bool query = femu_slice_eq(method, femu_slice_from_cstr("runQuery")) ||
+        femu_slice_eq(method, femu_slice_from_cstr("runAggregationQuery")) ||
+        femu_slice_eq(method, femu_slice_from_cstr("partitionQuery"));
+    size_t segments = 0U;
+    for (size_t j = 0U; j < i - 1U; j++) if (raw.ptr[j] == '/') segments++;
+    bool root_collection = segments == 7U && i - 1U > rel;
+    custom_method = !(production && query && root_collection);
+    if (custom_method) raw.len = i - 1U;
+    break;
+  }
+  const char *error = NULL;
+  size_t preceding = 0U;
+  for (size_t start = 1U; start < raw.len;) {
+    size_t end = start;
+    while (end < raw.len && raw.ptr[end] != '/') end++;
+    femu_slice_t segment = femu_slice_from_bytes(raw.ptr + start, end - start);
+    if (memchr(segment.ptr, '%', segment.len)) {
+      if (!femu_rtdb_escapes_well_formed(segment.ptr, segment.len)) {
+        error = "malformed percent escape in path";
+        break;
+      }
+      femu_slice_t decoded;
+      if (!femu_svc_percent_decode_bytes(segment, false, arena, &decoded)) {
+        return reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      }
+      if (!femu_utf8_validate(decoded.ptr, decoded.len)) {
+        error = "path segment is not UTF-8";
+        break;
+      }
+      if (memchr(decoded.ptr, '/', decoded.len)) {
+        size_t last = 0U;
+        femu_slice_t relative = femu_slice_from_bytes(raw.ptr + rel, raw.len - rel);
+        if (!custom_method && femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+            femu_fs_create_collection_slash(relative, &last)) {
+          femu_slice_t collection;
+          if (!femu_rtdb_percent_decode(relative.ptr + last, relative.len - last, false, arena, &collection)) {
+            return reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+          }
+          svc_buf_t message;
+          sbuf_init(&message, arena, 128U);
+          (void)sbuf_puts(&message, "Collection id \"");
+          (void)sbuf_put(&message, collection.ptr, collection.len);
+          (void)sbuf_puts(&message, "\" is invalid because it contains \"/\".");
+          return fs_reply_list_diagnostic(&message, NULL, status, reason, ct, out);
+        }
+        error = "encoded '/' in a path segment";
+        break;
+      }
+      /* Firestore decodes NUL in an ID. Complete just this failed final collection segment
+       * so the body is decoded before CollectionId rejects it; other splitter callers retain
+       * their existing control-byte policy. Previous segments must all have decoded. */
+      if (*route_error == FEMU_WIRE_ERR_CONTROL_CHAR && end == raw.len && !custom_method &&
+          femu_slice_eq(req->method, femu_slice_from_cstr("POST")) && preceding == route->segment_count &&
+          preceding >= 6U && preceding % 2U == 0U && preceding < FEMU_REST_MAX_SEGMENTS &&
+          memchr(decoded.ptr, 0, decoded.len)) {
+        route->segments[route->segment_count++] = decoded;
+        *route_error = FEMU_WIRE_OK;
+      }
+    }
+    preceding++;
+    start = end + 1U;
+  }
+  if (!error) return false;
+  return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", error, status, reason, ct, out);
+}
+
 bool femu_services_dispatch_http1(femu_services_t *svc,
                                   const femu_http1_req_t *req,
                                   femu_slice_t default_project_id,
@@ -13118,6 +13250,13 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
   bool firestore = http_request_is_firestore(req);
+  femu_rest_path_t rp;
+  memset(&rp, 0, sizeof(rp));
+  femu_wire_err_t rp_err = FEMU_WIRE_OK;
+  if (firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM &&
+      fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
+                                 out_status, out_reason, out_content_type, out_body)) return true;
   femu_slice_t audience = http_request_audience(svc, req, arena);
   femu_bearer_result_t signed_result = {0};
   bool auth_ok = firestore
@@ -13163,9 +13302,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     return true;
   }
 
-  femu_rest_path_t rp;
-  memset(&rp, 0, sizeof(rp));
-  femu_wire_err_t rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
+  if (!firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   if (rp_err == FEMU_WIRE_ERR_OOM) {
     return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
@@ -13934,9 +14071,18 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
 
         femu_value_t fields;
-        if (!parse_doc_fields_body(req->body, arena, &fields, NULL)) {
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+        bool body_oom = false;
+        const char *body_problem = NULL;
+        if (!parse_doc_fields_body_ex(req->body, arena, &fields, NULL, &body_oom, &body_problem)) {
+          if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
+                                                  out_status, out_reason, out_content_type, out_body);
+          return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               arena, out_status, out_reason, out_content_type, out_body);
         }
+        char diagnostic[128];
+        const char *problem = fs_create_collection_problem(col_id, diagnostic);
+        if (problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", problem,
+                                           out_status, out_reason, out_content_type, out_body);
         femu_fs_doc_t created;
         femu_svc_err_t cerr = femu_fs_create_doc(
             svc, doc_name, &fields, &auth, admin_bypass, now, arena, &created);
