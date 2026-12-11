@@ -4118,7 +4118,8 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
                                                        const femu_cel_auth_t *auth,
                                                        bool bypass_rules,
                                                        femu_i128_t now,
-                                                       femu_arena_t *arena) {
+                                                       femu_arena_t *arena,
+                                                       bool kindless_direct_list) {
   if (bypass_rules) return FEMU_SVC_OK;
   const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, database_id);
   if (rules == NULL) {
@@ -4187,7 +4188,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       continue;
     }
 
-    /* Abstract path segments: `["databases", db, "documents", parent..., (ABSTRACT_PREFIX?), (col?), ABSTRACT_SEGMENT]` */
+    /* Abstract document path for the query. A kindless direct listing leaves both child segments unknown. */
     femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];
     size_t scnt = 0U;
     segs[scnt++] = femu_slice_from_cstr("databases");
@@ -4208,6 +4209,8 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
     }
     if (query->collection_id.len > 0U) {
       segs[scnt++] = query->collection_id;
+    } else if (kindless_direct_list) {
+      segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
     }
     segs[scnt++] = femu_slice_from_cstr(FEMU_CEL_ABSTRACT_SEGMENT);
 
@@ -5112,7 +5115,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
   femu_svc_err_t qauth_err = authorize_query_from_constraints(
-      svc, project_id, database_id, query, read_tree_override, auth, bypass_rules, now, arena);
+      svc, project_id, database_id, query, read_tree_override, auth, bypass_rules, now, arena, false);
   if (qauth_err != FEMU_SVC_OK) {
     return qauth_err;
   }
@@ -10137,12 +10140,17 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (!fs_resolve_page_size(req->page_size, FEMU_FS_MAX_LIST_PAGE_SIZE, &page_size)) {
     return fs_list_input_error(svc, req, "Page size must be nonnegative.");
   }
-  bool show_missing = req->show_missing;
+  bool kindless = col_id.len == 0U;
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   femu_slice_t order_text = req->order_by;
   /* Show-missing listings refuse any nonempty order text before parsing it. */
-  if (show_missing && order_text.len != 0U) {
+  if (req->show_missing && order_text.len != 0U) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "cannot specify an order when show_missing is true");
   }
+  if (strict && kindless && req->show_missing) {
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "collection id must be set when show_missing is true");
+  }
+  bool show_missing = req->show_missing && !kindless;
   /* As many clauses as the text has commas plus one, with no other bound (`local.rs` list_order_by). */
   size_t order_cap = 1U;
   for (size_t i = 0U; i < order_text.len; i++) order_cap += order_text.ptr[i] == ',' ? 1U : 0U;
@@ -10155,13 +10163,20 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   }
   /* Production refuses a field ordered twice (`order-and-mask#order-by-duplicate`); the emulator profile orders by
    * the first. */
-  if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+  if (strict) {
     for (size_t i = 1U; i < order_cnt; i++) {
       for (size_t j = 0U; j < i; j++) {
         if (femu_slice_eq(orders[i].field_path, orders[j].field_path)) {
           return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                          fs_fmt(arena, "order by clause cannot contain duplicate fields %.*s",
                                 (int)orders[i].field_path.len, (const char *)orders[i].field_path.ptr));
+        }
+      }
+    }
+    if (kindless) {
+      for (size_t i = 0U; i < order_cnt; i++) {
+        if (orders[i].descending || !femu_slice_eq(orders[i].field_path, femu_slice_from_cstr("__name__"))) {
+          return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "kind is required for all orders except __key__ ascending");
         }
       }
     }
@@ -10200,8 +10215,10 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     (void)sbuf_put(&cb, parent_rel.ptr, parent_rel.len);
     (void)sbuf_put_byte(&cb, '/');
   }
-  (void)sbuf_put(&cb, col_id.ptr, col_id.len);
-  (void)sbuf_put_byte(&cb, '/');
+  if (!kindless) {
+    (void)sbuf_put(&cb, col_id.ptr, col_id.len);
+    (void)sbuf_put_byte(&cb, '/');
+  }
   femu_slice_t col_prefix;
   if (!sbuf_finish_arena(&cb, &col_prefix)) return FEMU_SVC_ERR_OOM;
 
@@ -10234,13 +10251,12 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
         return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
       }
     }
-    /* The entry must be a document name directly in this collection. */
-    if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0) {
+    /* Validate the cursor against the listing's direct children, including its database and parent. */
+    femu_doc_path_view_t cursor_doc;
+    if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0 ||
+        femu_firestore_parse_document_path(after, &cursor_doc) != FEMU_PATH_OK ||
+        !doc_matches_collection_scope(&cursor_doc, parent_rel, col_id, false)) {
       return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
-    }
-    // tmt:ignore[comparison-boundary,comparison-margin] one more step only reads past the name
-    for (size_t i = col_prefix.len; i < after.len; i++) {
-      if (after.ptr[i] == '/') return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
     }
     has_after = true;
   }
@@ -10273,12 +10289,18 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   proof.has_limit = true;
   proof.limit = (uint32_t)page_size;
   femu_svc_err_t auth_err =
-      authorize_query_from_constraints(svc, proj, db, &proof, rtree, auth, admin_bypass, now, arena);
+      authorize_query_from_constraints(svc, proj, db, &proof, rtree, auth, admin_bypass, now, arena, kindless);
   if (auth_err != FEMU_SVC_OK) return auth_err;
 
   /* A token with order values continues after them (`local.rs`: `page_query.start_at`); the proof
    * above and the read a transaction records are of the listing without the cursor. */
   femu_structured_query_t page_query = sq;
+  femu_value_t implicit_name = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = after};
+  if (has_after && kindless && order_cnt == 0U) {
+    /* The query orders document references by path segment, including across collection IDs. */
+    after_values.u.array_val.items = &implicit_name;
+    after_values.u.array_val.count = 1U;
+  }
   bool after_by_values = has_after && after_values.u.array_val.count > 0U;
   if (after_by_values) {
     page_query.start_at.present = true;
@@ -10381,7 +10403,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   // tmt:ignore[comparison-boundary,comparison-margin] equal counts give the same page
   size_t emit = remaining > page_size ? page_size : remaining;
 
-  out_page->entries = listed + first;
+  out_page->entries = emit > 0U ? &listed[first] : NULL;
   out_page->count = emit;
   /* A token only while something follows the page. */
   // tmt:ignore[comparison-boundary] a page size is at least one, so emit is 0 only when nothing remains
@@ -15973,13 +15995,6 @@ static void grpc_list_documents(femu_services_t *svc,
   if (!parse_parent_resource_name(parent, &proj, &db, &parent_rel) || !fs_database_id_is_valid(db)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
     *out_grpc_msg = "Invalid parent";
-    return;
-  }
-  /* Without a collection id the reference lists the documents of every collection directly
-   * below the parent, a listing no query here expresses. */
-  if (col_id.len == 0U) {
-    *out_grpc_status = FEMU_GRPC_UNIMPLEMENTED;
-    *out_grpc_msg = "ListDocuments without a collection_id is not supported";
     return;
   }
   fs_list_documents_page_t page;
