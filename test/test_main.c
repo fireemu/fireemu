@@ -11876,6 +11876,11 @@ static void check_functions_task_manifest(void) {
     CHECK(!femu_fn_registry_load_manifest_json(&registry, invalid, (size_t)len, NULL, 0, error, sizeof(error)));
     CHECK(strstr(error, "rateLimits") != NULL);
   }
+  const char unknown_scope[] =
+      "{\"functions\":[],\"ignored\":[{\"name\":\"bad\",\"reason\":\"unsupported\",\"scope\":\"unknown\"}]}";
+  CHECK(!femu_fn_registry_load_manifest_json(&registry, unknown_scope, sizeof(unknown_scope) - 1U,
+                                            NULL, 0, error, sizeof(error)));
+  CHECK(strstr(error, "unknown scope") != NULL);
   femu_fn_registry_destroy(&registry);
 }
 
@@ -12191,7 +12196,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
               "invalidTaskExpression.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:"
               "{maxAttempts:{value(){return Promise.reject(Error('bad'))}}}}};\n"
               "export function invalidTaskPlatform() {}\n"
-              "invalidTaskPlatform.__endpoint={platform:'unsupported',taskQueueTrigger:{},httpsTrigger:{}};\n",
+              "invalidTaskPlatform.__endpoint={platform:'unsupported',taskQueueTrigger:{},httpsTrigger:{}};\n"
+              "export function regionalIgnored() {}\n"
+              "regionalIgnored.__trigger={regions:['europe-west1'],eventTrigger:{eventType:'fixture.unknown.event'}};\n",
               source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
@@ -12256,20 +12263,30 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
           "\"maxRetryMs\":null,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":500}";
     CHECK(strncmp(config, expected_config, strlen(expected_config)) == 0);
   }
+  const char *inventory_body = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(inventory_body != NULL);
+  femu_arena_t inventory_arena;
+  femu_json_val_t inventory;
+  CHECK(femu_arena_init(&inventory_arena, 4096U));
+  CHECK(femu_json_parse(femu_slice_from_cstr(inventory_body + 4), &inventory_arena, &inventory) == FEMU_JSON_OK);
+  const femu_json_val_t *ignored_entries = femu_json_object_get(&inventory, femu_slice_from_cstr("ignored"));
+  CHECK(ignored_entries != NULL && ignored_entries->kind == FEMU_JSON_ARRAY && ignored_entries->u.array_val.count == 5U);
+  femu_arena_destroy(&inventory_arena);
   const char *ignored = strstr((const char *)resp, "\"ignored\":[");
   CHECK(ignored != NULL);
   const char *invalid = strstr((const char *)resp, "\"name\":\"invalidTask");
   CHECK(invalid != NULL && invalid > ignored);
-  CHECK(strstr(ignored, "\"name\":\"invalidTaskArray\",\"region\":\"us-central1\","
-                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
-                       "\"reason\":\"the export could not be described: taskQueueTrigger.retryConfig must be an object") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskArray\","
+                       "\"reason\":\"the export could not be described: taskQueueTrigger.retryConfig must be an object\","
+                       "\"region\":\"us-central1\",\"scope\":\"unsupported\",\"triggerType\":\"unknown\"") != NULL);
   CHECK(strstr(ignored, "\"name\":\"invalidTaskPromise\"") != NULL);
   CHECK(strstr(ignored, "taskQueueTrigger.rateLimits expression returned an asynchronous value") != NULL);
   CHECK(strstr(ignored, "\"name\":\"invalidTaskExpression\"") != NULL);
   CHECK(strstr(ignored, "taskQueueTrigger.retryConfig.maxAttempts expression returned an asynchronous value") != NULL);
-  CHECK(strstr(ignored, "\"name\":\"invalidTaskPlatform\",\"region\":\"us-central1\","
-                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
-                       "\"reason\":\"endpoint platform is not recognised\"") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskPlatform\",\"reason\":\"endpoint platform is not recognised\","
+                       "\"region\":\"us-central1\",\"scope\":\"unsupported\",\"triggerType\":\"unknown\"") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"regionalIgnored\",\"reason\":\"v1 event type fixture.unknown.event is not recognised\","
+                       "\"region\":\"europe-west1\",\"scope\":\"unsupported\",\"triggerType\":\"unknown\"") != NULL);
   for (unsigned i = 0U; i < task_count; i++) {
     n = snprintf(req, sizeof(req),
                  "POST /demo-m7/us-central1/task%u HTTP/1.1\r\nHost: localhost\r\n"
