@@ -1,0 +1,3 @@
+Scope: project, tenant, named
+Claims: empty, scalar, nested
+Surface: initial, refresh, cookie

@@ -1167,6 +1167,9 @@ bool auth_tenant_enter(femu_services_t *svc,
       /* A token of a deleted tenant (`strict_refreshed_tenant`); any other prefix is no token of this emulator's. */
       if (!tn_gone(&svc->auth_store, tenant, arena, &gone) || gone != inc) return false;
       if (!strict) return auth_reply_invalid(arena, "TENANT_DELETED", AUTH_OUT);
+      auth_oidc_outcome_t credential = auth_oidc_refresh_deleted_tenant(svc, default_project_id, tenant, inc, inner, arena);
+      if (credential == AUTH_OIDC_REFUSED) return false;
+      if (credential == AUTH_OIDC_OOM) return auth_reply_oom(arena, AUTH_OUT);
       return auth_config_reply_v2(arena, 400U, "TENANT_DELETED", AUTH_OUT);
     }
   } else if (route == TN_ROUTE_CLIENT_CONFIG) {

@@ -1,0 +1,12 @@
+Scope	Claims	Surface
+project	empty	initial
+project	nested	cookie
+tenant	nested	refresh
+named	scalar	refresh
+named	nested	cookie
+tenant	scalar	initial
+project	scalar	cookie
+project	empty	refresh
+tenant	empty	cookie
+named	nested	initial
+named	empty	cookie
