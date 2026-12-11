@@ -12934,13 +12934,20 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (!parse_json_structured_aggregation_query(jsaq, parent_rel, arena, &sq, aggs, &agg_cnt)) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
+      fs_explain_t explain = fs_json_explain(&jbody);
+      bool latest = fs_jnull(fs_jget(&jbody, "transaction")) && fs_jnull(fs_jget(&jbody, "newTransaction")) &&
+                    fs_jnull(fs_jget(&jbody, "readTime"));
+      bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
-      femu_i128_t read_ns = eff_firestore_now(svc, now);
+      femu_i128_t read_ns = femu_i128_from_i64(-1000LL);
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
-      if (cerr != FEMU_SVC_OK) {
-        return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
+      if (!zero_latest) {
+        femu_svc_err_t cerr = parse_json_read_consistency(
+            svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+        if (cerr != FEMU_SVC_OK) {
+          return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
+        }
       }
 
       femu_structured_query_t norm_q;
@@ -12953,7 +12960,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, perr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      fs_explain_t explain = fs_json_explain(&jbody);
       femu_fs_plan_t plan;
       femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
       if (gerr != FEMU_SVC_OK) {
@@ -12991,10 +12997,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return true;
       }
 
-      /* The reference uses a pre-epoch read time for an ordinary result that needed no document reads. */
-      if (rtx == NULL && fs_jnull(fs_jget(&jbody, "readTime")) && fs_all_counts_capped_at_zero(aggs, agg_cnt)) {
-        read_ns = femu_i128_from_i64(-1000LL);
-      }
       char rtime[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(read_ns, true, rtime, NULL);
       svc_buf_t rb;
@@ -16778,15 +16780,21 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       return true;
     }
 
+    bool zero_latest = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt &&
+                       fs_all_counts_capped_at_zero(aggs, agg_cnt);
     femu_tx_entry_t *rtx = NULL;
     const femu_cow_btree_t *rtree = svc->firestore_store;
-    femu_i128_t read_ns = now;
+    femu_i128_t read_ns = femu_i128_from_i64(-1000LL);
     bool minted_tx = false;
     uint8_t new_tok[FEMU_TX_TOKEN_BYTES];
-    femu_svc_err_t cerr = pb_resolve_read_consistency(svc, admin_bypass, proj, db, has_tx, tx_tok, has_new_tx, &ntx_opts, has_rt, rts, now, &rtx, &rtree, &read_ns, &minted_tx, new_tok);
-    if (cerr != FEMU_SVC_OK) {
-      *out_grpc_status = svc_err_to_grpc_code(svc, cerr, out_grpc_msg);
-      return true;
+    if (!zero_latest) {
+      femu_svc_err_t cerr = pb_resolve_read_consistency(
+          svc, admin_bypass, proj, db, has_tx, tx_tok, has_new_tx, &ntx_opts, has_rt, rts, now, &rtx, &rtree, &read_ns,
+          &minted_tx, new_tok);
+      if (cerr != FEMU_SVC_OK) {
+        *out_grpc_status = svc_err_to_grpc_code(svc, cerr, out_grpc_msg);
+        return true;
+      }
     }
 
     femu_structured_query_t norm_q;
@@ -16864,9 +16872,6 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     if (minted_tx) {
       (void)sbuf_put_tag_len(&resp_pb, 2U, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put(&resp_pb, new_tok, FEMU_TX_TOKEN_BYTES);
-    }
-    if (explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt && fs_all_counts_capped_at_zero(aggs, agg_cnt)) {
-      read_ns = femu_i128_from_i64(-1000LL);
     }
     if (explain != FS_EXPLAIN_PLAN) (void)encode_pb_timestamp_msg(&resp_pb, 3U, i128_to_ts(read_ns));
     if (explain != FS_EXPLAIN_NONE) fs_explain_put_pb(&resp_pb, 10U, &metrics);

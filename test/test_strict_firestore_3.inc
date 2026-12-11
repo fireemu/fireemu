@@ -740,6 +740,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
         CHECK((strcmp(got_read_time, "1969-12-31T23:59:59.999999Z") == 0) ==
               (groups[g].all_zero && mode == LATEST));
         if (mode == READ_TIME) CHECK(strcmp(got_read_time, read_time) == 0);
+        if (groups[g].all_zero && mode == LATEST) {
+          sf3_put(&c, "items/after", "{\"n\":{\"integerValue\":\"3\"}}");
+          CHECK(femu_i128_cmp(c.svc.last_commit_ns, c.now) == 0);
+        }
       }
     }
     sf_close(&c);
