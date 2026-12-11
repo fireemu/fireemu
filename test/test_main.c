@@ -11886,6 +11886,11 @@ static void check_functions_task_retry(void) {
         CHECK(ob.active_count == 0U && ob.retry_waiting_count == 0U);
       } else {
         CHECK(femu_fn_outbox_promote_due_retries_at(&ob, task ? 10000U : due, due) == 1U);
+        if (task && extended) {
+          CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), due + 1U) == NULL);
+          CHECK(ob.active_count == 0U && ob.pending_count == 0U);
+          CHECK(ob.history[0].state == FEMU_FN_EV_CANCELLED && ob.history[0].attempt == 1U);
+        }
       }
     }
     femu_fn_outbox_destroy(&ob);

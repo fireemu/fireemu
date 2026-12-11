@@ -499,3 +499,18 @@ void proof_functions_task_backoff(void) {
   assert(fn_task_backoff_ms(&policy, UINT32_MAX) == UINT64_MAX);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_pending_retry_expires(void) {
+  femu_fn_event_record_t event = {.state = FEMU_FN_EV_PENDING, .attempt = 1U, .task_dispatch = true,
+                                  .task_attempt_limit = 1U, .task_retry_expiry_ms = 4500U,
+                                  .retry = {.max_attempts = 3U}};
+  femu_fn_event_record_t history = {0};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .pending_count = 1U, .history = &history};
+  const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next_at(
+      &outbox, 10000U, femu_i128_zero(), 4501U);
+  assert(leased == NULL);
+  assert(outbox.active_count == 0U && outbox.pending_count == 0U);
+  assert(history.state == FEMU_FN_EV_CANCELLED && history.attempt == 1U);
+}
+#endif
