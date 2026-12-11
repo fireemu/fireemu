@@ -271,6 +271,10 @@ harness verification/cbmc/verify_auth_tenant_page_token.c proof_auth_tenant_page
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"
 
+# Empty batch download page sizes are rejected by the production decimal parser.
+harness verification/cbmc/verify_auth_batchget_empty.c proof_auth_batchget_empty_number 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --unwind 2"
+
 # MFA display ordering over five factors with bounded symbolic timestamps and kinds.
 harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order 0 "-Inative/rtdb -Inative/pubsub" \
   "--slice-formula --object-bits 12 --unwind 7"
