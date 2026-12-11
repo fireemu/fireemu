@@ -1,0 +1,9 @@
+Profile	Fields	Layout
+Emulator	Wide	Canonical
+Strict	Wide	Canonical
+Strict	Wide	AliasTail
+Emulator	Wide	AliasTail
+Strict	Wide	ScalarTail
+Emulator	Boundary	ScalarTail
+Emulator	Boundary	Canonical
+Strict	Boundary	AliasTail

@@ -173,15 +173,34 @@ static inline bool femu_svc_percent_encode(femu_slice_t in, femu_arena_t *arena,
   return femu_sbuf_finish_arena(&b, out);
 }
 
-static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena, femu_qparams_t *out) {
-  memset(out, 0, sizeof(*out));
-  size_t i = 0U;
-  while (i < qraw.len && out->count < 32U) {
-    size_t st = i;
-    while (i < qraw.len && qraw.ptr[i] != '&') i++;
-    femu_slice_t pair = femu_slice_from_bytes(qraw.ptr + st, i - st);
-    if (i < qraw.len && qraw.ptr[i] == '&') i++;
-    if (pair.len == 0U) continue;
+/* Take a nonempty form query pair, leaving any following bytes for the next call. */
+static inline bool femu_svc_take_qparam(femu_slice_t *raw, femu_slice_t *pair) {
+  size_t start = 0U;
+  while (start < raw->len && raw->ptr[start] == '&') start++;
+  if (start == raw->len) {
+    raw->len = 0U;
+    return false;
+  }
+  size_t end = start;
+  while (end < raw->len && raw->ptr[end] != '&') end++;
+  *pair = femu_slice_from_bytes(raw->ptr + start, end - start);
+  raw->ptr += end;
+  raw->len -= end;
+  return true;
+}
+
+static inline size_t femu_svc_count_qparams(femu_slice_t raw) {
+  size_t count = 0U;
+  femu_slice_t pair;
+  while (femu_svc_take_qparam(&raw, &pair)) count++;
+  return count;
+}
+
+static inline size_t femu_svc_parse_qparams_into(femu_slice_t qraw, femu_arena_t *arena, femu_slice_t *keys,
+                                                  femu_slice_t *vals, size_t capacity) {
+  size_t count = 0U;
+  femu_slice_t pair;
+  while (count < capacity && femu_svc_take_qparam(&qraw, &pair)) {
     size_t eq = 0U;
     while (eq < pair.len && pair.ptr[eq] != '=') eq++;
     femu_slice_t rk = femu_slice_from_bytes(pair.ptr, eq);
@@ -190,10 +209,16 @@ static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena
     femu_slice_t dk = rk, dv = rv;
     (void)femu_svc_percent_decode_ex(rk, true, arena, &dk);
     (void)femu_svc_percent_decode_ex(rv, true, arena, &dv);
-    out->keys[out->count] = dk;
-    out->vals[out->count] = dv;
-    out->count++;
+    keys[count] = dk;
+    vals[count] = dv;
+    count++;
   }
+  return count;
+}
+
+static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena, femu_qparams_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->count = femu_svc_parse_qparams_into(qraw, arena, out->keys, out->vals, sizeof(out->keys) / sizeof(out->keys[0]));
 }
 
 static inline bool femu_svc_get_qparam(const femu_qparams_t *qp, const char *name, femu_slice_t *out) {
