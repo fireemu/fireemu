@@ -381,6 +381,7 @@ const femu_fn_def_t *femu_fn_registry_find_blocking(const femu_fn_registry_t *re
 /* 6. EventOutbox, Retained History Ring, Dead-Letter Ring, & Worker Log Ring */
 typedef struct {
   uint64_t seq_id;
+  uint64_t ui_event_id; /* Background event registration or the current task delivery. */
   uint64_t epoch;
   char invocation_id[FEMU_FN_REC_ID_CAP];
   char event_id[FEMU_FN_REC_ID_CAP];

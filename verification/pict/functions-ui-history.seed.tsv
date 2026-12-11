@@ -1,0 +1,4 @@
+Profile	Phase	Latest	DeadLetter
+strict	startup	empty	absent
+strict	task_failure	http_500	absent
+emulator	reset	failed	retained

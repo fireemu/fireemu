@@ -2072,7 +2072,7 @@ function invokeTask(spec, msg, server) {
       response.once("error", fail);
       response.once("end", () => {
         cancelDeadline();
-        if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery();
+        if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery(response.statusCode);
         else rejectDelivery(Object.assign(new Error(`task dispatch returned HTTP ${response.statusCode}`),
           { taskStatus: response.statusCode }));
       });
@@ -2337,8 +2337,8 @@ async function main() {
         process.exit(2);
       }
       void invokeBackground(functionsMap, manifest, msg, httpServer)
-        .then(() => {
-          sendFrame({ type: "result", invocationId: msg.invocationId, ok: true });
+        .then((status) => {
+          sendFrame({ type: "result", invocationId: msg.invocationId, ok: true, taskStatus: status });
         })
         .catch((err) => {
           const diag = formatDiagnostic(err);
@@ -2348,6 +2348,7 @@ async function main() {
             invocationId: msg.invocationId,
             ok: false,
             error: diag,
+            historyError: typeof err?.message === "string" ? boundUtf8(err.message, 255) : undefined,
             taskStatus: msg.trigger === "tasks" ? err?.taskStatus : undefined,
             taskTimedOut: msg.trigger === "tasks" && err?.taskTimedOut === true ? true : undefined,
           });

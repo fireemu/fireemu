@@ -7,6 +7,7 @@
 
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
+#include "femu_functions_ui_history.h"
 
 #ifndef C2PULSE
 
@@ -53,6 +54,8 @@ typedef struct {
   char client_origin[256];
   size_t client_origin_len;
   char function_name[128];
+  char history_method[32];
+  uint64_t history_event;
   uint32_t timeout_ms;
   uint64_t deadline_mono_ms;
 
@@ -214,6 +217,8 @@ struct femu_fn_runtime {
   size_t frame_body_cap;
 
   femu_worker_logs_t worker_logs, starting_worker_logs;
+  femu_ui_history_t ui_history, ui_dead_letters;
+  uint64_t next_ui_event_id;
 
   /* Worker `stderr_fd` diagnostic line buffer */
   char stderr_line[4096];
@@ -1200,6 +1205,26 @@ static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const fem
 static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
                                      uint64_t now_ms, bool forward_progress, const char *completing);
 
+static uint64_t rt_ui_next_event(femu_fn_runtime_t *rt) {
+  rt->next_ui_event_id += rt->next_ui_event_id != UINT64_MAX;
+  return rt->next_ui_event_id;
+}
+
+static void rt_ui_record_invocation(femu_fn_runtime_t *rt, const femu_ui_invocation_t *record,
+                                    bool history, bool dead_letter) {
+  if (history) femu_ui_history_append(&rt->ui_history, FEMU_UI_HISTORY_LIMIT, record);
+  if (dead_letter) femu_ui_history_append(&rt->ui_dead_letters, FEMU_UI_DEAD_LETTER_LIMIT, record);
+}
+
+static void rt_ui_history_http(femu_fn_runtime_t *rt, const femu_fn_http_proxy_t *proxy, const char *outcome) {
+  if (proxy->history_event == 0U) return;
+  femu_ui_invocation_t record = {.event_id = proxy->history_event, .attempt = 1U};
+  snprintf(record.function, sizeof(record.function), "%s", proxy->function_name);
+  snprintf(record.http_method, sizeof(record.http_method), "%s", proxy->history_method);
+  snprintf(record.outcome, sizeof(record.outcome), "%s", outcome);
+  rt_ui_record_invocation(rt, &record, true, false);
+}
+
 static void rt_causal_add_phase(rt_causal_entry_t *entry, const char *phase, uint32_t attempt,
                                 femu_i128_t at, bool terminal) {
   if (entry->phase_count == RT_CAUSAL_PHASE_LIMIT) {
@@ -1251,13 +1276,17 @@ static void rt_causal_mark_staged(femu_fn_outbox_tx_t *tx, const char *type, fem
 static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx) {
   uint32_t first = rt->outbox.active_count;
   femu_fn_outbox_stage_commit(&rt->outbox, tx);
-  for (uint32_t i = first; i < rt->outbox.active_count; i++) rt_causal_register(rt, &rt->outbox.active[i]);
+  for (uint32_t i = first; i < rt->outbox.active_count; i++) {
+    femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (!record->task_dispatch) record->ui_event_id = rt_ui_next_event(rt);
+    rt_causal_register(rt, record);
+  }
 }
 
 static void rt_auth_admit_pending(femu_fn_runtime_t *rt);
 
 static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
-    const char *failure, uint64_t now_ms, uint16_t status, bool has_response) {
+    const char *failure, uint64_t now_ms, uint16_t status, bool has_response, bool history_timeout, const char *history_error) {
   char completing[FEMU_FN_REC_NAME_CAP] = "";
   if (!rec->task_dispatch && rt->srv->scheduler.max_catch_up_runs != 0U) {
     memcpy(completing, rec->function_name, sizeof(completing));
@@ -1276,12 +1305,30 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
       rec->task_last_response = epoch_now;
     }
   }
+  const bool task = rec->task_dispatch;
+  femu_ui_invocation_t invocation = {.event_id = rec->ui_event_id, .attempt = rec->attempt};
+  snprintf(invocation.function, sizeof(invocation.function), "%s", rec->function_name);
+  if (task) snprintf(invocation.http_method, sizeof(invocation.http_method), "POST");
+  if (task && has_response) {
+    snprintf(invocation.outcome, sizeof(invocation.outcome), "http %u", (unsigned)status);
+  } else if (ok) {
+    snprintf(invocation.outcome, sizeof(invocation.outcome), "ok");
+  } else if (history_timeout) {
+    snprintf(invocation.outcome, sizeof(invocation.outcome), "timeout");
+  } else {
+    snprintf(invocation.outcome, sizeof(invocation.outcome), "failed: %s", history_error ? history_error :
+             failure ? failure : "invocation failed");
+  }
   const uint32_t previous_count = rt->outbox.active_count;
   bool settled = femu_fn_outbox_complete_at(&rt->outbox, seq, ok, failure, now_ms, task_now, status);
   if (settled && causal) {
     bool terminal = rt->outbox.active_count < previous_count;
     const char *phase = terminal ? (ok ? "completed" : "failed") : "retry";
     rt_causal_transition(rt, seq, phase, attempt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()), terminal);
+  }
+  if (settled && invocation.event_id != 0U) {
+    bool dead = !ok && !task && rt->outbox.active_count < previous_count;
+    rt_ui_record_invocation(rt, &invocation, true, dead);
   }
   if (settled && observe && rt->outbox.active_count == previous_count && rec->state == FEMU_FN_EV_RETRY_WAITING) {
     uint64_t delay = rec->next_due_ms > task_now ? rec->next_due_ms - task_now : 0U;
@@ -1418,8 +1465,21 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
       uint16_t code = status && status->kind == FEMU_JSON_INT64 && status->u.int64_val >= 100 && status->u.int64_val <= 999
                           ? (uint16_t)status->u.int64_val : 0U;
       const femu_json_val_t *timed_out = femu_json_object_get(&root, femu_slice_from_cstr("taskTimedOut"));
-      bool has_response = code != 0U && !(timed_out && timed_out->kind == FEMU_JSON_BOOL && timed_out->u.bool_val);
-      (void)rt_complete_attempt(rt, record, ok, err_cstr, rt_now_virtual_ms(rt), code, has_response);
+      bool history_timeout = timed_out && timed_out->kind == FEMU_JSON_BOOL && timed_out->u.bool_val;
+      bool has_response = code != 0U && !history_timeout;
+      char detail[256];
+      const char *history_error = NULL;
+      const femu_json_val_t *history = femu_json_object_get(&root, femu_slice_from_cstr("historyError"));
+      if (history && history->kind == FEMU_JSON_STRING) {
+        size_t n = history->u.str_val.len < sizeof(detail) - 1U ? history->u.str_val.len : sizeof(detail) - 1U;
+        if (n != 0U) memcpy(detail, history->u.str_val.ptr, n);
+        detail[n] = '\0';
+        history_error = detail;
+      }
+      if (!ok && rt_strict(rt) && record->generation == 2U && strcmp(record->trigger_type, "schedule") == 0) {
+        history_error = "the scheduled function answered 500";
+      }
+      (void)rt_complete_attempt(rt, record, ok, err_cstr, rt_now_virtual_ms(rt), code, has_response, history_timeout, history_error);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
     const femu_json_val_t *jran = femu_json_object_get(&root, femu_slice_from_cstr("ran"));
@@ -1453,7 +1513,7 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
     if (record->task_dispatch) {
       (void)femu_fn_outbox_complete_at(&rt->outbox, sequence, false, reason, now_v_ms, task_now_ms, 0U);
     } else {
-      (void)rt_complete_attempt(rt, record, false, reason, now_v_ms, 0U, false);
+      (void)rt_complete_attempt(rt, record, false, reason, now_v_ms, 0U, false, false, NULL);
     }
     if (i < rt->outbox.active_count && rt->outbox.active[i].seq_id == sequence) i++;
   }
@@ -1934,6 +1994,9 @@ static void rt_strict_default_content_type(femu_fn_runtime_t *rt, femu_fn_http_p
 }
 
 static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
+  char outcome[32];
+  snprintf(outcome, sizeof(outcome), "http %u", (unsigned)px->status_code);
+  rt_ui_history_http(rt, px, outcome);
   if (!px->streaming) rt_strict_default_content_type(rt, px);
   femu_conn_t *c = px->client_conn;
   bool close_unframed = (!px->has_content_length && !px->is_chunked && !px->no_body_status);
@@ -2357,6 +2420,7 @@ static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *o
  * (`runtime.rs` `http_timeout_response`). Only the upstream connection is dropped: one worker
  * hosts the whole codebase, so stopping it would abort every other function's in-flight work. */
 static void rt_timeout_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint64_t now_v_ms) {
+  rt_ui_history_http(rt, px, "timeout");
   static const char k_body[] = "{\"code\":\"ECONNRESET\"}";
   femu_conn_t *c = px->client_conn;
   bool ka = px->client_keep_alive;
@@ -2917,6 +2981,10 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     return;
   }
 
+  px->history_event = rt_ui_next_event(rt);
+  size_t method_length = req->method.len < sizeof(px->history_method) - 1U
+                            ? req->method.len : sizeof(px->history_method) - 1U;
+  if (method_length != 0U) memcpy(px->history_method, req->method.ptr, method_length);
   rt->active_http_count++;
   client_conn->paused_fn_proxy = true;
   femu_server_sync_conn_events(rt->srv, client_conn);
@@ -3891,6 +3959,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
     record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
     record->causal_at = inst;
+    record->ui_event_id = rt_ui_next_event(rt);
     rt_causal_register(rt, record);
   }
   if (ok) rt->next_sched_event_seq = trial_seq;
@@ -4234,7 +4303,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
     }
     const char *failure = task ? "task dispatch deadline exceeded" : "background function execution timed out";
     bool settled = rt_complete_attempt(rt, rec, false, failure, now_v_ms,
-        task && rt_strict(rt) ? 504U : 0U, false);
+        task && rt_strict(rt) ? 504U : 0U, false, true, NULL);
     if (!task && !settled) rt->late_event_count--;
     if (i < rt->outbox.active_count && rt->outbox.active[i].seq_id == sequence) i++;
   }
@@ -4300,6 +4369,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       rt_causal_transition(rt, rec->seq_id, "running", rec->attempt, now_inst, false);
     }
     if (task) {
+      rec->ui_event_id = rt_ui_next_event(rt);
       if (rec->attempt == 1U) {
         rt->task_next_queue = (rec->task_queue_index + 1U) % rt->task_definition_count;
       }
@@ -4344,7 +4414,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       rec->watchdog_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
                                   : now_m_ms + (uint64_t)rec->timeout_ms;
     } else {
-      (void)rt_complete_attempt(rt, rec, false, "IPC write failed", now_v_ms, 0U, false);
+      (void)rt_complete_attempt(rt, rec, false, "IPC write failed", now_v_ms, 0U, false, false, NULL);
     }
     fn_db_free(&inv);
   }
@@ -4453,6 +4523,8 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt->causal_reset_gaps += rt->causal_reset_gaps != UINT64_MAX;
   /* The console retains lifetime counts across a session reset. Snapshot restore starts a new count. */
   if (!session_reset) {
+    femu_ui_history_destroy(&rt->ui_history);
+    femu_ui_history_destroy(&rt->ui_dead_letters);
     rt->outbox.succeeded_events_total = 0U;
     rt->outbox.dead_lettered_events_total = 0U;
   }
@@ -4789,6 +4861,21 @@ char *femu_fn_runtime_resources(const femu_fn_runtime_t *rt) {
   return out.buf;
 }
 
+static void rt_ui_history_json(fn_dynbuf_t *out, const char *key, const femu_ui_history_t *history,
+                               size_t capacity) {
+  fn_db_printf(out, ",\"%s\":[", key);
+  for (size_t i = 0U; i < history->count; i++) {
+    const femu_ui_invocation_t *record = femu_ui_history_at(history, capacity, i);
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_printf(out, "{\"eventId\":\"%" PRIu64 "\",\"attempt\":%u", record->event_id, record->attempt);
+    rt_ui_string(out, "function", record->function);
+    rt_ui_string(out, "outcome", record->outcome);
+    if (record->http_method[0] != '\0') rt_ui_string(out, "httpMethod", record->http_method);
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "]");
+}
+
 char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 1024U);
@@ -4818,6 +4905,8 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   fn_db_puts(&out, "],\"status\":");
   rt_ui_runtime_status(rt, &out);
   rt_ui_worker_logs(rt, &out);
+  rt_ui_history_json(&out, "history", &rt->ui_history, FEMU_UI_HISTORY_LIMIT);
+  rt_ui_history_json(&out, "deadLetters", &rt->ui_dead_letters, FEMU_UI_DEAD_LETTER_LIMIT);
   fn_db_puts(&out, "}");
   if (out.oom) fn_db_free(&out);
   return out.buf;
@@ -6659,6 +6748,8 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   free(rt->functions_source);
   fn_db_free(&rt->configured_manifest);
   femu_worker_logs_destroy(&rt->worker_logs);
+  femu_ui_history_destroy(&rt->ui_history);
+  femu_ui_history_destroy(&rt->ui_dead_letters);
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);
   femu_fn_registry_destroy(&rt->registry);
