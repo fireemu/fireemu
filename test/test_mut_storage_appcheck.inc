@@ -625,13 +625,13 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_gates(void) {
     }
   }
 
-  /* Firestore: the custom method, however short, names the operation; otherwise the HTTP method does. The
-   * header name is matched case-insensitively and in full, wherever it is among the headers. */
+  /* Firestore uses a normalized REST operation unless routing supplies a custom method, however short.
+   * The header name is matched case-insensitively and in full, wherever it is among the headers. */
 #define MAC_FS_REQUIRED "App Check token is required by this project's Cloud Firestore enforcement."
   mac_req(&req, "GET", femu_slice_from_cstr("/v1/projects/demo-ac/databases/(default)/documents/a/b"));
   CHECK(!mac_gate_firestore(ac, &arena, &req, "", &body));
   CHECK(ac_body_is(body, MAC_DENY(MAC_FS_REQUIRED, ",\"status\":\"PERMISSION_DENIED\"")));
-  CHECK(mac_last_obs_has(ac, &arena, "demo-ac", "\"operation\":\"GET\""));
+  CHECK(mac_last_obs_has(ac, &arena, "demo-ac", "\"operation\":\"get\""));
   CHECK(!mac_gate_firestore(ac, &arena, &req, "x", &body));
   CHECK(mac_last_obs_has(ac, &arena, "demo-ac", "\"operation\":\"x\""));
   CHECK(!mac_gate_firestore(ac, &arena, &req, "runQuery", &body));
