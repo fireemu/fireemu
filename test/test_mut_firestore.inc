@@ -2155,9 +2155,19 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_request_numbers(void) {
     CHECK(mf_message_is(&e, kTokens[i].message));
   }
 
-  /* ListDocuments: an empty `transaction` or `readTime` is absent; one character is decoded. */
-  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "transaction=", "") == 200U);
-  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "readTime=", "") == 200U);
+  /* ListDocuments rejects present empty parameters. */
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "transaction=", "") == 400U);
+  CHECK(mf_message_is(&e, "missing transaction"));
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "readTime=", "") == 400U);
+  {
+    femu_json_val_t parsed;
+    CHECK(femu_json_parse(e.rb, &e.arena, &parsed) == FEMU_JSON_OK);
+    const femu_json_val_t *error = femu_json_object_get(&parsed, femu_slice_from_cstr("error"));
+    const femu_json_val_t *message = femu_json_object_get(error, femu_slice_from_cstr("message"));
+    CHECK(message != NULL && message->kind == FEMU_JSON_STRING);
+    CHECK(femu_slice_eq(message->u.str_val, femu_slice_from_cstr(
+        "invalid timestamp \"\": invalid RFC 3339 timestamp at byte 0: expected four-digit year")));
+  }
   CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "transaction=x", "") == 400U);
   CHECK(mf_req(&e, "GET", FSC_DOCS "/rn", "readTime=x", "") == 400U);
   /* Two documents are separated by a comma: the page is JSON. */
