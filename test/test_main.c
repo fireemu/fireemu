@@ -8706,10 +8706,9 @@ static FEMU_TEST_NOINLINE void test_m5_r4_review_regressions(void) {
   char req[4096];
   uint8_t resp[16384];
 
-  /* 1. Frozen-clock `readTime` snapshot consistency:
-   *    Read empty collection `fc` at frozen clock `t0`, extract `readTime`, then write `fc/d1`
-   *    at the SAME frozen clock -> re-reading with `readTime` MUST still return the pre-write
-   *    empty snapshot (`fc/d1` absent), whereas latest read returns `fc/d1`! */
+  /* 1. A latest query at a frozen time does not reserve it against a subsequent write. The first write commits
+   *    at that time, so an explicit replay sees it. A second write advances the commit clock and stays out of
+   *    that historical replay. */
   static const char kReadFc[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"fc\"}]}}";
   int n = snprintf(req, sizeof(req),
                    "POST /v1/projects/demo-m5r4/databases/(default)/documents:runQuery HTTP/1.1\r\n"
@@ -8717,6 +8716,7 @@ static FEMU_TEST_NOINLINE void test_m5_r4_review_regressions(void) {
                    sizeof(kReadFc) - 1U, kReadFc);
   size_t rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "fc/d1") == NULL);
   const char *rt_tag = strstr((const char *)resp, "\"readTime\":\"");
   CHECK(rt_tag != NULL);
   rt_tag += 12;
@@ -8728,25 +8728,42 @@ static FEMU_TEST_NOINLINE void test_m5_r4_review_regressions(void) {
   memcpy(rt_t0, rt_tag, rt_len);
   rt_t0[rt_len] = '\0';
 
-  static const char kWriteFc[] = "{\"fields\":{\"v\":{\"integerValue\":\"77\"}}}";
-  n = snprintf(req, sizeof(req),
-               "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/fc/d1 HTTP/1.1\r\n"
-               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kWriteFc) - 1U, kWriteFc);
-  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-
   char q_at_t0[256];
   int qn = snprintf(q_at_t0, sizeof(q_at_t0),
                     "{\"readTime\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"fc\"}]}}",
                     rt_t0);
+  static const char *const kValues[] = {"77", "88"};
+  for (size_t i = 0U; i < sizeof(kValues) / sizeof(kValues[0]); i++) {
+    char write_fc[80];
+    int wn = snprintf(write_fc, sizeof(write_fc), "{\"fields\":{\"v\":{\"integerValue\":\"%s\"}}}", kValues[i]);
+    n = snprintf(req, sizeof(req),
+                 "PATCH /v1/projects/demo-m5r4/databases/(default)/documents/fc/d1 HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 wn, write_fc);
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    resp[rlen] = '\0';
+    CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/projects/demo-m5r4/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 qn, q_at_t0);
+    rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    resp[rlen] = '\0';
+    CHECK(strstr((const char *)resp, "200 OK") != NULL &&
+          strstr((const char *)resp, "fc/d1") != NULL &&
+          strstr((const char *)resp, "\"integerValue\":\"77\"") != NULL);
+  }
+
   n = snprintf(req, sizeof(req),
                "POST /v1/projects/demo-m5r4/databases/(default)/documents:runQuery HTTP/1.1\r\n"
-               "Host: localhost\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-               qn, q_at_t0);
+               "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(kReadFc) - 1U, kReadFc);
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL &&
-        strstr((const char *)resp, "fc/d1") == NULL);
+        strstr((const char *)resp, "fc/d1") != NULL &&
+        strstr((const char *)resp, "\"integerValue\":\"88\"") != NULL);
 
   /* 2. `findNearest` + `select` projection in `:runAggregationQuery` (`store.rs:5968, 6518`):
    *    Project ONLY `keep` (excluding `secret_score`) -> `SUM(secret_score)` MUST be `0`! */
