@@ -3026,65 +3026,79 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_recreate(void) {
   femu_ps_service_destroy(&svc);
 }
 
-/* `MAX_PUSH_WORKERS`: with 257 push subscriptions waiting on an endpoint that does not answer, 256 requests are in
- * flight and the last subscription waits for a free worker, however long it waits; one answered frees a worker for it.
- * (The listener's backlog refuses some of the first connections; those subscriptions back off and come again.) */
+static int ps7_push_worker_accept(femu_server_t *srv, int lfd, unsigned sub) {
+  char req[1024];
+  size_t len = 0U;
+  int conn = ps7_push_accept(srv, lfd, req, sizeof(req), &len, 2000);
+  CHECK(conn >= 0);
+  const char *head = "POST / HTTP/1.1\r\n";
+  CHECK(strncmp(req, head, strlen(head)) == 0);
+  const char *cl = strstr(req, "\r\nContent-Length: ");
+  const char *end = strstr(req, "\r\n\r\n");
+  CHECK(cl != NULL && end != NULL && cl < end);
+  const char *body = end + 4;
+  CHECK(len - (size_t)(body - req) == strtoul(cl + strlen("\r\nContent-Length: "), NULL, 10));
+  char want_sub[96];
+  snprintf(want_sub, sizeof(want_sub), "\"subscription\":\"projects/demo-app/subscriptions/s-%03u\"}", sub);
+  CHECK(strstr(body, "\"data\":\"eA==\"") != NULL && strstr(body, want_sub) != NULL);
+  return conn;
+}
+
+/* At the reference's MAX_PUSH_WORKERS, a 257th eligible subscription waits for one of the 256 live requests to finish. */
 static FEMU_TEST_NOINLINE void test_ps_7_push_workers(void) {
+  enum { workers = 256 };
   g_ps7_now = 5000U;
   femu_product_port_set_clock(ps7_clock);
   femu_server_t srv;
   ps7_port_start(&srv, NULL);
   femu_ps_pusher_t *pusher = femu_ps_port_pusher(&srv);
-  uint16_t push_port = 0U;
+  uint16_t push_port = 0U, waiting_port = 0U;
   int lfd = femu_tcp_listen_loopback(0U, &push_port);
-  CHECK(lfd >= 0);
+  int waiting_lfd = femu_tcp_listen_loopback(0U, &waiting_port);
+  CHECK(lfd >= 0 && waiting_lfd >= 0);
   int fd = ps7_connect(&srv);
   ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", NULL, "{}");
-  char body[256], path[128];
-  snprintf(body, sizeof(body),
-           "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/\"}}",
-           (unsigned)push_port);
-  for (int i = 0; i < 257; i++) {
-    snprintf(path, sizeof(path), "/v1/projects/demo-app/subscriptions/s-%03d", i);
-    ps7_rest(&srv, fd, "PUT", path, NULL, body);
+  char body[128], path[128];
+  for (unsigned i = 0; i <= workers; i++) {
+    snprintf(path, sizeof(path), "/v1/projects/demo-app/subscriptions/s-%03u", i);
+    ps7_rest(&srv, fd, "PUT", path, NULL, "{\"topic\":\"projects/demo-app/topics/orders\"}");
   }
-  static int conns[300];
-  size_t accepted = 0U;
   ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", NULL, "{\"messages\":[{\"data\":\"eA==\"}]}");
-  for (int i = 0; i < 20000 && accepted < 256U; i++) {
-    (void)femu_server_step(&srv, 1);
-    int c = accept(lfd, NULL, NULL);
-    if (c >= 0) conns[accepted++] = c;
-    if (i % 20 == 19) {
-      ps7_advance_logical(&srv, 1000U);
-      g_ps7_now += 25U;
-    }
+  /* Enable push one subscription at a time so the listener never has to queue a burst of connections. */
+  snprintf(body, sizeof(body), "{\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/\"}}", (unsigned)push_port);
+  int conns[workers];
+  for (unsigned i = 0; i < workers; i++) {
+    snprintf(path, sizeof(path), "/v1/projects/demo-app/subscriptions/s-%03u:modifyPushConfig", i);
+    ps7_rest(&srv, fd, "POST", path, NULL, body);
+    conns[i] = ps7_push_worker_accept(&srv, lfd, i);
+    CHECK(femu_ps_pusher_active(pusher) == i + 1U);
   }
-  CHECK(accepted == 256U);
-  /* Every backoff has run out, and still nothing more is sent. */
+
+  /* The last subscription already has the publication. Its own listener observes only its requests. */
+  snprintf(body, sizeof(body), "{\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/\"}}", (unsigned)waiting_port);
+  snprintf(path, sizeof(path), "/v1/projects/demo-app/subscriptions/s-%03u:modifyPushConfig", (unsigned)workers);
+  ps7_rest(&srv, fd, "POST", path, NULL, body);
+  /* Trigger four further scans within the original requests' 10-second deadline. */
   for (int round = 0; round < 4; round++) {
-    ps7_advance_logical(&srv, 60000U);
     g_ps7_now += 25U;
-    for (int i = 0; i < 20; i++) {
-      (void)femu_server_step(&srv, 1);
-      int c = accept(lfd, NULL, NULL);
-      CHECK(c < 0);
-      if (c >= 0) close(c);
-    }
-  }
-  CHECK(femu_ps_pusher_active(pusher) == 256U);
-  /* One answer frees a worker; the waiting subscription gets it. */
-  const char *ok = "HTTP/1.1 204 No Content\r\n\r\n";
-  CHECK(send(conns[0], ok, strlen(ok), 0) == (ssize_t)strlen(ok));
-  int last = -1;
-  for (int i = 0; i < 4000 && last < 0; i++) {
     (void)femu_server_step(&srv, 1);
-    if (i == 10) g_ps7_now += 25U;
-    last = accept(lfd, NULL, NULL);
+    CHECK(accept(waiting_lfd, NULL, NULL) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    CHECK(femu_ps_pusher_active(pusher) == workers);
   }
-  CHECK(last >= 0 && femu_ps_pusher_active(pusher) == 256U);
+  /* A live connection has no unread bytes after its complete request. */
+  char byte;
+  for (unsigned i = 0; i < workers; i++) {
+    CHECK(recv(conns[i], &byte, 1U, MSG_PEEK) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  }
+
+  const char *ok = "HTTP/1.1 204 No Content\r\n\r\n";
+  ps7_push_answer(&srv, conns[0], ok, strlen(ok), false);
+  CHECK(ps7_push_closed(&srv, conns[0]));
+  int last = ps7_push_worker_accept(&srv, waiting_lfd, workers);
+  CHECK(femu_ps_pusher_active(pusher) == workers);
   close(last);
-  for (size_t i = 0U; i < accepted; i++) close(conns[i]);
+  for (unsigned i = 0; i < workers; i++) close(conns[i]);
+  close(waiting_lfd);
   close(lfd);
   close(fd);
   femu_server_destroy(&srv);
