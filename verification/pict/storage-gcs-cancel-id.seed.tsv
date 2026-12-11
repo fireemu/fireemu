@@ -1,0 +1,12 @@
+Profile	Listener	Spill	Target	Id
+emulator	dedicated	off	upload	missing
+emulator	dedicated	on	upload	empty
+emulator	shared	off	upload	empty
+emulator	shared	on	upload	missing
+strict	dedicated	on	upload	missing
+strict	dedicated	off	upload	empty
+strict	shared	on	upload	empty
+strict	shared	off	upload	active
+emulator	shared	on	upload	active
+strict	shared	on	object	active
+emulator	shared	off	object	active

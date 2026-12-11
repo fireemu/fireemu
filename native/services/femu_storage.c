@@ -8022,9 +8022,9 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
 
 static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t method = c->req->method, id = femu_slice_from_cstr("");
-  bool has_id = se_q(c, "upload_id", &id) && id.len > 0U;
+  bool supplied_id = se_q(c, "upload_id", &id);
   if (se_is(method, "DELETE")) {
-    if (!has_id) return se_plain_status(c, 400U);
+    if (!supplied_id) return se_plain_status(c, 400U);
     femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
     if (u == NULL) return se_plain_status(c, 404U);
     if (!se_ac_may_continue(c, u)) return true;
@@ -8036,6 +8036,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     if (u->state == FEMU_ST_UPLOAD_ACTIVE) se_close_session(c, u, FEMU_ST_UPLOAD_CANCELLED);
     return se_session_cancelled(c, u);
   }
+  bool has_id = supplied_id && id.len > 0U;
   if (se_is(method, "PUT") || has_id) {
     if (!has_id) return se_plain_status(c, 400U);
     return se_gcs_resumable_put(c, bucket, id);
@@ -9224,13 +9225,9 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   }
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
-  if (se_is(req->method, "DELETE") && path == ST_PATH_GCS_UPLOAD && name.len == 0U &&
-      svc->profile.storage_spill_object_bytes != 0U) {
-    femu_qparams_t qp;
-    femu_svc_parse_qparams(req->query_raw, arena, &qp);
-    femu_slice_t id;
-    return femu_svc_get_qparam(&qp, "upload_id", &id) && id.len != 0U;
-  }
+  /* The upload collection's DELETE always addresses a session. The handler owns
+   * the missing-ID and unknown-ID responses even when spilling is disabled. */
+  if (se_is(req->method, "DELETE") && path == ST_PATH_GCS_UPLOAD && name.len == 0U) return true;
   if (upload) {
     if (path == ST_PATH_FB_V0 || (path == ST_PATH_GCS_UPLOAD && name.len == 0U)) {
       return svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_MAX_STORAGE_OBJ_BYTES;

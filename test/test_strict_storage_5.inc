@@ -293,8 +293,22 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_json_cancel_499(void) {
     CHECK(!s5_stored(&s, "c.bin"));
     CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=nope", S5_NONE,
                  "") == 404U);
-    /* A cancel without a session ID names nothing (`gcs_upload`). */
-    CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable", S5_NONE, "") == 400U);
+    /* An empty form value is an unknown ID. Only its absence is a bad request. */
+    static const char target[] = "/upload/storage/v1/b/" SS_BUCKET "/o";
+    CHECK(s5_req(&s, "DELETE", target, S5_NONE, "") == 400U);
+    CHECK(s2_body_is("Bad Request"));
+    CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?upload_id=", S5_NONE, "") == 404U);
+    CHECK(s2_body_is("Not Found"));
+    CHECK(s5_req(&s, "DELETE", "/upload/storage/v1/b/" SS_BUCKET "/o?upload_id", S5_NONE, "") == 404U);
+    CHECK(s2_body_is("Not Found"));
+    femu_http1_req_t shared = {0};
+    shared.method = femu_slice_from_cstr("DELETE");
+    shared.path_raw = femu_slice_from_cstr(target);
+    CHECK(femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
+    shared.query_raw = femu_slice_from_cstr("upload_id=");
+    CHECK(femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
+    shared.path_raw = femu_slice_from_cstr("/storage/v1/b/" SS_BUCKET "/o/c.bin");
+    CHECK(!femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
     s2_close(&s);
   }
 }
