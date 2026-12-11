@@ -1,0 +1,87 @@
+import argparse, json, pathlib, subprocess, tempfile, time, urllib.request, urllib.error
+
+parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
+parser.add_argument("native", type=pathlib.Path)
+parser.add_argument("reference", type=pathlib.Path)
+args = parser.parse_args()
+BINARIES = [str(args.reference.resolve()), str(args.native.resolve())]
+
+def request(host, method, path, body):
+    req = urllib.request.Request('http://' + host + path, data=json.dumps(body).encode(), method=method, headers={'Content-Type':'application/json', 'Authorization':'Bearer owner'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r: return r.status, json.load(r)
+    except urllib.error.HTTPError as e: return e.code, json.load(e)
+
+def case(binary):
+    with tempfile.TemporaryDirectory() as d:
+        ready = pathlib.Path(d)/'ready'
+        config = pathlib.Path(d)/'config.json'
+        config.write_text(json.dumps({'schemaVersion':1,'profile':'emulator','daemon':{'clockStart':'2026-08-29T12:01:00Z'},'firestore':{'edition':'enterprise','apiMode':'native'}}))
+        cmd = [binary,'up','--only','firestore','--project','demo-pipeline','--ready-file',str(ready),'--owner-stdin','--http-port','0','--firestore-port','0','--config',str(config)]
+        if binary == BINARIES[0]: cmd += ['--ui-port','0','--hub-port','0','--logging-port','0']
+        child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(500):
+                if ready.exists(): break
+                if child.poll() is not None: raise RuntimeError(('start', binary, child.returncode))
+                time.sleep(.02)
+            host = json.loads(ready.read_text())['environment']['FIRESTORE_EMULATOR_HOST']
+            path='/v1/projects/demo-pipeline/databases/(default)/documents'
+            for name, n in [('a',2),('b',1)]:
+                code, _ = request(host,'PATCH',path+'/items/'+name,{'fields':{'v':{'integerValue':str(n)}}})
+                assert code == 200, (binary, code)
+            collection={'name':'collection','args':[{'referenceValue':'/items'}]}
+            def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
+            sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
+            badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
+            select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
+            empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
+            overlap={'name':'select','args':[{'mapValue':{'fields':{'m':{'fieldReferenceValue':'v'},'m.r':{'fieldReferenceValue':'v'}}}}]}
+            result={}
+            for label, stage in [('sort',sort),('old-sort',badsort),('nested',select),('empty',empty),('overlap',overlap)]:
+                status, body = run([stage])
+                if isinstance(body,list):
+                    for item in body:
+                        item.pop('executionTime',None)
+                        for doc in item.get('results',[]): doc.pop('createTime',None); doc.pop('updateTime',None)
+                result[label]=[status, body]
+            for name in ('a','b'):
+                status, _ = request(host,'PATCH',path+'/large/'+name,{'fields':{'v':{'stringValue':'x'*(600*1024)}}})
+                assert status == 200, (binary,status)
+            collection['args'][0]['referenceValue']='/large'
+            status, body=run([])
+            result['batch']=[status,len(body),[len(x.get('results',[])) for x in body]]
+            for label, geopoint in (
+                ('geo_boundary', {'geoPointValue': {'latitude': 0, 'longitude': 0}}),
+                ('nested_geo_boundary', {'mapValue': {'fields': {'a': {'arrayValue': {'values': [
+                    {'geoPointValue': {'latitude': 0, 'longitude': 1}},
+                    {'geoPointValue': {'latitude': 1, 'longitude': 0}},
+                    {'geoPointValue': {'latitude': 0, 'longitude': 0}}]}}}}}),
+            ):
+                lo, hi = 523000, 525000
+                while lo < hi:
+                    size = (lo + hi + 1) // 2
+                    payload = {'fields': {'v': {'stringValue': 'x' * size}, 'geo': geopoint}}
+                    for name in ('a', 'b'):
+                        status, _ = request(host, 'PATCH', path + '/large/' + name, payload)
+                        assert status == 200
+                    status, body = run([])
+                    assert status == 200
+                    if len(body) == 1: lo = size
+                    else: hi = size - 1
+                result[label] = lo
+            return result
+        finally:
+            child.stdin.close()
+            try: child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try: child.wait(5)
+                except subprocess.TimeoutExpired: child.kill(); child.wait(5)
+
+reference, native=map(case,BINARIES)
+for k in reference:
+    print(k, 'match' if reference[k]==native[k] else 'DIFF')
+    if reference[k]!=native[k]: print('RUST',json.dumps(reference[k],ensure_ascii=False)); print('C   ',json.dumps(native[k],ensure_ascii=False))
+
+assert reference == native, "Enterprise REST pipeline results differ"

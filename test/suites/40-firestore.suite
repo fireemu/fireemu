@@ -32,3 +32,4 @@ test_fs_enterprise_pipeline_select
 test_fs_enterprise_pipeline_sort
 test_fs_enterprise_pipeline_stage_order
 test_fs_enterprise_pipeline_batch
+test_fs_enterprise_pipeline_batch_geopoint

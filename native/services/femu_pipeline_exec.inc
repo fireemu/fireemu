@@ -23,6 +23,19 @@ static int fs_pipeline_sort_cmp(const void *a, const void *b) {
   return x->ordinal < y->ordinal ? -1 : x->ordinal > y->ordinal ? 1 : 0;
 }
 
+static bool fs_pipeline_document_size(const femu_fs_doc_t *doc, bool selected, femu_arena_t *arena, size_t *size) {
+  svc_buf_t b;
+  sbuf_init(&b, arena, 256U);
+  bool ok = selected || (sbuf_put_tag_len(&b, 1U, doc->name.len) && sbuf_put(&b, doc->name.ptr, doc->name.len));
+  for (size_t i = 0U; i < doc->fields_map.u.map_val.count && ok; i++)
+    ok = encode_pb_map_entry_mode(&b, doc->fields_map.u.map_val.entries[i].key, doc->fields_map.u.map_val.entries[i].value, 2U, 0U, true);
+  if (ok && !selected)
+    ok = encode_pb_timestamp_msg(&b, 3U, doc->create_time) && encode_pb_timestamp_msg(&b, 4U, doc->update_time);
+  if (ok) *size = b.len;
+  sbuf_free(&b);
+  return ok;
+}
+
 static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const char *message,
     femu_slice_t overlap, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
   svc_buf_t text, b;
@@ -199,7 +212,8 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   svc_buf_t b;
   sbuf_init(&b, arena, 256U);
   (void)sbuf_put_byte(&b, '[');
-  size_t batch_count = 0U, batch_bytes = 0U;
+  size_t batch_count = 0U;
+  uint64_t batch_bytes = 0U;
   for (size_t i = 0U; i < count; i++) {
     femu_fs_doc_t encoded_doc = docs[i];
     femu_value_t fields = {.kind = FEMU_VAL_MAP};
@@ -223,12 +237,11 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       memset(&encoded_doc.create_time, 0, sizeof(encoded_doc.create_time));
       memset(&encoded_doc.update_time, 0, sizeof(encoded_doc.update_time));
     }
-    femu_slice_t pb;
-    if (!femu_fs_doc_to_pb(&encoded_doc, NULL, arena, &pb) || pb.len > SIZE_MAX - 11U) {
+    size_t pb_size;
+    if (!fs_pipeline_document_size(&encoded_doc, selection != NULL, arena, &pb_size)) {
       sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
     }
-    /* The generic encoder writes an empty name; prost omits it from projected documents. */
-    size_t weight = pb.len + 11U - (selection != NULL ? 2U : 0U);
+    uint64_t weight = femu_pipeline_sat_add((uint64_t)pb_size, 11U);
     if (femu_pipeline_batch_cut(batch_bytes, weight, batch_count > 0U)) {
       (void)sbuf_puts(&b, "],\"executionTime\":\"");
       (void)sbuf_puts(&b, at);
@@ -237,8 +250,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     }
     if (batch_count == 0U) (void)sbuf_puts(&b, "{\"results\":[");
     else (void)sbuf_put_byte(&b, ',');
-    if (weight > SIZE_MAX - batch_bytes) batch_bytes = SIZE_MAX;
-    else batch_bytes += weight;
+    batch_bytes = femu_pipeline_sat_add(batch_bytes, weight);
     batch_count++;
     if (selection == NULL) {
       femu_slice_t doc;

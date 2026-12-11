@@ -24,6 +24,14 @@ static inline size_t femu_pipeline_last_segment(_array const uint8_t *path, size
   return last;
 }
 
+/* Saturating unsigned addition for batch weights. */
+static inline uint64_t femu_pipeline_sat_add(uint64_t a, uint64_t b)
+  _ensures((a <= 18446744073709551615ULL - b ==> return == a + b) &&
+           (a > 18446744073709551615ULL - b ==> return == 18446744073709551615ULL))
+{
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b; // tmt:ignore[comparison-boundary] Equality produces UINT64_MAX on both branches.
+}
+
 /* Whether a nonempty response must close before adding a document. */
 static inline bool femu_pipeline_batch_cut(uint64_t bytes, uint64_t weight, bool held)
   _ensures(return == (held && (bytes > 1048560U || weight > 1048560U - bytes)))

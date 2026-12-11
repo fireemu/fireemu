@@ -19583,6 +19583,9 @@ static bool fsc_is(femu_slice_t body, const char *exact) {
 #define FSC_NAME "projects/p1/databases/(default)/documents"
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_collection(void) {
+  CHECK(!femu_pipeline_batch_cut(1048560U, 0U, true));
+  CHECK(femu_pipeline_batch_cut(1048561U, 0U, true));
+  CHECK(femu_pipeline_sat_add(UINT64_MAX - 1U, 2U) == UINT64_MAX);
   const uint8_t path[] = "a/b/";
   CHECK(femu_pipeline_last_segment(path, 0U) == 0U);
   CHECK(femu_pipeline_last_segment(path, 1U) == 0U);
@@ -19770,6 +19773,29 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch(void) {
     femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); free(input); rows++;
   }
   CHECK(fclose(matrix) == 0 && rows == 7U);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch_geopoint(void) {
+  for (size_t size = 524100U; size <= 524250U; size += 150U) {
+    const char *prefix = "{\"fields\":{\"v\":{\"stringValue\":\"";
+    const char *suffix = "\"},\"geo\":{\"geoPointValue\":{\"latitude\":0,\"longitude\":0}}}}";
+    size_t pre = strlen(prefix), post = strlen(suffix);
+    char *input = malloc(pre + size + post + 1U); CHECK(input != NULL);
+    memcpy(input, prefix, pre); memset(input + pre, 'x', size); memcpy(input + pre + size, suffix, post + 1U);
+    femu_cow_btree_t tree; femu_btree_init(&tree);
+    femu_services_t svc; CHECK(femu_services_init(&svc, &tree)); svc.profile.firestore_enterprise = true;
+    femu_arena_t arena; CHECK(femu_arena_init(&arena, 32U * 1024U * 1024U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/large/a", "", "owner", input, &body) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/large/b", "", "owner", input, &body) == 200U);
+    const char *query = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/large\"}]}]}}}";
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", query, &body) == 200U);
+    size_t batches = 0U; const char *cursor = (const char *)body.ptr;
+    while ((cursor = strstr(cursor, "\"executionTime\"")) != NULL) { batches++; cursor++; }
+    CHECK(batches == (size == 524100U ? 1U : 2U));
+    femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); free(input);
+  }
 }
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
@@ -27559,6 +27585,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_enterprise_pipeline_sort) \
   X(test_fs_enterprise_pipeline_stage_order) \
   X(test_fs_enterprise_pipeline_batch) \
+  X(test_fs_enterprise_pipeline_batch_geopoint) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
