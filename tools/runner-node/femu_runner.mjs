@@ -1891,10 +1891,11 @@ function productionTaskEta(schedule) {
 
 function invokeTask(spec, msg, server) {
   const project = process.env.GCLOUD_PROJECT || "";
+  const region = msg.event.region ?? spec.region;
   const body = Buffer.from(msg.event.body, "base64");
   const headers = Object.assign(Object.create(null), {
     "content-type": "application/json",
-    "x-cloudtasks-queuename": msg.taskStrict ? spec.name : `queue:${project}-${spec.region}-${spec.name}`,
+    "x-cloudtasks-queuename": msg.taskStrict ? spec.name : `queue:${project}-${region}-${spec.name}`,
     "x-cloudtasks-taskname": msg.event.id,
     "x-cloudtasks-taskretrycount": String(Math.max(0, (msg.attempt ?? 1) - 1)),
     "x-cloudtasks-taskexecutioncount": String(msg.taskExecutionCount ?? 0),
@@ -1934,7 +1935,7 @@ function invokeTask(spec, msg, server) {
   headers["x-fireemu-task-dispatch"] = "1";
   headers["content-length"] = String(body.length);
   return new Promise((resolveDelivery, rejectDelivery) => {
-    const target = "/" + [project, spec.region, spec.name].map(encodeURIComponent).join("/");
+    const target = "/" + [project, region, spec.name].map(encodeURIComponent).join("/");
     const fail = (error) => {
       cancelDeadline();
       rejectDelivery(error);
