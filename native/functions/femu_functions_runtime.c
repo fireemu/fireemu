@@ -193,6 +193,7 @@ struct femu_fn_runtime {
   uint64_t next_pubsub_msg_seq;
   uint64_t next_sched_event_seq;
   bool catch_up_clock_sampled;
+  bool catch_up_backlog_pending;
   int64_t catch_up_clock_ms;
   uint64_t schedule_overlap_rejected;
 
@@ -1026,8 +1027,15 @@ static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const fem
   return NULL;
 }
 
+static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
+                                     uint64_t now_ms, bool forward_progress, const char *completing);
+
 static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response) {
+  char completing[FEMU_FN_REC_NAME_CAP] = "";
+  if (!rec->task_dispatch && rt->srv->scheduler.max_catch_up_runs != 0U) {
+    memcpy(completing, rec->function_name, sizeof(completing));
+  }
   const uint64_t seq = rec->seq_id;
   const uint64_t task_now = rt_task_now_ms(rt);
   const bool observe = rec->task_strict;
@@ -1047,11 +1055,12 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
     femu_i128_t offset = femu_i128_from_sec_nanos((int64_t)(delay / 1000U), (uint32_t)(delay % 1000U) * 1000000U);
     rec->task_has_retry_schedule = femu_i128_checked_add(epoch_now, offset, &rec->task_retry_schedule);
   }
+  if (settled && rt->catch_up_backlog_pending && completing[0] != '\0') {
+    int64_t instant = rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+    rt_advance_due_schedules(rt, instant, now_ms, true, completing);
+  }
   return settled;
 }
-
-static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
-                                     uint64_t now_ms, bool forward_progress, const char *completing);
 
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
   femu_arena_t arena;
@@ -1170,15 +1179,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
                           ? (uint16_t)status->u.int64_val : 0U;
       const femu_json_val_t *timed_out = femu_json_object_get(&root, femu_slice_from_cstr("taskTimedOut"));
       bool has_response = code != 0U && !(timed_out && timed_out->kind == FEMU_JSON_BOOL && timed_out->u.bool_val);
-      char completing[FEMU_FN_REC_NAME_CAP] = "";
-      if (!record->task_dispatch && rt->srv->scheduler.max_catch_up_runs != 0U) {
-        memcpy(completing, record->function_name, sizeof(completing));
-      }
-      uint64_t now_ms = rt_now_virtual_ms(rt);
-      if (rt_complete_attempt(rt, record, ok, err_cstr, now_ms, code, has_response) && completing[0] != '\0') {
-        int64_t instant = rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
-        rt_advance_due_schedules(rt, instant, now_ms, true, completing);
-      }
+      (void)rt_complete_attempt(rt, record, ok, err_cstr, rt_now_virtual_ms(rt), code, has_response);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
     const femu_json_val_t *jran = femu_json_object_get(&root, femu_slice_from_cstr("ran"));
@@ -3521,20 +3522,26 @@ static femu_scheduler_overlap_t rt_scheduler_overlap(const femu_fn_runtime_t *rt
 }
 
 static bool rt_schedule_handler_busy(const femu_fn_runtime_t *rt, const femu_fn_def_t *def, bool running_only) {
-  if (running_only && rt->outbox.running_count == 0U) return false;
+  if (running_only && rt->outbox.running_count == 0U && rt->late_event_count == 0U) return false;
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *record = &rt->outbox.active[i];
     if ((!running_only || record->state == FEMU_FN_EV_RUNNING) && strcmp(record->function_name, def->name) == 0) {
       return true;
     }
   }
+  uint32_t function_index = (uint32_t)(def - rt->registry.defs);
+  for (uint32_t i = 0U; i < rt->late_event_count; i++) {
+    if (rt->late_events[i].function_index == function_index) return true;
+  }
   return false;
 }
 
-static bool rt_schedule_rejects_overlap(const femu_fn_runtime_t *rt, const femu_fn_def_t *def,
+static bool rt_schedule_rejects_overlap(femu_fn_runtime_t *rt, const femu_fn_def_t *def,
                                         femu_scheduler_overlap_t overlap) {
-  return (overlap == FEMU_SCHED_OVERLAP_SKIP || overlap == FEMU_SCHED_OVERLAP_REJECT) &&
-         rt_schedule_handler_busy(rt, def, false);
+  bool refuses = (overlap == FEMU_SCHED_OVERLAP_SKIP || overlap == FEMU_SCHED_OVERLAP_REJECT) &&
+                 rt_schedule_handler_busy(rt, def, false);
+  if (refuses && overlap == FEMU_SCHED_OVERLAP_REJECT) rt->schedule_overlap_rejected++;
+  return refuses;
 }
 
 static bool rt_schedule_latest(const femu_fn_schedule_t *schedule, int64_t from, int64_t to, int64_t *latest) {
@@ -3571,6 +3578,19 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
   }
   rt->catch_up_clock_sampled = forward_progress;
   rt->catch_up_clock_ms = now_ms_i64;
+  uint32_t limit = cap;
+  if (forward_progress && rt->outbox.background_triggers_enabled &&
+      settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && settings.max_catch_up_runs != 0U) {
+    uint32_t retained = 0U;
+    for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+      if (!rt->outbox.active[i].task_dispatch) retained++;
+    }
+    /* Admission samples the room once for the entire sweep. Only an existing backlog
+     * suppresses the one-occurrence sweep when the room is exhausted. */
+    if (retained >= cap && rt->catch_up_backlog_pending) return;
+    limit = retained < cap ? cap - retained : 1U;
+  }
+  rt->catch_up_backlog_pending = false;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     femu_fn_def_t *def = &rt->registry.defs[i];
     if (def->kind != FEMU_FN_TRIG_SCHEDULE) continue;
@@ -3596,15 +3616,6 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
       }
       continue;
     }
-    uint32_t limit = cap;
-    if (settings.max_catch_up_runs != 0U) {
-      uint32_t retained = 0U;
-      for (uint32_t j = 0U; j < rt->outbox.active_count; j++) {
-        if (!rt->outbox.active[j].task_dispatch) retained++;
-      }
-      if (retained >= cap) continue;
-      limit -= retained;
-    }
     int64_t *runs = malloc((size_t)limit * sizeof(*runs));
     if (runs == NULL) continue;
     uint32_t count = 0U;
@@ -3614,13 +3625,10 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
       bool stopped_early = false;
       int64_t last_ok_ms = def->last_scheduled_ms;
       for (uint32_t r = 0U; r < count; r++) {
-        if (!in_flight) {
-          if (rt_schedule_rejects_overlap(rt, def, overlap)) {
-            if (overlap == FEMU_SCHED_OVERLAP_REJECT) rt->schedule_overlap_rejected++;
-          } else if (!rt_enqueue_schedule_run(rt, def, runs[r], now_ms)) {
-            stopped_early = true;
-            break;
-          }
+        if (!in_flight && !rt_schedule_rejects_overlap(rt, def, overlap) &&
+            !rt_enqueue_schedule_run(rt, def, runs[r], now_ms)) {
+          stopped_early = true;
+          break;
         }
         last_ok_ms = runs[r];
       }
@@ -3628,6 +3636,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
        * dispatch. Explicit allow and queue instead retain the unadmitted range. */
       bool more_due = stopped_early || (truncated && (tracked_backlog || overlap != FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT));
       def->last_scheduled_ms = more_due ? last_ok_ms : now_ms_i64;
+      rt->catch_up_backlog_pending |= more_due;
     }
     free(runs);
   }
@@ -3822,7 +3831,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
       i++;
       continue;
     }
-    uint32_t count = rt->outbox.active_count;
+    uint64_t sequence = rec->seq_id;
     bool task = rec->task_dispatch;
     if (!task) {
       if (rt->late_event_count >= FEMU_FN_MAX_ACTIVE_RECORDS) {
@@ -3838,7 +3847,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
     bool settled = rt_complete_attempt(rt, rec, false, failure, now_v_ms,
         task && rt_strict(rt) ? 504U : 0U, false);
     if (!task && !settled) rt->late_event_count--;
-    if (rt->outbox.active_count == count) i++;
+    if (i < rt->outbox.active_count && rt->outbox.active[i].seq_id == sequence) i++;
   }
 }
 
@@ -4046,6 +4055,8 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt_task_rates_reset(rt);
 
   /* Re-anchor schedule cursors to current virtual clock after `:restore` or `/reset` */
+  rt->catch_up_clock_sampled = false;
+  rt->catch_up_backlog_pending = false;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     if (rt->registry.defs[i].kind == FEMU_FN_TRIG_SCHEDULE) {
       rt->registry.defs[i].has_last_scheduled = true;
@@ -5440,7 +5451,6 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     }
     femu_scheduler_overlap_t overlap = rt_scheduler_overlap(rt);
     if (rt_schedule_rejects_overlap(rt, def, overlap)) {
-      if (overlap == FEMU_SCHED_OVERLAP_REJECT) rt->schedule_overlap_rejected++;
       fn_dynbuf_t answer;
       fn_db_init(&answer, 256U);
       char message[FEMU_FN_REC_NAME_CAP + 96U];
