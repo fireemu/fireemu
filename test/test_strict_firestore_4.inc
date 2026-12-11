@@ -24,6 +24,7 @@
   X(test_strict_firestore_4_index_canonical_filters) \
   X(test_strict_firestore_4_index_canonical_order) \
   X(test_strict_firestore_4_rules_query_in) \
+  X(test_strict_firestore_4_rules_query_null) \
   X(test_strict_firestore_4_rest_credentials_missing) \
   X(test_strict_firestore_4_rules_list_budget) \
   X(test_strict_firestore_4_rules_budget_then_true) \
@@ -3005,6 +3006,57 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_in(void) {
     CHECK(sf4_query(&c, NULL, "qp", both) == 403U);
     sf_close(&c);
   }
+}
+
+/* The reference uses IS_NULL as a concrete null in the rule's abstract resource. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_query_null(void) {
+  FILE *rows = fopen("verification/pict/firestore-query-null.tsv", "r");
+  CHECK(rows != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), rows) != NULL);
+  CHECK(strcmp(row, "Profile\tOperator\tOwner\n") == 0);
+  size_t count = 0U;
+  while (fgets(row, sizeof(row), rows) != NULL) {
+    char profile[16], op[24], owner[16];
+    CHECK(sscanf(row, "%15s %23s %15s", profile, op, owner) == 3);
+    bool strict = strcmp(profile, "strict") == 0;
+    bool other_field = strcmp(op, "OTHER_FIELD") == 0;
+    bool other_owner = strcmp(owner, "mismatch") == 0;
+    bool duplicate = strcmp(owner, "duplicate") == 0;
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    /* Query planning can report a missing composite index and still run the Rules proof. */
+    c.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+    CHECK(femu_services_set_rules(
+              &c.svc,
+              femu_slice_from_cstr("rules_version = '2'; service cloud.firestore { match "
+                                  "/databases/{db}/documents/c/{d} { allow list: if request.auth != null && "
+                                  "resource.data.owner == request.auth.uid && resource.data.tenant == null; } }"),
+              NULL, NULL) == FEMU_CEL_OK);
+    const char *alice = sf_user(&c, "alice");
+    char unary[144], where[512];
+    int unary_len = snprintf(unary, sizeof(unary),
+                             "{\"unaryFilter\":{\"op\":\"%s\",\"field\":{\"fieldPath\":\"%s\"}}}",
+                             other_field ? "IS_NULL" : op, other_field ? "other" : "tenant");
+    CHECK(unary_len > 0 && (size_t)unary_len < sizeof(unary));
+    int where_len = snprintf(where, sizeof(where),
+                             "{\"compositeFilter\":{\"op\":\"AND\",\"filters\":["
+                             "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"owner\"},\"op\":\"EQUAL\","
+                             "\"value\":{\"stringValue\":\"%s\"}}},%s%s%s]}}",
+                             other_owner ? "bob" : "alice", unary, duplicate ? "," : "", duplicate ? unary : "");
+    CHECK(where_len > 0 && (size_t)where_len < sizeof(where));
+    uint16_t want = strcmp(op, "IS_NULL") == 0 && !other_owner ? 200U : 403U;
+    uint16_t status = sf4_query(&c, alice, "c", where);
+    if (status != want) {
+      fprintf(stderr, "query null case %s %s %s: got %u, want %u\n", profile, op, owner, status, want);
+    }
+    CHECK(status == want);
+    sf_close(&c);
+    count++;
+  }
+  CHECK(feof(rows));
+  CHECK(fclose(rows) == 0);
+  CHECK(count >= 15U);
 }
 
 /* --- The front end's OAuth refusal on REST --- */

@@ -3814,6 +3814,15 @@ static void collect_query_eq_constraints(const femu_query_filter_t *f,
     }
     return;
   }
+  femu_query_filter_t null_constraint;
+  if (f->kind == FEMU_FILTER_UNARY && f->uop == FEMU_UOP_IS_NULL) {
+    /* Rules see the concrete null selected by IS_NULL (reference abstract_resource). */
+    null_constraint = *f;
+    null_constraint.kind = FEMU_FILTER_FIELD;
+    null_constraint.fop = FEMU_QOP_EQUAL;
+    null_constraint.value = (femu_value_t){.kind = FEMU_VAL_NULL};
+    f = &null_constraint;
+  }
   if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_IN) {
     /* An `in` makes its field one of the candidates (reference `rules.rs` `abstract_resource`, `RulesValue::OneOf`),
      * and a comparison with them is decided only when every candidate answers the same (`eval.rs` `unanimous`). The
@@ -3853,7 +3862,9 @@ static void collect_query_eq_constraints(const femu_query_filter_t *f,
     for (size_t i = 0U; i < plan->count; i++) {
       if (femu_slice_eq(plan->kvs[i].key, f->field_path)) {
         if (!plan->conflicted[i]) {
-          bool eq = fs_values_query_eq_checked(&plan->raw_vals[i], &f->value, arena, &plan->oom);
+          /* Identical null constraints agree even though a query equality to null matches no value. */
+          bool eq = (plan->raw_vals[i].kind == FEMU_VAL_NULL && f->value.kind == FEMU_VAL_NULL) ||
+                    fs_values_query_eq_checked(&plan->raw_vals[i], &f->value, arena, &plan->oom);
           if (plan->oom) return;
           if (!eq) {
             plan->conflicted[i] = true;
