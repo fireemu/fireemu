@@ -52,6 +52,19 @@ case "$solver_pref" in
 esac
 
 CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
+cache_helper=scripts/cbmc-cache-seed.py
+cbmc_environment() {
+  python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin"
+}
+if ! CBMC_ENV_ID=$(cbmc_environment); then
+  echo "[cbmc] tool identity unavailable; running proofs without reusable success markers" >&2
+  FEMU_NO_CACHE=1
+  CBMC_ENV_ID=""
+fi
+if [ "${FEMU_CBMC_SEED_FROM:-}" ] && [ "$FEMU_NO_CACHE" = 0 ]; then
+  python3 "$cache_helper" seed "$CBMC_ENV_ID" "$FEMU_CBMC_SEED_FROM" ||
+    echo "[cbmc] seed unavailable; continuing with the local cache" >&2
+fi
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
@@ -94,12 +107,13 @@ harness() {
   fi
   digest=$(
     {
-      printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
-        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
+      printf 'tool-environment=%s\ncbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
+        "$CBMC_ENV_ID" "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
       cat "$pp_file"
     } | femu_sha256_stdin
   )
   rm -f "$pp_file"
+  if [ -z "$CBMC_ENV_ID" ]; then digest="-"; fi
   femu_schedule "$fn" "$digest" run_cbmc "$solver_flags" "$src" "$fn" "$extra_cpp" "$cbmc_args"
 }
 
@@ -308,3 +322,7 @@ harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwi
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
+if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
+  python3 "$cache_helper" record "$CBMC_ENV_ID" ||
+    echo "[cbmc] could not publish a reusable completion manifest" >&2
+fi
