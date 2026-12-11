@@ -3330,6 +3330,21 @@ static size_t auth_utf16_units(femu_slice_t s) {
 #define FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS 256U
 #define FEMU_AUTH_MAX_DISPLAY_NAME_UTF16_UNITS 256U
 
+/* Federated identity text follows the same policy in admin linking and provider sign-in. */
+static const char *auth_federated_text_error(const femu_slice_t values[5]) {
+  static const char *const errors[] = {
+      "INVALID_ARGUMENT : providerId must not contain control characters",
+      "INVALID_ARGUMENT : rawId must not contain control characters",
+      "INVALID_ARGUMENT : email must not contain control characters",
+      "INVALID_ARGUMENT : displayName must not contain control characters",
+      "INVALID_ARGUMENT : photoUrl must not contain control characters",
+  };
+  for (size_t i = 0U; i < sizeof(errors) / sizeof(errors[0]); i++) {
+    if (auth_has_control_character(values[i])) return errors[i];
+  }
+  return NULL;
+}
+
 /* `{providerId, rawId, email?, displayName?, photoUrl?}` of a link request (`parse_identity`, identity_toolkit.rs
  * 11251-11281; `FederatedIdentity::validate`, store.rs 128-141). Returns NULL when it is one, production's refusal
  * otherwise, and "" when out of memory. */
@@ -3338,13 +3353,12 @@ static const char *auth_parse_identity(const femu_json_val_t *v, femu_arena_t *a
   static const struct {
     const char *name;
     const char *not_string;
-    const char *control;
   } kMembers[] = {
-      {"providerId", "INVALID_ARGUMENT : providerId must be a string", "INVALID_ARGUMENT : providerId must not contain control characters"},
-      {"rawId", "INVALID_ARGUMENT : rawId must be a string", "INVALID_ARGUMENT : rawId must not contain control characters"},
-      {"email", "INVALID_ARGUMENT : email must be a string", "INVALID_ARGUMENT : email must not contain control characters"},
-      {"displayName", "INVALID_ARGUMENT : displayName must be a string", "INVALID_ARGUMENT : displayName must not contain control characters"},
-      {"photoUrl", "INVALID_ARGUMENT : photoUrl must be a string", "INVALID_ARGUMENT : photoUrl must not contain control characters"},
+      {"providerId", "INVALID_ARGUMENT : providerId must be a string"},
+      {"rawId", "INVALID_ARGUMENT : rawId must be a string"},
+      {"email", "INVALID_ARGUMENT : email must be a string"},
+      {"displayName", "INVALID_ARGUMENT : displayName must be a string"},
+      {"photoUrl", "INVALID_ARGUMENT : photoUrl must be a string"},
   };
   femu_slice_t values[5];
   for (size_t i = 0U; i < 5U; i++) {
@@ -3363,9 +3377,8 @@ static const char *auth_parse_identity(const femu_json_val_t *v, femu_arena_t *a
     values[i] = femu_svc_arena_dup(arena, m->u.str_val);
     if (values[i].ptr == NULL) return "";
   }
-  for (size_t i = 0U; i < 5U; i++) {
-    if (auth_has_control_character(values[i])) return kMembers[i].control;
-  }
+  const char *control = auth_federated_text_error(values);
+  if (control != NULL) return control;
   out->provider_id = values[0];
   out->raw_id = values[1];
   out->email = values[2];
@@ -9021,6 +9034,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     } else if (!parse_idp_assertion(cred_tok, provider_id, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo)) {
       return auth_reply_invalid(arena, "INVALID_IDP_RESPONSE", out_status, out_reason, out_content_type, out_body);
+    }
+
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+      const femu_slice_t fields[] = {provider_id, raw_sub, a_email, a_dname, a_photo};
+      const char *control = auth_federated_text_error(fields);
+      if (control != NULL) return auth_reply_invalid(arena, control, out_status, out_reason, out_content_type, out_body);
     }
 
     femu_slice_t ikey = auth_idp_key(arena, provider_id, raw_sub);

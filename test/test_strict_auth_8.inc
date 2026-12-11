@@ -29,7 +29,8 @@
   X(test_strict_auth_8_continuation_generation)  \
   X(test_strict_auth_8_prune_retired_pending) \
   X(test_strict_auth_8_hook_configuration) \
-  X(test_strict_auth_8_saml_provider_admission)
+  X(test_strict_auth_8_saml_provider_admission) \
+  X(test_strict_auth_8_profile_text)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -1388,5 +1389,51 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_saml_provider_admission(void) 
     seen++;
   }
   CHECK(feof(rows) && seen >= 5U);
+  CHECK(fclose(rows) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_8_profile_text(void) {
+  FILE *rows = fopen("verification/pict/auth-oidc-profile-text.tsv", "r");
+  CHECK(rows != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), rows) != NULL && strcmp(line, "Field\tText\tProfile\n") == 0);
+  size_t seen = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char field[16], text[16], profile[12];
+    CHECK(sscanf(line, "%15s %15s %11s", field, text, profile) == 3);
+    bool subject = strcmp(field, "subject") == 0;
+    bool email = strcmp(field, "email") == 0;
+    bool name = strcmp(field, "name") == 0;
+    bool unicode = strcmp(text, "unicode") == 0;
+    bool c1 = strcmp(text, "c1") == 0;
+    bool exact = strcmp(profile, "exact") == 0;
+    CHECK(subject || email || name || strcmp(field, "picture") == 0);
+    CHECK(unicode || c1 || strcmp(text, "c0") == 0);
+    CHECK(exact || strcmp(profile, "strict") == 0);
+
+    a8_env_t x;
+    a8_open(&x, exact ? SAC_EXACT : SAC_STRICT);
+    const char *value = unicode ? "caf\\u00e9" : c1 ? "a\\u0085b" : "a\\u001fb";
+    const char *claims;
+    if (subject) {
+      claims = sa5_fmt(&x.e, "{\"sub\":\"%s\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
+                              "\",\"iat\":%lld,\"exp\":%lld}", value, A8_NOW, A8_NOW + 60LL);
+    } else {
+      const char *extra = sa5_fmt(&x.e, ",\"%s\":\"%s%s\"", field, value, email ? "@example.test" : "");
+      claims = a8_claims(&x, extra);
+    }
+    const char *request = a8_body(&x, A8_PROVIDER, a8_token(&x, claims), "", "");
+    if (unicode) {
+      CHECK(a8_signed_in(&x, request));
+    } else {
+      const char *target = subject ? "rawId" : email ? "email" : name ? "displayName" : "photoUrl";
+      const char *refusal = sa5_fmt(&x.e, "INVALID_ARGUMENT : %s must not contain control characters", target);
+      CHECK(a8_refused(&x, request, refusal));
+    }
+    CHECK(a8_users(&x) == (unicode ? 1L : 0L));
+    sac_close(&x.e);
+    seen++;
+  }
+  CHECK(feof(rows) && seen >= 4U);
   CHECK(fclose(rows) == 0);
 }
