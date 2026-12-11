@@ -210,6 +210,11 @@ schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 
+schedule_tlc CbmcCacheSeedAttempts "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CbmcCacheSeedAttempts ignore_attempt LatestSuccess
+schedule_tlc_violation CbmcCacheSeedAttempts publish_superseded LatestSuccess
+schedule_tlc_violation CbmcCacheSeedAttempts reuse_after_failure FailedStateForcesFreshProof
+schedule_tlc_violation CbmcCacheSeedAttempts allow_begin_during_import ImportUsesCheckedAttempt
 schedule_tlc CbmcCacheSeed "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CbmcCacheSeed overwrite KeepsExisting
 schedule_tlc_violation CbmcCacheSeed ignore_validation ChecksProvenance

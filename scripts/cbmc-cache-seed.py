@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from hashlib import sha256
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import uuid
 STAMP = re.compile(r"proof_[A-Za-z0-9_]+@[a-f0-9]{64}\.ok")
 SUCCESS = re.compile(rb"\*\* 0 of [1-9][0-9]* failed(?: \([0-9]+ iterations?\))?\n")
 MANIFEST = "seed-manifest.json"
+ATTEMPT = "seed-attempt"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -118,29 +120,75 @@ def publish(directory, name, data, replace=False):
             pass
 
 
-def record(directory, identity):
-    stamps = {}
-    for name in sorted(os.listdir(directory)):
-        if STAMP.fullmatch(name):
-            data = read_regular(directory, name, 1024)
-            if data is not None and SUCCESS.fullmatch(data):
-                stamps[name] = digest(data)
-    publish(directory, MANIFEST, json.dumps({"environment": identity, "stamps": stamps}).encode(), replace=True)
+@contextmanager
+def state_lock(directory, *, shared=False):
+    access = os.O_RDONLY if shared else os.O_RDWR | os.O_CREAT
+    fd = os.open(".seed-state-lock", access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("cache state lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def has_run(directory, except_run=None):
+    return any(name.startswith("run.") and name != except_run for name in os.listdir(directory))
+
+
+def manifest_at(directory, attempt):
+    data = read_regular(directory, MANIFEST, 1024 * 1024)
+    if data is None or attempt is None:
+        return None
+    try:
+        manifest = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("stamps"), dict):
+        return None
+    return manifest if manifest.get("attempt") == attempt.decode("ascii", errors="replace") else None
+
+
+def begin(directory, own_run):
+    with state_lock(directory):
+        previous = read_regular(directory, ATTEMPT, 128)
+        had_manifest = MANIFEST in os.listdir(directory)
+        stale = (previous is not None or had_manifest) and manifest_at(directory, previous) is None
+        cold = stale or has_run(directory, own_run)
+        attempt = uuid.uuid4().hex
+        publish(directory, ATTEMPT, attempt.encode(), replace=True)
+    print(attempt, int(cold))
+
+
+def record(directory, identity, attempt, own_run):
+    with state_lock(directory):
+        if read_regular(directory, ATTEMPT, 128) != attempt.encode() or has_run(directory, own_run):
+            raise ValueError("attempt superseded or another verifier is active")
+        stamps = {}
+        for name in sorted(os.listdir(directory)):
+            if STAMP.fullmatch(name):
+                data = read_regular(directory, name, 1024)
+                if data is not None and SUCCESS.fullmatch(data):
+                    stamps[name] = digest(data)
+        manifest = {"attempt": attempt, "environment": identity, "stamps": stamps}
+        publish(directory, MANIFEST, json.dumps(manifest).encode(), replace=True)
 
 
 def seed(source, destination, identity):
     origin, target = os.fstat(source), os.fstat(destination)
     if (origin.st_dev, origin.st_ino) == (target.st_dev, target.st_ino):
         raise ValueError("source and destination are the same cache")
-    if any(name.startswith("run.") for name in os.listdir(source)):
+    if has_run(source):
         raise ValueError("source verifier is still active")
-    data = read_regular(source, MANIFEST, 1024 * 1024)
-    if data is None:
-        raise ValueError("source has no regular completion manifest")
-    manifest = json.loads(data)
+    attempt = read_regular(source, ATTEMPT, 128)
+    manifest = manifest_at(source, attempt)
+    if manifest is None:
+        raise ValueError("source has no completion manifest for its latest attempt")
     if manifest["environment"] != identity:
         raise ValueError("source verification environment differs")
-    copied = preserved = skipped = 0
+    verified = {}
+    skipped = 0
     for name, expected in manifest["stamps"].items():
         if not STAMP.fullmatch(name):
             skipped += 1
@@ -148,11 +196,14 @@ def seed(source, destination, identity):
         proof = read_regular(source, name, 1024)
         if proof is None or not SUCCESS.fullmatch(proof) or digest(proof) != expected:
             skipped += 1
-        elif publish(destination, name, proof):
-            copied += 1
         else:
-            preserved += 1
-    print(f"[cbmc] cache seed: {copied} copied, {preserved} existing, {skipped} invalid")
+            verified[name] = proof
+    # The final check and destination publication must precede any later source begin.
+    with state_lock(source, shared=True):
+        if read_regular(source, ATTEMPT, 128) != attempt or has_run(source):
+            raise ValueError("source verification changed during import")
+        copied = sum(publish(destination, name, proof) for name, proof in verified.items())
+    print(f"[cbmc] cache seed: {copied} copied, {len(verified) - copied} existing, {skipped} invalid")
 
 
 def main():
@@ -162,8 +213,10 @@ def main():
         return
     identity, *source = args
     with cache_dir(Path.cwd()) as destination:
-        if action == "record":
-            record(destination, identity)
+        if action == "begin":
+            begin(destination, identity)
+        elif action == "record":
+            record(destination, identity, *source)
         elif action == "seed":
             with cache_dir(Path(source[0]).resolve(strict=True)) as previous:
                 seed(previous, destination, identity)
