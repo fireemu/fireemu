@@ -1,0 +1,14 @@
+Profile	Parameter	Form
+Strict	PageSize	Mixed
+Emulator	PageSize	Alias
+Strict	PageToken	Alias
+Emulator	PageToken	Duplicate
+Strict	OrderBy	Alias
+Emulator	OrderBy	Duplicate
+Strict	Mask	Mixed
+Emulator	Mask	Mixed
+Strict	ShowMissing	Alias
+Strict	ReadTime	Alias
+Emulator	ReadTime	Duplicate
+Strict	Transaction	Duplicate
+Emulator	Transaction	Duplicate

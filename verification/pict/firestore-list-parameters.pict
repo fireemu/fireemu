@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+Parameter: PageSize, PageToken, OrderBy, Mask, ShowMissing, ReadTime, Transaction
+Form: Duplicate, Alias, Mixed
+IF [Parameter] = "Transaction" THEN [Form] = "Duplicate";

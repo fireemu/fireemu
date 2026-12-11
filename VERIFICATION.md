@@ -192,6 +192,8 @@ These composite paths are checked by the Firestore rule suites, the 16-row null-
 
 For a valid signed foreign caller, the REST RunQuery refusal path also decodes the query and the consistency selector and validates the query structure before choosing the error response. Selector decoding is shared with the ordinary read path. Transaction acquisition, index processing, snapshot access, and clock observation stay in the ordinary read path. The foreign query PICT table checks the request and credential combinations directly, including invalid target IDs, malformed selectors, and signed credentials that expired in their issuer's store.
 
+The REST ListDocuments parameter matrix checks last-value scalar binding, strict proto aliases and accumulated mask paths. `FirestoreListParameterBinding` models decoded parameter sequences and checks that the final consistency selection uses the winning value. The first-value fault reproduces a disagreement. This model leaves token decoding and the transaction or snapshot protocol to their existing checks.
+
 ### Continuation and reservation lifetime
 
 An ordinary account wipe invalidates the in-flight continuations for the installed Auth namespace and removes that namespace's cache entries. Daemon restore and reset advance a generation even while the cache is empty. Publication also checks a named session's current epoch and the selected tenant's live incarnation. Failed or obsolete requests release only their own reservation ticket. Cache expiration and eviction can reuse the same credential key with a new ticket.

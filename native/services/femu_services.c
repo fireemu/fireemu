@@ -7888,6 +7888,7 @@ static bool parse_doc_fields_body(femu_slice_t body,
 
 static bool extract_query_masks_and_precond(const femu_qparams_t *qp,
                                             const char *mask_key,
+                                            const char *mask_alias,
                                             femu_arena_t *arena,
                                             femu_fs_mask_t *out_mask,
                                             femu_fs_precond_t *out_precond) {
@@ -7914,6 +7915,13 @@ static bool extract_query_masks_and_precond(const femu_qparams_t *qp,
       if (femu_parse_rfc3339(qp->vals[i], &inst, NULL) != FEMU_CLOCK_OK) return false;
       out_precond->has_update_time = true;
       out_precond->update_time = i128_to_ts(inst);
+    }
+  }
+  /* ListDocuments' strict alias is a separate repeated group, following the canonical group. */
+  if (mask_alias != NULL) {
+    femu_slice_t alias = femu_slice_from_cstr(mask_alias);
+    for (size_t i = 0U; i < qp->count; i++) {
+      if (femu_slice_eq(qp->keys[i], alias) && mcnt < 32U) fps[mcnt++] = qp->vals[i];
     }
   }
   if (mcnt > 0U) {
@@ -10373,6 +10381,26 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+/* Rust binds sorted names, so a strict proto alias outranks the camel-case spelling.
+ * Within either spelling the last occurrence wins, even when its value is empty. */
+static bool fs_list_query_scalar(const femu_qparams_t *qp, const char *name, const char *alias, femu_slice_t *out) {
+  femu_slice_t canonical = femu_slice_from_cstr(name);
+  femu_slice_t proto = alias != NULL ? femu_slice_from_cstr(alias) : femu_slice_from_bytes(NULL, 0U);
+  bool found = false;
+  for (size_t i = qp->count; i > 0U; i--) {
+    size_t index = i - 1U;
+    if (alias != NULL && femu_slice_eq(qp->keys[index], proto)) {
+      *out = qp->vals[index];
+      return true;
+    }
+    if (!found && femu_slice_eq(qp->keys[index], canonical)) {
+      *out = qp->vals[index];
+      found = true;
+    }
+  }
+  return found;
+}
+
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */
 static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t proj,
@@ -10390,36 +10418,37 @@ static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t *out_body) {
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
+  const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   femu_slice_t v;
-  if (femu_svc_get_qparam(qp, "pageSize", &v)) {
-    /* Production reads an int32, a leading `+` included, and names the text it could not read. */
-    bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
-    femu_slice_t digits = (strict && v.len > 1U && v.ptr[0] == '+') ? femu_slice_from_bytes(v.ptr + 1U, v.len - 1U) : v;
-    if (!parse_i64_decimal_slice(digits, &lreq.page_size) ||
-        (strict && (lreq.page_size > INT32_MAX || lreq.page_size < INT32_MIN))) {
+  if (fs_list_query_scalar(qp, "pageSize", strict ? "page_size" : NULL, &v)) {
+    /* The transcoder reads a signed int32 in either profile, with one optional sign. */
+    bool plus = v.len > 0U && v.ptr[0] == '+';
+    femu_slice_t digits = plus ? femu_slice_from_bytes(v.ptr + 1U, v.len - 1U) : v;
+    if ((plus && digits.len > 0U && digits.ptr[0] == '-') || !parse_i64_decimal_slice(digits, &lreq.page_size) ||
+        lreq.page_size > INT32_MAX || lreq.page_size < INT32_MIN) {
       (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                     fs_fmt(arena, "Invalid value at 'page_size' (TYPE_INT32), \"%.*s\"", (int)v.len, (const char *)v.ptr));
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
   }
-  if (femu_svc_get_qparam(qp, "showMissing", &v) && !fs_parse_bool_param(v, &lreq.show_missing)) {
+  if (fs_list_query_scalar(qp, "showMissing", strict ? "show_missing" : NULL, &v) && !fs_parse_bool_param(v, &lreq.show_missing)) {
     (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                   fs_fmt(arena, "Invalid value at 'show_missing' (TYPE_BOOL), \"%.*s\"", (int)v.len, (const char *)v.ptr));
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   lreq.order_by = femu_slice_from_cstr("");
-  (void)femu_svc_get_qparam(qp, "orderBy", &lreq.order_by);
+  (void)fs_list_query_scalar(qp, "orderBy", strict ? "order_by" : NULL, &lreq.order_by);
   femu_fs_precond_t pc_unused;
-  if (!extract_query_masks_and_precond(qp, "mask.fieldPaths", arena, &lreq.mask, &pc_unused)) {
+  if (!extract_query_masks_and_precond(qp, "mask.fieldPaths", strict ? "mask.field_paths" : NULL, arena, &lreq.mask, &pc_unused)) {
     FS_LIST_FAIL(fs_mask_failure(svc, arena, &lreq.mask));
   }
   lreq.page_token = femu_slice_from_cstr("");
-  (void)femu_svc_get_qparam(qp, "pageToken", &lreq.page_token);
+  (void)fs_list_query_scalar(qp, "pageToken", strict ? "page_token" : NULL, &lreq.page_token);
   femu_slice_t q_tx = femu_slice_from_cstr("");
   femu_slice_t q_rt = femu_slice_from_cstr("");
-  lreq.has_transaction = femu_svc_get_qparam(qp, "transaction", &q_tx) && q_tx.len > 0U;
-  lreq.has_read_time = femu_svc_get_qparam(qp, "readTime", &q_rt) && q_rt.len > 0U;
-  if (lreq.has_transaction && femu_base64_std_decode(q_tx, arena, &lreq.transaction) != FEMU_CRYPTO_OK) {
+  lreq.has_transaction = fs_list_query_scalar(qp, "transaction", NULL, &q_tx);
+  lreq.has_read_time = fs_list_query_scalar(qp, "readTime", strict ? "read_time" : NULL, &q_rt);
+  if (lreq.has_transaction && (q_tx.len == 0U || femu_base64_std_decode(q_tx, arena, &lreq.transaction) != FEMU_CRYPTO_OK)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   if (lreq.has_read_time && femu_parse_rfc3339(q_rt, &lreq.read_time, NULL) != FEMU_CLOCK_OK) {
@@ -13660,7 +13689,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
-        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &mask, &pc_unused)) {
+        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", NULL, arena, &mask, &pc_unused)) {
           return reply_svc_err(svc, fs_mask_failure(svc, arena, &mask), arena, out_status, out_reason, out_content_type,
                                out_body);
         }
@@ -13747,7 +13776,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_mask_t umask;
         femu_fs_precond_t pc;
         femu_value_t fields;
-        if (!extract_query_masks_and_precond(&qp, "updateMask.fieldPaths", arena, &umask, &pc) ||
+        if (!extract_query_masks_and_precond(&qp, "updateMask.fieldPaths", NULL, arena, &umask, &pc) ||
             !parse_doc_fields_body(req->body, arena, &fields, NULL)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -13778,7 +13807,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
         femu_fs_mask_t unused_m;
         femu_fs_precond_t pc;
-        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &unused_m, &pc)) {
+        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", NULL, arena, &unused_m, &pc)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_svc_err_t derr = femu_fs_delete_doc(

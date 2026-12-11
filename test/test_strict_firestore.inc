@@ -12,6 +12,7 @@
   X(test_strict_firestore_read_only_commit_refused) \
   X(test_strict_firestore_token_acceptance) \
   X(test_strict_firestore_list_documents_wording) \
+  X(test_strict_firestore_list_parameter_binding) \
   X(test_strict_firestore_gate_pairs)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
@@ -825,6 +826,119 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
     }
     sf_close(&c);
   }
+}
+
+/* REST ListDocuments repeats scalar names, binds strict aliases and collects every mask path. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_list_parameter_binding(void) {
+  static const char root[] = FSC_DOCS "/lst";
+  static const char data[] = "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"2\"},"
+                             "\"c\":{\"integerValue\":\"3\"}}}";
+  FILE *table = fopen("verification/pict/firestore-list-parameters.tsv", "r");
+  CHECK(table != NULL);
+  char row[64];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[12], parameter[16], form[12];
+    CHECK(sscanf(row, "%11s %15s %11s", profile, parameter, form) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool repeated = strcmp(form, "Duplicate") == 0;
+    bool alias = strcmp(form, "Alias") == 0;
+    CHECK(strict || strcmp(profile, "Emulator") == 0);
+    CHECK(repeated || alias || strcmp(form, "Mixed") == 0);
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    char at[64], query[2048];
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/d01", "", "owner", data, &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", at, sizeof(at)));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/d02", "", "owner", data, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/d03", "", "owner", data, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/lst/absent/sub/child", "", "owner", data, &rb) == 200U);
+
+    uint16_t status = 200U;
+    size_t count = 3U;
+    bool projected = false, second_field = false, second_page = false;
+    if (strcmp(parameter, "PageSize") == 0) {
+      snprintf(query, sizeof(query), "%s", repeated ? "pageSize=bad&pageSize=1" :
+               alias ? "page_size=1" : "page_size=1&pageSize=2");
+      count = repeated || strict ? 1U : alias ? 3U : 2U;
+    } else if (strcmp(parameter, "PageToken") == 0) {
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=1", "owner", NULL, &rb) == 200U);
+      char tok[512];
+      CHECK(fsc_json_str(rb, "nextPageToken", tok, sizeof(tok)));
+      snprintf(query, sizeof(query), repeated ? "pageSize=1&pageToken=bad&pageToken=%s" :
+               alias ? "pageSize=1&page_token=%s" : "pageSize=1&pageToken=bad&page_token=%s", tok);
+      second_page = repeated || strict;
+      count = 1U;
+      if (!second_page && !alias) status = 400U;
+    } else if (strcmp(parameter, "OrderBy") == 0) {
+      snprintf(query, sizeof(query), "%s", repeated ? "showMissing=true&orderBy=a&orderBy=" :
+               alias ? "showMissing=true&order_by=a" : "showMissing=true&order_by=&orderBy=a");
+      if (!repeated && (alias == strict)) status = 400U;
+      count = 4U;
+    } else if (strcmp(parameter, "Mask") == 0) {
+      snprintf(query, sizeof(query), "%s", repeated ? "mask.fieldPaths=a&mask.fieldPaths=b" :
+               alias ? "mask.field_paths=a" : "mask.field_paths=b&mask.fieldPaths=a");
+      projected = !alias || strict;
+      second_field = repeated || (!alias && strict);
+    } else if (strcmp(parameter, "ShowMissing") == 0) {
+      snprintf(query, sizeof(query), "%s", repeated ? "showMissing=false&showMissing=true" :
+               alias ? "show_missing=true" : "show_missing=true&showMissing=false");
+      count = repeated || strict ? 4U : 3U;
+    } else if (strcmp(parameter, "ReadTime") == 0) {
+      snprintf(query, sizeof(query), repeated ? "readTime=bad&readTime=%s" :
+               alias ? "read_time=%s" : "readTime=bad&read_time=%s", at);
+      count = repeated || strict ? 1U : 3U;
+      if (!repeated && !alias && !strict) status = 400U;
+    } else {
+      CHECK(strcmp(parameter, "Transaction") == 0 && repeated);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                    "{\"options\":{\"readOnly\":{}}}", &rb) == 200U);
+      char tok[128], escaped[sizeof(tok) * 3U];
+      CHECK(fsc_json_str(rb, "transaction", tok, sizeof(tok)));
+      size_t n = 0U;
+      for (size_t i = 0U; tok[i] != '\0'; i++) {
+        if (tok[i] == '+') {
+          memcpy(escaped + n, "%2B", 3U);
+          n += 3U;
+        } else {
+          escaped[n++] = tok[i];
+        }
+      }
+      escaped[n] = '\0';
+      snprintf(query, sizeof(query), "transaction=%s&transaction=", escaped);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, query, "owner", NULL, &rb) == 400U);
+      snprintf(query, sizeof(query), "transaction=bad%%21&transaction=%s", escaped);
+    }
+    uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", root, query, "owner", NULL, &rb);
+    if (got != status) fprintf(stderr, "%s %s: %s answered %u, want %u\n", profile, parameter, query, got, status);
+    CHECK(got == status);
+    if (got == 200U) {
+      CHECK(fsc_count(rb, "\"name\":") == count);
+      if (second_page) CHECK(fsc_has(rb, "/lst/d02\"") && !fsc_has(rb, "/lst/d01\""));
+      if (projected) {
+        CHECK(fsc_has(rb, "\"a\":") && !fsc_has(rb, "\"c\":"));
+        CHECK(fsc_has(rb, "\"b\":") == second_field);
+      }
+    }
+    /* Both profiles bind the same signed int32 and treat an empty final selector as present. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=%2B1", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_count(rb, "\"name\":") == 1U);
+    if (strict) {
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "page_size=1&pageSize=2", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_count(rb, "\"name\":") == 1U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=2&page_size=1", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_count(rb, "\"name\":") == 1U);
+    }
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=1&pageSize=2147483648", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=%2B-0", "owner", NULL, &rb) == 400U);
+    snprintf(query, sizeof(query), "readTime=%s&readTime=", at);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, query, "owner", NULL, &rb) == 400U);
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
 }
 
 /* The gate before Rules over profile x caller x ruleset x operation x transport, as the PICT table of the unit's
