@@ -27343,6 +27343,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_auth_import_account_display) \
   X(test_auth_import_last_refresh_pict) \
   X(test_auth_last_refresh_display_precision) \
+  X(test_auth_import_last_refresh_utc_roundtrip) \
   X(test_fs_conformance_batch_write) \
   X(test_fs_conformance_grpc_parity) \
   X(test_fs_conformance_error_messages) \

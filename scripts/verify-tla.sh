@@ -345,6 +345,7 @@ schedule_tlc AuthImportLastRefresh "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthImportLastRefresh rejected RejectedRowKept
 schedule_tlc_violation AuthImportLastRefresh replacement AcceptedMetadata
 schedule_tlc_violation AuthImportLastRefresh views ViewsAgree
+schedule_tlc_violation AuthImportLastRefresh outside OutsideValuePresent
 schedule_tlc MfaImportLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MfaImportLimit partial RejectedOverwritePreserved
 schedule_tlc OidcPendingPrune "$TLC_WORKERS_LIGHT"
