@@ -4,3 +4,6 @@ test_rtdb_7_initial_stream_flow
 test_rtdb_7_initial_stream_admission
 test_rtdb_7_stream_keepalive
 test_rtdb_7_stream_keepalive_limit
+test_rtdb_7_stream_notify
+test_rtdb_7_stream_notify_cases
+test_rtdb_7_stream_notify_fifo

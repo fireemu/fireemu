@@ -109,6 +109,13 @@ schedule_tlc RtdbSseKeepalive "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbSseKeepalive tooEarly DueOnly
 schedule_tlc_violation RtdbSseKeepalive overtake FirstSnapshot
 schedule_tlc_violation RtdbSseKeepalive stale SameGeneration
+schedule_tlc RtdbSseNotify "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbSseNotify overbook Capacity
+schedule_tlc_violation RtdbSseNotify leak ExactOwnership
+schedule_tlc_violation RtdbSseNotify early FirstSnapshot
+schedule_tlc_violation RtdbSseNotify reorder Fifo
+schedule_tlc_violation RtdbSseNotify stale SameGeneration
+schedule_tlc_violation RtdbSseNotify unauthorized OnlyOwner
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 # 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。

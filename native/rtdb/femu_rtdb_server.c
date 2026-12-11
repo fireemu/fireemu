@@ -18,10 +18,26 @@
  * `daemon.seed` is not carried by this build's configuration yet. */
 #define RTDB_DEFAULT_SEED (42ULL ^ 0x52544442ULL)
 
+typedef struct rtdb_subscription {
+  struct rtdb_subscription *next;
+  femu_conn_ref_t conn;
+  femu_rtdb_path_t path;
+  femu_rtdb_format_t format;
+  size_t ns_len;
+  uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+} rtdb_subscription_t;
+
 typedef struct {
   femu_server_t *srv;
   femu_rtdb_db_t *db;
+  rtdb_subscription_t *subscriptions;
 } rtdb_server_t;
+
+typedef struct {
+  rtdb_server_t *server;
+  femu_conn_ref_t conn;
+  rtdb_subscription_t *prepared;
+} rtdb_observation_t;
 
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
@@ -178,12 +194,112 @@ static bool path_is(femu_slice_t path, const char *text) {
   return path.len == len && memcmp(path.ptr, text, len) == 0;
 }
 
+static bool rtdb_prepare_owner_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                                      femu_rtdb_format_t format) {
+  rtdb_observation_t *observation = (rtdb_observation_t *)ctx;
+  rtdb_subscription_t *sub = (rtdb_subscription_t *)malloc(sizeof(*sub));
+  if (sub == NULL) return false;
+  if (ns.len > sizeof(sub->ns)) {
+    free(sub);
+    return false;
+  }
+  *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format, .ns_len = ns.len};
+  memcpy(sub->ns, ns.ptr, ns.len);
+  observation->prepared = sub;
+  return true;
+}
+
+static void remove_subscription(rtdb_server_t *server, rtdb_subscription_t *sub) {
+  if (sub == NULL) return;
+  rtdb_subscription_t **link = &server->subscriptions;
+  while (*link != NULL && *link != sub) link = &(*link)->next;
+  if (*link == sub) {
+    *link = sub->next;
+    free(sub);
+  }
+}
+
+static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *user) {
+  (void)srv;
+  (void)conn;
+  remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
+}
+
+/* If the write is inside the subscription, compare the write's raw view as well as preserving null writes.
+ * Otherwise compare only the subscription's output. The two snapshots bracket just this commit. */
+static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t *sub, const femu_rtdb_path_t *path,
+                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool inside) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return false;
+  const femu_rtdb_json_t *old_view, *new_view;
+  bool ok;
+  if (inside) {
+    ok = femu_rtdb_json_value_at(after, path, &arena, &new_view) == FEMU_RTDB_OK &&
+         femu_rtdb_json_value_at(before, path, &arena, &old_view) == FEMU_RTDB_OK;
+  } else {
+    ok = femu_rtdb_json_output(after, &sub->path, sub->format, &arena, &new_view) == FEMU_RTDB_OK &&
+         femu_rtdb_json_output(before, &sub->path, sub->format, &arena, &old_view) == FEMU_RTDB_OK;
+  }
+  bool different = false;
+  if (ok && inside && new_view->kind == FEMU_RTDB_JSON_NULL) {
+    /* Rust counts successful null writes inside an unfiltered subscription even when already absent. */
+    different = true;
+  } else if (ok) {
+    femu_rtdb_text_t old_text = {0}, new_text = {0};
+    ok = femu_rtdb_json_render(old_view, FEMU_RTDB_JSON_COMPACT, &old_text) &&
+         femu_rtdb_json_render(new_view, FEMU_RTDB_JSON_COMPACT, &new_text);
+    different = ok && !femu_slice_eq(femu_slice_from_bytes(old_text.bytes, old_text.len),
+                                     femu_slice_from_bytes(new_text.bytes, new_text.len));
+    femu_rtdb_text_free(&old_text);
+    femu_rtdb_text_free(&new_text);
+  }
+  femu_rtdb_text_t event = {0};
+  if (different) {
+    char printed[FEMU_RTDB_PATH_CAP_BYTES + 2U];
+    femu_slice_t relative = femu_slice_from_cstr("/");
+    const femu_rtdb_json_t *value = new_view;
+    if (inside) {
+      if (sub->path.len < path->len) {
+        size_t len = femu_rtdb_path_format(path, printed, sizeof(printed));
+        size_t skip = sub->path.len == 0U ? 0U : (size_t)sub->path.len + 1U;
+        relative = femu_slice_from_bytes((const uint8_t *)printed + skip, len - skip);
+      }
+      ok = femu_rtdb_json_output(after, path, sub->format, &arena, &value) == FEMU_RTDB_OK;
+    }
+    ok = ok && femu_rtdb_sse_put_event(relative, value, &event) &&
+         femu_product_stream_enqueue_owned(server->srv, sub->conn, &event.bytes, event.len, event.cap);
+  }
+  femu_rtdb_text_free(&event);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+static void rtdb_observe_put(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                             const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+  rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
+  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+    /* Sending can close this socket and remove its subscription. */
+    next = sub->next;
+    if (!femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
+    bool inside = femu_rtdb_path_contains(&sub->path, path);
+    if (!inside && !femu_rtdb_path_contains(path, &sub->path)) continue;
+    femu_conn_ref_t conn = sub->conn;
+    if (!rtdb_stream_change(server, sub, path, before, after, inside)) femu_product_stream_exhaust(server->srv, conn);
+  }
+}
+
 static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                               const femu_http1_req_t *req) {
   rtdb_server_t *server = (rtdb_server_t *)ctx;
   femu_rtdb_response_t response;
   femu_rtdb_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_rtdb_request_t request;
+  rtdb_observation_t observation = {.server = server, .conn = conn};
+  const femu_rtdb_rest_observer_t observer = {
+      .ctx = &observation,
+      .prepare_owner_stream = rtdb_prepare_owner_stream,
+      .committed_put = server->subscriptions != NULL ? rtdb_observe_put : NULL,
+  };
   memset(&response, 0, sizeof(response));
   for (size_t i = 0U; i < req->header_count; i++) {
     headers[i].name = req->headers[i].name;
@@ -197,7 +313,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   if (path_is(req->path_raw, "/.ws") || path_is(req->path_raw, "/.lp")) {
     femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, &response);
   } else {
-    femu_rtdb_rest_handle(server->db, &request, now_millis(srv), false, &response);
+    femu_rtdb_rest_handle_observed(server->db, &request, now_millis(srv), false, &observer, &response);
   }
   femu_http_header_t out[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   const char *content_type = NULL;
@@ -212,6 +328,13 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
     count++;
   }
   if (response.stream) {
+    rtdb_subscription_t *sub = observation.prepared;
+    void **user = femu_product_conn_user(srv, conn);
+    if (sub != NULL) {
+      sub->next = server->subscriptions;
+      server->subscriptions = sub;
+      *user = sub;
+    }
     femu_product_stream_connection_t connection = srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED
                                                       ? FEMU_PRODUCT_STREAM_CONNECTION_CLOSE
                                                       : FEMU_PRODUCT_STREAM_CONNECTION_IMPLICIT;
@@ -220,6 +343,8 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
         &response.body.bytes, response.body.len, response.body.cap);
     femu_rtdb_response_free(&response);
     if (result == FEMU_PRODUCT_INITIAL_LIMIT) {
+      *user = NULL;
+      remove_subscription(server, sub);
       const femu_http_header_t headers[] = {
           {femu_slice_from_cstr("Access-Control-Allow-Origin"), femu_slice_from_cstr("*")},
           {femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-cache")},
@@ -256,4 +381,5 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .create = rtdb_create,
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,
+    .on_close = rtdb_on_close,
 };

@@ -66,10 +66,10 @@ typedef struct femu_product_ops {
   size_t max_body_bytes;      /* HTTP/1 request body limit (0 = FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES) */
   size_t ws_max_message;      /* WebSocket frame and message limit (0 = FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE) */
   size_t max_pending_bytes;   /* queued output per connection (0 = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES) */
-  size_t max_retained_initial_bytes; /* capacity of owned initial bodies across this port (0 disables retention) */
+  size_t max_retained_initial_bytes; /* capacity of owned stream bodies across this port (0 disables retention) */
   femu_slice_t stream_keepalive;      /* static frame data for timed HTTP streams */
   uint32_t stream_keepalive_ms;       /* interval on the product clock (0 disables periodic output) */
-  uint32_t stream_keepalive_capacity; /* waiting keepalives before the stream ends */
+  uint32_t stream_keepalive_capacity; /* waiting owned chunks and keepalives before the stream ends */
   uint32_t header_timeout_ms; /* 0 = FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS */
   uint32_t ws_idle_ms;        /* 0 = FEMU_PRODUCT_DEFAULT_WS_IDLE_MS */
   uint32_t hold_ms;           /* 0 = FEMU_PRODUCT_DEFAULT_HOLD_MS */
@@ -127,6 +127,12 @@ femu_product_initial_result_t femu_product_stream_begin_owned_initial(
     femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason, const char *content_type,
     const femu_http_header_t *headers, size_t header_count, femu_product_stream_connection_t connection,
     uint8_t **bytes, size_t len, size_t capacity);
+/* Enqueue one complete owned chunk in FIFO order with timed frames. Success clears *owner. Failure leaves
+ * ownership with the caller, who ends a stream that can no longer deliver its updates. */
+bool femu_product_stream_enqueue_owned(femu_server_t *srv, femu_conn_ref_t conn, uint8_t **owner,
+                                       size_t len, size_t capacity);
+/* Stop accepting new frames, drain those already accepted, then send the final chunk and close. */
+void femu_product_stream_exhaust(femu_server_t *srv, femu_conn_ref_t conn);
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data);
 /* One server-sent event (`event:` line when `event` is not empty, one `data:` line per line of `data`). */
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data);

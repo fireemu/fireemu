@@ -5,7 +5,10 @@
   X(test_rtdb_7_initial_stream_flow) \
   X(test_rtdb_7_initial_stream_admission) \
   X(test_rtdb_7_stream_keepalive) \
-  X(test_rtdb_7_stream_keepalive_limit)
+  X(test_rtdb_7_stream_keepalive_limit) \
+  X(test_rtdb_7_stream_notify) \
+  X(test_rtdb_7_stream_notify_cases) \
+  X(test_rtdb_7_stream_notify_fifo)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -512,6 +515,208 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive_limit(void) {
     }
     rt7_close_reader(&srv, fd);
   }
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+static void rt7_expect_update(femu_server_t *srv, int fd, const char *path, const char *value) {
+  char event[384], wire[416];
+  uint8_t received[416];
+  int event_len = snprintf(event, sizeof(event), "event: put\ndata: {\"path\":\"%s\",\"data\":%s}\n\n", path, value);
+  CHECK(event_len > 0 && (size_t)event_len < sizeof(event));
+  int wire_len = snprintf(wire, sizeof(wire), "%X\r\n%s\r\n", (unsigned)event_len, event);
+  CHECK(wire_len > 0 && (size_t)wire_len < sizeof(wire));
+  rt7_drain_snapshot(srv, fd, received, 0U, (size_t)wire_len);
+  CHECK(memcmp(received, wire, (size_t)wire_len) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  const char *target = "/notify/key.json?ns=demo-test";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  uint8_t buf[512];
+  int fd = m7_connect_loopback(port);
+  bool closed = false;
+  const char *req = "GET /notify.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\n"
+                    "Accept: text/event-stream\r\nAuthorization: Bearer owner\r\n\r\n";
+  (void)si_ask(&srv, fd, req, buf, sizeof(buf), "data: {\"path\":\"/\",\"data\":null}\n\n\r\n", &closed);
+  CHECK(rt5_status_of((const char *)buf) == 200U && !closed);
+  CHECK(rt5_status_of(s3_send(&srv, port, "PUT", target, owner, "123", 3U, (char *)buf, sizeof(buf))) == 200U);
+  rt7_expect_update(&srv, fd, "/key", "123");
+  CHECK(rt5_status_of(s3_send(&srv, port, "DELETE", target, owner, NULL, 0U, (char *)buf, sizeof(buf))) == 200U);
+  rt7_expect_update(&srv, fd, "/key", "null");
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_notify_write(femu_server_t *srv, const char *method, const char *target, const char *headers,
+                             const char *body, uint16_t status) {
+  char received[512];
+  uint16_t port = srv->bound_product_port[FEMU_PRODUCT_DATABASE];
+  CHECK(rt5_status_of(s3_send(srv, port, method, target, headers, body, body == NULL ? 0U : strlen(body),
+                             received, sizeof(received))) == status);
+}
+
+static int rt7_open_listener(femu_server_t *srv, const char *target, const char *headers, const char *initial) {
+  char req[512], end[256];
+  uint8_t buf[768];
+  int n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n%s\r\n",
+                   target, headers);
+  int len = snprintf(end, sizeof(end), "event: put\ndata: {\"path\":\"/\",\"data\":%s}\n\n\r\n", initial);
+  CHECK(n > 0 && (size_t)n < sizeof(req) && len > 0 && (size_t)len < sizeof(end));
+  bool closed = false;
+  int fd = m7_connect_loopback(srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
+  (void)si_ask(srv, fd, req, buf, sizeof(buf), end, &closed);
+  CHECK(!closed && rt5_status_of((const char *)buf) == 200U && strstr((const char *)buf, end) != NULL);
+  return fd;
+}
+
+static void rt7_notify_case(const char *listener, const char *location, const char *effect) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char rules[] = "{\"rules\":{\".read\":true,\".write\":true}}";
+  static const char initial[] = "{\"kid\":1,\"other\":3}";
+  bool child = strcmp(location, "child") == 0;
+  bool same = strcmp(location, "same") == 0;
+  bool ancestor = strcmp(location, "ancestor") == 0;
+  bool foreign = strcmp(location, "foreign") == 0;
+  CHECK(child || same || ancestor || foreign || strcmp(location, "disjoint") == 0);
+  bool equal = strcmp(effect, "equal") == 0;
+  bool remove = strcmp(effect, "delete") == 0;
+  CHECK(equal || remove || strcmp(effect, "put") == 0);
+  bool owner_listener = strcmp(listener, "owner") == 0;
+  bool public_listener = strcmp(listener, "public") == 0;
+  bool ranged = strcmp(listener, "ranged") == 0;
+  CHECK(owner_listener || public_listener || ranged);
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner, rules, 200U);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-other", owner, rules, 200U);
+  rt7_notify_write(&srv, "PUT", "/branch/stream.json?ns=demo-test", owner, initial, 200U);
+  rt7_notify_write(&srv, "PUT", "/branch/stream.json?ns=demo-other", owner, initial, 200U);
+  rt7_notify_write(&srv, "PUT", "/branch/streamline.json?ns=demo-test", owner, "1", 200U);
+
+  const char *target = ranged ? "/branch/stream.json?ns=demo-test&orderBy=%22%24key%22&startAt=%22kid%22"
+                              : "/branch/stream.json?ns=demo-test";
+  int fd = rt7_open_listener(&srv, target, public_listener ? "" : owner, initial);
+  const char *write_target = child ? "/branch/stream/kid.json?ns=demo-test"
+                            : same ? "/branch/stream.json?ns=demo-test"
+                            : ancestor ? "/branch.json?ns=demo-test"
+                            : foreign ? "/branch/stream/kid.json?ns=demo-other"
+                            : "/branch/streamline.json?ns=demo-test";
+  const char *value = child || foreign || (!same && !ancestor) ? (equal ? "1" : "2")
+                      : same ? (equal ? initial : "{\"next\":7}")
+                      : equal ? "{\"stream\":{\"kid\":1,\"other\":3}}"
+                              : "{\"stream\":{\"next\":8}}";
+  /* The listener's owner access is independent of the writer's permission from the loaded rules. */
+  rt7_notify_write(&srv, remove ? "DELETE" : "PUT", write_target, "", remove ? NULL : value, 200U);
+  if (owner_listener && !equal && (child || same || ancestor)) {
+    const char *event_value = child ? (remove ? "null" : "2")
+                            : remove ? "null"
+                            : ancestor ? "{\"next\":8}" : "{\"next\":7}";
+    rt7_expect_update(&srv, fd, child ? "/kid" : "/", event_value);
+  }
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_cases(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-notify.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t cases = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char listener[16], location[16], effect[16];
+    CHECK(sscanf(line, "%15s %15s %15s", listener, location, effect) == 3);
+    rt7_notify_case(listener, location, effect);
+    cases++;
+  }
+  CHECK(fclose(rows) == 0 && cases >= 18U);
+
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char condition[] = "Authorization: Bearer owner\r\nIf-Match: never-matches\r\n";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, true, false);
+  int fd = rt7_open_listener(&srv, "/notify.json?ns=demo-test&orderBy=%22%24key%22", owner, "null");
+  const char *target = "/notify/a%22b.json?ns=demo-test";
+  rt7_notify_write(&srv, "PUT", target, "", "1", 401U);
+  rt7_notify_write(&srv, "PUT", target, condition, "1", 412U);
+  rt7_notify_write(&srv, "PATCH", "/notify.json?ns=demo-test", owner, "{\"a\\\"b\":1}", 200U);
+  rt7_notify_write(&srv, "PUT", target, owner, "1", 200U);
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
+  rt7_notify_write(&srv, "PUT", target, owner, "1.0", 200U);
+  CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
+  rt7_notify_write(&srv, "PUT", target, owner, "2", 200U);
+  rt7_expect_update(&srv, fd, "/a\\\"b", "2");
+  rt7_notify_write(&srv, "DELETE", target, owner, NULL, 200U);
+  rt7_expect_update(&srv, fd, "/a\\\"b", "null");
+  rt7_notify_write(&srv, "DELETE", target, owner, NULL, 200U);
+  rt7_expect_update(&srv, fd, "/a\\\"b", "null");
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_fifo(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  const char *first = "/large/first.json?ns=demo-test";
+  const char *second = "/large/second.json?ns=demo-test";
+  const size_t port = FEMU_PRODUCT_DATABASE;
+  femu_server_t srv;
+  femu_profile_t profile;
+  g_si_now = 1000ULL;
+  femu_product_port_set_clock(si_clock);
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  femu_product_ops_t ops = *srv.product_ops[port];
+  srv.product_ops[port] = &ops;
+  rt7_seed_snapshot(&srv, rt7_large_leaf_len);
+  for (unsigned mode = 0U; mode < 3U; mode++) {
+    int fd = rt7_open_snapshot(&srv, true, "large");
+    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
+    size_t initial = srv.product_retained_initial_bytes[port];
+    CHECK(initial > 0U);
+    ops.stream_keepalive_capacity = mode == 1U ? 2U : 1024U;
+    ops.max_retained_initial_bytes = mode == 2U ? initial + 128U : FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
+    g_si_now += rt7_keepalive_period;
+    (void)femu_server_step(&srv, 0);
+    rt7_notify_write(&srv, "PUT", first, owner, "11", 200U);
+    CHECK(srv.product_retained_initial_bytes[port] == initial + 128U);
+    rt7_notify_write(&srv, "PUT", second, owner, "22", 200U);
+    CHECK(srv.product_retained_initial_bytes[port] == initial + (mode == 0U ? 256U : 128U));
+    g_si_now += rt7_keepalive_period;
+    (void)femu_server_step(&srv, 0);
+
+    rt7_keepalive_read_initial(&srv, fd, true, true);
+    rt7_keepalive_receive(&srv, fd, true, 1U);
+    rt7_expect_update(&srv, fd, "/first", "11");
+    bool closed = false;
+    if (mode == 0U) {
+      rt7_expect_update(&srv, fd, "/second", "22");
+      rt7_keepalive_receive(&srv, fd, true, 1U);
+      CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
+    } else {
+      uint8_t end[32];
+      CHECK(si_read_until(&srv, fd, end, sizeof(end), 0U, NULL, &closed) == 5U);
+      CHECK(closed && memcmp(end, "0\r\n\r\n", 5U) == 0);
+    }
+    rt7_close_reader(&srv, fd);
+    CHECK(srv.product_retained_initial_bytes[port] == 0U);
+    ops.max_retained_initial_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
+    rt7_notify_write(&srv, "DELETE", first, owner, NULL, 200U);
+    rt7_notify_write(&srv, "DELETE", second, owner, NULL, 200U);
+  }
+  int reused = rt7_open_listener(&srv, "/another.json?ns=demo-test", owner, "null");
+  rt7_notify_write(&srv, "PUT", first, owner, "11", 200U);
+  bool closed = false;
+  CHECK(si_quiet(&srv, reused, 1, &closed) == 0U && !closed);
+  rt7_close_reader(&srv, reused);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);
 }

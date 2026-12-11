@@ -345,10 +345,26 @@ void femu_rtdb_response_free(femu_rtdb_response_t *response);
 const char *femu_rtdb_response_header(const femu_rtdb_response_t *response, const char *name);
 
 /* `Database::handle_from`: handles one request at the server time `now_ms`. `remote` is a peer that is not loopback
- * (the rules route answers loopback peers only). The answer is always filled; a request that ran out of memory is
- * answered 500 and changes nothing. */
+ * (the rules route answers loopback peers only). The answer is always filled. If rendering fails after a write
+ * commits, the write stays committed and the request receives a 500. */
 void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                            femu_rtdb_response_t *response);
+
+/* Hooks run in the reactor while the request and its borrowed values are alive. prepare_owner_stream is
+ * called only for an authorized, unfiltered owner subscription. A false return refuses the initial response.
+ * committed_put observes an ordinary PUT or DELETE before its response body is built. */
+typedef struct {
+  void *ctx;
+  bool (*prepare_owner_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format);
+  void (*committed_put)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                        const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
+} femu_rtdb_rest_observer_t;
+
+void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
+                                    const femu_rtdb_rest_observer_t *observer, femu_rtdb_response_t *response);
+
+/* A compact SSE put event, using a relative path that starts with a slash. */
+bool femu_rtdb_sse_put_event(femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out);
 
 /* The interim refusal of what this build does not serve yet: 400 with a JSON error naming the unit, and
  * `response->pending` set. It is the only place such an answer is made. */

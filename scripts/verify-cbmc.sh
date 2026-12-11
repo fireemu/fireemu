@@ -223,6 +223,7 @@ done
 harness verification/cbmc/verify_product_initial_stream.c proof_product_initial_stream_policy 0 "" "--unwind 2"
 harness verification/cbmc/verify_product_initial_flow.c proof_product_initial_flow 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_queue 0 "" "--unwind 4 --unsigned-overflow-check --memory-leak-check"
 
 # A strict SAML configuration and its creation sequence are published together.
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \

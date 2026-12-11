@@ -1,0 +1,10 @@
+listener	location	effect
+owner	child	put
+owner	child	delete
+owner	same	put
+owner	ancestor	put
+owner	disjoint	put
+owner	foreign	put
+owner	child	equal
+public	child	put
+ranged	child	put

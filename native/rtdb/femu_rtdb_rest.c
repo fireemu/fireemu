@@ -375,6 +375,7 @@ typedef struct {
   femu_rtdb_db_t *db;
   const femu_rtdb_request_t *request;
   femu_rtdb_response_t *response;
+  const femu_rtdb_rest_observer_t *observer;
   femu_arena_t *arena;
   int64_t now_ms;
   femu_slice_t ns;
@@ -1124,21 +1125,37 @@ static bool initial_stream_view(rest_call_t *call, const femu_rtdb_query_t *quer
          selection_json(call, selected->keys, values, selected->count, out);
 }
 
-static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *query) {
-  static const char start[] = "event: put\ndata: {\"path\":\"/\",\"data\":";
+bool femu_rtdb_sse_put_event(femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out) {
+  static const char start[] = "event: put\ndata: {\"path\":";
+  static const char data[] = ",\"data\":";
   static const char end[] = "}\n\n";
+  femu_rtdb_json_t quoted_path = {.kind = FEMU_RTDB_JSON_STRING, .text = path.ptr, .text_len = path.len};
+  /* The compact JSON renderer escapes line breaks in strings, so this is a single SSE data line. */
+  return femu_rtdb_text_append(out, (const uint8_t *)start, sizeof(start) - 1U) &&
+         femu_rtdb_json_render(&quoted_path, FEMU_RTDB_JSON_COMPACT, out) &&
+         femu_rtdb_text_append(out, (const uint8_t *)data, sizeof(data) - 1U) &&
+         femu_rtdb_json_render(value, FEMU_RTDB_JSON_COMPACT, out) &&
+         femu_rtdb_text_append(out, (const uint8_t *)end, sizeof(end) - 1U);
+}
+
+static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *query) {
   femu_rtdb_response_t *response = call->response;
   const femu_rtdb_json_t *view;
-  /* The compact JSON renderer escapes line breaks in strings, so this is a single SSE data line. */
   femu_rtdb_query_result_t selected = {0};
   bool ok = initial_stream_view(call, query, &selected, &view) &&
-            femu_rtdb_text_append(&response->body, (const uint8_t *)start, sizeof(start) - 1U) &&
-            femu_rtdb_json_render(view, FEMU_RTDB_JSON_COMPACT, &response->body) &&
-            femu_rtdb_text_append(&response->body, (const uint8_t *)end, sizeof(end) - 1U);
+            femu_rtdb_sse_put_event(femu_slice_from_cstr("/"), view, &response->body);
   femu_rtdb_query_result_destroy(&selected); /* Member names borrow the selected keys until rendering completes. */
   if (!ok) {
     answer_out_of_memory(response);
     return;
+  }
+  if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_owner_stream != NULL &&
+      call->access == FEMU_RTDB_ACCESS_OWNER && query == NULL && !femu_rtdb_path_is_priority(&call->path)) {
+    femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
+    if (!call->observer->prepare_owner_stream(call->observer->ctx, call->ns, &call->path, format)) {
+      answer_out_of_memory(response);
+      return;
+    }
   }
   response->status = 200U;
   response->stream = true;
@@ -1285,7 +1302,15 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
+  bool observed = call->observer != NULL && call->observer->committed_put != NULL &&
+                  !femu_rtdb_path_is_priority(&call->path);
+  femu_rtdb_tree_t before;
+  if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);
+  if (observed) {
+    if (err == FEMU_RTDB_OK) call->observer->committed_put(call->observer->ctx, call->ns, &call->path, &before, tree);
+    femu_rtdb_tree_destroy(&before);
+  }
   if (err != FEMU_RTDB_OK) {
     answer_write_refusal(call, err, body);
   } else if (!answer_written(call, tree, value, &written, call->want_etag || (!call->has_if_match && call->has_if_none_match))) {
@@ -1843,8 +1868,8 @@ static void dispatch(rest_call_t *call) {
   }
 }
 
-void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
-                           femu_rtdb_response_t *response) {
+void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
+                                    const femu_rtdb_rest_observer_t *observer, femu_rtdb_response_t *response) {
   femu_arena_t arena;
   rest_call_t call;
   reset_answer(response);
@@ -1856,6 +1881,7 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
   call.db = db;
   call.request = request;
   call.response = response;
+  call.observer = observer;
   call.arena = &arena;
   call.now_ms = now_ms;
   size_t path_len = 0U;
@@ -1872,4 +1898,10 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
     answer_error(response, 500U, "The answer is larger than this server sends");
   }
   femu_arena_destroy(&arena);
+}
+
+
+void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
+                           femu_rtdb_response_t *response) {
+  femu_rtdb_rest_handle_observed(db, request, now_ms, remote, NULL, response);
 }
