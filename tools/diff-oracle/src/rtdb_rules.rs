@@ -51,7 +51,10 @@ fn reference(body: &[u8]) -> (String, bool) {
 
 fn reference_refusal(error: RulesError, diagnostics: Result<(Vec<RulesError>, bool), RulesError>) -> (String, bool) {
     // The reference turns scoped thread spawn failures into RulesError in both wrappers.
-    let transient = |error: &RulesError| error.message.starts_with("Could not start reading the rules: ");
+    let transient = |error: &RulesError| {
+        error.message.starts_with("Could not start reading the rules: ")
+            || error.message.starts_with("Could not start checking the rules: ")
+    };
     let reusable = !transient(&error) && !diagnostics.as_ref().err().is_some_and(transient);
     let detail = diagnostics.ok().map_or_else(
         || format!("{error}\n"),
@@ -77,11 +80,19 @@ mod reference_tests {
     #[test]
     fn transient_compile_and_diagnostics_refusals_are_not_reusable() {
         let error = |message: &str| RulesError { line: 1, column: 1, message: message.to_owned() };
-        let message = "Could not start reading the rules: thread resource exhausted";
         let (stable, reusable) = reference_refusal(error("Parse error."), Ok((Vec::new(), false)));
         assert!(reusable);
-        assert_eq!(reference_refusal(error("Parse error."), Err(error(message))), (stable, false));
-        assert!(!reference_refusal(error(message), Ok((Vec::new(), false))).1);
+        for stage in ["reading", "checking"] {
+            let message = format!("Could not start {stage} the rules: thread resource exhausted");
+            let (answer, reusable) = reference_refusal(error(&message), Ok((Vec::new(), false)));
+            assert!(answer.starts_with("err\t"));
+            assert!(!reusable, "transient compile refusal at {stage}");
+            assert_eq!(
+                reference_refusal(error("Parse error."), Err(error(&message))),
+                (stable.clone(), false),
+                "transient diagnostics refusal at {stage}"
+            );
+        }
     }
 }
 
