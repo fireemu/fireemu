@@ -1,0 +1,3 @@
+Profile: Strict, Emulator
+Timestamp: Missing, Null, Number, Invalid, Utc, Offset, Whole, Precise, PreEpoch
+Operation: New, Duplicate, Overwrite

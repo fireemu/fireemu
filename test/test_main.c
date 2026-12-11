@@ -20610,6 +20610,8 @@ static FEMU_TEST_NOINLINE void test_fs_list_collection_ids_clock(void) {
   CHECK(checked == 7U && fclose(matrix) == 0);
 }
 
+#include "test_auth_import_last_refresh.inc"
+
 static FEMU_TEST_NOINLINE void test_auth_import_account_display(void) {
   FILE *matrix = fopen("verification/pict/auth-import-display.tsv", "r");
   char row[128];
@@ -27339,6 +27341,8 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_list_collection_ids_cursor_scope) \
   X(test_fs_list_collection_ids_clock) \
   X(test_auth_import_account_display) \
+  X(test_auth_import_last_refresh_pict) \
+  X(test_auth_last_refresh_display_precision) \
   X(test_fs_conformance_batch_write) \
   X(test_fs_conformance_grpc_parity) \
   X(test_fs_conformance_error_messages) \

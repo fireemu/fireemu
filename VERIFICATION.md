@@ -190,6 +190,16 @@ python3 test/differential/firestore_grpc_kindless_list.py --reference /path/to/f
 python3 -m unittest discover -s test/differential -p test_firestore_grpc_kindless_list.py
 ```
 
+## Auth imported last-refresh timestamp and account display
+
+Batch import reads `lastRefreshAt` with the same RFC 3339 parser used for stored accounts and preserves the instant at millisecond precision. Missing and invalid optional input leaves the field absent in an accepted row. A refused duplicate keeps the previous account and its timestamp. Account lookup and download format whole seconds without fractional digits in strict mode, and the emulator profile uses three fractional digits. Other millisecond values display three digits in both profiles. The internal account representation continues to write three digits.
+
+`AuthImportLastRefresh` checks a finite model of replacement, rejection and subsequent lookup and listing. Its negative controls publish a refused row, keep old metadata during an accepted replacement, or lose the timestamp in the listing view. The model abstracts decoding, the backing store and timestamp formatting. The PICT fixture and public Rust comparison cover those adapter behaviors, including offset normalization, pre-epoch truncation, omitted and invalid values, duplicate and overwrite requests, and ordinary accounts at whole and fractional seconds.
+
+```sh
+python3 test/differential/auth_import_last_refresh.py --reference /path/to/fireemu --native build/femu_cli
+```
+
 ## Reproducing Locally
 
 ```sh
