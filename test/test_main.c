@@ -20197,6 +20197,16 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
     CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/mid", "", "owner", NULL, &body) == 404U);
     CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/last", "", "owner", NULL, &body) == 404U);
   }
+  const char *last_error = "{\"writes\":[{},{\"update\":{\"name\":\"" FSC_NAME "/batch/last\",\"fields\":{\"v\":{\"integerValue\":\"bad\"}}}}]}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", last_error, &body) == 400U);
+  CHECK(fsc_has(body, "writes[1].update.fields[0].value.integer_value"));
+  femu_json_val_t parsed;
+  CHECK(femu_json_parse(femu_slice_from_cstr("{\"z\":1,\"a\":2,\"z\":3}"), &arena, &parsed) == FEMU_JSON_OK);
+  const femu_json_member_t *items = parsed.u.object_val.members;
+  CHECK(parsed.u.object_val.count == 2U && items[1].value->u.int64_val == 3);
+  CHECK(femu_json_parsed_member_source_cmp(items, items) == 0);
+  CHECK(femu_json_parsed_member_source_cmp(items, items + 1U) > 0);
+  CHECK(femu_json_parsed_member_source_cmp(items + 1U, items) < 0);
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

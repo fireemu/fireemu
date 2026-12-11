@@ -11486,7 +11486,8 @@ static femu_svc_err_t fs_batch_write_check(femu_services_t *svc,
                                            femu_slice_t db,
                                            const fs_write_op_t *ops,
                                            size_t wcnt,
-                                           femu_arena_t *arena) {
+                                           femu_arena_t *arena,
+                                           bool rest) {
   for (size_t i = 0U; i < wcnt; i++) {
     femu_doc_path_view_t vw;
     if (fs_parse_doc_name(arena, ops[i].doc_name, &vw) != FEMU_PATH_OK ||
@@ -11508,8 +11509,9 @@ static femu_svc_err_t fs_batch_write_check(femu_services_t *svc,
     qsort(names, wcnt, sizeof(femu_slice_t), fs_slice_qsort_cmp);
     for (size_t i = 1U; i < wcnt; i++) {
       if (femu_slice_eq(names[i - 1U], names[i])) {
-        return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                       "the same document cannot be written more than once in a single request");
+        const char *message = "the same document cannot be written more than once in a single request";
+        return rest ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message)
+                    : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message);
       }
     }
   }
@@ -11710,7 +11712,7 @@ static bool rest_batch_write(femu_services_t *svc,
       FS_LIST_FAIL(op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
     }
   }
-  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena);
+  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena, true);
   if (check_err != FEMU_SVC_OK) FS_LIST_FAIL(check_err);
 
   svc_buf_t results;
@@ -16518,7 +16520,7 @@ static void grpc_batch_write(femu_services_t *svc,
     }
     wi++;
   }
-  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena);
+  femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena, false);
   if (check_err != FEMU_SVC_OK) {
     grpc_fail(svc, check_err, out_grpc_status, out_grpc_msg);
     return;

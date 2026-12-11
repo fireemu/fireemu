@@ -99,6 +99,12 @@ def exercise(binary, profile, reference, rows, records):
                 assert state[0] == (200 if applied or existing else 404), (row, name, state)
                 if state[0] == 200:
                     assert state[1]["fields"] == ({"v": integer("1")} if applied else {"old": integer("42")})
+        duplicate = update(RESOURCE + "/batchDuplicate/first")
+        other = update(RESOURCE + "/batchDuplicate/last")
+        observations["duplicate"] = request(host, "POST", DOCS + ":batchWrite", {"writes": [duplicate, other, duplicate]})
+        for suffix in ("first", "last"):
+            observations["duplicate", suffix] = request(host, "GET", DOCS + "/batchDuplicate/" + suffix)
+            assert observations["duplicate", suffix][0] == 404
         rng = random.Random(58)
         for i in range(24):
             fields = [f"k{n}" for n in range(rng.randrange(2, 24))]
