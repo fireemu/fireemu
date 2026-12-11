@@ -174,6 +174,12 @@ The same opt-in parser maps the bare token `-0` to a binary64 zero with a negati
 
 `StorageCopyContentType` models the destination write and read for an omitted, empty, long, non-string, or control-character content type. It checks that a refusal leaves the destination unchanged and a read preserves the stored value. Its negative controls drop an explicit empty value, reject a long override, or overwrite the copy source. The model abstracts the JSON parser and the version store. The PICT-driven runtime checks cover both profiles and copy verbs, and a strict-profile test reads from a retained source generation with the persisted empty-content marker.
 
+## Firestore gRPC ListDocuments without a collection ID
+
+An omitted or empty collection ID lists existing documents in all collections directly below the parent. The existing query engine supplies ordering and snapshot reads. The list cursor binds the project, database, parent, collection selector and result-shaping options. A kindless page in default order resumes using the query engine’s document-reference ordering, including collection IDs that share a prefix. Strict mode accepts name-ascending order and refuses `show_missing` without a collection ID. The emulator profile leaves missing documents out and accepts explicit ordering when `show_missing` is absent. The list authorizer represents both unknown direct path segments when applying Firestore rules.
+
+`FirestoreKindlessList` checks a finite model of page continuation over a fixed snapshot. Its invariants check the requested parent and collection, increasing name order, cursor progress and completion. Negative controls remove the parent restriction, restart at the beginning, accept continuation under a different listing, or order a cursor by the raw resource string. The model abstracts the actual data store, token encoding and rule evaluation. The native tests replay the PICT table through the gRPC service, and the Rust differential replays it through both public HTTP/2 endpoints.
+
 ## Reproducing Locally
 
 ```sh

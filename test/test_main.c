@@ -21167,6 +21167,8 @@ static void fsc_pb_join(const uint8_t *msg, size_t len, unsigned field_no, unsig
  * are for the owner alone while a ruleset is loaded, whatever it allows (`rules.rs`
  * require_owner), and ListDocuments is a `list` query the rules judge, the page size as its
  * limit. */
+#include "test_fs_kindless_list.inc"
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_listings(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -21388,11 +21390,6 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_grpc_listings(void) {
           3U);
     free(framed);
   }
-  /* Without a collection id the reference lists every collection below the parent; that listing
-   * is not served here. */
-  n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
-  CHECK(fsc_grpc(&svc, &arena, now, "ListDocuments", "Bearer owner", pb, n, &gmsg, &framed, &framed_len, NULL) == 12U);
-  free(framed);
 
   /* BatchWrite (`1: database, 2: writes`): each write its own commit and status. */
   static const char kDb[] = "projects/p1/databases/(default)";
@@ -27261,6 +27258,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_conformance_grpc_parity) \
   X(test_fs_conformance_error_messages) \
   X(test_fs_conformance_grpc_listings) \
+  X(test_fs_grpc_kindless_list_pict) \
   X(test_fs_conformance_query_parse_refusals) \
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \
