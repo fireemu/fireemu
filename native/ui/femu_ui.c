@@ -1143,20 +1143,79 @@ static const char *mode_name(femu_appcheck_mode_t m) {
   }
 }
 
+static int app_summary_cmp(const void *a, const void *b) {
+  const femu_appcheck_app_summary_t *x = a;
+  const femu_appcheck_app_summary_t *y = b;
+  int project_order = strcmp(x->project_id, y->project_id);
+  return project_order != 0 ? project_order : strcmp(x->app_id, y->app_id);
+}
+
+static void put_app_summary(ui_buf_t *body, const femu_appcheck_app_summary_t *app) {
+  buf_puts(body, "{\"appId\":");
+  buf_json_str(body, femu_slice_from_cstr(app->app_id));
+  buf_putf(body, ",\"dynamicTokenCount\":%zu,\"enabled\":%s,\"projectId\":",
+           app->dynamic_token_count, app->enabled ? "true" : "false");
+  buf_json_str(body, femu_slice_from_cstr(app->project_id));
+  buf_puts(body, ",\"projectNumber\":");
+  buf_json_str(body, femu_slice_from_cstr(app->project_number));
+  buf_putf(body, ",\"staticDigestCount\":%zu}", app->static_digest_count);
+}
+
+static femu_product_verdict_t app_check_summary(femu_server_t *srv, femu_conn_ref_t conn,
+                                                 const femu_http1_req_t *req) {
+  const femu_appcheck_t *ac = srv->services.appcheck;
+  femu_appcheck_summary_t summary = femu_appcheck_summary(ac);
+  char project[FEMU_HTTP1_MAX_HEADER_BYTES + 1U];
+  size_t project_len = 0U;
+  bool filtered = req->query_raw.len > 0U &&
+                  query_param(req->query_raw, "project", project, sizeof(project), &project_len);
+  femu_slice_t selected = femu_slice_from_bytes((const uint8_t *)project, project_len);
+  femu_appcheck_app_summary_t *apps = NULL;
+  if (summary.app_count > 0U) {
+    apps = calloc(summary.app_count, sizeof(*apps));
+    if (apps == NULL) return answered_error(srv, conn, req, 500U, "INTERNAL");
+  }
+  size_t count = 0U;
+  for (size_t i = 0U; i < summary.app_count; i++) {
+    femu_appcheck_app_summary_t app;
+    if (femu_appcheck_app_summary(ac, i, &app) &&
+        (!filtered || femu_slice_eq(femu_slice_from_cstr(app.project_id), selected))) {
+      apps[count++] = app;
+    }
+  }
+  if (count > 1U) qsort(apps, count, sizeof(*apps), app_summary_cmp);
+  ui_buf_t body = {0};
+  buf_puts(&body, "{\"apps\":[");
+  for (size_t i = 0U; i < count; i++) {
+    if (i > 0U) buf_puts(&body, ",");
+    put_app_summary(&body, &apps[i]);
+  }
+  free(apps);
+  buf_puts(&body, "],\"enabled\":true,\"kid\":");
+  if (summary.kid == NULL) buf_puts(&body, "null");
+  else buf_json_str(&body, femu_slice_from_cstr(summary.kid));
+  buf_putf(&body,
+           ",\"modes\":[{\"mode\":\"%s\",\"service\":\"auth\"},{\"mode\":\"%s\",\"service\":\"firestore\"},"
+           "{\"mode\":\"%s\",\"service\":\"storage\"}],\"tokenTtlSeconds\":%lld}",
+           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_AUTH)),
+           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE)),
+           mode_name(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_STORAGE)), (long long)summary.token_ttl_seconds);
+  if (body.oom) {
+    buf_free(&body);
+    return answered_error(srv, conn, req, 500U, "INTERNAL");
+  }
+  reply_json(srv, conn, req->keep_alive, 200U, femu_slice_from_bytes((const uint8_t *)body.p, body.len), true);
+  buf_free(&body);
+  return FEMU_PRODUCT_REPLIED;
+}
+
 static femu_product_verdict_t front_app_check(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                               const femu_http1_req_t *req, femu_slice_t path) {
   bool served = femu_appcheck_is_served(srv->services.appcheck);
   if (femu_slice_eq(path, femu_slice_from_cstr("config"))) {
     if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
     if (!served) return answered_json(srv, conn, req, 200U, "{\"apps\":[],\"enabled\":false,\"kid\":null,\"modes\":[]}", true);
-    char body[400];
-    snprintf(body, sizeof(body),
-             "{\"apps\":[],\"enabled\":true,\"kid\":null,\"modes\":[{\"mode\":\"%s\",\"service\":\"auth\"},{\"mode\":"
-             "\"%s\",\"service\":\"firestore\"},{\"mode\":\"%s\",\"service\":\"storage\"}]}",
-             mode_name(femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_AUTH)),
-             mode_name(femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_FIRESTORE)),
-             mode_name(femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_STORAGE)));
-    return answered_json(srv, conn, req, 200U, body, true);
+    return app_check_summary(srv, conn, req);
   }
   if (!starts_with(path, "projects/")) {
     return answered_error(srv, conn, req, 404U,

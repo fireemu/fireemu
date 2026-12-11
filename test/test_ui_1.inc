@@ -26,6 +26,7 @@
   X(test_ui_1_storage_front)      \
   X(test_ui_1_control_front)      \
   X(test_ui_1_unwired)            \
+  X(test_ui_1_appcheck_summary)  \
   X(test_ui_1_forward_path)       \
   X(test_ui_1_bodies)             \
   X(test_ui_1_firestore_watch)    \
@@ -1029,6 +1030,104 @@ static FEMU_TEST_NOINLINE void test_ui_1_unwired(void) {
                                   "\"firestore\"},{\"mode\":\"off\",\"service\":\"storage\"}]"));
   ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
   CHECK(ui1_has(g_ui1_resp, 200U, "\"appCheckEnabled\":true"));
+  femu_server_destroy(&srv);
+}
+
+/* Reference app_check_config: registration order, project selection, and live public counts/key state. */
+static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
+  static const char target[] = "/ui/api/appcheck/config";
+  static const char management[] = "/ui/api/appcheck/projects/demo-ui/apps/1:123:web:a/debugTokens";
+  static const char digest[] = "0101010101010101010101010101010101010101010101010101010101010101";
+  static const char secret[] = "5f0787dc-8de6-412e-90a2-c0c2cb72d47c";
+  static const char *const filters[] = {"all", "exact", "encoded", "foreign", "missing", "empty", "bare", "first", "oversize"};
+  static const char *const queries[] = {
+    "", "?project=demo-ui", "?project=demo%2Dui", "?project=other", "?project=missing",
+    "?project=", "?project", "?project=demo-ui&project=other",
+    "?project=demo-uiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  };
+  femu_server_config_t cfg = {0};
+  cfg.project_id = "demo-ui";
+  char config[1024];
+  snprintf(config, sizeof(config),
+           "{\"appCheck\":{\"enabled\":true,\"tokenTtlSeconds\":1800,\"services\":{\"auth\":\"unenforced\","
+           "\"firestore\":\"enforced\"},\"apps\":["
+           "{\"appId\":\"1:999:web:b\",\"projectId\":\"other\",\"projectNumber\":\"999\",\"enabled\":false},"
+           "{\"appId\":\"1:123:web:z\\\"\\\\\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\"},"
+           "{\"appId\":\"1:123:web:a\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\",\"debugTokenSha256\":[\"%s\"]}]}}",
+           digest);
+  cfg.appcheck_config_json = config;
+  femu_ui_enable(&cfg, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  for (int ready = 0; ready <= 1; ready++) {
+    char key[64] = "null";
+    if (ready) {
+      const char *kid = femu_appcheck_key_id(srv.services.appcheck);
+      CHECK(kid != NULL);
+      snprintf(key, sizeof(key), "\"%s\"", kid);
+    }
+    for (int dynamic = 0; dynamic <= 1; dynamic++) {
+      char delete_path[256];
+      if (dynamic) {
+        char body[100], token_id[40];
+        snprintf(body, sizeof(body), "{\"debugToken\":\"%s\"}", secret);
+        ui1_api(&srv, "POST", management, body, UI1_RESP);
+        CHECK(ui1_status(g_ui1_resp) == 200U);
+        const char *id = strstr(ui1_body(g_ui1_resp), "\"tokenId\":\"");
+        CHECK(id != NULL && sscanf(id, "\"tokenId\":\"%39[^\"]", token_id) == 1);
+        snprintf(delete_path, sizeof(delete_path), "%s/%s", management, token_id);
+      }
+      FILE *fp = fopen("verification/pict/ui-appcheck-summary.tsv", "r");
+      CHECK(fp != NULL);
+      char line[128];
+      CHECK(fgets(line, sizeof(line), fp) != NULL);
+      size_t tested = 0U;
+      while (fgets(line, sizeof(line), fp) != NULL) {
+        char filter[16], tokens[16], signer[16];
+        CHECK(sscanf(line, "%15s %15s %15s", filter, tokens, signer) == 3);
+        if (strcmp(tokens, dynamic ? "dynamic" : "static") != 0 || strcmp(signer, ready ? "ready" : "cold") != 0) {
+          continue;
+        }
+        size_t i = 0U;
+        while (i < sizeof(filters) / sizeof(filters[0]) && strcmp(filter, filters[i]) != 0) i++;
+        CHECK(i < sizeof(filters) / sizeof(filters[0]));
+        char path[160], apps[700], body[1100], cache[32];
+        snprintf(path, sizeof(path), "%s%s", target, queries[i]);
+        bool local = i <= 2U || i == 7U;
+        bool foreign = i == 0U || i == 3U;
+        apps[0] = '\0';
+        if (local) {
+          snprintf(apps, sizeof(apps),
+                   "{\"appId\":\"1:123:web:a\",\"dynamicTokenCount\":%d,\"enabled\":true,\"projectId\":\"demo-ui\","
+                   "\"projectNumber\":\"123\",\"staticDigestCount\":1},"
+                   "{\"appId\":\"1:123:web:z\\\"\\\\\",\"dynamicTokenCount\":0,\"enabled\":true,\"projectId\":\"demo-ui\","
+                   "\"projectNumber\":\"123\",\"staticDigestCount\":0}", dynamic);
+        }
+        if (foreign) {
+          size_t len = strlen(apps);
+          snprintf(apps + len, sizeof(apps) - len,
+                   "%s{\"appId\":\"1:999:web:b\",\"dynamicTokenCount\":0,\"enabled\":false,\"projectId\":\"other\","
+                   "\"projectNumber\":\"999\",\"staticDigestCount\":0}", local ? "," : "");
+        }
+        snprintf(body, sizeof(body),
+                 "{\"apps\":[%s],\"enabled\":true,\"kid\":%s,\"modes\":[{\"mode\":\"unenforced\",\"service\":\"auth\"},"
+                 "{\"mode\":\"enforced\",\"service\":\"firestore\"},{\"mode\":\"off\",\"service\":\"storage\"}],"
+                 "\"tokenTtlSeconds\":1800}", apps, key);
+        ui1_api(&srv, "GET", path, NULL, UI1_RESP);
+        CHECK(ui1_is(g_ui1_resp, 200U, body));
+        CHECK(ui1_header(g_ui1_resp, "cache-control", cache, sizeof(cache)) && strcmp(cache, "no-store") == 0);
+        CHECK(strstr(ui1_body(g_ui1_resp), digest) == NULL && strstr(ui1_body(g_ui1_resp), secret) == NULL);
+        tested++;
+      }
+      CHECK(tested > 0U && fclose(fp) == 0);
+      if (dynamic) {
+        ui1_api(&srv, "DELETE", delete_path, NULL, UI1_RESP);
+        CHECK(ui1_status(g_ui1_resp) == 200U);
+        ui1_api(&srv, "GET", target, NULL, UI1_RESP);
+        CHECK(ui1_has(g_ui1_resp, 200U, "\"appId\":\"1:123:web:a\",\"dynamicTokenCount\":0"));
+      }
+    }
+  }
   femu_server_destroy(&srv);
 }
 
