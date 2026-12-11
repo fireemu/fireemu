@@ -5237,6 +5237,13 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
       svc, project_id, database_id, query, NULL, true, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
 
+static bool fs_only_counts(const femu_aggregation_t *aggs, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (aggs[i].op != FEMU_AGG_COUNT) return false;
+  }
+  return true;
+}
+
 static bool fs_all_counts_capped_at_zero(const femu_aggregation_t *aggs, size_t count) {
   for (size_t i = 0U; i < count; i++) {
     if (!femu_agg_is_zero_count(aggs[i].op == FEMU_AGG_COUNT, aggs[i].has_up_to, aggs[i].up_to)) return false;
@@ -12951,12 +12958,15 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       fs_explain_t explain = fs_json_explain(&jbody);
       bool latest = fs_jnull(fs_jget(&jbody, "transaction")) && fs_jnull(fs_jget(&jbody, "newTransaction")) &&
                     fs_jnull(fs_jget(&jbody, "readTime"));
-      bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
+      bool latest_count = explain == FS_EXPLAIN_NONE && latest && fs_only_counts(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
-      femu_i128_t read_ns = femu_i128_from_i64(-1000LL);
+      femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      if (!zero_latest) {
+      if (latest_count) {
+        /* An ordinary count samples the latest snapshot without reserving its read time for future writes. */
+        read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, now);
+      } else {
         femu_svc_err_t cerr = parse_json_read_consistency(
             svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
         if (cerr != FEMU_SVC_OK) {
@@ -16794,14 +16804,15 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       return true;
     }
 
-    bool zero_latest = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt &&
-                       fs_all_counts_capped_at_zero(aggs, agg_cnt);
+    bool latest_count = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt && fs_only_counts(aggs, agg_cnt);
     femu_tx_entry_t *rtx = NULL;
     const femu_cow_btree_t *rtree = svc->firestore_store;
-    femu_i128_t read_ns = femu_i128_from_i64(-1000LL);
+    femu_i128_t read_ns;
     bool minted_tx = false;
     uint8_t new_tok[FEMU_TX_TOKEN_BYTES];
-    if (!zero_latest) {
+    if (latest_count) {
+      read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, now);
+    } else {
       femu_svc_err_t cerr = pb_resolve_read_consistency(
           svc, admin_bypass, proj, db, has_tx, tx_tok, has_new_tx, &ntx_opts, has_rt, rts, now, &rtx, &rtree, &read_ns,
           &minted_tx, new_tok);

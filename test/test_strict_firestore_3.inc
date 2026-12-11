@@ -14,6 +14,7 @@
   X(test_strict_firestore_3_explain_query) \
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_zero_count_pict) \
+  X(test_strict_firestore_3_count_clock_pict) \
   X(test_strict_firestore_3_name_cursor_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
@@ -757,6 +758,93 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_zero_count_pict(void) {
   CHECK(cases == 31U);
 }
 
+/* At one frozen instant, explicit readTime includes the writes that committed at or before it. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_count_clock_pict(void) {
+  static const struct {
+    const char *name;
+    const char *aggregations;
+    bool counts_only;
+  } groups[] = {
+      {"Count", "{\"count\":{}}", true},
+      {"Positive", "{\"count\":{\"upTo\":15}}", true},
+      {"CountsWithZero", "{\"count\":{}},{\"count\":{\"upTo\":0}}", true},
+      {"AllZero", "{\"count\":{\"upTo\":0}}", true},
+      {"Sum", "{\"sum\":{\"field\":{\"fieldPath\":\"n\"}}}", false},
+      {"CountWithSum", "{\"count\":{}},{\"sum\":{\"field\":{\"fieldPath\":\"n\"}}}", false},
+  };
+  const int64_t seconds = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1;
+  char instant[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, 0U), true, instant, NULL) == FEMU_CLOCK_OK);
+  FILE *table = fopen("verification/pict/firestore-count-clock.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char group[24], read[24], earlier[24], prior[24];
+    CHECK(sscanf(row, "%23s %23s %23s %23s", group, read, earlier, prior) == 4);
+    size_t g = 0U;
+    while (g < sizeof(groups) / sizeof(groups[0]) && strcmp(group, groups[g].name) != 0) g++;
+    CHECK(g < sizeof(groups) / sizeof(groups[0]));
+    bool latest = strcmp(read, "Latest") == 0;
+    bool explicit_time = strcmp(read, "Explicit") == 0;
+    bool explain = strcmp(read, "Explain") == 0;
+    CHECK(latest || explicit_time || explain || strcmp(read, "Transaction") == 0);
+    bool same_commit = strcmp(earlier, "Same") == 0;
+    CHECK(same_commit || strcmp(earlier, "Before") == 0);
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    if (same_commit) c.now = femu_i128_from_sec_nanos(seconds, 0U);
+    sf3_put(&c, "items/seed", "{\"n\":{\"integerValue\":\"1\"}}");
+    c.now = femu_i128_from_sec_nanos(seconds, 0U);
+    bool prior_query = strcmp(prior, "RunQuery") == 0;
+    CHECK(prior_query || strcmp(prior, "None") == 0);
+    femu_slice_t rb;
+    if (prior_query) {
+      CHECK(sf3_run_query(&c, "{\"from\":[{\"collectionId\":\"items\"}]}", &rb) == 200U);
+    }
+    char options[128] = "";
+    if (explicit_time) {
+      snprintf(options, sizeof(options), ",\"readTime\":\"%s\"", instant);
+    } else if (explain) {
+      snprintf(options, sizeof(options), ",\"explainOptions\":{\"analyze\":true}");
+    } else if (!latest) {
+      snprintf(options, sizeof(options), ",\"newTransaction\":{\"readOnly\":{}}");
+    }
+    char request[640];
+    static const char shape[] =
+        "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+        "\"aggregations\":[%s]}%s}";
+    snprintf(request, sizeof(request), shape, groups[g].aggregations, options);
+    CHECK(sf3_post(&c, "runAggregationQuery", request, &rb) == 200U);
+    char read_time[FEMU_RFC3339_MAX_BYTES];
+    CHECK(fsc_json_str(rb, "readTime", read_time, sizeof(read_time)));
+    const char *expected_time = latest && strcmp(group, "AllZero") == 0 ? "1969-12-31T23:59:59.999999Z" : instant;
+    CHECK(strcmp(read_time, expected_time) == 0);
+
+    bool first_hidden = prior_query || same_commit || !(latest ? groups[g].counts_only : explicit_time);
+    for (unsigned i = 0U; i < 2U; i++) {
+      const char *path = i == 0U ? FSC_DOCS "/items/first" : FSC_DOCS "/items/second";
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner",
+                    "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+      char got[FEMU_RFC3339_MAX_BYTES], want[FEMU_RFC3339_MAX_BYTES];
+      CHECK(fsc_json_str(rb, "updateTime", got, sizeof(got)));
+      CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, (i + (unsigned)first_hidden) * 1000U),
+                                true, want, NULL) == FEMU_CLOCK_OK);
+      if (strcmp(got, want) != 0) fprintf(stderr, "%s %s %s commit %u: got %s, want %s\n", group, read, earlier, i, got, want);
+      CHECK(strcmp(got, want) == 0);
+    }
+    snprintf(options, sizeof(options), ",\"readTime\":\"%s\"", instant);
+    snprintf(request, sizeof(request), shape, "{\"alias\":\"c\",\"count\":{}}", options);
+    CHECK(sf3_post(&c, "runAggregationQuery", request, &rb) == 200U);
+    CHECK(fsc_has(rb, first_hidden ? "\"c\":{\"integerValue\":\"1\"}" : "\"c\":{\"integerValue\":\"2\"}"));
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0);
+  CHECK(cases == 26U);
+}
+
 /* Only a strict cursor ordered by the document name requires a reference at that position. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_name_cursor_pict(void) {
   FILE *table = fopen("verification/pict/firestore-name-cursor.tsv", "r");
@@ -996,6 +1084,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     CHECK(memcmp(out.ptr + 5U, result, sizeof(result)) == 0);
     CHECK(memcmp(out.ptr + 5U + sizeof(result), expected, en) == 0);
     CHECK(sf3_find(out, "index_entries_billable") != SIZE_MAX);
+
+    /* An ordinary COUNT leaves the next commit at the same instant when there is no floor there. */
+    an = fsc_pb_bytes(agg, 0U, 1U, "", 0U);
+    an = fsc_pb_str(agg, an, 7U, "c");
+    sqn = fsc_pb_bytes(saq, 0U, 1U, sq, qn);
+    sqn = fsc_pb_bytes(saq, sqn, 3U, agg, an);
+    n = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+    n = fsc_pb_bytes(req, n, 2U, saq, sqn);
+    c.now = femu_i128_from_sec_nanos((int64_t)now_secs + 1LL, 0U);
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, &out) == 0U);
+    sf3_put(&c, "qn/after", "{\"n\":{\"integerValue\":\"1\"}}");
+    CHECK(femu_i128_cmp(c.svc.last_commit_ns, c.now) == 0);
   }
   sf_close(&c);
   /* The emulator profile keeps serving the composite query (no gate without explain). */
