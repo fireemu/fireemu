@@ -520,7 +520,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
-bool femu_services_reset_all(femu_services_t *svc); /* false: out of memory, nothing was reset */
+bool femu_services_reset_all(femu_services_t *svc); /* A preparation failure leaves the old state live. */
 void femu_services_bump_incarnation(femu_services_t *svc);
 
 /* Firestore clock/history ownership for the session checkpoint and named-project lifecycle. */

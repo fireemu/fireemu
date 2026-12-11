@@ -15003,6 +15003,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
 
   /* E. `/v1/sessions/default/reset` bumps epoch (invalidating epoch-1 `good_ac` App Check token -> `401`),
    *    and a broken `index.mjs` on `/reset` returns `503` AND fails Blocking Auth closed with `503`! */
+  CHECK(!femu_appcheck_is_served(srv.services.appcheck));
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -15014,6 +15015,11 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  if (rlen > 0U && strstr((const char *)resp, "401 Unauthorized") == NULL) {
+    unsigned status = 0U;
+    (void)sscanf((const char *)resp, "HTTP/1.1 %u", &status);
+    fprintf(stderr, "Callable after reset returned HTTP %u, expected 401\n", status);
+  }
   CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
 
   m7_write_text_file(fn_dir, "index.mjs", "throw new Error('broken-reload');\n");
@@ -26644,6 +26650,73 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_esm_build_fails_closed(void)
   acr_remove_esm_codebase(fn_dir);
 }
 
+/* A failed epoch draw during a default reset must not publish any staged state. */
+static FEMU_TEST_NOINLINE void test_appcheck_default_reset_entropy(void) {
+  static const char k_config[] =
+      "{\"appCheck\":{\"enabled\":true,\"services\":{\"firestore\":\"enforced\"},\"apps\":["
+      "{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\"},"
+      "{\"projectId\":\"demo-unassigned\",\"projectNumber\":\"42\",\"appId\":\"1:42:web:second\"}]}}";
+  static const char k_obs[] = "/v1/sessions/default/appCheck/observations";
+  static const char k_tokens[] = "/emulator/v1/projects/" ACE_PROJECT "/apps/" AC_APP "/debugTokens";
+  static const char k_reset[] = "/v1/sessions/default/reset";
+  femu_server_config_t cfg = {.project_id = ACE_PROJECT, .pinned_clock = true, .appcheck_config_json = k_config};
+  cfg.clock_start = femu_i128_from_sec_nanos(AC_NOW_S, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t cport = srv.bound_http_port;
+  const uint16_t dport = srv.bound_firestore_port;
+  static char resp[16384], observations[16384], metadata[16384], token[4096], app_header[4200];
+  char control[160], primary[33], secondary[33], epoch[33];
+  snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
+
+  CHECK(ace_call(&srv, cport, "POST", k_tokens, control, NULL, "{\"debugToken\":\"" AC_SECRET "\"}", resp,
+                 sizeof(resp)) == 200U);
+  ace_exchange(&srv, token, sizeof(token));
+  snprintf(app_header, sizeof(app_header), "X-Firebase-AppCheck: %s\r\n", token);
+  CHECK(ace_call(&srv, dport, "PATCH", ACE_DOC, "Authorization: Bearer owner\r\n", NULL,
+                 "{\"fields\":{\"retained\":{\"booleanValue\":true}}}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, NULL, NULL,
+                 "{\"email\":\"reset-proof@example.test\",\"password\":\"sample-password\",\"returnSecureToken\":true}",
+                 resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  snprintf(observations, sizeof(observations), "%s", strstr(resp, "\r\n\r\n") + 4);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  snprintf(metadata, sizeof(metadata), "%s", strstr(resp, "\r\n\r\n") + 4);
+  femu_appcheck_t *ac = srv.services.appcheck;
+  const femu_slice_t first = femu_slice_from_cstr(ACE_PROJECT);
+  const femu_slice_t second = femu_slice_from_cstr("demo-unassigned");
+  CHECK(femu_appcheck_project_epoch_text(ac, first, primary));
+  CHECK(femu_appcheck_project_epoch_text(ac, second, secondary));
+  size_t auth_entries = srv.services.auth_store.entry_count;
+  uint64_t store_version = srv.store.commit_version;
+
+  for (size_t draw = 1U; draw <= 2U; draw++) {
+    femu_crypto_debug_fail_random(draw);
+    uint16_t status = ace_call(&srv, cport, "POST", k_reset, control, NULL, "{}", resp, sizeof(resp));
+    femu_crypto_debug_fail_random(0U);
+    CHECK(status == 500U);
+    CHECK(femu_appcheck_project_epoch_text(ac, first, epoch) && strcmp(epoch, primary) == 0);
+    CHECK(femu_appcheck_project_epoch_text(ac, second, epoch) && strcmp(epoch, secondary) == 0);
+    CHECK(srv.services.auth_store.entry_count == auth_entries && srv.store.commit_version == store_version);
+    CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+    CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, observations) == 0);
+    CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+    CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, metadata) == 0);
+  }
+
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, app_header, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"retained\"") != NULL);
+  CHECK(ace_call(&srv, cport, "POST", k_reset, control, NULL, "{}", resp, sizeof(resp)) == 200U);
+  CHECK(femu_appcheck_project_epoch_text(ac, first, epoch) && strcmp(epoch, primary) != 0);
+  CHECK(femu_appcheck_project_epoch_text(ac, second, epoch) && strcmp(epoch, secondary) != 0);
+  CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"observations\":[]") != NULL);
+  CHECK(ace_call(&srv, dport, "GET", ACE_DOC, app_header, NULL, NULL, resp, sizeof(resp)) == 403U);
+  CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);
+  CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, metadata) == 0);
+  femu_server_destroy(&srv);
+}
+
 /* A configuration that leaves App Check disabled serves none of its routes and gates nothing. */
 static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
   femu_server_config_t cfg;
@@ -27730,6 +27803,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_appcheck_admission_and_observations) \
   X(test_appcheck_debug_token_management) \
   X(test_appcheck_server_enforced) \
+  X(test_appcheck_default_reset_entropy) \
   X(test_appcheck_server_disabled) \
   X(test_appcheck_runner_reads_declared_callable_options) \
   X(test_appcheck_runner_esm_build_fails_closed) \

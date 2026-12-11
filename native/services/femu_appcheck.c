@@ -694,34 +694,64 @@ static void ac_install_project_epoch(ac_project_t *project, const uint8_t fresh[
 
 static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t project);
 
-void femu_appcheck_rotate_epochs_where(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
-                                      const void *ctx) {
+struct femu_appcheck_pending_epoch {
+  uint8_t bytes[AC_EPOCH_BYTES];
+  bool included;
+};
+
+bool femu_appcheck_prepare_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
+                                        const void *ctx, femu_appcheck_pending_epoch_t **out) {
+  *out = NULL;
+  /* The callable verifier can hold registrations even with the exchange listener disabled. */
+  if (ac == NULL) return true;
+
+  femu_appcheck_pending_epoch_t *epochs = NULL;
+  for (size_t i = 0U; i < ac->reg.project_count; i++) {
+    if (!includes(ctx, femu_slice_from_cstr(ac->reg.projects[i].id))) continue;
+    if (epochs == NULL) {
+      epochs = calloc(ac->reg.project_count, sizeof(*epochs));
+      if (epochs == NULL) return false;
+    }
+    if (!femu_crypto_random_bytes(epochs[i].bytes, sizeof(epochs[i].bytes))) {
+      free(epochs);
+      return false;
+    }
+    epochs[i].included = true;
+  }
+  *out = epochs;
+  return true;
+}
+
+void femu_appcheck_commit_scoped_reset(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
+                                       const void *ctx, femu_appcheck_pending_epoch_t *epochs) {
+  if (ac == NULL) return;
+  if (epochs != NULL) {
+    for (size_t i = 0U; i < ac->reg.project_count; i++) {
+      if (epochs[i].included) ac_install_project_epoch(&ac->reg.projects[i], epochs[i].bytes);
+    }
+    free(epochs);
+  }
+  for (size_t i = 0U; i < ac->observed_count;) {
+    femu_slice_t project = femu_slice_from_cstr(ac->observed[i].project);
+    if (includes(ctx, project)) ac_clear_project_observations(ac, project);
+    else i++;
+  }
+}
+
+void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
   if (ac == NULL) return;
   for (size_t i = 0U; i < ac->reg.project_count; i++) {
     ac_project_t *p = &ac->reg.projects[i];
-    if (includes != NULL && !includes(ctx, femu_slice_from_cstr(p->id))) continue;
     uint8_t fresh[AC_EPOCH_BYTES];
     if (!femu_crypto_random_bytes(fresh, sizeof(fresh))) {
-      /* No entropy: still never keep the old epoch. Hash it forward; old tokens stop verifying. */
+      /* An already committed restore cannot retain the old epoch. */
       uint8_t digest[AC_DIGEST_BYTES];
       femu_sha256(femu_slice_from_bytes(p->epoch, sizeof(p->epoch)), digest);
       memcpy(fresh, digest, sizeof(fresh));
     }
     ac_install_project_epoch(p, fresh);
   }
-  if (includes == NULL) {
-    ac_observations_clear(ac);
-  } else {
-    for (size_t i = 0U; i < ac->observed_count;) {
-      femu_slice_t project = femu_slice_from_cstr(ac->observed[i].project);
-      if (includes(ctx, project)) ac_clear_project_observations(ac, project);
-      else i++;
-    }
-  }
-}
-
-void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
-  femu_appcheck_rotate_epochs_where(ac, NULL, NULL);
+  ac_observations_clear(ac);
 }
 
 bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appcheck_project_snapshot_t *snapshot,

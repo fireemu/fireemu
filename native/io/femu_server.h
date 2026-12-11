@@ -414,6 +414,9 @@ size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc
 /* Calls `on_notify` for every open stream of `route`. */
 void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route);
 
+/* Advance the shared daemon clock and settle its timers on the event loop. */
+femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]);
+
 /* --- Extra Routes ---
  * Tables the server consults before its own routes, so a product's new routes live in that product's file and
  * the server's dispatch does not change. An entry returns `false`, leaving the reply untouched, for a request it

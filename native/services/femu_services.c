@@ -942,6 +942,12 @@ bool femu_services_reset_all(femu_services_t *svc) {
     femu_btree_destroy(&storage_next);
     return false;
   }
+  femu_appcheck_pending_epoch_t *appcheck;
+  if (!femu_appcheck_prepare_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, &appcheck)) {
+    femu_btree_destroy(&auth_next);
+    femu_btree_destroy(&storage_next);
+    return false;
+  }
   /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
   femu_fs_admin_reset(svc->fs_admin);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -973,7 +979,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all(svc);
-  femu_appcheck_rotate_epochs_where(svc->appcheck, appcheck_default_reset_includes, svc);
+  femu_appcheck_commit_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, appcheck);
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
   svc->oidc_daemon_generation++;
