@@ -10130,6 +10130,7 @@ typedef struct {
   int64_t page_size;      /* as requested; 0 asks for the default */
   bool show_missing;
   bool rest_diagnostics;
+  bool grpc;
   femu_slice_t order_by;  /* comma-separated `field [asc|desc]` clauses */
   femu_fs_mask_t mask;
   femu_slice_t page_token; /* empty: the first page */
@@ -10150,6 +10151,11 @@ typedef struct {
 static femu_svc_err_t fs_list_input_error(femu_services_t *svc, const fs_list_documents_req_t *req, const char *message) {
   return req->rest_diagnostics ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message)
                                : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message);
+}
+
+static femu_svc_err_t fs_list_foreign_token(femu_services_t *svc, const fs_list_documents_req_t *req) {
+  return req->grpc ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign)
+                   : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
 }
 
 /* `ListDocuments` of collection `col_id` below `parent_rel`. Authorization is the same `list`
@@ -10271,7 +10277,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     // tmt:ignore[comparison-boundary] order values in a token for an unordered listing are refused either way (no place, or the arity)
     if (!fs_page_token_decode(req->page_token, identity, arena, &after, order_cnt > 0U ? &after_values : NULL)) {
       if (!fs_page_token_is_ours(req->page_token, arena)) return fs_list_input_error(svc, req, kFsTokenMalformed);
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
+      return fs_list_foreign_token(svc, req);
     }
     /* Order values, when the token has them: one per clause of the order, ending in the name of
      * the entry itself. */
@@ -10280,15 +10286,21 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
       const femu_value_t *last_value = &after_values.u.array_val.items[given - 1U];
       if (given != cursor_arity || last_value->kind != FEMU_VAL_REFERENCE ||
           !femu_slice_eq(last_value->u.slice_val, after)) {
-        return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
+        return fs_list_foreign_token(svc, req);
       }
     }
-    /* Validate the cursor against the listing's direct children, including its database and parent. */
-    femu_doc_path_view_t cursor_doc;
-    if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0 ||
-        femu_firestore_parse_document_path(after, &cursor_doc) != FEMU_PATH_OK ||
-        !doc_matches_collection_scope(&cursor_doc, parent_rel, col_id, false)) {
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
+    if (after.len <= col_prefix.len || memcmp(after.ptr, col_prefix.ptr, col_prefix.len) != 0) {
+      return fs_list_foreign_token(svc, req);
+    }
+    if (kindless) {
+      /* Under the parent prefix, a kindless cursor must name one collection and one document. */
+      femu_doc_path_view_t cursor_doc;
+      if (femu_firestore_parse_document_path(after, &cursor_doc) != FEMU_PATH_OK ||
+          !doc_matches_collection_scope(&cursor_doc, parent_rel, col_id, false)) {
+        return fs_list_foreign_token(svc, req);
+      }
+    } else if (memchr(after.ptr + col_prefix.len, '/', after.len - col_prefix.len) != NULL) {
+      return fs_list_foreign_token(svc, req);
     }
     has_after = true;
   }
@@ -15928,6 +15940,7 @@ static void grpc_list_documents(femu_services_t *svc,
                                 size_t *out_framed_len) {
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
+  lreq.grpc = true;
   lreq.order_by = femu_slice_from_cstr("");
   lreq.page_token = femu_slice_from_cstr("");
   femu_slice_t parent = femu_slice_from_cstr("");

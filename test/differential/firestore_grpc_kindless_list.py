@@ -208,6 +208,10 @@ service cloud.firestore {
                 for _ in range(20):
                     code, result, token = list_documents(scratch, address, request, token)
                     pages.append([code, result, bool(token)])
+                    if token and len(pages) == 1 and row["Parent"] == "Existing" and row["Collection"] != "Named":
+                        other_listing = lf(1, parent + rel) + lf(2, "sub")
+                        refused, diagnostic, _ = list_documents(scratch, address, other_listing, token)
+                        pages[-1].append({"differentCollection": [refused, diagnostic]})
                     if not token:
                         break
                 else:

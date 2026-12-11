@@ -79,6 +79,12 @@ static void fsc_kindless_list_pict_row(femu_services_t *svc,
       free(framed);
       return;
     }
+    if (strict && named && desc) {
+      const char *index_error = "The query requires an index.";
+      CHECK(status == 9U && error != NULL && strncmp(error, index_error, strlen(index_error)) == 0);
+      free(framed);
+      return;
+    }
     if (status != 0U) fprintf(stderr, "ListDocuments %s %s %s %s: %u %s\n",
                               profile, scope, collection, option, status, error == NULL ? "" : error);
     CHECK(status == 0U);
