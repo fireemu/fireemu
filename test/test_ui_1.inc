@@ -1055,10 +1055,12 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
            "{\"appId\":\"1:123:web:z\\\"\\\\\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\"},"
            "{\"appId\":\"1:123:web:a\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\",\"debugTokenSha256\":[\"%s\"]}]}}",
            digest);
-  cfg.appcheck_config_json = config;
   femu_ui_enable(&cfg, 0U);
   femu_server_t srv;
+  /* Install a cold registry directly to exercise the summary independently of daemon prewarming. */
   CHECK(femu_server_init(&srv, &cfg));
+  char config_err[128];
+  CHECK(femu_appcheck_configure(srv.services.appcheck, femu_slice_from_cstr(config), config_err, sizeof(config_err)));
   for (int ready = 0; ready <= 1; ready++) {
     char key[64] = "null";
     if (ready) {
@@ -1128,6 +1130,13 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
       }
     }
   }
+  femu_server_destroy(&srv);
+
+  /* Explicitly enabled App Check is already ready before the first browser request. */
+  cfg.appcheck_config_json = config;
+  CHECK(femu_server_init(&srv, &cfg));
+  ui1_api(&srv, "GET", target, NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"kid\":\"fireemu-app-check-"));
   femu_server_destroy(&srv);
 }
 
