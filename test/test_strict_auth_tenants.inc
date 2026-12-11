@@ -916,6 +916,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_duplicates(void) {
     CHECK(sat_list(&e, "pageSize=1&%70ageSize=2&pageSize", NULL) == 3);
     CHECK(sat_list(&e, "pageSize=1&pageSize=bogus", NULL) == 3);
     CHECK(sat_list(&e, "pageSize=1&pageSiz%", NULL) == 1);
+    CHECK(sat_list(&e, "pageSize=1&pageSiz%65=2&", NULL) == 2);
+    CHECK(sat_list(&e, "pageSize=1&pageSiz%6", NULL) == 1);
+    CHECK(sat_list(&e, "pageSize=1&pageSize=2&", NULL) == 2);
 
     const char *second = NULL;
     CHECK(sat_list(&e, "pageSize=1", &second) == 1 && second != NULL);
@@ -924,8 +927,18 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_duplicates(void) {
     CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
     snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageToken=", first);
     CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Aaa-tenant-"));
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageT%%7Gken=", first);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
     snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageToken=zzzz", second);
     CHECK(sat_list(&e, query, NULL) == 0);
+    CHECK(sat_list(&e, "pageToken=%7A%", NULL) == 0);
+    CHECK(sat_list(&e, "pageToken=%FF", NULL) == 0);
+    CHECK(sat_list(&e, "pageToken=%E2%82%", NULL) == 0);
+    CHECK(sat_list(&e, "pageToken=%G0%7A", NULL) == (strict ? 0 : 3));
+    snprintf(query, sizeof(query), "pageToken=%s&pageToken=%%7A%%G0", second);
+    CHECK(sat_list(&e, query, NULL) == 0);
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%%74%s", first + 1U);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
 
 #define SAT_DUP_FILL "&x=1&x=1&x=1&x=1&x=1&x=1&x=1&x=1"
     snprintf(query, sizeof(query), "pageSize=1&pageToken=%s"

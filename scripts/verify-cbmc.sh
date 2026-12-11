@@ -255,6 +255,10 @@ harness verification/cbmc/verify_auth_tenant_list_query.c proof_auth_tenant_list
 harness verification/cbmc/verify_auth_tenant_list_query.c proof_auth_tenant_list_query_last 0 "-Inative/rtdb" \
   "--drop-unused-functions --slice-formula --unwind 13"
 
+# A selected tenant page token keeps valid percent escapes and replaces malformed UTF-8.
+harness verification/cbmc/verify_auth_tenant_page_token.c proof_auth_tenant_page_token_decode 0 "-Inative/rtdb" \
+  "--drop-unused-functions --slice-formula --object-bits 8 --unwind 6"
+
 # A strict SAML configuration and its creation sequence are published together.
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"
