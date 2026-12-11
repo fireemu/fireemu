@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from functions_admin_list import inventory, response_differences
 
 
-PHASES = ("empty", "waiting", "dispatching", "completed", "failed", "reset")
+PHASES = ("empty", "waiting", "dispatching", "completed", "failed", "event-running", "event-completed", "reset")
 
 
 def advance_and_release(descriptor, read, markers):
@@ -36,8 +36,18 @@ def advance_and_release(descriptor, read, markers):
 
     post("/clock:advance", {"seconds": 30})
     assert post(":awaitIdle", {})["idle"]
-    assert (markers / "failed").exists() and (markers / "scheduled").exists()
+    assert (markers / "failed").exists()
     failed = read()
+
+    post("/clock:advance", {"seconds": 60})
+    deadline = time.monotonic() + 10
+    while not (markers / "scheduled-started").exists():
+        assert time.monotonic() < deadline, "the due background event did not reach its handler"
+        time.sleep(0.01)
+    event_running = read()
+    (markers / "release-scheduled").touch()
+    assert post(":awaitIdle", {})["idle"]
+    event_completed = read()
 
     post("/reset", {"waitForFunctions": True})
     deadline = time.monotonic() + 10
@@ -46,7 +56,7 @@ def advance_and_release(descriptor, read, markers):
         assert time.monotonic() < deadline, "the reset runner did not come back"
         time.sleep(0.01)
         reset = read()
-    return [dispatching, completed, failed, reset]
+    return [dispatching, completed, failed, event_running, event_completed, reset]
 
 
 def sample(binary, reference, root, profile, modules):
@@ -77,8 +87,9 @@ exports.mQueue = onTaskDispatched({retryConfig: {maxAttempts: 1}}, async (reques
     while (!fs.existsSync(marker("release"))) await new Promise(setImmediate);
     fs.writeFileSync(marker("completed"), "");
 });
-exports.minuteMark = onSchedule({schedule: "1 8 * * *", timeZone: "UTC"}, () => {
-    fs.writeFileSync(marker("scheduled"), "");
+exports.minuteMark = onSchedule({schedule: "2 8 * * *", timeZone: "UTC"}, async () => {
+    fs.writeFileSync(marker("scheduled-started"), "");
+    while (!fs.existsSync(marker("release-scheduled"))) await new Promise(setImmediate);
 });
 """)
     result = inventory(binary, source, output, reference,
@@ -96,10 +107,10 @@ def main():
             root = Path(scratch)
             rust = sample(reference, True, root / "rust", profile, modules)
             c = sample(native, False, root / "c", profile, modules)
-            assert [status["epoch"] for status in rust] == [0, 0, 0, 0, 0, 1]
-            assert [status["tasksInFlight"] for status in rust] == [0, 2, 2, 1, 0, 0]
-            assert [status["tasks"]["failedTotal"] for status in rust] == [0, 0, 0, 0, 1, 0]
-            assert [status["succeeded"] for status in rust] == [0, 0, 0, 0, 1, 1]
+            assert [status["epoch"] for status in rust] == [0, 0, 0, 0, 0, 0, 0, 1]
+            assert [status["tasksInFlight"] for status in rust] == [0, 2, 2, 1, 0, 0, 0, 0]
+            assert [status["tasks"]["failedTotal"] for status in rust] == [0, 0, 0, 0, 1, 1, 1, 0]
+            assert [status["succeeded"] for status in rust] == [0, 0, 0, 0, 0, 0, 1, 1]
             for phase, expected, actual in zip(PHASES, rust, c):
                 differences = response_differences(expected, actual)
                 print(json.dumps({"profile": profile, "phase": phase, "rust": expected, "c": actual,
