@@ -1039,11 +1039,23 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
   static const char management[] = "/ui/api/appcheck/projects/demo-ui/apps/1:123:web:a/debugTokens";
   static const char digest[] = "0101010101010101010101010101010101010101010101010101010101010101";
   static const char secret[] = "5f0787dc-8de6-412e-90a2-c0c2cb72d47c";
-  static const char *const filters[] = {"all", "exact", "encoded", "foreign", "missing", "empty", "bare", "first", "oversize"};
-  static const char *const queries[] = {
-    "", "?project=demo-ui", "?project=demo%2Dui", "?project=other", "?project=missing",
-    "?project=", "?project", "?project=demo-ui&project=other",
-    "?project=demo-uiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  static const struct {
+    const char *name;
+    const char *query;
+    bool local, foreign, replacement;
+  } filters[] = {
+      {"all", "", true, true, true},
+      {"exact", "?project=demo-ui", true, false, false},
+      {"encoded", "?project=demo%2Dui", true, false, false},
+      {"foreign", "?project=other", false, true, false},
+      {"missing", "?project=missing", false, false, false},
+      {"empty", "?project=", false, false, false},
+      {"bare", "?project", false, false, false},
+      {"first", "?project=demo-ui&project=other", true, false, false},
+      {"oversize", "?project=demo-uiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false, false, false},
+      {"lossy", "?project=%FF", false, false, true},
+      {"truncated", "?project=%F0%9F%92", false, false, true},
+      {"replacement", "?project=%EF%BF%BD", false, false, true},
   };
   femu_server_config_t cfg = {0};
   cfg.project_id = "demo-ui";
@@ -1052,6 +1064,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
            "{\"appCheck\":{\"enabled\":true,\"tokenTtlSeconds\":1800,\"services\":{\"auth\":\"unenforced\","
            "\"firestore\":\"enforced\"},\"apps\":["
            "{\"appId\":\"1:999:web:b\",\"projectId\":\"other\",\"projectNumber\":\"999\",\"enabled\":false},"
+           "{\"appId\":\"1:888:web:r\",\"projectId\":\"\\uFFFD\",\"projectNumber\":\"888\"},"
            "{\"appId\":\"1:123:web:z\\\"\\\\\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\"},"
            "{\"appId\":\"1:123:web:a\",\"projectId\":\"demo-ui\",\"projectNumber\":\"123\",\"debugTokenSha256\":[\"%s\"]}]}}",
            digest);
@@ -1091,25 +1104,29 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
           continue;
         }
         size_t i = 0U;
-        while (i < sizeof(filters) / sizeof(filters[0]) && strcmp(filter, filters[i]) != 0) i++;
+        while (i < sizeof(filters) / sizeof(filters[0]) && strcmp(filter, filters[i].name) != 0) i++;
         CHECK(i < sizeof(filters) / sizeof(filters[0]));
         char path[160], apps[700], body[1100], cache[32];
-        snprintf(path, sizeof(path), "%s%s", target, queries[i]);
-        bool local = i <= 2U || i == 7U;
-        bool foreign = i == 0U || i == 3U;
+        snprintf(path, sizeof(path), "%s%s", target, filters[i].query);
         apps[0] = '\0';
-        if (local) {
+        if (filters[i].local) {
           snprintf(apps, sizeof(apps),
                    "{\"appId\":\"1:123:web:a\",\"dynamicTokenCount\":%d,\"enabled\":true,\"projectId\":\"demo-ui\","
                    "\"projectNumber\":\"123\",\"staticDigestCount\":1},"
                    "{\"appId\":\"1:123:web:z\\\"\\\\\",\"dynamicTokenCount\":0,\"enabled\":true,\"projectId\":\"demo-ui\","
                    "\"projectNumber\":\"123\",\"staticDigestCount\":0}", dynamic);
         }
-        if (foreign) {
+        if (filters[i].foreign) {
           size_t len = strlen(apps);
           snprintf(apps + len, sizeof(apps) - len,
                    "%s{\"appId\":\"1:999:web:b\",\"dynamicTokenCount\":0,\"enabled\":false,\"projectId\":\"other\","
-                   "\"projectNumber\":\"999\",\"staticDigestCount\":0}", local ? "," : "");
+                   "\"projectNumber\":\"999\",\"staticDigestCount\":0}", len > 0U ? "," : "");
+        }
+        if (filters[i].replacement) {
+          size_t len = strlen(apps);
+          snprintf(apps + len, sizeof(apps) - len,
+                   "%s{\"appId\":\"1:888:web:r\",\"dynamicTokenCount\":0,\"enabled\":true,\"projectId\":\"\xEF\xBF\xBD\","
+                   "\"projectNumber\":\"888\",\"staticDigestCount\":0}", len > 0U ? "," : "");
         }
         snprintf(body, sizeof(body),
                  "{\"apps\":[%s],\"enabled\":true,\"kid\":%s,\"modes\":[{\"mode\":\"unenforced\",\"service\":\"auth\"},"
