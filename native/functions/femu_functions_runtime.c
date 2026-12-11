@@ -3553,7 +3553,11 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
         }
         last_ok_ms = runs[r];
       }
-      def->last_scheduled_ms = (stopped_early || truncated) ? last_ok_ms : now_ms_i64;
+      /* In strict mode a catch-up burst admits at most one full batch. The worker's first
+       * running callback suppresses the remainder in the reference. Commit that decision
+       * here so consecutive clock notifications cannot queue a second batch before dispatch. */
+      bool more_due = stopped_early || (truncated && !rt_strict(rt));
+      def->last_scheduled_ms = more_due ? last_ok_ms : now_ms_i64;
     }
     free(runs);
   }
