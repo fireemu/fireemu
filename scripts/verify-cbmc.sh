@@ -325,6 +325,9 @@ harness verification/cbmc/verify_auth_import_factor_ids.c proof_auth_import_fact
 harness verification/cbmc/verify_auth_import_totp.c proof_auth_import_totp_secret 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 8"
 
+harness verification/cbmc/verify_auth_mfa_seed.c proof_auth_mfa_seed_empty 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --object-bits 12 --unwind 6 --unwindset strlen.0:128"
+
 # MFA display ordering over five factors with bounded symbolic timestamps and kinds.
 harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order 0 "-Inative/rtdb -Inative/pubsub" \
   "--slice-formula --object-bits 12 --unwind 7"

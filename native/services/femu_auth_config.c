@@ -711,10 +711,11 @@ auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc) {
     if (seed == FEMU_MFA_STATE_UNSET) return config;
     config.state = seed == FEMU_MFA_STATE_MANDATORY ? AUTH_MFA_MANDATORY
                                                     : (seed == FEMU_MFA_STATE_ENABLED ? AUTH_MFA_ENABLED : AUTH_MFA_DISABLED);
-    config.phone_sms = true;
-    config.has_totp = true;
-    config.totp_state = AUTH_MFA_ENABLED;
-    config.adjacent_intervals = FEMU_AUTH_ADJACENT_UNSET;
+    bool explicit = svc->profile.auth_mfa_seed_from_file;
+    config.phone_sms = explicit ? svc->profile.auth_mfa_phone_sms : true;
+    config.has_totp = explicit ? svc->profile.auth_mfa_has_totp : true;
+    config.totp_state = explicit ? (auth_mfa_state_t)svc->profile.auth_mfa_totp_state : AUTH_MFA_ENABLED;
+    config.adjacent_intervals = explicit ? svc->profile.auth_mfa_totp_window : FEMU_AUTH_ADJACENT_UNSET;
     return config;
   }
   if (stored.len == 5U && stored.ptr[0] <= 2U && stored.ptr[3] <= 2U &&
@@ -2230,6 +2231,31 @@ static bool cfg_mfa_from_json(const femu_json_val_t *v, bool strict, auth_mfa_co
       out->adjacent_intervals = intervals;
     }
   }
+  return true;
+}
+
+bool femu_auth_parse_mfa_seed(const femu_json_val_t *value, femu_profile_t *profile, char *err, size_t err_cap) {
+  auth_mfa_config_t parsed;
+  cfg_mfa_refusal_t refusal;
+  memset(&refusal, 0, sizeof(refusal));
+  if (!cfg_mfa_from_json(value, false, &parsed, &refusal)) {
+    if (refusal.kind == CFG_MFA_SHAPE) {
+      (void)snprintf(err, err_cap, "the value is not an Identity Platform mfa config (state, enabledProviders, providerConfigs)");
+    } else if (refusal.kind == CFG_MFA_RANGE) {
+      (void)snprintf(err, err_cap, "INVALID_ADJACENT_INTERVAL_RANGE : Allowed number of adjacent intervals must be between 0 and 10, inclusive");
+    } else {
+      (void)snprintf(err, err_cap, "Invalid value at '%s' (type.googleapis.com/google.cloud.identitytoolkit.admin.v2.%s), \"%.*s\"",
+                     refusal.field, refusal.type_name, (int)refusal.value.len, (const char *)refusal.value.ptr);
+    }
+    return false;
+  }
+  profile->auth_mfa_configured = (femu_mfa_state_t)((unsigned)parsed.state + 1U);
+  profile->auth_mfa_seed_from_file = true;
+  profile->auth_mfa_phone_sms = parsed.phone_sms;
+  profile->auth_mfa_has_totp = parsed.has_totp;
+  profile->auth_mfa_totp_state = (uint8_t)parsed.totp_state;
+  profile->auth_mfa_totp_window = parsed.adjacent_intervals;
+  profile->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_MFA_STATE;
   return true;
 }
 
