@@ -2371,6 +2371,60 @@ static bool fn_read_task_queue(const femu_json_val_t *trigger, femu_fn_task_queu
          out->max_dispatches_per_second <= 500.0;
 }
 
+static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
+                                     const femu_fn_def_t *def,
+                                     bool *at_least_one,
+                                     char *err,
+                                     size_t err_cap) {
+  *at_least_one = true;
+  const femu_json_val_t *options = fn_jget(item, "platformOptions");
+  if (options == NULL) return true;
+  if (options->kind != FEMU_JSON_OBJECT) {
+    fn_set_err(err, err_cap, "function %s platformOptions must be an object", def->name);
+    return false;
+  }
+  const femu_json_val_t *memory = fn_jget(options, "availableMemoryMb");
+  uint32_t memory_mb = 256U;
+  if (memory != NULL && memory->kind != FEMU_JSON_NULL) {
+    if (memory->kind != FEMU_JSON_INT64 || memory->u.int64_val <= 0 || memory->u.int64_val > UINT32_MAX) {
+      fn_set_err(err, err_cap, "function %s platformOptions.availableMemoryMb must be a positive integer", def->name);
+      return false;
+    }
+    memory_mb = (uint32_t)memory->u.int64_val;
+  }
+  const femu_json_val_t *cpu = fn_jget(options, "cpu");
+  if (cpu == NULL || cpu->kind == FEMU_JSON_NULL) return true;
+  if (def->generation == 1U) {
+    fn_set_err(err, err_cap, "function %s platformOptions.cpu is only supported for generation 2", def->name);
+    return false;
+  }
+  if (cpu->kind == FEMU_JSON_STRING && cpu->u.str_val.len != 0U) {
+    femu_slice_t raw = cpu->u.str_val;
+    if (femu_slice_eq(raw, femu_slice_from_cstr("gcf_gen1"))) {
+      *at_least_one = memory_mb >= 2048U;
+      return true;
+    }
+    char *text = malloc(raw.len + 1U);
+    if (text == NULL) {
+      fn_set_err(err, err_cap, "out of memory");
+      return false;
+    }
+    memcpy(text, raw.ptr, raw.len);
+    text[raw.len] = '\0';
+    char *end = text;
+    double cores = 0.0;
+    if (strspn(text, "0123456789.+-eE") == raw.len) cores = strtod(text, &end);
+    bool valid = end == text + raw.len && isfinite(cores) && cores > 0.0;
+    free(text);
+    if (valid) {
+      *at_least_one = cores >= 1.0;
+      return true;
+    }
+  }
+  fn_set_err(err, err_cap, "function %s platformOptions.cpu must be gcf_gen1 or a positive finite number", def->name);
+  return false;
+}
+
 static bool fn_load_manifest_json(femu_fn_registry_t *reg,
                                   bool configured_manifest,
                                   const char *manifest_json,
@@ -2438,11 +2492,19 @@ static bool fn_load_manifest_json(femu_fn_registry_t *reg,
 
     def->event_concurrency = def->generation == 1U ? 1U : 80U;
     if (configured_manifest) {
+      bool full_cpu;
+      if (!fn_manifest_cpu_capacity(item, def, &full_cpu, err_buf, err_cap)) goto fail;
+      if (!full_cpu) def->event_concurrency = 1U;
       const femu_json_val_t *configured = fn_jget(item, "concurrency");
       if (configured && configured->kind != FEMU_JSON_NULL) {
         if (configured->kind != FEMU_JSON_INT64 || configured->u.int64_val <= 0 ||
             configured->u.int64_val > 1000 || def->generation == 1U) {
           fn_set_err(err_buf, err_cap, "function %s concurrency must be 1 to 1000 for generation 2", def->name);
+          goto fail;
+        }
+        if (!full_cpu && configured->u.int64_val != 1) {
+          fn_set_err(err_buf, err_cap, "function %s concurrency must be 1 when platformOptions.cpu is less than 1",
+                     def->name);
           goto fail;
         }
         def->configured_concurrency = (uint32_t)configured->u.int64_val;
