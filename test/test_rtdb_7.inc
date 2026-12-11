@@ -8,7 +8,8 @@
   X(test_rtdb_7_stream_keepalive_limit) \
   X(test_rtdb_7_stream_notify) \
   X(test_rtdb_7_stream_notify_cases) \
-  X(test_rtdb_7_stream_notify_fifo)
+  X(test_rtdb_7_stream_notify_fifo) \
+  X(test_rtdb_7_stream_timer_resume)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -677,19 +678,29 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_fifo(void) {
   femu_product_ops_t ops = *srv.product_ops[port];
   srv.product_ops[port] = &ops;
   rt7_seed_snapshot(&srv, rt7_large_leaf_len);
-  for (unsigned mode = 0U; mode < 3U; mode++) {
+  for (unsigned mode = 0U; mode < 4U; mode++) {
     int fd = rt7_open_snapshot(&srv, true, "large");
     for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
     size_t initial = srv.product_retained_initial_bytes[port];
     CHECK(initial > 0U);
-    ops.stream_keepalive_capacity = mode == 1U ? 2U : 1024U;
+    femu_conn_ref_t conn = rt7_snapshot_conn(&srv);
+    void **user = femu_product_conn_user(&srv, conn);
+    CHECK(user != NULL && *user != NULL);
+    ops.stream_keepalive_capacity = mode == 1U || mode == 3U ? 2U : 1024U;
     ops.max_retained_initial_bytes = mode == 2U ? initial + 128U : FEMU_RTDB_REST_MAX_RESPONSE_BYTES;
     g_si_now += rt7_keepalive_period;
     (void)femu_server_step(&srv, 0);
     rt7_notify_write(&srv, "PUT", first, owner, "11", 200U);
     CHECK(srv.product_retained_initial_bytes[port] == initial + 128U);
+    CHECK(*user != NULL);
+    if (mode == 3U) {
+      g_si_now += rt7_keepalive_period;
+      (void)femu_server_step(&srv, 0);
+      CHECK(femu_product_conn_user(&srv, conn) == user && *user == NULL);
+    }
     rt7_notify_write(&srv, "PUT", second, owner, "22", 200U);
     CHECK(srv.product_retained_initial_bytes[port] == initial + (mode == 0U ? 256U : 128U));
+    CHECK(femu_product_conn_user(&srv, conn) == user && (*user != NULL) == (mode == 0U));
     g_si_now += rt7_keepalive_period;
     (void)femu_server_step(&srv, 0);
 
@@ -717,6 +728,35 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_fifo(void) {
   bool closed = false;
   CHECK(si_quiet(&srv, reused, 1, &closed) == 0U && !closed);
   rt7_close_reader(&srv, reused);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_timer_resume(void) {
+  static const char next[] = "GET /after.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  femu_server_t srv;
+  femu_profile_t profile;
+  g_si_now = 1000ULL;
+  femu_product_port_set_clock(si_clock);
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  const size_t port = FEMU_PRODUCT_DATABASE;
+  femu_product_ops_t ops = *srv.product_ops[port];
+  srv.product_ops[port] = &ops;
+  ops.stream_keepalive_capacity = 1U;
+  int fd = rt7_open_listener(&srv, "/before.json?ns=demo-test", "", "null");
+  m7_send_all(&srv, fd, next, sizeof(next) - 1U);
+  (void)femu_server_step(&srv, 0);
+  g_si_now += 2U * rt7_keepalive_period;
+  rt7_keepalive_receive(&srv, fd, true, 1U);
+  uint8_t terminal[5];
+  rt7_drain_snapshot(&srv, fd, terminal, 0U, sizeof(terminal));
+  CHECK(memcmp(terminal, "0\r\n\r\n", sizeof(terminal)) == 0);
+  uint8_t reply[512];
+  bool closed = false;
+  size_t len = si_read_until(&srv, fd, reply, sizeof(reply), 0U, NULL, &closed);
+  CHECK(closed && len > 0U && rt5_status_of((const char *)reply) == 200U);
+  CHECK(strstr((const char *)reply, "\r\n\r\nnull") != NULL);
+  rt7_close_reader(&srv, fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);
 }

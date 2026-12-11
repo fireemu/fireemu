@@ -7,3 +7,4 @@ test_rtdb_7_stream_keepalive_limit
 test_rtdb_7_stream_notify
 test_rtdb_7_stream_notify_cases
 test_rtdb_7_stream_notify_fifo
+test_rtdb_7_stream_timer_resume

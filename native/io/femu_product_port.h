@@ -86,6 +86,8 @@ typedef struct femu_product_ops {
                         femu_slice_t payload);
   /* A held request reached its deadline; answer it now (`femu_product_reply`) or the connection is closed. */
   void (*on_hold_expired)(femu_server_t *srv, void *ctx, femu_conn_ref_t conn);
+  /* A stream stopped accepting frames. If set, the callback takes the connection's user state while frames drain. */
+  void (*on_stream_exhausted)(void *ctx, void *conn_user);
   /* The connection closed, for any reason (once per connection of the port). The reference is already stale. */
   void (*on_close)(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *conn_user);
   /* Once per reactor turn, with the monotonic time in milliseconds. */

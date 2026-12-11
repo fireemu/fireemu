@@ -219,6 +219,10 @@ static void remove_subscription(rtdb_server_t *server, rtdb_subscription_t *sub)
   }
 }
 
+static void rtdb_on_stream_exhausted(void *ctx, void *user) {
+  remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
+}
+
 static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *user) {
   (void)srv;
   (void)conn;
@@ -381,5 +385,6 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .create = rtdb_create,
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,
+    .on_stream_exhausted = rtdb_on_stream_exhausted,
     .on_close = rtdb_on_close,
 };
