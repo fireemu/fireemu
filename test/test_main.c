@@ -20166,9 +20166,12 @@ static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
   const char *const invalid_filter = "value for m is too large to be used in a query";
   const char *const reserved = "field name '__bad__' is reserved.";
   const char *const integer_type = "Field __type__ must be a string; founds LONG.";
+  const char *const name = "invalid field path: field name __name__ is reserved";
+  const char *const control = "invalid field path: control character at byte 1";
   const struct { const char *key; size_t len; const char *write_error; const char *query_error; } cases[] = {
     {"", 0U, invalid_entity, NULL}, {"__bad__", 7U, reserved, reserved},
-    {"__type__", 8U, integer_type, integer_type}, {"ok", 2U, NULL, NULL},
+    {"__type__", 8U, integer_type, integer_type}, {"__name__", 8U, name, name},
+    {"a\\u001f", 7U, control, control}, {"ok", 2U, NULL, NULL},
     {boundary, 1498U, NULL, NULL}, {boundary, 1500U, "Property m.", NULL},
     {boundary, 1501U, invalid_entity, invalid_filter},
   };
