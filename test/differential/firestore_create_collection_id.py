@@ -89,6 +89,12 @@ def exercise(binary, profile, reference, rows):
                                ("UTF-8", "%C3%A9"), ("plus", "a+b"), ("maximum", "a" * 1500)]:
             out[label] = request(host, "POST", f"{DOCS}/{encoded}?documentId=x", BODY)
             out[label, "readback"] = request(host, "GET", f"{DOCS}/{encoded}/x")
+        invalid_ids = [("above maximum", "a" * 1501), ("dot", "%2E"), ("dot dot", "%2E%2E"),
+                       ("reserved", "__name__"), ("control after UTF-8", "%C3%A9%1Fxx")]
+        for label, encoded in invalid_ids:
+            out[label] = request(host, "POST", f"{DOCS}/{encoded}?documentId=x", BODY)
+        out["body before reserved collection"] = request(host, "POST", DOCS + "/__name__?documentId=x",
+                                                         {"fields": {"v": {"integerValue": "wrong"}}})
         out["ignore query collection ID"] = request(host, "POST", DOCS + "/fromPath?collectionId=fromQuery&documentId=x", BODY)
         for size in (8192, 8193):
             encoded = "a" * (size - 3) + "%2F"
