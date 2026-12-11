@@ -177,10 +177,11 @@ bool femu_rtdb_query_in_range(const femu_rtdb_query_t *query, const uint8_t *key
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
 /* Test hooks: the `n`th allocation of the queries from now on fails (1 is the next one), 0 disarms it; and the
- * largest number of candidates a run held at a time since the hook was last set. */
+ * largest number of candidates a run held at a time and the number of children it visited since the hook was last set. */
 void femu_rtdb_query_debug_fail_at(size_t n);
 size_t femu_rtdb_query_debug_steps(void);
 size_t femu_rtdb_query_debug_max_held(void);
+size_t femu_rtdb_query_debug_visited(void);
 #endif
 
 #endif

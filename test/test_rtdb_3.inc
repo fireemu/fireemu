@@ -885,7 +885,88 @@ static FEMU_TEST_NOINLINE void test_rtdb_3_query_validation(void) {
 
 /* --- O9: the bounded selection against the full sort (query.rs:428-592) --- */
 
+static void rt3_key_limit_early_stop(void) {
+  rt2_t t;
+  rt2_open(&t);
+  CHECK(strncmp(rt3_run(&t, "W\tp:/\t{\"a\":5,\"b\":4,\"c\":3,\"d\":2,\"e\":1}"), "Ok\t", 3U) == 0);
+  FILE *rows = fopen("verification/pict/rtdb-key-limit-early-stop.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  femu_rtdb_path_t root = rt3_path("/");
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char order[16], range[16], limit[16];
+    CHECK(sscanf(line, "%15s %15s %15s", order, range, limit) == 3);
+    bool by_key = strcmp(order, "key") == 0;
+    bool interior = strcmp(range, "interior") == 0, excluded = strcmp(range, "excluded") == 0;
+    bool empty = strcmp(range, "empty") == 0;
+    bool first = strcmp(limit, "firstone") == 0, zero = strcmp(limit, "firstzero") == 0;
+    bool wide = strcmp(limit, "firstwide") == 0, last = strcmp(limit, "lastone") == 0;
+    CHECK(by_key || strcmp(order, "value") == 0);
+    CHECK(interior || excluded || empty || strcmp(range, "all") == 0);
+    CHECK(first || zero || wide || last || strcmp(limit, "none") == 0);
+    femu_rtdb_query_t query;
+    femu_rtdb_query_init(&query, by_key ? FEMU_RTDB_ORDER_KEY : FEMU_RTDB_ORDER_VALUE, NULL);
+    femu_rtdb_json_t start = {.kind = FEMU_RTDB_JSON_STRING, .text = (const uint8_t *)"b", .text_len = 1U};
+    femu_rtdb_json_t end = {.kind = FEMU_RTDB_JSON_STRING, .text = (const uint8_t *)"d", .text_len = 1U};
+    if (empty) end.text = (const uint8_t *)"a";
+    if (!by_key) {
+      start.kind = end.kind = FEMU_RTDB_JSON_NUMBER;
+      start.number = femu_rtdb_number_int(2);
+      end.number = femu_rtdb_number_int(empty ? 1 : 4);
+    }
+    if (excluded) {
+      femu_rtdb_query_start_after(&query, &start, NULL, 0U);
+      femu_rtdb_query_end_before(&query, &end, NULL, 0U);
+    } else if (interior || empty) {
+      femu_rtdb_query_start_at(&query, &start, NULL, 0U);
+      femu_rtdb_query_end_at(&query, &end, NULL, 0U);
+    }
+    femu_rtdb_query_result_t full, result;
+    CHECK(femu_rtdb_query_run(&query, &t.script.tree, &root, &full) == FEMU_RTDB_OK);
+    CHECK(full.count == (empty ? 0U : excluded ? 1U : interior ? 3U : 5U));
+    if (first || zero || wide) femu_rtdb_query_limit_to_first(&query, zero ? 0U : wide ? UINT32_MAX : 1U);
+    if (last) femu_rtdb_query_limit_to_last(&query, 1U);
+    femu_rtdb_query_debug_fail_at(0U);
+    CHECK(femu_rtdb_query_run(&query, &t.script.tree, &root, &result) == FEMU_RTDB_OK);
+    size_t expected = zero ? 0U : (first || last) && full.count != 0U ? 1U : full.count;
+    CHECK(result.count == expected);
+    for (size_t i = 0U; i < expected; i++) {
+      CHECK(femu_slice_eq(result.keys[i], full.keys[last ? full.count - 1U : i]));
+    }
+    size_t visited = zero ? 0U : by_key && first && !empty ? excluded ? 3U : interior ? 2U : 1U : 5U;
+    CHECK(femu_rtdb_query_debug_visited() == visited);
+    size_t allocations = femu_rtdb_query_debug_steps();
+    femu_rtdb_query_result_destroy(&result);
+    femu_rtdb_query_result_destroy(&full);
+    if (by_key && first && !empty) {
+      CHECK(allocations == 3U);
+      for (size_t at = 1U; at <= allocations; at++) {
+        femu_rtdb_query_debug_fail_at(at);
+        CHECK(femu_rtdb_query_run(&query, &t.script.tree, &root, &result) == FEMU_RTDB_ERR_OOM);
+        CHECK(result.count == 0U && result.keys == NULL);
+      }
+      femu_rtdb_query_debug_fail_at(0U);
+    }
+    count++;
+  }
+  CHECK(fclose(rows) == 0 && count >= 20U);
+  femu_rtdb_query_t query;
+  femu_rtdb_query_result_t result;
+  femu_rtdb_path_t missing = rt3_path("/missing");
+  femu_rtdb_query_init(&query, FEMU_RTDB_ORDER_KEY, NULL);
+  femu_rtdb_query_limit_to_first(&query, 1U);
+  femu_rtdb_query_debug_fail_at(1U);
+  CHECK(femu_rtdb_query_run(&query, &t.script.tree, &missing, &result) == FEMU_RTDB_OK);
+  CHECK(result.count == 0U && result.keys == NULL && femu_rtdb_query_debug_steps() == 0U &&
+        femu_rtdb_query_debug_visited() == 0U);
+  femu_rtdb_query_debug_fail_at(0U);
+  rt2_close(&t);
+}
+
 static FEMU_TEST_NOINLINE void test_rtdb_3_top_k_matches_full_sort(void) {
+  rt3_key_limit_early_stop();
   static const char *const key_sets[3][8] = {
     {"-2147483648", "-1", "-0", "0", "00", "01", "1", "2147483647"},
     {"a", "aa", "b", "c", "d", "e", "f", "z"},

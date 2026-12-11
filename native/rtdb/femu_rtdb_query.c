@@ -59,6 +59,13 @@ bool femu_rtdb_bound_admits(int ord, bool inclusive, bool is_start)
   return !is_start;
 }
 
+/* An ascending-key scan can stop once its first window is full. */
+static bool key_prefix_complete(bool first_by_key, size_t retained, size_t limit)
+  _ensures(return == (first_by_key && retained == limit))
+{
+  return first_by_key && retained == limit;
+}
+
 #ifndef C2PULSE
 
 /* --- Allocations (the test hook fails a chosen one) --- */
@@ -67,15 +74,18 @@ bool femu_rtdb_bound_admits(int ord, bool inclusive, bool is_start)
 static size_t g_fail_at = 0U;
 static size_t g_steps = 0U;
 static size_t g_max_held = 0U;
+static size_t g_visited = 0U;
 
 void femu_rtdb_query_debug_fail_at(size_t n) {
   g_fail_at = n;
   g_steps = 0U;
   g_max_held = 0U;
+  g_visited = 0U;
 }
 
 size_t femu_rtdb_query_debug_steps(void) { return g_steps; }
 size_t femu_rtdb_query_debug_max_held(void) { return g_max_held; }
+size_t femu_rtdb_query_debug_visited(void) { return g_visited; }
 
 static bool step_ok(void) {
   g_steps++;
@@ -484,10 +494,14 @@ femu_rtdb_err_t femu_rtdb_query_run(const femu_rtdb_query_t *query, const femu_r
   held.bounded = query->limit_kind != FEMU_RTDB_LIMIT_NONE;
   held.limit = (size_t)query->limit;
   held.drop_sign = query->limit_kind == FEMU_RTDB_LIMIT_LAST ? -1 : 1;
+  bool first_by_key = query->order == FEMU_RTDB_ORDER_KEY && query->limit_kind == FEMU_RTDB_LIMIT_FIRST;
   while (ok && femu_rtdb_tree_next_child(tree, path, first ? NULL : key, key_len, key, sizeof(key), &key_len)) {
     femu_rtdb_path_t child;
     femu_rtdb_index_t index;
     first = false;
+#if defined(FEMU_TEST_ALLOC_COUNTERS)
+    g_visited++;
+#endif
     index_absent(&index);
     if (query->order != FEMU_RTDB_ORDER_KEY &&
         (femu_rtdb_path_child(path, key, key_len, &child) != FEMU_RTDB_OK || !index_at(query, tree, &child, &index))) {
@@ -495,6 +509,8 @@ femu_rtdb_err_t femu_rtdb_query_run(const femu_rtdb_query_t *query, const femu_r
     }
     if (femu_rtdb_query_in_range(query, key, key_len, &index)) {
       ok = held_offer(&held, key, key_len, &index);
+      /* The tree already yields ascending keys, so no later child can replace a full first window. */
+      if (ok && key_prefix_complete(first_by_key, held.count, held.limit)) break;
     }
   }
   ok = ok && held_into_result(&held, out);

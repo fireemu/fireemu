@@ -1,0 +1,8 @@
+order	range	limit
+key	all	firstone
+key	interior	firstone
+key	excluded	firstone
+key	empty	firstone
+key	all	firstzero
+key	all	lastone
+value	all	firstone

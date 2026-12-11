@@ -1,0 +1,3 @@
+order: key, value
+range: all, interior, excluded, empty
+limit: firstzero, firstone, firstwide, lastone, none

@@ -148,6 +148,7 @@ harness verification/cbmc/verify_rtdb_tree.c proof_rtdb_tree_segment_round_trip 
 harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_base64_round_trip 0 "" "--unwind 22"
 harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_double_text 0 "" "--unwind 24"
 harness verification/cbmc/verify_rtdb_hash.c proof_rtdb_hash_integer_text 0 "" "--unwind 24"
+harness verification/cbmc/verify_rtdb_query_prefix.c proof_rtdb_query_key_prefix 0 "-Inative/rtdb" "--unwind 5"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_index_order 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-Inative/rtdb" "--unwind 2"
