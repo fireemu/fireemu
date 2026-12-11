@@ -1,0 +1,7 @@
+Profile	Expect	Outcome
+strict	yes	complete
+strict	no	timeout
+emulator	yes	close
+emulator	no	complete
+strict	no	close
+emulator	yes	timeout

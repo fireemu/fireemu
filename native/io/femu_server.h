@@ -219,6 +219,11 @@ typedef struct {
    * refusal is answered. */
   bool paused_webchannel;
   uint64_t wc_discard_remaining;
+  uint64_t wc_discard_deadline_ms;
+  /* These slices borrow rbuf, which the socket reader does not change while it discards the body. */
+  femu_slice_t wc_discard_query;
+  femu_slice_t wc_discard_origin;
+  bool wc_discard_listen;
 } femu_conn_t;
 
 typedef struct {
@@ -439,14 +444,16 @@ bool femu_fs_admin_grpc_route(femu_server_t *srv,
                               bool *out_mutated);
 /* femu_fs_webchannel_server.c: Firestore's WebChannel transport on the data port's HTTP/1 (`.../Listen/channel`,
  * `.../Write/channel`). `serve` answers or holds a request of a channel path (false for any other path); `is_head`
- * tells a buffered request line of a channel path; `max_body` is the profile's form bound; `oversized` takes a
- * request whose declared body is over it (the head is in `c->rbuf`), `discarded` answers it once its body was read;
+ * tells a buffered request line of a channel path. `max_body` is the profile's form bound. `start_discard`
+ * receives an oversized request head and returns true if the reader needs more body bytes. `discarded` answers
+ * after the body or the maximum drain has been read. `poll_timeout` bounds the wait by the nearest drain deadline.
  * `tick` runs every reactor turn; `conn_closed` before a connection's state is cleared; `destroy` at shutdown. */
 bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
 bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len);
 size_t femu_fs_webchannel_max_body(femu_server_t *srv);
-void femu_fs_webchannel_oversized(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
+bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
 void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c);
+int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms);
 void femu_fs_webchannel_tick(femu_server_t *srv);
 void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c);
 void femu_fs_webchannel_destroy(femu_server_t *srv);

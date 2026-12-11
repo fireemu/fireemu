@@ -28,7 +28,8 @@
   X(test_fs_webchannel_sid_collision) \
   X(test_fs_webchannel_server_live) \
   X(test_fs_webchannel_pict_rows) \
-  X(test_fs_webchannel_server_body_limits)
+  X(test_fs_webchannel_server_body_limits) \
+  X(test_fs_webchannel_body_refusal_pict)
 
 /* --- Fixtures --- */
 
@@ -1389,26 +1390,18 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_pict_rows(void) {
  * (`writes/limits/webchannel-request-bytes/<size>`: strict accepts 12,582,912 bytes and refuses 16,777,216 with its HTML
  * 400, after which the session is gone; the emulator profile accepts 16 MiB and answers one more byte 413). --- */
 
-/* Sends `head` and then `body_len` bytes of `count=0&pad=aaa...` on a fresh connection, and reads the answer. */
 #ifdef MSG_NOSIGNAL
 #define FSWC_SEND_FLAGS MSG_NOSIGNAL
 #else
 #define FSWC_SEND_FLAGS 0
 #endif
 
-static size_t fswc_live_post(femu_server_t *srv, const char *path_query, size_t body_len, char *resp, size_t cap) {
-  int fd = m7_connect_loopback(srv->bound_firestore_port);
+/* Sends the form body on an open connection, reads the final response, and closes it. */
+static size_t fswc_live_post_body(femu_server_t *srv, int fd, size_t body_len, char *resp, size_t cap) {
 #ifdef SO_NOSIGPIPE
   int one = 1;
   CHECK(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one)) == 0);
 #endif
-  char head[512];
-  int hn = snprintf(head, sizeof(head),
-                    "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
-                    "Content-Length: %zu\r\n\r\n",
-                    path_query, body_len);
-  CHECK(hn > 0 && (size_t)hn < sizeof(head));
-  m7_send_all(srv, fd, head, (size_t)hn);
   static char chunk[65536];
   memset(chunk, 'a', sizeof(chunk));
   size_t sent = 0U;
@@ -1451,6 +1444,18 @@ static size_t fswc_live_post(femu_server_t *srv, const char *path_query, size_t 
   close(fd);
   (void)femu_server_step(srv, 0);
   return got;
+}
+
+static size_t fswc_live_post(femu_server_t *srv, const char *path_query, size_t body_len, char *resp, size_t cap) {
+  int fd = m7_connect_loopback(srv->bound_firestore_port);
+  char head[512];
+  int hn = snprintf(head, sizeof(head),
+                    "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                    "Content-Length: %zu\r\n\r\n",
+                    path_query, body_len);
+  CHECK(hn > 0 && (size_t)hn < sizeof(head));
+  m7_send_all(srv, fd, head, (size_t)hn);
+  return fswc_live_post_body(srv, fd, body_len, resp, cap);
 }
 
 static unsigned fswc_live_status(const char *resp) {
@@ -1660,10 +1665,9 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
   close(back);
   femu_server_destroy(&srv);
 
-  /* Strict, over the bound: the refusal carries the origin, and waits for a declared body the drain takes (up to
-   * 64 MiB) but comes at once for one past it. */
+  /* Strict waits to observe the received body size even when Content-Length declares a byte past the drain cap. */
   fswc_server_open(&srv, &profile, true);
-  static const char *const k_declared[] = {"67108864", "67108865"};
+  static const char *const k_declared[] = {"67108864", "67108866"};
   for (size_t i = 0U; i < 2U; i++) {
     snprintf(req, sizeof(req),
              "POST %s&RID=1&SID=nosuch&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n"
@@ -1672,15 +1676,22 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
     got = 0U;
     resp[0] = '\0';
     fd = fswc_live_send(&srv, req);
-    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, i == 0U ? 100 : 2000, i != 0U);
-    if (i == 0U) {
-      CHECK(got == 0U);
-    } else {
-      CHECK(fswc_live_status(resp) == 400U && strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
-      CHECK(strcasestr(resp, "Access-Control-Allow-Origin: http://localhost:5173\r\n") != NULL);
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
+    CHECK(got == 0U);
+    size_t pending = 0U;
+    uint64_t target = (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + i;
+    for (size_t slot = 0U; slot < srv.max_conns; slot++) {
+      const femu_conn_t *c = &srv.conns[slot];
+      if (c->active && c->wc_discard_remaining == target - sizeof("count=0") + 1U) pending++;
     }
-    close(fd);
-    (void)femu_server_step(&srv, 1);
+    CHECK(pending == 1U);
+    if (i != 0U) {
+      fswc_live_post_body(&srv, fd, (size_t)target - sizeof("count=0") + 1U, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 400U && strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
+    } else {
+      close(fd);
+      (void)femu_server_step(&srv, 1);
+    }
   }
   /* The drain counts the body bytes that came with the head, and only those: a body one byte over the bound is
    * answered after its last byte, not 10 bytes before it. */
@@ -1724,4 +1735,99 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
     close(fd);
   }
   femu_server_destroy(&srv);
+}
+
+/* Compare the interim reply and session lifetime on completion, timeout, and closure. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
+  FILE *table = fopen("verification/pict/fs-webchannel-body-refusal.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL && strcmp(row, "Profile\tExpect\tOutcome\n") == 0);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile_name[12], expect_name[4], outcome[10];
+    CHECK(sscanf(row, "%11s\t%3s\t%9s", profile_name, expect_name, outcome) == 3);
+    bool strict = strcmp(profile_name, "strict") == 0;
+    bool expect = strcmp(expect_name, "yes") == 0;
+    bool complete = strcmp(outcome, "complete") == 0;
+    bool timeout = strcmp(outcome, "timeout") == 0;
+    CHECK(strict || strcmp(profile_name, "emulator") == 0);
+    CHECK(expect || strcmp(expect_name, "no") == 0);
+    CHECK(complete || timeout || strcmp(outcome, "close") == 0);
+
+    femu_server_t srv;
+    femu_profile_t profile;
+    fswc_server_open(&srv, &profile, strict);
+    char req[1024], resp[4096];
+    snprintf(req, sizeof(req),
+             "POST %s&RID=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n"
+             "Content-Length: 7\r\n\r\ncount=0", FSWC_PATH);
+    int fd = fswc_live_send(&srv, req);
+    size_t got = 0U;
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true);
+    CHECK(got > 0U && fswc_live_status(resp) == 200U);
+    const char *hdr = strcasestr(resp, "X-HTTP-Session-Id: ");
+    char sid[33];
+    CHECK(hdr != NULL && sscanf(hdr, "X-HTTP-Session-Id: %32s", sid) == 1 && strlen(sid) == 32U);
+    close(fd);
+
+    size_t declared = (strict ? FEMU_WC_MAX_FORM_BYTES_STRICT : FEMU_WC_MAX_FORM_BYTES_EMULATOR) + 1U;
+    snprintf(req, sizeof(req),
+             "POST %s&RID=2&SID=%s&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n"
+             "Content-Length: %zu\r\n%s\r\n", FSWC_PATH, sid, declared, expect ? "Expect: 100-continue\r\n" : "");
+    fd = fswc_live_send(&srv, req);
+    got = 0U;
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
+    if (expect) {
+      CHECK(got == sizeof("HTTP/1.1 100 Continue\r\n\r\n") - 1U && strcmp(resp, "HTTP/1.1 100 Continue\r\n\r\n") == 0);
+    } else {
+      CHECK(got == 0U);
+    }
+    femu_conn_t *pending = NULL;
+    for (size_t i = 0U; i < srv.max_conns; i++) {
+      if (srv.conns[i].active && srv.conns[i].wc_discard_remaining == declared) {
+        CHECK(pending == NULL);
+        pending = &srv.conns[i];
+      }
+    }
+    CHECK(pending != NULL && pending->wc_discard_deadline_ms > 0U);
+    int wait = femu_fs_webchannel_poll_timeout(&srv, -1);
+    CHECK(wait >= 0 && wait <= 30000);
+
+    /* A second connection can use the session while this request still reads its body. */
+    snprintf(req, sizeof(req),
+             "POST %s&RID=3&SID=%s&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n"
+             "Content-Length: 7\r\n\r\ncount=0", FSWC_PATH, sid);
+    size_t other = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, strlen(req),
+                                     (uint8_t *)resp, sizeof(resp));
+    CHECK(other > 0U && fswc_live_status(resp) == 200U);
+    if (complete) {
+      fswc_live_post_body(&srv, fd, declared, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == (strict ? 400U : 413U));
+      CHECK(strcasestr(resp, "Access-Control-Allow-Origin: http://localhost:5173\r\n") != NULL);
+      CHECK(strcmp(fswc_live_body(resp), strict ? femu_wc_strict_unknown_session_body : "") == 0);
+    } else if (timeout) {
+      pending->wc_discard_deadline_ms = 1U;
+      CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == 0);
+      got = 0U;
+      fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true);
+      CHECK(got > 0U && fswc_live_status(resp) == 408U);
+      CHECK(strcasestr(resp, "Access-Control-Allow-Origin: http://localhost:5173\r\n") != NULL);
+      CHECK(strcmp(fswc_live_body(resp), "{\"error\":{\"code\":408,\"message\":\"request body was not received within "
+                                        "the deadline\",\"status\":\"DEADLINE_EXCEEDED\"}}") == 0);
+      close(fd);
+    } else {
+      close(fd);
+      (void)femu_server_step(&srv, 0);
+    }
+    other = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, strlen(req),
+                             (uint8_t *)resp, sizeof(resp));
+    CHECK(other > 0U && fswc_live_status(resp) == (strict && complete ? 400U : 200U));
+    CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+    femu_server_destroy(&srv);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 6U);
 }

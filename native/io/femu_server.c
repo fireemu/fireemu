@@ -3451,6 +3451,13 @@ static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
   return len > n && memcmp(buf, k_head, n) == 0 && (buf[n] == ' ' || buf[n] == '?');
 }
 
+static void queue_http1_continue(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  if (req->http_minor != 1U || !req->expects_100_continue || c->sent_100_continue) return;
+  c->sent_100_continue = true;
+  static const uint8_t kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+  (void)conn_queue_write(srv, c, kContinue, sizeof(kContinue) - 1U);
+}
+
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->paused_tx_lock && !c->paused_webchannel && c->rlen > 0U) {
@@ -3502,11 +3509,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       req.body_chunked = false;
     }
     if (we == FEMU_WIRE_NEED_MORE) {
-      if (req.http_minor == 1U && req.expects_100_continue && !c->sent_100_continue) {
-        c->sent_100_continue = true;
-        static const uint8_t k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
-        (void)conn_queue_write(srv, c, k100, sizeof(k100) - 1U);
-      }
+      queue_http1_continue(srv, c, &req);
       break;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
@@ -3516,7 +3519,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head) {
-      femu_fs_webchannel_oversized(srv, c, &req);
+      if (femu_fs_webchannel_start_discard(srv, c, &req)) queue_http1_continue(srv, c, &req);
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
@@ -4322,6 +4325,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     }
   }
 
+  eff_timeout = femu_fs_webchannel_poll_timeout(srv, eff_timeout);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
   int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, eff_timeout);
   if (g_femu_sig_stop != 0) {

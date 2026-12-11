@@ -21,3 +21,4 @@ test_fs_webchannel_sid_collision
 test_fs_webchannel_pict_rows
 test_fs_webchannel_server_body_limits
 test_fs_webchannel_server_live
+test_fs_webchannel_body_refusal_pict
