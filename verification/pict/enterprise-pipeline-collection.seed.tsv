@@ -1,0 +1,5 @@
+Profile	Collection	Stage
+Strict	Many	Collection
+Emulator	Many	Collection
+Strict	Empty	Collection
+Emulator	One	Unknown

@@ -384,5 +384,11 @@ schedule_tlc FirestoreCollectionIdsCursor "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreCollectionIdsCursor db ExactScope
 schedule_tlc_violation FirestoreNamespaceClock shared-floor FloorIsLocal
 schedule_tlc_violation FirestoreNamespaceClock shared-history ReplayUsesItsOwnHistory
+schedule_tlc FirestorePipelineSort "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineSort unstable Stable
+schedule_tlc FirestorePipelineSelect "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineSelect omit SelectRemovesNames
+schedule_tlc FirestorePipelineLimit "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineLimit extra Bound
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

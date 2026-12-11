@@ -1,4 +1,5 @@
 #include "femu_tx_pal.h"
+#include "femu_pipeline_pal.h"
 #include "femu_storage_pal.h"
 
 #ifndef C2PULSE
@@ -12960,6 +12961,9 @@ static bool fs_is_streaming_custom_method(femu_slice_t m) {
          femu_slice_eq(m, femu_slice_from_cstr("runAggregationQuery"));
 }
 
+/* Pipeline execution uses the Firestore decoder and store helpers defined above. */
+#include "femu_pipeline_exec.inc"
+
 /* `(default)` or 1..63 of `[a-z0-9-]` without a leading or trailing hyphen (`ids.rs` `DatabaseId`). */
 static bool fs_database_id_is_valid(femu_slice_t db) {
   return fs_is_default_database(db) || fs_lowercase_hyphenated_id_is_valid(db);
@@ -13209,6 +13213,13 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
       }
       return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
+    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
+        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
+      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
+                                    out_status, out_reason, out_content_type, out_body);
     }
 
     /* 5.0. `:beginTransaction` & `:rollback` */

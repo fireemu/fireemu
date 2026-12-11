@@ -38,6 +38,7 @@
 #include "femu_server.h"
 #include "femu_control_sessions.h"
 #include "femu_services.h"
+#include "femu_pipeline_pal.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
 
@@ -19581,6 +19582,149 @@ static bool fsc_is(femu_slice_t body, const char *exact) {
 #define FSC_DOCS "/v1/projects/p1/databases/(default)/documents"
 #define FSC_NAME "projects/p1/databases/(default)/documents"
 
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_collection(void) {
+  const uint8_t path[] = "a/b/";
+  CHECK(femu_pipeline_last_segment(path, 0U) == 0U);
+  CHECK(femu_pipeline_last_segment(path, 1U) == 0U);
+  CHECK(femu_pipeline_last_segment(path, 2U) == 2U);
+  CHECK(femu_pipeline_last_segment(path, 3U) == 2U);
+  CHECK(femu_pipeline_last_segment(path, 4U) == 4U);
+  FILE *matrix = fopen("verification/pict/enterprise-pipeline-collection.tsv", "r");
+  CHECK(matrix != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), matrix) != NULL) {
+    char profile[16], collection[16], stage[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, collection, stage) == 3);
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    femu_profile_set(&svc.profile, strcmp(profile, "Strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+    if (strcmp(collection, "Empty") != 0) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
+    }
+    if (strcmp(collection, "Many") == 0) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
+    }
+    const char *request = strcmp(stage, "Invalid") == 0 ?
+        "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"stringValue\":\"x\"}]}]}}}" :
+        strcmp(stage, "Unknown") == 0 ?
+        "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"unknown\",\"args\":[]}]}}}" :
+        "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}}";
+    uint16_t status = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+    if (strcmp(stage, "Collection") == 0) {
+      CHECK(status == 200U && fsc_has(body, "\"executionTime\""));
+      if (strcmp(collection, "Empty") == 0) CHECK(!fsc_has(body, "\"results\""));
+      else CHECK(fsc_has(body, "/pipe/a\"") && fsc_has(body, "\"integerValue\":\"1\""));
+      if (strcmp(collection, "Many") == 0) {
+        const char *a = strstr((const char *)body.ptr, "/pipe/a\"");
+        const char *b = strstr((const char *)body.ptr, "/pipe/b\"");
+        CHECK(a != NULL && b != NULL && b < a);
+      }
+    } else CHECK(status != 200U);
+    if (strcmp(stage, "Collection") == 0) {
+      const char *limited = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]}]}}}";
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", limited, &body) == 200U);
+      if (strcmp(collection, "Many") == 0) CHECK(fsc_has(body, "/pipe/b\"") && !fsc_has(body, "/pipe/a\""));
+      const char *zero = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"0\"}]}]}}}";
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", zero, &body) == 200U);
+      CHECK(!fsc_has(body, "\"results\""));
+    }
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 10U);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_select(void) {
+  FILE *matrix = fopen("verification/pict/enterprise-pipeline-select.tsv", "r");
+  CHECK(matrix != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), matrix) != NULL) {
+    char collection[16], select[16], order[16];
+    CHECK(sscanf(line, "%15s %15s %15s", collection, select, order) == 3);
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+    if (strcmp(collection, "Many") == 0) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
+    }
+    const char *alias = strcmp(select, "Alias") == 0 ? "renamed" : "v";
+    const char *source = strcmp(select, "Missing") == 0 ? "absent" : "v";
+    char selected[256], request[1024];
+    CHECK(snprintf(selected, sizeof(selected), "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"%s\":{\"fieldReferenceValue\":\"%s\"}}}}]}", alias, source) > 0);
+    const char *limit = "{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]}";
+    CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s,%s]}}}",
+        strcmp(order, "BeforeLimit") == 0 ? selected : limit, strcmp(order, "BeforeLimit") == 0 ? limit : selected) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    CHECK(!fsc_has(body, "/pipe/") && !fsc_has(body, "\"createTime\"") && !fsc_has(body, "\"updateTime\""));
+    if (strcmp(collection, "Many") == 0 && strcmp(select, "Missing") != 0) {
+      CHECK(fsc_has(body, strcmp(select, "Alias") == 0 ? "\"renamed\"" : "\"v\""));
+      CHECK(fsc_has(body, "\"integerValue\":\"2\""));
+    }
+    if (strcmp(select, "Missing") == 0) CHECK(!fsc_has(body, "\"fields\""));
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 6U);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_sort(void) {
+  FILE *matrix = fopen("verification/pict/enterprise-pipeline-sort.tsv", "r");
+  CHECK(matrix != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), matrix) != NULL) {
+    char direction[16], missing[16], position[16];
+    CHECK(sscanf(line, "%15s %15s %15s", direction, missing, position) == 3);
+    femu_cow_btree_t tree; femu_btree_init(&tree);
+    femu_services_t svc; CHECK(femu_services_init(&svc, &tree));
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena; CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/c", "", "owner", strcmp(missing, "Missing") == 0 ? "{\"fields\":{}}" : "{\"fields\":{\"v\":{\"integerValue\":\"3\"}}}", &body) == 200U);
+    char sort[300], request[1024];
+    CHECK(snprintf(sort, sizeof(sort), "{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"%s\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]}", strcmp(direction, "Ascending") == 0 ? "ascending" : "descending") > 0);
+    const char *limit = "{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]}";
+    CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s,%s]}}}", strcmp(position, "Before") == 0 ? limit : sort, strcmp(position, "Before") == 0 ? sort : limit) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    const char *want = strcmp(position, "Before") == 0 ? "/pipe/c\"" : strcmp(direction, "Descending") == 0 ? (strcmp(missing, "Missing") == 0 ? "/pipe/b\"" : "/pipe/c\"") : (strcmp(missing, "Missing") == 0 ? "/pipe/c\"" : "/pipe/a\"");
+    CHECK(fsc_has(body, want));
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
+    CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}", sort) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    const char *a = strstr((const char *)body.ptr, "/pipe/a\"");
+    const char *b = strstr((const char *)body.ptr, "/pipe/b\"");
+    CHECK(a != NULL && b != NULL && b < a);
+    femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 5U);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -27324,6 +27468,9 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_m8_refresh_token_mac) \
   X(test_m8_token_shapes) \
   X(test_m7_blocking_response_update_mask) \
+  X(test_fs_enterprise_pipeline_collection) \
+  X(test_fs_enterprise_pipeline_select) \
+  X(test_fs_enterprise_pipeline_sort) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
