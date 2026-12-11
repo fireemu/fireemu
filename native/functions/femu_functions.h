@@ -281,6 +281,7 @@ typedef struct {
   uint8_t generation;    /* 1 or 2 */
   uint32_t timeout_ms;   /* default 60000 */
   uint32_t event_concurrency;
+  uint32_t configured_concurrency; /* Zero if the worker reports the managed default. */
   bool retry_enabled;
   femu_fn_retry_policy_t retry_policy;
   femu_fn_trigger_kind_t kind;
@@ -340,6 +341,14 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
                                          int64_t anchor_now_ms,
                                          char *err_buf,
                                          size_t err_cap);
+/* A canonical manifest file uses `concurrency`; the worker protocol reports separate values. */
+bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
+                                                   const char *manifest_json,
+                                                   size_t manifest_len,
+                                                   const char *default_bucket,
+                                                   int64_t anchor_now_ms,
+                                                   char *err_buf,
+                                                   size_t err_cap);
 const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name);
 const femu_fn_def_t *femu_fn_registry_find_http(const femu_fn_registry_t *reg,
                                                 const char *region,
