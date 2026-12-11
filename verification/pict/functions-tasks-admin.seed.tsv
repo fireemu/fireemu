@@ -1,0 +1,7 @@
+Profile	State	Queue
+Emulator	Pending	Local
+Emulator	Completed	Local
+Emulator	Missing	Foreign
+Strict	Pending	Local
+Strict	Completed	Local
+Strict	Missing	Foreign

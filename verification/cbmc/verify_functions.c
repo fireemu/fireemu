@@ -578,3 +578,25 @@ void proof_functions_task_long_name_transfer(void) {
   free(history.task_extended_id);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_cancel_pending(void) {
+  const uint32_t selected = nondet_u32();
+  __CPROVER_assume(selected < 2U);
+  const bool pending = selected == 0U;
+  femu_fn_event_record_t event = {.state = pending ? FEMU_FN_EV_PENDING : FEMU_FN_EV_RUNNING,
+                                  .attempt = selected, .seq_id = 1U, .task_dispatch = true,
+                                  .task_accepted_ms = 20U, .retry = {.max_attempts = 1U}};
+  femu_fn_event_record_t history = {0};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .pending_count = pending, .running_count = !pending,
+                             .history = &history};
+  bool removed = femu_fn_outbox_cancel_pending_task(&outbox, event.seq_id, 100U, 150U, true);
+  assert(removed == pending);
+  if (removed) {
+    assert(outbox.active_count == 0U && outbox.pending_count == 0U && history.state == FEMU_FN_EV_CANCELLED);
+    assert(history.attempt == 0U && history.task_accepted_ms == 20U && history.task_name_released);
+  } else {
+    assert(outbox.active_count == 1U && outbox.running_count == 1U && event.state == FEMU_FN_EV_RUNNING);
+  }
+}
+#endif

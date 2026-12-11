@@ -3146,6 +3146,27 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_out
   return NULL;
 }
 
+bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, uint64_t now_ms,
+                                           uint64_t task_now_ms, bool release_name) {
+  if (!ob) return false;
+  for (uint32_t i = 0U; i < ob->active_count; i++) {
+    femu_fn_event_record_t *rec = &ob->active[i];
+    if (rec->seq_id != seq_id || !rec->task_dispatch || rec->state != FEMU_FN_EV_PENDING || rec->attempt != 0U) continue;
+    uint8_t state = (uint8_t)rec->state;
+    uint32_t attempt = rec->attempt;
+    if (!FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_CANCEL, rec->retry.max_attempts, now_ms,
+                                          rec->next_due_ms, rec->epoch, ob->epoch, &state, &attempt)) return false;
+    fn_outbox_dec_counter(ob, rec->state);
+    rec->state = (femu_fn_event_state_t)state;
+    rec->finished_ms = now_ms;
+    rec->task_finished_ms = task_now_ms;
+    rec->task_name_released = release_name;
+    fn_outbox_retire_active_at(ob, i);
+    return true;
+  }
+  return false;
+}
+
 static uint64_t fn_task_backoff_ms(const femu_fn_retry_policy_t *policy, uint32_t failed_attempt) {
   uint32_t doubles = failed_attempt < policy->max_doublings ? failed_attempt : policy->max_doublings;
   uint64_t minimum = policy->min_backoff_ms;

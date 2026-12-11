@@ -386,6 +386,8 @@ typedef struct {
   uint64_t next_due_ms;
   bool task_dispatch;
   bool task_strict;
+  bool task_name_released;
+  uint64_t task_accepted_ms;
   bool task_has_schedule;
   uint16_t task_previous_response;
   uint32_t task_execution_count;
@@ -514,6 +516,8 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
                                                                   uint64_t now_ms, femu_i128_t instant,
                                                                   uint64_t task_now_ms);
+bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, uint64_t now_ms,
+                                           uint64_t task_now_ms, bool release_name);
 bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg,
                                 uint64_t now_ms, uint64_t task_now_ms, uint16_t task_status);
 bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
