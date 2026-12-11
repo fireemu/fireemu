@@ -1,0 +1,14 @@
+profile	trigger	listener
+strict	write	anonymous
+strict	overlap	anonymous
+strict	disjoint	anonymous
+strict	foreign	anonymous
+strict	denied	anonymous
+strict	badsettings	anonymous
+strict	empty	anonymous
+strict	same	anonymous
+emulator	settings	anonymous
+emulator	disjoint	opaque
+strict	settings	override
+strict	settings	filtered
+strict	overlap	owner

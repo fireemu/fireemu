@@ -12,7 +12,8 @@
   X(test_rtdb_7_stream_timer_resume) \
   X(test_rtdb_7_stream_post) \
   X(test_rtdb_7_stream_patch) \
-  X(test_rtdb_7_stream_filtered_owner)
+  X(test_rtdb_7_stream_filtered_owner) \
+  X(test_rtdb_7_stream_anonymous_rules)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -194,16 +195,20 @@ static void rt7_close_reader(femu_server_t *srv, int fd) {
   CHECK(femu_product_port_conn_count(srv, FEMU_PRODUCT_DATABASE) == 0U);
 }
 
-static int rt7_open_snapshot(femu_server_t *srv, bool chunked, const char *node) {
+static int rt7_open_snapshot_as(femu_server_t *srv, bool chunked, const char *node, const char *auth) {
   uint16_t port = srv->bound_product_port[FEMU_PRODUCT_DATABASE];
   char req[256];
   int n = snprintf(req, sizeof(req), "GET /%s.json?ns=demo-test HTTP/1.%d\r\nHost: localhost\r\n"
-                                     "Authorization: Bearer owner\r\nAccept: text/event-stream\r\n\r\n",
-                   node, chunked ? 1 : 0);
+                                     "%sAccept: text/event-stream\r\n\r\n",
+                   node, chunked ? 1 : 0, auth);
   CHECK(n > 0 && (size_t)n < sizeof(req));
   int fd = m7_connect_loopback(port);
   m7_send_all(srv, fd, req, (size_t)n);
   return fd;
+}
+
+static int rt7_open_snapshot(femu_server_t *srv, bool chunked, const char *node) {
+  return rt7_open_snapshot_as(srv, chunked, node, "Authorization: Bearer owner\r\n");
 }
 
 static femu_conn_ref_t rt7_snapshot_conn(femu_server_t *srv) {
@@ -621,7 +626,7 @@ static void rt7_notify_case(const char *listener, const char *location, const ch
                               : "{\"stream\":{\"next\":8}}";
   /* The listener's owner access is independent of the writer's permission from the loaded rules. */
   rt7_notify_write(&srv, remove ? "DELETE" : "PUT", write_target, "", remove ? NULL : value, 200U);
-  if ((owner_listener || ranged) && !equal && (child || same || ancestor)) {
+  if ((owner_listener || public_listener || ranged) && !equal && (child || same || ancestor)) {
     const char *event_value = child ? (remove ? "null" : "2")
                             : remove ? "null"
                             : ancestor ? "{\"next\":8}" : "{\"next\":7}";
@@ -1220,4 +1225,163 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_filtered_owner(void) {
   CHECK(fclose(rows) == 0 && count == 12U);
   rt7_filtered_rank();
   rt7_filtered_lifetime();
+}
+
+
+
+static const char rt7_rules_cancel[] = "27\r\nevent: cancel\ndata: Permission denied\n\n\r\n";
+
+static void rt7_expect_rules_end(femu_server_t *srv, int fd, bool cancel, bool close) {
+  static const char terminal[] = "0\r\n\r\n";
+  if (cancel) {
+    uint8_t got[sizeof(rt7_rules_cancel) - 1U];
+    rt7_drain_snapshot(srv, fd, got, 0U, sizeof(got));
+    CHECK(memcmp(got, rt7_rules_cancel, sizeof(got)) == 0);
+  }
+  uint8_t end[sizeof(terminal) - 1U];
+  rt7_drain_snapshot(srv, fd, end, 0U, sizeof(end));
+  CHECK(memcmp(end, terminal, sizeof(end)) == 0);
+  bool closed = false;
+  if (close) {
+    CHECK(si_quiet(srv, fd, 20, &closed) == 0U && closed);
+  } else {
+    static const char next[] =
+        "GET /after.json?ns=demo-other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    uint8_t response[512];
+    m7_send_all(srv, fd, next, sizeof(next) - 1U);
+    size_t len = si_read_until(srv, fd, response, sizeof(response), 0U, NULL, &closed);
+    CHECK(closed && len > 0U && rt5_status_of((const char *)response) == 200U);
+    CHECK(strstr((const char *)response, "\r\n\r\nnull") != NULL);
+  }
+}
+
+static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigger, const char *listener) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char settings[] = "/.settings/rules.json?ns=demo-test";
+  static const char location[] = "/watched.json?ns=demo-test";
+  static const char rules[] =
+      "{\"rules\":{\"watched\":{\".read\":\"root.child('gate').val() === true && "
+      "data.child('gate').val() === true && now < 1700003001123\",\".write\":true},"
+      "\"gate\":{\".write\":\"newData.val() === false\"}}}";
+  static const char closed_rules[] = "{\"rules\":{\".read\":false}}";
+  bool strict = strcmp(profile_kind, "strict") == 0;
+  bool anonymous = strcmp(listener, "anonymous") == 0, opaque = strcmp(listener, "opaque") == 0;
+  bool as_owner = strcmp(listener, "owner") == 0, override = strcmp(listener, "override") == 0;
+  bool filtered = strcmp(listener, "filtered") == 0;
+  CHECK(strict || strcmp(profile_kind, "emulator") == 0);
+  CHECK(anonymous || opaque || as_owner || override || filtered);
+  CHECK(!opaque || !strict);
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, false);
+  rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
+  rt7_notify_write(&srv, "PUT", "/.json?ns=demo-test", owner, "{\"gate\":true,\"watched\":{\"gate\":true,\"v\":1}}", 200U);
+  const char *target = override ? "/watched.json?ns=demo-test&auth_variable_override=null"
+                       : filtered ? "/watched.json?ns=demo-test&orderBy=%22%24key%22&startAt=%22g%22"
+                       : opaque ? "/watched.json?ns=demo-test&auth=opaque-credential" : location;
+  int fd = rt7_open_listener(&srv, target, as_owner || override ? owner : "", "{\"gate\":true,\"v\":1}");
+  bool cancelled = true;
+  if (strcmp(trigger, "write") == 0) {
+    rt7_notify_write(&srv, "PUT", "/watched/v.json?ns=demo-test", "", "2", 200U);
+    if (anonymous || opaque || as_owner) rt7_expect_update(&srv, fd, "/v", "2");
+    cancelled = false;
+  } else if (strcmp(trigger, "overlap") == 0) {
+    rt7_notify_write(&srv, "PATCH", location, "", "{\"gate\":false,\"v\":2}", 200U);
+    if (as_owner) rt7_expect_event(&srv, fd, "patch", "/", "{\"gate\":false,\"v\":2}");
+  } else if (strcmp(trigger, "disjoint") == 0) {
+    rt7_notify_write(&srv, "PUT", "/gate.json?ns=demo-test", "", "false", 200U);
+  } else if (strcmp(trigger, "foreign") == 0) {
+    rt7_notify_write(&srv, "PUT", "/gate.json?ns=demo-other", owner, "false", 200U);
+    cancelled = false;
+  } else if (strcmp(trigger, "denied") == 0) {
+    rt7_notify_write(&srv, "PUT", "/gate.json?ns=demo-test", "", "null", 401U);
+    cancelled = false;
+  } else if (strcmp(trigger, "settings") == 0) {
+    rt7_notify_write(&srv, "PUT", settings, owner, closed_rules, 200U);
+  } else if (strcmp(trigger, "badsettings") == 0) {
+    rt7_notify_write(&srv, "PUT", settings, "", closed_rules, 403U);
+    rt7_notify_write(&srv, "PUT", settings, owner, "{", 400U);
+    cancelled = false;
+  } else {
+    bool empty = strcmp(trigger, "empty") == 0;
+    CHECK(empty || strcmp(trigger, "same") == 0);
+    CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(2LL, 0U), femu_i128_zero()) == FEMU_CLOCK_OK);
+    bool closed = false;
+    CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+    if (empty) rt7_notify_write(&srv, "PATCH", location, "", "{}", 200U);
+    else rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
+  }
+  if (cancelled && (anonymous || opaque)) {
+    /* The next bytes are a cancel, never the data that made this stream lose access. */
+    rt7_expect_rules_end(&srv, fd, true, strict);
+    rt7_notify_write(&srv, "GET", location, "", NULL, 401U);
+    rt7_notify_write(&srv, "GET", location, owner, NULL, 200U);
+  } else {
+    bool closed = false;
+    CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  }
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_anonymous_cancel_queue(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char settings[] = "/.settings/rules.json?ns=demo-test";
+  static const char update[] = "/large/first.json?ns=demo-test";
+  const size_t port = FEMU_PRODUCT_DATABASE;
+  femu_server_t srv;
+  femu_profile_t profile;
+  g_si_now = 1000ULL;
+  femu_product_port_set_clock(si_clock);
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  femu_product_ops_t ops = *srv.product_ops[port];
+  srv.product_ops[port] = &ops;
+  rt7_seed_snapshot(&srv, rt7_large_leaf_len);
+  for (unsigned mode = 0U; mode < 3U; mode++) {
+    bool cancel_fits = mode == 1U, ordinary_overflow = mode == 2U;
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":true,\".write\":true}}", 200U);
+    ops.stream_keepalive_capacity = cancel_fits ? 2U : 1U;
+    int fd = rt7_open_snapshot_as(&srv, true, "large", "");
+    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
+    size_t initial = srv.product_retained_initial_bytes[port];
+    CHECK(initial > 0U);
+    femu_conn_ref_t conn = rt7_snapshot_conn(&srv);
+    void **user = femu_product_conn_user(&srv, conn);
+    CHECK(user != NULL && *user != NULL);
+    rt7_notify_write(&srv, "PUT", update, "", "11", 200U);
+    CHECK(srv.product_retained_initial_bytes[port] == initial + 128U);
+    if (ordinary_overflow) {
+      rt7_notify_write(&srv, "PUT", update, "", "13", 200U);
+      CHECK(*user == NULL);
+    }
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":false}}", 200U);
+    CHECK(*user == NULL);
+    rt7_notify_write(&srv, "PUT", update, owner, "12", 200U);
+    g_si_now += rt7_keepalive_period;
+    (void)femu_server_step(&srv, 0);
+    rt7_keepalive_read_initial(&srv, fd, true, true);
+    rt7_expect_update(&srv, fd, "/first", "11");
+    rt7_expect_rules_end(&srv, fd, cancel_fits, false);
+    rt7_close_reader(&srv, fd);
+    CHECK(srv.product_retained_initial_bytes[port] == 0U);
+    rt7_notify_write(&srv, "DELETE", update, owner, NULL, 200U);
+  }
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_anonymous_rules(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-anonymous-rules.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char profile[16], trigger[16], listener[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, trigger, listener) == 3);
+    rt7_anonymous_rules_case(profile, trigger, listener);
+    count++;
+  }
+  CHECK(fclose(rows) == 0 && count >= 40U);
+  rt7_anonymous_cancel_queue();
 }

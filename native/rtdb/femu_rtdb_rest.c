@@ -846,6 +846,18 @@ static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, fe
   return femu_rtdb_rules_can_read(rules, femu_rtdb_db_tree(call->db, call->ns), &call->path, query, kind, &who);
 }
 
+bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
+                                         int64_t now_ms) {
+  rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .access = FEMU_RTDB_ACCESS_ANONYMOUS};
+  return may_read(&read, NULL, FEMU_RTDB_READ_STREAM);
+}
+
+static void observe_read_permissions(const rest_call_t *call) {
+  if (call->observer != NULL && call->observer->read_permissions_changed != NULL) {
+    call->observer->read_permissions_changed(call->observer->ctx, call->ns);
+  }
+}
+
 typedef enum { WRITE_DENIED = 0, WRITE_ALLOWED, WRITE_OOM } write_verdict_t;
 
 /* `may_write` for a set: try the value on a fork and evaluate rules against the original and trial trees.
@@ -1152,9 +1164,10 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
     answer_out_of_memory(response);
     return;
   }
-  if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_owner_stream != NULL &&
-      call->access == FEMU_RTDB_ACCESS_OWNER && !priority) {
-    if (!call->observer->prepare_owner_stream(call->observer->ctx, call->ns, &call->path, format, query)) {
+  bool anonymous = call->access == FEMU_RTDB_ACCESS_ANONYMOUS;
+  if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_stream != NULL && !priority &&
+      (call->access == FEMU_RTDB_ACCESS_OWNER || (anonymous && query == NULL))) {
+    if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous)) {
       answer_out_of_memory(response);
       return;
     }
@@ -1497,6 +1510,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
       answer_patch_error(call, err);
       return;
     }
+    if (count == 0U) observe_read_permissions(call);
   }
   if (call->output.silent) {
     answer_json(call, &k_null, NULL);
@@ -1517,6 +1531,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
         return;
       }
       if (tree == NULL) answer_out_of_memory(call->response);
+      else observe_read_permissions(call);
     }
     femu_rtdb_tree_destroy(&trial);
   }
@@ -1570,6 +1585,7 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
     switch (femu_rtdb_rules_store_set(call->db->loaded, call->ns, call->request->body.ptr, call->request->body.len,
                                       &detail, &detail_len)) {
       case FEMU_RTDB_RULES_SET_OK:
+        observe_read_permissions(call);
         reset_answer(call->response);
         call->response->status = 200U;
         json_headers(call->response);
