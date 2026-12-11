@@ -1016,8 +1016,9 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   femu_fn_registry_init(&discovered);
   bool ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
                                                 default_bucket, now, err, err_cap) &&
-            femu_fn_registry_load_manifest_json(next, rt->configured_manifest.buf, rt->configured_manifest.len,
-                                                default_bucket, now, err, err_cap) &&
+            femu_fn_registry_load_configured_manifest_json(next, rt->configured_manifest.buf,
+                                                           rt->configured_manifest.len, default_bucket, now,
+                                                           err, err_cap) &&
             rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap);
   femu_fn_registry_destroy(&discovered);
   return ok;
@@ -4304,6 +4305,27 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
   fn_db_puts(out, "}");
 }
 
+static void rt_ui_task_schedule(fn_dynbuf_t *out, const femu_fn_event_record_t *record) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 1024U)) {
+    out->oom = true;
+    return;
+  }
+  femu_json_val_t metadata;
+  femu_slice_t json = femu_slice_from_bytes((const uint8_t *)record->event_json, record->event_json_len);
+  if (femu_json_parse(json, &arena, &metadata) != FEMU_JSON_OK) {
+    out->oom = true;
+  } else {
+    const femu_json_val_t *schedule = femu_json_object_get(&metadata, femu_slice_from_cstr("scheduleTime"));
+    if (schedule != NULL && schedule->kind == FEMU_JSON_STRING) {
+      fn_db_put_json_str(out, (const char *)schedule->u.str_val.ptr, schedule->u.str_val.len);
+    } else {
+      fn_db_puts(out, "null");
+    }
+  }
+  femu_arena_destroy(&arena);
+}
+
 static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, const femu_fn_def_t *def) {
   const femu_fn_event_record_t *waiting[50];
   size_t listed = 0U;
@@ -4335,12 +4357,7 @@ static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, c
     else rt_ui_string(out, "name", name.buf);
     fn_db_free(&name);
     fn_db_puts(out, ",\"scheduleTime\":");
-    char time[FEMU_RFC3339_MAX_BYTES];
-    if (rec->task_has_schedule && femu_format_rfc3339(rec->task_schedule, false, time, NULL) == FEMU_CLOCK_OK) {
-      fn_db_put_json_str(out, time, strlen(time));
-    } else {
-      fn_db_puts(out, "null");
-    }
+    rt_ui_task_schedule(out, rec);
     fn_db_puts(out, ",\"runNow\":false}");
   }
   fn_db_puts(out, "]");
