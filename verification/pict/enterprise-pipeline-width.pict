@@ -1,3 +1,5 @@
 Profile: Emulator, Strict
-Width: Below, At, Above
+Width: Below, At, Above, Beyond
+Alias: Ordinary, Reserved
 Collection: Empty, One
+IF [Width] = "Below" OR [Width] = "At" THEN [Alias] = "Ordinary";

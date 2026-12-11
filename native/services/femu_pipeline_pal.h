@@ -24,6 +24,23 @@ static inline size_t femu_pipeline_last_segment(_array const uint8_t *path, size
   return last;
 }
 
+/* A plain ASCII name used by strict request-shape matching. */
+static inline bool femu_pipeline_plain_name(_array const uint8_t *name, size_t len)
+  _requires(name._length == len)
+  _ensures(len == 0U ==> !return)
+{
+  if (len == 0U || len > 100U) return false;
+  if (len >= 4U && name[0] == 95U && name[1] == 95U && name[len - 1U] == 95U && name[len - 2U] == 95U) return false;
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len)
+  {
+    uint8_t c = name[i];
+    bool letter = (c >= 65U && c <= 90U) || (c >= 97U && c <= 122U) || c == 95U;
+    if (!letter && (i == 0U || c < 48U || c > 57U)) return false;
+  }
+  return true;
+}
+
 /* Saturating unsigned addition for batch weights. */
 static inline uint64_t femu_pipeline_sat_add(uint64_t a, uint64_t b)
   _ensures((a <= 18446744073709551615ULL - b ==> return == a + b) &&
