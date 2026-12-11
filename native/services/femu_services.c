@@ -16161,6 +16161,19 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
+  /* The Standard pipeline refusal precedes opening the requested database. */
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
+    if (fs_owner_only_refuses(svc, admin_bypass)) {
+      *out_grpc_status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_msg);
+      return true;
+    }
+    if (!svc->profile.firestore_enterprise) {
+      *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
+      *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kPipelineStandardStrict : kPipelineStandardEmulator;
+      return true;
+    }
+  }
+
   {
     /* The database every method names in its field 1 (`UpdateDocument`: its document's name) must exist. */
     femu_slice_t resource = pb_first_field1(pb_req);
@@ -16175,18 +16188,6 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         *out_grpc_status = svc_err_to_grpc_code(svc, admit, out_grpc_msg);
         return true;
       }
-    }
-  }
-
-  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
-    if (fs_owner_only_refuses(svc, admin_bypass)) {
-      *out_grpc_status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_msg);
-      return true;
-    }
-    if (!svc->profile.firestore_enterprise) {
-      *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
-      *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kPipelineStandardStrict : kPipelineStandardEmulator;
-      return true;
     }
   }
 

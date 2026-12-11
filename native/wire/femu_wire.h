@@ -285,6 +285,18 @@ femu_wire_err_t femu_hpack_decode_request_trailers(femu_slice_t block,
                                                    femu_hpack_table_t *opt_dyn,
                                                    femu_arena_t *arena);
 
+/* A zero result refuses a trailers encoding that exceeds its count or capacity limit. */
+uint32_t femu_grpc_unary_metadata_cap(uint64_t message_len, uint64_t header_count, bool has_body)
+  _ensures(return != 0 ==> return == 160 + message_len)
+  _ensures(return != 0 ==> message_len <= 16000 && header_count <= 2)
+  _ensures(return != 0 ==> !has_body || header_count == 0)
+  _ensures(message_len <= 16000 && header_count <= 2 && (!has_body || header_count == 0) ==> return != 0);
+
+uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t value_len)
+  _ensures(return != 0 ==> name_len <= 64 && value_len <= 1024)
+  _ensures(return != 0 ==> return == cap + 7 + name_len + value_len && return <= 16384)
+  _ensures(cap > 0 && name_len <= 64 && value_len <= 1024 && cap + 7 + name_len + value_len <= 16384 ==> return != 0);
+
 /* Encode unary gRPC HTTP/2 response frames (`HEADERS` + optional `DATA` + `TRAILERS`, or Trailers-Only) */
 bool femu_grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t stream_id,

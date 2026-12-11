@@ -81,6 +81,27 @@ void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint3
   out[4] = (uint8_t)(msg_len % 256U);
 }
 
+uint32_t femu_grpc_unary_metadata_cap(uint64_t message_len, uint64_t header_count, bool has_body)
+  _ensures(return != 0 ==> return == 160 + message_len)
+  _ensures(return != 0 ==> message_len <= 16000 && header_count <= 2)
+  _ensures(return != 0 ==> !has_body || header_count == 0)
+  _ensures(message_len <= 16000 && header_count <= 2 && (!has_body || header_count == 0) ==> return != 0)
+{
+  if (message_len > 16000U || header_count > 2U || (has_body && header_count != 0U)) return 0U;
+  return 160U + (uint32_t)message_len;
+}
+
+uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t value_len)
+  _ensures(return != 0 ==> name_len <= 64 && value_len <= 1024)
+  _ensures(return != 0 ==> return == cap + 7 + name_len + value_len && return <= 16384)
+  _ensures(cap > 0 && name_len <= 64 && value_len <= 1024 && cap + 7 + name_len + value_len <= 16384 ==> return != 0)
+{
+  if (cap == 0U || cap > 16384U || name_len > 64U || value_len > 1024U) return 0U;
+  uint32_t next = cap + 7U + (uint32_t)name_len + (uint32_t)value_len;
+  if (next > 16384U) return 0U;
+  return next;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>
@@ -1826,25 +1847,20 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
       return false;
     }
   }
-  if (pct_msg.len > 16000U) {
-    /* Ensure encoded `HEADERS` / `TRAILERS` frame stays strictly within `16384` bytes */
-    return false;
-  }
-  /* Each short literal costs at most seven length and tag bytes, in addition to its name and value. */
-  if (header_count > 2U || (header_count != 0U && (headers == NULL || opt_pb_body != NULL))) return false;
-  size_t extra_cap = 0U;
+  uint32_t headers_cap = femu_grpc_unary_metadata_cap(pct_msg.len, header_count, opt_pb_body != NULL);
+  if (headers_cap == 0U || (header_count != 0U && headers == NULL)) return false;
   for (size_t i = 0U; i < header_count; i++) {
-    if (headers[i].name.ptr == NULL || headers[i].name.len > 64U ||
-        headers[i].value.ptr == NULL || headers[i].value.len > 1024U) return false;
-    extra_cap += 7U + headers[i].name.len + headers[i].value.len;
+    if (headers[i].name.ptr == NULL || headers[i].value.ptr == NULL) return false;
+    /* Each HPACK literal costs at most seven bytes beyond the name and value. */
+    headers_cap = femu_grpc_unary_add_metadata(headers_cap, headers[i].name.len, headers[i].value.len);
+    if (headers_cap == 0U) return false;
   }
-  if (160U + pct_msg.len + extra_cap > 16384U) return false;
   uint8_t status_buf[20];
   size_t slen = write_u64_dec(status_buf, (uint64_t)grpc_status);
   femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
 
   size_t body_wire_len = opt_pb_body != NULL ? (5U + opt_pb_body->len) : 0U;
-  size_t cap = 160U + pct_msg.len + extra_cap + (opt_pb_body != NULL ? (9U + body_wire_len + 96U) : 0U);
+  size_t cap = headers_cap + (opt_pb_body != NULL ? (9U + body_wire_len + 96U) : 0U);
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
   if (buf == NULL) {
     return false;

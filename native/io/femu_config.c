@@ -278,10 +278,18 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (fs->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore must be an object, found %s", kind_phrase(fs));
   if (!check_known(c, "firestore", fs, k_firestore_keys, COUNT_OF(k_firestore_keys))) return false;
   const femu_json_val_t *edition = member(fs, "edition");
-  if (edition != NULL && edition->kind == FEMU_JSON_STRING) {
+  if (edition != NULL) {
+    if (edition->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c, "firestore.edition must be a string (one of \"standard\", \"enterprise\"), found %s",
+                      kind_phrase(edition));
+    }
     bool standard = femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("standard"));
     bool enterprise = femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("enterprise"));
-    if (!standard && !enterprise) return cfg_fail(c, "firestore.edition must be \"standard\" or \"enterprise\"");
+    if (!standard && !enterprise) {
+      char quoted[160];
+      debug_quote(edition->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "unknown firestore.edition %s", quoted);
+    }
     c->cfg->profile.firestore_enterprise = enterprise;
   }
   const femu_json_val_t *rules = member(fs, "rules");

@@ -148,6 +148,9 @@ verify_kernel "femu_event_loop" "native/io/femu_event_loop.c" \
 verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
+verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \
+  femu_grpc_unary_metadata_cap femu_grpc_unary_add_metadata
+
 # 10. femu_re2.{h,c} (5 kernels)
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \
   femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert
