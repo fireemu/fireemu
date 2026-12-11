@@ -4,3 +4,4 @@ emulator	n129	auto	repeat
 strict	n256	n512	initial
 emulator	utf256	auto	repeat
 strict	n257	n128	initial
+strict	astral256	auto	repeat

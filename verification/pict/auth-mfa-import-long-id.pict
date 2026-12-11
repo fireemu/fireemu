@@ -1,4 +1,4 @@
 Profile: strict, emulator
-Uid: n128, n129, n256, n257, utf256
+Uid: n128, n129, n256, n257, utf256, astral256
 Factor: auto, n128, n129, n512
 Round: initial, repeat
