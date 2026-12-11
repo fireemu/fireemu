@@ -83,7 +83,7 @@ FEMU_SUMMARY_RE='^tla-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
-            FirestoreTxListen FirestoreZeroCountClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity BlockingAuthRevalidation RunnerSecretEnvQueue \
+            FirestoreTxListen FirestoreZeroCountClock FirestoreOrdinaryCountClock FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry FunctionsTaskAttemptIdentity BlockingAuthRevalidation RunnerSecretEnvQueue \
             BlockingAuthNewAccount FirestoreTxLocks; do
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
@@ -312,5 +312,6 @@ schedule_tlc RtdbRulesReferenceCache "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRulesReferenceCache ignore_checksum CorrectReference
 schedule_tlc_violation RtdbRulesReferenceCache persist_transient NoTransientPersistent
 schedule_tlc_violation FirestoreZeroCountClock legacy ZeroPreservesReadFloor
+schedule_tlc_violation FirestoreOrdinaryCountClock legacy CountDoesNotAdvanceFloor
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
