@@ -13255,7 +13255,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   femu_wire_err_t rp_err = FEMU_WIRE_OK;
   if (firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM &&
-      fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
+      memchr(req->path_raw.ptr, '%', req->path_raw.len) && fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
                                  out_status, out_reason, out_content_type, out_body)) return true;
   femu_slice_t audience = http_request_audience(svc, req, arena);
   femu_bearer_result_t signed_result = {0};
