@@ -871,7 +871,6 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
   femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
   const char *project = srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
-  if (project == NULL && femu_slice_eq(session, femu_slice_from_cstr("default"))) project = srv->project_id;
   if (project == NULL) {
     femu_server_route_reply_t reply = {0};
     (void)femu_control_session_not_found(srv, &reply, session);
