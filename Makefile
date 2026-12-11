@@ -134,7 +134,7 @@ UI_SRCS := native/ui/femu_ui.c native/ui/femu_ui_assets.c native/ui/generated/fe
 LIB_SRCS += $(UI_SRCS)
 CPPFLAGS += -Inative/ui
 
-.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
 SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -255,6 +255,11 @@ fuzz:
 
 diff-test: build/femu_cli
 	sh scripts/run-diff-test.sh
+
+# The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
+diff-test-firestore-pipeline: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
 bench: build/femu_cli
 	sh scripts/run-bench.sh

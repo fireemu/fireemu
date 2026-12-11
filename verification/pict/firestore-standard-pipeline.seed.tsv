@@ -1,8 +1,10 @@
-Profile	Edition	Caller
-emulator	default	owner
-strict	default	owner
-emulator	standard	owner
-strict	standard	owner
-strict	standard	anonymous
-strict	enterprise	owner
-emulator	enterprise	owner
+Profile	Edition	Caller	Database
+emulator	default	owner	default
+strict	default	owner	default
+emulator	standard	owner	default
+strict	standard	owner	default
+strict	standard	anonymous	default
+strict	enterprise	owner	default
+emulator	enterprise	owner	default
+emulator	standard	owner	named
+strict	standard	owner	named

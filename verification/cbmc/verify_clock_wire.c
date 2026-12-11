@@ -188,3 +188,36 @@ void proof_rest_path_and_pct_safety(void) {
     femu_arena_destroy(&arena);
   }
 }
+
+
+void proof_grpc_unary_metadata_capacity(void) {
+  const uint64_t message_length = nondet_u64();
+  const uint64_t count = nondet_u64();
+  const bool body = nondet_bool();
+  uint32_t cap = femu_grpc_unary_metadata_cap(message_length, count, body);
+  if (count == 0) {
+    assert(cap == (message_length <= 16000 ? 160 + message_length : 0));
+  }
+  if (message_length > 16000 || count > 2 || (count != 0 && body)) {
+    assert(cap == 0);
+    return;
+  }
+  assert(cap == 160 + message_length);
+  for (uint64_t i = 0; i < count; i++) {
+    const uint64_t name_length = nondet_u64();
+    const uint64_t value_length = nondet_u64();
+    const uint32_t previous = cap;
+    cap = femu_grpc_unary_add_metadata(previous, name_length, value_length);
+    if (name_length > 64 || value_length > 1024) {
+      assert(cap == 0);
+      return;
+    }
+    uint64_t reference = previous + 7 + name_length + value_length;
+    if (reference > 16384) {
+      assert(cap == 0);
+      return;
+    }
+    assert(cap == reference);
+  }
+  assert(cap <= 16384);
+}

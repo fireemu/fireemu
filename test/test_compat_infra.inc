@@ -243,6 +243,9 @@ static const ci_refusal_t k_ci_refusals[] = {
     {"{\"schemaVersion\":1,\"functions\":\"x\"}", "functions must be an object, found a string"},
     {"{\"schemaVersion\":1,\"functions\":{\"bogus\":1}}", "unknown config key functions.bogus"},
     {"{\"schemaVersion\":1,\"functions\":{\"source\":5}}", "functions.source must be a string, found an integer"},
+    {"{\"schemaVersion\":1,\"firestore\":{\"edition\":\"x\"}}", "unknown firestore.edition \"x\""},
+    {"{\"schemaVersion\":1,\"firestore\":{\"edition\":5}}",
+     "firestore.edition must be a string (one of \"standard\", \"enterprise\"), found an integer"},
     {"{\"schemaVersion\":1,\"functions\":{\"taskNameReuse\":\"x\"}}",
      "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\""},
     {"{\"schemaVersion\":1,\"appCheck\":\"x\"}", "appCheck must be an object"},
@@ -287,6 +290,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   char notes[4096] = {0};
   CHECK(femu_config_parse(femu_slice_from_cstr(k_full), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
   CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.profile.production_exact);
+  CHECK(!cfg.profile.firestore_enterprise);
   CHECK(cfg.has_http_port && cfg.http_port == 9101U && cfg.has_firestore_port && cfg.firestore_port == 0U);
   CHECK(cfg.has_storage_port && cfg.storage_port == 9199U && cfg.has_functions_port && cfg.functions_port == 65535U);
   CHECK(cfg.has_clock_start && cfg.clock_frozen);
@@ -304,7 +308,6 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   CHECK(strcmp(cfg.appcheck_json, "{\"appCheck\":{\"apps\":[],\"debugTokens\":\"any\",\"enabled\":true}}") == 0);
   /* Each key the reference reads and this build does not is named once, in the reference's reading order. */
   static const char k_notes[] =
-      "firestore.edition is not implemented by femu_cli and is ignored\n"
       "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or firestore.rules in "
       "firebase.json)\n"
       "daemon.hubPort is not implemented by femu_cli and is ignored\n"
@@ -313,6 +316,14 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
       "auth.logActionCodes is not implemented by femu_cli and is ignored\n";
   if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
   CHECK(strcmp(notes, k_notes) == 0);
+  femu_config_destroy(&cfg);
+
+  notes[0] = '\0';
+  CHECK(femu_config_parse(femu_slice_from_cstr(
+                              "{\"schemaVersion\":1,\"firestore\":{\"edition\":\"enterprise\",\"apiMode\":\"native\"}}"),
+                          false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
+  CHECK(cfg.profile.firestore_enterprise);
+  CHECK(strcmp(notes, "firestore.apiMode is not implemented by femu_cli and is ignored\n") == 0);
   femu_config_destroy(&cfg);
 
   /* The clock: a pinned start stands still unless `daemon.clock` says realtime; without one it follows real time
