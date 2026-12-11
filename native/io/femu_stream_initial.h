@@ -36,4 +36,17 @@ static inline bool femu_h2_can_pull(int64_t stream_credit, int64_t connection_cr
   return stream_credit > 0 && connection_credit > 0 && queued < high_water && high_water - queued > 9U;
 }
 
+/* A refused first Write waits only while its token remains the last request and the grace is live. */
+static inline bool femu_write_wait_for_end(bool first_token, bool last_request, bool ended, uint64_t now, uint64_t deadline)
+  _ensures(return == (first_token && last_request && !ended && now < deadline))
+{
+  return first_token && last_request && !ended && now < deadline;
+}
+
+static inline bool femu_write_attach_terminal(bool production, bool responded, bool ok, bool empty_write, bool transaction_too_big)
+  _ensures(return == (production && responded && (ok || empty_write || transaction_too_big)))
+{
+  return production && responded && (ok || empty_write || transaction_too_big);
+}
+
 #endif

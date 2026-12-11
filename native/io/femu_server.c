@@ -2310,6 +2310,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
       st->resp_frame_rem -= take;
       adv += take;
     }
+    if (st->write_state != NULL) st->write_responded = true;
     c->h2_peer_conn_window -= (int64_t)chunk;
     st->peer_window -= (int64_t)chunk;
     st->resp_wire_pos += chunk;
@@ -2337,6 +2338,18 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   femu_slice_t tframe;
   femu_http_header_t header;
   size_t count = grpc_appcheck_denial_header(st, t_status, &header);
+  bool production = srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits;
+  bool empty_write = t_status == FEMU_GRPC_INVALID_ARGUMENT && st->write_state != NULL &&
+                     femu_services_write_terminal(st->write_state) == FEMU_WRITE_TERMINAL_EMPTY_OPERATION;
+  bool transaction_too_big = t_status == FEMU_GRPC_INVALID_ARGUMENT &&
+                             femu_slice_eq(t_msg, femu_slice_from_cstr("Transaction too big. Decrease transaction size."));
+  if (femu_write_attach_terminal(production, st->write_responded, t_status == FEMU_GRPC_OK, empty_write, transaction_too_big)) {
+    header = (femu_http_header_t){femu_slice_from_cstr("content-disposition"), femu_slice_from_cstr("attachment")};
+    count = 1U;
+  } else if (!production && empty_write) {
+    header = (femu_http_header_t){femu_slice_from_cstr("fireemu-reason"), femu_slice_from_cstr("FS_GW_DECODE")};
+    count = 1U;
+  }
   if (!femu_grpc_encode_response_trailers_with_metadata(&srv->scratch_arena, st->sid, t_status, t_msg, &header, count, &tframe) ||
       !conn_queue_write(srv, c, tframe.ptr, tframe.len)) {
     conn_close(srv, c);
@@ -2388,14 +2401,21 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   if (header_count == 0U) header_count = femu_services_grpc_error_headers(msg, headers);
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
-  bool sent = femu_grpc_encode_unary_refusal(&srv->scratch_arena,
-                                             st->sid,
-                                             grpc_status,
-                                             femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len),
-                                             headers,
-                                             header_count,
-                                             &frames) &&
-              conn_queue_write(srv, c, frames.ptr, frames.len);
+  femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);
+  bool production_scope = c->product_port == 0U &&
+                          (srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits);
+  bool sent;
+  if (production_scope) {
+    femu_slice_t initial;
+    sent = femu_grpc_encode_response_headers(&srv->scratch_arena, st->sid, &initial) &&
+           femu_grpc_encode_response_trailers_with_metadata(&srv->scratch_arena, st->sid, grpc_status,
+                                                            message, headers, header_count, &frames) &&
+           conn_queue_write(srv, c, initial.ptr, initial.len) && conn_queue_write(srv, c, frames.ptr, frames.len);
+  } else {
+    sent = femu_grpc_encode_unary_refusal(&srv->scratch_arena, st->sid, grpc_status, message,
+                                          headers, header_count, &frames) &&
+           conn_queue_write(srv, c, frames.ptr, frames.len);
+  }
   free(msg_copy);
   if (!sent) {
     conn_close(srv, c);
@@ -2720,6 +2740,23 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
         st->paused_tx_lock = true;
         return;
       }
+      femu_write_terminal_t terminal = femu_services_write_terminal(st->write_state);
+      bool last_request = st->data_len == frame_total;
+      if (terminal != FEMU_WRITE_TERMINAL_ORDINARY && last_request && st->end_stream_seen) {
+        st->write_token_deadline_ms = 0U;
+        close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
+        return;
+      }
+      if (terminal == FEMU_WRITE_TERMINAL_FIRST_TOKEN) {
+        uint64_t clock_ms = tx_wait_now_ms();
+        if (st->write_token_deadline_ms == 0U) st->write_token_deadline_ms = clock_ms + 100U;
+        if (femu_write_wait_for_end(true, last_request, st->end_stream_seen, clock_ms, st->write_token_deadline_ms)) {
+          if (srv->next_write_token_deadline_ms == 0U || st->write_token_deadline_ms < srv->next_write_token_deadline_ms)
+            srv->next_write_token_deadline_ms = st->write_token_deadline_ms;
+          return;
+        }
+      }
+      st->write_token_deadline_ms = 0U;
     }
 
     /* Release consumed request bytes & shrink oversized trailing heap capacity so global
@@ -4616,7 +4653,7 @@ static void retry_tx_lock_waiters(femu_server_t *srv) {
     bool any = false;
     for (size_t s = 0U; s < c->h2_stream_slots && c->active; s++) {
       femu_h2_stream_t *st = &c->h2_streams[s];
-      if (!st->active || !st->paused_tx_lock) continue;
+      if (!st->active || (!st->paused_tx_lock && st->write_token_deadline_ms == 0U)) continue;
       st->paused_tx_lock = false;
       if (st->is_bidi) {
         process_bidi_stream_data(srv, c, st);
@@ -4665,6 +4702,12 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     }
   }
 
+  if (srv->next_write_token_deadline_ms != 0U) {
+    uint64_t clock_ms = tx_wait_now_ms();
+    uint64_t deadline = srv->next_write_token_deadline_ms;
+    int remaining = deadline <= clock_ms ? 0 : (int)(deadline - clock_ms);
+    if (eff_timeout < 0 || remaining < eff_timeout) eff_timeout = remaining;
+  }
   eff_timeout = femu_fs_webchannel_poll_timeout(srv, eff_timeout);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
   int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, eff_timeout);
@@ -4713,6 +4756,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv->fn_rt != NULL) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
+  srv->next_write_token_deadline_ms = 0U;
   retry_tx_lock_waiters(srv);
   femu_product_port_tick(srv);
   femu_fs_webchannel_tick(srv);
