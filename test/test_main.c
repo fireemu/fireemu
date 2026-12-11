@@ -11842,6 +11842,15 @@ static void m7_write_text_file(const char *dir, const char *rel_name, const char
 }
 
 static void check_functions_task_retry(void) {
+  /* A ready-looking inactive slot beyond the active prefix can never be leased. */
+  femu_fn_event_record_t slots[2] = {
+      {.state = FEMU_FN_EV_PENDING, .task_has_schedule = true, .task_schedule = {.lo = 1U}},
+      {.state = FEMU_FN_EV_PENDING, .seq_id = 99U, .retry = {.max_attempts = 1U}},
+  };
+  femu_fn_outbox_t bounded = {.active = slots, .active_count = 1U, .pending_count = 1U};
+  CHECK(femu_fn_outbox_lease_and_start_next_at(&bounded, 0U, femu_i128_zero(), 0U) == NULL);
+  CHECK(slots[1].state == FEMU_FN_EV_PENDING && slots[1].attempt == 0U);
+
   FILE *table = fopen("verification/pict/functions-tasks-retry.tsv", "r");
   char row[96];
   CHECK(table != NULL && fgets(row, sizeof(row), table) != NULL);
@@ -11865,11 +11874,13 @@ static void check_functions_task_retry(void) {
                                   NULL, 0U, 10000U, &seq) && seq != 0U);
     femu_fn_event_record_t *rec = &ob.active[0];
     rec->task_dispatch = task;
+    rec->task_has_schedule = task;
+    rec->task_schedule = femu_i128_from_i64(10);
     rec->task_attempt_limit = extended || expired ? 1U : 3U;
     rec->task_retry_budget_ms = extended || expired ? 4500U : 0U;
     rec->task_execution_count = 2U;
     rec->task_previous_response = 409U;
-    CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10000U, femu_i128_zero(), 0U) != NULL);
+    CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10000U, femu_i128_from_i64(10), 0U) != NULL);
     uint64_t completed_at = expired ? 4501U : extended ? 3000U : 0U;
     CHECK(femu_fn_outbox_complete_at(&ob, seq, success, "fixture", 10000U, completed_at, status));
     bool terminal = success || (task && expired);
@@ -11890,6 +11901,11 @@ static void check_functions_task_retry(void) {
           CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), due + 1U) == NULL);
           CHECK(ob.active_count == 0U && ob.pending_count == 0U);
           CHECK(ob.history[0].state == FEMU_FN_EV_CANCELLED && ob.history[0].attempt == 1U);
+        } else if (task) {
+          /* The logical clock moved back below the initial absolute schedule between attempts. */
+          const femu_fn_event_record_t *retry = femu_fn_outbox_lease_and_start_next_at(
+              &ob, 10000U, femu_i128_zero(), due);
+          CHECK(retry != NULL && retry->attempt == 2U);
         }
       }
     }
@@ -12271,6 +12287,24 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
       "export function taskReadback(_req,res){res.json({calls:taskCalls,host:process.env.CLOUD_TASKS_EMULATOR_HOST})}\n"
       "taskReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n",source) >= 0);
+  CHECK(fputs(
+      "\nimport {existsSync as taskMarkerExists} from 'node:fs';\n"
+      "let lateTaskAttempts = [];\n"
+      "export function taskLate(req,res) {\n"
+      "  const retry=req.headers['x-cloudtasks-taskretrycount'];\n"
+      "  lateTaskAttempts.push({retry,exec:req.headers['x-cloudtasks-taskexecutioncount'],"
+      "previous:req.headers['x-cloudtasks-taskpreviousresponse']});\n"
+      "  if (retry === '0') {\n"
+      "    const end=process.hrtime.bigint()+10000000000n;\n"
+      "    const marker=new URL('./release-task-attempt', import.meta.url);\n"
+      "    const waiter=new Int32Array(new SharedArrayBuffer(4));\n"
+      "    while (!taskMarkerExists(marker) && process.hrtime.bigint()<end) Atomics.wait(waiter,0,0,20);\n"
+      "    res.status(404).end();\n"
+      "  } else res.status(204).end();\n"
+      "}\n"
+      "taskLate.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:2,minBackoffSeconds:0.05,maxBackoffSeconds:0.1}}};\n"
+      "export function taskLateReadback(_req,res){res.json(lateTaskAttempts)}\n"
+      "taskLateReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -12958,6 +12992,43 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"extra\":\"relaxed-input\"") != NULL);
+
+  /* Wait for the actual next IPC attempt before allowing the expired worker callback to return. */
+  srv.functions_tasks_virtual = false;
+  static const char late_task_body[] =
+      "{\"task\":{\"dispatchDeadline\":\"1s\",\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /projects/demo-m7/locations/us-central1/queues/taskLate/tasks HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(late_task_body) - 1U, late_task_body);
+  rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  static const char late_history[] =
+      "GET /v1/sessions/default/functions/history HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  bool running_retry = false;
+  for (unsigned poll = 0U; poll < 600U; poll++) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "\"function\":\"taskLate\",\"trigger\":\"tasks\",\"state\":\"running\",\"attempt\":2") != NULL) {
+      running_retry = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  char release_path[384];
+  CHECK(snprintf(release_path, sizeof(release_path), "%s/release-task-attempt", fn_dir) > 0);
+  FILE *release = fopen(release_path, "w");
+  CHECK(release != NULL && fclose(release) == 0);
+  CHECK(running_retry);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"function\":\"taskLate\",\"trigger\":\"tasks\",\"state\":\"succeeded\",\"attempt\":2") != NULL);
+  static const char late_get[] =
+      "GET /demo-m7/us-central1/taskLateReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)late_get, sizeof(late_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "[{\"retry\":\"0\",\"exec\":\"0\"},{\"retry\":\"1\",\"exec\":\"0\"}]") != NULL);
+  CHECK(unlink(release_path) == 0);
 
   femu_server_destroy(&srv);
 

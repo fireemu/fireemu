@@ -514,3 +514,18 @@ void proof_functions_task_pending_retry_expires(void) {
   assert(history.state == FEMU_FN_EV_CANCELLED && history.attempt == 1U);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_retry_ignores_initial_schedule(void) {
+  int32_t now = (int32_t)nondet_u32();
+  int32_t due = (int32_t)nondet_u32();
+  __CPROVER_assume(now < due);
+  femu_fn_event_record_t event = {.state = FEMU_FN_EV_PENDING, .attempt = 1U, .task_dispatch = true,
+                                  .task_has_schedule = true, .task_schedule = femu_i128_from_i64(due),
+                                  .task_attempt_limit = 3U, .retry = {.max_attempts = 3U}};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .pending_count = 1U};
+  const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next_at(
+      &outbox, 0U, femu_i128_from_i64(now), 42U);
+  assert(leased == &event && event.attempt == 2U && event.state == FEMU_FN_EV_RUNNING);
+}
+#endif
