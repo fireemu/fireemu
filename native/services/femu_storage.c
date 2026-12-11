@@ -3598,15 +3598,20 @@ static se_blob_t *se_blob_write(femu_slice_t bytes) {
   return NULL;
 }
 
-static bool se_blob_read(const se_blob_t *blob, femu_arena_t *arena, femu_slice_t *out) {
-  uint8_t *bytes = femu_arena_alloc(arena, blob->len);
+static bool se_blob_read(const se_blob_t *blob, size_t offset, size_t length, femu_arena_t *arena, femu_slice_t *out) {
+  if (offset > blob->len || length > blob->len - offset) return false;
+  if (length == 0U) {
+    *out = femu_slice_from_bytes(NULL, 0U);
+    return true;
+  }
+  uint8_t *bytes = femu_arena_alloc(arena, length);
   if (bytes == NULL) return false;
-  for (size_t done = 0U; done < blob->len;) {
-    ssize_t n = pread(blob->fd, bytes + done, blob->len - done, (off_t)done);
+  for (size_t done = 0U; done < length;) {
+    ssize_t n = pread(blob->fd, bytes + done, length - done, (off_t)(offset + done));
     if (n > 0) done += (size_t)n;
     else if (n == 0 || errno != EINTR) return false;
   }
-  *out = femu_slice_from_bytes(bytes, blob->len);
+  *out = femu_slice_from_bytes(bytes, length);
   return true;
 }
 
@@ -4580,7 +4585,7 @@ static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
 
 static bool se_object_bytes(se_ctx_t *c, const se_obj_meta_t *m, femu_slice_t *out) {
   *out = femu_slice_from_bytes((const uint8_t *)"", 0U);
-  if (m->blob != NULL) return se_blob_read(m->blob, c->arena, out);
+  if (m->blob != NULL) return se_blob_read(m->blob, 0U, m->blob->len, c->arena, out);
   if (m->data_b64.len == 0U) return true;
   return femu_base64_std_decode(m->data_b64, c->arena, out) == FEMU_CRYPTO_OK;
 }
@@ -5497,15 +5502,16 @@ static bool se_send_media(se_ctx_t *c, const se_obj_meta_t *m) {
 }
 
 static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool gcs_alt_media) {
-  femu_slice_t bytes;
-  if (!se_object_bytes(c, m, &bytes)) return se_oom(c);
+  femu_slice_t bytes = {0};
+  if (m->blob == NULL && !se_object_bytes(c, m, &bytes)) return se_oom(c);
+  const size_t total = m->blob != NULL ? m->blob->len : bytes.len;
   femu_slice_t range_hdr = femu_slice_from_cstr("");
   uint64_t start = 0ULL, end = 0ULL;
   se_range_kind_t range = se_hdr(c, "range", &range_hdr)
-                              ? se_parse_range(range_hdr, (uint64_t)bytes.len, &start, &end)
+                              ? se_parse_range(range_hdr, (uint64_t)total, &start, &end)
                               : SE_RANGE_NONE;
   if (range == SE_RANGE_UNSATISFIABLE && style == SE_MEDIA_GCS) {
-    se_hdr_out(c, "content-range", se_fmt(c, "bytes */%zu", bytes.len));
+    se_hdr_out(c, "content-range", se_fmt(c, "bytes */%zu", total));
     return se_html_text(c, 416U, femu_slice_from_cstr("Request range not satisfiable"));
   }
   if (range == SE_RANGE_UNSATISFIABLE && style == SE_MEDIA_FIREBASE) {
@@ -5555,9 +5561,16 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   if (range == SE_RANGE_OK) {
     /* The JSON API's partial answers carry no checksum of the whole object; the Firebase dialect keeps it. */
     if (style == SE_MEDIA_GCS) se_drop_header(c, "x-goog-hash");
-    se_hdr_out(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, bytes.len));
-    return se_reply(c, 206U, ct, femu_slice_from_bytes(bytes.ptr + start, (size_t)(end - start + 1ULL)));
+    se_hdr_out(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, total));
+    size_t length = (size_t)(end - start + 1ULL);
+    if (m->blob != NULL) {
+      if (!se_blob_read(m->blob, (size_t)start, length, c->arena, &bytes)) return se_oom(c);
+    } else {
+      bytes = femu_slice_from_bytes(bytes.ptr + start, length);
+    }
+    return se_reply(c, 206U, ct, bytes);
   }
+  if (m->blob != NULL && !se_blob_read(m->blob, 0U, total, c->arena, &bytes)) return se_oom(c);
   if (gcs_alt_media && m->gcs_empty_content_type) {
     /* The wire formatter omits an empty primary Content-Type. Extra headers can carry the empty value. */
     se_hdr_out(c, "Content-Type", femu_slice_from_cstr(""));
@@ -9053,6 +9066,30 @@ static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *
     }
   }
   se_with_bucket_cors(c, hit ? &matched : NULL);
+}
+
+/* The legacy multiplexed listener predates attached values. Keep using its existing
+ * handlers for inline objects, but use the Storage handler when attached object data
+ * or its metadata would otherwise be lost. */
+bool femu_storage_request_uses_blob(const femu_services_t *svc, const femu_http1_req_t *req, femu_arena_t *arena) {
+  if (!se_is(req->method, "GET") && !se_is(req->method, "PATCH") && !se_is(req->method, "DELETE")) return false;
+  femu_slice_t bucket, name;
+  st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
+  if ((path != ST_PATH_FB_V0 && path != ST_PATH_GCS_OBJ && path != ST_PATH_GCS_DOWNLOAD) || name.len == 0U) return false;
+  femu_slice_t key;
+  femu_btree_attachment_t *attachment;
+  const femu_cow_btree_t *store = &svc->storage_store;
+  if (build_storage_key(bucket, name, arena, &key) &&
+      femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL) return true;
+  if (path == ST_PATH_FB_V0 || req->query_raw.len == 0U) return false;
+  femu_qparams_t query;
+  femu_slice_t param;
+  uint64_t generation;
+  femu_svc_parse_qparams(req->query_raw, arena, &query);
+  return femu_svc_get_qparam(&query, "generation", &param) &&
+         femu_svc_parse_u64_strict(param, &generation) &&
+         femu_st_version_key(bucket, name, generation, arena, &key) &&
+         femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL;
 }
 
 bool femu_storage_serve_http1(femu_services_t *svc,

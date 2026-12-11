@@ -20,7 +20,7 @@ LARGE_SHA = hashlib.sha256(LARGE).hexdigest()
 PROJECT = "demo-storage-large-objects"
 
 
-def request(address, method, route, payload=None, token="owner", extra_headers=None):
+def request(address, method, route, payload=None, token="owner", extra_headers=None, response_headers=None):
     connection = http.client.HTTPConnection(address, timeout=30)
     try:
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
@@ -50,6 +50,8 @@ def request(address, method, route, payload=None, token="owner", extra_headers=N
             connection.request(method, route, payload, headers)
         response = connection.getresponse()
         status = response.status
+        if response_headers is not None:
+            response_headers.update((key.lower(), value) for key, value in response.getheaders())
         retry = response.getheader("Retry-After")
         body = response.read()
         return status, retry, (len(body), hashlib.sha256(body).hexdigest()) if len(body) > MIB else body
@@ -81,7 +83,7 @@ def sample(binary, reference, root, profile, budget):
     log = root / "server.log"
     ready = root / "ready.json"
     args = [str(binary), "up", "--config", str(config), "--project", PROJECT,
-            "--only", "storage", "--storage-port", "0", "--http-port", "0", "--firestore-port", "0",
+            "--only", "storage,firestore", "--storage-port", "0", "--http-port", "0", "--firestore-port", "0",
             "--ui-port", "0", "--ready-file", str(ready), "--owner-stdin"]
     if reference:
         args += ["--eventarc-port", "0", "--auth-port", "0", "--hub-port", "0", "--logging-port", "0"]
@@ -91,6 +93,7 @@ def sample(binary, reference, root, profile, budget):
         try:
             desc = wait_ready(daemon, ready, log)
             storage = desc["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
+            shared = storage if reference else desc["environment"]["FIRESTORE_EMULATOR_HOST"]
             control = urlparse(desc["controlUrl"]).netloc
             token = desc["controlToken"]
             collection = f"/v0/b/{PROJECT}.appspot.com/o"
@@ -136,8 +139,36 @@ def sample(binary, reference, root, profile, budget):
 
             assert status == 200 and get == 200 and received == (len(LARGE), LARGE_SHA), (status, get, received)
             assert blob_count() == 1, blob_count()
-            ranged = request(storage, "GET", media, extra_headers={"Range": "bytes=7-10"})
-            assert ranged == (206, None, LARGE[7:11]), ranged
+            for endpoint in dict.fromkeys((storage, shared)):
+                assert request(endpoint, "GET", media) == (200, None, (len(LARGE), LARGE_SHA))
+                for range_header, offset, expected in (
+                    ("bytes=7-10", 7, LARGE[7:11]), ("bytes=-7", len(LARGE) - 7, LARGE[-7:]),
+                ):
+                    headers = {}
+                    ranged = request(endpoint, "GET", media, extra_headers={"Range": range_header},
+                                     response_headers=headers)
+                    assert ranged == (206, None, expected), ranged
+                    assert headers["content-range"] == f"bytes {offset}-{offset + len(expected) - 1}/{len(LARGE)}"
+                ranges = request(endpoint, "GET", media, extra_headers={"Range": f"bytes={len(LARGE)}-"})
+                assert ranges[0] == (416 if profile == "strict" else 200), ranges
+            if not reference:
+                # A partial media response must not read bytes outside its requested window.
+                blob = next(p for p in spool.rglob("*") if p.is_file() and p.stat().st_size == len(LARGE))
+                with blob.open("r+b") as file:
+                    file.truncate(64)
+                    try:
+                        part = request(shared, "GET", media, extra_headers={"Range": "bytes=7-10"})
+                        assert part == (206, None, LARGE[7:11]), part
+                    finally:
+                        file.seek(64)
+                        file.write(LARGE[64:])
+            updated = request(shared, "PATCH", object_path, b'{"contentType":"application/custom"}',
+                              extra_headers={"Content-Type": "application/json"})
+            assert updated[0] == 200, updated
+            for endpoint in dict.fromkeys((storage, shared)):
+                headers = {}
+                assert request(endpoint, "GET", media, response_headers=headers) == (200, None, (len(LARGE), LARGE_SHA))
+                assert headers["content-type"] == "application/custom", headers
             snapshot = request(control, "POST", "/v1/sessions/default/snapshots",
                                b'{"name":"large"}', token=token)
             assert snapshot[0] == 200, snapshot
@@ -156,6 +187,27 @@ def sample(binary, reference, root, profile, budget):
             # Inline separators must still work after the attached split and release.
             for index in range(18):
                 assert request(storage, "POST", collection + f"?name=zz{index:02d}", b"inline")[0] == 200
+            if profile == "strict":
+                bucket_path = f"/storage/v1/b/{PROJECT}.appspot.com"
+                assert request(storage, "PATCH", bucket_path, b'{"versioning":{"enabled":true}}',
+                               extra_headers={"Content-Type": "application/json"})[0] == 200
+                upload_path = f"/upload{bucket_path}/o?uploadType=media&name=versioned.bin"
+                code, _, created = request(storage, "POST", upload_path, LARGE)
+                assert code == 200, created
+                generation = json.loads(created)["generation"]
+                assert request(storage, "POST", upload_path, b"new version")[0] == 200
+                version = bucket_path + f"/o/versioned.bin?generation={generation}"
+                metadata = request(shared, "PATCH", version, b'{"contentType":"application/archived"}',
+                                   extra_headers={"Content-Type": "application/json"})
+                assert metadata[0] == 200, metadata
+                assert json.loads(metadata[2])["generation"] == generation
+                for endpoint in dict.fromkeys((storage, shared)):
+                    headers = {}
+                    assert request(endpoint, "GET", version + "&alt=media", response_headers=headers) == (
+                        200, None, (len(LARGE), LARGE_SHA))
+                    assert headers["content-type"] == "application/archived", headers
+                assert request(shared, "DELETE", version)[0] == 204
+                assert blob_count() == 0, blob_count()
             return {"upload": status, "load": get, "delete": deleted, "sha256": LARGE_SHA, "files": blob_count()}
         finally:
             daemon.stdin.close()

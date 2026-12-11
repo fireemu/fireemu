@@ -3796,7 +3796,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
     if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
-    } else if (c->is_storage_port) {
+    } else if (c->is_storage_port ||
+               (is_st_head && femu_storage_request_uses_blob(&srv->services, &req, &srv->scratch_arena))) {
       handle_storage_port_http1(srv, c, &req);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
