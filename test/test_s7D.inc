@@ -284,11 +284,7 @@ static FEMU_TEST_NOINLINE void test_s7d_gap_range_corpus(void) {
 
 /* --- storage_object_cap.rs --- */
 
-/* `storage.maxObjectBytes` and `bufferedBodyBudgetBytes` are known keys of the configuration that this build does not
- * read (native/io/femu_config.c:147-149 lists them in `k_storage_keys`; no `maxObjectBytes` appears in
- * native/services or the profile), so the REFUSAL halves of every `storage_object_cap.rs` test (413 for one byte more
- * than the limit, nothing stored) are not applicable. What is ported is the ADMIT half: an object of the reference's
- * limit (3 bytes) is accepted on every upload path and stored whole. */
+/* The fixture uses the reference's three-byte object limit. The buffered-body budget is separate. */
 #define S7D_CAP_DATA "abc"
 
 static const char kS7dMultipartType[] = "multipart/related; boundary=fireemu-boundary";
@@ -319,6 +315,7 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
   for (int strict = 1; strict >= 0; strict--) {
     s2_env_t s;
     s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    s.e.svc.profile.storage_max_object_bytes = 3U;
     /* The four one-request dialects. */
     CHECK(s5_req(&s, "POST", S7D_UPLOAD "?uploadType=multipart&name=jm.txt", S5_HDRS({"content-type", kS7dMultipartType}),
                  kS7dMultipartBody) == 200U);
@@ -339,6 +336,8 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     CHECK(s7d_stored_size(&s, "whole-ok.bin", 3U));
     session = s7d_json_session(&s, "chunks-ok.bin");
     CHECK(s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
+    CHECK(s5_json_put(&s, session, "bytes 2-3/*", "cd") == 413U);
+    CHECK(s7_absent(&s, S7D_BUCKET, "chunks-ok.bin"));
     CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 200U);
     CHECK(s7d_stored_size(&s, "chunks-ok.bin", 3U));
     session = s7d_json_session(&s, "declared-ok.bin");
@@ -349,6 +348,8 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     /* Firebase resumable: chunks then a separate finalize, and one `upload, finalize` with the whole object. */
     session = s7d_fb_session(&s, "fb-sep-ok.bin");
     CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    CHECK(s5_fb_command(&s, session, "upload", "2", "cd") == 413U);
+    CHECK(s7_absent(&s, S7D_BUCKET, "fb-sep-ok.bin"));
     CHECK(s5_fb_command(&s, session, "upload", "2", "c") == 200U);
     CHECK(s5_fb_command(&s, session, "finalize", "3", "") == 200U);
     CHECK(s7d_stored_size(&s, "fb-sep-ok.bin", 3U));
@@ -389,7 +390,7 @@ static FEMU_TEST_NOINLINE void test_s7d_gap_cap_form_post(void) __attribute__((u
 static FEMU_TEST_NOINLINE void test_s7d_gap_cap_form_post(void) {
   s2_env_t s;
   s5_open(&s, false, SS_ALLOW_ALL);
-  /* This build reads no `storage.maxObjectBytes` (the cap note above), so the 413 is part of the gap too. */
+  s.e.svc.profile.storage_max_object_bytes = 3U;
   CHECK(s7d_form_post(&s, "form-ok.txt", "abc") == 204U);
   CHECK(s7d_stored_size(&s, "form-ok.txt", 3U));
   CHECK(s7d_form_post(&s, "form-over.txt", "abcd") == 413U);

@@ -15,6 +15,10 @@
  * server reads it through `femu_services_t.storage_settings` (`NULL`: every default). Key material is never formatted:
  * every error names the field or file, never its contents. */
 
+/* Reference config range leaves 4 MiB of body overhead below INT32_MAX. */
+#define FEMU_STORAGE_CONFIG_MAX_OBJECT_BYTES UINT64_C(2143289343)
+#define FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_BYTES UINT64_C(268435456)
+
 /* `storage.defaultBucket` (`storage::DefaultBuckets`): which default bucket names exist under strict. */
 typedef enum {
   FEMU_STORAGE_DEFAULT_BUCKETS_BOTH = 0,

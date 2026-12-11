@@ -105,6 +105,8 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "A local fixture credential: under the strict profile the Pub/Sub endpoint then accepts only one Authorization header exactly equal to \"Bearer <token>\". The emulator profile ignores it. Never reuse a production credential."},
     {"pubsub.deadLetterAuthorization",
      "Whether strict dead-letter forwarding needs production's grants: the Pub/Sub service agent (service-<projectNumber>@gcp-sa-pubsub.iam.gserviceaccount.com) as roles/pubsub.subscriber on the source subscription and roles/pubsub.publisher on the dead-letter topic. The development default \"implicit\" forwards as if both were granted, so a test of dead lettering needs no project number and no SetIamPolicy calls. \"iam\" is production's rule (the default under productionExact, strict profile only): nothing is forwarded until both grants exist."},
+    {"storage.maxObjectBytes",
+     "Maximum bytes in one Storage object. Defaults to 268435456; the request body limit is this value plus 4194304 bytes."},
     {"storage.maxStoredBytes",
      "The object data the Storage emulator retains, in bytes, a local bound production does not have. Unset, nothing is bounded. A write that would grow the total past it (upload, resumable finalize, copy) is refused with 402 and the message storage.maxStoredBytes limit exceeded, and changes nothing; a resumable session stays open. Each object counts its bytes once (a copy counts again). Import and snapshot restore are not checked against it; an import above it starts with a warning."},
 };
@@ -394,6 +396,8 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_boolean(view, "auth.allowUnsignedIdTokens",
                         femu_profile_development_default_source(p, FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS),
                         p->auth_allow_unsigned_id_tokens);
+  show_priority_number(view, "storage.maxObjectBytes", NULL,
+                       p->storage_max_object_bytes != 0U ? p->storage_max_object_bytes : FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_BYTES);
   if (p->storage_max_stored_bytes != 0U) {
     show_priority_number(view, "storage.maxStoredBytes", NULL, p->storage_max_stored_bytes);
   } else {
