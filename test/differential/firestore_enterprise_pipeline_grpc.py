@@ -214,3 +214,6 @@ for profile in ('emulator', 'strict'):
         got = run(args.native.resolve(), False, profile, kind, 'Many', 'Owner')
         assert ref == got, (profile, kind, ref[0], got[0])
         print(profile, kind, 'match')
+
+subprocess.run(['node', str(pathlib.Path(__file__).with_name('firestore_enterprise_stream.mjs')),
+                str(args.native.resolve()), str(args.reference.resolve())], check=True)
