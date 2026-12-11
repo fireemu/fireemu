@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Occurrence: single, last
+Escape: valid, valid_then_short, valid_then_bad, bad_then_valid, plus_then_mixed, invalid_utf8, truncated_utf8, empty

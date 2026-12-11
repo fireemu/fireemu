@@ -9,6 +9,10 @@ void proof_auth_tenant_list_key_escape(void) {
   bool contains_p = key[1] == '7' && key[2] == '0';
   assert(tn_list_key_is(femu_slice_from_bytes(key, sizeof(key)), "pageSize") == contains_p);
   assert(!tn_list_key_is(femu_slice_from_bytes(key, 2U), "pageSize"));
+  const uint8_t truncated[] = {'p', 'a', 'g', 'e', 'S', 'i', 'z', '%', '6'};
+  assert(!tn_list_key_is(femu_slice_from_bytes(truncated, sizeof(truncated)), "pageSize"));
+  assert(tn_list_key_is(femu_slice_from_cstr("pageSiz%65"), "pageSize"));
+  assert(!tn_list_key_is(femu_slice_from_cstr("pageT%7Gken"), "pageToken"));
   assert(tn_list_key_is(femu_slice_from_cstr("page%54oken"), "pageToken"));
   assert(!tn_list_key_is(femu_slice_from_cstr("pageTokenExtra"), "pageToken"));
 }
