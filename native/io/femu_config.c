@@ -1,5 +1,34 @@
 #include "femu_config.h"
 
+bool femu_config_release_number(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(len < 5 ==> !return)
+{
+  if (len < 5U) return false;
+  size_t i = 0U;
+  uint32_t dots = 0U;
+  bool has_digit = false;
+  bool leading_zero = false;
+  while (i < len)
+    _invariant(text._length == len && i <= len && dots <= 2)
+  {
+    uint8_t ch = text[i];
+    if (ch == 46U) {
+      if (!has_digit || dots == 2U) return false;
+      dots = dots + 1U;
+      has_digit = false;
+    } else {
+      if (ch < 48U || ch > 57U || (has_digit && leading_zero)) return false;
+      if (!has_digit) leading_zero = ch == 48U;
+      has_digit = true;
+    }
+    i = i + 1U;
+  }
+  return dots == 2U && has_digit;
+}
+
+#ifndef C2PULSE
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1345,6 +1374,21 @@ static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *ro
   return read_path(c, "firebaseJson", v, c->cfg->firebase_json);
 }
 
+#define FEMU_SCHEMA_PREFIX "https://raw.githubusercontent.com/fireemu/fireemu/"
+#define FEMU_SCHEMA_SUFFIX "/spec/config/fireemu.schema.json"
+#define FEMU_SCHEMA_MAIN FEMU_SCHEMA_PREFIX "main" FEMU_SCHEMA_SUFFIX
+
+static bool config_accepts_schema(femu_slice_t url) {
+  if (femu_slice_eq(url, femu_slice_from_cstr(FEMU_SCHEMA_MAIN)) ||
+      femu_slice_eq(url, femu_slice_from_cstr("https://fireemu.dev" FEMU_SCHEMA_SUFFIX))) return true;
+  const size_t prefix = sizeof(FEMU_SCHEMA_PREFIX) - 1U;
+  const size_t suffix = sizeof(FEMU_SCHEMA_SUFFIX) - 1U;
+  if (url.len <= prefix + suffix || memcmp(url.ptr, FEMU_SCHEMA_PREFIX, prefix) != 0 ||
+      memcmp(url.ptr + url.len - suffix, FEMU_SCHEMA_SUFFIX, suffix) != 0 ||
+      url.ptr[prefix] != 'v') return false;
+  return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
+}
+
 static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
@@ -1354,6 +1398,10 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       debug_quote(key, quoted, sizeof(quoted));
       return cfg_fail(c, "unknown config key %s", quoted);
     }
+  }
+  const femu_json_val_t *schema = member(root, "$schema");
+  if (schema != NULL && (schema->kind != FEMU_JSON_STRING || !config_accepts_schema(schema->u.str_val))) {
+    return cfg_fail(c, "$schema must be the schema location of a release such as \"" FEMU_SCHEMA_MAIN "\"");
   }
   if (!read_firebase_json_reference(c, root)) return false;
   const femu_json_val_t *version = member(root, "schemaVersion");
@@ -1401,14 +1449,16 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->pubsub_project_number_count = 0U;
 }
 
-bool femu_config_parse(femu_slice_t text,
+static bool config_parse_document(femu_slice_t text,
                        bool is_toml,
                        const char *label,
                        femu_config_t *out,
                        femu_config_note_fn_t note,
                        void *note_ctx,
                        char *err,
-                       size_t err_cap) {
+                       size_t err_cap,
+                       femu_arena_t *inspection_arena,
+                       femu_json_val_t *inspection_root) {
   memset(out, 0, sizeof(*out));
   femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&out->profile, false);
@@ -1417,24 +1467,39 @@ bool femu_config_parse(femu_slice_t text,
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
   if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(&c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
   if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(&c, "config holds a NUL byte");
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 65536U)) return cfg_fail(&c, "out of memory");
+  femu_arena_t scratch;
+  femu_arena_t *arena = inspection_arena != NULL ? inspection_arena : &scratch;
+  if (inspection_arena == NULL && !femu_arena_init(arena, 65536U)) return cfg_fail(&c, "out of memory");
   femu_slice_t json = text;
   bool ok = true;
+  if (inspection_arena != NULL && !is_toml && text.len > 0U) {
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, text.len);
+    if (copy == NULL) ok = cfg_fail(&c, "out of memory");
+    else {
+      memcpy(copy, text.ptr, text.len);
+      json = femu_slice_from_bytes(copy, text.len);
+    }
+  }
   if (is_toml) {
     if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
       ok = cfg_fail(&c, "config is not UTF-8");
     } else {
-      ok = femu_config_toml_to_json(text, label, &arena, &json, err, err_cap);
+      ok = femu_config_toml_to_json(text, label, arena, &json, err, err_cap);
     }
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
-  if (ok && femu_json_parse_ex(json, &arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
-  if (ok) ok = read_document(&c, &root, &arena);
-  femu_arena_destroy(&arena);
+  if (ok && femu_json_parse_ex(json, arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
+  if (ok) ok = read_document(&c, &root, arena);
+  if (ok && inspection_root != NULL) *inspection_root = root;
+  if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok) femu_config_destroy(out);
   return ok;
+}
+
+bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_config_t *out,
+                       femu_config_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
+  return config_parse_document(text, is_toml, label, out, note, note_ctx, err, err_cap, NULL, NULL);
 }
 
 static bool ends_with_toml(const char *path) {
@@ -1450,12 +1515,14 @@ static bool ends_with_toml(const char *path) {
   return true;
 }
 
-bool femu_config_load(const char *path,
+static bool config_load_document(const char *path,
                       femu_config_t *out,
                       femu_config_note_fn_t note,
                       void *note_ctx,
                       char *err,
-                      size_t err_cap) {
+                      size_t err_cap,
+                      femu_arena_t *inspection_arena,
+                      femu_json_val_t *inspection_root) {
   memset(out, 0, sizeof(*out));
   femu_profile_init(&out->profile);
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
@@ -1470,10 +1537,20 @@ bool femu_config_load(const char *path,
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? cfg_fail(&c, "cannot read: I/O error")
-                        : femu_config_parse(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
-                                            out, note, note_ctx, err, err_cap);
+                        : config_parse_document(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
+                                            out, note, note_ctx, err, err_cap, inspection_arena, inspection_root);
   free(buf);
   return ok;
+}
+
+bool femu_config_load(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                      char *err, size_t err_cap) {
+  return config_load_document(path, out, note, note_ctx, err, err_cap, NULL, NULL);
+}
+
+bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
+                               char *err, size_t err_cap) {
+  return config_load_document(path, out, NULL, NULL, err, err_cap, arena, document);
 }
 
 /* --- TOML subset --- */
@@ -2037,3 +2114,5 @@ bool femu_config_toml_to_json(femu_slice_t text,
   *out_json = femu_slice_from_bytes(dst, out.len);
   return true;
 }
+
+#endif /* !C2PULSE */

@@ -22,7 +22,6 @@
 
 #define FSA_ID_MAX 64U
 #define FSA_UID_LEN 36U
-#define FSA_COOLDOWN_SECONDS 300LL
 #define FSA_VERSION_RETENTION_SECONDS 3600LL
 #define FSA_INDEX_BUILD_NANOS 1500000000LL
 #define FSA_OPERATIONS_PER_DATABASE 128U
@@ -254,7 +253,7 @@ static femu_fs_admin_t *fsa_of(femu_services_t *svc) {
     svc->fs_admin = (femu_fs_admin_t *)calloc(1U, sizeof(femu_fs_admin_t));
     if (svc->fs_admin == NULL) return NULL;
     svc->fs_admin->uid_seed = 0x41444d494e554944ULL;
-    svc->fs_admin->cooldown_seconds = FSA_COOLDOWN_SECONDS;
+    svc->fs_admin->cooldown_seconds = FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS;
     svc->fs_admin->index_seed = 0x1d3e5a1700000001ULL;
   }
   return svc->fs_admin;
@@ -2091,7 +2090,7 @@ bool femu_fs_admin_http1(femu_services_t *svc,
 
 void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds) {
   femu_fs_admin_t *a = fsa_of(svc);
-  if (a != NULL) a->cooldown_seconds = seconds < 0 ? 0 : (seconds > FSA_COOLDOWN_SECONDS ? FSA_COOLDOWN_SECONDS : seconds);
+  if (a != NULL) a->cooldown_seconds = seconds < 0 ? 0 : (seconds > FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS ? FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS : seconds);
 }
 
 /* --- Configured indexes (`firestore.indexes.json`) --- */

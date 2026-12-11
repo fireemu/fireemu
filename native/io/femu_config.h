@@ -7,6 +7,7 @@
 
 #include "femu_clock.h"
 #include "femu_scheduler_config.h"
+#include "femu_json.h"
 #include "femu_profile.h"
 #include "femu_slice.h"
 
@@ -125,6 +126,15 @@ bool femu_config_load(const char *path,
                       size_t err_cap);
 
 void femu_config_destroy(femu_config_t *cfg);
+
+/* Recognizes the plain major.minor.patch portion of a release schema URL. */
+bool femu_config_release_number(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(len < 5 ==> !return);
+
+/* Loads and validates one file and retains its input document in the caller's inspection arena. */
+bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
+                               char *err, size_t err_cap);
 
 /* Converts the TOML subset this build reads into JSON text in `arena`: tables, dotted and quoted keys, basic and
  * literal strings, decimal integers, booleans, arrays and inline tables. Anything else (floats, dates, multi-line
