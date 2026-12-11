@@ -102,7 +102,11 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
 bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
 /* Remove the provider rows and sequence from a staged Auth tree. */
 bool auth_saml_config_drop(femu_cow_btree_t *staged);
-bool auth_saml_config_is_key(femu_slice_t key);
+#define FEMU_AUTH_TENANT_ID_MAX 128U
+/* A flattened tenant key prefix, including the slash that precedes the requested local key. */
+#define FEMU_AUTH_TENANT_DATA_PREFIX_MAX (FEMU_AUTH_TENANT_ID_MAX + sizeof("tn/"))
+bool auth_saml_config_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_btree_t *staged,
+                                         femu_slice_t prefix, bool remove);
 bool auth_tenant_drop_saml(femu_cow_btree_t *staged);
 bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */

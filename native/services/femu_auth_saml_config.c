@@ -53,12 +53,6 @@ typedef struct {
 static const femu_range_bound_t kSamlStart = {FEMU_BOUND_INCLUDED, {(const uint8_t *)kSamlPrefix, sizeof(kSamlPrefix) - 1U}};
 static const femu_range_bound_t kSamlStop = {FEMU_BOUND_EXCLUDED, {(const uint8_t *)kSamlEnd, sizeof(kSamlEnd) - 1U}};
 
-bool auth_saml_config_is_key(femu_slice_t key) {
-  const size_t prefix_len = sizeof(kSamlPrefix) - 1U;
-  return femu_slice_eq(key, femu_slice_from_cstr(kSamlSequence)) ||
-         (key.len > prefix_len && memcmp(key.ptr, kSamlPrefix, prefix_len) == 0);
-}
-
 typedef struct {
   femu_cow_btree_t *staged;
   bool remove;
@@ -73,23 +67,44 @@ static bool saml_copy_row(femu_slice_t key, femu_slice_t value, void *ctx) {
   return copy->ok;
 }
 
-static bool saml_copy_rows(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
+static bool saml_transfer_rows(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove,
+                               femu_range_bound_t from, femu_range_bound_t to, femu_slice_t sequence_key) {
   saml_copy_t copy = {staged, remove, true};
-  (void)femu_btree_range_scan(source, kSamlStart, kSamlStop, false, 0U, 0U, saml_copy_row, &copy);
+  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, saml_copy_row, &copy);
   if (!copy.ok) return false;
-  femu_slice_t key = femu_slice_from_cstr(kSamlSequence), sequence;
-  return !femu_btree_get(source, key, &sequence) || saml_copy_row(key, sequence, &copy);
+  femu_slice_t value;
+  return !femu_btree_get(source, sequence_key, &value) || saml_copy_row(sequence_key, value, &copy);
+}
+
+bool auth_saml_config_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_btree_t *staged,
+                                         femu_slice_t prefix, bool remove) {
+  if (prefix.len > FEMU_AUTH_TENANT_DATA_PREFIX_MAX) return false;
+  uint8_t first[FEMU_AUTH_TENANT_DATA_PREFIX_MAX + sizeof(kSamlPrefix) - 1U];
+  uint8_t end[FEMU_AUTH_TENANT_DATA_PREFIX_MAX + sizeof(kSamlEnd) - 1U];
+  uint8_t sequence[FEMU_AUTH_TENANT_DATA_PREFIX_MAX + sizeof(kSamlSequence) - 1U];
+  if (prefix.len > 0U) {
+    memcpy(first, prefix.ptr, prefix.len);
+    memcpy(end, prefix.ptr, prefix.len);
+    memcpy(sequence, prefix.ptr, prefix.len);
+  }
+  memcpy(first + prefix.len, kSamlPrefix, sizeof(kSamlPrefix) - 1U);
+  memcpy(end + prefix.len, kSamlEnd, sizeof(kSamlEnd) - 1U);
+  memcpy(sequence + prefix.len, kSamlSequence, sizeof(kSamlSequence) - 1U);
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes(first, prefix.len + sizeof(kSamlPrefix) - 1U)};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(end, prefix.len + sizeof(kSamlEnd) - 1U)};
+  femu_slice_t key = femu_slice_from_bytes(sequence, prefix.len + sizeof(kSamlSequence) - 1U);
+  return saml_transfer_rows(source, staged, remove, from, to, key);
 }
 
 bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
-  return saml_copy_rows(source, staged, false);
+  return saml_transfer_rows(source, staged, false, kSamlStart, kSamlStop, femu_slice_from_cstr(kSamlSequence));
 }
 
 bool auth_saml_config_drop(femu_cow_btree_t *staged) {
   /* Traverse a stable view while removing keys from the staged root. */
   femu_cow_btree_t source;
   femu_btree_fork_view(staged, &source);
-  bool ok = saml_copy_rows(&source, staged, true);
+  bool ok = saml_transfer_rows(&source, staged, true, kSamlStart, kSamlStop, femu_slice_from_cstr(kSamlSequence));
   femu_btree_destroy(&source);
   return ok;
 }

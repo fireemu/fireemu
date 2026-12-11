@@ -18,8 +18,6 @@
  * configuration (`auth_tenant_enter`); what it changed is written back when it leaves (`auth_tenant_leave`). The
  * running tenant is file state: the service is single-threaded and the scope never outlives one request. */
 
-#define TN_ID_MAX 128U
-
 static const char kRegPrefix[] = "tenant/";
 static const char kRegEnd[] = "tenant0";
 static const char kGonePrefix[] = "tgone/";
@@ -35,7 +33,7 @@ static const char kMismatchIdToken[] = "TENANT_ID_MISMATCH : Specified tenant ID
 
 static struct {
   bool active;
-  uint8_t id[TN_ID_MAX];
+  uint8_t id[FEMU_AUTH_TENANT_ID_MAX];
   size_t id_len;
   uint64_t incarnation;
 } g_tenant;
@@ -55,7 +53,7 @@ static bool tn_is(femu_slice_t s, const char *text) {
 /* A name a tenant can have: 1 to 128 letters, digits and hyphens (every generated ID is one). Any other name
  * (control characters, a slash, a dot) names no tenant, and never reaches a store key. */
 static bool tn_id_ok(femu_slice_t id) {
-  if (id.len == 0U || id.len > TN_ID_MAX) return false;
+  if (id.len == 0U || id.len > FEMU_AUTH_TENANT_ID_MAX) return false;
   for (size_t i = 0U; i < id.len; i++) {
     uint8_t c = id.ptr[i];
     bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
@@ -397,8 +395,8 @@ static bool tn_list(const femu_services_t *svc, const femu_qparams_t *qp, femu_s
 
 /* --- What Outlives a Reset or a Restore --- */
 
-/* `<prefix><id>` in `buf` (an ID is at most `TN_ID_MAX` bytes, a prefix at most 8). */
-static femu_slice_t tn_fixed_key(uint8_t buf[TN_ID_MAX + 8U], const char *prefix, femu_slice_t id) {
+/* `<prefix><id>` in `buf` (an ID is at most `FEMU_AUTH_TENANT_ID_MAX` bytes, a prefix at most 8). */
+static femu_slice_t tn_fixed_key(uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U], const char *prefix, femu_slice_t id) {
   size_t p = strlen(prefix);
   memcpy(buf, prefix, p);
   memcpy(buf + p, id.ptr, id.len);
@@ -406,7 +404,7 @@ static femu_slice_t tn_fixed_key(uint8_t buf[TN_ID_MAX + 8U], const char *prefix
 }
 
 static bool tn_has(const femu_cow_btree_t *store, const char *prefix, femu_slice_t id) {
-  uint8_t buf[TN_ID_MAX + 8U];
+  uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
   femu_slice_t stored;
   return femu_btree_get(store, tn_fixed_key(buf, prefix, id), &stored);
 }
@@ -418,36 +416,27 @@ typedef struct {
   bool ok;
 } tn_saml_transfer_t;
 
-/* The scan is confined to tn/. Settings are local to the ID before the first slash. */
-static bool tn_transfer_saml_row(femu_slice_t key, femu_slice_t value, void *ctx) {
-  const size_t prefix_len = sizeof(kDataPrefix) - 1U;
-  if (key.len <= prefix_len) return true;
-  const uint8_t *start = key.ptr + prefix_len;
-  const uint8_t *delimiter = memchr(start, '/', key.len - prefix_len);
-  if (delimiter == NULL) return true;
-  size_t tenant_len = (size_t)(delimiter - start);
-  femu_slice_t local_key = femu_slice_from_bytes(delimiter + 1U, key.len - prefix_len - tenant_len - 1U);
-  if (!auth_saml_config_is_key(local_key)) return true;
+/* Each registered namespace has its own provider range. Account data need not be traversed. */
+static bool tn_transfer_saml_scope(femu_slice_t key, femu_slice_t value, void *ctx) {
+  (void)value;
+  const size_t registry_prefix = sizeof(kRegPrefix) - 1U;
+  if (key.len <= registry_prefix) return true;
+  femu_slice_t tenant = femu_slice_from_bytes(key.ptr + registry_prefix, key.len - registry_prefix);
+  if (!tn_id_ok(tenant)) return true;
   tn_saml_transfer_t *move = ctx;
-  femu_store_err_t status;
-  if (move->remove) {
-    status = femu_btree_remove(move->staged, key, NULL);
-  } else {
-    femu_slice_t tenant = femu_slice_from_bytes(start, tenant_len);
-    if (!tn_id_ok(tenant) || !tn_has(move->source, kRegPrefix, tenant) || !tn_has(move->staged, kRegPrefix, tenant)) {
-      return true;
-    }
-    status = femu_btree_upsert(move->staged, key, value, NULL);
-  }
-  move->ok = status == FEMU_STORE_OK;
+  if (!move->remove && !tn_has(move->staged, kRegPrefix, tenant)) return true;
+  uint8_t key_buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
+  femu_slice_t prefix = tn_fixed_key(key_buf, kDataPrefix, tenant);
+  key_buf[prefix.len++] = (uint8_t)'/';
+  move->ok = auth_saml_config_transfer_prefixed(move->source, move->staged, prefix, move->remove);
   return move->ok;
 }
 
 static bool tn_transfer_saml(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
-  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kDataPrefix)};
-  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kDataEnd)};
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kRegPrefix)};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kRegEnd)};
   tn_saml_transfer_t move = {source, staged, remove, true};
-  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, tn_transfer_saml_row, &move);
+  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, tn_transfer_saml_scope, &move);
   return move.ok;
 }
 
@@ -499,7 +488,7 @@ static bool tn_keep_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   tn_keep_t *k = (tn_keep_t *)ctx;
   femu_slice_t id = femu_slice_from_bytes(key.ptr + k->prefix_len, key.len - k->prefix_len);
   if (!tn_id_ok(id) || tn_has(k->to, kRegPrefix, id) || tn_has(k->to, kGonePrefix, id)) return true;
-  uint8_t buf[TN_ID_MAX + 8U];
+  uint8_t buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
   uint64_t inc = 0ULL;
   (void)tn_parse_u64(val, &inc, NULL);
   char text[24];
