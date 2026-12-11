@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if FEMU_ARENA_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
 /* PAL-verified bounded zeroing helper preserving outside bytes */
 void femu_arena_zero_range(_array uint8_t *buf, uint32_t size, uint32_t first, uint32_t last)
   _requires(buf._length == size && first <= last && last <= size)
@@ -34,6 +38,53 @@ static bool is_valid_align(size_t align) {
   return align == 1U || align == 2U || align == 4U || align == 8U || align == 16U;
 }
 
+#if FEMU_ARENA_ASAN
+/* ASan builds: each allocation is its own heap block of exactly `size` bytes, so ASan's heap redzones sit right
+   before and after it. The chunk offsets are computed as in every other build (same results, budget, checkpoints);
+   only the returned pointer differs. The blocks are kept in offset order so a rewind pops the ones it discards. */
+static void *arena_asan_block(femu_arena_t *arena, size_t off, size_t size, size_t align) {
+  if (arena->asan_count == arena->asan_cap) {
+    uint64_t limit = (uint64_t)(SIZE_MAX / sizeof(femu_arena_asan_block_t));
+    if ((uint64_t)arena->asan_cap >= limit) {
+      return NULL;
+    }
+    size_t next = (size_t)femu_arena_blocks_next_cap((uint64_t)arena->asan_cap, limit);
+    femu_arena_asan_block_t *grown =
+        (femu_arena_asan_block_t *)realloc(arena->asan_blocks, next * sizeof(femu_arena_asan_block_t));
+    if (grown == NULL) {
+      return NULL;
+    }
+    arena->asan_blocks = grown;
+    arena->asan_cap = next;
+  }
+  void *block = NULL;
+  size_t block_align = align < sizeof(void *) ? sizeof(void *) : align;
+  /* A size-0 request still reserves one byte of the chunk; its block gets that byte, poisoned (ASan's own
+     zero-byte aligned blocks leave a byte addressable). */
+  if (posix_memalign(&block, block_align, size == 0U ? 1U : size) != 0 || block == NULL) {
+    return NULL;
+  }
+  if (size == 0U) {
+    ASAN_POISON_MEMORY_REGION(block, 1U);
+  }
+  arena->asan_blocks[arena->asan_count].ptr = block;
+  arena->asan_blocks[arena->asan_count].off = off;
+  arena->asan_count += 1U;
+  return block;
+}
+
+/* Frees the blocks that start at or after `target_off` (the ones a rewind to it discards). */
+static void arena_asan_drop_from(femu_arena_t *arena, size_t target_off) {
+  while (arena->asan_count > 0U && arena->asan_blocks[arena->asan_count - 1U].off >= target_off) {
+    arena->asan_count -= 1U;
+    void *block = arena->asan_blocks[arena->asan_count].ptr;
+    /* Unpoison a size-0 block's byte so free and later reuse of the memory see it as the allocator's. */
+    ASAN_UNPOISON_MEMORY_REGION(block, 1U);
+    free(block);
+  }
+}
+#endif
+
 static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
   uint64_t eff_max = arena_effective_max_bytes();
   if (cap == 0U || (uint64_t)cap > eff_max) {
@@ -43,6 +94,11 @@ static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
   if (chunk == NULL) {
     return NULL;
   }
+#if FEMU_ARENA_ASAN
+  /* The chunk only carries offsets here; the bytes live in the per-allocation blocks. */
+  chunk->raw_alloc = NULL;
+  chunk->data = NULL;
+#else
   /* ISO C11 7.22.3 guarantees `malloc` satisfies `_Alignof(max_align_t)`.
      Only over-allocate and manually align on targets where `max_align_t` < 16 bytes. */
   if (_Alignof(max_align_t) >= 16U) {
@@ -63,6 +119,7 @@ static femu_arena_chunk_t *alloc_chunk(size_t cap, size_t base_total) {
     chunk->raw_alloc = raw;
     chunk->data = (uint8_t *)aligned;
   }
+#endif
   chunk->next = NULL;
   chunk->cap = cap;
   chunk->used = 0U;
@@ -95,6 +152,11 @@ bool femu_arena_init_bounded(femu_arena_t *arena, size_t initial_chunk_cap, size
   arena->total_used = 0U;
   arena->baseline_off = 0U;
   arena->epoch = 0ULL;
+#if FEMU_ARENA_ASAN
+  arena->asan_blocks = NULL;
+  arena->asan_count = 0U;
+  arena->asan_cap = 0U;
+#endif
   for (uint32_t i = 0U; i < FEMU_ARENA_MAX_CHECKPOINTS; i++) {
     arena->checkpoints[i].valid = false;
     arena->checkpoints[i].name_id = 0U;
@@ -112,6 +174,10 @@ void femu_arena_destroy(femu_arena_t *arena) {
   if (arena == NULL) {
     return;
   }
+#if FEMU_ARENA_ASAN
+  arena_asan_drop_from(arena, 0U);
+  free(arena->asan_blocks);
+#endif
   femu_arena_chunk_t *c = arena->head;
   while (c != NULL) {
     femu_arena_chunk_t *next = c->next;
@@ -153,7 +219,14 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
         if (req_size <= curr->cap - aligned_used) {
           size_t delta = pad + req_size;
           if ((uint64_t)cur_base + (uint64_t)cur_used <= eff_max - (uint64_t)delta) {
+#if FEMU_ARENA_ASAN
+            uint8_t *ptr = (uint8_t *)arena_asan_block(arena, cur_base + aligned_used, size, align);
+            if (ptr == NULL) {
+              return NULL;
+            }
+#else
             uint8_t *ptr = curr->data + aligned_used;
+#endif
             curr->base_total = cur_base;
             curr->used = cur_used + delta;
             arena->curr = curr;
@@ -216,6 +289,9 @@ void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size) {
 
 static void rewind_to_offset(femu_arena_t *arena, size_t target_off) {
   size_t old_total = arena->total_used;
+#if FEMU_ARENA_ASAN
+  arena_asan_drop_from(arena, target_off);
+#endif
   femu_arena_chunk_t *c = arena->head;
   while (c != NULL) {
     if (target_off >= c->base_total && target_off <= c->base_total + c->used) {

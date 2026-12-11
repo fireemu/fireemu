@@ -1,0 +1,6 @@
+# アリーナのASanモード: 確保の1つ先・1つ前の読み書きと、巻き戻しで捨てた確保への読み書きが、ASanのビルドで止まること（test/test_arena_asan.inc）。
+test_arena_asan_mode
+test_arena_asan_pict
+test_arena_asan_rewinds
+test_arena_asan_many_blocks
+test_arena_asan_child

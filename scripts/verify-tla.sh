@@ -208,5 +208,8 @@ schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
+# アリーナのASanモードのブロック表（native/base/femu_arena.c、FEMU_ARENA_ASAN）: 巻き戻しは目標の位置以降に始まるブロックだけをfreeし、残す範囲は隙間なく生きている、二重freeがない。約13万状態。
+schedule_tlc ArenaAsanBlocks "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ArenaAsanBlocks keep_at_target LiveIsPrefix
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
