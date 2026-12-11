@@ -108,7 +108,7 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   memcpy(header, k_bearer, sizeof(k_bearer) - 1U);
   if (token.len > 0U) memcpy(header + sizeof(k_bearer) - 1U, token.ptr, token.len);
   memset(&auth, 0, sizeof(auth));
-  femu_svc_err_t verified = femu_auth_extract_bearer_for_project(
+  femu_svc_err_t verified = femu_auth_extract_bearer_for_project_status(
       &server->srv->services, femu_slice_from_bytes(header, sizeof(k_bearer) - 1U + token.len), project,
       now, arena, &auth, &admin);
   if (verified == FEMU_SVC_ERR_OOM) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;

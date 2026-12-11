@@ -965,7 +965,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
     CHECK(femu_arena_init_bounded(&small, 16U, 16U));
     femu_cel_auth_t auth;
     bool admin = false;
-    CHECK(femu_auth_extract_bearer_for_project(&srv.services, femu_slice_from_cstr(header), srv.services.project_id,
+    CHECK(femu_auth_extract_bearer_for_project_status(&srv.services, femu_slice_from_cstr(header), srv.services.project_id,
                                                femu_i128_from_sec_nanos(1700003000LL, 0U), &small, &auth, &admin) ==
           FEMU_SVC_ERR_OOM);
     femu_arena_destroy(&small);
