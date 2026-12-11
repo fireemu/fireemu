@@ -210,6 +210,7 @@ schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
 schedule_tlc RtdbPatchRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbPatchRules old_snapshot AuthorizedPublication
+schedule_tlc_violation RtdbPatchRules late_limit UnpublishedUnchanged
 # The sanitizer arena model checks that rewind frees only discarded blocks and retains a contiguous live prefix.
 schedule_tlc ArenaAsanBlocks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAsanBlocks keep_at_target LiveIsPrefix

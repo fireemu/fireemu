@@ -1,0 +1,7 @@
+namespace	cap	output
+absent	below_echo	echo
+seeded	below_echo	echo
+seeded	exact_echo	echo
+absent	exact_echo	echo
+absent	above_echo	echo
+seeded	below_echo	silent

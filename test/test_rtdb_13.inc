@@ -32,6 +32,7 @@
   X(test_rtdb_13_rest_patch_priority)      \
   X(test_rtdb_13_rest_patch_oom)           \
   X(test_rtdb_13_pict_patch)               \
+  X(test_rtdb_13_pict_patch_response_cap) \
   X(test_rtdb_13_rest_writes)                \
   X(test_rtdb_13_rest_namespaces)            \
   X(test_rtdb_13_rest_verified_auth)         \
@@ -1509,6 +1510,60 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch(void) {
   }
   CHECK(fclose(fp) == 0);
   CHECK(rows == 8U);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch_response_cap(void) {
+  static const char k_rules[] =
+      "{\"rules\":{\"pair\":{\".write\":\"newData.child('a').val() == 2 && newData.child('b').val() == 3\"}}}";
+  static const char k_body[] = "{\"a\":2,\"b\":3}";
+  FILE *fp = fopen("verification/pict/rtdb-patch-response-cap.tsv", "r");
+  CHECK(fp != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    char *cols[3];
+    CHECK(rt5_split(line, cols, 3U) == 3U);
+    bool seeded = strcmp(cols[0], "seeded") == 0;
+    bool below_echo = strcmp(cols[1], "below_echo") == 0;
+    bool above_echo = strcmp(cols[1], "above_echo") == 0;
+    bool silent = strcmp(cols[2], "silent") == 0;
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    femu_rtdb_options_init(&options.core, true);
+    options.credentials_strict = true;
+    options.rules = FEMU_RTDB_RULES_DENY_ALL;
+    options.response_max_bytes = strlen(k_body) + (above_echo ? 1U : 0U) - (below_echo ? 1U : 0U);
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+    CHECK(db != NULL);
+    char *detail = NULL;
+    size_t detail_len = 0U;
+    CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr(k_rules),
+                                 &detail, &detail_len));
+    free(detail);
+    if (seeded) {
+      CHECK(rt5_do(db, "PUT", "/pair.json?print=silent", RT5_OWNER, "{\"a\":1,\"b\":7}") == 204U);
+    }
+    CHECK(femu_rtdb_db_namespace_count(db) == (seeded ? 1U : 0U));
+    unsigned status = rt5_do(db, "PATCH", silent ? "/pair.json?print=silent" : "/pair.json", NULL, k_body);
+    bool committed = silent || !below_echo;
+    if (silent) {
+      CHECK(status == 204U && g_rt5_resp.body.len == 0U);
+    } else if (committed) {
+      CHECK(status == 200U && rt5_body_is(k_body));
+    } else {
+      CHECK(rt5_refused(status, 500U, "The answer is larger than this server sends"));
+    }
+    CHECK(femu_rtdb_db_namespace_count(db) == (seeded || committed ? 1U : 0U));
+    CHECK(rt5_do(db, "GET", "/pair/a.json", RT5_OWNER, NULL) == 200U);
+    CHECK(rt5_body_is(committed ? "2" : seeded ? "1" : "null"));
+    CHECK(rt5_do(db, "GET", "/pair/b.json", RT5_OWNER, NULL) == 200U);
+    CHECK(rt5_body_is(committed ? "3" : seeded ? "7" : "null"));
+    rt5_end(db);
+    rows++;
+  }
+  CHECK(fclose(fp) == 0 && rows >= 6U);
 }
 
 /* The rules of one namespace never judge another; a namespace without rules follows the rules mode. */

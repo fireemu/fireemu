@@ -389,6 +389,10 @@ typedef struct {
   femu_slice_t condition_tag;
 } rest_call_t;
 
+static bool response_within_limit(const rest_call_t *call) {
+  return call->response->body.len <= call->db->options.response_max_bytes;
+}
+
 static void reset_answer(femu_rtdb_response_t *response) {
   femu_rtdb_text_free(&response->body);
   free(response->owned_value);
@@ -1414,8 +1418,8 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_ordered(call, &echo, NULL, false, 200U);
   }
   if (rules != NULL) {
-    /* Publish the exact state authorized above, only after the response has been prepared. */
-    if (call->response->status == 200U || call->response->status == 204U) {
+    /* Publish the authorized trial only if the response can be sent. The outer handler reports an oversized response. */
+    if ((call->response->status == 200U || call->response->status == 204U) && response_within_limit(call)) {
       tree = namespace_tree(call->db, call->ns);
       if (tree != NULL && count != 0U) {
         femu_rtdb_tree_restore_scope(tree, &trial);
@@ -1820,7 +1824,7 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
   } else {
     dispatch(&call);
   }
-  if (response->body.len > db->options.response_max_bytes) {
+  if (!response_within_limit(&call)) {
     answer_error(response, 500U, "The answer is larger than this server sends");
   }
   femu_arena_destroy(&arena);

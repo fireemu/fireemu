@@ -20,6 +20,7 @@ test_rtdb_13_rest_patch_views
 test_rtdb_13_rest_patch_priority
 test_rtdb_13_rest_patch_oom
 test_rtdb_13_pict_patch
+test_rtdb_13_pict_patch_response_cap
 test_rtdb_13_rest_writes
 test_rtdb_13_rest_namespaces
 test_rtdb_13_rest_verified_auth

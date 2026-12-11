@@ -1,8 +1,9 @@
 ------------------------------ MODULE RtdbPatchRules ------------------------------
 (* REST PATCH checks both paths against the original tree and the complete trial. The
    tree algorithm's partial writes are covered by RtdbMultiPathUpdate. Here an
-   absent namespace also stays absent when a request fails. *)
-CONSTANT UseFinal
+   absent namespace also stays absent when a request fails, including when its
+   rendered response exceeds the configured size limit. *)
+CONSTANT UseFinal, CheckLimitBeforePublication
 
 VARIABLES live, before, trial, wanted, policy, failure, phase
 vars == <<live, before, trial, wanted, policy, failure, phase>>
@@ -13,8 +14,8 @@ Trees == [Leaves -> Values]
 Empty == [key \in Leaves |-> 0]
 Namespace == [exists: BOOLEAN, tree: Trees]
 Policies == [oldA: Values, newA: Values, newB: Values]
-Failures == {"none", "trial", "rule", "echo", "namespace"}
-Phases == {"idle", "trial", "rules", "echo", "publish", "failed", "done"}
+Failures == {"none", "trial", "rule", "echo", "limit", "namespace"}
+Phases == {"idle", "trial", "rules", "echo", "response", "publish", "failed", "done"}
 
 Allows(old, new, rule) ==
   /\ old["a"] = rule.oldA
@@ -55,14 +56,20 @@ CheckRules ==
 
 PrepareEcho ==
   /\ phase = "echo"
-  /\ phase' = IF failure = "echo" THEN "failed" ELSE "publish"
+  /\ phase' = IF failure = "echo" THEN "failed" ELSE "response"
+  /\ UNCHANGED <<live, before, trial, wanted, policy, failure>>
+
+CheckResponseLimit ==
+  /\ phase = "response"
+  /\ phase' = IF CheckLimitBeforePublication /\ failure = "limit" THEN "failed" ELSE "publish"
   /\ UNCHANGED <<live, before, trial, wanted, policy, failure>>
 
 Publish ==
   /\ phase = "publish"
   /\ IF ~before.exists /\ failure = "namespace"
        THEN /\ phase' = "failed" /\ UNCHANGED live
-       ELSE /\ live' = [exists |-> TRUE, tree |-> trial] /\ phase' = "done"
+       ELSE /\ live' = [exists |-> TRUE, tree |-> trial]
+            /\ phase' = IF failure = "limit" THEN "failed" ELSE "done"
   /\ UNCHANGED <<before, trial, wanted, policy, failure>>
 
 Finish ==
@@ -70,10 +77,10 @@ Finish ==
   /\ phase' = "idle"
   /\ UNCHANGED <<live, before, trial, wanted, policy, failure>>
 
-Next == Start \/ Trial \/ CheckRules \/ PrepareEcho \/ Publish \/ Finish
+Next == Start \/ Trial \/ CheckRules \/ PrepareEcho \/ CheckResponseLimit \/ Publish \/ Finish
 Spec == Init /\ [][Next]_vars
 
-UnpublishedUnchanged == phase \in {"trial", "rules", "echo", "publish", "failed"} => live = before
+UnpublishedUnchanged == phase \in {"trial", "rules", "echo", "response", "publish", "failed"} => live = before
 AuthorizedPublication == phase = "done" => Allows(before.tree, live.tree, policy)
 CompletePublication == phase = "done" => live.exists /\ live.tree = wanted
 =============================================================================
