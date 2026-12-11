@@ -350,45 +350,62 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
   }
 }
 
-/* The per-run Storage capability comes from the operating system's CSPRNG alone (reference `daemon.rs` 2832
-   `random_secret`, `entropy.rs` `hex_128`): a start that cannot read it does not start, and neither does one that
-   cannot draw App Check's epoch after it. The test build's switch (`femu_crypto_debug_fail_random`) makes the n-th
-   draw from now and every later one fail; no other build has it. A start that reads both is the usual one, and the
-   value it drew is 32 hex digits, not the zeros a failed draw leaves. */
-static FEMU_TEST_NOINLINE void test_strict_storage6_capability_entropy(void) {
-  char doc[1024];
-  const char *json = w1_ac_config(doc, sizeof(doc), "enforced", "capability", false);
+static void s6_check_entropy_cleanup(const femu_server_t *srv, const char *ready) {
+  const char cleared[sizeof(srv->storage_capability)] = {0};
+  CHECK(!srv->storage_capability_published && memcmp(srv->storage_capability, cleared, sizeof(cleared)) == 0);
+  CHECK(srv->services.appcheck == NULL && srv->conns == NULL && srv->scratch_arena.head == NULL);
+  CHECK(!srv->loop.initialized && srv->control_listen_fd < 0 && srv->firestore_listen_fd < 0 && srv->storage_listen_fd < 0);
+  CHECK(!srv->ready_file.active && access(ready, F_OK) < 0 && errno == ENOENT);
+}
+
+static void s6_fail_entropy(femu_server_t *srv, const femu_server_config_t *cfg, size_t draw) {
   size_t before = femu_crypto_debug_random_draws();
-  femu_server_t srv;
-  w1_capability_server(&srv, json, NULL);
-  /* The capability, then App Check's epoch. */
-  CHECK(femu_crypto_debug_random_draws() - before == 2U);
-  femu_server_destroy(&srv);
-  for (size_t n = 1U; n <= 3U; n++) {
-    femu_server_config_t cfg;
-    s3_config(&cfg, false, false);
-    cfg.storage_port_enabled = true;
-    cfg.appcheck_config_json = json;
-    femu_crypto_debug_fail_random(n);
-    bool started = femu_server_init(&srv, &cfg);
-    femu_crypto_debug_fail_random(0U);
-    CHECK(started == (n == 3U));
-    if (started) {
-      CHECK(w1_is_hex_128(srv.storage_capability) && strcmp(srv.storage_capability, "00000000000000000000000000000000") != 0);
-      femu_server_destroy(&srv);
-    }
-  }
-  /* Without an App Check configuration the capability is still drawn, and its failure still stops the start. */
-  femu_server_config_t cfg;
-  s3_config(&cfg, false, false);
-  femu_crypto_debug_fail_random(1U);
-  bool started = femu_server_init(&srv, &cfg);
+  femu_crypto_debug_fail_random(draw);
+  bool started = femu_server_init(srv, cfg);
   femu_crypto_debug_fail_random(0U);
   CHECK(!started);
-  /* The switch is off again: the next start reads its entropy. */
+  CHECK(femu_crypto_debug_random_draws() - before == draw);
+  s6_check_entropy_cleanup(srv, cfg->ready_file);
+}
+
+/* A configured start requires entropy for the Storage capability, the App Check project epoch, and the signing key.
+   The first draw of each stage is fixed for this single-project fixture, even though successful RSA generation takes a varying number of draws. */
+static FEMU_TEST_NOINLINE void test_strict_storage6_capability_entropy(void) {
+  enum { capability_draw = 1, epoch_draw, signing_key_first_draw };
+  char dir[] = "build/femu-s6-entropy-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char ready[128], doc[1024];
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.storage_port_enabled = true;
+  cfg.appcheck_config_json = w1_ac_config(doc, sizeof(doc), "enforced", "capability", false);
+  cfg.ready_file = ready;
+  s6_fail_entropy(&srv, &cfg, capability_draw);
+  s6_fail_entropy(&srv, &cfg, epoch_draw);
+  s6_fail_entropy(&srv, &cfg, signing_key_first_draw);
+
   CHECK(femu_server_init(&srv, &cfg));
-  CHECK(w1_is_hex_128(srv.storage_capability));
+  CHECK(srv.storage_capability_published && access(ready, F_OK) == 0);
+  CHECK(w1_is_hex_128(srv.storage_capability) && strcmp(srv.storage_capability, "00000000000000000000000000000000") != 0);
+  char epoch[33];
+  CHECK(femu_appcheck_project_epoch_text(srv.services.appcheck, femu_slice_from_cstr("demo-test"), epoch));
+  CHECK(w1_is_hex_128(epoch));
+  CHECK(femu_appcheck_summary(srv.services.appcheck).kid != NULL);
   femu_server_destroy(&srv);
+  s6_check_entropy_cleanup(&srv, ready);
+
+  /* Without App Check configuration the Storage capability still needs entropy. */
+  cfg.storage_port_enabled = false;
+  cfg.appcheck_config_json = NULL;
+  s6_fail_entropy(&srv, &cfg, capability_draw);
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(w1_is_hex_128(srv.storage_capability) && !srv.storage_capability_published);
+  CHECK(femu_appcheck_summary(srv.services.appcheck).kid == NULL && access(ready, F_OK) == 0);
+  femu_server_destroy(&srv);
+  s6_check_entropy_cleanup(&srv, ready);
+  CHECK(rmdir(dir) == 0);
 }
 
 /* Claims of `u1` for p1, fresh, with `firebase` as given (NULL: no member). */
