@@ -19,6 +19,7 @@
   X(test_arena_asan_pict)              \
   X(test_arena_asan_rewinds)           \
   X(test_arena_asan_many_blocks)       \
+  X(test_arena_asan_grpc_error_text)   \
   X(test_arena_asan_child)
 
 typedef enum { AA_LAST_READ, AA_LAST_WRITE, AA_PAST_READ, AA_PAST_WRITE, AA_BEFORE_READ } aa_access_t;
@@ -309,6 +310,97 @@ static FEMU_TEST_NOINLINE void test_arena_asan_rewinds(void) {
   /* Destroying a zeroed arena and allocating from it stay harmless. */
   femu_arena_destroy(&arena);
   CHECK(femu_arena_alloc(&arena, 1U) == NULL);
+}
+
+/* Reads the `grpc-message` value of the first HEADERS frame on stream 1 in `rx` (HPACK literal, new name). */
+static bool aa_grpc_message(const uint8_t *rx, size_t rx_len, char *out, size_t cap) {
+  static const char kName[] = "grpc-message";
+  for (size_t at = 0U; at + 13U < rx_len; at++) {
+    if (rx[at] != 12U || memcmp(rx + at + 1U, kName, 12U) != 0) continue;
+    size_t p = at + 13U;
+    size_t len = rx[p] & 0x7FU;
+    p++;
+    if (len == 127U) {
+      size_t shift = 0U;
+      while (p < rx_len) {
+        uint8_t b = rx[p++];
+        len += (size_t)(b & 0x7FU) << shift;
+        shift += 7U;
+        if ((b & 0x80U) == 0U) break;
+      }
+    }
+    if (p + len > rx_len || len + 1U > cap) return false;
+    memcpy(out, rx + p, len);
+    out[len] = '\0';
+    return true;
+  }
+  return false;
+}
+
+/* The trailers-only gRPC error (native/io/femu_server.c send_trailers_only_and_close_stream) carries the service's
+   text, which a service may build in the scratch arena (`Document "<name>" not found.`). Resetting the scratch arena
+   before encoding it discarded that text: the percent-encoding then wrote over the bytes it was still reading, and
+   the ASan arena reports the read as use after free. A long non-ASCII document id makes the encoding grow past the
+   gap between the two, so the text comes out wrong without ASan too. */
+static FEMU_TEST_NOINLINE void test_arena_asan_grpc_error_text(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "arena-asan";
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static const char kPrefix[] = "projects/arena-asan/databases/(default)/documents/c/";
+  static char name[sizeof(kPrefix) + 1400U];
+  static char want[64U + sizeof(name) * 3U];
+  memcpy(name, kPrefix, sizeof(kPrefix) - 1U);
+  size_t name_len = sizeof(kPrefix) - 1U;
+  for (size_t i = 0U; i < 700U; i++) {
+    name[name_len++] = (char)0xC3; /* U+00E9 */
+    name[name_len++] = (char)0xA9;
+  }
+  name[name_len] = '\0';
+  /* gRPC percent-encodes the bytes outside 0x20..0x7E (and '%'). */
+  size_t w = (size_t)snprintf(want, sizeof(want), "Document \"%s", kPrefix);
+  for (size_t i = 0U; i < 700U; i++) {
+    memcpy(want + w, "%C3%A9", 6U);
+    w += 6U;
+  }
+  memcpy(want + w, "\" not found.", 13U);
+
+  static uint8_t block[512];
+  size_t hb = 0U;
+  block[hb++] = 0x83U; /* :method POST */
+  block[hb++] = 0x86U; /* :scheme http */
+  hb += ace_hpack_literal(block + hb, ":path", "/google.firestore.v1.Firestore/GetDocument");
+  hb += ace_hpack_literal(block + hb, "content-type", "application/grpc");
+  hb += ace_hpack_literal(block + hb, "authorization", "Bearer owner");
+  static uint8_t frame[512 + 9];
+  femu_h2_write_frame_header(frame, (uint32_t)hb, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+  memcpy(frame + 9U, block, hb);
+  int fd = m5_h2_open(&srv, srv.bound_firestore_port);
+  m5_h2_write_all(fd, &srv, frame, 9U + hb);
+  static uint8_t pb[2048];
+  size_t n = 0U;
+  pb[n++] = 0x0AU;
+  pb[n++] = (uint8_t)((name_len & 0x7FU) | 0x80U);
+  pb[n++] = (uint8_t)(name_len >> 7U);
+  memcpy(pb + n, name, name_len);
+  n += name_len;
+  m5_h2_send_grpc_msg(fd, &srv, 1U, pb, n, true);
+  /* Keep the raw bytes (m5_h2_pump_collect consumes them): pump until the trailers' status arrives. */
+  static uint8_t rx[65536];
+  size_t rx_len = 0U;
+  for (int spin = 0; spin < 200 && memmem(rx, rx_len, "\x0bgrpc-status", 12U) == NULL; spin++) {
+    (void)femu_server_step(&srv, 1);
+    ssize_t r = read(fd, rx + rx_len, sizeof(rx) - rx_len);
+    if (r > 0) rx_len += (size_t)r;
+  }
+  close(fd);
+  CHECK(memmem(rx, rx_len, "\x0bgrpc-status\x01" "5", 14U) != NULL);
+  static char msg[sizeof(want)];
+  CHECK(aa_grpc_message(rx, rx_len, msg, sizeof(msg)));
+  if (strcmp(msg, want) != 0) fprintf(stderr, "grpc-message: %.160s\n want: %.160s\n", msg, want);
+  CHECK(strcmp(msg, want) == 0);
+  femu_server_destroy(&srv);
 }
 
 /* Enough allocations to grow the block list several times, then rewinds through the middle and the start. */

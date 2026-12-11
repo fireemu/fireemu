@@ -3,4 +3,5 @@ test_arena_asan_mode
 test_arena_asan_pict
 test_arena_asan_rewinds
 test_arena_asan_many_blocks
+test_arena_asan_grpc_error_text
 test_arena_asan_child
