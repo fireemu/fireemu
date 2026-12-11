@@ -7,7 +7,12 @@ export LC_ALL=C
 set -eu
 cd "$(dirname "$0")/.."
 bin=${1:-./build/test_main}
-all=$(FEMU_TEST_LIST_SUITES=1 "$bin" | sort)
+all=$(FEMU_TEST_LIST_SUITES=1 "$bin")
+if [ -z "$all" ]; then
+  echo "check-test-suites: the test binary listed no suites" >&2
+  exit 1
+fi
+all=$(printf '%s\n' "$all" | sort)
 listed=$(grep -hv '^[[:space:]]*#' test/suites/*.suite | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | sort)
 dups=$(printf '%s\n' "$listed" | uniq -d)
 missing=$(printf '%s\n' "$all" | comm -23 - "$(printf '%s\n' "$listed" | sort -u > "${TMPDIR:-/tmp}/femu-suites.$$"; echo "${TMPDIR:-/tmp}/femu-suites.$$")")
