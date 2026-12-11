@@ -386,6 +386,8 @@ typedef struct {
   uint64_t next_due_ms;
   bool task_dispatch;
   char task_region[64];
+  uint32_t task_queue_index;
+  uint64_t task_watchdog_mono_ms;
   bool task_strict;
   bool task_name_released;
   bool task_has_schedule;
@@ -532,6 +534,10 @@ bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
                                                                     uint64_t now_ms,
                                                                     femu_i128_t instant);
+typedef bool (*femu_fn_dispatch_eligible_t)(const femu_fn_event_record_t *record, void *context);
+femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
+    uint64_t now_ms, femu_i128_t instant, uint64_t task_now_ms,
+    femu_fn_dispatch_eligible_t eligible, void *context);
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
                                                                   uint64_t now_ms, femu_i128_t instant,
                                                                   uint64_t task_now_ms);

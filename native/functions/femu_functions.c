@@ -3157,6 +3157,12 @@ static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t ind
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
                                                                   uint64_t now_ms, femu_i128_t instant,
                                                                   uint64_t task_now_ms) {
+  return femu_fn_outbox_lease_selected(ob, now_ms, instant, task_now_ms, NULL, NULL);
+}
+
+femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
+    uint64_t now_ms, femu_i128_t instant, uint64_t task_now_ms,
+    femu_fn_dispatch_eligible_t eligible, void *context) {
   if (!ob || ob->pending_count == 0U) return NULL;
   uint32_t i = 0U;
   while (i < ob->active_count) {
@@ -3166,6 +3172,11 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_out
       continue;
     }
     if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) continue;
+
+    if (eligible && !eligible(rec, context)) {
+      i++;
+      continue;
+    }
 
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;

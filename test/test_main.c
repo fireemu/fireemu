@@ -12520,6 +12520,18 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskWorkerRevision.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n"
       "export function taskWorkerBounce(_req,res){res.status(204).end();setImmediate(()=>process.exit(7))}\n"
       "taskWorkerBounce.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
+  CHECK(fputs(
+      "\nconst concurrencyGate = new URL('./release-concurrent-tasks', import.meta.url);\n"
+      "let concurrentTasks=[];const asyncGate=new Int32Array(new SharedArrayBuffer(4));\n"
+      "async function holdConcurrentTask(req,res){ concurrentTasks.push(req.headers['x-cloudtasks-taskname']);"
+      "while(!taskMarkerExists(concurrencyGate)) await Atomics.waitAsync(asyncGate,0,0,10).value;"
+      "res.status(204).end(); }\n"
+      "export function taskConcurrencyWork(req,res){return holdConcurrentTask(req,res)}\n"
+      "taskConcurrencyWork.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:2}}};\n"
+      "export function taskConcurrencyOther(req,res){return holdConcurrentTask(req,res)}\n"
+      "taskConcurrencyOther.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:1}}};\n"
+      "export function taskConcurrencyReadback(_req,res){res.json(concurrentTasks)}\n"
+      "taskConcurrencyReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -13470,6 +13482,58 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
 
   check_task_management(&srv, task_port, cport, true);
+
+  static const char *const task_ids[] = {"one", "two", "three", "four"};
+  for (size_t i = 0U; i < sizeof(task_ids) / sizeof(task_ids[0]); i++) {
+    const char *queue = i == 3U ? "taskConcurrencyOther" : "taskConcurrencyWork";
+    char body[512];
+    int len = snprintf(body, sizeof(body),
+        "{\"task\":{\"name\":\"projects/demo-m7/locations/us-central1/queues/%s/tasks/%s\","
+        "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7fX0=\"}}}", queue, task_ids[i]);
+    CHECK(len > 0 && (size_t)len < sizeof(body));
+    n = snprintf(req, sizeof(req),
+        "POST /projects/demo-m7/locations/us-central1/queues/%s/tasks HTTP/1.1\r\n"
+        "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+        queue, len, body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  }
+  unsigned concurrency_rows = 0U;
+  rows = fopen("verification/pict/functions-task-concurrency.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  static const char concurrent_readback[] =
+      "GET /demo-m7/us-central1/taskConcurrencyReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  for (unsigned phase = 0U; phase < 2U; phase++) {
+    if (phase == 1U) {
+      CHECK(snprintf(release_path, sizeof(release_path), "%s/release-concurrent-tasks", fn_dir) > 0);
+      release = fopen(release_path, "w");
+      CHECK(release != NULL && fclose(release) == 0);
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+      CHECK(unlink(release_path) == 0);
+      rewind(rows);
+      CHECK(fgets(task_row, sizeof(task_row), rows) != NULL);
+    }
+    for (unsigned poll = 0U; poll < 100U; poll++) {
+      rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                  sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+      if (strstr((const char *)resp, "\"four\"") != NULL) break;
+    }
+    while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+      char queue[16], position[16], stage[16];
+      CHECK(sscanf(task_row, "%15s %15s %15s", queue, position, stage) == 3);
+      if ((strcmp(stage, "Released") == 0) != (phase == 1U)) continue;
+      unsigned index = strcmp(queue, "Other") == 0 ? 3U :
+          strcmp(position, "First") == 0 ? 0U : strcmp(position, "Second") == 0 ? 1U : 2U;
+      char quoted_id[16];
+      CHECK(snprintf(quoted_id, sizeof(quoted_id), "\"%s\"", task_ids[index]) > 0);
+      CHECK((strstr((const char *)resp, quoted_id) != NULL) == (phase == 1U || index != 2U));
+      concurrency_rows++;
+    }
+  }
+  CHECK(concurrency_rows == 8U && fclose(rows) == 0);
+
 
   femu_server_destroy(&srv);
 
