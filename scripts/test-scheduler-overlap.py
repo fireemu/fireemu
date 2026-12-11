@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -149,16 +150,103 @@ def catch_up_child(profile, running, count):
     assert values == expected and again == expected + [next_value], "unexpected scheduled callback range"
 
 
+def policy_child(profile, running, due, overlap, catch_up):
+    control = os.environ["FIREEMU_CONTROL_URL"].rstrip("/") + "/sessions/default"
+    token = os.environ["FIREEMU_CONTROL_TOKEN"]
+    url = f'http://{os.environ["FIREEMU_FUNCTIONS_HOST"]}/demo-overlap/us-central1/receipt'
+    start = datetime.fromisoformat("2026-08-29T12:00:00+00:00")
+
+    def command(suffix, body):
+        try:
+            return request(control + suffix, body, token)
+        except HTTPError as exc:
+            return exc.code, json.load(exc)
+
+    def advance(index):
+        at = (start + timedelta(minutes=5 * index)).isoformat()
+        assert command("/clock:advanceTo", {"instant": at})[0] == 200
+
+    def idle():
+        deadline = time.monotonic() + 0.2
+        while True:
+            status, body = command(":awaitIdle", {"timeoutSeconds": 0, "scope": "runnable", "compact": True})
+            if status != 504 or time.monotonic() >= deadline:
+                diagnostic = body.get("error", {}).get("status", {})
+                if not isinstance(diagnostic, dict):
+                    diagnostic = {}
+                return [status, body.get("idle"), body.get("scope", diagnostic.get("scope")),
+                        diagnostic.get("catchUpPending")]
+            time.sleep(0.005)
+
+    manual = None
+    if running == "Same":
+        # The held fixture invocation is at 12:05, including when catchUp is none.
+        advance(1)
+        if catch_up == "none":
+            assert command("/functions/probe:run", {})[0] == 200
+        deadline = time.monotonic() + 3
+        while not request(url)[1]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        advance(2)
+        manual = command("/functions/probe:run", {})[0]
+    advance((2 if running == "Same" else 0) + int(due))
+    before = command(":awaitIdle", {"timeoutSeconds": 0, "scope": "runnable", "compact": True}) if running == "Same" else None
+    if running == "Same":
+        request(url, {})
+    result = idle()
+    to_index = lambda millis: (millis - int(start.timestamp()) * 1000) // 300000
+    times = sorted(to_index(value) for kind, value in request(url)[1] if kind == "probe")
+    print(json.dumps({"profile": profile, "running": running, "due": due, "overlap": overlap, "catchUp": catch_up,
+                      "manual": manual, "heldStatus": before[0] if before else None,
+                      "idle": result, "runs": times}), flush=True)
+
+
+def parallel_child(profile, running, due, overlap, catch_up):
+    control = os.environ["FIREEMU_CONTROL_URL"].rstrip("/") + "/sessions/default"
+    token = os.environ["FIREEMU_CONTROL_TOKEN"]
+    url = f'http://{os.environ["FIREEMU_FUNCTIONS_HOST"]}/demo-overlap/us-central1/receipt'
+
+    def advance(minute):
+        request(control + "/clock:advanceTo", {"instant": f"2026-08-29T12:{minute:02d}:00Z"}, token)
+
+    def observed(target):
+        deadline = time.monotonic() + 0.2
+        while True:
+            count = len(request(url)[1])
+            if count >= target or time.monotonic() >= deadline:
+                return count
+            time.sleep(0.005)
+
+    advance(5)
+    assert observed(1) == 1
+    advance(10)
+    before = observed(2)
+    request(url, {})
+    assert request(control + ":awaitIdle", {"timeoutSeconds": 2}, token)[1]["idle"]
+    print(json.dumps({"overlap": overlap, "beforeRelease": before, "afterRelease": observed(2)}), flush=True)
+
+
 def parent(launcher, sdk, output, mode=None):
     root = Path(__file__).resolve().parent.parent
     output = output.resolve()
     output.mkdir(exist_ok=True)
-    table_name = "scheduler-catch-up.tsv" if mode else "scheduler-overlap.tsv"
+    table_name = "scheduler-explicit.tsv" if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")) else ("scheduler-catch-up.tsv" if mode else "scheduler-overlap.tsv")
     with (root / "verification/pict" / table_name).open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
-    if mode and mode != Path("catch-up"):
+    if mode == Path("backlog-probe"):
+        rows = [{"Profile":"strict", "Running":"None", "Due":"6", "Overlap":"skip-in-flight", "CatchUp":"all"}]
+    elif mode == Path("parallel-probe"):
+        rows = [{"Profile": "strict", "Running": "Same", "Due": "1", "Overlap": policy, "CatchUp": "all"}
+                for policy in ("allow", "queue")]
+    elif mode and mode not in (Path("catch-up"), Path("policy-probe")):
         rows = [row for row in rows if "-".join(row.values()) == str(mode)]
     assert rows
+    explicit = mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe"))
+    expected = []
+    if explicit:
+        golden = root / "verification/pict/scheduler-explicit.expected.jsonl"
+        expected = [json.loads(line) for line in golden.read_text().splitlines()]
     for row in rows:
         profile, running, due = (row[key] for key in ("Profile", "Running", "Due"))
         with tempfile.TemporaryDirectory(prefix="femu-scheduler-overlap-") as scratch:
@@ -167,12 +255,16 @@ def parent(launcher, sdk, output, mode=None):
             fixture_code = FIXTURE.replace("HOLD_PROBE", json.dumps(running == "Same"))
             if mode:
                 fixture_code = fixture_code.replace("1 0 * * *", "0 0 1 1 *").replace('timeZone: "UTC"', 'timeZone: "UTC", concurrency: 1, maxInstances: 1')
+            if mode == Path("parallel-probe"):
+                fixture_code = fixture_code.replace("concurrency: 1", "concurrency: 2")
             (fixture / "index.cjs").write_text(fixture_code)
             (fixture / "node_modules").symlink_to(sdk.resolve())
             config = fixture / "fireemu.json"
             settings = {"schemaVersion": 1, "profile": profile, "daemon": {
                 "clock": "frozen", "clockStart": "2026-08-29T12:00:00Z",
             }}
+            if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
+                settings["scheduler"] = {"overlap": row["Overlap"], "catchUp": row["CatchUp"], "maxCatchUpRuns": 2}
             overlap = os.environ.get("SCHEDULER_REFERENCE_OVERLAP")
             if overlap:
                 settings.setdefault("scheduler", {})["overlap"] = overlap
@@ -187,13 +279,40 @@ def parent(launcher, sdk, output, mode=None):
             if launcher.name != "femu-exec":
                 options += ["--eventarc-port", "0"]
             args = [str(launcher.resolve()), *options, "--", sys.executable, str(Path(__file__).resolve()),
-                    "catch-up-child" if mode else "child", profile, running, due]
-            with (output / f"{profile}-{running}-{due}.log").open("wb") as log:
-                subprocess.run(args, cwd=fixture, stdout=log, stderr=subprocess.STDOUT, timeout=65, check=True)
+                    "parallel-child" if mode == Path("parallel-probe") else
+                    ("policy-child" if mode in (Path("policy-probe"), Path("backlog-probe")) else
+                     ("catch-up-child" if mode else "child")),
+                    profile, running, due]
+            if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
+                args.extend((row["Overlap"], row["CatchUp"]))
+            case_name = "-".join(row.values())
+            log_path = output / f"{case_name}.log"
+            with log_path.open("wb") as log:
+                with subprocess.Popen(args, cwd=fixture, stdout=log, stderr=subprocess.STDOUT) as process:
+                    try:
+                        status = process.wait(timeout=65)
+                    except subprocess.TimeoutExpired:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                        raise
+                if status:
+                    raise AssertionError(f"{case_name} failed with status {status}; see {log_path}")
+            if explicit:
+                rows_of_json = [json.loads(line) for line in log_path.read_text().splitlines()
+                                if line.startswith(('{"profile"', '{"overlap"'))]
+                assert len(rows_of_json) == 1 and rows_of_json[0] in expected, rows_of_json
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "catch-up-child":
+    if sys.argv[1] == "parallel-child":
+        parallel_child(*sys.argv[2:])
+    elif sys.argv[1] == "policy-child":
+        policy_child(*sys.argv[2:])
+    elif sys.argv[1] == "catch-up-child":
         catch_up_child(*sys.argv[2:])
     elif sys.argv[1] == "child":
         child(*sys.argv[2:])

@@ -7,6 +7,7 @@
 
 #include "femu_arena.h"
 #include "femu_clock.h"
+#include "femu_scheduler_config.h"
 #include "femu_cow_btree.h"
 #include "femu_event_loop.h"
 #include "femu_services.h"
@@ -67,6 +68,7 @@ typedef struct {
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   bool functions_tasks_virtual;
+  femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_date_configured;
@@ -296,6 +298,7 @@ typedef struct {
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
   bool functions_tasks_virtual;
+  femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_date_configured;

@@ -187,7 +187,6 @@ static const cfg_section_t k_sections_after_functions[] = {
 };
 static const cfg_section_t k_sections_after_database[] = {
     {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
-    {"scheduler", k_scheduler_keys, COUNT_OF(k_scheduler_keys)},
     {"remoteConfig", k_remote_config_keys, COUNT_OF(k_remote_config_keys)},
     {"trace", k_trace_keys, COUNT_OF(k_trace_keys)},
 };
@@ -223,6 +222,49 @@ static bool read_unimplemented_section(cfg_ctx_t *c, const femu_json_val_t *root
   if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object, found %s", s->name, kind_phrase(v));
   if (!check_known(c, s->name, v, s->keys, s->count)) return false;
   note_unimplemented(c, s->name, v, NULL, 0U);
+  return true;
+}
+
+static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *section = member(root, "scheduler");
+  if (section == NULL) return true;
+  if (section->kind != FEMU_JSON_OBJECT) {
+    return cfg_fail(c, "scheduler must be an object, found %s", kind_phrase(section));
+  }
+  if (!check_known(c, "scheduler", section, k_scheduler_keys, COUNT_OF(k_scheduler_keys))) return false;
+  femu_scheduler_config_t *scheduler = &c->cfg->scheduler;
+  const femu_json_val_t *overlap = member(section, "overlap");
+  if (overlap != NULL) {
+    static const char *const values[] = {"allow", "skip", "queue", "reject", "skip-in-flight"};
+    for (size_t i = 0U; overlap->kind == FEMU_JSON_STRING && i < COUNT_OF(values); i++) {
+      if (femu_slice_eq(overlap->u.str_val, femu_slice_from_cstr(values[i]))) {
+        scheduler->overlap = (femu_scheduler_overlap_t)(FEMU_SCHED_OVERLAP_ALLOW + i);
+        break;
+      }
+    }
+    if (scheduler->overlap == FEMU_SCHED_OVERLAP_DEFAULT) {
+      return cfg_fail(c, "scheduler.overlap must be one of allow, skip, queue, reject, skip-in-flight");
+    }
+  }
+  const femu_json_val_t *catch_up = member(section, "catchUp");
+  if (catch_up != NULL) {
+    static const char *const values[] = {"all", "latest", "none"};
+    size_t i = 0U;
+    for (; catch_up->kind == FEMU_JSON_STRING && i < COUNT_OF(values); i++) {
+      if (femu_slice_eq(catch_up->u.str_val, femu_slice_from_cstr(values[i]))) break;
+    }
+    if (i == COUNT_OF(values)) return cfg_fail(c, "scheduler.catchUp must be one of all, latest, none");
+    scheduler->catch_up = (femu_scheduler_catch_up_t)i;
+  }
+  const femu_json_val_t *cap = member(section, "maxCatchUpRuns");
+  if (cap != NULL) {
+    if (cap->kind != FEMU_JSON_INT64 || cap->u.int64_val < 1 || cap->u.int64_val > 100000) {
+      return cfg_fail(c, "scheduler.maxCatchUpRuns must be an integer from 1 to 100000");
+    }
+    scheduler->max_catch_up_runs = (uint32_t)cap->u.int64_val;
+  }
+  static const char *const implemented[] = {"overlap", "catchUp", "maxCatchUpRuns"};
+  note_unimplemented(c, "scheduler", section, implemented, COUNT_OF(implemented));
   return true;
 }
 
@@ -1327,7 +1369,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }
-  if (!read_pubsub(c, root) || !read_database(c, root)) return false;
+  if (!read_pubsub(c, root) || !read_database(c, root) || !read_scheduler(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
