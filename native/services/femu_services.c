@@ -919,6 +919,10 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
   return femu_btree_delete_checkpoint(&svc->storage_store, name);
 }
 
+static bool appcheck_default_reset_includes(const void *ctx, femu_slice_t project) {
+  return !femu_session_is_named(ctx, project);
+}
+
 bool femu_services_reset_all(femu_services_t *svc) {
   /* Tenant IDs and deletions outlive a reset: no ID is handed out twice, so no earlier token names a later tenant.
    * The store that replaces the project's is built first, history included: a reset that cannot write it changes
@@ -965,7 +969,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all(svc);
-  femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a reset stop verifying */
+  femu_appcheck_rotate_epochs_where(svc->appcheck, appcheck_default_reset_includes, svc);
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
   svc->oidc_daemon_generation++;

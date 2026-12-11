@@ -373,7 +373,7 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
   memmove(&reg->rows[at + 1U], &reg->rows[at], (reg->count - at) * sizeof(reg->rows[0]));
   reg->rows[at] = row;
   reg->count++;
-  femu_appcheck_commit_session_creation(appcheck, prepared);
+  femu_appcheck_commit_session_refresh(appcheck, prepared);
   return 200U;
 }
 
