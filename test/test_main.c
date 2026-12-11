@@ -14920,7 +14920,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"4096\"]") != NULL);
 
-  /* 5. At `4096/4096`, matching Firestore, Storage, Auth, and Schedule `:run` all fail closed with `429` & roll back! */
+  /* 5. At full outbox capacity, Firestore, Storage, and manual Schedule refuse admission. Auth holds its event. */
   n = snprintf(req, 16384U,
                "PATCH /v1/projects/demo-r1/databases/(default)/documents/items/x1 HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Type: application/json\r\n"
@@ -14953,7 +14953,14 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kFullSignup) - 1U, kFullSignup);
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "429") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, 16384U,
+               "GET /v1/sessions/default/resources HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"reason\":\"admission.auth_event_deferred\",\"count\":1") != NULL);
 
   static const char kFullLogin[] = "{\"email\":\"full@example.com\",\"password\":\"pw123456\",\"returnSecureToken\":true}";
   n = snprintf(req, 16384U,
@@ -14961,7 +14968,8 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kFullLogin) - 1U, kFullLogin);
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "EMAIL_NOT_FOUND") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"full@example.com\"") != NULL);
 
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/functions/onMinutely:run HTTP/1.1\r\nHost: localhost\r\n"
