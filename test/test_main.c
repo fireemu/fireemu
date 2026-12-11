@@ -24648,6 +24648,80 @@ static FEMU_TEST_NOINLINE void test_appcheck_admission_and_observations(void) {
   femu_arena_destroy(&arena);
 }
 
+/* Check the whole public list, including the association between each ID and its display name. */
+static void ac_check_debug_token_order(femu_appcheck_t *ac, femu_arena_t *arena, const char *path, size_t count,
+                                       const char *const ids[], const char *const names[]) {
+  femu_slice_t body;
+  CHECK(ac_http(ac, arena, true, "GET", path, NULL, &body) == 200U);
+  femu_json_val_t parsed;
+  CHECK(femu_json_parse(body, arena, &parsed) == FEMU_JSON_OK);
+  const femu_json_val_t *tokens = femu_json_object_get(&parsed, femu_slice_from_cstr("debugTokens"));
+  CHECK(tokens != NULL && tokens->kind == FEMU_JSON_ARRAY && tokens->u.array_val.count == count);
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *row = &tokens->u.array_val.items[i];
+    const femu_json_val_t *id = femu_json_object_get(row, femu_slice_from_cstr("tokenId"));
+    const femu_json_val_t *name = femu_json_object_get(row, femu_slice_from_cstr("displayName"));
+    CHECK(id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(ids[i])));
+    CHECK(name != NULL && name->kind == FEMU_JSON_STRING && femu_slice_eq(name->u.str_val, femu_slice_from_cstr(names[i])));
+  }
+}
+
+static void ac_test_debug_token_order(femu_arena_t *arena) {
+  static const char k_config[] =
+      "{\"apps\":[{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\"},"
+      "{\"projectId\":\"demo-ac\",\"projectNumber\":\"1234567890\",\"appId\":\"1:1234567890:web:second\"}]}";
+  static const char *const k_paths[] = {
+      "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens",
+      "/emulator/v1/projects/demo-ac/apps/1:1234567890:web:second/debugTokens",
+  };
+  static const char *const k_names[][4] = {
+      {"first alpha", "first bravo", "first charlie", "first delta"},
+      {"second alpha", "second bravo", "second charlie", "second delta"},
+  };
+  static const char *const k_ids[][4] = {
+      {"dbg-1", "dbg-3", "dbg-5", "dbg-7"},
+      {"dbg-2", "dbg-4", "dbg-6", "dbg-8"},
+  };
+  static const char *const k_new_ids[] = {"dbg-9", "dbg-10"};
+  static const char *const k_new_names[] = {"first again", "second again"};
+
+  femu_appcheck_t *ac = femu_appcheck_create();
+  char err[256];
+  CHECK(ac != NULL && femu_appcheck_configure(ac, femu_slice_from_cstr(k_config), err, sizeof(err)));
+  femu_slice_t body;
+  char request[160], path[160];
+  for (unsigned i = 0U; i < 4U; i++) {
+    for (unsigned app = 0U; app < 2U; app++) {
+      snprintf(request, sizeof(request), "{\"debugToken\":\"deadbeef-0000-4000-8000-%012u\",\"displayName\":\"%s\"}",
+               i * 2U + app + 1U, k_names[app][i]);
+      CHECK(ac_http(ac, arena, true, "POST", k_paths[app], request, &body) == 200U);
+    }
+  }
+  for (unsigned app = 0U; app < 2U; app++) {
+    ac_check_debug_token_order(ac, arena, k_paths[app], 4U, k_ids[app], k_names[app]);
+  }
+  for (unsigned app = 0U; app < 2U; app++) {
+    snprintf(path, sizeof(path), "%s/%s", k_paths[app], k_ids[app][1]);
+    CHECK(ac_http(ac, arena, true, "DELETE", path, NULL, &body) == 200U);
+    const char *ids[] = {k_ids[app][0], k_ids[app][2], k_ids[app][3]};
+    const char *names[] = {k_names[app][0], k_names[app][2], k_names[app][3]};
+    ac_check_debug_token_order(ac, arena, k_paths[app], 3U, ids, names);
+
+    snprintf(path, sizeof(path), "%s/%s", k_paths[app], k_ids[app][0]);
+    CHECK(ac_http(ac, arena, true, "DELETE", path, NULL, &body) == 200U);
+    ac_check_debug_token_order(ac, arena, k_paths[app], 2U, ids + 1U, names + 1U);
+
+    snprintf(request, sizeof(request), "{\"debugToken\":\"deadbeef-0000-4000-8000-%012u\",\"displayName\":\"%s\"}",
+             app + 1U, k_new_names[app]);
+    CHECK(ac_http(ac, arena, true, "POST", k_paths[app], request, &body) == 200U);
+    const char *final_ids[] = {k_ids[app][2], k_ids[app][3], k_new_ids[app]};
+    const char *final_names[] = {k_names[app][2], k_names[app][3], k_new_names[app]};
+    ac_check_debug_token_order(ac, arena, k_paths[app], 3U, final_ids, final_names);
+    if (app == 0U) ac_check_debug_token_order(ac, arena, k_paths[1], 4U, k_ids[1], k_names[1]);
+  }
+  femu_appcheck_destroy(ac);
+}
+
 static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 16U));
@@ -24763,6 +24837,8 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 200U);
 
   femu_appcheck_destroy(ac);
+  femu_arena_reset_state(&arena);
+  ac_test_debug_token_order(&arena);
   femu_arena_destroy(&arena);
 }
 
