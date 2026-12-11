@@ -1,0 +1,7 @@
+Project	Credential	Body
+valid	valid	query
+valid	valid	missing
+valid	valid	invalid_read_time
+valid	expired	query
+invalid	valid	query
+valid	wrong_signer	query

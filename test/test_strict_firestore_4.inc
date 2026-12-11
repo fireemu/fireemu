@@ -1758,6 +1758,43 @@ static femu_slice_t sf4_claims(sf_ctx_t *c, const char *aud, const char *uid, in
   return femu_slice_from_cstr(text);
 }
 
+static void sf4_foreign_run_query_matrix(sf_ctx_t *c, femu_slice_t token, femu_slice_t expired_token,
+                                          femu_slice_t wrong_signer) {
+  static const char kQuery[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}";
+  static const char kBadReadTime[] =
+      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]},\"readTime\":\"invalid\"}";
+  FILE *rows = fopen("verification/pict/firestore-foreign-query.tsv", "r");
+  CHECK(rows != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), rows) != NULL);
+  CHECK(strcmp(row, "Project\tCredential\tBody\n") == 0);
+  femu_slice_t saved_project = c->svc.project_id;
+  c->svc.project_id = femu_slice_from_cstr("p2");
+  while (fgets(row, sizeof(row), rows) != NULL) {
+    char project[16], credential[20], body[24];
+    CHECK(sscanf(row, "%15s %19s %23s", project, credential, body) == 3);
+    bool valid_project = strcmp(project, "valid") == 0;
+    bool expired = strcmp(credential, "expired") == 0;
+    bool valid_signer = strcmp(credential, "wrong_signer") != 0;
+    bool valid_query = strcmp(body, "query") == 0;
+    const char *path = valid_project ? FSC_DOCS ":runQuery" : "/v1/projects/P1/databases/(default)/documents:runQuery";
+    const char *json = valid_query ? kQuery : strcmp(body, "missing") == 0 ? "{}" : kBadReadTime;
+    femu_slice_t bearer = expired ? expired_token : valid_signer ? token : wrong_signer;
+    bool array = valid_project && valid_signer && !expired;
+    uint16_t expected = array && !valid_query ? 400U : valid_project && expired ? 401U : 403U;
+    femu_slice_t rb;
+    uint16_t status = sf4_signed_request(c, bearer, "POST", path, json, &rb);
+    if (status != expected) {
+      fprintf(stderr, "RunQuery %s %s %s: got %u, expected %u\n", project, credential, body, status, expected);
+    }
+    CHECK(status == expected);
+    CHECK(rb.len > 0U && rb.ptr[0] == (array ? '[' : '{'));
+  }
+  c->svc.project_id = saved_project;
+  CHECK(feof(rows));
+  CHECK(fclose(rows) == 0);
+}
+
 /* Reference `fireemu-core-auth/src/jwt.rs`: `verify_token_claims` decodes with the store's signer (`decode_token`,
  * 726-778: RS256, the session's `kid`, a signature that key made), and `mock_fallback` (1117-1141) offers no mock
  * token once a signer is installed (`store.signer().is_some()`). So Firestore under the strict profile takes the
@@ -1809,15 +1846,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
   CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
   CHECK(rb.len > 0U && rb.ptr[0] == '{');
-  static const char kOpenQuery[] = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"open\"}]}}";
-  femu_slice_t previous_project = c.svc.project_id;
-  c.svc.project_id = femu_slice_from_cstr("p2");
-  CHECK(sf4_signed_request(&c, other_project, "POST", FSC_DOCS ":runQuery", kOpenQuery, &rb) == 403U);
-  c.svc.project_id = previous_project;
-  CHECK(rb.len > 2U && rb.ptr[0] == '[' && rb.ptr[rb.len - 1U] == ']');
-  CHECK(sf_bytes_have(rb.ptr, rb.len, "\"status\":\"PERMISSION_DENIED\""));
-  CHECK(sf4_signed_request(&c, foreign, "POST", FSC_DOCS ":runQuery", kOpenQuery, &rb) == 403U);
-  CHECK(rb.len > 0U && rb.ptr[0] == '{');
+  femu_slice_t expired_other_project;
+  CHECK(auth_encode_session_jwt(&c.svc, true, sf4_claims(&c, "p2", "alice", now_secs - 4000, now_secs - 30),
+                                &c.arena, &expired_other_project));
+  sf4_foreign_run_query_matrix(&c, other_project, expired_other_project, foreign);
   CHECK(sf4_get_as(&c, foreign, "open/x", &rb) == 403U && sf4_get_as(&c, foreign, "own/alice", &rb) == 403U);
   /* An unsigned token of the same claims, and the SDK's mock token even where unsigned tokens are allowed. */
   const char *unsigned_alice = it_unsigned(&c.arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", (const char *)alice_claims.ptr);
