@@ -1751,9 +1751,11 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
     bool expect = strcmp(expect_name, "yes") == 0;
     bool complete = strcmp(outcome, "complete") == 0;
     bool timeout = strcmp(outcome, "timeout") == 0;
+    bool eof = strcmp(outcome, "eof") == 0;
+    bool reset = strcmp(outcome, "reset") == 0;
     CHECK(strict || strcmp(profile_name, "emulator") == 0);
     CHECK(expect || strcmp(expect_name, "no") == 0);
-    CHECK(complete || timeout || strcmp(outcome, "close") == 0);
+    CHECK(complete || timeout || eof || reset);
 
     femu_server_t srv;
     femu_profile_t profile;
@@ -1817,12 +1819,16 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
                                         "the deadline\",\"status\":\"DEADLINE_EXCEEDED\"}}") == 0);
       close(fd);
     } else {
+      if (reset) {
+        struct linger abortive = {1, 0};
+        CHECK(setsockopt(fd, SOL_SOCKET, SO_LINGER, &abortive, (socklen_t)sizeof(abortive)) == 0);
+      }
       close(fd);
       (void)femu_server_step(&srv, 0);
     }
     other = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, strlen(req),
                              (uint8_t *)resp, sizeof(resp));
-    CHECK(other > 0U && fswc_live_status(resp) == (strict && complete ? 400U : 200U));
+    CHECK(other > 0U && fswc_live_status(resp) == (strict && (complete || eof || reset) ? 400U : 200U));
     CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
     femu_server_destroy(&srv);
     rows++;

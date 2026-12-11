@@ -63,7 +63,7 @@ Time zones: scheduled functions resolve IANA zones only from the database compil
 
 ## Firestore WebChannel oversized HTTP/1 body reads
 
-`FsWebChannelBody.tla` and its TLC configurations check the receive, expire, and close transitions for oversized Content-Length bodies with a symbolic form limit of one byte and drain cap of three bytes. The model checks that only the oversized completion removes a strict session, the final results are exclusive, and the interim response is limited to requests that expect it and still need a read. The configurations that classify the body from its declared cap or end the session at header admission each violate an invariant.
+`FsWebChannelBody.tla` and its TLC configurations check the receive, expire, and close transitions for oversized Content-Length bodies with a symbolic form limit of one byte and drain cap of three bytes. The model checks that a strict session is removed only after an oversized read completes or the peer interrupts its input, and the final results are exclusive. It also checks that the interim response is limited to requests that expect it and still need a read. The configurations that classify the body from its declared cap or end the session at header admission each violate an invariant.
 
 The C transport applies the 64 MiB drain cap to observed bytes and uses a 30-second monotonic read deadline. Its correspondence to the model is checked by review and loopback PICT tests, including the cutoff, final status and body, session state, and deadline cancellation. These checks rely on the HTTP parser's validated request slices, the socket and event loop, and the operating system's monotonic clock.
 

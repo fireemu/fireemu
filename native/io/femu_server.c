@@ -3632,11 +3632,14 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     if (r < 0) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-      conn_close(srv, c);
+      /* Rust classifies a failed body frame as an oversized form, even if the client has gone away. */
+      if (c->wc_discard_remaining > 0U) femu_fs_webchannel_discarded(srv, c);
+      if (c->active) conn_close(srv, c);
       return;
     }
     if (r == 0) {
       c->peer_eof = true;
+      if (c->wc_discard_remaining > 0U) femu_fs_webchannel_discarded(srv, c);
       break;
     }
     if (c->wc_discard_remaining > 0U) {

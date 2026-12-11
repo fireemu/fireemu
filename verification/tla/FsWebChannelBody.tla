@@ -1,8 +1,8 @@
 -------------------------- MODULE FsWebChannelBody --------------------------
 (* HTTP/1 oversized Content-Length bodies on the Firestore WebChannel transport.
  * The symbolic form limit is one byte and the drain cap is three bytes.
- * Only the completed oversized-body outcome may end a strict session.
- * The reactor reads ready body bytes before expiring pending reads. *)
+ * A completed oversized read and a read-side transport failure can end a strict session.
+ * Readiness and timeout are separate abstract transitions. *)
 EXTENDS Naturals
 
 CONSTANTS EndAtHead, RefuseDeclaredCap
@@ -53,18 +53,25 @@ Expire ==
   /\ reply' = "timeout"
   /\ UNCHANGED <<strict, expect, declared, received, continued, session>>
 
+PeerFailure ==
+  /\ phase = "draining"
+  /\ phase' = "done"
+  /\ reply' = "interrupted"
+  /\ session' = ~strict
+  /\ UNCHANGED <<strict, expect, declared, received, continued>>
+
 Close ==
   /\ phase = "draining"
   /\ phase' = "closed"
   /\ UNCHANGED <<strict, expect, declared, received, continued, session, reply>>
 
-Next == Head \/ Read \/ Expire \/ Close \/ (phase \in {"done", "closed"} /\ UNCHANGED vars)
+Next == Head \/ Read \/ Expire \/ PeerFailure \/ Close \/ (phase \in {"done", "closed"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
-SessionEffects == session = ~(strict /\ reply = "oversized")
+SessionEffects == session = ~(strict /\ reply \in {"oversized", "interrupted"})
 RejectedAfterRead == reply = "oversized" => ~NeedMore(received, declared)
 ExpiryWhilePending == reply = "timeout" => phase = "done" /\ NeedMore(received, declared)
 InterimOnlyOnDemand == (continued => expect) /\ (phase = "draining" => continued = expect)
-OneOutcome == (phase = "done") = (reply \in {"oversized", "timeout"})
+OneOutcome == (phase = "done") = (reply \in {"oversized", "timeout", "interrupted"})
 
 =============================================================================

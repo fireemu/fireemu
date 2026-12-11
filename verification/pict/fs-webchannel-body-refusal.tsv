@@ -1,7 +1,10 @@
 Profile	Expect	Outcome
 strict	yes	complete
 strict	no	timeout
-emulator	yes	close
+strict	no	eof
+emulator	yes	reset
+strict	yes	reset
+emulator	yes	eof
 emulator	no	complete
-strict	no	close
+strict	no	reset
 emulator	yes	timeout
