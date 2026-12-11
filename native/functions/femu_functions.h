@@ -385,6 +385,7 @@ typedef struct {
   uint64_t created_ms;
   uint64_t next_due_ms;
   bool task_dispatch;
+  bool task_strict;
   bool task_has_schedule;
   uint16_t task_previous_response;
   uint32_t task_execution_count;
@@ -453,6 +454,10 @@ typedef struct {
 
 uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text);
 uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds);
+
+bool femu_fn_task_strict_id_valid(femu_slice_t id);
+uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter);
+bool femu_fn_task_strict_duration(femu_slice_t text, int64_t *out_seconds, uint32_t *out_nanos);
 
 void femu_fn_outbox_init(femu_fn_outbox_t *ob);
 void femu_fn_outbox_destroy(femu_fn_outbox_t *ob);

@@ -2241,6 +2241,55 @@ uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds) {
   return now_ms + seconds * 1000U + 1000U;
 }
 
+bool femu_fn_task_strict_id_valid(femu_slice_t id) {
+  if (id.len == 0U || id.len > 500U) return false;
+  for (size_t i = 0U; i < id.len; i++) {
+    uint8_t c = id.ptr[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '-')) return false;
+  }
+  return true;
+}
+
+uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter) {
+  uint64_t x = instant_residue;
+  x ^= counter * UINT64_C(0x9E3779B97F4A7C15);
+  x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
+  x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
+  x ^= x >> 31U;
+  return UINT64_C(1000000000000000000) + x % UINT64_C(8000000000000000000);
+}
+
+bool femu_fn_task_strict_duration(femu_slice_t text, int64_t *out_seconds, uint32_t *out_nanos) {
+  if (text.len < 2U || text.ptr[text.len - 1U] != 's') return false;
+  size_t i = text.ptr[0] == '-' ? 1U : 0U;
+  size_t start = i;
+  uint64_t seconds = 0U;
+  while (i < text.len - 1U && text.ptr[i] != '.') {
+    uint8_t c = text.ptr[i++];
+    if (c < '0' || c > '9') return false;
+    seconds = seconds * 10U + (uint64_t)(c - '0');
+    if (seconds > UINT64_C(315576000000)) return false;
+  }
+  if (i == start) return false;
+  uint32_t fraction = 0U;
+  unsigned digits = 0U;
+  if (i < text.len - 1U) {
+    i++;
+    while (i < text.len - 1U) {
+      uint8_t c = text.ptr[i++];
+      if (c < '0' || c > '9' || digits == 9U) return false;
+      fraction = fraction * 10U + (uint32_t)(c - '0');
+      digits++;
+    }
+    if (digits == 0U) return false;
+    while (digits++ < 9U) fraction *= 10U;
+  }
+  *out_seconds = text.ptr[0] == '-' && (seconds != 0U || fraction != 0U) ? -1 : (int64_t)seconds;
+  *out_nanos = fraction;
+  return true;
+}
+
 static uint64_t fn_task_duration_ms(double seconds) {
   double rounded = round(fmax(seconds, 0.0) * 1000.0);
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
@@ -3138,7 +3187,7 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     if (FemuFunctionsSpec_fn_event_is_terminal(st)) {
       fn_outbox_retire_active_at(ob, i);
     } else {
-      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt)
+      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - (rec->task_strict ? 1U : 0U))
                                             : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
       uint64_t current = rec->task_dispatch ? task_now_ms : now_ms;
       uint64_t due = fn_outbox_saturating_time(current, backoff);

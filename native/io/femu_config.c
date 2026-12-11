@@ -665,7 +665,17 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     static const char *const k_clock_read[] = {"tasks"};
     note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
   }
-  static const char *const k_read[] = {"source", "taskNameReuse", "clock"};
+  const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");
+  if (deadline != NULL) {
+    if (deadline->kind != FEMU_JSON_INT64 || deadline->u.int64_val < 15 || deadline->u.int64_val > 1800) {
+      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds must be an integer from 15 to 1800");
+    }
+    if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.taskDispatchDeadlineSeconds requires the strict profile (the emulator profile keeps the official emulator's deadline)");
+    }
+    c->cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
+  }
+  static const char *const k_read[] = {"source", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

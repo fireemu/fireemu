@@ -1,0 +1,6 @@
+View	Name	Schedule	Deadline	Queue
+Basic	Explicit	Omitted	Default	Local
+Full	Explicit	Future	Explicit	Local
+Full	Generated	Past	Default	Local
+Full	Explicit	Past	TooShort	Local
+Basic	Generated	Future	TooShort	Foreign

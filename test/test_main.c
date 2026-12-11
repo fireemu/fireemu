@@ -12281,7 +12281,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "export function taskDelivery(req,res) { "
       "taskCalls.push({body:req.body,raw:req.rawBody.toString(),queue:req.headers['x-cloudtasks-queuename'],"
       "id:req.headers['x-cloudtasks-taskname'],attempt:req.headers['x-cloudtasks-taskretrycount'],"
-      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret']});"
+      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret'],agent:req.headers['user-agent']});"
       "if (!req.body.data.hang) res.status(204).end(); }\n"
       "taskDelivery.run=()=>{throw Error('use the SDK HTTP wrapper')};\n"
       "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
@@ -13030,6 +13030,98 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "[{\"retry\":\"0\",\"exec\":\"0\"},{\"retry\":\"1\",\"exec\":\"0\"}]") != NULL);
   CHECK(unlink(release_path) == 0);
 
+  femu_server_destroy(&srv);
+
+  femu_profile_t strict_profile;
+  femu_profile_set(&strict_profile, FEMU_PROFILE_STRICT);
+  cfg.profile = &strict_profile;
+  cfg.functions_task_deadline_seconds = 45U;
+  CHECK(femu_server_init(&srv, &cfg));
+  cport = srv.bound_http_port;
+  fnport = srv.bound_functions_port;
+  task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
+  rows = fopen("verification/pict/functions-tasks-strict.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned strict_rows = 0U;
+  unsigned immediate = 0U;
+  unsigned deferred = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char view[16], name_kind[16], when[16], deadline_kind[16], location[16];
+    CHECK(sscanf(task_row, "%15s %15s %15s %15s %15s", view, name_kind, when, deadline_kind, location) == 5);
+    bool full = strcmp(view, "Full") == 0;
+    bool named = strcmp(name_kind, "Explicit") == 0;
+    bool someday = strcmp(when, "Future") == 0;
+    bool foreign = strcmp(location, "Foreign") == 0;
+    bool bad_deadline = strcmp(deadline_kind, "TooShort") == 0;
+    bool regular_deadline = strcmp(deadline_kind, "Explicit") == 0;
+    char name_field[256] = "";
+    if (named) {
+      const char *extension = someday ? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" : "";
+      CHECK(snprintf(name_field, sizeof(name_field),
+                     "\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/strict-%s%u\",",
+                     extension, strict_rows) > 0);
+    }
+    const char *schedule_field = someday ? "\"scheduleTime\":\"2023-11-14T22:15:02Z\"," :
+                                 strcmp(when, "Past") == 0 ? "\"scheduleTime\":\"2023-11-14T22:14:59Z\"," : "";
+    const char *deadline_field = bad_deadline ? "\"dispatchDeadline\":\"14.999s\"," :
+                                regular_deadline ? "\"dispatchDeadline\":\"15.5s\"," : "";
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"responseView\":\"%s\",\"task\":{%s%s%s\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}",
+                        full ? "FULL" : "BASIC", name_field, schedule_field, deadline_field);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/%s/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 foreign ? "europe-west1" : "us-central1", size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "application/json; charset=UTF-8") != NULL);
+    if (foreign) {
+      CHECK(strstr((const char *)resp, "404 Not Found") != NULL && strstr((const char *)resp, "\"status\": \"NOT_FOUND\"") != NULL);
+    } else if (bad_deadline) {
+      CHECK(strstr((const char *)resp, "400 Bad Request") != NULL &&
+            strstr((const char *)resp, "Task.dispatchDeadline must be between [15s, 30m].") != NULL);
+    } else {
+      CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"httpMethod\": \"POST\"") != NULL);
+      CHECK(strstr((const char *)resp, regular_deadline ? "\"dispatchDeadline\": \"15.500s\"" : "\"dispatchDeadline\": \"45s\"") != NULL);
+      CHECK(strstr((const char *)resp, someday ? "\"scheduleTime\": \"2023-11-14T22:15:02Z\"" :
+                                                "\"scheduleTime\": \"2023-11-14T22:15:00Z\"") != NULL);
+      CHECK((strstr((const char *)resp, "\"body\": \"eyJkYXRhIjp7IngiOjd9fQ==\"") != NULL) == full);
+      if (someday) {
+        deferred++;
+        if (named) {
+          rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+          CHECK(rlen > 0U && strstr((const char *)resp, "409 Conflict") != NULL &&
+                strstr((const char *)resp, "Requested entity already exists") != NULL);
+        }
+      } else immediate++;
+    }
+    strict_rows++;
+  }
+  CHECK(fclose(rows) == 0 && strict_rows >= 5U && immediate > 0U && deferred > 0U);
+  static const char strict_get[] =
+      "POST /demo-m7/us-central1/taskReadback HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  for (unsigned phase = 0U; phase < 2U; phase++) {
+    if (phase == 1U) {
+      static const char advance[] =
+          "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+          "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":2}";
+      rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance, sizeof(advance) - 1U, resp, sizeof(resp));
+      CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    }
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)strict_get, sizeof(strict_get) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, "\"queue\":\"taskDelivery\"") != NULL);
+    const char *record = (const char *)resp;
+    unsigned dispatched = 0U;
+    while ((record = strstr(record, "\"agent\":\"Google-Cloud-Tasks\"")) != NULL) {
+      record++;
+      dispatched++;
+    }
+    CHECK(dispatched == immediate + (phase == 0U ? 0U : deferred));
+  }
   femu_server_destroy(&srv);
 
   /* Clean up temporary Functions fixture directory */

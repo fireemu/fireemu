@@ -1,0 +1,5 @@
+View: Basic, Full
+Name: Generated, Explicit
+Schedule: Omitted, Past, Future
+Deadline: Default, Explicit, TooShort
+Queue: Local, Foreign

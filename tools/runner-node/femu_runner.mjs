@@ -1878,24 +1878,40 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
 
 // The supervisor names a declared queue over IPC. The only delivery address is this worker's
 // own loopback server; user-supplied request headers cannot supply the internal admission token.
+function productionTaskEta(schedule) {
+  const separator = schedule.indexOf(".");
+  const fraction = separator < 0 ? 0n : BigInt(schedule.slice(separator + 1, -1).slice(0, 6).padEnd(6, "0"));
+  const seconds = BigInt(NativeDate.parse(schedule.slice(0, 19) + "Z") / 1000);
+  const micros = seconds * 1_000_000n + fraction;
+  const absolute = micros < 0n ? -micros : micros;
+  return (micros < 0n ? "-" : "") + String(absolute / 1_000_000n) + "." +
+    String(absolute % 1_000_000n).padStart(6, "0");
+}
+
 function invokeTask(spec, msg, server) {
   const project = process.env.GCLOUD_PROJECT || "";
   const body = Buffer.from(msg.event.body, "base64");
   const headers = Object.assign(Object.create(null), {
     "content-type": "application/json",
-    "x-cloudtasks-queuename": `queue:${project}-${spec.region}-${spec.name}`,
+    "x-cloudtasks-queuename": msg.taskStrict ? spec.name : `queue:${project}-${spec.region}-${spec.name}`,
     "x-cloudtasks-taskname": msg.event.id,
     "x-cloudtasks-taskretrycount": String(Math.max(0, (msg.attempt ?? 1) - 1)),
     "x-cloudtasks-taskexecutioncount": String(msg.taskExecutionCount ?? 0),
-    "x-cloudtasks-tasketa": msg.event.scheduleTime ?? String(NativeDate.now()),
+    "x-cloudtasks-tasketa": msg.taskStrict ? productionTaskEta(msg.event.scheduleTime)
+                                          : msg.event.scheduleTime ?? String(NativeDate.now()),
   });
   if (msg.taskPreviousResponse !== undefined) {
     headers["x-cloudtasks-taskpreviousresponse"] = String(msg.taskPreviousResponse);
+  }
+  if (msg.taskStrict) {
+    headers["user-agent"] = "Google-Cloud-Tasks";
+    if (msg.attempt > 1) headers["x-cloudtasks-taskretryreason"] = "";
   }
   const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
     "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
   for (const [name, value] of Object.entries(msg.event.headers || {})) {
     const lower = name.toLowerCase();
+    if (msg.taskStrict && (lower === "user-agent" || lower.startsWith("x-google-") || lower.startsWith("x-appengine-"))) continue;
     if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) headers[lower] = value;
   }
   headers["x-fireemu-invocation-id"] = msg.invocationId;
@@ -1919,8 +1935,11 @@ function invokeTask(spec, msg, server) {
           { taskStatus: response.statusCode }));
       });
     });
-    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds,
-      () => req.destroy(new Error("task dispatch deadline exceeded")));
+    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, () => {
+      const error = new Error("task dispatch deadline exceeded");
+      if (msg.taskStrict) error.taskStatus = 504;
+      req.destroy(error);
+    });
     req.once("error", fail);
     req.end(body);
   });
