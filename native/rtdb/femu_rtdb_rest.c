@@ -921,14 +921,15 @@ static size_t index_of_key(femu_slice_t key) {
 }
 
 /* The answers of the selected children, one per key (`output_json` of each). */
-static bool selection_values(rest_call_t *call, const femu_rtdb_tree_t *tree, const femu_slice_t *keys, size_t count,
+static bool selection_values(femu_arena_t *arena, const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path,
+                             const femu_slice_t *keys, size_t count,
                              femu_rtdb_format_t format, const femu_rtdb_json_t ***out) {
-  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_alloc(call->arena, (count + 1U) * sizeof(*values));
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_alloc(arena, (count + 1U) * sizeof(*values));
   if (values == NULL) return false;
   for (size_t i = 0U; i < count; i++) {
     femu_rtdb_path_t child;
-    if (femu_rtdb_path_child(&call->path, keys[i].ptr, keys[i].len, &child) != FEMU_RTDB_OK ||
-        femu_rtdb_json_output(tree, &child, format, call->arena, &values[i]) != FEMU_RTDB_OK) {
+    if (femu_rtdb_path_child(path, keys[i].ptr, keys[i].len, &child) != FEMU_RTDB_OK ||
+        femu_rtdb_json_output(tree, &child, format, arena, &values[i]) != FEMU_RTDB_OK) {
       return false;
     }
   }
@@ -937,13 +938,13 @@ static bool selection_values(rest_call_t *call, const femu_rtdb_tree_t *tree, co
 }
 
 /* `children_json` of a query selection: the SDK's array conversion, else an object. */
-static bool selection_json(rest_call_t *call, const femu_slice_t *keys, const femu_rtdb_json_t **values, size_t count,
+static bool selection_json(femu_arena_t *arena, const femu_slice_t *keys, const femu_rtdb_json_t **values, size_t count,
                            const femu_rtdb_json_t **out) {
-  femu_rtdb_json_t *json = (femu_rtdb_json_t *)femu_arena_calloc(call->arena, 1U, sizeof(*json));
+  femu_rtdb_json_t *json = (femu_rtdb_json_t *)femu_arena_calloc(arena, 1U, sizeof(*json));
   if (json == NULL) return false;
   size_t length;
   if (selection_array_length(keys, count, &length)) {
-    const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_alloc(call->arena, length * sizeof(*items));
+    const femu_rtdb_json_t **items = (const femu_rtdb_json_t **)femu_arena_alloc(arena, length * sizeof(*items));
     if (items == NULL) return false;
     for (size_t i = 0U; i < length; i++) items[i] = &k_null;
     for (size_t i = 0U; i < count; i++) items[index_of_key(keys[i])] = values[i];
@@ -951,7 +952,7 @@ static bool selection_json(rest_call_t *call, const femu_slice_t *keys, const fe
     json->items = items;
     json->count = length;
   } else {
-    femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(call->arena, (count + 1U) * sizeof(*members));
+    femu_rtdb_member_t *members = (femu_rtdb_member_t *)femu_arena_alloc(arena, (count + 1U) * sizeof(*members));
     if (members == NULL) return false;
     for (size_t i = 0U; i < count; i++) {
       members[i].key = keys[i].ptr;
@@ -1084,7 +1085,7 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
     femu_rtdb_query_result_t selected;
     if (femu_rtdb_query_run(query, tree, &call->path, &selected) != FEMU_RTDB_OK) return false;
     const femu_rtdb_json_t **values = NULL;
-    bool ok = selection_values(call, tree, selected.keys, selected.count, format, &values);
+    bool ok = selection_values(call->arena, tree, &call->path, selected.keys, selected.count, format, &values);
     if (ok && query_is_ranged(query)) {
       if (selected.count == 0U) {
         answer_json(call, &k_empty_object, etag);
@@ -1094,7 +1095,7 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
         if (ok) answer_ordered(call, &ordered, etag, false, 200U);
       }
     } else if (ok) {
-      ok = selection_json(call, selected.keys, values, selected.count, &json);
+      ok = selection_json(call->arena, selected.keys, values, selected.count, &json);
       if (ok) answer_json(call, json, etag);
     }
     femu_rtdb_query_result_destroy(&selected);
@@ -1105,24 +1106,23 @@ static bool answer_read(rest_call_t *call, const femu_rtdb_tree_t *tree, const f
   return true;
 }
 
-/* A subscription watches an actual node. The REST-only virtual priority path has no node here. */
-static bool initial_stream_view(rest_call_t *call, const femu_rtdb_query_t *query, femu_rtdb_query_result_t *selected,
-                                const femu_rtdb_json_t **out) {
-  if (femu_rtdb_path_is_priority(&call->path)) {
+bool femu_rtdb_sse_view(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
+                        const femu_rtdb_query_t *query, femu_arena_t *arena, femu_rtdb_query_result_t *selected,
+                        const femu_rtdb_json_t **out) {
+  /* A subscription watches an actual node. The REST-only virtual priority path has no node here. */
+  if (femu_rtdb_path_is_priority(path)) {
     *out = &k_null;
     return true;
   }
-  femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
   if (tree == NULL) return false;
-  femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
   femu_rtdb_node_info_t info;
-  if (query == NULL || !femu_rtdb_tree_get(tree, &call->path, &info) || !info.has_children) {
-    return femu_rtdb_json_output(tree, &call->path, format, call->arena, out) == FEMU_RTDB_OK;
+  if (query == NULL || !femu_rtdb_tree_get(tree, path, &info) || !info.has_children) {
+    return femu_rtdb_json_output(tree, path, format, arena, out) == FEMU_RTDB_OK;
   }
-  if (femu_rtdb_query_run(query, tree, &call->path, selected) != FEMU_RTDB_OK) return false;
+  if (femu_rtdb_query_run(query, tree, path, selected) != FEMU_RTDB_OK) return false;
   const femu_rtdb_json_t **values;
-  return selection_values(call, tree, selected->keys, selected->count, format, &values) &&
-         selection_json(call, selected->keys, values, selected->count, out);
+  return selection_values(arena, tree, path, selected->keys, selected->count, format, &values) &&
+         selection_json(arena, selected->keys, values, selected->count, out);
 }
 
 bool femu_rtdb_sse_event(bool patch, femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out) {
@@ -1142,7 +1142,10 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
   femu_rtdb_response_t *response = call->response;
   const femu_rtdb_json_t *view;
   femu_rtdb_query_result_t selected = {0};
-  bool ok = initial_stream_view(call, query, &selected, &view) &&
+  femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
+  bool priority = femu_rtdb_path_is_priority(&call->path);
+  const femu_rtdb_tree_t *tree = priority ? NULL : namespace_tree(call->db, call->ns);
+  bool ok = femu_rtdb_sse_view(tree, &call->path, format, query, call->arena, &selected, &view) &&
             femu_rtdb_sse_event(false, femu_slice_from_cstr("/"), view, &response->body);
   femu_rtdb_query_result_destroy(&selected); /* Member names borrow the selected keys until rendering completes. */
   if (!ok) {
@@ -1150,9 +1153,8 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
     return;
   }
   if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_owner_stream != NULL &&
-      call->access == FEMU_RTDB_ACCESS_OWNER && query == NULL && !femu_rtdb_path_is_priority(&call->path)) {
-    femu_rtdb_format_t format = call->output.export_format ? FEMU_RTDB_FORMAT_EXPORT : FEMU_RTDB_FORMAT_PLAIN;
-    if (!call->observer->prepare_owner_stream(call->observer->ctx, call->ns, &call->path, format)) {
+      call->access == FEMU_RTDB_ACCESS_OWNER && !priority) {
+    if (!call->observer->prepare_owner_stream(call->observer->ctx, call->ns, &call->path, format, query)) {
       answer_out_of_memory(response);
       return;
     }
@@ -1302,8 +1304,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->observer != NULL && call->observer->committed_set != NULL &&
-                  !femu_rtdb_path_is_priority(&call->path);
+  bool observed = call->observer != NULL && call->observer->committed_set != NULL;
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);

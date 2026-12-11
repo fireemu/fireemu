@@ -13,6 +13,7 @@
 #include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_rtdb_rest.h"
+#include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
 
 /* The tag the reference mixes into the daemon seed for push ids (`cfg.seed ^ 0x5254_4442`), over its default seed:
@@ -24,6 +25,7 @@ typedef struct rtdb_subscription {
   femu_conn_ref_t conn;
   femu_rtdb_path_t path;
   femu_rtdb_format_t format;
+  femu_rtdb_sse_query_t *filter;
   size_t ns_len;
   uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
 } rtdb_subscription_t;
@@ -196,7 +198,7 @@ static bool path_is(femu_slice_t path, const char *text) {
 }
 
 static bool rtdb_prepare_owner_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                      femu_rtdb_format_t format) {
+                                      femu_rtdb_format_t format, const femu_rtdb_query_t *query) {
   rtdb_observation_t *observation = (rtdb_observation_t *)ctx;
   rtdb_subscription_t *sub = (rtdb_subscription_t *)malloc(sizeof(*sub));
   if (sub == NULL) return false;
@@ -205,6 +207,13 @@ static bool rtdb_prepare_owner_stream(void *ctx, femu_slice_t ns, const femu_rtd
     return false;
   }
   *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format, .ns_len = ns.len};
+  if (query != NULL) {
+    sub->filter = femu_rtdb_sse_query_copy(query);
+    if (sub->filter == NULL) {
+      free(sub);
+      return false;
+    }
+  }
   memcpy(sub->ns, ns.ptr, ns.len);
   observation->prepared = sub;
   return true;
@@ -216,6 +225,7 @@ static void remove_subscription(rtdb_server_t *server, rtdb_subscription_t *sub)
   while (*link != NULL && *link != sub) link = &(*link)->next;
   if (*link == sub) {
     *link = sub->next;
+    free(sub->filter);
     free(sub);
   }
 }
@@ -237,6 +247,53 @@ static femu_slice_t stream_event_path(const femu_rtdb_path_t *location, const fe
   size_t len = femu_rtdb_path_format(path, text, FEMU_RTDB_PATH_CAP_BYTES + 2U);
   size_t skip = femu_rtdb_path_suffix_offset(location->len);
   return femu_slice_from_bytes((const uint8_t *)text + skip, len - skip);
+}
+
+static bool rtdb_view_has_child(const femu_rtdb_json_t *view, femu_slice_t child) {
+  if (view->kind != FEMU_RTDB_JSON_OBJECT) return false;
+  for (size_t i = 0U; i < view->count; i++) {
+    const femu_rtdb_member_t *member = &view->members[i];
+    if (femu_slice_eq(child, femu_slice_from_bytes(member->key, member->key_len))) return true;
+  }
+  return false;
+}
+
+/* A single strict descendant write may stay inside a child of both object views. All other filtered changes
+ * replace the entire visible window. A NULL changed path represents a batch or a write above the subscription. */
+static bool rtdb_stream_filter_change(rtdb_server_t *server, const rtdb_subscription_t *sub,
+                                      const femu_rtdb_path_t *changed, const femu_rtdb_tree_t *before,
+                                      const femu_rtdb_tree_t *after) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return false;
+  femu_rtdb_query_result_t old_selection = {0}, new_selection = {0};
+  const femu_rtdb_json_t *old_view, *new_view;
+  const femu_rtdb_query_t *query = &sub->filter->query;
+  bool ok = femu_rtdb_sse_view(before, &sub->path, sub->format, query, &arena, &old_selection, &old_view) &&
+            femu_rtdb_sse_view(after, &sub->path, sub->format, query, &arena, &new_selection, &new_view);
+  if (ok && !femu_rtdb_sse_equal(old_view, new_view, true)) {
+    const uint8_t *key;
+    size_t key_len;
+    char printed[FEMU_RTDB_PATH_CAP_BYTES + 2U];
+    femu_slice_t relative = femu_slice_from_cstr("/");
+    const femu_rtdb_json_t *value = new_view;
+    if (changed != NULL && femu_rtdb_path_key(changed, femu_rtdb_path_depth(&sub->path), &key, &key_len)) {
+      femu_slice_t child = femu_slice_from_bytes(key, key_len);
+      if (rtdb_view_has_child(old_view, child) && rtdb_view_has_child(new_view, child)) {
+        relative = stream_event_path(&sub->path, changed, printed);
+        ok = (femu_rtdb_path_is_priority(changed)
+                  ? femu_rtdb_json_written_priority_at(after, changed, &arena, &value)
+                  : femu_rtdb_json_output(after, changed, sub->format, &arena, &value)) == FEMU_RTDB_OK;
+      }
+    }
+    femu_rtdb_text_t event = {0};
+    ok = ok && femu_rtdb_sse_event(false, relative, value, &event) &&
+         femu_product_stream_enqueue_owned(server->srv, sub->conn, &event.bytes, event.len, event.cap);
+    femu_rtdb_text_free(&event);
+  }
+  femu_rtdb_query_result_destroy(&old_selection);
+  femu_rtdb_query_result_destroy(&new_selection);
+  femu_arena_destroy(&arena);
+  return ok;
 }
 
 /* For a containing subscription, pushes count unconditionally and other writes compare the raw value,
@@ -289,14 +346,17 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
 static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
                              const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push) {
   rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
+  bool priority = femu_rtdb_path_is_priority(path);
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     /* Sending can close this socket and remove its subscription. */
     next = sub->next;
-    if (!femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
+    if ((priority && sub->filter == NULL) || !femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
     bool inside = femu_rtdb_path_contains(&sub->path, path);
     if (!inside && !femu_rtdb_path_contains(path, &sub->path)) continue;
     femu_conn_ref_t conn = sub->conn;
-    if (!rtdb_stream_change(server, sub, path, before, after, inside, push)) femu_product_stream_exhaust(server->srv, conn);
+    bool ok = sub->filter != NULL ? rtdb_stream_filter_change(server, sub, inside ? path : NULL, before, after)
+                                  : rtdb_stream_change(server, sub, path, before, after, inside, push);
+    if (!ok) femu_product_stream_exhaust(server->srv, conn);
   }
 }
 
@@ -388,11 +448,19 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
     next = sub->next;
     if (!femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns) ||
         (!femu_rtdb_path_contains(base, &sub->path) && !femu_rtdb_path_contains(&sub->path, base))) continue;
+    femu_conn_ref_t conn = sub->conn;
+    if (sub->filter != NULL) {
+      for (size_t i = 0U; i < count; i++) {
+        if (!femu_rtdb_path_contains(&paths[i], &sub->path) && !femu_rtdb_path_contains(&sub->path, &paths[i])) continue;
+        if (!rtdb_stream_filter_change(server, sub, NULL, before, after)) femu_product_stream_exhaust(server->srv, conn);
+        break;
+      }
+      continue;
+    }
     if (!tried) {
       effects = (uint8_t *)calloc(count, sizeof(*effects));
       tried = true;
     }
-    femu_conn_ref_t conn = sub->conn;
     if (!rtdb_stream_patch(server, sub, base, paths, count, before, after, effects)) {
       femu_product_stream_exhaust(server->srv, conn);
     }

@@ -351,12 +351,14 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
                            femu_rtdb_response_t *response);
 
 /* Hooks run in the reactor while the request and its borrowed values are alive. prepare_owner_stream is
- * called only for an authorized, unfiltered owner subscription. A false return refuses the initial response.
+ * called only for an authorized owner subscription. The optional query is normalized and borrowed. A false
+ * return refuses the initial response.
  * committed_set observes an ordinary PUT, DELETE or POST before its response body is built. A push counts
  * for subscriptions containing that child, even when its value is unchanged. */
 typedef struct {
   void *ctx;
-  bool (*prepare_owner_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format);
+  bool (*prepare_owner_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
+                              const femu_rtdb_query_t *query);
   void (*committed_set)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
                         const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push);
   /* The batch has committed. All paths are normalized and absolute, and only borrowed during the callback. */
@@ -366,6 +368,12 @@ typedef struct {
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                                     const femu_rtdb_rest_observer_t *observer, femu_rtdb_response_t *response);
+
+/* The normalized initial or updated stream view. Start with an empty selection and destroy it after using the
+ * view, including on failure. Its heap-owned keys are borrowed by any JSON object members. */
+bool femu_rtdb_sse_view(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
+                        const femu_rtdb_query_t *query, femu_arena_t *arena, femu_rtdb_query_result_t *selected,
+                        const femu_rtdb_json_t **out);
 
 /* A compact SSE put or patch event, using a relative path that starts with a slash. */
 bool femu_rtdb_sse_event(bool patch, femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out);
