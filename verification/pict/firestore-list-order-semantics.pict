@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Order: Key, QuotedKey, QuotedDesc, Empty, Blank, UnicodeBlank, Invalid
+Missing: Exclude, Include

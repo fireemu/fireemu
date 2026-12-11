@@ -19898,6 +19898,64 @@ static void fsc_list_walk(femu_services_t *svc, femu_arena_t *arena, femu_i128_t
 /* An ordered listing's token carries the order values its page ended on (`local.rs`
  * list_page_token), so the next page continues after them whatever became of that document; a
  * token issued before a reset belongs to another listing. */
+static FEMU_TEST_NOINLINE void test_fs_list_order_semantics(void) {
+  static const char *const names[] = {"Key", "QuotedKey", "QuotedDesc", "Empty", "Blank", "UnicodeBlank", "Invalid"};
+  static const char *const orders[] = {"__name__", "%60__name__%60", "%60__name__%60%20desc", "", "%20", "%E3%80%80", "%2C"};
+  FILE *matrix = fopen("verification/pict/firestore-list-order-semantics.tsv", "r");
+  char row[128];
+  CHECK(matrix != NULL && fgets(row, sizeof(row), matrix) != NULL);
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t response;
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/order/a", "", "owner", "{\"fields\":{}}", &response) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/order/b", "", "owner", "{\"fields\":{}}", &response) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/order/mid/sub/x", "", "owner", "{\"fields\":{}}", &response) == 200U);
+  unsigned checked = 0U;
+  while (fgets(row, sizeof(row), matrix) != NULL) {
+    char profile[16], order[16], missing[16];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, order, missing) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool show = strcmp(missing, "Include") == 0;
+    unsigned i = 0U;
+    while (i < sizeof(names) / sizeof(names[0]) && strcmp(order, names[i]) != 0) i++;
+    CHECK(i < sizeof(names) / sizeof(names[0]));
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    char query[512], token[256];
+    CHECK(snprintf(query, sizeof(query), "orderBy=%s&showMissing=%s&pageSize=1", orders[i], show ? "true" : "false") > 0);
+    uint16_t status = fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/order", query, "owner", "", &response);
+    if (show && i != 3U) {
+      CHECK(status == 400U && fsc_has(response, "cannot specify an order when show_missing is true"));
+    } else if (i == 6U) {
+      CHECK(status == 400U);
+    } else if (i == 2U && strict) {
+      CHECK(status == 400U && fsc_has(response, "The query requires an index"));
+    } else {
+      CHECK(status == 200U && fsc_count(response, "\"name\":") == 1U);
+      CHECK(fsc_has(response, i == 2U ? "/order/b\"" : "/order/a\""));
+      CHECK(fsc_json_str(response, "nextPageToken", token, sizeof(token)));
+      if (i == 1U) {
+        CHECK(snprintf(query, sizeof(query), "orderBy=__name__&showMissing=false&pageSize=1&pageToken=%s", token) > 0);
+        CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/order", query, "owner", "", &response) == 400U);
+      }
+      CHECK(snprintf(query, sizeof(query), "orderBy=%s&showMissing=%s&pageSize=1&pageToken=%s",
+          orders[i], show ? "true" : "false", token) > 0);
+      CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/order", query, "owner", "", &response) == 200U);
+      CHECK(fsc_has(response, i == 2U ? "/order/a\"" : "/order/b\""));
+      CHECK(fsc_has(response, "nextPageToken") == show);
+    }
+    checked++;
+  }
+  CHECK(checked == 17U && fclose(matrix) == 0);
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_list_page_tokens(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -26858,6 +26916,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_conformance_writes_and_gets) \
   X(test_fs_conformance_document_size) \
   X(test_fs_conformance_list_documents) \
+  X(test_fs_list_order_semantics) \
   X(test_fs_conformance_list_page_tokens) \
   X(test_fs_conformance_request_query_shape) \
   X(test_fs_conformance_list_collection_ids) \
