@@ -1,0 +1,6 @@
+Object: absent, live, deleted
+Declared: no, yes
+Uniform: absent, off, on
+Versioning: unset, off, on
+
+IF [Object] = "absent" AND [Declared] = "no" AND [Uniform] = "absent" THEN [Versioning] = "unset";

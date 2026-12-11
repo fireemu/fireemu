@@ -11,6 +11,7 @@
   X(test_strict_storage3_glob_double_star)   \
   X(test_strict_storage3_glob_constructs)    \
   X(test_strict_storage3_bucket_versioning)  \
+  X(test_strict_storage3_bucket_list_discovery) \
   X(test_strict_storage3_bucket_patch_refusals) \
   X(test_strict_storage3_versioned_overwrite)   \
   X(test_strict_storage3_versioned_delete)      \
@@ -789,6 +790,91 @@ static bool s3_names_are(s2_env_t *s, const char *key, const char *want) {
   const char *got = s3_names(s, key);
   if (strcmp(got, want) != 0) fprintf(stderr, "%s: \"%s\", want \"%s\"\n", key, got, want);
   return strcmp(got, want) == 0;
+}
+
+static void s3_bucket_list_discovery_row(const char *object, const char *declared, const char *uniform,
+                                         const char *versioning) {
+  s2_env_t s;
+  s3_open(&s);
+  bool has_object = strcmp(object, "absent") != 0;
+  bool live = strcmp(object, "live") == 0;
+  bool provisioned = strcmp(uniform, "absent") != 0;
+  bool configured = strcmp(declared, "yes") == 0;
+  bool has_versioning = strcmp(versioning, "unset") != 0;
+  bool versioning_on = strcmp(versioning, "on") == 0;
+
+  s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, "a-declared");
+  if (configured) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, "sample");
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/sample-other/o?uploadType=media&name=a.txt", "a") == 200U);
+  if (provisioned) {
+    const char *body = strcmp(uniform, "on") == 0
+                           ? "{\"name\":\"sample\",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}"
+                           : "{\"name\":\"sample\"}";
+    CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", body) == 200U);
+  }
+  if (has_object) {
+    CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/sample/o?uploadType=media&name=a.txt", "a") == 200U);
+  }
+  if (has_versioning) {
+    const char *body = versioning_on ? "{\"versioning\":{\"enabled\":true}}" : "{\"versioning\":{\"enabled\":false}}";
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/sample", body) == 200U);
+  }
+  if (has_object && !live) {
+    CHECK(s3_call(&s, "DELETE", "/storage/v1/b/sample/o/a.txt", "") == 204U);
+  }
+  CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+  bool store_listed = live || provisioned;
+  const char *names = store_listed ? S3_BUCKET ",sample,sample-other,a-declared"
+                                  : configured ? S3_BUCKET ",sample-other,a-declared,sample"
+                                               : S3_BUCKET ",sample-other,a-declared";
+  CHECK(s3_names_are(&s, "items", names));
+  if (store_listed || configured) {
+    const femu_json_val_t *entry = s3_at(s3_body(&s), store_listed ? "items.1" : "items.3");
+    CHECK(entry != NULL);
+    const femu_json_val_t *field = s3_at(entry, "versioning");
+    if (has_versioning) {
+      const femu_json_val_t *enabled = s3_at(field, "enabled");
+      CHECK(enabled != NULL && enabled->kind == FEMU_JSON_BOOL && enabled->u.bool_val == versioning_on);
+    } else {
+      CHECK(field == NULL);
+    }
+  }
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_list_discovery(void) {
+  FILE *table = fopen("verification/pict/storage-bucket-list-discovery.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Object\tDeclared\tUniform\tVersioning\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char object[16], declared[16], uniform[16], versioning[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", object, declared, uniform, versioning) == 4);
+    s3_bucket_list_discovery_row(object, declared, uniform, versioning);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 9U);
+  CHECK(fclose(table) == 0);
+
+  /* A list of distinct bucket names survives both growth steps beyond its initial allocation. */
+  s2_env_t s;
+  s3_open(&s);
+  for (unsigned i = 0U; i < 33U; i++) {
+    char name[32];
+    snprintf(name, sizeof(name), "catalog-%02u", i);
+    ss_seed(&s.e, name, "a.txt");
+  }
+  CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+  const femu_json_val_t *items = s3_at(s3_body(&s), "items");
+  CHECK(items != NULL && items->kind == FEMU_JSON_ARRAY && items->u.array_val.count == 34U);
+  for (unsigned i = 0U; i < 33U; i++) {
+    char path[32], name[32];
+    snprintf(path, sizeof(path), "items.%u.name", i + 1U);
+    snprintf(name, sizeof(name), "catalog-%02u", i);
+    CHECK(s3_str_is(&s, path, name));
+  }
+  s2_close(&s);
 }
 
 /* `nextPageToken` of the last body, URL-encoded for the next request, or "" at the end. */
