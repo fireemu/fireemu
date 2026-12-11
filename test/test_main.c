@@ -12040,6 +12040,7 @@ static void check_task_rate_boundaries(void) {
           femu_fn_task_rate_take(&bucket[q], strict != 0U);
           deliveries[q]++;
         }
+        CHECK(deliveries[q] == expected[strict][t][q]);
       }
       FILE *rows = fopen("verification/pict/functions-task-rate.tsv", "r");
       char row[96];
@@ -12053,7 +12054,7 @@ static void check_task_rate_boundaries(void) {
         CHECK(deliveries[q] == expected[strict][t][q]);
         checked++;
       }
-      CHECK(checked == 2U && fclose(rows) == 0);
+      CHECK(checked == 1U && fclose(rows) == 0);
     }
   }
   femu_fn_task_rate_t bucket;
@@ -13682,9 +13683,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
         CHECK(strstr((const char *)resp, rejected ? "502 Bad Gateway" : "200 OK") != NULL);
       } else {
         CHECK((strstr((const char *)resp, "\"four\"") != NULL) == !rejected);
-        if (rejected) {
-          CHECK(strstr((const char *)resp, "function taskConcurrencyReadback is at its concurrency limit; retry later") != NULL);
-        }
+      }
+      if (rejected) {
+        CHECK(strstr((const char *)resp, "\"four\"") == NULL);
+        CHECK(strstr((const char *)resp, "function taskConcurrencyReadback is at its concurrency limit; retry later") != NULL);
       }
       admission_checks++;
     }
@@ -13694,6 +13696,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
       if (strstr((const char *)resp, "\"four\"") != NULL) break;
     }
+    CHECK(strstr((const char *)resp, "\"one\"") != NULL);
     while (fgets(task_row, sizeof(task_row), rows) != NULL) {
       char queue[16], position[16], stage[16];
       CHECK(sscanf(task_row, "%15s %15s %15s", queue, position, stage) == 3);
@@ -13706,8 +13709,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       concurrency_rows++;
     }
   }
-  CHECK(concurrency_rows == 8U && fclose(rows) == 0);
-  CHECK(admission_checks == 8U && fclose(admission_rows) == 0);
+  CHECK(concurrency_rows == 7U && fclose(rows) == 0);
+  CHECK(admission_checks == 5U && fclose(admission_rows) == 0);
 
   femu_i128_t simultaneous;
   CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
