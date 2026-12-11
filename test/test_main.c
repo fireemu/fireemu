@@ -19687,8 +19687,10 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_select(void) {
       CHECK(fsc_has(body, "\"nested\":{\"mapValue\":{}}"));
       const char *empty_select = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{}}}]}]}}}";
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", empty_select, &body) == 400U);
+      CHECK(fsc_has(body, "The 'select(...)' stage requires at least one field."));
       const char *overlap_select = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"m\":{\"fieldReferenceValue\":\"v\"},\"m.r\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}}";
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", overlap_select, &body) == 400U);
+      CHECK(fsc_has(body, "OVERLAPPING_PROPERTY_PATHS") && fsc_has(body, "\"field\":\"m.r\""));
     }
     femu_arena_destroy(&arena);
     femu_services_destroy(&svc);
@@ -19730,6 +19732,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_sort(void) {
     const char *b = strstr((const char *)body.ptr, "/pipe/b\"");
     CHECK(a != NULL && b != NULL && b < a);
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]}]}}}", &body) == 400U);
+    CHECK(fsc_has(body, "Expected ordering[0] to be MAP_VALUE, but was FUNCTION_VALUE."));
     femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
   }
   CHECK(fclose(matrix) == 0 && rows == 5U);
