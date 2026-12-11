@@ -544,6 +544,16 @@ auth_project_config_t auth_load_project_config(const femu_services_t *svc) {
   return config;
 }
 
+static bool cfg_save_project_flags(femu_cow_btree_t *store, auth_project_config_t config) {
+  const uint8_t flags[] = {config.allow_duplicate_emails ? (uint8_t)'1' : (uint8_t)'0',
+                           config.improved_email_privacy ? (uint8_t)'1' : (uint8_t)'0'};
+  return femu_btree_upsert(store, CFG_S(kAuthConfigKey), femu_slice_from_bytes(flags, sizeof(flags)), NULL) == FEMU_STORE_OK;
+}
+
+bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store) {
+  return cfg_save_project_flags(store, auth_load_project_config(svc));
+}
+
 auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc) {
   auth_mfa_config_t config;
   memset(&config, 0, sizeof(config));
@@ -3468,11 +3478,9 @@ static bool cfg_emulator_config(femu_services_t *svc,
     const femu_json_val_t *privacy = auth_json_path2(&body, "emailPrivacyConfig", "enableImprovedEmailPrivacy");
     if (dup != NULL && dup->kind == FEMU_JSON_BOOL) config.allow_duplicate_emails = dup->u.bool_val;
     if (privacy != NULL && privacy->kind == FEMU_JSON_BOOL) config.improved_email_privacy = privacy->u.bool_val;
-    uint8_t stored[2] = {config.allow_duplicate_emails ? (uint8_t)'1' : (uint8_t)'0',
-                         config.improved_email_privacy ? (uint8_t)'1' : (uint8_t)'0'};
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
-    if (femu_btree_upsert(&staged, CFG_S(kAuthConfigKey), femu_slice_from_bytes(stored, 2U), NULL) != FEMU_STORE_OK) {
+    if (!cfg_save_project_flags(&staged, config)) {
       femu_btree_destroy(&staged);
       return auth_reply_oom(arena, AUTH_OUT);
     }
@@ -3678,9 +3686,7 @@ bool femu_auth_config_route(femu_services_t *svc,
   if (rp->custom_method.len == 0U && rp->segment_count == 5U && cfg_is(rp->segments[0], "emulator") &&
       cfg_is(rp->segments[1], "v1") && cfg_is(rp->segments[2], "projects") && rp->segments[3].len > 0U &&
       cfg_is(rp->segments[4], "config")) {
-    /* Another project's switches are never this one's: the strict profile answers INVALID_PROJECT_ID as the
-     * reference does; the emulator profile's separate per-project store is not modelled, so it refuses the same way
-     * rather than read or change this project's. */
+    /* Auth dispatch supplies the selected registered project's store and ID. */
     if (default_project_id.len == 0U || !femu_slice_eq(rp->segments[3], default_project_id)) {
       return auth_reply_identity_error(arena, 400U, "Bad Request", "INVALID_PROJECT_ID", AUTH_OUT);
     }

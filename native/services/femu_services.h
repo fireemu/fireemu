@@ -466,6 +466,9 @@ typedef struct {
   uint64_t oidc_daemon_generation;
 } femu_services_t;
 
+/* Seeds an unpublished named Auth store with the current default project's sign-in switches. */
+bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store);
+
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either
  * profile. `false`: an invalid id, or the table is full. */
 bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);

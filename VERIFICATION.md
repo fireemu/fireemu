@@ -298,3 +298,6 @@ The `MfaImportLimit` TLA+ model checks a staged three-row batch, atomic refusal 
 The `proof_auth_batchget_empty_number` CBMC harness calls the production page-size parser with an empty slice and verifies rejection and preservation of the output value. It does not model query decoding or the surrounding HTTP handler.
 
 The `proof_auth_import_factor_ids` CBMC harness calls the production duplicate-ID comparison with zero through five one-byte symbolic IDs, covering every equality pattern. JSON parsing, ID generation, row validation and allocation are outside this bounded harness.
+
+
+The control API seeds a named session's Auth sign-in configuration before publishing its registry row. Later configuration GET and PATCH requests use the selected registry row's store. The AuthSessionConfig model checks that updates to the default project cannot alter the named project's copied flags. The negative control subscribes the named configuration to later default changes. The public Auth project configuration comparison exercises creation, both settings switches, and independent readback in each profile. Registry staging and JSON parsing remain trusted C code.
