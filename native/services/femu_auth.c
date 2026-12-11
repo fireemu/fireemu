@@ -8246,6 +8246,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool has_max = femu_svc_get_qparam(qp, "maxResults", &max_sl);
     uint64_t raw_max = 1000ULL;
     bool strict_download = svc->profile.kind == FEMU_PROFILE_STRICT;
+    femu_json_val_t page_body;
+    bool has_page_body = false;
+    if (strict_download && req->body.len > 0U) {
+      femu_json_err_t err = femu_json_parse(req->body, arena, &page_body);
+      if (err == FEMU_JSON_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);
+      has_page_body = err == FEMU_JSON_OK && page_body.kind == FEMU_JSON_OBJECT;
+    }
+    if (!has_max && has_page_body) {
+      const femu_json_val_t *value = femu_json_object_get(&page_body, femu_slice_from_cstr("maxResults"));
+      if (value != NULL) {
+        has_max = true;
+        if (value->kind == FEMU_JSON_STRING) max_sl = value->u.str_val;
+        else if (femu_json_write(value, arena, &max_sl) != FEMU_JSON_OK) return auth_reply_oom(arena, AUTH_OUT);
+      }
+    }
     if (has_max && !femu_svc_parse_u64_strict(max_sl, &raw_max)) {
       return auth_reply_invalid(arena, strict_download ? "INVALID_ARGUMENT : maxResults must be a number" : "INVALID_PAGE_SELECTION",
                                 out_status, out_reason, out_content_type, out_body);
@@ -8257,7 +8272,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "INVALID_PAGE_SELECTION", out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t cursor = femu_slice_from_cstr("");
-    bool has_cursor = femu_svc_get_qparam(qp, "nextPageToken", &cursor) && cursor.len > 0U;
+    bool has_cursor_query = femu_svc_get_qparam(qp, "nextPageToken", &cursor);
+    if (!has_cursor_query && has_page_body) {
+      const femu_json_val_t *value = femu_json_object_get(&page_body, femu_slice_from_cstr("nextPageToken"));
+      if (value != NULL && value->kind == FEMU_JSON_STRING) cursor = value->u.str_val;
+    }
+    bool has_cursor = cursor.len > 0U;
 
     auth_scan_ctx_t sc;
     memset(&sc, 0, sizeof(sc));

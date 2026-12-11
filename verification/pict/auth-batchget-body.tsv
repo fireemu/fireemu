@@ -1,0 +1,17 @@
+Profile	Max	Token
+strict	body_number	body
+strict	body_bad	absent
+strict	query_wins	query_wins
+emulator	body_number	body
+emulator	body_bad	body
+emulator	body_string	absent
+emulator	query_wins	absent
+emulator	body_number	query_wins
+strict	body_number	absent
+emulator	body_bad	query_wins
+emulator	absent	absent
+strict	absent	query_wins
+strict	body_string	query_wins
+emulator	body_string	body
+strict	absent	body
+strict	query_wins	body
