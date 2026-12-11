@@ -12366,16 +12366,20 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
-  bool auth_ok = http_request_is_firestore(req)
+  bool firestore = http_request_is_firestore(req);
+  bool auth_ok = firestore
                      ? fs_extract_bearer(svc, auth_hdr, http_request_audience(svc, req, arena), now, arena, &auth,
                                          &admin_bypass, &auth_err)
                      : auth_extract_bearer_checked(svc, auth_hdr, http_request_audience(svc, req, arena), now, 0, arena,
                                                    &auth, &admin_bypass);
   if (!auth_ok) {
-    if (http_request_is_firestore(req) && auth_err == FEMU_SVC_ERR_UNAUTHENTICATED &&
-        svc->fs_err_detail == kFsInvalidCredentials) {
-      const char *rpc = fs_rest_transcoded_method(req);
-      if (rpc != NULL) return reply_fs_credentials_missing(rpc, arena, out_status, out_reason, out_content_type, out_body);
+    const char *rpc = firestore ? fs_rest_transcoded_method(req) : NULL;
+    if (rpc != NULL && auth_err == FEMU_SVC_ERR_UNAUTHENTICATED && svc->fs_err_detail == kFsInvalidCredentials) {
+      return reply_fs_credentials_missing(rpc, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (rpc != NULL && auth_err == FEMU_SVC_ERR_PERMISSION_DENIED && strcmp(rpc, "RunQuery") == 0) {
+      /* A rejected caller still receives the RunQuery response array (R18). */
+      return reply_svc_err_stream(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
     }
     return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
   }
