@@ -1,8 +1,7 @@
 #!/bin/sh
 # Cコードのミューテーションテスト（tmtc）を、速く回せる準備をしてから実行する。引数はそのままtmtc analyzeに渡す。
 # 1. test/suites/*.suiteが全スイートを1回ずつ含むことを確かめる（tmtcはこの単位で到達したものだけを流す）。
-# 2. 素のclangのオブジェクトを作っておく。tmtcがソースを書き換えて検証する変異は、このツリーのクローンで
-#    scripts/tmt-build.shを呼ぶので、書き換えたファイルだけがコンパイルし直される。
+# 2. Prebuild objects with the same compiler that tmtc uses for source replay. The replay copies reuse unchanged objects.
 # 3. 使うtmtcが--sanitizer-build-cmdを持っていれば、生き残った変異をASan+UBSanのビルドでもう一度流す。
 #    配列の1つ先を読むだけの変異は通常のビルドでは観測できず、ASanでだけ検出できる。
 #    femu_config.cの全行で比べたとき（2026-12-09、522変異）、通常の判定は旧版と全件一致し、
@@ -10,6 +9,7 @@
 #    ASanの再判定を止めるときはFEMU_MUT_NO_SANITIZER=1。
 # 使い方: sh scripts/run-mutation.sh [tmtc analyzeの引数...]
 #         別のtmtcを使うときはTMTC_EXE=/path/to/tmtc。
+#         Set TMT_REAL_CC to select a compiler for prebuild, instrumentation, and source replay.
 set -eu
 cd "$(dirname "$0")/.."
 # --help・-hは実行を始めずに、このスクリプトの説明とtmtc analyzeの引数の説明だけを出す。
@@ -91,16 +91,25 @@ if [ "$max_load" -gt 0 ]; then
 fi
 
 tmtc=${TMTC_EXE:-tmtc}
-# tmt-ccが包む本来のコンパイラ。既定のccはLinuxではgccで、gccの警告（-Werror=array-bounds）で基準ビルドが止まる
-# （2026-12-10、Ubuntu）。ほかのビルドと同じclangに揃える。
-if [ -z "${TMT_REAL_CC:-}" ] && [ -x /usr/bin/clang ]; then export TMT_REAL_CC=/usr/bin/clang; fi
+# Match the prebuild compiler to tmtc, including toolchains installed outside /usr/bin.
+if [ -z "${TMT_REAL_CC:-}" ]; then
+  if [ -x /usr/bin/clang ]; then
+    TMT_REAL_CC=/usr/bin/clang
+  else
+    TMT_REAL_CC=$(command -v clang) || {
+      echo "run-mutation: clang not found; set TMT_REAL_CC to the compiler path" >&2
+      exit 1
+    }
+  fi
+fi
+export TMT_REAL_CC
 # FEMU_MUT_MEMORY_MAX（例: 24G）があれば、枠を取った後のビルドとtmtcを、その上限・swapなしのsystemdのscopeで走らせる
 # （Linux）。枠待ちの間はscopeを作らないので、待っている実行の上限が予算に数えられない（scripts/run-mutation-remote.sh）。
 capped=""
 if [ -n "${FEMU_MUT_MEMORY_MAX:-}" ] && command -v systemd-run >/dev/null 2>&1; then
   capped="systemd-run --user --scope -q -p MemoryMax=$FEMU_MUT_MEMORY_MAX -p MemorySwapMax=0"
 fi
-$capped make -j"${TMT_BUILD_JOBS:-8}" CC=/usr/bin/clang build/test_main build/femu_cli >/dev/null
+$capped make -j"${TMT_BUILD_JOBS:-8}" CC="$TMT_REAL_CC" build/test_main build/femu_cli >/dev/null
 sh scripts/check-test-suites.sh
 if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep -q -- '--sanitizer-build-cmd'; then
   # ASanのオブジェクトもクローン元に作っておき、変異したファイルだけをコンパイルし直させる。
