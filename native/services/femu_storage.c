@@ -8555,10 +8555,10 @@ static bool se_route(se_ctx_t *c) {
       if (!se_principal(c, true)) return true;
       return se_gcs_buckets(c);
     }
-    /* A PATCH on the long bucket spelling works in both profiles; strict also serves the short spelling. */
-    bool bucket_patch = n == 2U && patch && (base == 2U || c->strict);
-    bool strict_bucket = c->strict && ((n == 2U && (get || (del && base == 2U))) || (n == 1U && base == 2U && post));
-    if (bucket_patch || strict_bucket) {
+    /* Both profiles serve canonical bucket reads and patches. Strict also accepts the short resource spelling. */
+    bool bucket_resource = n == 2U && (get || patch) && (base == 2U || c->strict);
+    bool strict_bucket_write = c->strict && base == 2U && ((n == 2U && del) || (n == 1U && post));
+    if (bucket_resource || strict_bucket_write) {
       se_shape(c, FEMU_ST_WIRE_GCS, false, get);
       if (!se_principal(c, true)) return true;
       return n == 1U ? se_gcs_bucket_create(c) : se_gcs_bucket(c, p.seg[base + 1U], false);

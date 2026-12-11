@@ -24221,12 +24221,14 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(sp_body_has(&w, "\"kind\":\"storage#buckets\"") && sp_body_has(&w, "\"name\":\"demo-p1.appspot.com\"") &&
         sp_body_has(&w, "\"name\":\"b1\"") && sp_body_has(&w, "\"name\":\"b2\""));
 
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "\"kind\":\"storage#bucket\"") && sp_body_has(&w, "\"name\":\"b1\""));
+
   /* Surface this profile does not serve. */
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/closed%2Fg.txt/acl", "", NULL, "application/json",
                 "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 501U);
   CHECK(sp_text(&w, "POST", "/storage/v1/b", "project=p", NULL, "application/json", "{\"name\":\"nb\"}") == 501U);
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/x/compose", "", NULL, "application/json", "{}") == 501U);
-  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1", "", NULL, NULL, NULL) == 404U);
 
   /* Multipart and resumable uploads. */
   static const char kMpBody[] =
