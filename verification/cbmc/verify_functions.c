@@ -454,6 +454,39 @@ void proof_functions_task_option_conversions(void) {
 #endif
 
 #ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_rate_refill(void) {
+  unsigned int elapsed = nondet_u32();
+  __CPROVER_assume(elapsed <= 10U);
+  femu_fn_task_rate_t bucket = {.period_nanos = 3U, .budget_nanos = 1U};
+  femu_fn_task_rate_refill(&bucket, 2.0, true, elapsed);
+  unsigned expected = elapsed > 5U ? 6U : 1U + elapsed;
+  assert(bucket.budget_nanos == expected && bucket.last_nanos == elapsed);
+  assert(femu_fn_task_rate_ready(&bucket, true) == (expected >= 3U));
+  femu_fn_task_rate_take(&bucket, true);
+  assert(bucket.budget_nanos == (expected >= 3U ? expected - 3U : expected));
+}
+
+static bool proof_task_select_queue(const femu_fn_event_record_t *event, void *context) {
+  return event->task_queue_index == *(const uint32_t *)context;
+}
+
+void proof_functions_task_lease_selected(void) {
+  femu_fn_event_record_t events[2] = {
+      {.state = FEMU_FN_EV_PENDING, .retry = {.max_attempts = 1U}, .task_queue_index = 0U},
+      {.state = FEMU_FN_EV_PENDING, .retry = {.max_attempts = 1U}, .task_queue_index = 1U},
+  };
+  uint32_t selected = nondet_u32();
+  __CPROVER_assume(selected < 2U);
+  femu_fn_outbox_t outbox = {.active_count = 2U, .active = events, .pending_count = 2U};
+  femu_fn_event_record_t *leased = femu_fn_outbox_lease_selected(&outbox, 0U, femu_i128_zero(), 0U,
+      proof_task_select_queue, &selected);
+  assert(leased == &events[selected]);
+  assert(events[selected].state == FEMU_FN_EV_RUNNING && events[selected].attempt == 1U);
+  assert(events[1U - selected].state == FEMU_FN_EV_PENDING && events[1U - selected].attempt == 0U);
+  assert(outbox.running_count == 1U && outbox.pending_count == 1U);
+  assert(femu_fn_outbox_lease_selected(&outbox, 0U, femu_i128_zero(), 0U,
+      proof_task_select_queue, &selected) == NULL);
+}
 void proof_functions_task_lease_due(void) {
   int32_t now = (int32_t)nondet_u32();
   int32_t due = (int32_t)nondet_u32();

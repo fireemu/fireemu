@@ -1,0 +1,13 @@
+App	Route	Method
+Unknown	Item	PATCH
+Unknown	Item	GET
+Unknown	Collection	DELETE
+Unknown	Collection	PUT
+Unknown	Item	DELETE
+Unknown	Collection	GET
+Known	Collection	GET
+Known	Item	DELETE
+Unknown	Collection	POST
+Known	Item	POST
+Known	Item	PUT
+Known	Collection	PATCH

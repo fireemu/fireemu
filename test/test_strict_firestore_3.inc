@@ -15,6 +15,7 @@
   X(test_strict_firestore_3_explain_aggregation) \
   X(test_strict_firestore_3_zero_count_pict) \
   X(test_strict_firestore_3_count_clock_pict) \
+  X(test_strict_firestore_3_runquery_clock_pict) \
   X(test_strict_firestore_3_namespace_clock_pict) \
   X(test_strict_firestore_3_named_snapshot_clock) \
   X(test_strict_firestore_3_name_cursor_pict) \
@@ -805,11 +806,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_count_clock_pict(void) {
     if (same_commit) c.now = femu_i128_from_sec_nanos(seconds, 0U);
     sf3_put(&c, "items/seed", "{\"n\":{\"integerValue\":\"1\"}}");
     c.now = femu_i128_from_sec_nanos(seconds, 0U);
-    bool prior_query = strcmp(prior, "RunQuery") == 0;
+    bool prior_query = strcmp(prior, "AnalyzeQuery") == 0;
     CHECK(prior_query || strcmp(prior, "None") == 0);
     femu_slice_t rb;
     if (prior_query) {
-      CHECK(sf3_run_query(&c, "{\"from\":[{\"collectionId\":\"items\"}]}", &rb) == 200U);
+      CHECK(sf3_post(&c, "runQuery", "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+                                     "\"explainOptions\":{\"analyze\":true}}", &rb) == 200U);
     }
     char options[128] = "";
     if (explicit_time) {
@@ -851,6 +853,68 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_count_clock_pict(void) {
   }
   CHECK(ferror(table) == 0 && fclose(table) == 0);
   CHECK(cases == 26U);
+}
+
+/* An ordinary REST query samples a clock without reserving it against the database's next commit. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_runquery_clock_pict(void) {
+  static const char *const roots[] = {SF3_DBS "/(default)/documents", SF3_DBS "/other-db/documents"};
+  static const char query[] = "\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]}";
+  const int64_t seconds = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1;
+  char instant[FEMU_RFC3339_MAX_BYTES], next[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, 0U), true, instant, NULL) == FEMU_CLOCK_OK);
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(seconds, 1000U), true, next, NULL) == FEMU_CLOCK_OK);
+  FILE *table = fopen("verification/pict/firestore-runquery-clock.tsv", "r");
+  CHECK(table != NULL);
+  char row[96];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[16], result[16], write_db[16], relation[16];
+    CHECK(sscanf(row, "%15s %15s %15s %15s", profile, result, write_db, relation) == 4);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool nonempty = strcmp(result, "Nonempty") == 0;
+    bool named = strcmp(write_db, "Named") == 0;
+    bool same = strcmp(relation, "Same") == 0;
+    CHECK(strict || strcmp(profile, "Emulator") == 0);
+    CHECK(nonempty || strcmp(result, "Empty") == 0);
+    CHECK(named || strcmp(write_db, "Default") == 0);
+    CHECK(same || strcmp(relation, "Other") == 0);
+    const char *write_root = roots[named];
+    const char *read_root = roots[same ? named : !named];
+
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_services_declare_database(&c.svc, femu_slice_from_cstr("other-db")));
+    char path[256], request[256], time[FEMU_RFC3339_MAX_BYTES];
+    femu_slice_t rb;
+    if (nonempty) {
+      snprintf(path, sizeof(path), "%s/items/seed", read_root);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    }
+    c.now = femu_i128_from_sec_nanos(seconds, 0U);
+    snprintf(path, sizeof(path), "%s:runQuery", read_root);
+    snprintf(request, sizeof(request), "{%s}", query);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", request, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"document\":") == nonempty);
+    CHECK(fsc_json_str(rb, "readTime", time, sizeof(time)) && strcmp(time, instant) == 0);
+
+    snprintf(path, sizeof(path), "%s/items/first", write_root);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", time, sizeof(time)) && strcmp(time, instant) == 0);
+    snprintf(path, sizeof(path), "%s/items/second", write_root);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", time, sizeof(time)) && strcmp(time, next) == 0);
+
+    snprintf(path, sizeof(path), "%s:runQuery", write_root);
+    snprintf(request, sizeof(request), "{%s,\"readTime\":\"%s\"}", query, instant);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", request, &rb) == 200U);
+    CHECK(fsc_json_str(rb, "readTime", time, sizeof(time)) && strcmp(time, instant) == 0);
+    CHECK(fsc_has(rb, "/items/first\"") && !fsc_has(rb, "/items/second\""));
+    CHECK(fsc_has(rb, "/items/seed\"") == (same && nonempty));
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
 }
 
 /* Frozen-clock write and replay isolation across Firestore resource namespaces. */

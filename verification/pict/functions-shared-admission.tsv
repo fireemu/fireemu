@@ -1,0 +1,6 @@
+Phase	Limit	Check
+Held	Shared	Status
+Held	Extra	TaskVisibility
+Released	Shared	Status
+Released	Extra	Status
+Released	Shared	TaskVisibility

@@ -2386,9 +2386,10 @@ static bool ac_handle_jwks(femu_appcheck_t *ac,
 
 static void ac_put_debug_token(femu_sbuf_t *b, const ac_dynamic_token_t *t, const char *secret) {
   char text[64];
-  char at[40];
+  char at[FEMU_RFC3339_MAX_BYTES];
   char prefix[9];
-  ac_format_instant(t->created_at, at);
+  /* The Rust record uses the canonical logical instant, or an empty string outside RFC 3339 range. */
+  (void)femu_format_rfc3339(t->created_at, false, at, NULL);
   ac_hex(t->digest, 4U, prefix);
   snprintf(text, sizeof(text), "{\"tokenId\":\"dbg-%llu\",\"displayName\":", (unsigned long long)t->seq);
   (void)femu_sbuf_puts(b, text);
@@ -2537,6 +2538,22 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
                           "<control token>",
                           NULL, out_status, out_reason, out_body);
   }
+  const bool deleting = ac_slice_is(req->method, "DELETE");
+  const bool creating = ac_slice_is(req->method, "POST");
+  /* Rust dispatches by method and route shape before looking up the app. */
+  if (route->has_token_id) {
+    if (!deleting) {
+      return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "only DELETE applies to one debug token", NULL,
+                            out_status, out_reason, out_body);
+    }
+  } else if (deleting) {
+    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "DELETE needs a debug-token identifier", NULL,
+                          out_status, out_reason, out_body);
+  } else if (!creating && !ac_slice_is(req->method, "GET")) {
+    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "debugTokens accepts GET, POST and DELETE", NULL,
+                          out_status, out_reason, out_body);
+  }
+
   femu_slice_t selector, app_id, token_id = femu_slice_from_cstr("");
   ac_app_t *app = NULL;
   bool decoded = ac_percent_decode(route->project, arena, &selector) && ac_percent_decode(route->app, arena, &app_id) &&
@@ -2545,16 +2562,12 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
     ac_project_t *project = ac_resolve_project(&ac->reg, selector);
     app = project != NULL ? ac_find_app(&ac->reg, project, app_id) : NULL;
     /* A POST validates its body before returning NOT_FOUND for an unregistered app. */
-    if (!route->has_token_id && ac_slice_is(req->method, "POST")) {
+    if (creating) {
       return ac_create_debug_token(&ac->reg, app, req, now, arena, out_status, out_reason, out_body);
     }
   }
   if (app == NULL) return ac_debug_token_app_missing(arena, out_status, out_reason, out_body);
   if (route->has_token_id) {
-    if (!ac_slice_is(req->method, "DELETE")) {
-      return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "only DELETE applies to one debug token", NULL,
-                            out_status, out_reason, out_body);
-    }
     for (size_t i = 0U; i < app->dynamic_count; i++) {
       char id[32];
       snprintf(id, sizeof(id), "dbg-%llu", (unsigned long long)app->dynamic[i].seq);
@@ -2572,14 +2585,6 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
       return true;
     }
     return ac_reply_error(arena, 404U, "NOT_FOUND", "no such debug token", NULL, out_status, out_reason, out_body);
-  }
-  if (ac_slice_is(req->method, "DELETE")) {
-    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "DELETE needs a debug-token identifier", NULL, out_status,
-                          out_reason, out_body);
-  }
-  if (!ac_slice_is(req->method, "GET")) {
-    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "debugTokens accepts GET, POST and DELETE", NULL,
-                          out_status, out_reason, out_body);
   }
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 256U);

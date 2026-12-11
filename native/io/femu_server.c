@@ -3970,6 +3970,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   memcpy(srv->project_id, proj, plen + 1U);
   srv->require_control_auth = cfg->require_control_auth;
   srv->functions_tasks_virtual = cfg->functions_tasks_virtual;
+  srv->functions_max_running = cfg->functions_max_running == 0U ? 8U : cfg->functions_max_running;
   srv->functions_date_configured = cfg->functions_date_configured;
   srv->functions_date_virtual = cfg->functions_date_virtual;
   srv->functions_task_deadline_seconds = cfg->functions_task_deadline_seconds;

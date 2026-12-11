@@ -8895,6 +8895,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
                                                   femu_slice_t proj,
                                                   femu_slice_t db,
                                                   const femu_json_val_t *jbody,
+                                                  bool reserve_latest_read,
                                                   femu_i128_t now,
                                                   femu_arena_t *arena,
                                                   femu_tx_entry_t **out_tx,
@@ -8935,6 +8936,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
     *out_read_ns = selector.read_time;
     return resolve_read_time_tree(svc, proj, db, *out_read_ns, now, out_tree);
   }
+  if (!reserve_latest_read) return FEMU_SVC_OK;
   return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
 }
 
@@ -10599,7 +10601,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
   femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
   femu_svc_err_t cerr =
-      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
   if (cerr != FEMU_SVC_OK) FS_LIST_FAIL(cerr);
 
   femu_slice_t *ids = NULL;
@@ -13034,16 +13036,18 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                     out_content_type, out_body)) {
         return true;
       }
+      fs_explain_t explain = fs_json_explain(&jbody);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
-      femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
+      femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      /* Like the Rust REST query, a plain latest query samples the current snapshot without advancing the write floor. */
+      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, explain != FS_EXPLAIN_NONE,
+                                                         now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      fs_explain_t explain = fs_json_explain(&jbody);
       femu_fs_plan_t plan;
       femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
       if (gerr != FEMU_SVC_OK) {
@@ -13213,7 +13217,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, proj, db, now);
       } else {
         femu_svc_err_t cerr = parse_json_read_consistency(
-            svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+            svc, admin_bypass, proj, db, &jbody, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
         if (cerr != FEMU_SVC_OK) {
           return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -13372,7 +13376,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }

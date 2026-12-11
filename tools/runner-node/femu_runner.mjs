@@ -795,6 +795,21 @@ function callableAppCheck(fn, ep) {
   };
 }
 
+// Ordinary events use effective per-instance concurrency. The HTTP instance limit is a separate policy.
+function functionEventConcurrency(options, generation) {
+  const concurrency = resolveVal(options.concurrency);
+  if (!observeAsyncTaskOption(concurrency) &&
+      Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 1000) return concurrency;
+  if (generation === 1) return 1;
+  const cpu = resolveVal(options.cpu);
+  const memory = resolveVal(options.availableMemoryMb) ?? 256;
+  const asyncCpu = observeAsyncTaskOption(cpu);
+  const asyncMemory = observeAsyncTaskOption(memory);
+  if (asyncCpu || asyncMemory) return undefined;
+  const hasCpu = cpu === undefined || cpu === null || (cpu === "gcf_gen1" ? memory >= 2048 : Number(cpu) >= 1);
+  return hasCpu ? 80 : 1;
+}
+
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
@@ -803,6 +818,7 @@ function describeFunction(name, entryPoint, fn) {
       name,
       entryPoint,
       generation: ft.generation === 1 ? 1 : 2,
+      eventConcurrency: functionEventConcurrency(ft, ft.generation === 1 ? 1 : 2),
       region: ft.region || "us-central1",
       ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
       retry: Boolean(ft.retry),
@@ -825,6 +841,7 @@ function describeFunction(name, entryPoint, fn) {
       entryPoint,
       generation,
       region,
+      eventConcurrency: functionEventConcurrency(ep, generation),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
       ...(secrets && secrets.length > 0 ? { secrets } : {}),
     };
@@ -942,6 +959,7 @@ function describeFunction(name, entryPoint, fn) {
       entryPoint,
       generation: 1,
       region,
+      eventConcurrency: functionEventConcurrency(tr, 1),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };
     if (tr.taskQueueTrigger) return describeTaskQueue(base, tr.taskQueueTrigger);
