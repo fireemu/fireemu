@@ -3483,7 +3483,7 @@ static void queue_http1_continue(femu_server_t *srv, femu_conn_t *c, const femu_
   (void)conn_queue_write(srv, c, kContinue, sizeof(kContinue) - 1U);
 }
 
-static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
+static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
@@ -3599,7 +3599,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
     } else {
       handle_firestore_http1(srv, c, &req);
     }
-    if (!c->active) return;
+    if (!c->active || c->gen != generation) return;
     if (c->paused_tx_lock) {
       /* Held whole: nothing of the request is consumed, so the next dispatch parses it again. */
       femu_server_sync_conn_events(srv, c);
@@ -3617,6 +3617,15 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
     }
     c->cors_reply = false; /* Answered: nothing sent before the next request is read (a 413) carries its CORS. */
   }
+}
+
+static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
+  if (c->paused_reentrant) return;
+  /* A request dispatched below borrows rbuf until the handler returns and its bytes are consumed. */
+  uint64_t generation = c->gen;
+  c->paused_reentrant = true;
+  drain_http1_requests(srv, c, generation);
+  if (c->active && c->gen == generation) c->paused_reentrant = false;
 }
 
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
@@ -4241,8 +4250,10 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     srv->scratch_arena = saved_arena;
     return;
   }
+  bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  int n = srv->stop_requested ? 0
+          : femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, resumed_webchannel ? 0 : timeout_ms);
   if (g_femu_sig_stop != 0) {
     srv->stop_requested = true;
   }

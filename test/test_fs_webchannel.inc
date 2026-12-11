@@ -31,7 +31,9 @@
   X(test_fs_webchannel_server_body_limits) \
   X(test_fs_webchannel_body_refusal_pict) \
   X(test_fs_webchannel_resume_pict) \
-  X(test_fs_webchannel_resume_public)
+  X(test_fs_webchannel_resume_public) \
+  X(test_fs_webchannel_resume_reentrant) \
+  X(test_fs_webchannel_reentrant_budget)
 
 /* --- Fixtures --- */
 
@@ -1965,9 +1967,9 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_pict(void) {
   CHECK(rows >= 9U);
 }
 
-/* A normal HTTP completion may end a different connection's back channel. That socket's two pending
- * requests remain in the HTTP input buffer until the next outer reactor turn. */
-static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_public(void) {
+/* Normal HTTP completion may end a different socket's back channel. Its two buffered requests wait for
+ * the next safe reactor boundary, including while Functions is driving only the reentrant pump. */
+static void fswc_resume_http(bool reentrant) {
   static const char requests[] =
       "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
       "GET /v1/projects/demo-wc/databases/(default)/documents/c/missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
@@ -2016,17 +2018,56 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_public(void) {
                    FSWC_PATH, sid, trigger == 0U ? "xmlhttp" : "terminate");
     }
     CHECK(n > 0 && (size_t)n < sizeof(req));
-    int trigger_fd = fswc_live_send(&srv, req);
-    for (unsigned spins = 0U; spins < 100U && back->paused_webchannel; spins++) CHECK(femu_server_step(&srv, 1));
+    int trigger_fd;
+    if (reentrant) {
+      /* After submitting the worker's request, drive only the synchronous-wait pump. */
+      trigger_fd = m7_connect_loopback(srv.bound_firestore_port);
+      size_t sent = 0U;
+      for (unsigned retry = 0U; retry < 100U && sent < (size_t)n; retry++) {
+        femu_server_pump_reentrant_once(&srv, 1);
+        ssize_t bytes = write(trigger_fd, req + sent, (size_t)n - sent);
+        if (bytes > 0) sent += (size_t)bytes;
+        else CHECK(bytes < 0 && (errno == ENOTCONN || errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+      }
+      CHECK(sent == (size_t)n);
+    } else {
+      trigger_fd = fswc_live_send(&srv, req);
+    }
+    for (unsigned spins = 0U; spins < 100U && back->paused_webchannel; spins++) {
+      if (reentrant) femu_server_pump_reentrant_once(&srv, 1);
+      else CHECK(femu_server_step(&srv, 1));
+    }
     CHECK(back->active && back->gen == generation && !back->paused_webchannel);
     CHECK(back->rlen == sizeof(requests) - 1U && memcmp(back->rbuf, requests, back->rlen) == 0);
     CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == 0);
-    CHECK(femu_server_step(&srv, 0));
+    if (reentrant) {
+      back->paused_reentrant = true;
+      CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+      femu_server_pump_reentrant_once(&srv, 0);
+      CHECK(back->wc_resume_pending && back->rlen == sizeof(requests) - 1U);
+      back->paused_reentrant = false;
+      femu_server_pump_reentrant_once(&srv, 0);
+    } else {
+      CHECK(femu_server_step(&srv, 0));
+    }
     CHECK(back->active && back->gen == generation && back->rlen == 0U);
     CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
 
     got = 0U;
-    fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 30, false);
+    if (reentrant) {
+      for (unsigned i = 0U; i < 30U; i++) {
+        ssize_t bytes = read(back_fd, resp + got, sizeof(resp) - 1U - got);
+        if (bytes > 0) {
+          got += (size_t)bytes;
+          resp[got] = '\0';
+        } else {
+          CHECK(bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
+        }
+        femu_server_pump_reentrant_once(&srv, 1);
+      }
+    } else {
+      fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 30, false);
+    }
     size_t pos = 0U;
     const uint16_t expected[] = {200U, 200U, 404U};
     for (size_t i = 0U; i < sizeof(expected) / sizeof(expected[0]); i++) {
@@ -2043,4 +2084,94 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_public(void) {
     close(trigger_fd);
     femu_server_destroy(&srv);
   }
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_public(void) {
+  fswc_resume_http(false);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_reentrant(void) {
+  fswc_resume_http(true);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_reentrant_budget(void) {
+  enum { held_count = 66 };
+  static const char readiness[] = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  femu_server_config_t cfg = {.project_id = "demo-wc", .max_conns = held_count + 4U};
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  char ids[held_count][33];
+  int clients[held_count];
+  femu_conn_t *held[held_count];
+  char req[1024], resp[4096];
+  uint64_t last_gen = 0U;
+  for (size_t i = 0U; i < held_count; i++) {
+    int n = snprintf(req, sizeof(req),
+                     "POST %s&RID=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 7\r\n\r\ncount=0", FSWC_PATH);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    size_t got = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n,
+                                   (uint8_t *)resp, sizeof(resp));
+    CHECK(got > 0U && fswc_live_status(resp) == 200U);
+    const char *header = strcasestr(resp, "X-HTTP-Session-Id: ");
+    CHECK(header != NULL && sscanf(header, "X-HTTP-Session-Id: %32s", ids[i]) == 1 && strlen(ids[i]) == 32U);
+    n = snprintf(req, sizeof(req),
+                 "GET %s&SID=%s&RID=rpc&AID=0&CI=1&TO=60000&TYPE=xmlhttp HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n%s",
+                 FSWC_PATH, ids[i], readiness);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    clients[i] = fswc_live_send(&srv, req);
+    held[i] = NULL;
+    for (unsigned spins = 0U; spins < 100U && held[i] == NULL; spins++) {
+      CHECK(femu_server_step(&srv, 1));
+      for (size_t j = 0U; j < srv.max_conns; j++) {
+        femu_conn_t *c = &srv.conns[j];
+        if (c->active && c->gen > last_gen && c->paused_webchannel && c->rlen == sizeof(readiness) - 1U) {
+          held[i] = c;
+          last_gen = c->gen;
+          break;
+        }
+      }
+    }
+    CHECK(held[i] != NULL);
+  }
+
+  int trigger_fd = fswc_live_send(&srv, readiness);
+  size_t got = 0U;
+  fswc_live_read(&srv, trigger_fd, resp, sizeof(resp), &got, 100, true);
+  CHECK(got > 0U && fswc_live_status(resp) == 200U);
+  femu_conn_t *trigger = NULL;
+  for (size_t i = 0U; i < srv.max_conns; i++) {
+    femu_conn_t *c = &srv.conns[i];
+    if (c->active && c->gen > last_gen && c->proto == FEMU_CONN_PROTO_HTTP1) trigger = c;
+  }
+  CHECK(trigger != NULL);
+  for (size_t i = 0U; i < held_count; i++) {
+    int n = snprintf(req, sizeof(req),
+                     "GET %s&SID=%s&RID=rpc&AID=0&CI=1&TYPE=terminate HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                     FSWC_PATH, ids[i]);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    femu_http1_req_t request;
+    CHECK(femu_http1_parse_request(femu_slice_from_cstr(req), 4096U, false, &request) == FEMU_WIRE_OK);
+    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request));
+    CHECK(held[i]->active && held[i]->wc_resume_pending);
+  }
+
+  held[0]->paused_reentrant = true;
+  femu_server_pump_reentrant_once(&srv, 0);
+  size_t pending = 0U;
+  for (size_t i = 0U; i < held_count; i++) {
+    CHECK(held[i]->active);
+    pending += held[i]->wc_resume_pending ? 1U : 0U;
+  }
+  CHECK(pending == 2U && held[0]->wc_resume_pending);
+  CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == 0);
+  femu_server_pump_reentrant_once(&srv, 0);
+  for (size_t i = 1U; i < held_count; i++) CHECK(!held[i]->wc_resume_pending && held[i]->rlen == 0U);
+  CHECK(held[0]->wc_resume_pending && held[0]->rlen == sizeof(readiness) - 1U);
+  CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
+  held[0]->paused_reentrant = false;
+  femu_server_pump_reentrant_once(&srv, 0);
+  CHECK(!held[0]->wc_resume_pending && held[0]->rlen == 0U);
+  for (size_t i = 0U; i < held_count; i++) close(clients[i]);
+  close(trigger_fd);
+  femu_server_destroy(&srv);
 }

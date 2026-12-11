@@ -18,6 +18,7 @@
 typedef struct {
   size_t slot;
   uint64_t gen;
+  uint64_t serial;
 } wc_resume_ref_t;
 
 /* Pending resumes belong to live connection slots. The count avoids scanning or waking on an idle reactor. */
@@ -101,8 +102,14 @@ static void on_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origi
   if (c == NULL || !c->active || c->gen != conn_gen || !c->paused_webchannel) return;
   c->paused_webchannel = false;
   if (keep_alive && !c->close_after_write && c->rlen != 0U) {
-    c->wc_resume_pending = true;
-    st->pending_resumes++;
+    if (c->wc_resume_serial == UINT64_MAX) {
+      /* Preserve reservation uniqueness until the connection closes. */
+      keep_alive = false;
+    } else {
+      c->wc_resume_serial++;
+      c->wc_resume_pending = true;
+      st->pending_resumes++;
+    }
   }
   send_reply(st->srv, c, origin, keep_alive, reply);
 }
@@ -117,6 +124,10 @@ static void clear_pending_resume(wc_server_state_t *st, femu_conn_t *c) {
   st->pending_resumes--;
 }
 
+static bool resume_ready(const femu_conn_t *c) {
+  return c->active && c->wc_resume_pending && !c->paused_reentrant;
+}
+
 bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
   wc_server_state_t *st = state_of(srv);
   if (st == NULL || st->pending_resumes == 0U) return false;
@@ -129,12 +140,12 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
     size_t at = st->resume_cursor;
     st->resume_cursor = femu_wc_resume_next_slot(at, srv->max_conns);
     const femu_conn_t *c = &srv->conns[at];
-    if (c->active && c->wc_resume_pending) ready[count++] = (wc_resume_ref_t){at, c->gen};
+    if (resume_ready(c)) ready[count++] = (wc_resume_ref_t){at, c->gen, c->wc_resume_serial};
   }
   for (size_t i = 0U; i < count && !srv->stop_requested; i++) {
     wc_resume_ref_t ref = ready[i];
     femu_conn_t *c = &srv->conns[ref.slot];
-    if (c->active && c->gen == ref.gen && c->wc_resume_pending) {
+    if (resume_ready(c) && c->gen == ref.gen && c->wc_resume_serial == ref.serial) {
       clear_pending_resume(st, c);
       femu_server_resume_conn(srv, c);
     }
@@ -272,11 +283,11 @@ bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const 
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
   const wc_server_state_t *st = state_of(srv);
   if (st == NULL || timeout_ms == 0) return timeout_ms;
-  if (st->pending_resumes != 0U) return 0;
-  if (st->pending_discards == 0U) return timeout_ms;
-  uint64_t now_ms = monotonic_ms();
+  if (st->pending_resumes == 0U && st->pending_discards == 0U) return timeout_ms;
+  uint64_t now_ms = st->pending_discards == 0U ? 0U : monotonic_ms();
   for (size_t i = 0U; i < srv->max_conns; i++) {
     const femu_conn_t *c = &srv->conns[i];
+    if (resume_ready(c)) return 0;
     if (!c->active || c->wc_discard_remaining == 0U) continue;
     if (c->wc_discard_deadline_ms <= now_ms) return 0;
     uint64_t remaining = c->wc_discard_deadline_ms - now_ms;
