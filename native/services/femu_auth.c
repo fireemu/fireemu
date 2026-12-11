@@ -4943,10 +4943,12 @@ static bool auth_artifact_read_factor(const femu_json_val_t *factor, const auth_
   femu_slice_t name, phone, clear_phone, time;
   if (!auth_artifact_fields_known(factor, keys, sizeof(keys) / sizeof(keys[0])) ||
       !auth_artifact_optional_text(factor, "mfaEnrollmentId", id) ||
-      !auth_artifact_optional_text(factor, "displayName", &name) || auth_has_control_character(name) ||
+      !auth_artifact_optional_text(factor, "displayName", &name) ||
       !auth_artifact_optional_text(factor, "phoneInfo", &phone) ||
       !auth_artifact_optional_text(factor, "unobfuscatedPhoneInfo", &clear_phone) ||
       !auth_artifact_optional_text(factor, "enrolledAt", &time)) return false;
+  if (auth_has_control_character(*id) || auth_has_control_character(name) ||
+      auth_has_control_character(phone) || auth_has_control_character(clear_phone)) return false;
   if (id->len == 0U) {
     char suffix[32];
     int n = snprintf(suffix, sizeof(suffix), "-factor-%zu", index);

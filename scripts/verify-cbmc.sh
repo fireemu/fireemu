@@ -344,6 +344,10 @@ harness verification/cbmc/verify_auth_import_totp.c proof_auth_import_totp_secre
 harness verification/cbmc/verify_cli_auth_artifact_totp.c proof_cli_auth_artifact_totp 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 8"
 
+# The MFA artifact input guard uses the shared UTF-8 control character classifier.
+harness verification/cbmc/verify_cli_auth_artifact_totp.c proof_cli_auth_artifact_control_characters 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --object-bits 12 --unwind 6"
+
 harness verification/cbmc/verify_auth_mfa_seed.c proof_auth_mfa_seed_empty 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 6 --unwindset strlen.0:128"
 
