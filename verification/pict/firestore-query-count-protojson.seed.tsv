@@ -23,3 +23,7 @@ emulator	both	number	underflow
 emulator	both	number	negative
 emulator	limit_invalid_offset_negative	number	overflow
 emulator	limit_negative_offset_invalid	number	overflow
+strict	limit	number	max
+strict	offset	number	max
+emulator	limit	number	max
+emulator	offset	number	max

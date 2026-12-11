@@ -1957,6 +1957,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_count_protojson(voi
   CHECK(strstr((const char *)body.ptr, "/qn/d0\"") == NULL && strstr((const char *)body.ptr, "/qn/d2\"") == NULL);
   CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":null,\"limit\":null"), &body) == 200U);
   CHECK(strstr((const char *)body.ptr, "/qn/d0\"") != NULL && strstr((const char *)body.ptr, "/qn/d2\"") != NULL);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"limit\":2147483647"), &body) == 200U);
+  CHECK(strstr((const char *)body.ptr, "/qn/d0\"") != NULL && strstr((const char *)body.ptr, "/qn/d2\"") != NULL);
+  CHECK(sf3_post(&c, "runQuery", SF3_COUNT(",\"offset\":2147483647"), &body) == 200U);
+  CHECK(strstr((const char *)body.ptr, "/qn/d0\"") == NULL && strstr((const char *)body.ptr, "/qn/d2\"") == NULL);
   sf_close(&c);
   sf_open(&c, FEMU_PROFILE_EMULATOR);
   sf3_seed_numbers(&c);
