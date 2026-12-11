@@ -1,0 +1,852 @@
+/* Auth strict 8: the strict profile verifies a signed OIDC ID token in `accounts:signInWithIdp` with the issuer keys
+   given at startup (`auth.idpSigners`, AUTH-FEDERATION owner decision O4), and never accepts the unsigned fixture IdP.
+
+   Reference: adapter-http tests/auth_strict_idp_signers.rs (the tables below are its own), oidc.rs
+   `LocalOidcTrust::check`/`verify`/`verified_claims`, identity_toolkit.rs `strict_idp_trust` 15397-15459, `jws_kid`,
+   `used_credential_key`; idp_signers.rs `IdpSignerTrust`; config.rs `parse_idp_assertions` 5333-5372. Production's
+   refusals are AUTH-FEDERATION record-oidc (run 39209e).
+
+   test/test_main.c includes this file after test_strict_auth_7.inc, whose helpers (and theirs) it shares; each suite
+   is listed in FEMU_TEST_SUITES_STRICT_AUTH_8 and in test/suites/69-strict-auth-8.suite. */
+
+#define FEMU_TEST_SUITES_STRICT_AUTH_8(X)         \
+  X(test_strict_auth_8_signed_sign_in)            \
+  X(test_strict_auth_8_token_refusals)            \
+  X(test_strict_auth_8_time_bounds)               \
+  X(test_strict_auth_8_key_selection)             \
+  X(test_strict_auth_8_provider_refusals)         \
+  X(test_strict_auth_8_accepts)                   \
+  X(test_strict_auth_8_nonce)                     \
+  X(test_strict_auth_8_nonce_release)             \
+  X(test_strict_auth_8_tenant_scope)              \
+  X(test_strict_auth_8_hostile_input)             \
+  X(test_strict_auth_8_fixture_profiles)          \
+  X(test_strict_auth_8_config)                    \
+  X(test_strict_auth_8_used_set)
+
+#define A8_ISSUER "https://issuer.example.test/oidc/run"
+#define A8_PROVIDER "oidc.strict"
+#define A8_CLIENT "strict-client"
+#define A8_NOW 1700004000LL
+
+static const char kA8Signature[] = "INVALID_IDP_RESPONSE : Unable to verify the ID Token signature.";
+static const char kA8Unparsable[] = "INVALID_IDP_RESPONSE : Unable to parse the ID Token.";
+static const char kA8NotFound[] = "OPERATION_NOT_ALLOWED : The identity provider configuration is not found.";
+static const char kA8Disabled[] = "OPERATION_NOT_ALLOWED : The identity provider configuration is disabled.";
+static const char kA8Unreachable[] = "INVALID_IDP_RESPONSE : Error connecting to the given credential's issuer.";
+static const char kA8NonceMissing[] = "MISSING_OR_INVALID_NONCE : Nonce is missing in the request.";
+static const char kA8Duplicate[] =
+    "MISSING_OR_INVALID_NONCE : Duplicate credential received. Please try again with a new credential.";
+static const char kA8Unobserved[] = "INVALID_IDP_RESPONSE";
+
+/* A strict environment (tenants allowed) whose `auth.idpSigners` lists A8_ISSUER with kSa2TestSigner under `k1`,
+   and project p1's enabled provider oidc.strict for that issuer and A8_CLIENT. */
+typedef struct {
+  sac_env_t e;
+  femu_profile_idp_issuer_t issuers[2];
+  femu_profile_idp_key_t keys[3];
+} a8_env_t;
+
+static void a8_key(femu_profile_idp_key_t *k, const char *issuer, const char *kid, const femu_rsa2048_key_t *key) {
+  k->issuer = femu_slice_from_cstr(issuer);
+  k->kid = femu_slice_from_cstr(kid);
+  femu_rsa2048_public_modulus(key, k->n_be);
+}
+
+static void a8_set_signers(a8_env_t *x, size_t issuers, size_t keys) {
+  x->e.svc.profile.auth_idp_issuers = x->issuers;
+  x->e.svc.profile.auth_idp_issuer_count = issuers;
+  x->e.svc.profile.auth_idp_keys = x->keys;
+  x->e.svc.profile.auth_idp_key_count = keys;
+}
+
+static uint16_t a8_provider(a8_env_t *x, const char *tenant, const char *id, const char *issuer, bool enabled) {
+  const char *path = sa5_fmt(&x->e, "/identitytoolkit.googleapis.com/v2/projects/p1%s%s/oauthIdpConfigs",
+                             tenant != NULL ? "/tenants/" : "", tenant != NULL ? tenant : "");
+  return sac_owner(&x->e, "POST", path, sa5_fmt(&x->e, "oauthIdpConfigId=%s", id),
+                   sa5_fmt(&x->e, "{\"clientId\":\"" A8_CLIENT "\",\"issuer\":\"%s\",\"enabled\":%s,"
+                                  "\"responseType\":{\"idToken\":true}}",
+                           issuer, enabled ? "true" : "false"));
+}
+
+static uint16_t a8_patch_enabled(a8_env_t *x, bool enabled) {
+  return sac_owner(&x->e, "PATCH", "/identitytoolkit.googleapis.com/v2/projects/p1/oauthIdpConfigs/" A8_PROVIDER,
+                   "updateMask=enabled", enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
+}
+
+static void a8_open(a8_env_t *x, sac_profile_t profile) {
+  memset(x, 0, sizeof(*x));
+  sat_open(&x->e, profile);
+  x->issuers[0].issuer = femu_slice_from_cstr(A8_ISSUER);
+  a8_key(&x->keys[0], A8_ISSUER, "k1", &kSa2TestSigner);
+  a8_set_signers(x, 1U, 1U);
+  x->e.svc.profile.auth_idp_assertions_signed = true;
+  if (profile != SAC_EMULATOR) CHECK(a8_provider(x, NULL, A8_PROVIDER, A8_ISSUER, true) == 200U);
+}
+
+static const char *a8_b64(a8_env_t *x, femu_slice_t raw) {
+  femu_slice_t out;
+  CHECK(femu_base64url_encode(raw, &x->e.arena, &out) == FEMU_CRYPTO_OK);
+  return sa5_fmt(&x->e, "%.*s", (int)out.len, (const char *)out.ptr);
+}
+
+/* `header.claims.signature`, signed with `key` (`NULL`: an empty signature). */
+static const char *a8_jws(a8_env_t *x, const femu_rsa2048_key_t *key, const char *header, const char *claims) {
+  const char *input = sa5_fmt(&x->e, "%s.%s", a8_b64(x, femu_slice_from_cstr(header)), a8_b64(x, femu_slice_from_cstr(claims)));
+  if (key == NULL) return sa5_fmt(&x->e, "%s.", input);
+  uint8_t sig[FEMU_RSA2048_BYTES];
+  CHECK(femu_rsa2048_sign_pkcs1_sha256(key, femu_slice_from_cstr(input), sig));
+  return sa5_fmt(&x->e, "%s.%s", input, a8_b64(x, femu_slice_from_bytes(sig, sizeof(sig))));
+}
+
+static const char kA8Header[] = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"k1\"}";
+
+/* The default claims (`claims()`): sub, iss, aud, iat now, exp a minute later, then `extra` members. */
+static const char *a8_claims(a8_env_t *x, const char *extra) {
+  return sa5_fmt(&x->e, "{\"sub\":\"strict-subject\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld%s}",
+                 A8_NOW, A8_NOW + 60LL, extra);
+}
+
+static const char *a8_token(a8_env_t *x, const char *claims) {
+  return a8_jws(x, &kSa2TestSigner, kA8Header, claims);
+}
+
+/* A sign-in body for `provider` with `token`, `form` appended to the post body and `extra` members to the body. */
+static const char *a8_body(a8_env_t *x, const char *provider, const char *token, const char *form, const char *extra) {
+  return sa5_fmt(&x->e, "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=%s&id_token=%s%s\","
+                        "\"returnSecureToken\":true%s}",
+                 provider, token, form, extra);
+}
+
+static uint16_t a8_sign_in(a8_env_t *x, const char *body) {
+  return sac_client(&x->e, "signInWithIdp", body);
+}
+
+/* The number of accounts of project p1 (the owner's `accounts:query`). */
+static long a8_users(a8_env_t *x) {
+  CHECK(sac_owner_post(&x->e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:query", "{\"returnUserInfo\":false}") == 200U);
+  const char *hit = strstr((const char *)x->e.c.body.ptr, "\"recordsCount\":\"");
+  CHECK(hit != NULL);
+  return strtol(hit + 16, NULL, 10);
+}
+
+/* The answer is 400 with exactly `message` (JSON-escaped as the answer writes it). */
+static bool a8_is_refusal(a8_env_t *x, uint16_t st, const char *message) {
+  femu_json_val_t v;
+  memset(&v, 0, sizeof(v));
+  v.kind = FEMU_JSON_STRING;
+  v.u.str_val = femu_slice_from_cstr(message);
+  femu_slice_t quoted;
+  CHECK(femu_json_write(&v, &x->e.arena, &quoted) == FEMU_JSON_OK);
+  const char *want = sa5_fmt(&x->e, "{\"error\":{\"code\":400,\"message\":%.*s,", (int)quoted.len, (const char *)quoted.ptr);
+  if (st == 400U && x->e.c.body.len >= strlen(want) && memcmp(x->e.c.body.ptr, want, strlen(want)) == 0) return true;
+  fprintf(stderr, "want 400 %s, got %u %.*s\n", message, (unsigned)st, (int)x->e.c.body.len, (const char *)x->e.c.body.ptr);
+  return false;
+}
+
+/* A refusal that changes nothing: no account is made or changed in number, no token is minted. */
+static bool a8_refused(a8_env_t *x, const char *body, const char *message) {
+  long before = a8_users(x);
+  uint16_t st = a8_sign_in(x, body);
+  bool ok = a8_is_refusal(x, st, message) && !sac_has(&x->e, "idToken");
+  return ok && a8_users(x) == before;
+}
+
+static bool a8_signed_in(a8_env_t *x, const char *body) {
+  uint16_t st = a8_sign_in(x, body);
+  if (st == 200U && sac_has(&x->e, "\"idToken\":")) return true;
+  fprintf(stderr, "want a sign-in, got %u %.*s\n", (unsigned)st, (int)x->e.c.body.len, (const char *)x->e.c.body.ptr);
+  return false;
+}
+
+static const char *a8_hashed(a8_env_t *x, const char *raw) {
+  uint8_t d[32];
+  femu_sha256(femu_slice_from_cstr(raw), d);
+  char *hex = (char *)femu_arena_alloc(&x->e.arena, 65U);
+  CHECK(hex != NULL);
+  for (size_t i = 0U; i < 32U; i++) snprintf(hex + 2U * i, 3U, "%02x", d[i]);
+  return hex;
+}
+
+/* A token the configured key verifies signs in; the same identity again is the same account
+   (`strict_signs_in_with_a_token_the_configured_issuer_key_verifies`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_signed_sign_in(void) {
+  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+    a8_env_t x;
+    a8_open(&x, (sac_profile_t)profile);
+    const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", "");
+    CHECK(a8_signed_in(&x, body));
+    CHECK(sac_has(&x.e, "\"providerId\":\"" A8_PROVIDER "\""));
+    const char *uid = sa2_member(&x.e, "localId");
+    CHECK(a8_signed_in(&x, body));
+    CHECK(strcmp(sa2_member(&x.e, "localId"), uid) == 0);
+    CHECK(a8_users(&x) == 1L);
+    sac_close(&x.e);
+  }
+}
+
+/* What the configured keys do not verify, and the request shapes strict refuses
+   (`strict_refuses_tokens_the_configured_keys_do_not_verify`, `strict_refuses_the_unsigned_fixture_idp`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_token_refusals(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *good = a8_token(&x, a8_claims(&x, ""));
+  /* One signature byte changed. */
+  char *bad_sig = (char *)sa5_fmt(&x.e, "%s", good);
+  char *last = strrchr(bad_sig, '.') + 1;
+  *last = *last == 'A' ? 'B' : 'A';
+  /* The signature of one token on another's header and claims. */
+  const char *other_claims = a8_token(&x, a8_claims(&x, ",\"email\":\"x@example.com\""));
+  const char *spliced = sa5_fmt(&x.e, "%.*s%s", (int)(strrchr(other_claims, '.') - other_claims), other_claims, strrchr(good, '.'));
+  const char *json_credential = "{\\\"sub\\\":\\\"strict-subject\\\",\\\"email\\\":\\\"fixture@example.test\\\"}";
+  const struct {
+    const char *name;
+    const char *body;
+    const char *message;
+  } cases[] = {
+      {"other key", a8_body(&x, A8_PROVIDER, a8_jws(&x, w1_other_key(), kA8Header, a8_claims(&x, "")), "", ""), kA8Signature},
+      {"bad signature", a8_body(&x, A8_PROVIDER, bad_sig, "", ""), kA8Signature},
+      {"spliced signature", a8_body(&x, A8_PROVIDER, spliced, "", ""), kA8Signature},
+      {"unsigned JWT", a8_body(&x, A8_PROVIDER, a8_jws(&x, NULL, kA8Header, a8_claims(&x, "")), "", ""), kA8Signature},
+      {"alg none", a8_body(&x, A8_PROVIDER, a8_jws(&x, NULL, "{\"alg\":\"none\",\"kid\":\"k1\"}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"alg none signed", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"none\",\"kid\":\"k1\"}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"HS256", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"HS256\",\"kid\":\"k1\"}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"crit", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"RS256\",\"kid\":\"k1\",\"crit\":[\"x\"]}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"b64", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"RS256\",\"kid\":\"k1\",\"b64\":false}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"no kid", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"RS256\"}", a8_claims(&x, "")), "", ""), kA8Signature},
+      {"kid not a string", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"RS256\",\"kid\":1}", a8_claims(&x, "")), "", ""),
+       kA8Signature},
+      {"header not an object", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "[1]", a8_claims(&x, "")), "", ""), kA8Signature},
+      {"header not JSON", a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{alg", a8_claims(&x, "")), "", ""), kA8Unparsable},
+      {"claims not an object", a8_body(&x, A8_PROVIDER, a8_token(&x, "[\"sub\"]"), "", ""), kA8Unparsable},
+      {"claims not JSON", a8_body(&x, A8_PROVIDER, a8_token(&x, "{sub"), "", ""), kA8Unparsable},
+      {"garbage", a8_body(&x, A8_PROVIDER, "fireemu-garbage", "", ""), kA8Unparsable},
+      {"two segments", a8_body(&x, A8_PROVIDER, "a.b", "", ""), kA8Unparsable},
+      {"four segments", a8_body(&x, A8_PROVIDER, sa5_fmt(&x.e, "%s.x", good), "", ""), kA8Unparsable},
+      {"empty token", a8_body(&x, A8_PROVIDER, "", "", ""), kA8Unparsable},
+      {"JSON credential", a8_body(&x, A8_PROVIDER, json_credential, "", ""), kA8Unparsable},
+      {"wrong iss", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"https://other.example.test/oidc/run\","
+                                                                       "\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       "INVALID_IDP_RESPONSE : The issuer in ID Token https://other.example.test/oidc/run does not match the expected one "
+       "in config: " A8_ISSUER "."},
+      {"no iss", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       "INVALID_IDP_RESPONSE : The issuer in ID Token  does not match the expected one in config: " A8_ISSUER "."},
+      {"wrong aud", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"other-client\","
+                                                                       "\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       "INVALID_IDP_RESPONSE : The audience in ID Token [other-client] does not match the expected audience " A8_CLIENT "."},
+      {"audiences without the client", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\","
+                                                                       "\"aud\":[\"a\",7,\"b\"],\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       "INVALID_IDP_RESPONSE : The audience in ID Token [a, b] does not match the expected audience " A8_CLIENT "."},
+      {"aud a number", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\",\"aud\":7,"
+                                                                       "\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       "INVALID_IDP_RESPONSE : The audience in ID Token [] does not match the expected audience " A8_CLIENT "."},
+      {"empty sub", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\","
+                                                                       "\"iat\":%lld,\"exp\":%lld}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       sa5_fmt(&x.e, "INVALID_IDP_RESPONSE : ID Token does not contain user's identity in 'sub' claim: "
+                     "{\"aud\":\"" A8_CLIENT "\",\"exp\":%lld,\"iat\":%lld,\"iss\":\"" A8_ISSUER "\",\"sub\":\"\"}", A8_NOW + 60LL, A8_NOW)},
+      {"no sub", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"exp\":%lld,"
+                                                                       "\"iat\":%lld,\"z\":{\"b\":1,\"a\":2}}", A8_NOW + 60LL, A8_NOW)), "", ""),
+       sa5_fmt(&x.e, "INVALID_IDP_RESPONSE : ID Token does not contain user's identity in 'sub' claim: "
+                     "{\"aud\":\"" A8_CLIENT "\",\"exp\":%lld,\"iat\":%lld,\"iss\":\"" A8_ISSUER "\",\"z\":{\"a\":2,\"b\":1}}", A8_NOW + 60LL, A8_NOW)},
+      {"sub a number", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":5,\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\"}")), "", ""),
+       "INVALID_IDP_RESPONSE : ID Token does not contain user's identity in 'sub' claim: {\"aud\":\"" A8_CLIENT "\",\"iss\":\"" A8_ISSUER "\",\"sub\":5}"},
+      {"no iat", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"exp\":%lld}", A8_NOW + 60LL)), "", ""),
+       kA8Unobserved},
+      {"iat a fraction", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld.5,\"exp\":%lld}", A8_NOW - 1LL, A8_NOW + 60LL)), "", ""),
+       kA8Unobserved},
+      {"exp a string", a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"s\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":\"%lld\"}", A8_NOW, A8_NOW + 60LL)), "", ""),
+       kA8Unobserved},
+      {"nonce a number", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"nonce\":7")), "&nonce=n", ""), kA8Unobserved},
+      {"access token alongside", a8_body(&x, A8_PROVIDER, good, "&access_token=at", ""), kA8Unobserved},
+      {"refresh token alongside", a8_body(&x, A8_PROVIDER, good, "&refresh_token=rt", ""), kA8Unobserved},
+      {"access token only", "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=" A8_PROVIDER "&access_token=at\",\"returnSecureToken\":true}",
+       "INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: http://localhost?providerId=" A8_PROVIDER "&access_token=at"},
+      {"no token", "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=" A8_PROVIDER "\",\"returnSecureToken\":true}",
+       "INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: http://localhost?providerId=" A8_PROVIDER},
+      {"no provider", sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost\",\"postBody\":\"id_token=%s\",\"returnSecureToken\":true}", good),
+       "INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: http://localhost"},
+      {"empty provider", a8_body(&x, "", good, "", ""), "INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: http://localhost"},
+      {"mixed-case provider", a8_body(&x, "oidc.Strict", good, "", ""), kA8NotFound},
+      /* A later layer replaces an earlier one, an empty value included: the verified token is the fragment's. */
+      {"fragment replaces the post body", sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost#id_token=\",\"postBody\":\"providerId=" A8_PROVIDER "&id_token=%s\",\"returnSecureToken\":true}", good),
+       kA8Unparsable},
+      {"fragment forges the provider", sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost#providerId=oidc.unknown\",\"postBody\":\"providerId=" A8_PROVIDER "&id_token=%s\",\"returnSecureToken\":true}", good),
+       kA8NotFound},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    if (!a8_refused(&x, cases[i].body, cases[i].message)) fprintf(stderr, "case: %s\n", cases[i].name);
+    CHECK(a8_refused(&x, cases[i].body, cases[i].message));
+  }
+  /* An unverified token in another member never replaces the verified one: the query's id_token is the verified
+     token's, and `oauthIdToken` (an old fixture member) names another identity. */
+  const char *forged = a8_jws(&x, NULL, kA8Header, sa5_fmt(&x.e, "{\"sub\":\"forged\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\"}"));
+  CHECK(a8_signed_in(&x, sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost#oauthIdToken=%s\",\"postBody\":\"providerId=" A8_PROVIDER
+                                      "&id_token=%s\",\"returnSecureToken\":true}", forged, good)));
+  CHECK(sac_has(&x.e, "strict-subject") && !sac_has(&x.e, "forged"));
+  sac_close(&x.e);
+}
+
+/* `iat > now`, `exp <= now` and `exp <= iat` are stale, each at its boundary; the instant's fraction does not move
+   them (whole seconds against the instant). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_time_bounds(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const struct {
+    long long iat, exp;
+    bool ok;
+  } rows[] = {
+      {A8_NOW, A8_NOW + 1LL, true},         /* issued now, expiring a second later */
+      {A8_NOW + 1LL, A8_NOW + 61LL, false}, /* issued a second in the future */
+      {A8_NOW - 60LL, A8_NOW, false},       /* expiring now */
+      {A8_NOW - 60LL, A8_NOW - 1LL, false}, /* expired */
+      {A8_NOW - 7200LL, A8_NOW - 3600LL, false},
+      {A8_NOW + 3600LL, A8_NOW + 7200LL, false},
+      {A8_NOW - 1LL, A8_NOW + 1LL, true},
+      {-5LL, A8_NOW + 1LL, true},           /* a negative issue time is a time */
+      {A8_NOW, INT64_MAX, true},
+      {INT64_MIN, A8_NOW + 1LL, true},
+  };
+  for (int frac = 0; frac < 2; frac++) {
+    x.e.c.now = femu_i128_from_sec_nanos(A8_NOW, frac == 0 ? 0U : 999999999U);
+    for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+      const char *claims = sa5_fmt(&x.e, "{\"sub\":\"s%zu\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld}", i,
+                                   rows[i].iat, rows[i].exp);
+      const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, claims), "", "");
+      if (rows[i].ok) {
+        CHECK(a8_signed_in(&x, body));
+      } else {
+        CHECK(a8_refused(&x, body, sa5_fmt(&x.e, "INVALID_IDP_RESPONSE : ID Token issued at %lld is stale to sign-in.", rows[i].iat)));
+      }
+    }
+  }
+  /* `exp <= iat` while both bracket now cannot happen; an `exp` equal to `iat` in the future is refused as issued
+     in the future too. */
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"t\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
+                                                                         "\",\"iat\":%lld,\"exp\":%lld}", A8_NOW + 5LL, A8_NOW + 5LL)), "", ""),
+                   sa5_fmt(&x.e, "INVALID_IDP_RESPONSE : ID Token issued at %lld is stale to sign-in.", A8_NOW + 5LL)));
+  sac_close(&x.e);
+}
+
+/* The kid picks the key: a key relabelled with the token's kid does not verify it, a kid the issuer does not list is
+   refused, and with both keys listed the kid picks the verifying one
+   (`strict_selects_the_key_by_kid_and_refuses_a_key_under_the_wrong_kid`). A key of another issuer never verifies. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_key_selection(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", "");
+  a8_key(&x.keys[0], A8_ISSUER, "k1", w1_other_key());
+  CHECK(a8_refused(&x, body, kA8Signature));
+  a8_key(&x.keys[0], A8_ISSUER, "k2", &kSa2TestSigner);
+  CHECK(a8_refused(&x, body, kA8Signature));
+  /* The right key and kid, but listed under another issuer. */
+  x.issuers[1].issuer = femu_slice_from_cstr("https://other.example.test");
+  a8_key(&x.keys[0], "https://other.example.test", "k1", &kSa2TestSigner);
+  a8_key(&x.keys[1], A8_ISSUER, "k2", w1_other_key());
+  a8_set_signers(&x, 2U, 2U);
+  CHECK(a8_refused(&x, body, kA8Signature));
+  a8_key(&x.keys[0], A8_ISSUER, "k2", w1_other_key());
+  a8_key(&x.keys[1], A8_ISSUER, "k1", &kSa2TestSigner);
+  CHECK(a8_signed_in(&x, body));
+  sac_close(&x.e);
+}
+
+/* A provider that is unconfigured, disabled or of an issuer without keys, the built-in providers and SAML, and a
+   daemon without signers (`strict_refuses_a_provider_that_is_unconfigured_disabled_or_of_another_issuer`,
+   `strict_refuses_providers_it_cannot_verify_without_a_network_fetch`, `strict_without_signers_refuses_every_idp_sign_in`,
+   `strict_refuses_a_configured_google_provider_it_cannot_verify_as_production_does`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_provider_refusals(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *good = a8_token(&x, a8_claims(&x, ""));
+  CHECK(a8_patch_enabled(&x, false) == 200U);
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, good, "", ""), kA8Disabled));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, "fireemu-garbage", "", ""), kA8Disabled));
+  CHECK(a8_patch_enabled(&x, true) == 200U);
+  CHECK(a8_provider(&x, NULL, "oidc.unlisted", "https://unlisted.example.test", true) == 200U);
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.unlisted", a8_token(&x, "{\"sub\":\"s\",\"iss\":\"https://unlisted.example.test\"}"), "", ""),
+                   kA8Unreachable));
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.unconfigured", good, "", ""), kA8NotFound));
+  const char *unsigned_jwt = a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, ""));
+  static const char *const kBuiltIn[] = {"google.com", "facebook.com", "saml.strict", "apple.com"};
+  for (size_t i = 0U; i < sizeof(kBuiltIn) / sizeof(kBuiltIn[0]); i++) {
+    CHECK(a8_refused(&x, a8_body(&x, kBuiltIn[i], good, "", ""), kA8NotFound));
+    CHECK(a8_refused(&x, a8_body(&x, kBuiltIn[i], unsigned_jwt, "", ""), kA8NotFound));
+    CHECK(a8_refused(&x, a8_body(&x, kBuiltIn[i], "fireemu-garbage", "", ""), kA8NotFound));
+  }
+  CHECK(a8_refused(&x, "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=facebook.com&access_token=fireemu-garbage\",\"returnSecureToken\":true}",
+                   kA8NotFound));
+  /* A configured google.com: a token that does not parse is quoted, any other is unobserved. */
+  CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/p1/defaultSupportedIdpConfigs", "idpId=google.com",
+                  "{\"enabled\":true,\"clientId\":\"g\",\"clientSecret\":\"s\"}") == 200U);
+  CHECK(a8_refused(&x, a8_body(&x, "google.com", "fireemu-garbage", "", ""),
+                   "INVALID_IDP_RESPONSE : Unable to parse Google id_token: fireemu-garbage"));
+  CHECK(a8_refused(&x, a8_body(&x, "google.com", good, "", ""), kA8Unobserved));
+  CHECK(a8_refused(&x, a8_body(&x, "facebook.com", good, "", ""), kA8NotFound));
+  /* Without any signer, every IdP sign-in is refused, the unsigned fixture forms included. */
+  a8_set_signers(&x, 0U, 0U);
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, good, "", ""), kA8Unreachable));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, unsigned_jwt, "", ""), kA8Unreachable));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, "{\\\"sub\\\":\\\"s\\\"}", "", ""), kA8Unreachable));
+  CHECK(a8_users(&x) == 0L);
+  sac_close(&x.e);
+}
+
+/* Several audiences without `azp`, a future `nbf`, and an `azp` of another party are accepted
+   (`strict_accepts_what_production_accepts`); so are unknown header members and a padded-free signature. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_accepts(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  static const char *const kExtras[] = {
+      ",\"aud\":[\"" A8_CLIENT "\",\"other-client\"]",
+      ",\"nbf\":1700007600",
+      ",\"azp\":\"other-client\"",
+  };
+  for (size_t i = 0U; i < sizeof(kExtras) / sizeof(kExtras[0]); i++) {
+    /* `aud` appears twice in the first: the last member wins, as for serde_json. */
+    const char *claims = sa5_fmt(&x.e, "{\"sub\":\"s%zu\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT "\",\"iat\":%lld,\"exp\":%lld%s}", i,
+                                 A8_NOW, A8_NOW + 60LL, kExtras[i]);
+    CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, claims), "", "")));
+  }
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, "{\"alg\":\"RS256\",\"kid\":\"k1\",\"x5u\":\"https://e\"}",
+                                                         a8_claims(&x, "")), "", "")));
+  /* A duplicate `aud` whose last value is another client is refused. */
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, ",\"aud\":\"other-client\"")), "", ""),
+                   "INVALID_IDP_RESPONSE : The audience in ID Token [other-client] does not match the expected audience " A8_CLIENT "."));
+  sac_close(&x.e);
+}
+
+/* The nonce as production checks it (`strict_checks_the_nonce_as_production_does`): a token's nonce needs one in the
+   request; a request nonce without one in the token is accepted; a matching credential signs in once, and again is
+   a duplicate before the nonce is even compared; another subject is another credential; a mismatch quotes both. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_nonce(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *claimed = a8_claims(&x, sa5_fmt(&x.e, ",\"nonce\":\"%s\"", a8_hashed(&x, "nonce-a")));
+  const char *nonce_token = a8_token(&x, claimed);
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "", ""), kA8NonceMissing));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=", ""), kA8NonceMissing));
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "&nonce=nonce-a", "")));
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-a", "")));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-a", ""), kA8Duplicate));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-b", ""), kA8Duplicate));
+  /* A new token with the same nonce for the same subject is the same credential. */
+  const char *reissued = a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"strict-subject\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
+                                                   "\",\"iat\":%lld,\"exp\":%lld,\"nonce\":\"%s\"}", A8_NOW - 1LL, A8_NOW + 30LL,
+                                              a8_hashed(&x, "nonce-a")));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, reissued, "&nonce=nonce-a", ""), kA8Duplicate));
+  /* Another subject's token with the same nonce is another credential. */
+  const char *other = a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"other-subject\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
+                                                "\",\"iat\":%lld,\"exp\":%lld,\"nonce\":\"%s\"}", A8_NOW, A8_NOW + 60LL,
+                                           a8_hashed(&x, "nonce-a")));
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, other, "&nonce=nonce-a", "")));
+  const char *fresh = a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"fresh\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
+                                                "\",\"iat\":%lld,\"exp\":%lld,\"nonce\":\"%s\"}", A8_NOW, A8_NOW + 60LL,
+                                           a8_hashed(&x, "nonce-c")));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, fresh, "&nonce=nonce-d", ""),
+                   sa5_fmt(&x.e, "MISSING_OR_INVALID_NONCE : The nonce in ID Token \"%s\" does not match the SHA256 hash of the "
+                                 "raw nonce \"nonce-d\" in the request.", a8_hashed(&x, "nonce-c"))));
+  /* The nonce hash compares exactly: the uppercase hex of the right hash does not match. */
+  const char *upper = a8_hashed(&x, "nonce-u");
+  char *up = (char *)sa5_fmt(&x.e, "%s", upper);
+  for (char *c = up; *c != '\0'; c++) {
+    if (*c >= 'a' && *c <= 'f') *c = (char)(*c - 32);
+  }
+  const char *upper_token = a8_token(&x, a8_claims(&x, sa5_fmt(&x.e, ",\"nonce\":\"%s\"", up)));
+  CHECK(a8_sign_in(&x, a8_body(&x, A8_PROVIDER, upper_token, "&nonce=nonce-u", "")) == 400U && sac_has(&x.e, "does not match"));
+  /* Without a nonce the same token signs in again (production's replay rows). */
+  const char *plain = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", "");
+  CHECK(a8_signed_in(&x, plain));
+  CHECK(a8_signed_in(&x, plain));
+  /* Once the token expires its credential is forgotten, and the token itself is stale. */
+  x.e.c.now = femu_i128_from_sec_nanos(A8_NOW + 60LL, 0U);
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-a", ""),
+                   sa5_fmt(&x.e, "INVALID_IDP_RESPONSE : ID Token issued at %lld is stale to sign-in.", A8_NOW)));
+  sac_close(&x.e);
+}
+
+/* A refused sign-in uses no nonce, and the project's wipe and reset forget the used credentials
+   (`a_refused_or_reset_sign_in_uses_no_nonce`). A credential used in one namespace stays usable in another. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_nonce_release(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *claimed = a8_claims(&x, sa5_fmt(&x.e, ",\"nonce\":\"%s\"", a8_hashed(&x, "nonce-a")));
+  const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, claimed), "&nonce=nonce-a", "");
+  CHECK(a8_patch_enabled(&x, false) == 200U);
+  CHECK(a8_refused(&x, body, kA8Disabled));
+  CHECK(a8_patch_enabled(&x, true) == 200U);
+  /* A sign-in refused after the check (the account is disabled) releases its reservation. */
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", "")));
+  const char *uid = sa2_member(&x.e, "localId");
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                       sa5_fmt(&x.e, "{\"localId\":\"%s\",\"disableUser\":true}", uid)) == 200U);
+  CHECK(a8_is_refusal(&x, a8_sign_in(&x, body), "USER_DISABLED"));
+  CHECK(femu_oidc_used_count(x.e.svc.oidc_used) == 0U);
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update",
+                       sa5_fmt(&x.e, "{\"localId\":\"%s\",\"disableUser\":false}", uid)) == 200U);
+  CHECK(a8_signed_in(&x, body));
+  CHECK(femu_oidc_used_count(x.e.svc.oidc_used) == 1U);
+  CHECK(a8_refused(&x, body, kA8Duplicate));
+  /* The emulator's wipe of the project's accounts forgets the credentials used there. */
+  CHECK(sac_owner(&x.e, "DELETE", "/emulator/v1/projects/p1/accounts", "", "") == 200U);
+  CHECK(a8_provider(&x, NULL, A8_PROVIDER, A8_ISSUER, true) == 200U || a8_patch_enabled(&x, true) == 200U);
+  CHECK(a8_signed_in(&x, body));
+  CHECK(a8_refused(&x, body, kA8Duplicate));
+  /* The daemon's reset does too. */
+  CHECK(femu_services_reset_all(&x.e.svc));
+  if (a8_provider(&x, NULL, A8_PROVIDER, A8_ISSUER, true) != 200U) CHECK(a8_patch_enabled(&x, true) == 200U);
+  CHECK(a8_signed_in(&x, body));
+  CHECK(a8_refused(&x, body, kA8Duplicate));
+  /* The same credential in a tenant is another one: the tenant's provider for the same issuer and client. */
+  const char *t = sat_create(&x.e, "{\"displayName\":\"tenant-a\"}");
+  CHECK(a8_provider(&x, t, A8_PROVIDER, A8_ISSUER, true) == 200U);
+  const char *in_tenant = a8_body(&x, A8_PROVIDER, a8_token(&x, claimed), "&nonce=nonce-a", sa5_fmt(&x.e, ",\"tenantId\":\"%s\"", t));
+  CHECK(a8_signed_in(&x, in_tenant));
+  CHECK(a8_is_refusal(&x, a8_sign_in(&x, in_tenant), kA8Duplicate));
+  sac_close(&x.e);
+}
+
+/* A tenant's sign-in is verified with that tenant's provider, never the project's: the same provider ID naming
+   another issuer is refused there, and accepted once it names the configured one; the project gets no account
+   (`strict_verifies_on_the_selected_tenant_with_that_tenants_provider`). A tenant without the provider is refused even
+   though the project has it, and a disabled tenant provider refuses. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_tenant_scope(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *t = sat_create(&x.e, "{\"displayName\":\"tenant-a\"}");
+  const char *u = sat_create(&x.e, "{\"displayName\":\"tenant-b\"}");
+  const char *token = a8_token(&x, a8_claims(&x, ""));
+  const char *in_t = a8_body(&x, A8_PROVIDER, token, "", sa5_fmt(&x.e, ",\"tenantId\":\"%s\"", t));
+  const char *in_u = a8_body(&x, A8_PROVIDER, token, "", sa5_fmt(&x.e, ",\"tenantId\":\"%s\"", u));
+  CHECK(a8_is_refusal(&x, a8_sign_in(&x, in_u), kA8NotFound));
+  CHECK(a8_provider(&x, t, A8_PROVIDER, "https://tenant.example.test", true) == 200U);
+  CHECK(a8_is_refusal(&x, a8_sign_in(&x, in_t), kA8Unreachable));
+  const char *path = sa5_fmt(&x.e, "/identitytoolkit.googleapis.com/v2/projects/p1/tenants/%s/oauthIdpConfigs/" A8_PROVIDER, t);
+  CHECK(sac_owner(&x.e, "PATCH", path, "updateMask=issuer", "{\"issuer\":\"" A8_ISSUER "\"}") == 200U);
+  CHECK(sac_owner(&x.e, "PATCH", path, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+  CHECK(a8_is_refusal(&x, a8_sign_in(&x, in_t), kA8Disabled));
+  CHECK(sac_owner(&x.e, "PATCH", path, "updateMask=enabled", "{\"enabled\":true}") == 200U);
+  uint16_t st = a8_sign_in(&x, in_t);
+  if (st != 200U) fprintf(stderr, "tenant sign-in: %u %.*s\n", (unsigned)st, (int)x.e.c.body.len, (const char *)x.e.c.body.ptr);
+  CHECK(st == 200U && sac_has(&x.e, "\"idToken\":"));
+  CHECK(a8_users(&x) == 0L);
+  /* The project's own provider still verifies the project's sign-ins. */
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, token, "", "")));
+  CHECK(a8_users(&x) == 1L);
+  sac_close(&x.e);
+}
+
+/* NUL and control characters, long and odd input: each refused as production would, never an account, and the
+   message carries the input JSON-escaped. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_hostile_input(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_STRICT);
+  const char *good = a8_token(&x, a8_claims(&x, ""));
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.strict%00", good, "", ""), kA8NotFound));
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.str%0Aict", good, "", ""), kA8NotFound));
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, sa5_fmt(&x.e, "%s%%00", good), "", ""), kA8Signature));
+  /* A nonce with a NUL and a quote is quoted back escaped. */
+  const char *nonce_token = a8_token(&x, a8_claims(&x, sa5_fmt(&x.e, ",\"nonce\":\"%s\"", a8_hashed(&x, "n"))));
+  CHECK(a8_sign_in(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=a%00%22b", "")) == 400U);
+  CHECK(sac_has(&x.e, "raw nonce \\\"a\\u0000\\\"b\\\" in the request."));
+  /* Claims with control characters: the issuer is quoted escaped. */
+  CHECK(a8_sign_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, "{\"sub\":\"s\",\"iss\":\"a\\u0000\\n\"}"), "", "")) == 400U);
+  CHECK(sac_has(&x.e, "The issuer in ID Token a\\u0000\\n does not match"));
+  /* A token one byte over 64 KiB is unparsable before anything is decoded; one of exactly 64 KiB gets as far as
+     its signature. */
+  size_t big = 65537U;
+  char *huge = (char *)femu_arena_alloc(&x.e.arena, big + 1U);
+  CHECK(huge != NULL);
+  const char *head = a8_b64(&x, femu_slice_from_cstr(kA8Header));
+  size_t hl = strlen(head);
+  memcpy(huge, head, hl);
+  huge[hl] = '.';
+  memset(huge + hl + 1U, 'A', big - hl - 3U);
+  huge[big - 2U] = '.';
+  huge[big - 1U] = 'A';
+  huge[big] = '\0';
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, huge, "", ""), kA8Unparsable));
+  huge[big - 1U] = '\0';
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, huge, "", ""), kA8Signature));
+  /* A nested header far past the JSON depth bound does not parse. */
+  char deep[300];
+  memset(deep, '[', 200U);
+  deep[200] = '\0';
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, a8_jws(&x, &kSa2TestSigner, deep, a8_claims(&x, "")), "", ""), kA8Unparsable));
+  /* A body that is not an object member set of strings still answers the shape errors. */
+  CHECK(sac_client(&x.e, "signInWithIdp", "{\"requestUri\":7,\"postBody\":\"providerId=" A8_PROVIDER "\"}") == 400U);
+  CHECK(sac_client(&x.e, "signInWithIdp", sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost\",\"postBody\":7}")) == 400U);
+  CHECK(a8_users(&x) == 0L);
+  sac_close(&x.e);
+}
+
+/* The emulator profile keeps the fixture IdP whatever the signers say, and strict with fixture assertions makes only
+   the configuration checks production makes first (`strict_fixture_provider_configuration`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_fixture_profiles(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EMULATOR);
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, "")), "", "")));
+  sac_close(&x.e);
+  a8_open(&x, SAC_STRICT);
+  x.e.svc.profile.auth_idp_assertions_signed = false;
+  /* An unsigned token of a configured, enabled provider signs in. */
+  CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, "")), "", "")));
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.unconfigured", a8_token(&x, a8_claims(&x, "")), "", ""), kA8NotFound));
+  CHECK(a8_refused(&x, a8_body(&x, "oidc.Strict", a8_token(&x, a8_claims(&x, "")), "", ""), kA8NotFound));
+  CHECK(a8_refused(&x, a8_body(&x, "saml.unconfigured", a8_token(&x, a8_claims(&x, "")), "", ""), kA8NotFound));
+  CHECK(a8_patch_enabled(&x, false) == 200U);
+  CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", ""), kA8Disabled));
+  /* A built-in provider is not checked. */
+  CHECK(a8_signed_in(&x, a8_body(&x, "google.com", a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, "")), "", "")));
+  sac_close(&x.e);
+}
+
+/* A string from a format, in `arena`. */
+static const char *a8_fmt_arena(femu_arena_t *arena, const char *fmt, ...) {
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0U, fmt, ap);
+  va_end(ap);
+  CHECK(n >= 0);
+  char *out = (char *)femu_arena_alloc(arena, (size_t)n + 1U);
+  CHECK(out != NULL);
+  vsnprintf(out, (size_t)n + 1U, fmt, ap2);
+  va_end(ap2);
+  return out;
+}
+
+static const char *a8_signers_doc(femu_arena_t *arena, const char *issuer, const char *keys, const char *more) {
+  size_t cap = strlen(issuer) + strlen(keys) + strlen(more) + 128U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{\"%s\":{\"keys\":[%s]%s}}}}", issuer, keys, more);
+  return out;
+}
+
+/* One JWK of kSa2TestSigner with `members` in place of `"kid":"k1"`. */
+static const char *a8_jwk(femu_arena_t *arena, const char *members, const char *n, const char *e) {
+  uint8_t n_be[FEMU_RSA2048_BYTES];
+  femu_rsa2048_public_modulus(&kSa2TestSigner, n_be);
+  femu_slice_t n64;
+  CHECK(femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), arena, &n64) == FEMU_CRYPTO_OK);
+  size_t cap = n64.len + (n != NULL ? strlen(n) : 0U) + strlen(members) + strlen(e) + 256U;
+  char *out = (char *)femu_arena_alloc(arena, cap);
+  CHECK(out != NULL);
+  snprintf(out, cap, "{%s\"n\":\"%.*s\",\"e\":\"%s\"}", members, n != NULL ? (int)strlen(n) : (int)n64.len,
+           n != NULL ? n : (const char *)n64.ptr, e);
+  return out;
+}
+
+/* `auth.idpSigners` and `auth.idpAssertions` as the reference reads them (idp_signers.rs `from_jwks` and its tests,
+   config.rs `parse_idp_assertions` and `record_development_defaults`). */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1U << 20U));
+  const char *std = "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",";
+  const char *ok_key = a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k1\",", NULL, "AQAB");
+  const char *long_n = (const char *)femu_arena_alloc(&arena, 1400U);
+  memset((char *)long_n, 'A', 1367U);
+  ((char *)long_n)[1367] = '\0';
+  const struct {
+    const char *doc;
+    const char *error;
+  } refusals[] = {
+      {"{\"schemaVersion\":1,\"auth\":{\"idpSigners\":[]}}", "auth.idpSigners must be an object"},
+      {a8_signers_doc(&arena, "http://idp.example", ok_key, ""),
+       "auth.idpSigners: \"http://idp.example\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp.example?x=1", ok_key, ""),
+       "auth.idpSigners: \"https://idp.example?x=1\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp.example#f", ok_key, ""),
+       "auth.idpSigners: \"https://idp.example#f\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://", ok_key, ""), "auth.idpSigners: \"https://\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https:///path", ok_key, ""),
+       "auth.idpSigners: \"https:///path\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp example", ok_key, ""),
+       "auth.idpSigners: \"https://idp example\" is not an https issuer URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp.example", "", ""), "auth.idpSigners: https://idp.example: expected a JWK set with at least one key"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{\"https://idp.example\":{}}}}",
+       "auth.idpSigners: https://idp.example: expected a JWK set with at least one key"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",\"d\":\"AQAB\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: a key carries private members"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",\"oth\":[],", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: a key carries private members"},
+      {a8_signers_doc(&arena, "https://idp.example", "{\"kty\":\"EC\",\"kid\":\"e\"}", ""), "auth.idpSigners: https://idp.example: every key must have kty RSA"},
+      {a8_signers_doc(&arena, "https://idp.example", "7", ""), "auth.idpSigners: https://idp.example: every key must have kty RSA"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key must have alg RS256"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"kid\":\"k\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key must have use sig"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"enc\",\"kid\":\"k\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key must have use sig"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "AQABAQABAQAB"), ""),
+       "auth.idpSigners: https://idp.example: a key's modulus or exponent is too long"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", long_n, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: a key's modulus or exponent is too long"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", "AQAB", "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every RSA key must be at least 2048 bits"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", "!", "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key needs a base64url n"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "Aw"), ""),
+       "auth.idpSigners: https://idp.example: femu_cli verifies 2048-bit keys with the exponent 65537 only (unsupported)"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key needs a kid"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"\",", NULL, "AQAB"), ""),
+       "auth.idpSigners: https://idp.example: every key needs a kid"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_fmt_arena(&arena, "%s,%s", ok_key, ok_key), ""),
+       "auth.idpSigners: https://idp.example: the kid k1 is repeated"},
+      {a8_signers_doc(&arena, "https://idp.example", ok_key, ",\"authorization_endpoint\":\"http://idp.example/authorize\""),
+       "auth.idpSigners: https://idp.example: authorization_endpoint must be an https URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp.example", ok_key, ",\"authorization_endpoint\":7"),
+       "auth.idpSigners: https://idp.example: authorization_endpoint must be an https URL without a query or fragment"},
+      {a8_signers_doc(&arena, "https://idp.example", ok_key, ",\"scopes_supported\":[]"),
+       "auth.idpSigners: https://idp.example: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, digits and ._:/-"},
+      {a8_signers_doc(&arena, "https://idp.example", ok_key, ",\"scopes_supported\":[\"open id\"]"),
+       "auth.idpSigners: https://idp.example: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, digits and ._:/-"},
+      {a8_signers_doc(&arena, "https://idp.example", ok_key, ",\"scopes_supported\":\"openid\""),
+       "auth.idpSigners: https://idp.example: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, digits and ._:/-"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpAssertions\":\"maybe\"}}", "auth.idpAssertions must be \"fixture\" or \"signed\""},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpAssertions\":true}}", "auth.idpAssertions must be \"fixture\" or \"signed\""},
+      {"{\"schemaVersion\":1,\"auth\":{\"idpAssertions\":\"signed\"}}", "auth.idpAssertions \"signed\" requires the strict profile"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{},\"idpAssertions\":\"fixture\"}}",
+       "auth.idpSigners requires auth.idpAssertions \"signed\""},
+  };
+  (void)std;
+  for (size_t i = 0U; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+    femu_config_t cfg;
+    char err[512];
+    bool ok = sa2_parse(refusals[i].doc, &cfg, err, sizeof(err), NULL);
+    if (ok || strcmp(err, refusals[i].error) != 0) fprintf(stderr, "refusal %zu: %s\n", i, ok ? "(accepted)" : err);
+    CHECK(!ok && strcmp(err, refusals[i].error) == 0);
+  }
+  /* What is accepted, and the profile's switches with their sources. */
+  struct {
+    const char *doc;
+    bool signed_assertions;
+    size_t issuers, keys;
+    const char *source;
+  } accepted[] = {
+      {a8_signers_doc(&arena, "https://idp.example/oidc/run", ok_key,
+                      ",\"authorization_endpoint\":\"https://idp.example/authorize\",\"scopes_supported\":[\"openid\",\"email\",\"a.b_c:d/e-f\"]"),
+       true, 1U, 1U, "derived from auth.idpSigners"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{}}}", true, 0U, 0U, "derived from auth.idpSigners"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,\"auth\":{\"idpSigners\":{}}}", true, 0U, 0U,
+       "derived from auth.idpSigners"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{},\"idpAssertions\":\"signed\"}}", true, 0U, 0U, "explicit"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpAssertions\":\"signed\"}}", true, 0U, 0U, "explicit"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,\"auth\":{\"idpAssertions\":\"fixture\"}}", false, 0U, 0U,
+       "explicit"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true}", true, 0U, 0U, "productionExact"},
+      {"{\"schemaVersion\":1,\"profile\":\"strict\"}", false, 0U, 0U, "default"},
+      /* The emulator profile reads the keys and keeps the fixture. */
+      {"{\"schemaVersion\":1,\"auth\":{\"idpSigners\":{}}}", false, 0U, 0U, "default"},
+  };
+  for (size_t i = 0U; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+    femu_config_t cfg;
+    char err[512];
+    char notes[2048];
+    bool ok = sa2_parse(accepted[i].doc, &cfg, err, sizeof(err), notes);
+    if (!ok) fprintf(stderr, "accepted %zu: %s\n", i, err);
+    CHECK(ok);
+    CHECK(strstr(notes, "idpSigners") == NULL && strstr(notes, "idpAssertions") == NULL);
+    CHECK(cfg.profile.auth_idp_assertions_signed == accepted[i].signed_assertions);
+    CHECK(cfg.profile.auth_idp_issuer_count == accepted[i].issuers && cfg.profile.auth_idp_key_count == accepted[i].keys);
+    femu_slice_t defaults;
+    CHECK(femu_profile_development_defaults_json(&cfg.profile, &arena, &defaults));
+    const char *want = a8_fmt_arena(&arena, "{\"key\":\"auth.idpAssertions\",\"source\":\"%s\",\"value\":\"%s\"}", accepted[i].source,
+                                     accepted[i].signed_assertions ? "signed" : "fixture");
+    if (strstr((const char *)defaults.ptr, want) == NULL) fprintf(stderr, "accepted %zu: %.*s\n", i, (int)defaults.len, (const char *)defaults.ptr);
+    CHECK(strstr((const char *)defaults.ptr, want) != NULL);
+    if (i == 0U) {
+      const femu_profile_idp_issuer_t *is = &cfg.profile.auth_idp_issuers[0];
+      CHECK(femu_slice_eq(is->issuer, femu_slice_from_cstr("https://idp.example/oidc/run")));
+      CHECK(femu_slice_eq(is->authorization_endpoint, femu_slice_from_cstr("https://idp.example/authorize")));
+      CHECK(is->has_scopes && is->scope_count == 3U && femu_slice_eq(is->scopes[2], femu_slice_from_cstr("a.b_c:d/e-f")));
+      CHECK(femu_slice_eq(cfg.profile.auth_idp_keys[0].kid, femu_slice_from_cstr("k1")));
+      uint8_t n_be[FEMU_RSA2048_BYTES];
+      femu_rsa2048_public_modulus(&kSa2TestSigner, n_be);
+      CHECK(memcmp(cfg.profile.auth_idp_keys[0].n_be, n_be, sizeof(n_be)) == 0);
+    }
+    femu_config_destroy(&cfg);
+  }
+  /* Two issuers, the same kid in each, and 32 scopes of 128 characters. */
+  char scopes[32U * 131U + 64U];
+  size_t w = 0U;
+  for (size_t i = 0U; i < 32U; i++) {
+    w += (size_t)snprintf(scopes + w, sizeof(scopes) - w, "%s\"%0128zu\"", i == 0U ? "" : ",", i);
+  }
+  const char *two = a8_fmt_arena(&arena, "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{\"https://a.example\":{\"keys\":[%s],"
+                                          "\"scopes_supported\":[%s]},\"https://b.example\":{\"keys\":[%s]}}}}", ok_key, scopes, ok_key);
+  femu_config_t cfg;
+  char err[512];
+  CHECK(sa2_parse(two, &cfg, err, sizeof(err), NULL));
+  CHECK(cfg.profile.auth_idp_issuer_count == 2U && cfg.profile.auth_idp_key_count == 2U && cfg.profile.auth_idp_issuers[0].scope_count == 32U);
+  femu_config_destroy(&cfg);
+  /* 33 scopes, or one of 129 characters, are refused. */
+  const char *too_many = a8_fmt_arena(&arena, "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{\"https://a.example\":{\"keys\":[%s],"
+                                               "\"scopes_supported\":[%s,\"x\"]}}}}", ok_key, scopes);
+  CHECK(!sa2_parse(too_many, &cfg, err, sizeof(err), NULL) && strstr(err, "scopes_supported") != NULL);
+  const char *too_long = a8_fmt_arena(&arena, "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{\"https://a.example\":{\"keys\":[%s],"
+                                               "\"scopes_supported\":[\"%0129d\"]}}}}", ok_key, 0);
+  CHECK(!sa2_parse(too_long, &cfg, err, sizeof(err), NULL) && strstr(err, "scopes_supported") != NULL);
+  femu_arena_destroy(&arena);
+}
+
+/* The used-credential set alone (idp_signers.rs `used_credentials_tests`): reserved once and released on failure,
+   remembered until its token expires, an expired one never kept, the capacity forgetting the one expiring first,
+   namespaces apart, and the daemon's forgotten at its reset while a named session's stay. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_used_set(void) {
+  femu_oidc_used_t *u = NULL;
+  uint8_t ns[32] = {1}, ns2[32] = {2}, k[32] = {9}, k2[32] = {8};
+  CHECK(!femu_oidc_used_contains(u, ns, k, 0));
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 10) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 11) == FEMU_OIDC_USED_TAKEN);
+  CHECK(femu_oidc_used_reserve(&u, ns2, k, false, 100, 11) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_contains(u, ns, k, 99) && !femu_oidc_used_contains(u, ns, k2, 99));
+  femu_oidc_used_release(u, ns, k);
+  CHECK(!femu_oidc_used_contains(u, ns, k, 12) && femu_oidc_used_contains(u, ns2, k, 12));
+  femu_oidc_used_release(u, ns, k); /* releasing an absent one changes nothing */
+  CHECK(femu_oidc_used_count(u) == 1U);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 13) == FEMU_OIDC_USED_RESERVED);
+  CHECK(!femu_oidc_used_contains(u, ns, k, 100)); /* expired at its exp */
+  CHECK(femu_oidc_used_count(u) == 0U);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 50, 50) == FEMU_OIDC_USED_RESERVED); /* already expired: not kept */
+  CHECK(femu_oidc_used_count(u) == 0U);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 51, 50) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_count(u) == 1U);
+  CHECK(femu_oidc_used_reserve(&u, ns2, k2, false, 500, 50) == FEMU_OIDC_USED_RESERVED);
+  femu_oidc_used_forget_daemon(u);
+  CHECK(!femu_oidc_used_contains(u, ns, k, 50) && femu_oidc_used_contains(u, ns2, k2, 50));
+  femu_oidc_used_forget_namespace(u, ns2);
+  CHECK(femu_oidc_used_count(u) == 0U);
+  /* The capacity: 10000 kept, the next forgets the one expiring first. */
+  for (uint32_t i = 0U; i < 10000U; i++) {
+    uint8_t key[32] = {0};
+    memcpy(key, &i, sizeof(i));
+    CHECK(femu_oidc_used_reserve(&u, ns, key, true, 1000 + (int64_t)(i == 4321U ? 0 : 1) + (int64_t)i % 7, 0) == FEMU_OIDC_USED_RESERVED);
+  }
+  CHECK(femu_oidc_used_count(u) == 10000U);
+  uint8_t first[32] = {0};
+  uint32_t n4321 = 4321U;
+  memcpy(first, &n4321, sizeof(n4321));
+  /* Key 4321 expires at 1000 + 0 + 4321 % 7 = 1002, keys with i % 7 == 0 at 1001: the earliest is one of those. */
+  uint8_t key0[32] = {0};
+  CHECK(femu_oidc_used_contains(u, ns, key0, 0));
+  uint8_t late[32] = {0};
+  late[31] = 1U; /* no key of the loop above has a last byte */
+  CHECK(femu_oidc_used_reserve(&u, ns, late, true, 5000, 0) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_count(u) == 10000U);
+  CHECK(femu_oidc_used_contains(u, ns, late, 0) && femu_oidc_used_contains(u, ns, first, 0));
+  size_t at_1001 = 0U;
+  for (uint32_t i = 0U; i < 10000U; i += 7U) {
+    uint8_t key[32] = {0};
+    memcpy(key, &i, sizeof(i));
+    if (femu_oidc_used_contains(u, ns, key, 0)) at_1001++;
+  }
+  CHECK(at_1001 == (10000U + 6U) / 7U - 1U);
+  femu_oidc_used_destroy(u);
+}

@@ -505,6 +505,22 @@ static bool idp_load(const femu_services_t *svc, femu_slice_t id, femu_arena_t *
   return true;
 }
 
+bool auth_oidc_config_get(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena, bool *out_found,
+                          auth_oidc_config_t *out) {
+  memset(out, 0, sizeof(*out));
+  idp_oidc_t c;
+  uint64_t seq = 0U;
+  if (!idp_load(svc, id, arena, out_found, &seq, &c)) return false;
+  if (*out_found) {
+    out->enabled = c.enabled;
+    out->client_id = c.client_id;
+    out->issuer = c.issuer;
+    out->id_token = c.id_token;
+    out->code = c.code;
+  }
+  return true;
+}
+
 static bool idp_store(femu_services_t *svc, const idp_oidc_t *c, uint64_t seq, bool bump_seq, femu_arena_t *arena) {
   femu_slice_t key = idp_key(arena, c->id), value;
   if (key.ptr == NULL || !idp_write_stored(c, seq, arena, &value)) return false;
