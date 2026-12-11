@@ -1,0 +1,3 @@
+Profile: strict, production, emulator
+Block: absent, empty, any, offAny, enabled, authEnforced, firestoreUnenforced
+Only: default, appcheck, functions, auth, firestore, database

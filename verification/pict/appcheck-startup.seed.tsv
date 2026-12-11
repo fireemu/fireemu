@@ -1,0 +1,11 @@
+Profile	Block	Only
+strict	absent	default
+strict	any	functions
+strict	offAny	appcheck
+production	absent	appcheck
+production	any	appcheck
+emulator	absent	default
+emulator	any	appcheck
+strict	authEnforced	auth
+strict	authEnforced	database
+strict	firestoreUnenforced	firestore

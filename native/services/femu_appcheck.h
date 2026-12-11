@@ -59,6 +59,14 @@ typedef enum {
   FEMU_APPCHECK_SVC_COUNT
 } femu_appcheck_service_t;
 
+/* The `--only` names that participate in App Check activation. */
+#define FEMU_APPCHECK_TARGET_AUTH (1U << FEMU_APPCHECK_SVC_AUTH)
+#define FEMU_APPCHECK_TARGET_FIRESTORE (1U << FEMU_APPCHECK_SVC_FIRESTORE)
+#define FEMU_APPCHECK_TARGET_STORAGE (1U << FEMU_APPCHECK_SVC_STORAGE)
+#define FEMU_APPCHECK_TARGET_FUNCTIONS (1U << FEMU_APPCHECK_SVC_FUNCTIONS)
+#define FEMU_APPCHECK_TARGET_APPCHECK (1U << FEMU_APPCHECK_SVC_EXCHANGE)
+#define FEMU_APPCHECK_TARGET_ALL ((1U << FEMU_APPCHECK_SVC_COUNT) - 1U)
+
 /* The privileged credential a route verified before asking for a bypass. Never inferred from a path. */
 typedef enum {
   FEMU_APPCHECK_BYPASS_NONE = 0,
@@ -121,7 +129,13 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
 
 /* Whether the exchange, the JWKS and the management routes are served (`appCheck.enabled`). */
 bool femu_appcheck_is_served(const femu_appcheck_t *ac);
+bool femu_appcheck_is_implicit(const femu_appcheck_t *ac);
+/* Apply the daemon's service selection after validating the complete configuration. */
+void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_implicit);
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service);
+femu_appcheck_mode_t femu_appcheck_selected_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service);
+/* Start the implicit key's worker. The reactor may subsequently wait for it on first key use. */
+bool femu_appcheck_prewarm(femu_appcheck_t *ac);
 
 typedef struct {
   const char *kid;

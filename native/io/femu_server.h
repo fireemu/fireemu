@@ -67,7 +67,8 @@ typedef struct {
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
   bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
   uint16_t storage_port;     /* Its port (`0` = ephemeral) */
-  const char *appcheck_config_json; /* Optional configuration document carrying `appCheck` (`NULL` = disabled) */
+  const char *appcheck_config_json; /* Optional configuration document carrying `appCheck`. */
+  const unsigned *appcheck_targets; /* Daemon's selected App Check targets; NULL keeps embedded defaults. */
   const femu_profile_t *profile;    /* The compatibility profile (`NULL` = the emulator profile); copied */
   femu_slice_t firestore_rules;     /* Security Rules loaded before the server is ready (empty = none) */
   femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */

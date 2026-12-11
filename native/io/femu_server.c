@@ -787,27 +787,35 @@ static const char *server_bucket_project(const void *ctx, femu_slice_t bucket) {
   return srv->sessions != NULL ? femu_sessions_project_of_bucket(srv->sessions, bucket) : NULL;
 }
 
-static bool init_appcheck(femu_server_t *srv, const char *config_json) {
+static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->services.appcheck = femu_appcheck_create();
   if (srv->services.appcheck == NULL) return false;
   if (!draw_storage_capability(srv)) {
     fprintf(stderr, "femu_server_init: cannot draw the Storage capability\n");
     return false;
   }
-  if (config_json == NULL) return true;
+  const char *config_json = cfg->appcheck_config_json;
   char err[256] = {0};
-  if (!femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
+  if (config_json != NULL &&
+      !femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
     fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
     return false;
   }
+  if (cfg->appcheck_targets != NULL) {
+    const femu_profile_t *profile = &srv->services.profile;
+    bool development = profile->kind == FEMU_PROFILE_STRICT && !profile->production_exact;
+    femu_appcheck_select(srv->services.appcheck, *cfg->appcheck_targets, development);
+  }
   /* The reference prepares the key before publishing a daemon with explicitly enabled App Check. */
-  if (femu_appcheck_is_served(srv->services.appcheck) && femu_appcheck_key_id(srv->services.appcheck) == NULL) {
+  if (femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck) &&
+      femu_appcheck_key_id(srv->services.appcheck) == NULL) {
     fprintf(stderr, "femu_server_init: cannot prepare the App Check signing key\n");
     return false;
   }
   /* Reference `main.rs` `child_environment` 3360-3371: the endpoint carries the capability only while Storage App
    * Check is `enforced` and server-side requests are admitted by capability. */
   srv->storage_capability_published =
+      config_json != NULL &&
       femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_ENFORCED &&
       config_asks_for_storage_capability(config_json);
   return true;
@@ -3921,6 +3929,13 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
     if (n <= 0 || (size_t)n >= cap - len) return false;
     len += (size_t)n;
   }
+  if (femu_appcheck_is_served(srv->services.appcheck)) {
+    int n = snprintf(out + len, cap - len,
+                     ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"127.0.0.1:%u\","
+                     "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"",
+                     (unsigned)srv->bound_http_port, (unsigned)srv->bound_http_port);
+    if (n <= 0 || (size_t)n >= cap - len) return false;
+  }
   return true;
 }
 
@@ -3998,7 +4013,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     femu_server_destroy(srv);
     return false;
   }
-  if (!init_appcheck(srv, cfg->appcheck_config_json)) {
+  if (!init_appcheck(srv, cfg)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -4101,9 +4116,15 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     }
   }
 
+  /* Start after launching the Functions worker, but before publishing the endpoint descriptor. */
+  if (femu_appcheck_is_implicit(srv->services.appcheck) && !femu_appcheck_prewarm(srv->services.appcheck)) {
+    fprintf(stderr, "femu_server_init: cannot start the App Check key worker\n");
+    femu_server_destroy(srv);
+    return false;
+  }
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
     char desc[1536];
-    char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
+    char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U + 160U];
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
       femu_server_destroy(srv);
       return false;

@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <poll.h>
 
+#include "femu_product_registry.h"
 #include "femu_ui.h"
 #include "femu_ui_assets.h"
 
@@ -27,6 +28,8 @@
   X(test_ui_1_control_front)      \
   X(test_ui_1_unwired)            \
   X(test_ui_1_appcheck_summary)  \
+  X(test_ui_1_appcheck_implicit) \
+  X(test_ui_1_appcheck_startup_pict) \
   X(test_ui_1_forward_path)       \
   X(test_ui_1_bodies)             \
   X(test_ui_1_firestore_watch)    \
@@ -1155,6 +1158,111 @@ static FEMU_TEST_NOINLINE void test_ui_1_appcheck_summary(void) {
   ui1_api(&srv, "GET", target, NULL, UI1_RESP);
   CHECK(ui1_has(g_ui1_resp, 200U, "\"kid\":\"fireemu-app-check-"));
   femu_server_destroy(&srv);
+}
+
+/* Test-build state that distinguishes an idle signer from a pending worker. */
+extern bool femu_appcheck_debug_key_started(const femu_appcheck_t *ac);
+
+/* The UI observes the implicit key, while JWKS waits for the same worker if it is still preparing it. */
+static FEMU_TEST_NOINLINE void test_ui_1_appcheck_implicit(void) {
+  femu_server_config_t cfg = {.project_id = "demo-ui",
+                              .appcheck_config_json = "{\"appCheck\":{\"debugTokens\":\"any\"}}"};
+  femu_ui_enable(&cfg, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(femu_appcheck_debug_key_started(srv.services.appcheck));
+  static const char summary[] = "/ui/api/appcheck/config";
+  ui1_api(&srv, "GET", summary, NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"enabled\":true"));
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"apps\":[]") && ui1_has(g_ui1_resp, 200U, "\"tokenTtlSeconds\":3600"));
+  static const char jwks[] = "GET /v1/jwks HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  ui1_exchange(&srv, srv.bound_http_port, (const uint8_t *)jwks, sizeof(jwks) - 1U, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, "\"kid\":\"fireemu-app-check-"));
+  char key_field[64];
+  const char *key = strstr(ui1_body(g_ui1_resp), "\"kid\":\"");
+  CHECK(key != NULL && sscanf(key, "%63[^,]", key_field) == 1);
+  ui1_api(&srv, "GET", summary, NULL, UI1_RESP);
+  CHECK(ui1_has(g_ui1_resp, 200U, key_field));
+  femu_server_destroy(&srv);
+
+  /* Shutdown can occur while the key is still being prepared. */
+  CHECK(femu_server_init(&srv, &cfg));
+  femu_server_destroy(&srv);
+}
+
+/* The service selection table preserves configured admission on the C server's shared listeners. */
+static FEMU_TEST_NOINLINE void test_ui_1_appcheck_startup_pict(void) {
+  static const struct {
+    const char *name;
+    const char *config;
+    bool open;
+    bool enabled;
+    femu_appcheck_mode_t auth;
+    femu_appcheck_mode_t firestore;
+  } blocks[] = {
+      {"absent", NULL, false, false, FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_OFF},
+      {"empty", "{\"appCheck\":{}}", false, false, FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_OFF},
+      {"any", "{\"appCheck\":{\"debugTokens\":\"any\"}}", true, false, FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_OFF},
+      {"offAny", "{\"appCheck\":{\"enabled\":false,\"debugTokens\":\"any\"}}", false, false,
+       FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_OFF},
+      {"enabled", "{\"appCheck\":{\"enabled\":true}}", false, true, FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_OFF},
+      {"authEnforced", "{\"appCheck\":{\"enabled\":true,\"services\":{\"auth\":\"enforced\"}}}", false, true,
+       FEMU_APPCHECK_MODE_ENFORCED, FEMU_APPCHECK_MODE_OFF},
+      {"firestoreUnenforced", "{\"appCheck\":{\"enabled\":true,\"services\":{\"firestore\":\"unenforced\"}}}",
+       false, true, FEMU_APPCHECK_MODE_OFF, FEMU_APPCHECK_MODE_UNENFORCED},
+  };
+  FILE *table = fopen("verification/pict/appcheck-startup.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[16], name[24], only[16];
+    CHECK(sscanf(row, "%15s %23s %15s", profile, name, only) == 3);
+    size_t i = 0U;
+    while (i < sizeof(blocks) / sizeof(blocks[0]) && strcmp(blocks[i].name, name) != 0) i++;
+    CHECK(i < sizeof(blocks) / sizeof(blocks[0]));
+    bool defaults = strcmp(only, "default") == 0;
+    bool auth = defaults || strcmp(only, "auth") == 0;
+    bool firestore = defaults || strcmp(only, "firestore") == 0;
+    bool dependency = defaults || strcmp(only, "appcheck") == 0 || strcmp(only, "functions") == 0;
+    bool development = strcmp(profile, "strict") == 0;
+    bool implicit = blocks[i].open || (blocks[i].config == NULL && development);
+    bool served = (dependency && (implicit || blocks[i].enabled)) ||
+                  (auth && blocks[i].auth != FEMU_APPCHECK_MODE_OFF) ||
+                  (firestore && blocks[i].firestore != FEMU_APPCHECK_MODE_OFF);
+    char err[128];
+    femu_product_selection_t selection;
+    CHECK(femu_product_selection_parse(defaults ? NULL : only, &selection, err, sizeof(err)));
+    femu_appcheck_t *ac = femu_appcheck_create();
+    CHECK(ac != NULL);
+    if (blocks[i].config != NULL) {
+      CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(blocks[i].config), err, sizeof(err)));
+    }
+    femu_appcheck_select(ac, selection.appcheck_targets, development);
+    CHECK(femu_appcheck_is_served(ac) == served && femu_appcheck_is_implicit(ac) == (served && implicit));
+    CHECK(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH) == (auth ? blocks[i].auth : FEMU_APPCHECK_MODE_OFF));
+    CHECK(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) ==
+          (firestore ? blocks[i].firestore : FEMU_APPCHECK_MODE_OFF));
+    CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_AUTH) == blocks[i].auth);
+    CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == blocks[i].firestore);
+    femu_appcheck_destroy(ac);
+    if (strcmp(name, "offAny") == 0) {
+      femu_profile_t effective;
+      femu_profile_init(&effective);
+      femu_profile_set(&effective, strcmp(profile, "emulator") == 0 ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT);
+      femu_profile_set_production_exact(&effective, strcmp(profile, "production") == 0);
+      femu_server_config_t cfg = {.project_id = "demo-ui", .profile = &effective,
+                                  .appcheck_config_json = blocks[i].config,
+                                  .appcheck_targets = &selection.appcheck_targets};
+      femu_server_t srv;
+      CHECK(femu_server_init(&srv, &cfg));
+      CHECK(!femu_appcheck_debug_key_started(srv.services.appcheck));
+      femu_server_destroy(&srv);
+    }
+    rows++;
+  }
+  CHECK(rows >= 40U && fclose(table) == 0);
 }
 
 /* A forwarded path cannot leave its prefix: `.`, `..` and their percent-encoded spellings are refused. */

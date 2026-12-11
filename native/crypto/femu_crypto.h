@@ -210,6 +210,8 @@ typedef struct {
 } femu_rsa2048_key_t;
 
 bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key);
+/* Like the synchronous generator, with cancellation between prime candidates when `cancel` is non-NULL. */
+bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cancel)(const void *), const void *ctx);
 void femu_rsa2048_wipe(femu_rsa2048_key_t *key);
 void femu_rsa2048_public_modulus(const femu_rsa2048_key_t *key, uint8_t out_n_be[FEMU_RSA2048_BYTES]);
 

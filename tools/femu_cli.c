@@ -7,6 +7,7 @@
 #include "femu_arena.h"
 #include "femu_cel.h"
 #include "femu_clock.h"
+#include "femu_appcheck.h"
 #include "femu_config.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
@@ -1417,31 +1418,33 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  femu_product_selection_t selection;
+  char only_err[256] = {0};
+  if (!femu_product_selection_parse(only_arg, &selection, only_err, sizeof(only_err))) {
+    fprintf(stderr, "femu_cli up: %s\n", only_err);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
+  }
+  cfg.appcheck_targets = &selection.appcheck_targets;
+  bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
+
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
-  if (cfg.functions_dir == NULL && !owned.has_firebase_json &&
-      (only_arg == NULL || strstr(only_arg, "functions") != NULL)) {
+  if (cfg.functions_dir == NULL && !owned.has_firebase_json && functions_selected) {
     discover_firebase_json_functions_dir(auto_fn_dir, sizeof(auto_fn_dir));
     if (auto_fn_dir[0] != '\0') {
       cfg.functions_dir = auto_fn_dir;
     }
   }
-  if (only_arg != NULL && strstr(only_arg, "functions") == NULL) {
+  if (!functions_selected) {
     cfg.functions_dir = NULL;
   }
 
   /* The products with a port of their own: the configuration's `daemon.<name>Port`, then `firebase.json`'s
    * `emulators.<name>`, then the flag; `--only` decides which of them start (`femu_product_registry.h`). */
   {
-    femu_product_selection_t selection;
-    char only_err[256] = {0};
-    if (!femu_product_selection_parse(only_arg, &selection, only_err, sizeof(only_err))) {
-      fprintf(stderr, "femu_cli up: %s\n", only_err);
-      free(appcheck_config);
-      up_owned_free(&owned);
-      return 2;
-    }
     femu_product_port_request_t requests[FEMU_PRODUCT_COUNT];
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       femu_product_port_request_init(&requests[id], (femu_product_id_t)id);
