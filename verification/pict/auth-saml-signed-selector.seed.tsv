@@ -1,0 +1,8 @@
+Path	Query	Token
+project	first	first
+project	first	second
+project	first	project
+first	first	first
+first	first	second
+first	second	second
+project	omitted	first

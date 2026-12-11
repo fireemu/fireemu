@@ -9,7 +9,8 @@
   X(test_strict_saml_config_state_transitions)  \
   X(test_strict_saml_config_tenant_selector)  \
   X(test_strict_saml_config_tenant_snapshot)  \
-  X(test_strict_saml_config_management_query)
+  X(test_strict_saml_config_management_query)  \
+  X(test_strict_saml_config_signed_selector)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -594,4 +595,59 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_management_query(void) {
   }
   CHECK(feof(table) && rows >= 6U);
   CHECK(fclose(table) == 0);
+}
+
+static size_t samlc_scope_index(const char *label) {
+  if (strcmp(label, "project") == 0) return 0U;
+  if (strcmp(label, "first") == 0) return 1U;
+  CHECK(strcmp(label, "second") == 0);
+  return 2U;
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_signed_selector(void) {
+  a7_env_t a;
+  a7_open(&a, true, true, false);
+  sac_env_t *e = &a.x.e;
+  const char *tenants[] = {NULL, a7_tenant(&a, "p1"), a7_tenant(&a, "p1")};
+  const char *items[3];
+  const char *tokens[3];
+  for (size_t i = 0U; i < 3U; i++) {
+    const char *collection = tenants[i] == NULL ? SAMLC_PATH :
+      sat_path(e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenants[i], "inboundSamlConfigs");
+    items[i] = sa5_fmt(e, "%s/saml.token", collection);
+    CHECK(samlc_create(e, collection, "saml.token", kSamlcValid) == 200U);
+    CHECK(a7_create_u1(&a, "p1", tenants[i]) == 200U);
+    tokens[i] = a7_sign_in(&a, "p1", tenants[i]);
+    CHECK(tokens[i] != NULL);
+  }
+
+  FILE *table = fopen("verification/pict/auth-saml-signed-selector.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Path\tQuery\tToken\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char path[24], query[24], token[24];
+    CHECK(sscanf(line, "%23s %23s %23s", path, query, token) == 3);
+    size_t path_scope = samlc_scope_index(path);
+    bool has_query = strcmp(query, "omitted") != 0;
+    bool has_token = strcmp(token, "omitted") != 0;
+    size_t selected = has_query ? samlc_scope_index(query) : path_scope;
+    size_t token_scope = has_token ? samlc_scope_index(token) : 0U;
+    bool refused = has_query && ((path_scope != 0U && path_scope != selected) || (has_token && selected != token_scope));
+    const char *params = has_query ? sa5_fmt(e, "updateMask=enabled&tenantId=%s", tenants[selected]) : "updateMask=enabled";
+    const char *body = has_token ? sa5_fmt(e, "{\"enabled\":false,\"idToken\":\"%s\"}", tokens[token_scope]) :
+                                   "{\"enabled\":false}";
+    CHECK(sac_owner(e, "PATCH", items[path_scope], params, body) == (refused ? 400U : 200U));
+    if (refused) CHECK(sac_has(e, "TENANT_ID_MISMATCH"));
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(sac_owner(e, "GET", items[i], "", "") == 200U);
+      CHECK(sac_has(e, "\"enabled\":true") == (refused || selected != i));
+    }
+    if (!refused) CHECK(sac_owner(e, "PATCH", items[selected], "updateMask=enabled", "{\"enabled\":true}") == 200U);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 7U);
+  CHECK(fclose(table) == 0);
+  a7_close(&a);
 }

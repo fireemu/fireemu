@@ -1044,6 +1044,18 @@ bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_r
   return tn_saml_selector_error(arena, tn_saml_method_matches(&normalized, req->method), "INVALID_ARGUMENT", AUTH_OUT);
 }
 
+/* An explicit query tenant must agree with a verified body token even though the owner authorizes the operation. */
+static bool tn_saml_signed_token_conflicts(const femu_services_t *svc, const femu_json_val_t *body,
+                                           femu_slice_t requested, femu_arena_t *arena) {
+  if (requested.ptr == NULL || !svc->profile.id_token_signing_session_rsa) return false;
+  femu_slice_t token = auth_json_str_member(body, "idToken");
+  femu_json_val_t claims;
+  if (token.len == 0U || !auth_decode_session_jwt(svc, token, arena, &claims) ||
+      auth_json_str_member(&claims, "aud").ptr == NULL) return false;
+  const femu_json_val_t *firebase = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
+  return !femu_slice_eq(auth_json_str_member(firebase, "tenant"), requested);
+}
+
 static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
                            femu_slice_t current_project, femu_slice_t path_tenant, femu_arena_t *arena,
                            auth_tenant_scope_t *scope, uint16_t *out_status, const char **out_reason,
@@ -1063,13 +1075,13 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
     femu_json_val_t body;
     if (femu_json_parse(req->body, arena, &body) == FEMU_JSON_OK) {
       const femu_json_val_t *tenant = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
-      if (tenant != NULL && tenant->kind == FEMU_JSON_STRING &&
-          (target.ptr == NULL || !femu_slice_eq(tenant->u.str_val, target))) {
+      if ((tenant != NULL && tenant->kind == FEMU_JSON_STRING &&
+           (target.ptr == NULL || !femu_slice_eq(tenant->u.str_val, target))) ||
+          tn_saml_signed_token_conflicts(svc, &body, requested, arena)) {
         return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
       }
-    } else if (arena->allocation_failed) {
-      return auth_reply_oom(arena, AUTH_OUT);
     }
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   }
   bool project_matches = femu_slice_eq(rp->segments[v + 2U], current_project);
   uint64_t inc;
