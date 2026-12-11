@@ -679,7 +679,7 @@ bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_aren
 }
 
 /* `Credentials::user`: whether an `auth=` ID token presented to `ns` names a user, and the `auth` it gives. */
-static bool token_names_user(const rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth) {
+static bool token_names_user(const rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth, bool *oom) {
   const femu_rtdb_rest_options_t *options = &call->db->options;
   femu_slice_t claims;
   if (options->id_tokens != NULL) {
@@ -687,13 +687,12 @@ static bool token_names_user(const rest_call_t *call, femu_slice_t token, const 
   } else if (!femu_rtdb_jwt_claims_text(token, call->arena, &claims)) {
     return false;
   }
-  bool oom;
-  /* Memory that ran out names no one: the request is judged as anonymous or refused, never granted more. */
-  return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, &oom);
+  return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom);
 }
 
-/* `Access::from_rest`: false for a credential the strict profile refuses (or one whose Rules input does not read). */
-static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params, femu_rtdb_access_t *out) {
+/* `Access::from_rest`: resolve credentials and report allocation failure while building the Rules identity. */
+static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params, femu_rtdb_access_t *out, bool *oom) {
+  *oom = false;
   bool strict = call->db->options.credentials_strict;
   femu_slice_t authorization, token, text;
   bool has_token = false;
@@ -729,12 +728,12 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
     return true;
   }
   const femu_rtdb_json_t *auth = NULL;
-  if (token_names_user(call, token, &auth)) {
+  if (token_names_user(call, token, &auth, oom)) {
     *out = FEMU_RTDB_ACCESS_USER;
     call->auth = auth;
     return true;
   }
-  if (strict) return false;
+  if (strict || *oom) return false;
   *out = FEMU_RTDB_ACCESS_ANONYMOUS;
   return true;
 }
@@ -780,8 +779,14 @@ static void refuse_read(femu_rtdb_refusal_t *refusal, bool streaming) {
 static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, bool streaming, bool data_read,
                            femu_rtdb_refusal_t *refusal) {
   call->auth = NULL;
-  if (access_from_rest(call, params, &call->access)) return true;
+  bool oom;
+  if (access_from_rest(call, params, &call->access, &oom)) return true;
   call->auth = NULL;
+  /* Rules may grant access to anonymous requests, so exhausted identity construction must refuse the request. */
+  if (oom) {
+    refuse_read(refusal, streaming);
+    return false;
+  }
   /* What production answered in the G10 recording, for a data read that is not an event stream and only under the
    * strict profile: an access token other than the owner's is an unauthorized request; an opaque `auth=` token
    * names no one, so the request is unauthenticated and no identity is granted. */
