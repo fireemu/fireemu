@@ -1539,6 +1539,19 @@ static int cmd_up(int argc, char **argv) {
                     "the emulator profile\n");
   }
 
+  if (cfg.has_firestore_create_time) {
+    cfg.clock_start = femu_server_config_clock_start(&cfg);
+    if (femu_i128_cmp(cfg.firestore_create_time, cfg.clock_start) > 0) {
+      char created[FEMU_RFC3339_MAX_BYTES], start[FEMU_RFC3339_MAX_BYTES];
+      (void)femu_format_rfc3339(cfg.firestore_create_time, false, created, NULL);
+      (void)femu_format_rfc3339(cfg.clock_start, false, start, NULL);
+      fprintf(stderr, "error: firestore.databaseCreateTime %s is after the clock start %s\n", created, start);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
+  }
+
   femu_server_t srv;
   if (!femu_server_init(&srv, &cfg)) {
     fprintf(stderr, "femu_cli up: failed to initialize server\n");

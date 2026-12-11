@@ -318,6 +318,9 @@ typedef struct {
 #define FEMU_SERVER_TX_CONTENTION_WAIT_MS 15000U
 #define FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS 20000U
 
+/* Resolves an explicit or frozen startup clock, or samples realtime for an unpinned default. */
+femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg);
+
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 void femu_server_destroy(femu_server_t *srv);
 

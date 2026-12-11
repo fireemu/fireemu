@@ -10542,57 +10542,6 @@ static void fs_list_parameter_message(svc_buf_t *b, const char *field, const cha
   (void)sbuf_put_byte(b, '"');
 }
 
-static bool fs_list_time_digit(femu_slice_t text, size_t at) {
-  return at < text.len && text.ptr[at] >= '0' && text.ptr[at] <= '9';
-}
-
-/* The clock parser reports the failing offset. Resolve the expected token for the REST diagnostic. */
-static const char *fs_list_time_expected(femu_slice_t text, size_t at) {
-  static const char *const kSyntax[] = {
-      "four-digit year", "four-digit year", "four-digit year", "four-digit year", "'-' after year",
-      "two-digit month", "two-digit month", "'-' after month", "two-digit day", "two-digit day",
-      "'T' date-time separator", "two-digit hour", "two-digit hour", "':' after hour",
-      "two-digit minute", "two-digit minute", "':' after minute", "two-digit second", "two-digit second",
-  };
-  if (at < sizeof(kSyntax) / sizeof(kSyntax[0])) {
-    if (fs_list_time_digit(text, at)) {
-      switch (at) {
-        case 5U: return "month 01-12";
-        case 8U: return "valid day of month";
-        case 11U: return "hour 00-23";
-        case 14U: return "minute 00-59";
-        case 17U: return "second 00-59";
-        default: break;
-      }
-    }
-    return kSyntax[at];
-  }
-  size_t zone = 19U;
-  if (text.len > zone && text.ptr[zone] == '.') {
-    zone++;
-    if (!fs_list_time_digit(text, zone)) return "fractional digits after '.'";
-    while (zone < at && fs_list_time_digit(text, zone)) zone++;
-    if (zone == 29U && fs_list_time_digit(text, zone)) return "at most nine fractional digits";
-  }
-  if (zone == at || zone >= text.len) return "'Z' or numeric offset";
-  if (text.ptr[zone] == '+' || text.ptr[zone] == '-') {
-    switch (at - zone) {
-      case 1U:
-      case 2U: return "two-digit offset hour";
-      case 3U: return "':' in offset";
-      case 4U:
-      case 5U: return "two-digit offset minute";
-      case 6U:
-        if (text.ptr[zone + 1U] > '2' ||
-            (text.ptr[zone + 1U] == '2' && text.ptr[zone + 2U] > '3') ||
-            text.ptr[zone + 4U] > '5') return "offset within +-23:59";
-        break;
-      default: break;
-    }
-  }
-  return "end of input";
-}
-
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */
 static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t proj,
@@ -10695,7 +10644,7 @@ static bool rest_list_documents(femu_services_t *svc,
     (void)sbuf_puts(&message, "invalid timestamp ");
     fs_put_rust_debug_str(&message, q_rt);
     const char *suffix = fs_fmt(arena, ": invalid RFC 3339 timestamp at byte %zu: expected %s",
-                               offset, fs_list_time_expected(q_rt, offset));
+                               offset, femu_rfc3339_expected(q_rt, offset));
     if (suffix == NULL) message.oom = true;
     else (void)sbuf_puts(&message, suffix);
     return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);

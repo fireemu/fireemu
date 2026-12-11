@@ -239,6 +239,57 @@ static bool expect_byte(const uint8_t *b, size_t len, size_t *pos, uint8_t want)
   return true;
 }
 
+static bool rfc3339_diagnostic_digit(femu_slice_t text, size_t at) {
+  return at < text.len && text.ptr[at] >= '0' && text.ptr[at] <= '9';
+}
+
+/* The clock parser reports the failing offset. Resolve the expected token for that offset. */
+const char *femu_rfc3339_expected(femu_slice_t text, size_t at) {
+  static const char *const kSyntax[] = {
+      "four-digit year", "four-digit year", "four-digit year", "four-digit year", "'-' after year",
+      "two-digit month", "two-digit month", "'-' after month", "two-digit day", "two-digit day",
+      "'T' date-time separator", "two-digit hour", "two-digit hour", "':' after hour",
+      "two-digit minute", "two-digit minute", "':' after minute", "two-digit second", "two-digit second",
+  };
+  if (at < sizeof(kSyntax) / sizeof(kSyntax[0])) {
+    if (rfc3339_diagnostic_digit(text, at)) {
+      switch (at) {
+        case 5U: return "month 01-12";
+        case 8U: return "valid day of month";
+        case 11U: return "hour 00-23";
+        case 14U: return "minute 00-59";
+        case 17U: return "second 00-59";
+        default: break;
+      }
+    }
+    return kSyntax[at];
+  }
+  size_t zone = 19U;
+  if (text.len > zone && text.ptr[zone] == '.') {
+    zone++;
+    if (!rfc3339_diagnostic_digit(text, zone)) return "fractional digits after '.'";
+    while (zone < at && rfc3339_diagnostic_digit(text, zone)) zone++;
+    if (zone == 29U && rfc3339_diagnostic_digit(text, zone)) return "at most nine fractional digits";
+  }
+  if (zone == at || zone >= text.len) return "'Z' or numeric offset";
+  if (text.ptr[zone] == '+' || text.ptr[zone] == '-') {
+    switch (at - zone) {
+      case 1U:
+      case 2U: return "two-digit offset hour";
+      case 3U: return "':' in offset";
+      case 4U:
+      case 5U: return "two-digit offset minute";
+      case 6U:
+        if (text.ptr[zone + 1U] > '2' ||
+            (text.ptr[zone + 1U] == '2' && text.ptr[zone + 2U] > '3') ||
+            text.ptr[zone + 4U] > '5') return "offset within +-23:59";
+        break;
+      default: break;
+    }
+  }
+  return "end of input";
+}
+
 femu_clock_err_t femu_parse_rfc3339(femu_slice_t input,
                                     femu_i128_t *out_instant,
                                     size_t *out_err_offset) {

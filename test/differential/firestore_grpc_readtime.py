@@ -65,13 +65,14 @@ def rpc(host, method, request, root):
     return status, bodyfile.read_bytes()
 
 
-def probe(binary, reference, profile, rows, configured_creation=False):
+def probe(binary, reference, profile, rows, creation_offset=None):
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         ready, config = root / "ready", root / "fireemu.json"
         settings = {"schemaVersion": 1, "profile": profile, "daemon": {"clockStart": "2026-02-01T08:00:00Z"}}
-        if configured_creation:
-            settings["firestore"] = {"databaseCreateTime": "2026-02-01T07:59:59Z"}
+        if creation_offset is not None:
+            creation = {-1: "2026-02-01T07:59:59Z", 0: "2026-02-01T08:00:00Z"}[creation_offset]
+            settings["firestore"] = {"databaseCreateTime": creation}
         config.write_text(json.dumps(settings))
         args = [binary, "up", "--only", "firestore", "--project", "demo-read-time", "--http-port", "0",
                 "--firestore-port", "0", "--ready-file", ready, "--config", config, "--owner-stdin"]
@@ -108,10 +109,11 @@ def probe(binary, reference, profile, rows, configured_creation=False):
                 request(host, "PATCH", f"/v1/{DOCUMENT.decode()}",
                         {"fields": {"v": {"integerValue": str(value)}}})
 
-            if configured_creation:
-                at_creation, _ = rpc(host, "ListCollectionIds", read_request("ListCollectionIds", START - 1, 0), root)
+            if creation_offset is not None:
+                creation_seconds = START + creation_offset
+                at_creation, _ = rpc(host, "ListCollectionIds", read_request("ListCollectionIds", creation_seconds, 0), root)
                 before_creation, _ = rpc(host, "ListCollectionIds",
-                                         read_request("ListCollectionIds", START - 2, 999999000), root)
+                                         read_request("ListCollectionIds", creation_seconds - 1, 999999000), root)
                 return at_creation, before_creation
 
             advance(1)
@@ -147,6 +149,24 @@ def probe(binary, reference, profile, rows, configured_creation=False):
                 child.wait(6)
 
 
+def startup_refusal(binary, reference, profile, creation):
+    with tempfile.TemporaryDirectory() as directory:
+        config = pathlib.Path(directory) / "fireemu.json"
+        ready = pathlib.Path(directory) / "ready"
+        config.write_text(json.dumps({
+            "schemaVersion": 1, "profile": profile, "daemon": {"clockStart": "2026-02-01T08:00:00Z"},
+            "firestore": {"databaseCreateTime": creation},
+        }))
+        args = [binary, "up", "--config", config, "--only", "firestore", "--owner-stdin",
+                "--ready-file", ready, "--http-port", "0", "--firestore-port", "0"]
+        if reference:
+            args += ["--ui-port", "0", "--eventarc-port", "0"]
+        child = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6)
+        diagnostic = next((line[line.index("firestore.databaseCreateTime"):] for line in child.stderr.splitlines()
+                           if "firestore.databaseCreateTime" in line), "")
+        return child.returncode != 0, ready.exists(), diagnostic
+
+
 parser = argparse.ArgumentParser(description="Compare direct Firestore gRPC read_time selectors.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
@@ -163,9 +183,22 @@ for profile in ("emulator", "strict"):
         if reference != native:
             differences += 1
             print(profile, case, "Rust", reference, "C", native)
-    reference = probe(args.reference.resolve(), True, profile, (), configured_creation=True)
-    native = probe(args.native.resolve(), False, profile, (), configured_creation=True)
-    assert reference == native and [result["grpc-status"] for result in native] == ["0", "3"], (profile, reference, native)
-    print(f"{profile}: configured creation boundary matches")
-print(f"{len(rows) - differences} matching rows, {differences} differences")
+    for creation_offset in (-1, 0):
+        reference = probe(args.reference.resolve(), True, profile, (), creation_offset=creation_offset)
+        native = probe(args.native.resolve(), False, profile, (), creation_offset=creation_offset)
+        assert reference == native and [result["grpc-status"] for result in native] == ["0", "3"], (profile, reference, native)
+    print(f"{profile}: configured creation before and at startup matches")
+    invalid_creation = (
+        "2026-02-01T08:00:00.000001Z", "invalid", "2026-02-31T08:00:00Z", "2026-02-01T08:00:00",
+        "2026-02-01T08:00:00.Z", "2026-02-01T08:00:00+24:00", True,
+    )
+    for creation in invalid_creation:
+        expected = startup_refusal(args.reference.resolve(), True, profile, creation)
+        actual = startup_refusal(args.native.resolve(), False, profile, creation)
+        assert expected[0] and not expected[1] and expected[2]
+        if expected != actual:
+            differences += 1
+            print(profile, repr(creation), "Rust", expected, "C", actual)
+    print(f"{profile}: compared {len(invalid_creation)} startup refusals")
+print(f"Compared {len(rows)} PICT rows, {differences} differences across the matrix and startup refusals")
 raise SystemExit(1 if differences else 0)
