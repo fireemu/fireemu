@@ -1,0 +1,13 @@
+Profile	Hex	Placement
+strict	lowercase	direct
+strict	uppercase	direct
+strict	mixed	direct
+strict	bad_prefix	direct
+strict	uppercase	duplicate
+strict	mixed	percent
+emulator	lowercase	direct
+emulator	uppercase	direct
+emulator	mixed	direct
+emulator	bad_prefix	direct
+emulator	uppercase	duplicate
+emulator	mixed	percent
