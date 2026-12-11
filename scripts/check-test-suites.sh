@@ -12,13 +12,27 @@ if [ -z "$all" ]; then
   echo "check-test-suites: the test binary listed no suites" >&2
   exit 1
 fi
-all=$(printf '%s\n' "$all" | sort)
-listed=$(grep -hv '^[[:space:]]*#' test/suites/*.suite | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | sort)
-dups=$(printf '%s\n' "$listed" | uniq -d)
-missing=$(printf '%s\n' "$all" | comm -23 - "$(printf '%s\n' "$listed" | sort -u > "${TMPDIR:-/tmp}/femu-suites.$$"; echo "${TMPDIR:-/tmp}/femu-suites.$$")")
-rm -f "${TMPDIR:-/tmp}/femu-suites.$$"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/femu-suites.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+printf '%s\n' "$all" | sort > "$tmp/binary"
+sed 's/#.*//; s/[[:space:]]//g; /^$/d' test/suites/*.suite | sort > "$tmp/listed"
+uniq -d "$tmp/binary" > "$tmp/binary-dups"
+uniq -d "$tmp/listed" > "$tmp/listed-dups"
+sort -u "$tmp/binary" > "$tmp/binary-set"
+sort -u "$tmp/listed" > "$tmp/listed-set"
+comm -23 "$tmp/binary-set" "$tmp/listed-set" > "$tmp/missing"
+comm -13 "$tmp/binary-set" "$tmp/listed-set" > "$tmp/unknown"
 status=0
-if [ -n "$dups" ]; then echo "check-test-suites: 複数のファイルにあるスイート: $dups" >&2; status=1; fi
-if [ -n "$missing" ]; then echo "check-test-suites: どのファイルにも無いスイート: $missing" >&2; status=1; fi
-[ "$status" = 0 ] && echo "check-test-suites: $(printf '%s\n' "$all" | wc -l | tr -d ' ')スイートが$(/bin/ls test/suites/*.suite | wc -l | tr -d ' ')ファイルに1回ずつある"
+for entry in "binary-dups:duplicate binary suites" "listed-dups:duplicate manifest suites" "missing:missing manifest suites" "unknown:unknown manifest suites"; do
+  file=${entry%%:*}
+  label=${entry#*:}
+  if [ -s "$tmp/$file" ]; then
+    printf 'check-test-suites: %s: ' "$label" >&2
+    cat "$tmp/$file" >&2
+    status=1
+  fi
+done
+if [ "$status" = 0 ]; then
+  echo "check-test-suites: $(wc -l < "$tmp/binary-set" | tr -d ' ') suites in $(/bin/ls test/suites/*.suite | wc -l | tr -d ' ') files"
+fi
 exit "$status"
