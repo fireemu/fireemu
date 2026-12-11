@@ -4841,13 +4841,11 @@ static void rt_ui_worker_logs(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
   fn_db_puts(out, "]");
 }
 
-char *femu_fn_runtime_resources(const femu_fn_runtime_t *rt) {
+char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
-  fn_db_puts(&out, "{\"schemaVersion\":1,\"session\":\"default\",\"project\":");
-  fn_db_put_json_str(&out, rt->srv->project_id, strlen(rt->srv->project_id));
-  fn_db_printf(&out, ",\"complete\":false,\"rootBudget\":64,\"services\":[{\"service\":\"functions\","
-                     "\"gauges\":[],\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
+  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[],"
+                     "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
                rt->schedule_overlap_rejected);
   if (rt->auth_deferred_total != 0U) {
     fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_deferred\",\"count\":%" PRIu64 "}", rt->auth_deferred_total);
@@ -4855,8 +4853,7 @@ char *femu_fn_runtime_resources(const femu_fn_runtime_t *rt) {
   if (rt->auth_dropped_total != 0U) {
     fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_dropped\",\"count\":%" PRIu64 "}", rt->auth_dropped_total);
   }
-  fn_db_puts(&out, "],\"roots\":{\"total\":0,\"truncated\":true,\"items\":[]}}],"
-                   "\"errors\":[{\"service\":\"resources\",\"message\":\"Only Functions admission refusals are reported\"}]}");
+  fn_db_puts(&out, "],\"roots\":{\"total\":0,\"truncated\":true,\"items\":[]}}");
   if (out.oom) fn_db_free(&out);
   return out.buf;
 }

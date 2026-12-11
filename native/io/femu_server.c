@@ -724,31 +724,42 @@ static route_admission_t check_route_admission(const femu_server_t *srv,
   return ADMIT_OK;
 }
 
+static bool enforce_admission_with_headers(femu_server_t *srv,
+                                           femu_conn_t *c,
+                                           const femu_http1_req_t *req,
+                                           bool require_token_for_process,
+                                           bool is_privileged,
+                                           const femu_http_header_t *headers,
+                                           size_t header_count) {
+  route_admission_t adm = check_route_admission(srv, req, require_token_for_process, is_privileged);
+  if (adm == ADMIT_OK) return true;
+  uint16_t status;
+  const char *reason;
+  const char *body;
+  if (adm == ADMIT_FORBIDDEN_ORIGIN_403) {
+    status = 403U;
+    reason = "Forbidden";
+    body = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"FORBIDDEN_ORIGIN\"}}";
+  } else if (adm == ADMIT_BROWSER_TOKEN_REQUIRED_403) {
+    status = 403U;
+    reason = "Forbidden";
+    body = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need Authorization: Bearer <control token>\"}}";
+  } else {
+    status = 401U;
+    reason = "Unauthorized";
+    body = "{\"error\":{\"code\":401,\"message\":\"UNAUTHENTICATED\",\"status\":\"UNAUTHENTICATED\"}}";
+  }
+  send_http1_slice(srv, c, status, reason, "application/json", headers, header_count,
+                   femu_slice_from_cstr(body), req->keep_alive);
+  return false;
+}
+
 static bool enforce_admission_or_reply(femu_server_t *srv,
                                        femu_conn_t *c,
                                        const femu_http1_req_t *req,
                                        bool require_token_for_process,
                                        bool is_privileged) {
-  route_admission_t adm =
-      check_route_admission(srv, req, require_token_for_process, is_privileged);
-  if (adm == ADMIT_OK) return true;
-  if (adm == ADMIT_FORBIDDEN_ORIGIN_403) {
-    send_http1_json(
-        srv, c, 403U, "Forbidden",
-        "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"FORBIDDEN_ORIGIN\"}}",
-        req->keep_alive);
-  } else if (adm == ADMIT_BROWSER_TOKEN_REQUIRED_403) {
-    send_http1_json(
-        srv, c, 403U, "Forbidden",
-        "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need Authorization: Bearer <control token>\"}}",
-        req->keep_alive);
-  } else {
-    send_http1_json(
-        srv, c, 401U, "Unauthorized",
-        "{\"error\":{\"code\":401,\"message\":\"UNAUTHENTICATED\",\"status\":\"UNAUTHENTICATED\"}}",
-        req->keep_alive);
-  }
-  return false;
+  return enforce_admission_with_headers(srv, c, req, require_token_for_process, is_privileged, NULL, 0U);
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
@@ -1026,20 +1037,27 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
-  bool reads_resources = false;
-  if (!is_privileged && !is_health) {
-    /* Resource reports and Functions history/logs require a control token for browser callers. */
+  if (!is_health) {
+    /* Resolve resource diagnostics before any method or session is exposed to a browser caller. */
     femu_rest_path_t adm_rp;
     memset(&adm_rp, 0, sizeof(adm_rp));
     if (femu_rest_split_and_decode_path(p, &srv->scratch_arena, &adm_rp) == FEMU_WIRE_OK &&
         adm_rp.segment_count >= 4U &&
         femu_slice_eq(adm_rp.segments[0], femu_slice_from_cstr("v1")) &&
-        femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions")) &&
-        femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default"))) {
-      reads_resources = adm_rp.segment_count == 4U && adm_rp.custom_method.len == 0U &&
-                        femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("resources"));
-      is_privileged = reads_resources ||
+        femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions"))) {
+      if (adm_rp.segment_count == 4U && adm_rp.custom_method.len == 0U &&
+          femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("resources"))) {
+        static const femu_http_header_t k_no_store[] = {
+            {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+        if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_no_store, 1U)) return;
+        femu_server_route_reply_t report = {0};
+        femu_control_resources(srv, &report, adm_rp.segments[2], femu_slice_eq(m, femu_slice_from_cstr("GET")));
+        send_http1_slice(srv, c, report.status, report.reason, report.content_type, k_no_store, 1U, report.body, ka);
+        return;
+      }
+      is_privileged = is_privileged ||
                       (adm_rp.segment_count == 5U &&
+                       femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default")) &&
                        femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
                        (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
                         femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs"))));
@@ -1048,19 +1066,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
 
   if (!enforce_admission_or_reply(
           srv, c, req, !is_health && srv->require_control_auth, is_privileged)) {
-    return;
-  }
-
-  if (reads_resources && srv->fn_rt != NULL) {
-    static const femu_http_header_t k_no_store[] = {
-        {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
-    char *body = femu_fn_runtime_resources(srv->fn_rt);
-    if (body != NULL) {
-      send_http1_slice(srv, c, 200U, "OK", "application/json", k_no_store, 1U, femu_slice_from_cstr(body), ka);
-      free(body);
-    } else {
-      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
-    }
     return;
   }
 

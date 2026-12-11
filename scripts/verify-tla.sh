@@ -177,6 +177,9 @@ schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsInventoryHistory "$TLC_WORKERS_LIGHT"
+schedule_tlc ResourcesSessionScope "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ResourcesSessionScope foreign Scoped
+schedule_tlc_violation ResourcesSessionScope refusal NoRefusedDisclosure
 schedule_tlc_violation FunctionsWorkerLogs stale CurrentScope
 schedule_tlc_violation FunctionsWorkerLogs early CurrentScope
 schedule_tlc_violation FunctionsUiStatus count-task TaskIsNotPendingEvent

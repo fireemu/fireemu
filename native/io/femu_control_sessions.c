@@ -8,8 +8,10 @@
 #include "femu_appcheck.h"
 #include "femu_clock.h"
 #include "femu_json.h"
+#include "femu_functions_runtime.h"
 #include "femu_services.h"
 #include "femu_session_scope.h"
+#include "femu_services_internal.h"
 
 /* --- The registry --- */
 
@@ -645,6 +647,106 @@ bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_
   }
   (void)snprintf(message + n, sizeof(message) - n, "\" (POST /v1/sessions creates one)");
   return route_error(srv, reply, 404U, message);
+}
+
+static void append_resource_gauge(femu_sbuf_t *buf, const char *id, const char *measure,
+                                  const char *unit, uint64_t current, uint64_t limit) {
+  char gauge[256];
+  snprintf(gauge, sizeof(gauge),
+           "{\"id\":\"%s\",\"measure\":\"%s\",\"unit\":\"%s\",\"current\":%" PRIu64
+           ",\"limit\":%" PRIu64 ",\"reclaimable\":0}", id, measure, unit, current, limit);
+  (void)femu_sbuf_puts(buf, gauge);
+}
+
+static int resource_snapshot_order(const void *left, const void *right) {
+  return femu_slice_cmp(*(const femu_slice_t *)left, *(const femu_slice_t *)right);
+}
+
+static void append_snapshot_resources(femu_sbuf_t *buf, const femu_cow_btree_t *store,
+                                      const femu_session_snapshots_t *named) {
+  femu_slice_t names[FEMU_BTREE_MAX_SNAPSHOTS];
+  size_t count = named != NULL ? named->count : 0U;
+  if (store != NULL) {
+    for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
+      const femu_btree_snapshot_t *snap = &store->snapshots[i];
+      if (snap->valid) names[count++] = femu_slice_from_bytes((const uint8_t *)snap->name, snap->name_len);
+    }
+    qsort(names, count, sizeof(names[0]), resource_snapshot_order);
+  }
+
+  (void)femu_sbuf_puts(buf, "{\"service\":\"snapshots\",\"gauges\":[");
+  append_resource_gauge(buf, "snapshots.retained", "logical", "count", count,
+                        store != NULL ? FEMU_BTREE_MAX_SNAPSHOTS : FEMU_SESSION_SNAPSHOTS_MAX);
+  if (named != NULL || count == 0U) {
+    (void)femu_sbuf_put_byte(buf, ',');
+    append_resource_gauge(buf, "snapshots.retained_bytes", "estimate", "bytes",
+                          named != NULL ? femu_session_snapshots_bytes(named) : 0U,
+                          FEMU_SESSION_SNAPSHOT_BYTES_MAX);
+  }
+  char number[128];
+  snprintf(number, sizeof(number), "],\"refusals\":[],\"roots\":{\"total\":%zu,\"truncated\":false,\"items\":[", count);
+  (void)femu_sbuf_puts(buf, number);
+  for (size_t i = 0U; i < count; i++) {
+    const femu_session_snap_t *snap = named != NULL ? named->items[i] : NULL;
+    if (i != 0U) (void)femu_sbuf_put_byte(buf, ',');
+    (void)femu_sbuf_puts(buf, "{\"kind\":\"snapshot\",\"id\":");
+    (void)femu_sbuf_put_json_str(buf, snap != NULL ? femu_session_snap_name(snap) : names[i]);
+    if (snap != NULL) {
+      snprintf(number, sizeof(number), ",\"count\":%u,\"bytes\":%" PRIu64,
+               3U + (unsigned)femu_session_snap_has_appcheck(snap), femu_session_snap_bytes(snap));
+      (void)femu_sbuf_puts(buf, number);
+    } else {
+      (void)femu_sbuf_puts(buf, ",\"count\":null,\"bytes\":null");
+    }
+    (void)femu_sbuf_puts(buf, ",\"outstanding\":false}");
+  }
+  (void)femu_sbuf_puts(buf, "]}}");
+}
+
+void femu_control_resources(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session, bool get) {
+  const bool is_default = slice_is(session, "default");
+  const char *project = is_default ? srv->project_id :
+                        srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
+  if (project == NULL) {
+    (void)femu_control_session_not_found(srv, reply, session);
+    return;
+  }
+  if (!get) {
+    (void)route_error(srv, reply, 404U, "NOT_FOUND");
+    return;
+  }
+  femu_sbuf_t buf;
+  femu_sbuf_init(&buf, &srv->scratch_arena, 1024U);
+  (void)femu_sbuf_puts(&buf, "{\"schemaVersion\":1,\"session\":");
+  (void)femu_sbuf_put_json_str(&buf, session);
+  (void)femu_sbuf_puts(&buf, ",\"project\":");
+  (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(project));
+  (void)femu_sbuf_puts(&buf, ",\"complete\":false,\"rootBudget\":64,\"services\":[");
+  const femu_session_snapshots_t *named = is_default ? NULL : femu_session_scope_snapshots(srv->sessions, session);
+  append_snapshot_resources(&buf, is_default ? &srv->store : NULL, named);
+  if (srv->fn_rt != NULL) {
+    if (is_default) {
+      char *functions = femu_fn_runtime_resource_service(srv->fn_rt);
+      if (functions == NULL) buf.oom = true;
+      else {
+        (void)femu_sbuf_put_byte(&buf, ',');
+        (void)femu_sbuf_puts(&buf, functions);
+        free(functions);
+      }
+    } else {
+      (void)femu_sbuf_puts(&buf, ",{\"service\":\"functions\",\"gauges\":[],\"refusals\":[],"
+                              "\"roots\":{\"total\":0,\"truncated\":false,\"items\":[]}}");
+    }
+  }
+  (void)femu_sbuf_puts(&buf, "],\"errors\":[{\"service\":\"resources\","
+                          "\"message\":\"Some service collectors and default snapshot estimates are unavailable\"}]}");
+  if (!femu_sbuf_finish_arena(&buf, &reply->body)) {
+    (void)route_error(srv, reply, 500U, "INTERNAL");
+    return;
+  }
+  reply->status = 200U;
+  reply->reason = "OK";
+  reply->content_type = "application/json";
 }
 
 /* --- The routes of a named session (reference control.rs `session_route` 1892-2060, `reset_session` 2063-2100,
