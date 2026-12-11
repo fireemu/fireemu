@@ -12609,6 +12609,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
       "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,eventTrigger:{"
       "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency'}}};\n"
+      "export async function concurrencyOrdinaryFast(){concurrentTasks.push('ordinary-fast')}\n"
+      "concurrencyOrdinaryFast.__endpoint={platform:'gcfv2',eventTrigger:{"
+      "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency-fast'}}};\n"
       "export function taskConcurrencyReadback(_req,res){res.json(concurrentTasks)}\n"
       "taskConcurrencyReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
@@ -13601,6 +13604,25 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
   }
   CHECK(event_timed_out);
+  /* The timed-out background callback still waits on the gate. A different callback can use spare capacity. */
+  static const char fast_event[] =
+      "POST /v1/sessions/default/pubsub/topics/task-concurrency-fast:publish HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"messages\":[{}]}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)fast_event, sizeof(fast_event) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  bool fast_completed = false;
+  for (unsigned p = 0U; p < 100U; p++) {
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "\"ordinary-fast\"") != NULL) {
+      fast_completed = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  CHECK(fast_completed);
+
   FILE *admission_rows = fopen("verification/pict/functions-shared-admission.tsv", "r");
   CHECK(admission_rows != NULL);
   unsigned admission_checks = 0U;
