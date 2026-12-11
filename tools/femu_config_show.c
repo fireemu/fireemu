@@ -10,6 +10,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
 #include "femu_services_internal.h"
+#include "femu_storage_config.h"
 
 static const char kEnabledDescription[] =
     "true serves App Check with the registered apps and turns on the appCheck.services modes; false written in an "
@@ -73,6 +74,24 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "Under the strict profile, refuse a request naming a project other than the daemon's with production's 403 PERMISSION_DENIED (CONSUMER_INVALID) instead of serving it in its own session (scope decision C11 of FS-CONFIG-LIFECYCLE)."},
     {"pubsub.pushMinimumRedeliveryIntervalMillis",
      "Minimum interval kept between two push deliveries of the same message while the subscription has no retry policy. The default 0 follows production, which redelivers as soon as possible without a retry policy; a non-zero interval is an opt-in emulator protection against re-requesting a failing push endpoint with no interval at all. A retry policy always decides its own backoff."},
+    {"storage.buckets",
+     "Cloud Storage buckets the project owns besides its two default ones (<project>.appspot.com and "
+     "<project>.firebasestorage.app). Under strict, storage.undeclaredBuckets controls an undeclared bucket: "
+     "warn (the default) creates it on first write and reports it once on standard error, create does so "
+     "silently, and refuse (selected by productionExact unless overridden) answers 404 without creating it. "
+     "Declare a bucket here to avoid the note or refusal. A bucket named by firebase.json storage targets, by a "
+     "deployed Storage trigger, or holding imported data exists without being listed. A name listed twice "
+     "counts once. Each name must be one Cloud Storage accepts (3 to 222 lowercase letters, digits, '-', '_' "
+     "and '.', starting and ending with a letter or digit). The emulator profile creates a bucket on first use "
+     "without a note and ignores this key."},
+    {"storage.defaultBucket",
+     "Which of the project's two default buckets exist under strict. A production project has one: "
+     "<project>.firebasestorage.app when Storage was set up after 2024-10-30, <project>.appspot.com before. A "
+     "local run cannot know which, so both exist by default. Name the one your project has: the other name then "
+     "counts as an undeclared bucket, so the bucket resource answers 404 until it exists; "
+     "storage.undeclaredBuckets decides whether the first write creates it with a note (warn), silently "
+     "(create), or is refused (refuse, selected by productionExact unless overridden). Production answers 404 "
+     "for the name your project does not have. The emulator profile ignores this key."},
     {"storage.undeclaredBuckets",
      "What an object operation on a bucket nothing declared does. Cloud Storage answers 404 for a bucket nobody created, so a typo in a bucket name passes every local test and fails in production. \"warn\" (the strict profile's default) serves the first write, creates the bucket and prints one note per bucket on standard error. \"create\" does the same silently, as the official emulator does (the emulator profile's only mode and default). productionExact selects \"refuse\" unless the key is explicit. \"refuse\" (strict only) answers 404 \"The specified bucket does not exist.\" to every operation on a bucket that does not exist, writes included, and creates nothing; a bucket exists when it is a default bucket, listed in storage.buckets or storage.publicBuckets, a firebase.json storage target, named by a deployed Storage trigger, or holds imported data. The 404 body of the JSON API is the one production gives for the bucket resource; the XML and Firebase API bodies follow Cloud Storage's documented shapes and have not been observed."},
     {"auth.apiKeys",
@@ -296,6 +315,28 @@ static void show_functions_runner(show_document_t view, char *const *runner) {
   (void)femu_sbuf_puts(out, "]}");
 }
 
+static void show_storage_buckets(show_document_t view, const femu_storage_settings_t *settings) {
+  const char *key = "storage.buckets";
+  femu_sbuf_t *out = view.out;
+  (void)femu_sbuf_put_byte(out, ',');
+  show_row(out, view.path, key, show_description(key), show_explicit(view.document, key) ? "explicit" : "default");
+  (void)femu_sbuf_put_byte(out, '[');
+  const femu_storage_names_t buckets = settings != NULL ? settings->buckets : (femu_storage_names_t){0};
+  for (size_t i = 0U; i < buckets.count; i++) {
+    if (i != 0U) (void)femu_sbuf_put_byte(out, ',');
+    (void)femu_sbuf_put_json_str(out, buckets.items[i]);
+  }
+  (void)femu_sbuf_puts(out, "]}");
+
+  const char *default_bucket = "both";
+  switch (femu_storage_settings_default_buckets(settings)) {
+    case FEMU_STORAGE_DEFAULT_BUCKETS_APPSPOT_COM: default_bucket = "appspot.com"; break;
+    case FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP: default_bucket = "firebasestorage.app"; break;
+    case FEMU_STORAGE_DEFAULT_BUCKETS_BOTH: break;
+  }
+  show_priority_text(view, "storage.defaultBucket", NULL, default_bucket);
+}
+
 static void show_priority(show_document_t view, const femu_config_t *cfg) {
   const femu_profile_t *p = &cfg->profile;
   const femu_json_val_t *schema = show_member(view.document, "$schema");
@@ -357,6 +398,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   } else {
     show_priority_text(view, "storage.maxStoredBytes", NULL, NULL);
   }
+  show_storage_buckets(view, cfg->storage_settings);
   show_priority_default(view, p, "storage.undeclaredBuckets", FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS);
   show_functions_runner(view, cfg->functions_runner);
   show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
