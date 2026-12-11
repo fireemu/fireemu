@@ -7162,34 +7162,59 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
 }
 
 typedef struct {
-  se_ctx_t *c;
-  femu_sbuf_t *out;
-  femu_slice_t last;
-  femu_slice_t skip;
-  bool oom;
+  femu_arena_t *arena;
+  femu_slice_t *names;
+  size_t count, cap;
+  bool failed;
 } se_bucket_scan_t;
 
-static bool se_bucket_scan_cb(femu_slice_t key, femu_slice_t val, void *raw) {
+static bool se_collect_bucket(se_bucket_scan_t *scan, femu_slice_t bucket) {
+  if (scan->names != NULL && femu_slice_eq(scan->names[scan->count - 1U], bucket)) return true;
+  if (scan->count == scan->cap) {
+    size_t bytes = 16U * sizeof(*scan->names);
+    if (scan->names != NULL && __builtin_mul_overflow(scan->cap, 2U * sizeof(*scan->names), &bytes)) {
+      scan->failed = true;
+      return false;
+    }
+    femu_slice_t *names = (femu_slice_t *)femu_arena_alloc(scan->arena, bytes);
+    if (names == NULL) {
+      scan->failed = true;
+      return false;
+    }
+    if (scan->names != NULL) memcpy(names, scan->names, scan->count * sizeof(*names));
+    scan->names = names;
+    scan->cap = bytes / sizeof(*names);
+  }
+  /* These are slices of the store's keys, which remain live throughout this read-only request. */
+  scan->names[scan->count++] = bucket;
+  return true;
+}
+
+static bool se_bucket_object_cb(femu_slice_t key, femu_slice_t val, void *raw) {
   (void)val;
-  se_bucket_scan_t *s = (se_bucket_scan_t *)raw;
   if (key.len < 5U || memcmp(key.ptr, "obj/", 4U) != 0) return true;
   size_t end = 4U;
   while (end < key.len && key.ptr[end] != '/') end++;
-  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + 4U, end - 4U);
-  if (femu_slice_eq(bucket, s->last) || femu_slice_eq(bucket, s->skip)) return true;
-  s->last = femu_svc_arena_dup(s->c->arena, bucket);
-  if (s->last.ptr == NULL) {
-    s->oom = true;
-    return false;
-  }
-  (void)femu_sbuf_put_byte(s->out, ',');
-  s->oom = !se_put_bucket_resource(s->c, s->out, s->last);
-  return !s->oom;
+  return se_collect_bucket((se_bucket_scan_t *)raw, femu_slice_from_bytes(key.ptr + 4U, end - 4U));
 }
 
-/* `gcs_list_buckets`: the default bucket (under strict, `firebasestorage.app` when `storage.defaultBucket` names only
- * that one), every bucket the store holds an object in, and under strict the buckets the configuration declares,
- * in name order, though they are empty. */
+static bool se_bucket_config_cb(femu_slice_t key, femu_slice_t val, void *raw) {
+  se_bucket_scan_t *scan = (se_bucket_scan_t *)raw;
+  femu_st_bucket_conf_t conf;
+  if (!femu_st_bucket_conf_parse(val, scan->arena, &conf)) {
+    scan->failed = true;
+    return false;
+  }
+  /* The `bkt/` range supplies the name. Both true and false establish bucket presence. */
+  return conf.uniform_access < 0 || se_collect_bucket(scan, femu_slice_from_bytes(key.ptr + 4U, key.len - 4U));
+}
+
+static int se_cmp_bucket_names(const void *lhs, const void *rhs) {
+  return femu_slice_cmp(*(const femu_slice_t *)lhs, *(const femu_slice_t *)rhs);
+}
+
+/* `gcs_list_buckets`: the default bucket, followed by the name-sorted union of live-object buckets and buckets
+ * with uniform bucket-level access configured. Under strict, configured declarations follow those store names. */
 static bool se_gcs_buckets(se_ctx_t *c) {
   const femu_storage_settings_t *settings = c->svc->storage_settings;
   bool app_only = c->strict && femu_storage_settings_default_buckets(settings) ==
@@ -7200,12 +7225,26 @@ static bool se_gcs_buckets(se_ctx_t *c) {
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#buckets\",\"items\":[");
   if (!se_put_bucket_resource(c, &b, def)) return se_oom(c);
-  se_bucket_scan_t scan = {c, &b, femu_slice_from_cstr(""), def, false};
+  se_bucket_scan_t scan = {.arena = c->arena};
   (void)femu_btree_range_scan(&c->svc->storage_store,
                               (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("obj/")},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("obj0")}, false, 0U, 0U,
-                              se_bucket_scan_cb, &scan);
-  if (scan.oom) return se_oom(c);
+                              se_bucket_object_cb, &scan);
+  if (scan.failed) return se_oom(c);
+  (void)femu_btree_range_scan(&c->svc->storage_store,
+                              (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("bkt/")},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("bkt0")}, false, 0U, 0U,
+                              se_bucket_config_cb, &scan);
+  if (scan.failed) return se_oom(c);
+  if (scan.names != NULL) qsort(scan.names, scan.count, sizeof(*scan.names), se_cmp_bucket_names);
+  femu_slice_t previous = def;
+  for (size_t i = 0U; i < scan.count; i++) {
+    femu_slice_t name = scan.names[i];
+    if (femu_slice_eq(name, def) || femu_slice_eq(name, previous)) continue;
+    previous = name;
+    (void)femu_sbuf_put_byte(&b, ',');
+    if (!se_put_bucket_resource(c, &b, name)) return se_oom(c);
+  }
   if (c->strict && settings != NULL) {
     /* `declared_config_buckets`: both lists merged in name order, each name once. */
     femu_slice_t last = femu_slice_from_bytes(NULL, 0U);
@@ -7221,7 +7260,10 @@ static bool se_gcs_buckets(se_ctx_t *c) {
       }
       if (next.ptr == NULL) break;
       last = next;
-      if (femu_slice_eq(next, def) || se_bucket_has_objects(c, next)) continue;
+      if (femu_slice_eq(next, def) ||
+          (scan.names != NULL && bsearch(&next, scan.names, scan.count, sizeof(*scan.names), se_cmp_bucket_names) != NULL)) {
+        continue;
+      }
       (void)femu_sbuf_put_byte(&b, ',');
       if (!se_put_bucket_resource(c, &b, next)) return se_oom(c);
     }
