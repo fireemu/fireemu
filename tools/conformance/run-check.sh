@@ -23,5 +23,9 @@ until mkdir "$lock" 2>/dev/null; do
 done
 echo $$ > "$lock/pid"
 trap 'rm -rf "$lock"' EXIT INT TERM
+if [ "$1" = storage-probe:check ]; then
+  sh "$here/storage-probe-check.sh" "$reference"
+  exit $?
+fi
 cd "$reference/conformance"
 FIREEMU_BIN="$here/femu-exec" pnpm run "$1"
