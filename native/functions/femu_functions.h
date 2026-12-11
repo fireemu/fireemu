@@ -281,6 +281,7 @@ typedef struct {
   uint8_t generation;    /* 1 or 2 */
   uint32_t timeout_ms;   /* default 60000 */
   uint32_t event_concurrency;
+  uint32_t configured_concurrency; /* Zero if the worker reports the managed default. */
   bool retry_enabled;
   femu_fn_retry_policy_t retry_policy;
   femu_fn_trigger_kind_t kind;

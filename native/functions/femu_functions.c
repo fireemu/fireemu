@@ -2441,6 +2441,11 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
       def->event_concurrency = (uint32_t)limit->u.int64_val;
     }
 
+    const femu_json_val_t *configured = fn_jget(item, "configuredConcurrency");
+    if (configured && configured->kind == FEMU_JSON_INT64 &&
+        configured->u.int64_val > 0 && configured->u.int64_val <= 1000) {
+      def->configured_concurrency = (uint32_t)configured->u.int64_val;
+    }
     const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
     if (to_v && to_v->kind == FEMU_JSON_INT64 && to_v->u.int64_val > 0 && to_v->u.int64_val <= 3600) {
       def->timeout_ms = (uint32_t)(to_v->u.int64_val * 1000);
