@@ -1590,6 +1590,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
     const char *next_session = sa5_field(&x.e, "sessionInfo");
     CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", next, next_session))));
   }
+  /* The quota is exact for simultaneously live credentials. */
+  for (unsigned i = 0U; i < 33U; i++) {
+    const char *extra = sa5_fmt(&x.e, ",\"pendingQuota\":%u", i);
+    uint16_t status_code = sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, extra)), "", ""));
+    if (i < 32U) CHECK(status_code == 200U && sac_has(&x.e, "\"mfaPendingCredential\""));
+    else CHECK(sa2_refused_with(&x.e, status_code, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user"));
+  }
   sac_close(&x.e);
 }
 
