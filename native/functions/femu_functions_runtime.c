@@ -3620,13 +3620,13 @@ typedef struct {
 static bool rt_ordinary_has_owner_capacity(const femu_fn_runtime_t *rt, const char *name) {
   if (rt->late_event_count == 0U) return true;
   const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, name);
-  if (def == NULL || def->worker_capacity == 0U) return true;
+  if (def == NULL) return true;
   uint32_t index = (uint32_t)(def - rt->registry.defs);
   uint32_t occupied = 0U;
   for (uint32_t i = 0U; i < rt->late_event_count; i++) {
     occupied += rt->late_events[i].function_index == index;
   }
-  return occupied < def->worker_capacity;
+  return occupied < def->event_concurrency;
 }
 
 static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *context) {

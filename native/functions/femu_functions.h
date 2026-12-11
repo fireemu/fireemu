@@ -280,7 +280,7 @@ typedef struct {
   char region[64];       /* default `us-central1` */
   uint8_t generation;    /* 1 or 2 */
   uint32_t timeout_ms;   /* default 60000 */
-  uint64_t worker_capacity; /* zero leaves only the global limit */
+  uint32_t event_concurrency;
   bool retry_enabled;
   femu_fn_retry_policy_t retry_policy;
   femu_fn_trigger_kind_t kind;
