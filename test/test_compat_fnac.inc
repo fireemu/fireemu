@@ -1720,6 +1720,10 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_debug_management_input(void) {
   padded[16384U] = '\0';
   CHECK(ac_http(ac, &arena, true, "POST", known, padded, &body) == 200U);
   fnac_check_debug_metadata(&arena, body, 1U, "debug token");
+  static const char item[] = "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-1";
+  CHECK(ac_http(ac, &arena, true, "POST", item, generation, &body) == 405U);
+  CHECK(ac_http(ac, &arena, true, "POST", known, generation, &body) == 200U);
+  fnac_check_debug_metadata(&arena, body, 2U, "debug token");
   femu_appcheck_destroy(ac);
   femu_arena_destroy(&arena);
 }
