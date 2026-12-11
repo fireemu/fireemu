@@ -121,6 +121,10 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_database(void) {
   static const char k_locked[] = "{\"key\":\"database.defaultAccess\",\"source\":\"explicit\",\"value\":\"locked\"}";
   CHECK(memmem(manifest.ptr, manifest.len, k_locked, sizeof(k_locked) - 1U) != NULL);
   femu_config_destroy(&cfg);
+  CHECK(s3_parse("{\"schemaVersion\":1,\"database\":{\"defaultAccess\":\"locked\"}}", &cfg, err, sizeof(err), notes));
+  CHECK(cfg.profile.kind == FEMU_PROFILE_STRICT && cfg.profile.database_default_access_locked);
+  femu_config_destroy(&cfg);
+
   /* `productionExact` locks it; an explicit `open` wins over that. */
   CHECK(s3_parse("{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true}", &cfg, err, sizeof(err), notes));
   CHECK(cfg.profile.database_default_access_locked && (cfg.profile.explicit_keys & bit) == 0U);
@@ -156,8 +160,6 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_database(void) {
       {"{\"schemaVersion\":1,\"database\":{\"defaultAccess\":null}}", "database.defaultAccess must be \"open\" or \"locked\""},
       {"{\"schemaVersion\":1,\"profile\":\"emulator\",\"database\":{\"defaultAccess\":\"locked\"}}",
        "database.defaultAccess \"locked\" requires the strict profile"},
-      {"{\"schemaVersion\":1,\"database\":{\"defaultAccess\":\"locked\"}}",
-       "database.defaultAccess \"locked\" requires the strict profile"}, /* this build's default profile is emulator */
   };
   for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
     CHECK(!s3_parse(k_bad[i].doc, &cfg, err, sizeof(err), NULL));

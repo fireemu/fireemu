@@ -2038,7 +2038,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   snprintf(sub, sizeof(sub), "%s/proj", dir);
   CHECK(mkdir(sub, 0700) == 0);
   char bad_rules[160], good_rules[160], bad_idx[160], good_idx[160], fb_bad_rules[160], fb_good[160], fb_bad_idx[160],
-      fb_missing_idx[160], fb_strict[160], cfg_rel[160], cfg_rel_good[160], cfg_plain[160], cfg_strict[160], ready[160];
+      fb_missing_idx[160], fb_strict[160], cfg_rel[160], cfg_rel_good[160], cfg_plain[160], cfg_strict[160],
+      cfg_emulator[160], ready[160];
   sf2_write(sub, "bad.rules", "rules_version = '2';\nservice cloud.firestore { nope", bad_rules, sizeof(bad_rules));
   sf2_write(sub, "good.rules", "rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", good_rules,
             sizeof(good_rules));
@@ -2063,6 +2064,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
             sizeof(cfg_rel_good));
   sf2_write(dir, "plain.json", "{\"schemaVersion\":1}", cfg_plain, sizeof(cfg_plain));
   sf2_write(dir, "strict.json", "{\"schemaVersion\":1,\"profile\":\"strict\"}", cfg_strict, sizeof(cfg_strict));
+  sf2_write(dir, "emulator.json", "{\"schemaVersion\":1,\"profile\":\"emulator\"}", cfg_emulator, sizeof(cfg_emulator));
   snprintf(ready, sizeof(ready), "%s/ready.json", dir);
 #define SF2_UP(...) \
   { "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", __VA_ARGS__, NULL }
@@ -2103,10 +2105,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   }
   /* Index files: a refused definition (of a database after the first) and a missing file stop the start. */
   {
-    const char *const a[] = SF2_UP("--firebase-json", fb_bad_idx);
+    const char *const a[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_bad_idx);
     CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
     CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
-    const char *const b[] = SF2_UP("--firebase-json", fb_missing_idx);
+    const char *const b[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_missing_idx);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
     char want[300];
     snprintf(want, sizeof(want), "error: %s/missing.indexes.json: cannot read the index file\n", sub);
@@ -2120,6 +2122,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
     CHECK(strstr(errout, "error: firebase.json: the Firestore database \"Bad_Name\" cannot exist in production: ") == errout);
     const char *const b[] = SF2_UP("--firebase-json", fb_strict);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(strstr(errout, "error: firebase.json: the Firestore database \"Bad_Name\" cannot exist in production: ") == errout);
+    const char *const c[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_strict);
+    CHECK(ci_run_cli(c, out, sizeof(out), errout, sizeof(errout)) == 2);
     CHECK(strstr(errout, "cannot be declared") != NULL);
   }
   /* Twice, missing, too long. */
@@ -2163,6 +2168,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   unlink(cfg_rel_good);
   unlink(cfg_plain);
   unlink(cfg_strict);
+  unlink(cfg_emulator);
   rmdir(sub);
   rmdir(dir);
 }

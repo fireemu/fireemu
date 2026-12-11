@@ -1410,7 +1410,8 @@ bool femu_config_parse(femu_slice_t text,
                        char *err,
                        size_t err_cap) {
   memset(out, 0, sizeof(*out));
-  femu_profile_init(&out->profile);
+  femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
+  femu_profile_set_production_exact(&out->profile, false);
   out->require_demo_prefix = true;
   out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};

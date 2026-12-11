@@ -1,0 +1,8 @@
+Source	Profile	Exact
+None	Omitted	Omitted
+JSON	Omitted	Omitted
+JSON	Omitted	True
+TOML	Omitted	True
+JSON	Emulator	True
+JSON	Emulator	Omitted
+JSON	Strict	Omitted
