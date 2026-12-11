@@ -617,6 +617,28 @@ function resolveVal(v) {
   return v;
 }
 
+// Observe unsupported asynchronous options before discarding the export.
+function observeAsyncTaskOption(value) {
+  try {
+    if (value instanceof Promise) {
+      void Promise.prototype.then.call(value, undefined, () => {});
+      return true;
+    }
+    if ((typeof value === "object" && value !== null) || typeof value === "function") {
+      const then = value.then;
+      if (typeof then === "function") {
+        void Promise.resolve({
+          then(resolve, reject) { Reflect.apply(then, value, [resolve, reject]); },
+        }).catch(() => {});
+        return true;
+      }
+    }
+  } catch {
+    // Diagnostics must also accept a thrown value that cannot be inspected.
+  }
+  return false;
+}
+
 function isTaskReset(value) {
   return value != null && typeof value === "object" &&
     (value[Symbol.for("firebase-functions:ResetValue:Tag")] === true ||
@@ -625,17 +647,22 @@ function isTaskReset(value) {
 
 function taskNumbers(input, fields, label) {
   if (input == null || isTaskReset(input)) return {};
-  if (typeof input !== "object" || Array.isArray(input)) throw new Error(`${label} must be an object`);
+  if (observeAsyncTaskOption(input) || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error(`${label} must be a synchronous object`);
+  }
   const numbers = Object.create(null);
   for (const [key, value] of Object.entries(input)) {
-    if (!fields.includes(key)) throw new Error(`${label}.${key} is not supported`);
+    if (!fields.includes(key)) {
+      observeAsyncTaskOption(value);
+      throw new Error(`${label}.${key} is not supported`);
+    }
     if (value === undefined) continue;
     if (value === null || isTaskReset(value)) {
       numbers[key] = null;
       continue;
     }
     const resolved = resolveVal(value);
-    if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
+    if (observeAsyncTaskOption(resolved) || typeof resolved !== "number" || !Number.isFinite(resolved)) {
       throw new Error(`${label}.${key} did not resolve to a finite number`);
     }
     numbers[key] = resolved;
@@ -644,7 +671,9 @@ function taskNumbers(input, fields, label) {
 }
 
 function describeTaskQueue(base, queue) {
-  if (typeof queue !== "object" || Array.isArray(queue)) throw new Error("taskQueueTrigger must be an object");
+  if (observeAsyncTaskOption(queue) || typeof queue !== "object" || Array.isArray(queue)) {
+    throw new Error("taskQueueTrigger must be a synchronous object");
+  }
   const retryConfig = taskNumbers(queue.retryConfig,
     ["maxAttempts", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
     "taskQueueTrigger.retryConfig");
@@ -799,7 +828,14 @@ function describeFunction(name, entryPoint, fn) {
     };
 
     if (resolveVal(ep.omit) === true) return { ...base, omitted: true };
-    if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
+    if (ep.taskQueueTrigger) {
+      if (ep.platform !== "gcfv1" && ep.platform !== "gcfv2") {
+        observeAsyncTaskOption(ep.taskQueueTrigger);
+        return { ...base, ignored: { triggerType: "unknown", scope: "unsupported",
+          reason: "endpoint platform is not recognised" } };
+      }
+      return describeTaskQueue(base, ep.taskQueueTrigger);
+    }
     if (ep.httpsTrigger) {
       return { ...base, trigger: { type: "http", callable: false } };
     }
@@ -2122,7 +2158,15 @@ async function main() {
   const specs = [];
   const ignored = [];
   for (const [name, item] of collected.functions.entries()) {
-    const desc = describeFunction(name, item.entryPoint, item.fn);
+    let desc;
+    try {
+      desc = describeFunction(name, item.entryPoint, item.fn);
+    } catch (err) {
+      const reason = observeAsyncTaskOption(err) ? "asynchronous endpoint metadata failure" : formatDiagnostic(err);
+      ignored.push({ name, triggerType: "unknown", scope: "unsupported",
+        reason: `the export could not be described: ${reason.split("\n")[0]}` });
+      continue;
+    }
     if (desc.omitted) continue;
     if (desc.ignored) {
       ignored.push({ name: desc.name, ...desc.ignored });

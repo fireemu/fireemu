@@ -12161,6 +12161,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   char task_row[128];
   CHECK(fgets(task_row, sizeof(task_row), rows) != NULL);
   unsigned task_count = 0U;
+  unsigned task_generation[9];
+  bool task_custom[9];
   while (fgets(task_row, sizeof(task_row), rows) != NULL) {
     char metadata[20], https[20], options[20];
     CHECK(sscanf(task_row, "%19s %19s %19s", metadata, https, options) == 3);
@@ -12168,8 +12170,12 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     const char *platform = strcmp(metadata, "V2Endpoint") == 0 ? "platform:'gcfv2',"
                            : strcmp(metadata, "V1Endpoint") == 0 ? "platform:'gcfv1'," : "";
     const char *http = strcmp(https, "Present") == 0 ? "httpsTrigger:{}," : "";
-    const char *queue = strcmp(options, "Custom") == 0
-        ? "retryConfig:{maxAttempts:7,minBackoffSeconds:0.25},rateLimits:{maxDispatchesPerSecond:1.5}"
+    CHECK(task_count < sizeof(task_generation) / sizeof(task_generation[0]));
+    task_generation[task_count] = strcmp(metadata, "V2Endpoint") == 0 ? 2U : 1U;
+    task_custom[task_count] = strcmp(options, "Custom") == 0;
+    const char *queue = task_custom[task_count]
+        ? "retryConfig:{maxAttempts:7,minBackoffSeconds:{value(){return 0.25}},maxRetrySeconds:42.125},"
+          "rateLimits:{maxDispatchesPerSecond:1.5}"
         : strcmp(options, "Reset") == 0
             ? "retryConfig:{maxAttempts:null},rateLimits:{maxDispatchesPerSecond:null}" : "";
     CHECK(fprintf(source, "\nexport function task%u(_req,res){res.end('unexpected task invocation')}\n"
@@ -12177,6 +12183,16 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                   task_count, task_count, field, platform, http, queue) > 0);
     task_count++;
   }
+  CHECK(fputs("\nexport function invalidTaskArray() {}\n"
+              "invalidTaskArray.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:[]},httpsTrigger:{}};\n"
+              "export function invalidTaskPromise() {}\n"
+              "invalidTaskPromise.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:Promise.reject(Error('bad'))}};\n"
+              "export function invalidTaskExpression() {}\n"
+              "invalidTaskExpression.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:"
+              "{maxAttempts:{value(){return Promise.reject(Error('bad'))}}}}};\n"
+              "export function invalidTaskPlatform() {}\n"
+              "invalidTaskPlatform.__endpoint={platform:'unsupported',taskQueueTrigger:{},httpsTrigger:{}};\n",
+              source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -12225,15 +12241,22 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
         strstr((const char *)resp, "\"api-echoCall\"") != NULL);
 
   for (unsigned i = 0U; i < task_count; i++) {
-    char expected[160];
+    char expected[192];
     CHECK(snprintf(expected, sizeof(expected),
-                   "\"name\":\"task%u\",\"entryPoint\":\"task%u\",\"region\":\"us-central1\",\"generation\":",
-                   i, i) > 0);
+                   "\"name\":\"task%u\",\"entryPoint\":\"task%u\",\"region\":\"us-central1\",\"generation\":%u,\"kind\":\"tasks\"",
+                   i, i, task_generation[i]) > 0);
     const char *entry = strstr((const char *)resp, expected);
     CHECK(entry != NULL);
-    entry += strlen(expected);
-    CHECK((*entry == '1' || *entry == '2') && strncmp(entry + 1, ",\"kind\":\"tasks\"", 15U) == 0);
+    const char *config = strstr(entry, ",\"taskQueue\":");
+    CHECK(config != NULL && config < strchr(entry, '}'));
+    const char *expected_config = task_custom[i]
+        ? ",\"taskQueue\":{\"maxAttempts\":7,\"minBackoffMs\":250,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
+          "\"maxRetryMs\":42125,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":1.5}"
+        : ",\"taskQueue\":{\"maxAttempts\":3,\"minBackoffMs\":100,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
+          "\"maxRetryMs\":null,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":500}";
+    CHECK(strncmp(config, expected_config, strlen(expected_config)) == 0);
   }
+  CHECK(strstr((const char *)resp, "\"name\":\"invalidTask") == NULL);
   for (unsigned i = 0U; i < task_count; i++) {
     n = snprintf(req, sizeof(req),
                  "POST /demo-m7/us-central1/task%u HTTP/1.1\r\nHost: localhost\r\n"

@@ -3830,11 +3830,22 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       fn_db_puts(&jb, ",\"region\":");
       fn_db_put_json_str(&jb, d->region, strlen(d->region));
       fn_db_printf(&jb,
-                   ",\"generation\":%u,\"kind\":\"%s\",\"retry\":%s,\"timeoutMs\":%u}",
+                   ",\"generation\":%u,\"kind\":\"%s\",\"retry\":%s,\"timeoutMs\":%u",
                    (unsigned)d->generation,
                    rt_trigger_kind_name(d->kind),
                    d->retry_enabled ? "true" : "false",
                    d->timeout_ms);
+      if (d->kind == FEMU_FN_TRIG_TASKS) {
+        const femu_fn_task_queue_options_t *q = &d->task_queue;
+        fn_db_printf(&jb, ",\"taskQueue\":{\"maxAttempts\":%u,\"minBackoffMs\":%" PRIu64
+                         ",\"maxBackoffMs\":%" PRIu64 ",\"maxDoublings\":%u,\"maxRetryMs\":",
+                     q->max_attempts, q->min_backoff_ms, q->max_backoff_ms, q->max_doublings);
+        if (q->has_max_retry_ms) fn_db_printf(&jb, "%" PRIu64, q->max_retry_ms);
+        else fn_db_puts(&jb, "null");
+        fn_db_printf(&jb, ",\"maxConcurrentDispatches\":%u,\"maxDispatchesPerSecond\":%.17g}",
+                     q->max_concurrent_dispatches, q->max_dispatches_per_second);
+      }
+      fn_db_puts(&jb, "}");
     }
     fn_db_puts(&jb, "]}");
     femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", jb.buf, ka);
