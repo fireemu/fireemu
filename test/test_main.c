@@ -23869,12 +23869,13 @@ static const char k_ac_config[] =
     "\"services\":{\"auth\":\"enforced\",\"firestore\":\"enforced\",\"storage\":\"unenforced\"}}}";
 
 /* One request against the App Check routes; returns the status (0 when the module did not claim it). */
-static uint16_t ac_http(femu_appcheck_t *ac,
+static uint16_t ac_http_at(femu_appcheck_t *ac,
                         femu_arena_t *arena,
                         bool control_token_ok,
                         const char *method,
                         const char *path,
                         const char *body,
+                        femu_i128_t now,
                         femu_slice_t *out_body) {
   size_t blen = body != NULL ? strlen(body) : 0U;
   size_t cap = strlen(method) + strlen(path) + blen + 160U;
@@ -23890,10 +23891,20 @@ static uint16_t ac_http(femu_appcheck_t *ac,
   const char *reason = "";
   *out_body = femu_slice_from_cstr("");
   if (!femu_appcheck_handle_http1(ac, &req, control_token_ok, femu_slice_from_cstr("demo-ac"),
-                                  femu_i128_from_sec_nanos(AC_NOW_S, 0U), arena, &status, &reason, out_body)) {
+                                  now, arena, &status, &reason, out_body)) {
     return 0U;
   }
   return status;
+}
+
+static uint16_t ac_http(femu_appcheck_t *ac,
+                        femu_arena_t *arena,
+                        bool control_token_ok,
+                        const char *method,
+                        const char *path,
+                        const char *body,
+                        femu_slice_t *out_body) {
+  return ac_http_at(ac, arena, control_token_ok, method, path, body, femu_i128_from_sec_nanos(AC_NOW_S, 0U), out_body);
 }
 
 static bool ac_body_is(femu_slice_t body, const char *expected) {
@@ -24722,6 +24733,43 @@ static void ac_test_debug_token_order(femu_arena_t *arena) {
   femu_appcheck_destroy(ac);
 }
 
+/* Method errors depend on route shape even when the app does not resolve. */
+static void ac_check_debug_token_methods(femu_appcheck_t *ac, femu_arena_t *arena) {
+  FILE *table = fopen("verification/pict/appcheck-debug-management-method.tsv", "r");
+  CHECK(table != NULL);
+  char row[64];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char app[12], route[12], method[12], path[128];
+    CHECK(sscanf(row, "%11s %11s %11s", app, route, method) == 3);
+    bool known = strcmp(app, "Known") == 0;
+    bool item = strcmp(route, "Item") == 0;
+    CHECK(known || strcmp(app, "Unknown") == 0);
+    CHECK(item || strcmp(route, "Collection") == 0);
+    snprintf(path, sizeof(path), "/emulator/v1/projects/demo-ac/apps/%s/debugTokens%s",
+             known ? AC_APP : "1:1234567890:web:unknown", item ? "/dbg-9" : "");
+    femu_slice_t body;
+    uint16_t status = ac_http(ac, arena, true, method, path, "{}", &body);
+    if (strcmp(method, "DELETE") == 0) {
+      CHECK(status == (item ? 404U : 405U));
+      CHECK(ac_body_has(body, !item ? "DELETE needs a debug-token identifier" :
+                                     (known ? "no such debug token" : "no such App Check app")));
+    } else if (item) {
+      CHECK(status == 405U && ac_body_has(body, "only DELETE applies to one debug token"));
+    } else if (strcmp(method, "POST") == 0) {
+      CHECK(status == 400U && ac_body_has(body, "pass a debugToken or ask for generate"));
+    } else if (strcmp(method, "GET") == 0) {
+      CHECK(status == (known ? 200U : 404U));
+      CHECK(ac_body_has(body, known ? "\"debugTokens\":[]" : "no such App Check app"));
+    } else {
+      CHECK(status == 405U && ac_body_has(body, "debugTokens accepts GET, POST and DELETE"));
+    }
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
+}
+
 static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 16U));
@@ -24742,6 +24790,8 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   CHECK(ac_http(ac, &arena, false, "PUT", k_tokens, "{}", &body) == 403U);
   CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U && ac_body_is(body, "{\"debugTokens\":[]}"));
 
+  ac_check_debug_token_methods(ac, &arena);
+
   /* Generate: the raw secret is returned exactly once. */
   CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true,\"displayName\":\"ci\"}", &body) == 200U);
   femu_slice_t secret = ac_json_str(&arena, body, "debugToken");
@@ -24750,7 +24800,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   CHECK(secret.len == 36U && secret.ptr[14] == '4' && prefix.len == 8U);
   CHECK(femu_slice_eq(token_id, femu_slice_from_cstr("dbg-1")));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("ci")));
-  CHECK(femu_slice_eq(ac_json_str(&arena, body, "createdAt"), femu_slice_from_cstr("2026-01-02T03:04:05.000000000Z")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "createdAt"), femu_slice_from_cstr("2026-01-02T03:04:05Z")));
   {
     uint8_t digest[32];
     femu_sha256(secret, digest);
@@ -24764,17 +24814,22 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   /* The list shows the prefix: never the secret, never the whole digest. */
   CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U);
   CHECK(ac_body_has(body, "\"tokenId\":\"dbg-1\"") && ac_body_has(body, "\"displayName\":\"ci\"") &&
-        ac_body_has(body, "\"digestPrefix\":\"") && !ac_body_has(body, secret_text) && !ac_body_has(body, "debugToken\":"));
+        ac_body_has(body, "\"digestPrefix\":\"") && ac_body_has(body, "\"createdAt\":\"2026-01-02T03:04:05Z\"") &&
+        !ac_body_has(body, secret_text) && !ac_body_has(body, "debugToken\":"));
   /* The generated secret exchanges; a second generated one differs. */
   char exchange_body[96];
   snprintf(exchange_body, sizeof(exchange_body), "{\"debugToken\":\"%s\"}", secret_text);
   static const char k_exchange[] = "/v1/projects/demo-ac/apps/" AC_APP ":exchangeDebugToken";
   CHECK(ac_http(ac, &arena, false, "POST", k_exchange, exchange_body, &body) == 200U);
   femu_slice_t issued = ac_json_str(&arena, body, "token");
-  CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}", &body) == 200U);
+  CHECK(ac_http_at(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}",
+                   femu_i128_from_sec_nanos(AC_NOW_S, 123456000U), &body) == 200U);
   CHECK(!femu_slice_eq(ac_json_str(&arena, body, "debugToken"), secret));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "tokenId"), femu_slice_from_cstr("dbg-2")));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("debug token")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "createdAt"), femu_slice_from_cstr("2026-01-02T03:04:05.123456000Z")));
+  CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U);
+  CHECK(ac_body_has(body, "\"createdAt\":\"2026-01-02T03:04:05.123456000Z\""));
   /* A supplied secret is canonicalized, so its upper-case spelling exchanges too. */
   CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"debugToken\":\"ABCDEF01-2345-4678-9ABC-DEF012345678\"}", &body) ==
         200U);
