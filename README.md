@@ -140,6 +140,18 @@ The verifier reads the source cache and completion manifest, checks the local to
 
 On the same 124-harness input on macOS arm64, the unseeded legacy run took 548.97 seconds and the manifest-producing run took 582.38 seconds. A fresh, seeded worktree completed in 12.03 seconds, with the same verdicts and 393,552 checked properties. Changing one harness caused that proof to run again.
 
+### Reusing verified SMT results across worktrees
+
+After a trusted local worktree completes `make verify-smt` with the current verifier, use its success markers in another worktree with the same solver environment.
+
+```sh
+FEMU_SMT_SEED_FROM=/absolute/path/to/completed/worktree make verify-smt
+```
+
+Each receiving proof hashes its own standalone SMT input, expected UNSAT count, platform, and verifier scripts. The verifier copies native Z3 into private scratch and reads its version, hashes its bytes, and runs each proof using that copy. The source cache is read-only and a regular marker is imported only if its full key and exact success summary match. The verifier atomically writes missing markers to its own `build/smt-cache`. Use a trusted source and the same local runtime environment, including native library dependencies and options. A native launcher that starts successfully from the copy can still delegate to another solver. Its external solver, configuration, and dependencies must stay fixed when sharing cached proofs. Shell wrappers and native launchers that cannot start from the private copy run from their configured path with caching disabled. Use `sh scripts/verify-smt.sh --no-cache` for an independent check, or `python3 scripts/test-smt-cache.py` for the integration fixture.
+
+With three verification jobs on macOS arm64 while other gates were running, a cold run took 208.20 seconds. A fresh worktree seeded from that run took 1.32 seconds. The eight success markers matched exactly and recorded 38 UNSAT results. Changing one proof reran only that proof and took 2.04 seconds. The upgraded verifier generates fresh keys on its first run.
+
 ### Reusing verified PAL results across worktrees
 
 Copy completed PAL success markers from a trusted, already verified worktree before running verification in a fresh one. The PAL verifier recomputes the key from the generated Pulse modules and the tool and script inputs. Missing or changed keys still run the proof.
