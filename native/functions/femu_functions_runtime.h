@@ -43,7 +43,7 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
 /* Cold-reset runtime on `:restore` or `/reset`: bumps outbox `epoch` (`DiscardedStaleEpoch`), kills the
  * running Node worker to wipe module-global JS state, and respawns a clean worker awaiting `hello`. */
 bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
-                                             bool clear_history_and_logs,
+                                             bool session_reset,
                                              bool wait_for_hello);
 
 /* Quiescence check (`scope_all = true` includes `RetryWaiting`; `false` checks runnable + active HTTP). */
