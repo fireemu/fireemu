@@ -1,0 +1,5 @@
+Scope	Operation	Input
+project	create	valid
+tenant	create	empty_certificate
+project	patch	invalid_mask
+tenant	patch	valid

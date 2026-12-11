@@ -66,7 +66,7 @@ bool femu_auth_config_route(femu_services_t *svc,
                             femu_slice_t *out_body);
 
 /* Shared by the provider configuration collections (`femu_auth_providers.c`, `femu_auth_default_idps.c`). */
-typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT } auth_idp_collection_t;
+typedef enum { AUTH_IDP_OIDC, AUTH_IDP_DEFAULT, AUTH_IDP_SAML } auth_idp_collection_t;
 /* `{"error":{"code":<c>,"message":<m>,"status":<s>}}` (404 NOT_FOUND, 409 ALREADY_EXISTS, else INVALID_ARGUMENT). */
 bool auth_idp_reply_v2(femu_arena_t *arena,
                        uint16_t code,
@@ -94,6 +94,23 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              const char **out_reason,
                              const char **out_content_type,
                              femu_slice_t *out_body);
+/* The shared provider router has applied the strict profile and owner check. */
+bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
+                             femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
+                             const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
+/* Copy the provider rows and creation sequence from a separate view into a staged Auth tree. */
+bool auth_saml_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
+/* Remove the provider rows and sequence from a staged Auth tree. */
+bool auth_saml_config_drop(femu_cow_btree_t *staged);
+#define FEMU_AUTH_TENANT_ID_MAX 128U
+/* A flattened tenant key prefix, including the slash that precedes the requested local key. */
+#define FEMU_AUTH_TENANT_DATA_PREFIX_MAX (FEMU_AUTH_TENANT_ID_MAX + sizeof("tn/"))
+bool auth_saml_config_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_btree_t *staged,
+                                         femu_slice_t prefix, bool remove);
+bool auth_tenant_drop_saml(femu_cow_btree_t *staged);
+bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
+/* URL grammar shared by provider configuration payloads. */
+bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
 bool auth_default_idp_reply_supported(femu_arena_t *arena,
                                       uint16_t *out_status,
@@ -317,6 +334,8 @@ bool auth_config_allows_tenants(const femu_services_t *svc, femu_arena_t *arena)
 
 /* `[identitytoolkit.googleapis.com/][admin/]v2/projects/{p}/config`; the project is written to `*out_project`. */
 bool auth_is_admin_project_config(const femu_rest_path_t *rp, femu_slice_t *out_project);
+bool auth_config_reply_invalid_project(femu_arena_t *arena, femu_slice_t project, bool v2, uint16_t *out_status,
+                                       const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
 
 /* The store keys of the configuration, which an account wipe keeps (`AuthStore::clear` leaves the config). */
 size_t auth_config_store_key_count(void);
@@ -418,6 +437,11 @@ typedef struct {
 
 /* Picks the tenant a request is for (`strict_named_tenant`, `select_store`) and enters it. `true` when the request
  * was answered (a refusal); otherwise `scope->active` says whether it runs in a tenant. */
+bool auth_tenant_saml_method_unmatched(const femu_rest_path_t *rp, femu_slice_t method);
+/* Strict SAML reports malformed selectors before testing the declared key. */
+bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_arena_t *arena,
+                                      uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                                      femu_slice_t *out_body);
 bool auth_tenant_enter(femu_services_t *svc,
                        const femu_http1_req_t *req,
                        const femu_rest_path_t *rp,
@@ -459,6 +483,7 @@ bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, 
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);
+femu_slice_t auth_tenant_saml_path_id(void);
 uint64_t auth_tenant_current_incarnation(void);
 /* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);

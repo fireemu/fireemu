@@ -3771,7 +3771,8 @@ static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
     }
   }
   /* The project's wipe leaves its tenants alone (`AuthStore::clear` is the project store's). */
-  if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena)) {
+  if (!auth_tenant_copy_registry(&svc->auth_store, &empty_auth, arena) ||
+      !auth_saml_config_copy(&svc->auth_store, &empty_auth)) {
     femu_btree_destroy(&empty_auth);
     return false;
   }
@@ -7316,6 +7317,7 @@ static bool auth_refuse_caller(const femu_services_t *svc,
                                const femu_http1_req_t *req,
                                const femu_rest_path_t *rp,
                                const femu_qparams_t *qp,
+                               bool admin_bypass,
                                femu_arena_t *arena,
                                uint16_t *out_status,
                                const char **out_reason,
@@ -7333,7 +7335,8 @@ static bool auth_refuse_caller(const femu_services_t *svc,
    * (`caller_identity_check` 5418-5465, `admin_request_guard` 1735-1752): session management refuses a key in
    * place of a credential in its own words, elsewhere a key names a caller that cannot address a project, and
    * nothing at all is an unregistered caller. */
-  if (svc->profile.kind == FEMU_PROFILE_STRICT && !auth_header_present(req, "authorization") && auth_is_project_route(rp)) {
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && !auth_header_present(req, "authorization") &&
+      (auth_is_project_route(rp) || auth_tenant_saml_method_unmatched(rp, req->method))) {
     if (!has_key) return auth_reply_unregistered(arena, true, AUTH_OUT);
     if (rp->segment_count == 4U && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("createSessionCookie"))) {
       *out_status = 401U;
@@ -7358,6 +7361,8 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   /* A key a session declared selects that session's project (`api_key_project` 3477-3501); any other key is
    * refused, never taken for the default project's. */
   if (auth_project_api_key_registered(svc, key)) return false;
+  if (admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT &&
+      auth_tenant_saml_selector_refusal(req, rp, arena, AUTH_OUT)) return true;
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
 }
 
@@ -7424,7 +7429,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
     return true;
   }
-  if (auth_refuse_caller(svc, req, rp, qp, arena, AUTH_OUT)) return true;
+  if (auth_refuse_caller(svc, req, rp, qp, admin_bypass, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }

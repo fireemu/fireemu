@@ -239,5 +239,8 @@ verify_kernel "femu_rtdb_regex_admission" "test/rtdb12b/femu_rtdb_regex_admissio
 # RTDB rule evaluation: work budget admission (1 kernel)
 verify_kernel "femu_rtdb_rules_eval" "native/rtdb/femu_rtdb_rules_eval.c" femu_rtdb_rules_charge_fits
 
+# Bounded certificate text for strict inbound SAML provider configuration.
+verify_kernel "femu_auth_saml_config" "native/services/femu_auth_saml_config.c" saml_certificate_text_ok
+
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

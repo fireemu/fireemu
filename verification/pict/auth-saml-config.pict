@@ -1,0 +1,5 @@
+Scope: project, tenant
+Operation: create, patch
+Input: valid, wrong_type, empty_certificate, invalid_url, invalid_mask
+
+IF [Input] = "invalid_mask" THEN [Operation] = "patch";

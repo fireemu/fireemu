@@ -1,0 +1,3 @@
+Selector: key, api_key, encoded_key
+Value: valid, bare, empty, malformed, duplicate, mixed_duplicate
+Operation: project_get, project_create, tenant_patch

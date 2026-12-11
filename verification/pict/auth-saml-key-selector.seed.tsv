@@ -1,0 +1,8 @@
+Selector	Value	Operation
+key	valid	project_get
+encoded_key	valid	tenant_patch
+key	empty	project_create
+api_key	malformed	project_create
+encoded_key	mixed_duplicate	tenant_patch
+api_key	bare	project_get
+key	duplicate	tenant_patch

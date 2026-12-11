@@ -2703,16 +2703,18 @@ static const femu_json_val_t *cfg_with_derived_members(femu_arena_t *arena, cons
   return members;
 }
 
-static bool cfg_reply_invalid_project(femu_arena_t *arena,
-                                      femu_slice_t default_project_id,
-                                      uint16_t *out_status,
-                                      const char **out_reason,
-                                      const char **out_content_type,
-                                      femu_slice_t *out_body) {
+bool auth_config_reply_invalid_project(femu_arena_t *arena,
+                                       femu_slice_t default_project_id,
+                                       bool v2,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
   femu_slice_t parts[] = {CFG_S("INVALID_PROJECT_ID : this runtime serves project "), default_project_id};
   femu_slice_t message = cfg_concat(arena, parts, 2U);
   if (message.ptr == NULL) return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, AUTH_OUT);
-  return auth_reply_invalid(arena, (const char *)message.ptr, AUTH_OUT);
+  return v2 ? auth_config_reply_v2(arena, 400U, (const char *)message.ptr, AUTH_OUT)
+            : auth_reply_invalid(arena, (const char *)message.ptr, AUTH_OUT);
 }
 
 /* The PATCH proper: every refusal is decided before the one store write. */
@@ -2986,7 +2988,7 @@ static bool cfg_admin_config(femu_services_t *svc,
     return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
   }
   if (default_project_id.len == 0U || !femu_slice_eq(project, default_project_id)) {
-    return cfg_reply_invalid_project(arena, default_project_id, AUTH_OUT);
+    return auth_config_reply_invalid_project(arena, default_project_id, false, AUTH_OUT);
   }
   if (!is_get) return cfg_admin_patch(svc, req, qp, project, now, arena, AUTH_OUT);
   const femu_json_val_t *document = cfg_document(svc, project, arena);

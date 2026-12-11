@@ -223,5 +223,10 @@ done
 harness verification/cbmc/verify_product_initial_stream.c proof_product_initial_stream_policy 0 "" "--unwind 2"
 harness verification/cbmc/verify_product_initial_flow.c proof_product_initial_flow 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "" "--unwind 2 --unsigned-overflow-check"
+
+# A strict SAML configuration and its creation sequence are published together.
+harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

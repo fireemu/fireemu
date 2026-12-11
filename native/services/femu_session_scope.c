@@ -261,12 +261,12 @@ static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_registry_
 }
 
 /* Whether a session reset keeps the Auth key `key`: the project's configuration (`cfg/...`, `femu_auth_config.c`)
- * and its OIDC and default IdP providers (`femu_auth_providers.c`, `femu_auth_default_idps.c`), as store.rs `clear`
+ * and its provider configurations, as store.rs `clear`
  * keeps the config. The multi-factor configuration goes back to the declared seed when the profile declares one
  * (`restore_mfa_seed`; an absent `cfg/mfa` reads as the seed). Accounts, tokens, codes and tenants go. */
 static bool scope_reset_keeps(const femu_services_t *svc, femu_slice_t key) {
-  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/"};
-  static const char *const kKeys[] = {"oidcseq", "didpseq"};
+  static const char *const kPrefixes[] = {"cfg/", "oidc/", "didp/", "saml/"};
+  static const char *const kKeys[] = {"oidcseq", "didpseq", "samlseq"};
   if (femu_slice_eq(key, femu_slice_from_cstr("cfg/mfa"))) {
     return femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET;
   }
@@ -309,7 +309,11 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
       if (change == SCOPE_REMOVE) continue;
       femu_btree_fork_view(change == SCOPE_RESTORE ? &views[t] : live, &staged[t]);
       forked[t] = true;
-      ok = ok && (change == SCOPE_RESTORE || scope_reset_auth(svc, &staged[t], &arena));
+      if (change == SCOPE_RESTORE) {
+        ok = ok && auth_saml_config_copy(live, &staged[t]) && auth_tenant_restore_saml(live, &staged[t]);
+      } else {
+        ok = ok && scope_reset_auth(svc, &staged[t], &arena);
+      }
       continue;
     }
     femu_btree_fork_view(live, &staged[t]);
@@ -413,10 +417,14 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
       continue;
     }
     femu_btree_fork_view(live, &snap->trees[t]);
+    /* Provider settings are live control-plane state, including for the snapshot byte limit. */
+    if (t == FEMU_SESSION_TREE_AUTH) {
+      ok = ok && auth_saml_config_drop(&snap->trees[t]) && auth_tenant_drop_saml(&snap->trees[t]);
+    }
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
     scope_keys_t keys;
-    ok = ok && scope_collect(live, &sel, &arena, &keys);
-    snap->bytes += keys.bytes;
+    ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
+    if (ok) snap->bytes += keys.bytes;
   }
   femu_arena_destroy(&arena);
   uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);

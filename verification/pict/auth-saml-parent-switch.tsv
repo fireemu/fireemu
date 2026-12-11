@@ -1,0 +1,17 @@
+Scope	Parent	Operation
+project	on	read
+project	off	patch
+path	off	read
+path	off	create
+query	off	patch
+query	off	delete
+path	on	patch
+query	on	delete
+path	off	unmatched
+query	on	unmatched
+query	on	read
+project	on	delete
+path	off	delete
+query	on	create
+project	off	create
+project	off	unmatched
