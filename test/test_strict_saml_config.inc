@@ -6,7 +6,8 @@
   X(test_strict_saml_config_certificate_limits) \
   X(test_strict_saml_config_named_reset)       \
   X(test_strict_saml_config_project_dispatch)  \
-  X(test_strict_saml_config_state_transitions)
+  X(test_strict_saml_config_state_transitions)  \
+  X(test_strict_saml_config_tenant_selector)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -277,5 +278,96 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_state_transitions(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 4U);
+  CHECK(fclose(table) == 0);
+}
+
+static void samlc_selector_row(const char *path, const char *selector, const char *body_selector, const char *operation) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *first = sat_create(&e, "{\"displayName\":\"First\"}");
+  const char *second = sat_create(&e, "{\"displayName\":\"Second\"}");
+  const char *collections[] = {
+      SAMLC_PATH,
+      sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", first, "inboundSamlConfigs"),
+      sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", second, "inboundSamlConfigs"),
+  };
+  bool create = strcmp(operation, "create") == 0;
+  bool patch = strcmp(operation, "patch") == 0;
+  CHECK(create || patch || strcmp(operation, "get") == 0);
+  const char *items[3];
+  for (size_t scope = 0U; scope < 3U; scope++) {
+    items[scope] = sa5_fmt(&e, "%s/saml.selector", collections[scope]);
+    if (!create) CHECK(samlc_create(&e, collections[scope], "saml.selector", kSamlcValid) == 200U);
+  }
+  size_t path_scope = strcmp(path, "tenant") == 0 ? 1U : 0U;
+  size_t body_scope = strcmp(body_selector, "first") == 0 ? 1U : strcmp(body_selector, "second") == 0 ? 2U : 0U;
+  const char *query_id = "";
+  size_t query_scope = 0U;
+  const char *error = NULL;
+  uint16_t expected = 200U;
+  if (strcmp(selector, "first") == 0 || strcmp(selector, "encoded") == 0) {
+    query_id = sa5_fmt(&e, "%s=%s", strcmp(selector, "encoded") == 0 ? "tenant%49d" : "tenantId", first);
+    query_scope = 1U;
+  } else if (strcmp(selector, "second") == 0) {
+    query_id = sa5_fmt(&e, "tenantId=%s", second);
+    query_scope = 2U;
+  } else if (strcmp(selector, "missing") == 0) {
+    query_id = "tenantId=unregistered";
+    query_scope = 3U;
+  } else if (strcmp(selector, "absent") != 0) {
+    query_id = strcmp(selector, "bare") == 0 ? "tenantId" : strcmp(selector, "empty") == 0 ? "tenantId="
+                                    : strcmp(selector, "malformed") == 0 ? "tenantId=%"
+                                    : sa5_fmt(&e, "tenantId=%s&tenant%%49d=%s", first, first);
+    expected = 400U;
+    error = "INVALID_ARGUMENT";
+  }
+  size_t selected = query_scope != 0U ? query_scope : path_scope;
+  if (expected == 200U) {
+    if ((path_scope != 0U && selected != path_scope) ||
+        (body_scope != 0U && (query_scope != 0U || path_scope != 0U) && body_scope != selected)) {
+      expected = 400U;
+      error = "TENANT_ID_MISMATCH";
+    } else if (selected == 3U) {
+      expected = 404U;
+      error = "CONFIGURATION_NOT_FOUND";
+    } else if (body_scope != 0U && body_scope != selected) {
+      expected = 400U;
+      error = "TENANT_ID_MISMATCH";
+    }
+  }
+  const char *params = create ? "inboundSamlConfigId=saml.selector" : patch ? "updateMask=enabled" : "";
+  if (query_id[0] != '\0') params = params[0] == '\0' ? query_id : sa5_fmt(&e, "%s&%s", params, query_id);
+  const char *body = create ? kSamlcValid : patch ? "{\"enabled\":false}" : "";
+  if (body_scope != 0U) body = sa5_fmt(&e, "{\"tenantId\":\"%s\",%s", body_scope == 1U ? first : second, body + 1U);
+  const char *method = create ? "POST" : patch ? "PATCH" : "GET";
+  CHECK(sac_owner(&e, method, create ? collections[path_scope] : items[path_scope], params, body) == expected);
+  if (error != NULL) {
+    CHECK(sac_has(&e, error));
+  } else if (selected != 0U) {
+    CHECK(sac_has(&e, sa5_fmt(&e, "/tenants/%s/", selected == 1U ? first : second)));
+  } else {
+    CHECK(!sac_has(&e, "/tenants/"));
+  }
+  for (size_t scope = 0U; scope < 3U; scope++) {
+    bool changed = expected == 200U && scope == selected;
+    CHECK(sac_owner(&e, "GET", items[scope], "", "") == (create && !changed ? 404U : 200U));
+    if (patch) CHECK(sac_has(&e, "\"enabled\":true") == !changed);
+  }
+  sac_close(&e);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
+  FILE *table = fopen("verification/pict/auth-saml-tenant-selector.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Path\tQuery\tBody\tMethod\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char path[24], query[24], body[24], operation[24];
+    CHECK(sscanf(line, "%23s %23s %23s %23s", path, query, body, operation) == 4);
+    samlc_selector_row(path, query, body, operation);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 10U);
   CHECK(fclose(table) == 0);
 }

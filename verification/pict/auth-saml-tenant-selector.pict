@@ -1,0 +1,5 @@
+Path: project, tenant
+Query: absent, first, second, missing, bare, empty, malformed, duplicate, encoded
+Body: absent, first, second
+Method: create, get, patch
+IF [Method] = "get" THEN [Body] = "absent";

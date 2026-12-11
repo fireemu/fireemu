@@ -665,7 +665,7 @@ typedef enum {
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
   TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
   TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] (strict) */
-  TN_ROUTE_TENANT_SAML   /* [admin/]v2/projects/{p}/tenants/{t}/inboundSamlConfigs[/{id}] (strict) */
+  TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] (strict) */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -702,7 +702,11 @@ static tn_route_t tn_classify(const femu_rest_path_t *rp, femu_slice_t *out_tena
     *out_tenant = s[v + 4U];
     for (size_t i = v + 3U; i + 2U < n; i++) out_rp->segments[i] = s[i + 2U];
     out_rp->segment_count = n - 2U;
-    return tn_is(s[v + 5U], "inboundSamlConfigs") ? TN_ROUTE_TENANT_SAML : TN_ROUTE_TENANT_IDP;
+    return tn_is(s[v + 5U], "inboundSamlConfigs") ? TN_ROUTE_SAML : TN_ROUTE_TENANT_IDP;
+  }
+  if ((n == v + 4U || n == v + 5U) && tn_is(s[v], "v2") && tn_is(s[v + 1U], "projects") &&
+      tn_is(s[v + 3U], "inboundSamlConfigs") && rp->custom_method.len == 0U) {
+    return TN_ROUTE_SAML;
   }
   if (tn_is(s[a], "v1") && tn_is(s[a + 1U], "accounts") && n == a + 2U) return TN_ROUTE_END_USER;
   if (a == 1U && n == 4U && tn_is(s[1], "v2") && tn_is(s[2], "accounts")) return TN_ROUTE_END_USER;
@@ -926,6 +930,69 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   return ok;
 }
 
+/* Read the raw query because the general parser accepts an empty or malformed value and keeps only its first 32 pairs. */
+static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_slice_t *out) {
+  const femu_slice_t key = femu_slice_from_cstr("tenantId");
+  *out = femu_slice_from_bytes(NULL, 0U);
+  for (size_t at = 0U; at < query.len;) {
+    size_t start = at;
+    while (at < query.len && query.ptr[at] != '&' && query.ptr[at] != '=') at++;
+    femu_slice_t name = femu_slice_from_bytes(query.ptr + start, at - start);
+    bool has_value = at < query.len && query.ptr[at] == '=';
+    if (has_value) at++;
+    start = at;
+    while (at < query.len && query.ptr[at] != '&') at++;
+    femu_slice_t value = femu_slice_from_bytes(query.ptr + start, at - start);
+    if (at < query.len) at++;
+    if (name.len > key.len && name.len <= 3U * key.len && memchr(name.ptr, '%', name.len) != NULL) {
+      (void)femu_svc_percent_decode_ex(name, true, arena, &name);
+    }
+    if (!femu_slice_eq(name, key)) continue;
+    if (out->ptr != NULL || !has_value || value.len == 0U || !femu_svc_percent_decode_ex(value, true, arena, out)) {
+      return false;
+    }
+  }
+  return !arena->allocation_failed;
+}
+
+static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
+                           femu_slice_t current_project, femu_slice_t path_tenant, femu_arena_t *arena,
+                           auth_tenant_scope_t *scope, uint16_t *out_status, const char **out_reason,
+                           const char **out_content_type, femu_slice_t *out_body) {
+  femu_slice_t requested;
+  if (!tn_saml_query_tenant(req->query_raw, arena, &requested)) {
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+    return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  }
+  femu_slice_t target = path_tenant.ptr != NULL ? path_tenant : requested;
+  if (path_tenant.ptr != NULL && requested.ptr != NULL && !femu_slice_eq(path_tenant, requested)) {
+    return auth_idp_reply_v2(arena, 400U, "TENANT_ID_MISMATCH", AUTH_OUT);
+  }
+  if (req->body.len > 0U) {
+    femu_json_val_t body;
+    if (femu_json_parse(req->body, arena, &body) == FEMU_JSON_OK) {
+      const femu_json_val_t *tenant = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
+      if (tenant != NULL && tenant->kind == FEMU_JSON_STRING &&
+          (target.ptr == NULL || !femu_slice_eq(tenant->u.str_val, target))) {
+        return auth_idp_reply_v2(arena, 400U, "TENANT_ID_MISMATCH", AUTH_OUT);
+      }
+    } else if (arena->allocation_failed) {
+      return auth_reply_oom(arena, AUTH_OUT);
+    }
+  }
+  if (target.ptr == NULL) return false;
+  size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+  if (tn_is(rp->segments[v], "admin")) v++;
+  uint64_t inc;
+  const femu_json_val_t *doc;
+  if (!femu_slice_eq(rp->segments[v + 2U], current_project) || !tn_load(&svc->auth_store, target, arena, &inc, &doc)) {
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+    return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+  }
+  if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+  return false;
+}
+
 bool auth_tenant_enter(femu_services_t *svc,
                        const femu_http1_req_t *req,
                        const femu_rest_path_t *rp,
@@ -946,19 +1013,13 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
-  if (route == TN_ROUTE_TENANT_IDP || route == TN_ROUTE_TENANT_SAML) {
-    /* Served under strict only, and only to the owner (any other caller gets the route's own refusal, which says
-     * nothing of the tenant): the named tenant must exist. */
-    if (!strict) return false;
-    scope->rp = *rp;
-    if (!admin_bypass) return false;
-    if (route == TN_ROUTE_TENANT_SAML) {
-      size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
-      if (tn_is(rp->segments[v], "admin")) v++;
-      if (!femu_slice_eq(rp->segments[v + 2U], default_project_id)) {
-        return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
-      }
-    }
+  if (route == TN_ROUTE_SAML) {
+    if (!strict || !admin_bypass) return false;
+    return tn_saml_enter(svc, req, rp, default_project_id, path_tenant, arena, scope, AUTH_OUT);
+  }
+  if (route == TN_ROUTE_TENANT_IDP) {
+    /* A denied caller gets the unscoped route's response, which says nothing about the tenant. */
+    if (!strict || !admin_bypass) return false;
     uint64_t inc;
     const femu_json_val_t *doc;
     if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
