@@ -163,6 +163,10 @@ GCS object PATCH retains explicit empty content types and cache controls, stores
 
 GCS object PATCH treats a zero-byte document as an empty patch and refuses nonempty JSON whitespace before evaluating a guard. A stale strict precondition takes priority over a merged custom map that exceeds 8 KiB. `StorageGcsPatchAdmission` checks bounded admission and subsequent readback, including no publication on refusal. Its negative controls accept whitespace, apply the budget before the guard, or publish a refused write. The PAL proof for `femu_storage_patch_blank_position` checks the accepted byte class, bounds, and trailing column. CBMC checks exact whitespace classification and line/column against the kernel for up to four symbolic bytes. The PICT tests and Rust comparison exercise the public response and GET after every result, including a map at the inclusive 8 KiB limit.
 
+## GCS copy and rewrite content type
+
+`StorageCopyContentType` models the destination write and read for an omitted, empty, long, non-string, or control-character content type. It checks that a refusal leaves the destination unchanged and a read preserves the stored value. Its negative controls drop an explicit empty value, reject a long override, or overwrite the copy source. The model abstracts the JSON parser and the version store. The PICT-driven runtime checks cover both profiles and copy verbs, and a strict-profile test reads from a retained source generation with the persisted empty-content marker.
+
 ## Reproducing Locally
 
 ```sh

@@ -5096,9 +5096,11 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
   bool replace = kind == SE_PATCH_REPLACE;
   bool gcs_patch = kind == SE_PATCH_GCS;
+  /* The GCS PATCH and copy APIs accept header-safe strings of any length in the request body. */
+  bool gcs_content_type = gcs_patch || kind == SE_PATCH_COPY;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
-    m->gcs_empty_content_type = gcs_patch && ct->kind == FEMU_JSON_STRING && ct->u.str_val.len == 0U;
+    m->gcs_empty_content_type = gcs_content_type && ct->kind == FEMU_JSON_STRING && ct->u.str_val.len == 0U;
     m->content_type = (ct->kind == FEMU_JSON_STRING && ct->u.str_val.len > 0U)
                           ? ct->u.str_val
                           : femu_slice_from_cstr("application/octet-stream");
@@ -5110,7 +5112,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (cache != NULL || replace) {
     m->gcs_empty_cache_control = gcs_patch && cache != NULL && cache->kind == FEMU_JSON_STRING && m->cache_control.len == 0U;
   }
-  if ((!gcs_patch && ct != NULL && m->content_type.len > 255U) || !se_header_safe(m->content_type) ||
+  if ((!gcs_content_type && ct != NULL && m->content_type.len > 255U) || !se_header_safe(m->content_type) ||
       !se_header_safe(m->content_disposition) || !se_header_safe(m->content_encoding) || !se_header_safe(m->content_language) ||
       !se_header_safe(m->cache_control)) {
     return "invalid metadata: a header field holds a control character or is too long";
