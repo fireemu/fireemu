@@ -4664,10 +4664,10 @@ static bool rt_task_response_view(femu_slice_t query, femu_arena_t *arena, bool 
     if (equal != NULL) {
       femu_slice_t key;
       size_t key_length = (size_t)(equal - query.ptr);
-      if (!femu_svc_percent_decode_ex(femu_slice_from_bytes(query.ptr, key_length), false, arena, &key)) return false;
+      if (!femu_svc_percent_decode_bytes(femu_slice_from_bytes(query.ptr, key_length), true, arena, &key)) return false;
       if (rt_slice_eq_cstr(key, "responseView")) {
         femu_slice_t value;
-        if (!femu_svc_percent_decode_ex(femu_slice_from_bytes(equal + 1U, length - key_length - 1U), false, arena, &value)) return false;
+        if (!femu_svc_percent_decode_bytes(femu_slice_from_bytes(equal + 1U, length - key_length - 1U), true, arena, &value)) return false;
         *full = rt_slice_eq_cstr(value, "FULL");
         return *full || rt_slice_eq_cstr(value, "BASIC") || rt_slice_eq_cstr(value, "VIEW_UNSPECIFIED");
       }

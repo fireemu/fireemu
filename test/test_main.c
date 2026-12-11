@@ -12128,13 +12128,19 @@ static void check_task_pending_get(femu_server_t *srv, uint16_t port) {
   while (fgets(row, sizeof(row), matrix) != NULL) {
     char view[16], name[16], queue[16];
     CHECK(sscanf(row, "%15s %15s %15s", view, name, queue) == 3);
-    bool invalid = strcmp(view, "Invalid") == 0;
-    bool full = strcmp(view, "Full") == 0 || strcmp(view, "Encoded") == 0;
+    bool invalid = strcmp(view, "Invalid") == 0 || strcmp(view, "BadKey") == 0;
+    bool full = strcmp(view, "Full") == 0 || strcmp(view, "Encoded") == 0 || strcmp(view, "FirstWins") == 0;
     bool local = strcmp(queue, "Local") == 0;
     bool pending = strcmp(name, "Pending") == 0;
     bool deleted = strcmp(name, "Deleted") == 0;
-    const char *query = invalid ? "?responseView=INVALID" : strcmp(view, "Encoded") == 0 ?
-        "?response%56iew=%46ULL" : full ? "?responseView=FULL" : "";
+    const char *query = "";
+    if (strcmp(view, "UnknownByte") == 0) query = "?%FF=x";
+    else if (strcmp(view, "BadKey") == 0) query = "?%GG=x";
+    else if (strcmp(view, "UnknownValue") == 0) query = "?other=%GG&responseView=BASIC";
+    else if (strcmp(view, "FirstWins") == 0) query = "?responseView=FULL&responseView=INVALID";
+    else if (strcmp(view, "Encoded") == 0) query = "?response%56iew=%46ULL";
+    else if (invalid) query = "?responseView=INVALID";
+    else if (full) query = "?responseView=FULL";
     n = snprintf(req, sizeof(req),
         "GET %s/%s/queues/taskManage/%s/%s%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         path_base, local ? "us-central1" : "europe-west1", "tasks",
@@ -12153,7 +12159,7 @@ static void check_task_pending_get(femu_server_t *srv, uint16_t port) {
     }
     checked++;
   }
-  CHECK(checked == 12U && fclose(matrix) == 0);
+  CHECK(checked == 24U && fclose(matrix) == 0);
   n = snprintf(req, sizeof(req), "DELETE %s/pending-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", collection);
   CHECK(n > 0 && (size_t)n < sizeof(req));
   CHECK(loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, response, sizeof(response)) > 0U);

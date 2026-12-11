@@ -130,7 +130,7 @@ static inline int femu_svc_hex_nibble(uint8_t c) {
   return -1;
 }
 
-static inline bool femu_svc_percent_decode_ex(femu_slice_t in,
+static inline bool femu_svc_percent_decode_bytes(femu_slice_t in,
                                               bool plus_as_space,
                                               femu_arena_t *arena,
                                               femu_slice_t *out) {
@@ -151,8 +151,18 @@ static inline bool femu_svc_percent_decode_ex(femu_slice_t in,
       dst[o++] = in.ptr[i];
     }
   }
-  if (o > 0U && !femu_utf8_validate(dst, o)) return false;
   *out = femu_slice_from_bytes(dst, o);
+  return true;
+}
+
+static inline bool femu_svc_percent_decode_ex(femu_slice_t in,
+                                              bool plus_as_space,
+                                              femu_arena_t *arena,
+                                              femu_slice_t *out) {
+  femu_slice_t decoded;
+  if (!femu_svc_percent_decode_bytes(in, plus_as_space, arena, &decoded) ||
+      (decoded.len > 0U && !femu_utf8_validate(decoded.ptr, decoded.len))) return false;
+  *out = decoded;
   return true;
 }
 
