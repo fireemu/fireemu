@@ -1,0 +1,5 @@
+Profile	Max	Token
+strict	body_number	body
+strict	body_bad	absent
+strict	query_wins	query_wins
+emulator	body_number	body

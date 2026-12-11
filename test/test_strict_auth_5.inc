@@ -12,6 +12,7 @@
   X(test_strict_auth_5_profile_values) \
   X(test_strict_auth_5_query_sorted) \
   X(test_strict_auth_5_batch_get) \
+  X(test_strict_auth_5_batch_get_body_pict) \
   X(test_strict_auth_5_admin_without_credential) \
   X(test_strict_auth_5_sign_up_display_name) \
   X(test_strict_auth_5_temporary_proof) \
@@ -565,6 +566,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     } else {
       CHECK(strcmp(hash1, "UkVEQUNURUQ=") == 0 && strcmp(salt1, "") == 0 && !sac_has(&e, "version"));
     }
+
+    /* A strict download reads page controls from a GET body when the query omits them. */
+    uint16_t body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", "{\"maxResults\":1,\"nextPageToken\":\"g1\"}");
+    CHECK(sa5_ok(&e, body_st));
+    if (strict) CHECK(sac_has(&e, "\"localId\":\"g2\"") && !sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"nextPageToken\":\"g2\""));
+    else CHECK(sac_has(&e, "\"localId\":\"g1\"") && sac_has(&e, "\"localId\":\"g4\""));
+    body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "", "{\"maxResults\":\"bad\"}");
+    if (strict) CHECK(sa2_refused_with(&e, body_st, "INVALID_ARGUMENT : maxResults must be a number"));
+    else CHECK(sa5_ok(&e, body_st));
+    body_st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", "maxResults=2&nextPageToken=g2", "{\"maxResults\":1,\"nextPageToken\":\"g1\"}");
+    CHECK(sa5_ok(&e, body_st) && sac_has(&e, "\"localId\":\"g3\"") && sac_has(&e, "\"localId\":\"g4\"") && !sac_has(&e, "\"localId\":\"g2\""));
 
     uint16_t st = sa5_batch_get(&e, "maxResults=0");
     if (strict) CHECK(st == 200U && sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
@@ -2887,4 +2899,46 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_limit_pict(void) {
     rows++;
   }
   CHECK(feof(table) && fclose(table) == 0 && rows == 13U);
+}
+
+/* The table drives page-control sources through the administrative GET route. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_body_pict(void) {
+  FILE *table = fopen("verification/pict/auth-batchget-body.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tMax\tToken\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], max[20], token[20];
+    CHECK(sscanf(line, "%15s %19s %19s", profile, max, token) == 3);
+    bool strict = strcmp(profile, "strict") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    bool numeric = strcmp(max, "body_number") == 0, string = strcmp(max, "body_string") == 0;
+    bool invalid = strcmp(max, "body_bad") == 0, max_query = strcmp(max, "query_wins") == 0;
+    bool token_body = strcmp(token, "body") == 0, token_query = strcmp(token, "query_wins") == 0;
+    CHECK(numeric || string || invalid || max_query || strcmp(max, "absent") == 0);
+    CHECK(token_body || token_query || strcmp(token, "absent") == 0);
+    sac_env_t e; sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g1\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g2\"}")));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"g3\"}")));
+    const char *body_max = numeric ? "1" : string ? "\"1\"" : invalid ? "\"bad\"" : max_query ? "1" : "null";
+    const char *body_token = token_body ? "g1" : token_query ? "g1" : "";
+    const char *body = sa5_fmt(&e, "{\"nextPageToken\":\"%s\"%s%s%s}", body_token, (numeric || string || invalid || max_query) ? ",\"maxResults\":" : "", (numeric || string || invalid || max_query) ? body_max : "", "");
+    const char *query = max_query ? (token_query ? "maxResults=2&nextPageToken=g2" : "maxResults=2") : (token_query ? "nextPageToken=g2" : "");
+    uint16_t st = sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet", query, body);
+    if (strict && invalid) CHECK(sa2_refused_with(&e, st, "INVALID_ARGUMENT : maxResults must be a number"));
+    else {
+      CHECK(sa5_ok(&e, st));
+      size_t start = token_query ? 2U : strict && token_body ? 1U : 0U;
+      size_t limit = max_query ? 2U : strict && (numeric || string) ? 1U : 3U;
+      for (size_t i = 0U; i < 3U; i++) {
+        const char *needle = sa5_fmt(&e, "\"localId\":\"g%zu\"", i + 1U);
+        CHECK(sac_has(&e, needle) == (i >= start && i - start < limit));
+      }
+      CHECK(sac_has(&e, "nextPageToken") == (start + limit < 3U));
+    }
+    sac_close(&e); rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 16U);
 }
