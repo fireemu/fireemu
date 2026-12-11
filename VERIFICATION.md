@@ -252,3 +252,5 @@ The tenant listing reads its final occurrence of each decoded page parameter, in
 A selected tenant-list page token uses the existing lenient percent decoder. Each valid escape is decoded even when another escape is malformed, and malformed decoded UTF-8 uses replacement characters. Rust loopback cases check the emulator profile's plain-token continuation and the strict profile's existing rejection, including when the token is the last of several values.
 
 CBMC checks mixed valid and malformed escapes, UTF-8 replacement, and allocation failure through the production decoder with an abstract two-buffer arena contract. The allocator implementation has its separate verification boundary.
+
+A tenant page token's inner hex accepts uppercase and lowercase digits through the shared PAL-contracted byte decoder. CBMC checks every pair of input bytes against independent case-folding and digit rules. Loopback tests compare second pages from the same issued token with different hex casing.

@@ -379,13 +379,9 @@ static bool tn_list(const femu_services_t *svc, femu_slice_t query, femu_slice_t
     uint8_t *raw = (uint8_t *)femu_arena_alloc(arena, token.len / 2U + 1U);
     if (raw == NULL) return auth_reply_oom(arena, AUTH_OUT);
     for (size_t i = 1U; ours && i < token.len; i += 2U) {
-      int hv[2];
-      for (size_t k = 0U; k < 2U; k++) {
-        uint8_t c = token.ptr[i + k];
-        hv[k] = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
-      }
-      ours = hv[0] >= 0 && hv[1] >= 0;
-      if (ours) raw[(i - 1U) / 2U] = (uint8_t)(hv[0] * 16 + hv[1]);
+      int byte = femu_rtdb_percent_value(token.ptr[i], token.ptr[i + 1U]);
+      ours = byte >= 0;
+      if (ours) raw[(i - 1U) / 2U] = (uint8_t)byte;
     }
     if (ours) {
       after = femu_slice_from_bytes(raw, (token.len - 1U) / 2U);

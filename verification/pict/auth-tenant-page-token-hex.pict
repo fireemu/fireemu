@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Hex: lowercase, uppercase, mixed, bad_prefix, odd, invalid
+Placement: direct, percent, duplicate
