@@ -4844,9 +4844,10 @@ static void rt_ui_worker_logs(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
 char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
-  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[],"
+  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"invocations.running\","
+                     "\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,\"limit\":%" PRIu64 ",\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
-               rt->schedule_overlap_rejected);
+               rt_running_worker_count(rt), rt->srv->functions_max_running, rt->schedule_overlap_rejected);
   if (rt->auth_deferred_total != 0U) {
     fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_deferred\",\"count\":%" PRIu64 "}", rt->auth_deferred_total);
   }

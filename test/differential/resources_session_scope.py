@@ -121,6 +121,10 @@ def project_resources(result, enabled, session, caller, reference):
     assert document["rootBudget"] == 64, result
     services = {svc["service"]: svc for svc in document["services"]}
     assert ("functions" in services) == enabled, services
+    if enabled and session == "default":
+        gauges = [g for g in services["functions"]["gauges"] if g["id"] == "invocations.running"]
+        assert gauges == [{"id": "invocations.running", "measure": "logical", "unit": "count",
+                           "current": 0, "limit": 8, "reclaimable": 0}], gauges
     if enabled and session == "default" and not reference:
         assert any(row["reason"] == "schedule.overlap" for row in services["functions"]["refusals"])
     if enabled and session != "default":
