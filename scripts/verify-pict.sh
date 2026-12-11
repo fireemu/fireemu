@@ -24,12 +24,18 @@ for model in verification/pict/*.pict; do
   seed="${base}.seed.tsv"
   out="${base}.tsv"
   gen="$tmp/${name}.tsv"
+  # A model can declare its required global generation order. PICT ignores the comment.
+  order=$(sed -n 's/^# pict-order: //p' "$model")
+  set --
+  if [ -n "$order" ]; then
+    set -- "/o:$order"
+  fi
   echo "[pict] $name ..."
   if [ -f "$seed" ]; then
-    "$pict_bin" "$model" "/e:$seed" > "$gen"
+    "$pict_bin" "$model" "$@" "/e:$seed" > "$gen"
     "$pict_check" "$model" "$seed" "$gen"
   else
-    "$pict_bin" "$model" > "$gen"
+    "$pict_bin" "$model" "$@" > "$gen"
   fi
   if [ "$update" = "--update" ]; then
     cp "$gen" "$out"
