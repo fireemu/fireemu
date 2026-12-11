@@ -13254,10 +13254,15 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   memset(&rp, 0, sizeof(rp));
   femu_wire_err_t rp_err = FEMU_WIRE_OK;
   if (firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
-  if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM &&
-      memchr(req->path_raw.ptr, '%', req->path_raw.len) && fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
+  if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM && memchr(req->path_raw.ptr, '%', req->path_raw.len) &&
+      fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
                                  out_status, out_reason, out_content_type, out_body)) return true;
-  femu_slice_t audience = http_request_audience(svc, req, arena);
+  femu_slice_t audience = svc->project_id;
+  if (firestore) {
+    if (rp_err == FEMU_WIRE_OK && rp.segment_count >= 3U && rp.segments[2].len > 0U) audience = rp.segments[2];
+  } else {
+    audience = http_request_audience(svc, req, arena);
+  }
   femu_bearer_result_t signed_result = {0};
   bool auth_ok = firestore
                      ? fs_extract_bearer(svc, auth_hdr, audience, now, arena, &auth, &admin_bypass, &auth_err,
