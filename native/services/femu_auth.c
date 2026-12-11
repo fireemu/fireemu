@@ -5061,22 +5061,10 @@ static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_
   return NULL;
 }
 
-/* An ordinary backup can include enrolled factors without other credential or session data. */
-static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena, bool production,
-                                               auth_user_rec_t *rec, bool *has_account) {
-  femu_json_val_t parsed;
+/* Decode each row before publishing any of an ordinary artifact's accounts. */
+static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena_t *arena, bool production,
+                                          auth_user_rec_t *rec) {
   const char *invalid = "invalid ordinary Auth account artifact";
-  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
-      parsed.u.object_val.count != 2U ||
-      !femu_slice_eq(auth_json_str_member(&parsed, "kind"), femu_slice_from_cstr("identitytoolkit#DownloadAccountResponse"))) {
-    return invalid;
-  }
-  const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
-  if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
-  if (users->u.array_val.count > 1U) return "only one ordinary account is supported";
-  *has_account = users->u.array_val.count == 1U;
-  if (!*has_account) return NULL;
-  const femu_json_val_t *row = &users->u.array_val.items[0];
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
@@ -5105,46 +5093,90 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
   return NULL;
 }
 
+static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena, bool production,
+                                               femu_services_t *svc) {
+  femu_json_val_t parsed;
+  const char *invalid = "invalid ordinary Auth account artifact";
+  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
+      parsed.u.object_val.count != 2U ||
+      !femu_slice_eq(auth_json_str_member(&parsed, "kind"), femu_slice_from_cstr("identitytoolkit#DownloadAccountResponse"))) {
+    return invalid;
+  }
+  const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
+  if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
+  femu_cow_btree_t staged;
+  if (svc != NULL) femu_btree_fork_view(&svc->auth_store, &staged);
+  else femu_btree_init(&staged);
+  uint64_t version = svc != NULL ? svc->next_token_version : 1U;
+  const char *refusal = NULL;
+  for (size_t i = 0U; i < users->u.array_val.count; i++) {
+    auth_user_rec_t rec;
+    refusal = auth_read_artifact_row(&users->u.array_val.items[i], arena, production, &rec);
+    if (refusal != NULL) break;
+    femu_slice_t key = auth_uid_key(arena, rec.uid);
+    femu_slice_t previous;
+    if (key.ptr == NULL) { refusal = "out of memory"; break; }
+    if (femu_btree_get(&staged, key, &previous)) { refusal = "duplicate Auth account localId"; break; }
+    if (version == UINT64_MAX) { refusal = "out of memory"; break; }
+    rec.token_version = version++;
+    if (rec.email.len > 0U && auth_email_taken(&staged, arena, rec.email, rec.uid)) {
+      femu_slice_t active;
+      if (auth_index_names(&staged, auth_email_key(arena, rec.email), &active)) {
+        active = femu_svc_arena_dup(arena, active);
+        if (active.ptr == NULL || !auth_email_record_owner(&staged, arena, rec.email, active, false)) {
+          refusal = "out of memory"; break;
+        }
+      }
+      if (!auth_email_record_owner(&staged, arena, rec.email, rec.uid, true)) { refusal = "out of memory"; break; }
+    }
+    if (!auth_staged_put_user(&staged, &rec, arena)) { refusal = "out of memory"; break; }
+  }
+  if (refusal == NULL && svc != NULL) {
+    femu_btree_adopt_fork(&svc->auth_store, &staged);
+    svc->next_token_version = version;
+  } else {
+    femu_btree_destroy(&staged);
+  }
+  return refusal;
+}
+
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena) {
-  auth_user_rec_t rec;
-  bool has_account;
-  return auth_read_artifact_accounts(document, arena, false, &rec, &has_account);
+  return auth_read_artifact_accounts(document, arena, false, NULL);
 }
 
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena) {
-  auth_user_rec_t rec;
-  bool has_account = false;
-  const char *refusal = auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), &rec, &has_account);
-  if (refusal != NULL || !has_account) return refusal;
-  rec.token_version = svc->next_token_version;
-  femu_cow_btree_t staged;
-  femu_btree_fork_view(&svc->auth_store, &staged);
-  if (!auth_staged_put_user(&staged, &rec, arena)) {
-    femu_btree_destroy(&staged);
-    return "out of memory";
-  }
-  femu_btree_adopt_fork(&svc->auth_store, &staged);
-  svc->next_token_version++;
-  return NULL;
+  return auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), svc);
 }
 
 typedef struct {
-  femu_sbuf_t *output;
+  uint64_t order;
+  size_t index;
+  femu_slice_t value;
+} auth_artifact_item_t;
+
+typedef struct {
   femu_arena_t *arena;
   const char *error;
-  bool written;
+  auth_artifact_item_t *items;
+  size_t count;
+  size_t capacity;
 } auth_artifact_export_t;
+
+static int auth_artifact_item_cmp(const void *a, const void *b) {
+  const auth_artifact_item_t *left = (const auth_artifact_item_t *)a;
+  const auth_artifact_item_t *right = (const auth_artifact_item_t *)b;
+  if (left->order != right->order) return left->order < right->order ? -1 : 1;
+  return left->index < right->index ? -1 : left->index > right->index ? 1 : 0;
+}
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_artifact_is_project_config_key(key)) return true;
+  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
+      femu_slice_eq(key, femu_slice_from_cstr(kAuthEmailOwnerSeq)) || auth_artifact_is_project_config_key(key)) return true;
   if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
     export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))
                         ? "unsupported Auth project settings edited during the run" : "unsupported additional Auth state";
-    return false;
-  }
-  if (export->written) {
-    export->error = "only one ordinary account is supported";
     return false;
   }
   femu_json_val_t parsed;
@@ -5160,23 +5192,50 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
     export->error = "unsupported Auth account fields";
     return false;
   }
-  rec.admin_created = true;
-  rec.email_verified_recorded = true;
-  export->written = auth_put_account_info(export->output, &rec, export->arena, FEMU_PROFILE_EMULATOR, true);
-  if (!export->written) export->error = "could not serialize the Auth account or its MFA factors";
-  return export->written;
+  if (export->count == export->capacity) {
+    size_t cap = export->capacity == 0U ? 16U : export->capacity * 2U;
+    if (cap < export->capacity || cap > SIZE_MAX / sizeof(*export->items)) {
+      export->error = "out of memory";
+      return false;
+    }
+    auth_artifact_item_t *items = femu_arena_alloc(export->arena, cap * sizeof(*items));
+    if (items == NULL) { export->error = "out of memory"; return false; }
+    if (export->count > 0U) memcpy(items, export->items, export->count * sizeof(*items));
+    export->items = items;
+    export->capacity = cap;
+  }
+  export->items[export->count] = (auth_artifact_item_t){auth_refresh_epoch(&rec), export->count, value};
+  export->count++;
+  return true;
 }
 
 const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out) {
   femu_sbuf_t output;
   femu_sbuf_init(&output, arena, 256U);
   (void)femu_sbuf_puts(&output, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
-  auth_artifact_export_t export = {&output, arena, NULL, false};
+  auth_artifact_export_t export = {.arena = arena};
   femu_range_bound_t bound = {FEMU_BOUND_UNBOUNDED, femu_slice_from_cstr("")};
   (void)femu_btree_range_scan(&svc->auth_store, bound, bound, false, 0U, 0U, auth_artifact_export_one, &export);
   if (export.error != NULL) {
     femu_sbuf_free(&output);
     return export.error;
+  }
+  if (export.count > 1U) qsort(export.items, export.count, sizeof(*export.items), auth_artifact_item_cmp);
+  for (size_t i = 0U; i < export.count; i++) {
+    femu_json_val_t parsed;
+    if (femu_json_parse(export.items[i].value, arena, &parsed) != FEMU_JSON_OK) {
+      femu_sbuf_free(&output);
+      return "invalid stored Auth account";
+    }
+    auth_user_rec_t rec;
+    parse_stored_user(&parsed, &rec);
+    rec.admin_created = true;
+    rec.email_verified_recorded = true;
+    if (i > 0U) (void)femu_sbuf_put_byte(&output, ',');
+    if (!auth_put_account_info(&output, &rec, arena, FEMU_PROFILE_EMULATOR, true)) {
+      femu_sbuf_free(&output);
+      return "could not serialize the Auth account or its MFA factors";
+    }
   }
   (void)femu_sbuf_puts(&output, "]}");
   return femu_sbuf_finish_arena(&output, out) ? NULL : "out of memory";

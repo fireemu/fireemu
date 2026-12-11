@@ -30,6 +30,7 @@
   X(test_strict_auth_5_mfa_import_generated_id_pict) \
   X(test_strict_auth_5_mfa_import_long_id_pict) \
   X(test_strict_auth_5_mfa_import_totp) \
+  X(test_strict_auth_5_cli_multi_atomic) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -3171,6 +3172,82 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
     }
     CHECK(failures > 0U && successes > 0U);
   }
+}
+
+/* A failed multi-user artifact load leaves every live account and the issuance sequence intact. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_multi_atomic(void) {
+  static const char document[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"zulu\",\"email\":\"zulu@example.test\",\"createdAt\":\"100000\",\"validSince\":\"100\"},"
+      "{\"localId\":\"alpha\",\"email\":\"alpha@example.test\",\"createdAt\":\"100000\",\"validSince\":\"100\"}]}";
+  static const char *const invalid[] = {
+      "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{\"localId\":\"zulu\",\"createdAt\":\"100000\",\"validSince\":\"100\"},{\"localId\":\"zulu\",\"createdAt\":\"100000\",\"validSince\":\"100\"}]}",
+      "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{\"localId\":\"zulu\",\"createdAt\":\"100000\",\"validSince\":\"100\"},{\"localId\":\"alpha\",\"email\":\"bad\",\"createdAt\":\"100000\",\"validSince\":\"100\"}]}"};
+  for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    sac_env_t e; sac_open(&e, SAC_STRICT);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
+    uint64_t version = e.svc.next_token_version;
+    CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(invalid[i]), &e.arena) != NULL);
+    femu_slice_t value;
+    CHECK(e.svc.next_token_version == version);
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/old"), &value));
+    CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/zulu"), &value));
+    CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/alpha"), &value));
+    sac_close(&e);
+  }
+  /* A credential change revokes tokens but preserves the creation epoch used by export ordering. */
+  {
+    sac_env_t e; sac_open(&e, SAC_STRICT);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"first\",\"email\":\"first@example.test\"}")));
+    femu_slice_t before, after;
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/first"), &before));
+    before = femu_svc_arena_dup(&e.arena, before);
+    CHECK(before.ptr != NULL);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"first\",\"password\":\"password123\"}")));
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/first"), &after));
+    femu_json_val_t original, changed;
+    CHECK(femu_json_parse(before, &e.arena, &original) == FEMU_JSON_OK);
+    CHECK(femu_json_parse(after, &e.arena, &changed) == FEMU_JSON_OK);
+    const femu_json_val_t *old_epoch = femu_json_object_get(&original, femu_slice_from_cstr("refreshEpoch"));
+    const femu_json_val_t *new_epoch = femu_json_object_get(&changed, femu_slice_from_cstr("refreshEpoch"));
+    const femu_json_val_t *old_version = femu_json_object_get(&original, femu_slice_from_cstr("tokenVersion"));
+    const femu_json_val_t *new_version = femu_json_object_get(&changed, femu_slice_from_cstr("tokenVersion"));
+    CHECK(old_epoch != NULL && new_epoch != NULL && old_version != NULL && new_version != NULL);
+    CHECK(old_epoch->u.int64_val == new_epoch->u.int64_val && old_version->u.int64_val != new_version->u.int64_val);
+    sac_close(&e);
+  }
+  size_t failures = 0U, successes = 0U;
+  for (size_t cap = 256U; cap <= 65536U; cap *= 2U) {
+    sac_env_t e; sac_open(&e, SAC_STRICT);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
+    uint64_t version = e.svc.next_token_version;
+    femu_slice_t old, preserved, value;
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/old"), &old));
+    preserved = femu_svc_arena_dup(&e.arena, old);
+    CHECK(preserved.ptr != NULL);
+    femu_arena_t tight; CHECK(femu_arena_init_bounded(&tight, cap, cap));
+    const char *error = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(document), &tight);
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/old"), &value) && femu_slice_eq(value, preserved));
+    if (error != NULL) {
+      CHECK(e.svc.next_token_version == version);
+      CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/zulu"), &value));
+      CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/alpha"), &value));
+      failures++;
+    } else {
+      CHECK(e.svc.next_token_version == version + 2U);
+      CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/zulu"), &value));
+      CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/alpha"), &value));
+      femu_slice_t exported;
+      CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported) == NULL);
+      const char *text = sa2_cstr(&e.arena, exported);
+      const char *old_at = strstr(text, "\"localId\":\"old\"");
+      const char *zulu_at = strstr(text, "\"localId\":\"zulu\"");
+      const char *alpha_at = strstr(text, "\"localId\":\"alpha\"");
+      CHECK(old_at != NULL && zulu_at != NULL && alpha_at != NULL && old_at < zulu_at && zulu_at < alpha_at);
+      successes++;
+    }
+    femu_arena_destroy(&tight); sac_close(&e);
+  }
+  CHECK(failures > 0U && successes > 0U);
 }
 
 /* Import preserves long user and factor IDs across readback and reimport. */

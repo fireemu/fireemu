@@ -1,0 +1,7 @@
+Profile: Strict, Emulator, Exact
+Count: Empty, One, Many, Large
+Factors: None, Phone, Mixed
+Source: File, REST
+IF [Count] = "Empty" THEN [Factors] = "None";
+IF [Source] = "REST" THEN [Profile] <> "Exact";
+IF [Source] = "REST" AND [Factors] = "Mixed" THEN [Profile] = "Emulator";
