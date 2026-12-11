@@ -1,6 +1,7 @@
 ---------------------------- MODULE StorageVersioning ----------------------------
-(* Object versioning of one bucket under the strict profile, as native/services/femu_storage.c implements it
-   (se_put, se_archive, se_remove_live, se_remove_version, the generation selectors and the public bit):
+(* Object versioning of one bucket, as native/services/femu_storage.c implements it. Both profiles use the
+   configuration flag and overwrite transitions. The delete transitions, generation selectors and public
+   bit describe the strict profile:
    - a write makes a new live generation; over a live one in a versioned bucket the old one becomes noncurrent
      (events: finalized(new), then archived(old)); in an unversioned bucket the old one is gone;
    - a plain delete archives the live generation in a versioned bucket (event archived) and removes it otherwise
@@ -123,6 +124,12 @@ Invariants == TypeOK /\ OneHome /\ LiveIsNewest /\ Drawn /\ ArchivedAfterFinaliz
 
 \* Within one write, the archived generation is the one replaced, never the new one.
 ArchiveIsTheOldOne == [][lastStep'[1] = "put" => lastStep'[3] # lastStep'[2]]_vars
+
+\* Changing the configuration keeps all generations already held, including after disabling it.
+ToggleKeepsGenerations == [][lastStep'[1] = "versioning" => UNCHANGED <<live, old>>]_vars
+
+\* An overwrite while versioning is disabled replaces the live generation and does not change the archive.
+DisabledOverwriteKeepsArchive == [][(lastStep'[1] = "put" /\ ~versioned) => old' = old]_vars
 
 \* A generation is deleted at most once and never archived after its deletion.
 DeletedOnce == [][/\ \A g \in deleted' \ deleted : g \notin deleted

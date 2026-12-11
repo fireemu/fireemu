@@ -4222,7 +4222,7 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
    * the new one (reference `StorageState::put` with versioning: Finalized, then Archived). */
   se_obj_meta_t replaced;
   bool archive = false;
-  if (kind == SE_EV_FINALIZE && c->strict && se_versioned(c, m->bucket)) {
+  if (kind == SE_EV_FINALIZE && se_versioned(c, m->bucket)) {
     femu_slice_t ref;
     if (femu_btree_get(&svc->storage_store, key, &ref)) {
       femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
@@ -7206,9 +7206,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   return se_reply_json(c, 200U, out);
 }
 
-static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket) {
-  femu_st_bucket_conf_t conf;
-  if (!se_bucket_conf(c, bucket, &conf)) return false;
+static void se_put_bucket_stub(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket, const femu_st_bucket_conf_t *conf) {
   char now_ms[40];
   se_time_ms(se_now_rfc3339(c), now_ms);
   (void)femu_sbuf_puts(b, "{\"kind\":\"storage#bucket\",\"name\":");
@@ -7224,10 +7222,16 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   se_put_field(b, "storageClass", femu_slice_from_cstr("STANDARD"));
   se_put_field(b, "etag", femu_slice_from_cstr("===="));
   se_put_field(b, "locationType", femu_slice_from_cstr("multi-region"));
-  if (conf.versioning >= 0) {
-    (void)femu_sbuf_puts(b, conf.versioning > 0 ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
+  if (conf->versioning >= 0) {
+    (void)femu_sbuf_puts(b, conf->versioning > 0 ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
   (void)femu_sbuf_put_byte(b, '}');
+}
+
+static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket) {
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, bucket, &conf)) return false;
+  se_put_bucket_stub(c, b, bucket, &conf);
   return true;
 }
 
@@ -7344,14 +7348,20 @@ static bool se_gcs_buckets(se_ctx_t *c) {
   return se_reply_json(c, 200U, out);
 }
 
-/* --- JSON API Dialect: the Bucket Resource (strict; reference `gcs_bucket`, `bucket_resource`,
+/* --- JSON API Dialect: the Bucket Resource (reference `gcs_bucket`, `bucket_resource`,
  * `add_recorded_bucket_members`, `gcs_bucket_delete`) --- */
 
-/* The strict bucket resource: the stub the listing serves, the recorded members production adds (`generation`, the
+/* The bucket resource: the stub the listing serves, plus the strict members production adds (`generation`, the
  * metageneration and its etag, `softDeletePolicy`, `iamConfiguration`, `satisfiesPZI`), the versioning state when it
  * was configured, and the labels. The framing orders the members as production writes them. */
 static bool se_bucket_resource_json(se_ctx_t *c, femu_slice_t bucket, const femu_st_bucket_conf_t *conf,
                                     femu_slice_t *out) {
+  if (!c->strict) {
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, 512U + bucket.len * 2U);
+    se_put_bucket_stub(c, &b, bucket, conf);
+    return femu_sbuf_finish_arena(&b, out);
+  }
   char now_ms[40], etag[24], num[32];
   femu_slice_t now = se_now_rfc3339(c);
   se_time_ms(now, now_ms);
@@ -7465,13 +7475,13 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     for (size_t i = 0U; i < doc->u.object_val.count; i++) {
       femu_slice_t key = doc->u.object_val.members[i].key;
       const femu_json_val_t *value = doc->u.object_val.members[i].value;
-      if (se_is(key, "labels")) {
+      if (c->strict && se_is(key, "labels")) {
         if (!se_label_changes(c, value, patch, &conf)) {
           return se_gcs_err(c, 400U, femu_slice_from_cstr("labels must be an object of strings"), "invalid");
         }
         continue;
       }
-      if (se_is(key, "iamConfiguration")) {
+      if (c->strict && se_is(key, "iamConfiguration")) {
         const femu_json_val_t *u = value->kind == FEMU_JSON_OBJECT
                                        ? femu_json_object_get(value, femu_slice_from_cstr("uniformBucketLevelAccess"))
                                        : NULL;
@@ -7503,7 +7513,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     }
     if (uniform >= 0) conf.uniform_access = uniform;
     if (versioning >= 0) conf.versioning = versioning;
-    if (patch) conf.metageneration++;
+    if (patch && c->strict) conf.metageneration++;
     if (!se_store_bucket_conf(c, bucket, &conf)) return se_oom(c);
   }
   femu_slice_t json, fields;
@@ -8541,9 +8551,10 @@ static bool se_route(se_ctx_t *c) {
       if (!se_principal(c, true)) return true;
       return se_gcs_buckets(c);
     }
-    /* Strict serves the bucket resource on both spellings (its DELETE and the creation on the long one only); the
-     * emulator profile keeps the official emulator's answers (an object read, the 501 catch-all). */
-    if (c->strict && ((n == 2U && (get || patch || (del && base == 2U))) || (n == 1U && base == 2U && post))) {
+    /* A PATCH on the long bucket spelling works in both profiles; strict also serves the short spelling. */
+    bool bucket_patch = n == 2U && patch && (base == 2U || c->strict);
+    bool strict_bucket = c->strict && ((n == 2U && (get || (del && base == 2U))) || (n == 1U && base == 2U && post));
+    if (bucket_patch || strict_bucket) {
       se_shape(c, FEMU_ST_WIRE_GCS, false, get);
       if (!se_principal(c, true)) return true;
       return n == 1U ? se_gcs_bucket_create(c) : se_gcs_bucket(c, p.seg[base + 1U], false);
