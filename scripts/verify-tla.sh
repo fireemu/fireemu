@@ -210,6 +210,13 @@ schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 # 再開可能アップロードのApp Check束縛（native/services/femu_storage.c、femu_appcheck.c）。約70万状態。
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 
+schedule_tlc CbmcCacheSeed "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CbmcCacheSeed overwrite KeepsExisting
+schedule_tlc_violation CbmcCacheSeed ignore_validation ChecksProvenance
+schedule_tlc SuiteRunnerCompletion "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SuiteRunnerCompletion lost_wait SuccessPreserved
+schedule_tlc_violation SuiteRunnerCompletion ignore_127 FailurePreserved
+schedule_tlc_violation SuiteRunnerCompletion ignore_missing MissingRejected
 # Registration IDs are shared across apps and are not rewound by restoring a snapshot.
 schedule_tlc AppCheckDebugManagement "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse

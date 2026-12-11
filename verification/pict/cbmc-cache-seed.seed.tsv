@@ -1,0 +1,6 @@
+Environment	Evidence	Destination
+Match	Regular	Absent
+Match	Regular	Existing
+Match	Symlink	Absent
+Match	Pipe	Absent
+Mismatch	Regular	Absent
