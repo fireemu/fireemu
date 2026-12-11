@@ -68,6 +68,11 @@ CleanUp ==
   /\ original' = FALSE
   /\ UNCHANGED <<input, target, occupancy, imported, ready, written, manifest>>
 
+DiscardPart ==
+  /\ phase = "cleanup" /\ original
+  /\ original' = FALSE
+  /\ UNCHANGED <<phase, input, target, occupancy, imported, ready, written, manifest>>
+
 FailCleanup ==
   /\ phase = "cleanup"
   /\ phase' = "cleanupFailed"
@@ -78,7 +83,7 @@ FailWrite ==
   /\ phase' = "failed"
   /\ UNCHANGED <<input, target, occupancy, imported, ready, written, manifest, original>>
 
-Step == Reject \/ Start \/ Exit \/ ChangeTarget \/ Terminate \/ Write \/ Publish \/ FailWrite \/ CleanUp \/ FailCleanup
+Step == Reject \/ Start \/ Exit \/ ChangeTarget \/ Terminate \/ Write \/ Publish \/ FailWrite \/ CleanUp \/ DiscardPart \/ FailCleanup
 Next == Step \/ ((phase \in {"failed", "done", "cleanupFailed"}) /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
 
@@ -86,6 +91,7 @@ ReadyRequiresImport == ready => phase = "serving" /\ (input = "valid" => importe
 OnlyCompleteArtifacts == manifest => occupancy = target /\ target \in {"new", "owned"} /\ written = {"accounts", "config"}
 KeepOccupied == occupancy = "foreign" => original /\ ~manifest
 KeepPriorUntilPublish == target = "owned" /\ ~manifest => original
-FailedCleanupKeepsDisplaced == phase = "cleanupFailed" => manifest /\ original
+FailedCleanupKeepsPublication == phase = "cleanupFailed" => manifest
+FailedCleanupKeepsAllOriginal == phase = "cleanupFailed" => original
 Finished == <> (phase \in {"failed", "done", "cleanupFailed"})
 =============================================================================
