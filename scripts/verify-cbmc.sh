@@ -175,6 +175,7 @@ harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_m
 harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_map_entry_repeated 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 16"
 harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_map_entry_empty 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 8"
 harness verification/cbmc/verify_pipeline_plain_name.c proof_pipeline_plain_name 0 "" "--unwind 7"
+harness verification/cbmc/verify_firestore_created_time.c proof_firestore_created_time 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 5"
 harness verification/cbmc/verify_pipeline_plain_path.c proof_pipeline_plain_path 0 "" "--object-bits 16 --unwind 7"
 harness verification/cbmc/verify_pipeline_geopoint.c proof_pipeline_geopoint 0 "" "--object-bits 16 --unwind 6"
 harness verification/cbmc/verify_query_parameter_count.c proof_query_parameter_count 0 "" "--unwind 8 --unsigned-overflow-check"
