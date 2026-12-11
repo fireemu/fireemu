@@ -1,0 +1,3 @@
+Environment: Match, Mismatch
+Evidence: Regular, Corrupt, Symlink, Pipe, Missing
+Destination: Absent, Existing

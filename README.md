@@ -108,6 +108,18 @@ By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when i
 
 On macOS arm64 with CBMC 6.11.0, the RTDB regex table lookup proved all 2,715 properties in 2.04 seconds with CaDiCaL 3.1.0 and in 2.96 seconds with Kissat 4.0.4. The earlier run of that same proof with MiniSAT was stopped after 38 minutes and had no verdict at that point. The selected solver uses the same checked properties, source, safety flags, and unwind bound.
 
+### Reusing verified CBMC results across worktrees
+
+After the source worktree completes `make verify-cbmc` with the current verifier, seed a new worktree on the same machine with its recorded successful proofs.
+
+```sh
+FEMU_CBMC_SEED_FROM=/path/to/completed/worktree make verify-cbmc
+```
+
+The verifier reads the source cache and completion manifest, checks the local tools and environment, and copies matching regular proof files into this worktree's `build/cbmc-cache` without replacing existing entries. Every harness still computes its own key from its preprocessed input, verification flags, and tool identity. Missing, incompatible, or invalid evidence leaves the local verifier to run the corresponding proofs. Use a trusted local source, finish its verifier first, and run `sh scripts/verify-cbmc.sh --no-cache` when an independent rerun is needed.
+
+On the same 124-harness input on macOS arm64, the unseeded legacy run took 548.97 seconds and the manifest-producing run took 582.38 seconds. A fresh, seeded worktree completed in 12.03 seconds, with the same verdicts and 393,552 checked properties. Changing one harness caused that proof to run again.
+
 ### Reusing verified PAL results across worktrees
 
 Copy completed PAL success markers from a trusted, already verified worktree before running verification in a fresh one. The PAL verifier recomputes the key from the generated Pulse modules and the tool and script inputs. Missing or changed keys still run the proof.
