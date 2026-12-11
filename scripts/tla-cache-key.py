@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import sys
@@ -25,6 +26,7 @@ TOKEN = re.compile(r'\\\*|\(\*|\*\)|"|[A-Za-z_][A-Za-z_0-9]*|\S')
 COMMENT = re.compile(r"\(\*|\*\)")
 STRING = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
 HEX = re.compile(r"[0-9a-f]{64}\Z")
+RELATIVE_JAR = re.compile(rb"[A-Za-z0-9][A-Za-z0-9_.-]*\.jar\Z")
 RECEIPT = re.compile(r"[A-Za-z_][A-Za-z_0-9.]*@[0-9a-f]{64}\.ok\Z")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 
@@ -137,23 +139,91 @@ def java_key(scratch):
     vm = sorted((runtime / "lib/server").glob("libjvm.*"))
     if not vm or java != (runtime / "bin/java").resolve():
         raise ValueError("unknown JVM layout or launcher shim")
-    files = [java, runtime / "release", runtime / "lib/modules", *vm]
-    identity = [file_identity(path) for path in files]
-    return java, processors, identity
+    return java, processors, runtime_identity(runtime)
 
 
-def file_identity(path):
-    path = path.resolve()
+def runtime_identity(runtime):
+    paths = [runtime, runtime / "release"]
+    for directory in (runtime / "bin", runtime / "lib", runtime / "conf"):
+        if directory.is_symlink():
+            raise ValueError("unknown JVM link layout")
+        if directory.is_dir():
+            paths.append(directory)
+            paths.extend(sorted(directory.rglob("*")))
+    return [runtime_member(path) for path in paths]
 
+
+def runtime_member(path):
     def metadata():
-        info = path.stat()
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        info = path.lstat()
+        return [info.st_mode, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
     before = metadata()
-    digest = file_hash(path).hex()
+    if stat.S_ISDIR(before[0]):
+        digest = "directory"
+    elif stat.S_ISREG(before[0]):
+        digest = file_hash(path).hex()
+    else:
+        raise ValueError("unknown JVM link layout")
     if before != metadata():
         raise ValueError("tool changed while reading")
     return [str(path), *before, digest]
+
+
+def snapshot_jars(supplied, scratch):
+    jars = {}
+    standard = set()
+
+    def copy(name, required=False):
+        if name in jars:
+            return
+        original = supplied.parent / name
+        snapshot = scratch / name
+        try:
+            shutil.copyfile(original, snapshot)
+        except FileNotFoundError:
+            if required:
+                raise
+            jars[name] = None
+            return
+        jars[name] = file_hash(snapshot).hex()
+        with zipfile.ZipFile(snapshot) as archive:
+            standard.update(
+                Path(resource).stem for resource in archive.namelist()
+                if resource.startswith("tla2sany/StandardModules/") and resource.endswith(".tla")
+            )
+            manifests = [name for name in archive.namelist() if name.upper() == "META-INF/MANIFEST.MF"]
+            if not manifests:
+                return
+            if len(manifests) != 1:
+                raise ValueError("ambiguous JAR manifest")
+            manifest = archive.read(manifests[0])
+        # Java folds continuation lines and only recognizes Class-Path in the main section.
+        normalized = manifest.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        lines = re.sub(rb"\n ", b"", normalized).splitlines()
+        for line in lines:
+            if not line:
+                break
+            header, _, value = line.partition(b":")
+            if header.lower() == b"class-path":
+                for entry in value.split():
+                    if not RELATIVE_JAR.fullmatch(entry):
+                        raise ValueError("unknown JAR Class-Path")
+                    copy(entry.decode("ascii"))
+
+    copy(supplied.name, required=True)
+    return jars, standard
+
+
+def snapshot_jars_match(scratch, jars):
+    for name, digest in jars.items():
+        jar = scratch / name
+        if digest is None:
+            if jar.exists() or jar.is_symlink():
+                return False
+        elif digest != file_hash(jar).hex():
+            return False
+    return True
 
 
 def harness_key():
@@ -211,8 +281,8 @@ def publish(scratch, cache):
         return 0
     session = json.loads((scratch / "session.json").read_text())
     if (session["harness"] != harness_key()
-            or session["runtime"] != [file_identity(Path(entry[0])) for entry in session["runtime"]]
-            or session["jar"] != file_hash(scratch / "tla2tools.jar").hex()):
+            or session["runtime"] != runtime_identity(Path(session["runtime"][0][0]))
+            or not snapshot_jars_match(scratch, session["jars"])):
         return 1
     for candidate in staged:
         summary = candidate.read_text().rstrip("\n")
@@ -233,18 +303,12 @@ def prepare(launcher, scratch):
     if any(os.environ.get(name) for name in EXTERNAL_SETTINGS) or launcher.read_bytes() != LAUNCHER:
         return 1
     supplied = Path.home() / ".agents/tools/issue-mece-agent/jars/tla2tools.jar"
-    jar = scratch / "tla2tools.jar"
-    shutil.copyfile(supplied, jar)
-    toolkit = file_hash(jar).hex()
-    with zipfile.ZipFile(jar) as archive:
-        standard = {
-            Path(resource).stem for resource in archive.namelist()
-            if resource.startswith("tla2sany/StandardModules/") and resource.endswith(".tla")
-        }
+    jars, standard = snapshot_jars(supplied, scratch)
     java, processors, identity = java_key(scratch)
     harness = harness_key()
-    digest = fields(b"femu-shared-tlc-v2", file_hash(launcher), toolkit.encode(), harness.encode(),
+    digest = fields(b"femu-shared-tlc-v3", file_hash(launcher), harness.encode(),
                     str(processors).encode(),
+                    *(part.encode() for name, digest in sorted(jars.items()) for part in (name, digest or "missing")),
                     *(part.encode() for entry in identity for part in (entry[0], entry[-1]))).hexdigest()
     models = Path("verification/tla")
     snapshot = scratch / "inputs" / models
@@ -254,7 +318,7 @@ def prepare(launcher, scratch):
             shutil.copyfile(model, snapshot / model.name)
     for name, key in module_keys(snapshot, standard).items():
         (scratch / f"closure-{name}.sha256").write_text(key.hex() + "\n")
-    session = {"tool": digest, "harness": harness, "jar": toolkit, "runtime": identity}
+    session = {"tool": digest, "harness": harness, "jars": jars, "runtime": identity}
     (scratch / "session.json").write_text(json.dumps(session))
     (scratch / "receipts").mkdir()
     print(java, processors, sep="\n")

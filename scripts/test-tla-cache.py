@@ -15,12 +15,26 @@ LAUNCHER = '#!/usr/bin/env bash\nexec java -jar "$HOME/.agents/tools/issue-mece-
 JAVA = """#!/usr/bin/env python3
 import os
 from pathlib import Path
+import shlex
 import sys
 import zipfile
 if sys.argv[1] == "-XshowSettings:properties":
     print("    java.home = " + os.environ["HOME"] + "/jdk", file=sys.stderr)
     print("4")
     sys.exit(0)
+options = [arg for arg in sys.argv[1:] if arg.startswith("-Djava.io.tmpdir=")]
+if not options:
+    options = [arg for arg in shlex.split(os.environ["JAVA_TOOL_OPTIONS"]) if arg.startswith("-Djava.io.tmpdir=")]
+assert len(options) == 1 and Path(options[0].split("=", 1)[1]).is_dir(), options
+config_path = Path(sys.argv[sys.argv.index("-config") + 1])
+aba = os.environ.get("FEMU_TLA_FIXTURE_RUNTIME_ABA")
+if aba and config_path.name == "Top.cfg":
+    link = Path(aba)
+    old = link.readlink()
+    link.unlink()
+    link.symlink_to(link.parent / "aba-alternate")
+    link.unlink()
+    link.symlink_to(old)
 if changed := os.environ.get("FEMU_TLA_FIXTURE_EDIT"):
     Path(changed).write_text("FAKE_FAIL\\n")
 if jar_link := os.environ.get("FEMU_TLA_FIXTURE_JAR_LINK"):
@@ -28,9 +42,9 @@ if jar_link := os.environ.get("FEMU_TLA_FIXTURE_JAR_LINK"):
     target = Path(os.environ["FEMU_TLA_FIXTURE_JAR_NEXT"])
     link.unlink()
     link.symlink_to(target)
-    with zipfile.ZipFile(sys.argv[2]) as archive:
+    with zipfile.ZipFile(sys.argv[sys.argv.index("-jar") + 1]) as archive:
         assert "changed-after-capture" not in archive.namelist()
-config = Path(sys.argv[sys.argv.index("-config") + 1]).read_text()
+config = config_path.read_text()
 if runtime_edit := os.environ.get("FEMU_TLA_FIXTURE_RUNTIME_EDIT"):
     Path(runtime_edit).write_text("changed JVM while running")
 if "FAKE_FAIL" in config or (os.environ.get("FEMU_TLA_FIXTURE_REFUSE") and "FAKE_PASS" in config):
@@ -117,7 +131,7 @@ def cached(result):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="femu-tla-receipts-") as td:
+    with tempfile.TemporaryDirectory(prefix="femu tla receipts-") as td:
         base = Path(td).resolve()
         env, repo, jar = setup(base)
         assert cached(run(repo, env)) == 0
@@ -207,6 +221,34 @@ def main():
         })) == 1
         assert jar.resolve() == new_jar
         assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+
+        installed_modules = base / "jdk/lib/modules"
+        baseline_modules = base / "jdk/lib/modules-original"
+        installed_modules.rename(baseline_modules)
+        installed_modules.symlink_to(baseline_modules)
+        write(base, "jdk/lib/aba-alternate", "transient module link target")
+        entries_before = set(proof_cache.glob("*.ok"))
+        for _ in range(2):
+            assert cached(run(peer, env | {"FEMU_TLA_FIXTURE_RUNTIME_ABA": str(installed_modules)})) == 0
+        assert set(proof_cache.glob("*.ok")) == entries_before
+        installed_modules.unlink()
+        baseline_modules.rename(installed_modules)
+
+        with zipfile.ZipFile(jar, "a") as archive:
+            archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nClass-Path: \r\n extra.jar\r\n\r\n")
+        assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+        extra_jar = jar.parent / "extra.jar"
+        with zipfile.ZipFile(extra_jar, "w") as archive:
+            archive.writestr("extra", "local dependency")
+        assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+        with zipfile.ZipFile(extra_jar, "a") as archive:
+            archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nClass-Path: file:///external.jar\n\n")
+        for _ in range(2):
+            assert cached(run(peer, env)) == 0
+        extra_jar.unlink()
         assert cached(run(peer, env)) == 2
 
         (base / "bin/java").unlink()

@@ -49,9 +49,10 @@ tlc() {
   mkdir -p "$tmp"
   if [ "${TLC_USE_SNAPSHOT:-0}" = 1 ]; then
     (cd "$TLC_SCRATCH/inputs" &&
-      JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$tmp" "$TLC_JAVA" -jar "$TLC_SCRATCH/tla2tools.jar" "$@")
+      "$TLC_JAVA" "-Djava.io.tmpdir=$tmp" -jar "$TLC_SCRATCH/tla2tools.jar" "$@")
   else
-    JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
+    local_tmp="$FEMU_SCRATCH/${tmp##*/}"
+    JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$local_tmp" "$tla_bin" "$@"
   fi
 }
 
