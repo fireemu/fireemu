@@ -1886,9 +1886,12 @@ function invokeTask(spec, msg, server) {
     "x-cloudtasks-queuename": `queue:${project}-${spec.region}-${spec.name}`,
     "x-cloudtasks-taskname": msg.event.id,
     "x-cloudtasks-taskretrycount": String(Math.max(0, (msg.attempt ?? 1) - 1)),
-    "x-cloudtasks-taskexecutioncount": "0",
-    "x-cloudtasks-tasketa": msg.event.scheduleTime ?? String(Date.now()),
+    "x-cloudtasks-taskexecutioncount": String(msg.taskExecutionCount ?? 0),
+    "x-cloudtasks-tasketa": msg.event.scheduleTime ?? String(NativeDate.now()),
   });
+  if (msg.taskPreviousResponse !== undefined) {
+    headers["x-cloudtasks-taskpreviousresponse"] = String(msg.taskPreviousResponse);
+  }
   const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
     "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
   for (const [name, value] of Object.entries(msg.event.headers || {})) {
@@ -1912,7 +1915,8 @@ function invokeTask(spec, msg, server) {
       response.once("end", () => {
         cancelDeadline();
         if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery();
-        else rejectDelivery(new Error(`task dispatch returned HTTP ${response.statusCode}`));
+        else rejectDelivery(Object.assign(new Error(`task dispatch returned HTTP ${response.statusCode}`),
+          { taskStatus: response.statusCode }));
       });
     });
     const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds,
@@ -2180,6 +2184,7 @@ async function main() {
             invocationId: msg.invocationId,
             ok: false,
             error: diag,
+            taskStatus: msg.trigger === "tasks" ? err?.taskStatus : undefined,
           });
         });
     }

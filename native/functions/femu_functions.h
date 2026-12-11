@@ -384,8 +384,14 @@ typedef struct {
   uint32_t attempt;
   uint64_t created_ms;
   uint64_t next_due_ms;
+  bool task_dispatch;
   bool task_has_schedule;
+  uint16_t task_previous_response;
+  uint32_t task_execution_count;
   uint64_t task_deadline_seconds;
+  uint64_t task_retry_budget_ms;
+  uint64_t task_retry_expiry_ms;
+  uint32_t task_attempt_limit;
   femu_i128_t task_schedule;
   uint64_t started_ms;
   uint64_t finished_ms;
@@ -494,16 +500,23 @@ bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
                                                                     uint64_t now_ms,
                                                                     femu_i128_t instant);
+const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
+                                                                  uint64_t now_ms, femu_i128_t instant,
+                                                                  uint64_t task_now_ms);
+bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg,
+                                uint64_t now_ms, uint64_t task_now_ms, uint16_t task_status);
 bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
                              uint64_t seq_id,
                              bool ok,
                              const char *err_msg,
                              uint64_t now_ms);
 /* Re-queue or fail all currently `Leased`/`Running` events when the Node worker crashes/restarts. */
+void femu_fn_outbox_on_worker_crash_at(femu_fn_outbox_t *ob, const char *reason, uint64_t now_ms, uint64_t task_now_ms);
 void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob,
                                     const char *reason,
                                     uint64_t now_ms);
 /* Promote due `RetryWaiting` events (`due_ms <= now_ms`) to `Pending`; returns count promoted. */
+uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t now_ms, uint64_t task_now_ms);
 uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_ms);
 /* Bump runtime epoch on `:restore` / `/reset`, discarding all active records as `DiscardedStaleEpoch`. */
 void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,

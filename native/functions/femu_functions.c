@@ -2991,6 +2991,16 @@ bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
                                                                     uint64_t now_ms,
                                                                     femu_i128_t instant) {
+  return femu_fn_outbox_lease_and_start_next_at(ob, now_ms, instant, now_ms);
+}
+
+static uint64_t fn_outbox_saturating_time(uint64_t base, uint64_t offset) {
+  return UINT64_MAX - base >= offset ? base + offset : UINT64_MAX;
+}
+
+const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
+                                                                  uint64_t now_ms, femu_i128_t instant,
+                                                                  uint64_t task_now_ms) {
   if (!ob || ob->pending_count == 0U) return NULL;
   for (uint32_t i = 0U; i < ob->active_count; i++) {
     femu_fn_event_record_t *rec = &ob->active[i];
@@ -3023,6 +3033,9 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox
     rec->state = (femu_fn_event_state_t)st;
     rec->attempt = att;
     rec->started_ms = now_ms;
+    if (rec->task_dispatch && att == 1U) {
+      rec->task_retry_expiry_ms = fn_outbox_saturating_time(task_now_ms, rec->task_retry_budget_ms);
+    }
     fn_outbox_inc_counter(ob, rec->state);
     return rec;
   }
@@ -3049,11 +3062,23 @@ static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   ob->active_count--;
 }
 
-bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
-                             uint64_t seq_id,
-                             bool ok,
-                             const char *err_msg,
-                             uint64_t now_ms) {
+static uint64_t fn_task_backoff_ms(const femu_fn_retry_policy_t *policy, uint32_t failed_attempt) {
+  uint32_t doubles = failed_attempt < policy->max_doublings ? failed_attempt : policy->max_doublings;
+  uint64_t minimum = policy->min_backoff_ms;
+  uint64_t maximum = policy->max_backoff_ms;
+  if (minimum == 0U) return 0U;
+  if (doubles >= 64U || minimum > (maximum >> doubles)) return maximum;
+  uint64_t step = minimum << doubles;
+  uint64_t factor = (uint64_t)(failed_attempt - doubles) + 1U;
+  return step <= maximum / factor ? step * factor : maximum;
+}
+
+bool femu_fn_outbox_complete(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg, uint64_t now_ms) {
+  return femu_fn_outbox_complete_at(ob, seq_id, ok, err_msg, now_ms, now_ms, 0U);
+}
+
+bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg,
+                                uint64_t now_ms, uint64_t task_now_ms, uint16_t task_status) {
   if (!ob) return false;
   for (uint32_t i = 0U; i < ob->active_count; i++) {
     femu_fn_event_record_t *rec = &ob->active[i];
@@ -3061,10 +3086,13 @@ bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
 
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
+    bool retry = rec->attempt < rec->retry.max_attempts;
+    bool extended_task_retry = rec->task_dispatch && rec->attempt >= rec->task_attempt_limit;
+    if (extended_task_retry) {
+      retry = retry && rec->task_retry_budget_ms > 0U && task_now_ms <= rec->task_retry_expiry_ms;
+    }
     uint8_t act = ok ? (uint8_t)FEMU_FN_ACT_COMPLETE_OK
-                     : ((rec->attempt < rec->retry.max_attempts)
-                            ? (uint8_t)FEMU_FN_ACT_SCHEDULE_RETRY
-                            : (uint8_t)FEMU_FN_ACT_DEAD_LETTER);
+                     : (retry ? (uint8_t)FEMU_FN_ACT_SCHEDULE_RETRY : (uint8_t)FEMU_FN_ACT_DEAD_LETTER);
     if (!FemuFunctionsSpec_fn_event_step(
             act, rec->retry.max_attempts, now_ms, rec->next_due_ms, rec->epoch, ob->epoch, &st, &att)) {
       return false;
@@ -3074,6 +3102,10 @@ bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
     rec->state = (femu_fn_event_state_t)st;
     rec->attempt = att;
     rec->finished_ms = now_ms;
+    if (!ok && rec->task_dispatch && task_status != 0U) {
+      rec->task_previous_response = task_status;
+      if (task_status < 500U || task_status >= 600U) rec->task_execution_count++;
+    }
     if (!ok && err_msg) {
       fn_copy_cstr(rec->last_error, sizeof(rec->last_error), err_msg, strlen(err_msg));
     }
@@ -3081,8 +3113,11 @@ bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
     if (FemuFunctionsSpec_fn_event_is_terminal(st)) {
       fn_outbox_retire_active_at(ob, i);
     } else {
-      uint64_t backoff = femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
-      rec->next_due_ms = (UINT64_MAX - now_ms >= backoff) ? (now_ms + backoff) : UINT64_MAX;
+      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt)
+                                            : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
+      uint64_t current = rec->task_dispatch ? task_now_ms : now_ms;
+      uint64_t due = fn_outbox_saturating_time(current, backoff);
+      rec->next_due_ms = extended_task_retry && rec->task_retry_expiry_ms < due ? rec->task_retry_expiry_ms : due;
       fn_outbox_inc_counter(ob, rec->state);
     }
     return true;
@@ -3090,16 +3125,18 @@ bool femu_fn_outbox_complete(femu_fn_outbox_t *ob,
   return false;
 }
 
-void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob,
-                                    const char *reason,
-                                    uint64_t now_ms) {
+void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob, const char *reason, uint64_t now_ms) {
+  femu_fn_outbox_on_worker_crash_at(ob, reason, now_ms, now_ms);
+}
+
+void femu_fn_outbox_on_worker_crash_at(femu_fn_outbox_t *ob, const char *reason, uint64_t now_ms, uint64_t task_now_ms) {
   if (!ob) return;
   uint32_t i = 0U;
   while (i < ob->active_count) {
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->state == FEMU_FN_EV_RUNNING || rec->state == FEMU_FN_EV_LEASED) {
       uint64_t seq = rec->seq_id;
-      (void)femu_fn_outbox_complete(ob, seq, false, reason ? reason : "worker crashed", now_ms);
+      (void)femu_fn_outbox_complete_at(ob, seq, false, reason ? reason : "worker crashed", now_ms, task_now_ms, 0U);
       /* If `rec` retired to terminal history/dead-letter, `active[i]` is now the next record. */
       if (i < ob->active_count && ob->active[i].seq_id != seq) {
         continue;
@@ -3110,16 +3147,33 @@ void femu_fn_outbox_on_worker_crash(femu_fn_outbox_t *ob,
 }
 
 uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_ms) {
+  return femu_fn_outbox_promote_due_retries_at(ob, now_ms, now_ms);
+}
+
+uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t now_ms, uint64_t task_now_ms) {
   if (!ob || ob->retry_waiting_count == 0U) return 0U;
   uint32_t promoted = 0U;
-  for (uint32_t i = 0U; i < ob->active_count; i++) {
+  uint32_t i = 0U;
+  while (i < ob->active_count) {
     femu_fn_event_record_t *rec = &ob->active[i];
-    if (rec->state != FEMU_FN_EV_RETRY_WAITING) continue;
+    if (rec->state != FEMU_FN_EV_RETRY_WAITING) {
+      i++;
+      continue;
+    }
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
+    if (rec->task_dispatch && rec->attempt >= rec->task_attempt_limit && task_now_ms > rec->task_retry_expiry_ms &&
+        FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_CANCEL, rec->retry.max_attempts, now_ms,
+                                       rec->next_due_ms, rec->epoch, ob->epoch, &st, &att)) {
+      fn_outbox_dec_counter(ob, rec->state);
+      rec->state = (femu_fn_event_state_t)st;
+      rec->finished_ms = now_ms;
+      fn_outbox_retire_active_at(ob, i);
+      continue;
+    }
     if (FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_PROMOTE_DUE,
                                         rec->retry.max_attempts,
-                                        now_ms,
+                                        rec->task_dispatch ? task_now_ms : now_ms,
                                         rec->next_due_ms,
                                         rec->epoch,
                                         ob->epoch,
@@ -3130,6 +3184,7 @@ uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_m
       fn_outbox_inc_counter(ob, rec->state);
       promoted++;
     }
+    i++;
   }
   return promoted;
 }

@@ -133,6 +133,7 @@ harness verification/cbmc/verify_storage_auth.c proof_storage_auth_and_pal_kerne
 harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_option_conversions 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_lease_due 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_functions.c proof_functions_task_backoff 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_functions.c proof_functions_task_deadline_ms 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 24"
 harness verification/cbmc/verify_ws.c proof_ws_unmask_and_encode 0 "" "--object-bits 12 --unwind 17"
 harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 12 --unwind 17"
