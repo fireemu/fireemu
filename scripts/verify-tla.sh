@@ -98,6 +98,8 @@ schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
 # 製品ポートの接続のライフサイクル（native/io/femu_product_port.c）。約115万状態なのでワーカーを多めに使う。
 schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
+schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
 schedule_tlc RtdbInitialSse "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbInitialSse unchecked AuthorizedPublication
 schedule_tlc_violation RtdbInitialSse earlyHead CompleteInitialResponse

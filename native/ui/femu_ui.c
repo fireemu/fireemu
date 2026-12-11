@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -888,6 +889,11 @@ static void fwd_fail(femu_server_t *srv, ui_fwd_t *f, const char *message) {
 
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
   (void)ctx;
+  if (f->out_pos == 0U) {
+    /* SO_ERROR may be zero while connect is pending. Wait for its result before the first write. */
+    struct pollfd pending = {f->fd, POLLOUT, 0};
+    if (poll(&pending, 1, 0) <= 0) return;
+  }
   int soerr = 0;
   socklen_t sl = (socklen_t)sizeof(soerr);
   if (getsockopt(f->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr != 0) {

@@ -99,6 +99,10 @@ The arena records an unsuccessful allocation until the arena is destroyed or rei
 
 RTDB reads the diagnostic when building the request's identity. Its ID-token callback also distinguishes successful verification, rejection, and resource failure. The shared project-aware helper reports a failure to prepare a named Auth store, which allocates outside the request arena. Other users of the shared Boolean credential helpers keep their existing verdicts. The composite authorization routing is checked with a REST PICT table and bounded resource fixtures for local decoding and signed/unsigned bearer verification.
 
+## UI loopback relay connect completion
+
+`UiProxyConnect` checks the interleaving of one nonblocking connection and the first relay write. A refused connection produces the refusal outcome even when the socket initially has no pending error. The negative control bypasses the write-readiness check and reproduces the refusal between observing the socket error and attempting the first write. TLC also checks that sending requires a successful connection. The model abstracts the kernel's write readiness and socket errors. The C mapping is checked by the loopback UI suites, including the closed destination's exact 502 response and complete forwarding of a large request. The Rust Firestore UI dispatches directly to the REST backend, so the closed destination case is specific to the C relay.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:
