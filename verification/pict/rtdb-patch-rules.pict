@@ -1,0 +1,5 @@
+# Loaded rules applied to both paths of a REST PATCH.
+scenario: views, write_denied, validate_denied, empty
+namespace: absent, seeded
+profile: emulator_open, strict_locked
+output: echo, silent

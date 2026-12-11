@@ -28,6 +28,10 @@
   X(test_rtdb_13_oom)                        \
   X(test_rtdb_13_rest_settings)              \
   X(test_rtdb_13_rest_reads)                 \
+  X(test_rtdb_13_rest_patch_views)           \
+  X(test_rtdb_13_rest_patch_priority)      \
+  X(test_rtdb_13_rest_patch_oom)           \
+  X(test_rtdb_13_pict_patch)               \
   X(test_rtdb_13_rest_writes)                \
   X(test_rtdb_13_rest_namespaces)            \
   X(test_rtdb_13_rest_verified_auth)         \
@@ -1384,6 +1388,126 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_writes(void) {
   /* A write the tree refuses keeps its own answer. */
   CHECK(rt5_do(db, "PUT", "/pub/n/.priority.json", NULL, "3") == 400U);
   rt5_end(db);
+}
+
+/* Both rules see the original sibling values and the final values of the entire PATCH. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_patch_views(void) {
+  static const char k_rules[] =
+      "{\"rules\":{\"pair\":{"
+      "\"a\":{\".write\":\"root.child('pair').child('b').val() == 7 && data.val() == 1 && "
+      "newData.val() == 2 && newData.parent().child('b').val() == 3\"},"
+      "\"b\":{\".write\":true,\".validate\":\"newData.parent().child('a').val() == 2\"}}}}";
+  femu_rtdb_db_t *db = rt13_rest_db(true, true, k_rules);
+  CHECK(rt5_do(db, "PUT", "/pair.json", RT5_OWNER, "{\"a\":1,\"b\":7}") == 200U);
+  const femu_rtdb_tree_t *tree = femu_rtdb_db_tree(db, femu_slice_from_cstr("fake-server"));
+  CHECK(tree != NULL);
+  uint64_t version = tree->store.commit_version;
+  CHECK(rt5_do(db, "PATCH", "/pair.json", NULL, "{\"a\":{\".sv\":{\"increment\":1}},\"b\":3}") == 200U);
+  CHECK(rt5_body_is("{\"a\":2,\"b\":3}"));
+  CHECK(rt5_do(db, "GET", "/pair.json", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"a\":2,\"b\":3}"));
+  CHECK(tree->store.commit_version == version + 1U);
+  CHECK(rt5_do(db, "PATCH", "/pair.json", NULL, "{}") == 200U && rt5_body_is("{}"));
+  CHECK(tree->store.commit_version == version + 1U);
+  rt5_end(db);
+}
+
+/* Rules judge a priority at its parent, and the tree's own priority refusal takes precedence. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_patch_priority(void) {
+  static const char k_rules[] =
+      "{\"rules\":{\"pair\":{\"a\":{\".write\":true,\".validate\":\"newData.getPriority() == 9\"}}}}";
+  femu_rtdb_db_t *db = rt13_rest_db(true, true, k_rules);
+  CHECK(rt5_do(db, "PUT", "/pair/a.json", RT5_OWNER, "1") == 200U);
+  CHECK(rt5_do(db, "PATCH", "/pair.json", NULL, "{\"a/.priority\":9}") == 200U);
+  CHECK(rt13_denied(rt5_do(db, "PATCH", "/pair.json", NULL, "{\"a/.priority\":8}")));
+  CHECK(rt5_refused(rt5_do(db, "PATCH", "/pair.json", NULL, "{\"missing/.priority\":9}"), 400U,
+                    "could not set priority on non-existent node"));
+  CHECK(rt5_do(db, "GET", "/pair/a.json?format=export", RT5_OWNER, NULL) == 200U);
+  CHECK(rt5_body_is("{\".value\":1,\".priority\":9.0}"));
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_patch_oom(void) {
+  const char *rules = "{\"rules\":{\".write\":\"newData.child('a').isNumber() && newData.child('b').isNumber()\"}}";
+  const char *body = "{\"a\":1,\"b\":2}";
+  femu_rtdb_db_t *db = rt13_rest_db(true, true, rules);
+  CHECK(femu_rtdb_db_namespace_count(db) == 0U);
+  femu_rtdb_tree_debug_fail_at(1U);
+  unsigned status = rt5_do(db, "PATCH", "/.json", NULL, body);
+  femu_rtdb_tree_debug_fail_at(0U);
+  CHECK(status == 500U && femu_rtdb_db_namespace_count(db) == 0U);
+  femu_rtdb_rules_eval_debug_fail_at(1U);
+  status = rt5_do(db, "PATCH", "/.json", NULL, body);
+  femu_rtdb_rules_eval_debug_fail_at(0U);
+  CHECK(status == 401U && femu_rtdb_db_namespace_count(db) == 0U);
+  /* The attachment header is allocated while assembling the response, before publication. */
+  femu_rtdb_rest_debug_fail_at(1U);
+  status = rt5_do(db, "PATCH", "/.json?download=patch.json", NULL, body);
+  femu_rtdb_rest_debug_fail_at(0U);
+  CHECK(status == 500U && femu_rtdb_db_namespace_count(db) == 0U);
+  /* Materializing the authorized namespace can fail allocating the list, record, or name. */
+  for (size_t step = 1U; step <= 3U; step++) {
+    rt5_end(db);
+    db = rt13_rest_db(true, true, rules);
+    femu_rtdb_rest_debug_fail_at(step);
+    status = rt5_do(db, "PATCH", "/.json", NULL, body);
+    femu_rtdb_rest_debug_fail_at(0U);
+    CHECK(status == 500U && femu_rtdb_db_namespace_count(db) == 0U);
+  }
+  CHECK(rt5_do(db, "PATCH", "/.json", NULL, body) == 200U);
+  CHECK(femu_rtdb_db_namespace_count(db) == 1U);
+  CHECK(rt5_do(db, "GET", "/.json", RT5_OWNER, NULL) == 200U && rt5_body_is(body));
+  rt5_end(db);
+}
+
+/* End-to-end rows from the loaded PATCH rules PICT model. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch(void) {
+  static const char k_views[] =
+      "{\"rules\":{\"pair\":{"
+      "\"a\":{\".write\":\"data.val() == root.child('pair').child('a').val() && "
+      "newData.val() == 2 && newData.parent().child('b').val() == 3\"},"
+      "\"b\":{\".write\":true,\".validate\":\"newData.parent().child('a').val() == 2\"}}}}";
+  static const char k_write_denied[] =
+      "{\"rules\":{\"pair\":{\"a\":{\".write\":true},\"b\":{\".write\":false}}}}";
+  static const char k_validate_denied[] =
+      "{\"rules\":{\"pair\":{\".write\":true,\"b\":{\".validate\":\"newData.isString()\"}}}}";
+  FILE *fp = fopen("verification/pict/rtdb-patch-rules.tsv", "r");
+  CHECK(fp != NULL);
+  char line[256];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    char *cols[4];
+    CHECK(rt5_split(line, cols, 4U) == 4U);
+    bool empty = strcmp(cols[0], "empty") == 0;
+    bool views = strcmp(cols[0], "views") == 0;
+    const char *rules = empty ? "{\"rules\":{\".write\":false}}" :
+        views ? k_views : strcmp(cols[0], "write_denied") == 0 ? k_write_denied : k_validate_denied;
+    bool seeded = strcmp(cols[1], "seeded") == 0;
+    bool strict = strcmp(cols[2], "strict_locked") == 0;
+    bool silent = strcmp(cols[3], "silent") == 0;
+    femu_rtdb_db_t *db = rt13_rest_db(strict, strict, rules);
+    const char *before = seeded ? "{\"a\":1,\"b\":7}" : "null";
+    if (seeded) CHECK(rt5_do(db, "PUT", "/pair.json", RT5_OWNER, before) == 200U);
+    const char *body = empty ? "{}" : "{\"a\":2,\"b\":3}";
+    unsigned status = rt5_do(db, "PATCH", silent ? "/pair.json?print=silent" : "/pair.json", NULL, body);
+    if (views || empty) {
+      if (silent) {
+        CHECK(status == 204U && g_rt5_resp.body.len == 0U);
+      } else {
+        CHECK(status == 200U && rt5_body_is(body));
+      }
+    } else {
+      CHECK(rt13_denied(status));
+      CHECK(femu_rtdb_db_namespace_count(db) == (seeded ? 1U : 0U));
+    }
+    CHECK(rt5_do(db, "GET", "/pair.json", RT5_OWNER, NULL) == 200U);
+    CHECK(rt5_body_is(views ? body : before));
+    rt5_end(db);
+    rows++;
+  }
+  CHECK(fclose(fp) == 0);
+  CHECK(rows == 8U);
 }
 
 /* The rules of one namespace never judge another; a namespace without rules follows the rules mode. */

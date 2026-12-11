@@ -32,6 +32,13 @@ if [ "$now_h" -lt "$from" ] || [ "$left" -lt "$min_left" ]; then
   echo "run-mutation-remote: Ubuntu機を使える時間（${from}時〜${until_h}時、残り${min_left}分以上）ではない。Macで流すこと" >&2
   exit 75
 fi
+# 時刻だけでなく、その日の利用者の起床連絡が要る（9時を過ぎても、連絡が来るまでは使わない）。調整役が連絡を受けたら
+# `date -Idate > /private/tmp/femu-ubuntu-ok` で記録する（FEMU_REMOTE_OK_FILEで変えられる）。中身が今日の日付でなければ使わない。
+ok_file=${FEMU_REMOTE_OK_FILE:-/private/tmp/femu-ubuntu-ok}
+if [ "$(cat "$ok_file" 2>/dev/null)" != "$(date -Idate)" ]; then
+  echo "run-mutation-remote: 今日はまだ利用者の起床連絡を受けていない（${ok_file}）。Macで流すこと" >&2
+  exit 75
+fi
 if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" true 2>/dev/null; then
   echo "run-mutation-remote: ${host}に接続できない。Macで流すこと" >&2
   exit 75

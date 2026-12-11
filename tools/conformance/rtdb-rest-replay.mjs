@@ -1,8 +1,6 @@
 // The reference's `tools/sdk-smoke-database/rest-replay.mjs` corpus (124 recorded production REST requests) against
-// femu_cli. As the reference replayer does, it first installs the Rules the production instance had (its `RULES`,
-// sent as `pythonJsonDumps` writes them, with the owner credential). The daemon runs strict with the default access
-// open; a row whose answer depends on PATCH (RTDB-6) is counted as deferred instead of judged. Every other row is
-// judged with the reference's own `judgeRow`.
+// femu_cli. As the reference replayer does, it installs the Rules the production instance had and judges each
+// response with the reference's `judgeRow`.
 //
 //   node tools/conformance/rtdb-rest-replay.mjs --out <new dir> [--femu build/femu_cli] [--ref ~/work/firebase-emulator]
 import { spawn } from 'node:child_process';
@@ -31,12 +29,6 @@ const send = async (origin, { method, url, body, headers }) => {
   const response = await fetch(`${origin}${url}`, { method, body, headers, signal: AbortSignal.timeout(10000) });
   return { status: response.status, bodyText: await response.text(), etag: response.headers.get('etag') };
 };
-// Why a row cannot be judged before its unit lands.
-const deferred = (request) => {
-  if (request.method === 'PATCH' || request.id.startsWith('patch-')) return 'RTDB-6'; // a read of what a PATCH wrote too
-  return null;
-};
-
 mkdirSync(out); // refuses an existing directory
 const fixture = JSON.parse(readFileSync(path.join(ref, 'tools/sdk-smoke-database', replayer.FIXTURE), 'utf8'));
 const [dbPort, httpPort] = [await freePort(), await freePort()];
@@ -58,20 +50,18 @@ try {
   const rows = [];
   for (const [i, request] of replayer.localRequests(fixture).entries()) {
     const row = replayer.judgeRow(request.round, productionRows[i], await send(origin, request), request);
-    const why = deferred(request);
-    rows.push({ ...row, request: { method: request.method, url: request.url }, ...(why ? { deferred: why } : {}) });
+    rows.push({ ...row, request: { method: request.method, url: request.url } });
   }
-  const judged = rows.filter((r) => !r.deferred);
   summary = {
     rows: rows.length,
-    judged: judged.length,
-    matched: judged.filter((r) => r.verdict === 'MATCH').length,
-    mismatched: judged.filter((r) => r.verdict === 'MISMATCH').map((r) => `${r.round}:${r.id}`),
-    deferred: rows.filter((r) => r.deferred).reduce((acc, r) => ({ ...acc, [r.deferred]: (acc[r.deferred] ?? 0) + 1 }), {}),
-    deferredMatched: rows.filter((r) => r.deferred && r.verdict === 'MATCH').length,
+    judged: rows.length,
+    matched: rows.filter((r) => r.verdict === 'MATCH').length,
+    mismatched: rows.filter((r) => r.verdict === 'MISMATCH').map((r) => `${r.round}:${r.id}`),
+    deferred: {},
+    deferredMatched: 0,
   };
   // The reference's `rest-server-values-replay.mjs` cases (10 recorded production observations), each through its
-  // own `replayCase`; a case whose write is a PATCH waits for RTDB-6.
+  // own `replayCase`, PATCH writes included.
   const values = await import(pathToFileURL(path.join(ref, 'tools/sdk-smoke-database/rest-server-values-replay.mjs')));
   const valuesFixture = JSON.parse(readFileSync(path.join(ref, 'tools/sdk-smoke-database/fixtures/production-rest-server-values.json'), 'utf8'));
   const sendValue = async ({ method, path: at, body }) => {
@@ -80,19 +70,15 @@ try {
   };
   const valueRows = [];
   for (const expected of valuesFixture.rows) {
-    if (expected.request.method === 'PATCH') {
-      valueRows.push({ id: expected.id, round: expected.round, deferred: 'RTDB-6' });
-      continue;
-    }
     const { result, actual } = await values.replayCase(expected, sendValue, 'svreplayfemu');
     valueRows.push({ id: expected.id, round: expected.round, verdict: result.verdict, result, actual });
   }
   summary.serverValues = {
     rows: valueRows.length,
     matched: valueRows.filter((r) => r.verdict === 'MATCH').length,
-    deferred: valueRows.filter((r) => r.deferred).length,
+    deferred: 0,
   };
-  for (const r of valueRows) if (!r.deferred && r.verdict !== 'MATCH') summary.mismatched.push(`server-values ${r.round}:${r.id}`);
+  for (const r of valueRows) if (r.verdict !== 'MATCH') summary.mismatched.push(`server-values ${r.round}:${r.id}`);
   writeFileSync(path.join(out, 'comparison.json'), `${JSON.stringify({ summary, rows, valueRows }, null, 2)}\n`);
 } finally {
   child.stdin.end(); // `--owner-stdin`: the daemon stops when its owner's pipe closes

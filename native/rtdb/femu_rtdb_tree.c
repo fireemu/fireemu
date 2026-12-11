@@ -1656,6 +1656,36 @@ femu_rtdb_err_t femu_rtdb_tree_set_child(femu_rtdb_tree_t *tree, const femu_rtdb
   return err;
 }
 
+femu_rtdb_err_t femu_rtdb_tree_update_parsed(femu_rtdb_tree_t *tree, const femu_rtdb_path_t *const *paths,
+                                             const femu_rtdb_json_t *const *values, size_t count,
+                                             femu_rtdb_sv_context_t context) {
+  if (count == 0U) {
+    return FEMU_RTDB_OK;
+  }
+  const femu_rtdb_path_t **sorted = (const femu_rtdb_path_t **)step_alloc(count * sizeof(*sorted));
+  pending_priority_t *pending = (pending_priority_t *)step_alloc(count * sizeof(*pending));
+  femu_rtdb_err_t err = sorted != NULL && pending != NULL ? FEMU_RTDB_OK : FEMU_RTDB_ERR_OOM;
+  if (err == FEMU_RTDB_OK) {
+    memcpy((void *)sorted, (const void *)paths, count * sizeof(*sorted));
+    err = femu_rtdb_paths_check_disjoint(sorted, count);
+  }
+  if (err == FEMU_RTDB_OK) {
+    femu_cow_btree_t fork;
+    femu_btree_fork_view(&tree->store, &fork);
+    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
+      err = write_entry(tree, &fork, paths[i], values[i], context, NULL, &pending[i]);
+    }
+    /* Priorities go last, after the values at their level; a node the update empties keeps no priority. */
+    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
+      err = write_pending(tree, &fork, paths[i], &pending[i]);
+    }
+    err = finish_write(tree, &fork, err);
+  }
+  free((void *)sorted);
+  free(pending);
+  return err;
+}
+
 femu_rtdb_err_t femu_rtdb_tree_update(femu_rtdb_tree_t *tree, const femu_rtdb_path_t *base,
                                       const femu_rtdb_update_entry_t *entries, size_t count,
                                       femu_rtdb_sv_context_t context) {
@@ -1663,31 +1693,20 @@ femu_rtdb_err_t femu_rtdb_tree_update(femu_rtdb_tree_t *tree, const femu_rtdb_pa
     return FEMU_RTDB_OK;
   }
   femu_rtdb_path_t *paths = (femu_rtdb_path_t *)step_alloc(count * sizeof(*paths));
-  const femu_rtdb_path_t **sorted = (const femu_rtdb_path_t **)step_alloc(count * sizeof(*sorted));
-  pending_priority_t *pending = (pending_priority_t *)step_alloc(count * sizeof(*pending));
-  femu_rtdb_err_t err = paths != NULL && sorted != NULL && pending != NULL ? FEMU_RTDB_OK : FEMU_RTDB_ERR_OOM;
+  const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)step_alloc(count * sizeof(*joined));
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)step_alloc(count * sizeof(*values));
+  femu_rtdb_err_t err = paths != NULL && joined != NULL && values != NULL ? FEMU_RTDB_OK : FEMU_RTDB_ERR_OOM;
   for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
     err = femu_rtdb_path_join_parse(base, entries[i].path, entries[i].path_len, &tree->limits, &paths[i]);
-    sorted[i] = &paths[i];
+    joined[i] = &paths[i];
+    values[i] = entries[i].value;
   }
   if (err == FEMU_RTDB_OK) {
-    err = femu_rtdb_paths_check_disjoint(sorted, count);
-  }
-  if (err == FEMU_RTDB_OK) {
-    femu_cow_btree_t fork;
-    femu_btree_fork_view(&tree->store, &fork);
-    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
-      err = write_entry(tree, &fork, &paths[i], entries[i].value, context, NULL, &pending[i]);
-    }
-    /* Priorities go last, after the values at their level; a node the update empties keeps no priority. */
-    for (size_t i = 0U; i < count && err == FEMU_RTDB_OK; i++) {
-      err = write_pending(tree, &fork, &paths[i], &pending[i]);
-    }
-    err = finish_write(tree, &fork, err);
+    err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
   }
   free(paths);
-  free(sorted);
-  free(pending);
+  free((void *)joined);
+  free((void *)values);
   return err;
 }
 

@@ -18,6 +18,7 @@
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_rules_eval.h"
 #include "femu_rtdb_rules_store.h"
+#include "femu_rtdb_update.h"
 
 #define OWNER "owner"
 #define PARSE_ERROR "Invalid data; couldn't parse JSON object, array, or value."
@@ -836,21 +837,15 @@ static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, fe
 
 typedef enum { WRITE_DENIED = 0, WRITE_ALLOWED, WRITE_OOM } write_verdict_t;
 
-/* `may_write`: whether the request may make its write: a set of `value` at `path` (`entries` NULL), or an update of
- * `count` `entries` below `path` (`WriteOp::Update`, for multi-path updates: every path of the update must be
- * allowed). A write the tree refuses is allowed here and refused by the caller with its own answer, as the reference
- * does. The write is tried on an O(1) copy of the namespace's tree, which is dropped before this returns. */
-static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path, const femu_rtdb_json_t *value,
-                                 const femu_rtdb_update_entry_t *entries, size_t count) {
+/* `may_write` for a set: try the value on a fork and evaluate rules against the original and trial trees.
+ * A write the tree refuses is left to the caller, which answers with the tree's refusal. */
+static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path, const femu_rtdb_json_t *value) {
   if (bypasses(call)) return WRITE_ALLOWED;
   const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
   if (rules == NULL) return rules_mode_allows(call) ? WRITE_ALLOWED : WRITE_DENIED;
   const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
-  size_t written_count = entries != NULL ? count : 1U;
-  femu_rtdb_path_t *written = (femu_rtdb_path_t *)femu_arena_alloc(call->arena, (written_count + 1U) * sizeof(*written));
   femu_rtdb_tree_t *after = (femu_rtdb_tree_t *)femu_arena_alloc(call->arena, sizeof(*after));
-  if (written == NULL || after == NULL) return WRITE_OOM;
-  /* A namespace no request reached is an empty tree, and is not made here. */
+  if (after == NULL) return WRITE_OOM;
   const femu_rtdb_tree_t *before = femu_rtdb_db_tree(call->db, call->ns);
   femu_rtdb_tree_t empty;
   if (before == NULL) {
@@ -859,17 +854,7 @@ static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path
   }
   femu_rtdb_tree_save_scope(before, after);
   femu_rtdb_sv_context_t context = {call->now_ms};
-  femu_rtdb_err_t err;
-  size_t n = 0U;
-  if (entries == NULL) {
-    err = femu_rtdb_tree_set(after, path, value, context, NULL);
-    written[n++] = *path;
-  } else {
-    err = femu_rtdb_tree_update(after, path, entries, count, context);
-    for (size_t i = 0U; i < count; i++) {
-      if (femu_rtdb_path_join_parse(path, entries[i].path, entries[i].path_len, limits, &written[n]) == FEMU_RTDB_OK) n++;
-    }
-  }
+  femu_rtdb_err_t err = femu_rtdb_tree_set(after, path, value, context, NULL);
   write_verdict_t verdict;
   if (err == FEMU_RTDB_ERR_OOM) {
     verdict = WRITE_OOM;
@@ -877,7 +862,7 @@ static write_verdict_t may_write(rest_call_t *call, const femu_rtdb_path_t *path
     verdict = WRITE_ALLOWED;
   } else {
     femu_rtdb_requester_t who = requester_of(call);
-    verdict = femu_rtdb_rules_can_write(rules, before, after, written, n, &who) ? WRITE_ALLOWED : WRITE_DENIED;
+    verdict = femu_rtdb_rules_can_write(rules, before, after, path, 1U, &who) ? WRITE_ALLOWED : WRITE_DENIED;
   }
   femu_rtdb_tree_destroy(after);
   if (before == &empty) femu_rtdb_tree_destroy(&empty);
@@ -1214,7 +1199,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
   /* A conditional write answers with the value it compares, so it needs the read as well as the write, both checked
    * before the comparison (a body that does not parse is not judged as a write). */
   if (conditional) {
-    write_verdict_t verdict = value != NULL ? may_write(call, &call->path, value, NULL, 0U) : WRITE_ALLOWED;
+    write_verdict_t verdict = value != NULL ? may_write(call, &call->path, value) : WRITE_ALLOWED;
     if (verdict == WRITE_ALLOWED && !may_read(call, NULL, FEMU_RTDB_READ_CHECK)) verdict = WRITE_DENIED;
     if (refuse_write(call, verdict)) return;
   }
@@ -1240,7 +1225,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_error(call->response, 400U, PARSE_ERROR);
     return;
   }
-  if (refuse_write(call, may_write(call, &call->path, value, NULL, 0U))) return;
+  if (refuse_write(call, may_write(call, &call->path, value))) return;
   femu_rtdb_tree_t written;
   if (!femu_rtdb_tree_init(&written, &call->db->options.core.limits)) {
     answer_out_of_memory(call->response);
@@ -1279,7 +1264,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     /* The push child is past what a path holds: the tree refuses it below. */
     pushed = call->path;
   }
-  if (refuse_write(call, may_write(call, &pushed, body->json, NULL, 0U))) return;
+  if (refuse_write(call, may_write(call, &pushed, body->json))) return;
   femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
   if (tree == NULL) {
     answer_out_of_memory(call->response);
@@ -1315,6 +1300,128 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
   answer_json(call, &object, call->want_etag ? tag : NULL);
 }
 
+/* The answer to a request whose parse or update does not fit the request's memory: refused as too large. */
+static void answer_too_large(femu_rtdb_response_t *response) {
+  femu_rtdb_refusal_t refusal = {413U, true, femu_slice_from_cstr("Request body too large.")};
+  answer_refusal(response, &refusal);
+}
+
+static void answer_patch_error(rest_call_t *call, femu_rtdb_err_t err) {
+  if (err == FEMU_RTDB_ERR_OOM) {
+    answer_out_of_memory(call->response);
+  } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
+    answer_error(call->response, 400U, "could not set priority on non-existent node");
+  } else {
+    answer_error(call->response, 400U, PATCH_ERROR);
+  }
+}
+
+/* `patch`: a multi-path update at the request's path. The response resolves server values against the original
+ * tree, and each loaded rule sees all the proposed changes together. */
+static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
+  const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
+  femu_rtdb_patch_entry_t *entries = NULL;
+  size_t count = 0U;
+  switch (femu_rtdb_patch_entries(body->json, body->order, body->order_count, limits, call->arena, &entries, &count)) {
+    case FEMU_RTDB_PATCH_OK: break;
+    case FEMU_RTDB_PATCH_REFUSED: answer_error(call->response, 400U, PATCH_ERROR); return;
+    case FEMU_RTDB_PATCH_OOM: answer_too_large(call->response); return;
+  }
+  bool bypass = bypasses(call);
+  const femu_rtdb_rules_t *rules = bypass ? NULL : femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
+  femu_rtdb_tree_t *tree = NULL;
+  if (rules == NULL) {
+    /* Default access is decided before joined path checks, as it was before Rules evaluation was available. */
+    if (!bypass && !rules_mode_allows(call)) {
+      answer_error(call->response, 401U, "Permission denied");
+      return;
+    }
+    tree = namespace_tree(call->db, call->ns);
+    if (tree == NULL) {
+      answer_out_of_memory(call->response);
+      return;
+    }
+  }
+  femu_rtdb_path_t *paths = (femu_rtdb_path_t *)femu_arena_calloc(call->arena, count + 1U, sizeof(*paths));
+  const femu_rtdb_path_t **joined = (const femu_rtdb_path_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*joined));
+  const femu_rtdb_json_t **values = (const femu_rtdb_json_t **)femu_arena_calloc(call->arena, count + 1U, sizeof(*values));
+  if (paths == NULL || joined == NULL || values == NULL) {
+    answer_too_large(call->response);
+    return;
+  }
+  for (size_t i = 0U; i < count; i++) {
+    /* The whole path is parsed again: `.info` and `.priority` placement and the limits hold for it. */
+    if (femu_rtdb_path_join_parse(&call->path, entries[i].key.ptr, entries[i].key.len, limits, &paths[i]) != FEMU_RTDB_OK) {
+      answer_error(call->response, 400U, PATCH_ERROR);
+      return;
+    }
+    joined[i] = &paths[i];
+    values[i] = entries[i].value;
+  }
+  const femu_rtdb_tree_t *before = tree;
+  femu_rtdb_tree_t empty;
+  femu_rtdb_tree_t trial;
+  femu_rtdb_sv_context_t context = {call->now_ms};
+  if (rules != NULL) {
+    before = femu_rtdb_db_tree(call->db, call->ns);
+    if (before == NULL) {
+      if (!femu_rtdb_tree_init(&empty, limits)) {
+        answer_out_of_memory(call->response);
+        return;
+      }
+      before = &empty;
+    }
+    femu_rtdb_tree_save_scope(before, &trial);
+    femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(&trial, joined, values, count, context);
+    if (err != FEMU_RTDB_OK) {
+      femu_rtdb_tree_destroy(&trial);
+      if (before == &empty) femu_rtdb_tree_destroy(&empty);
+      answer_patch_error(call, err);
+      return;
+    }
+    femu_rtdb_requester_t who = requester_of(call);
+    if (count != 0U && !femu_rtdb_rules_can_write(rules, before, &trial, paths, count, &who)) {
+      femu_rtdb_tree_destroy(&trial);
+      if (before == &empty) femu_rtdb_tree_destroy(&empty);
+      answer_error(call->response, 401U, "Permission denied");
+      return;
+    }
+  }
+  femu_rtdb_json_ordered_t echo = {0};
+  bool echo_ready =
+      call->output.silent || femu_rtdb_patch_echo(before, &call->path, entries, joined, count, call->now_ms, call->arena, &echo);
+  if (before == &empty) femu_rtdb_tree_destroy(&empty);
+  if (!echo_ready) {
+    if (rules != NULL) femu_rtdb_tree_destroy(&trial);
+    answer_too_large(call->response);
+    return;
+  }
+  if (rules == NULL) {
+    femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
+    if (err != FEMU_RTDB_OK) {
+      answer_patch_error(call, err);
+      return;
+    }
+  }
+  if (call->output.silent) {
+    answer_json(call, &k_null, NULL);
+  } else {
+    answer_ordered(call, &echo, NULL, false, 200U);
+  }
+  if (rules != NULL) {
+    /* Publish the exact state authorized above, only after the response has been prepared. */
+    if (call->response->status == 200U || call->response->status == 204U) {
+      tree = namespace_tree(call->db, call->ns);
+      if (tree != NULL && count != 0U) {
+        femu_rtdb_tree_restore_scope(tree, &trial);
+        return;
+      }
+      if (tree == NULL) answer_out_of_memory(call->response);
+    }
+    femu_rtdb_tree_destroy(&trial);
+  }
+}
+
 /* The body of a write (`body`): false when the answer is already made. */
 static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rtdb_body_t *body) {
   switch (femu_rtdb_body_read(call->request->body.ptr, call->request->body.len, method,
@@ -1327,8 +1434,7 @@ static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rt
     case FEMU_RTDB_BODY_OOM: break;
   }
   /* A body whose parse does not fit the request's memory is refused as too large. */
-  femu_rtdb_refusal_t refusal = {413U, true, femu_slice_from_cstr("Request body too large.")};
-  answer_refusal(call->response, &refusal);
+  answer_too_large(call->response);
   return false;
 }
 
@@ -1680,7 +1786,7 @@ static void dispatch(rest_call_t *call) {
       handle_post(call, &body);
     }
   } else if (read_body(call, FEMU_RTDB_BODY_PATCH, &body)) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_PATCH, call->response);
+    handle_patch(call, &body);
   }
 }
 
