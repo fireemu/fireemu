@@ -1440,6 +1440,27 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_profile_text(void) {
   CHECK(fclose(rows) == 0);
 }
 
+/* Corrupt one internal row, verify refresh refuses it, then restore the exact saved bytes. */
+static void a8_bad_mfa_refresh_row(a8_env_t *x, const char *uid, const char *rt, const char *row) {
+  uint8_t key[100], digest[32];
+  static const char hex[] = "0123456789abcdef";
+  femu_sha256(femu_slice_from_cstr(uid), digest);
+  memcpy(key, "or/", 3U);
+  for (size_t i = 0U; i < 32U; i++) {
+    key[3U + i * 2U] = (uint8_t)hex[digest[i] >> 4U];
+    key[4U + i * 2U] = (uint8_t)hex[digest[i] & 15U];
+  }
+  key[67] = '/';
+  femu_sha256(femu_slice_from_cstr(rt), key + 68U);
+  femu_slice_t k = femu_slice_from_bytes(key, sizeof(key)), saved;
+  CHECK(femu_btree_get(&x->e.svc.auth_store, k, &saved));
+  saved = femu_svc_arena_dup(&x->e.arena, saved);
+  CHECK(saved.ptr != NULL);
+  CHECK(femu_btree_upsert(&x->e.svc.auth_store, k, femu_slice_from_cstr(row), NULL) == FEMU_STORE_OK);
+  CHECK(sa2_refused_with(&x->e, sa2_token(&x->e, sa2_refresh_body(&x->e, rt)), "INVALID_REFRESH_TOKEN"));
+  CHECK(femu_btree_upsert(&x->e.svc.auth_store, k, saved, NULL) == FEMU_STORE_OK);
+}
+
 /* Verified OIDC attributes belong to the pending MFA sign-in and its completed ID token. */
 static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -1496,6 +1517,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(strstr(refreshed_engineering, "\"sign_in_provider\":\"oidc.strict\"") != NULL);
   CHECK(strstr(refreshed_engineering, "\"sign_in_second_factor\":\"phone\"") != NULL);
   CHECK(strstr(refreshed_engineering, sa5_fmt(&x.e, "\"second_factor_identifier\":\"%s\"", factor)) != NULL);
+  a8_bad_mfa_refresh_row(&x, uid, rt_engineering, "{\"attributes\":{\"department\":\"engineering\"},\"claims\":{},\"provider\":\"oidc.strict\",\"second_factor\":true,\"second_factor_identifier\":\"id\"}");
+  a8_bad_mfa_refresh_row(&x, uid, rt_engineering, "{\"attributes\":{\"department\":\"engineering\"},\"claims\":{},\"provider\":\"oidc.strict\",\"second_factor\":\"phone\",\"second_factor_identifier\":true}");
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", pending2, factor))));
   session = sa5_field(&x.e, "sessionInfo");
   CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", pending2, session))));
