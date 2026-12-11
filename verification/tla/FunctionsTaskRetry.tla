@@ -1,11 +1,12 @@
 ----------------------- MODULE FunctionsTaskRetry -----------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS ForgetResponse, IgnoreWait, IgnoreBudget, IgnoreLeaseBudget, MaxAttempts, Budget, MaxTime
-VARIABLES now, attempt, phase, due, attemptStart, previous, executions, outcomes
-vars == <<now, attempt, phase, due, attemptStart, previous, executions, outcomes>>
+CONSTANTS ForgetResponse, IgnoreWait, IgnoreBudget, IgnoreLeaseBudget, RecheckSchedule, MaxAttempts, Budget, MaxTime
+VARIABLES wallBeforeSchedule, now, attempt, phase, due, attemptStart, previous, executions, outcomes
+vars == <<wallBeforeSchedule, now, attempt, phase, due, attemptStart, previous, executions, outcomes>>
 
 Init ==
+  /\ wallBeforeSchedule = FALSE
   /\ now = 0
   /\ attempt = 1
   /\ phase = "running"
@@ -18,7 +19,7 @@ Init ==
 Tick ==
   /\ now < MaxTime
   /\ now' = now + 1
-  /\ UNCHANGED <<attempt, phase, due, attemptStart, previous, executions, outcomes>>
+  /\ UNCHANGED <<wallBeforeSchedule, attempt, phase, due, attemptStart, previous, executions, outcomes>>
 
 Fail(status) ==
   /\ phase = "running"
@@ -27,29 +28,30 @@ Fail(status) ==
   /\ previous' = IF status # 0 \/ ForgetResponse THEN status ELSE previous
   /\ executions' = IF status > 0 /\ status < 500 THEN executions + 1 ELSE executions
   /\ outcomes' = Append(outcomes, status)
-  /\ UNCHANGED <<now, attempt, attemptStart>>
+  /\ UNCHANGED <<wallBeforeSchedule, now, attempt, attemptStart>>
 
 PromoteRetry ==
   /\ phase = "waiting"
   /\ (IgnoreWait \/ now >= due)
   /\ (IgnoreBudget \/ attempt < MaxAttempts \/ now <= Budget)
   /\ phase' = "pending"
-  /\ UNCHANGED <<now, attempt, due, attemptStart, previous, executions, outcomes>>
+  /\ UNCHANGED <<wallBeforeSchedule, now, attempt, due, attemptStart, previous, executions, outcomes>>
 
 LeaseRetry ==
   /\ phase = "pending"
   /\ (IgnoreLeaseBudget \/ IgnoreBudget \/ attempt < MaxAttempts \/ now <= Budget)
+  /\ (~RecheckSchedule \/ ~wallBeforeSchedule)
   /\ phase' = "running"
   /\ attempt' = attempt + 1
   /\ attemptStart' = now
-  /\ UNCHANGED <<now, due, previous, executions, outcomes>>
+  /\ UNCHANGED <<wallBeforeSchedule, now, due, previous, executions, outcomes>>
 
 Expire ==
   /\ phase \in {"pending", "waiting"}
   /\ attempt >= MaxAttempts
   /\ now > Budget
   /\ phase' = "done"
-  /\ UNCHANGED <<now, attempt, due, attemptStart, previous, executions, outcomes>>
+  /\ UNCHANGED <<wallBeforeSchedule, now, attempt, due, attemptStart, previous, executions, outcomes>>
 
 Responses == SelectSeq(outcomes, LAMBDA value : value # 0)
 LastActualResponse == previous = IF Len(Responses) = 0 THEN 0 ELSE Responses[Len(Responses)]
@@ -57,6 +59,13 @@ ExecutionCount == executions = Cardinality({i \in 1..Len(outcomes) : outcomes[i]
 NoEarlyRetry == phase = "running" => attemptStart >= due
 WithinBudget == attempt > MaxAttempts => attemptStart <= Budget
 
+RetryIgnoresInitialSchedule == (phase = "pending" /\ (attempt < MaxAttempts \/ now <= Budget)) => ENABLED LeaseRetry
+
+RewindWall ==
+  /\ ~wallBeforeSchedule
+  /\ wallBeforeSchedule' = TRUE
+  /\ UNCHANGED <<now, attempt, phase, due, attemptStart, previous, executions, outcomes>>
+
 Idle == UNCHANGED vars
-Spec == Init /\ [][Tick \/ (\E code \in {0, 404, 503} : Fail(code)) \/ PromoteRetry \/ LeaseRetry \/ Expire \/ Idle]_vars
+Spec == Init /\ [][Tick \/ RewindWall \/ (\E code \in {0, 404, 503} : Fail(code)) \/ PromoteRetry \/ LeaseRetry \/ Expire \/ Idle]_vars
 ==========================================================================

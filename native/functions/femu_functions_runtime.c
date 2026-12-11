@@ -3728,6 +3728,38 @@ static void rt_task_headers(fn_dynbuf_t *out, const femu_json_val_t *headers) {
   fn_db_puts(out, "}");
 }
 
+static const char *rt_task_json_failure(femu_slice_t input, femu_json_err_t err, size_t offset, femu_arena_t *arena) {
+  const char *message = "expected value";
+  size_t first = 0U;
+  while (first < input.len && (input.ptr[first] == ' ' || input.ptr[first] == '\t' ||
+         input.ptr[first] == '\r' || input.ptr[first] == '\n')) first++;
+  if (err == FEMU_JSON_ERR_EOF && input.len - first <= 1U) {
+    unsigned char initial = first == input.len ? 0U : input.ptr[first];
+    message = initial == '{' ? "EOF while parsing an object" :
+              initial == '[' ? "EOF while parsing a list" :
+              initial == '"' ? "EOF while parsing a string" : "EOF while parsing a value";
+  } else if (err == FEMU_JSON_ERR_TRAILING_BYTES) {
+    message = "trailing characters";
+  } else if (err != FEMU_JSON_ERR_SYNTAX || offset != first) {
+    return "the task's httpRequest body is not JSON";
+  }
+  size_t line = 1U;
+  size_t column = err == FEMU_JSON_ERR_EOF ? 0U : 1U;
+  for (size_t i = 0U; i < offset && i < input.len; i++) {
+    if (input.ptr[i] == '\n') {
+      line++;
+      column = err == FEMU_JSON_ERR_EOF ? 0U : 1U;
+    } else {
+      column++;
+    }
+  }
+  char *text = femu_arena_alloc_aligned(arena, 160U, 1U);
+  if (text == NULL) return "the task's httpRequest body is not JSON";
+  (void)snprintf(text, 160U, "the task's httpRequest body is not JSON: %s at line %zu column %zu",
+                 message, line, column);
+  return text;
+}
+
 static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const femu_json_val_t *request,
                                 femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
   /* The reference reserves the count after queue lookup, including explicitly named or refused tasks. */
@@ -3747,17 +3779,29 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     *error = "the task's httpRequest must carry a base64 body";
     return 400U;
   }
-  femu_slice_t decoded;
-  if (femu_base64_std_decode(encoded->u.str_val, arena, &decoded) != FEMU_CRYPTO_OK) {
+  femu_slice_t decoded, dispatch_body;
+  femu_crypto_err_t decode = femu_base64_std_decode_task_body(encoded->u.str_val, arena, &decoded);
+  if (decode == FEMU_CRYPTO_ERR_OOM) {
+    *error = "out of memory";
+    return 500U;
+  }
+  if (decode != FEMU_CRYPTO_OK) {
     *error = "the task's httpRequest body is not base64";
     return 400U;
   }
   femu_json_val_t body;
   femu_slice_t body_json;
-  if (femu_json_parse(decoded, arena, &body) != FEMU_JSON_OK ||
-      femu_json_write(&body, arena, &body_json) != FEMU_JSON_OK) {
-    *error = "the task's httpRequest body is not JSON";
+  size_t error_offset = 0U;
+  femu_json_err_t json = femu_json_parse_ex(decoded, arena, (femu_json_parse_opts_t){FEMU_JSON_DEFAULT_MAX_DEPTH, false},
+                                             &body, &error_offset);
+  if (json != FEMU_JSON_OK && json != FEMU_JSON_ERR_OOM) {
+    *error = rt_task_json_failure(decoded, json, error_offset, arena);
     return 400U;
+  }
+  if (json == FEMU_JSON_ERR_OOM || femu_json_write(&body, arena, &body_json) != FEMU_JSON_OK ||
+      femu_base64_std_encode(decoded, arena, &dispatch_body) != FEMU_CRYPTO_OK) {
+    *error = "out of memory";
+    return 500U;
   }
 
   char uri[512], prefix[512], name[640], id[FEMU_FN_REC_ID_CAP];
@@ -3841,7 +3885,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   fn_db_puts(&metadata, "{\"id\":");
   fn_db_put_json_str(&metadata, id, strlen(id));
   fn_db_puts(&metadata, ",\"body\":");
-  fn_db_put_json_str(&metadata, (const char *)encoded->u.str_val.ptr, encoded->u.str_val.len);
+  fn_db_put_json_str(&metadata, (const char *)dispatch_body.ptr, dispatch_body.len);
   fn_db_puts(&metadata, ",\"headers\":");
   rt_task_headers(&metadata, headers);
   fn_db_puts(&metadata, ",\"scheduleTime\":");
@@ -3977,7 +4021,8 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
       error = "the functions listener is not bound, so a task queue has no default URI";
     } else {
       status = rt_task_enqueue(rt, queue, &parsed, &arena, &answer, &error);
-      reason = status == 400U ? "Bad Request" : status == 409U ? "Conflict" : "Too Many Requests";
+      reason = status == 400U ? "Bad Request" : status == 409U ? "Conflict" :
+               status == 429U ? "Too Many Requests" : "Internal Server Error";
     }
   }
   bool success = status == 200U && !answer.oom;
