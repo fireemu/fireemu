@@ -100,7 +100,9 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
-The parallel suite runner prints the full combined stdout and stderr of each failed group and failed standalone recheck. This preserves the ASan read and free stacks and the macOS leak report in CI output. Successful groups emit only the existing summary. Run `python3 scripts/test-run-suites.py` to check the runner with synthetic diagnostic logs.
+The parallel suite runner prints the full combined stdout and stderr of each failed group and failed standalone recheck. This preserves the ASan read and free stacks and the macOS leak report in CI output. Successful groups emit only the existing summary. Run `python3 scripts/test-run-suites.py` to check the runner with synthetic diagnostic logs. The runner uses Python 3. Set `FEMU_SUITES_JOBS=4` (or another positive width) on `make test`, `make test-asan`, or `make test-leaks` to cap concurrent groups. The unset or zero value runs all groups concurrently.
+
+To measure suite concurrency, build `build/test_main`, `build/test_main_asan`, and `build/femu_cli` once in a dedicated worktree. Save the previous `scripts/run-suites.sh` from Git, then run `python3 scripts/compare-suite-widths.py --reference-runner <saved-script> --output <new-directory>` when other verification jobs are idle. This compares the legacy runner and widths 4, 8, 12, and 80, on the same binaries and exact 80-group manifest, for normal, ASan+UBSan, and platform leak tests. Each phase reports wall and child CPU times and host load, retains full output, and requires the same successful whole-manifest verdict before the measurements can inform a new default.
 
 ### CBMC solver selection
 

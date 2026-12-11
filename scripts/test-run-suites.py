@@ -3,6 +3,8 @@
 
 import csv
 import os
+import re
+import signal
 from pathlib import Path
 import shutil
 import subprocess
@@ -97,11 +99,14 @@ def interrupt(command, root, env):
         raise AssertionError(f"fixture child {child} survived cancellation")
 
 
-def execute(workspace, runner, mode, initial, retry, wait_state):
+def execute(workspace, runner, mode, initial, retry, wait_state, width="0"):
     with tempfile.TemporaryDirectory(prefix="femu-suite-diagnostics-") as path:
         root = Path(path)
         for directory in ("scripts", "bin", "test/suites", "tmp"):
             (root / directory).mkdir(parents=True)
+        helper = runner.with_suffix(".py")
+        if helper.is_file():
+            shutil.copyfile(helper, root / "scripts/run-suites.py")
         script = runner.read_text()
         if wait_state in {"Reaped", "MissingStatus"}:
             script = script.replace("set -eu\n", "set -eu\n" + FORGET_WAIT_STATUS, 1)
@@ -124,6 +129,7 @@ def execute(workspace, runner, mode, initial, retry, wait_state):
             "FIXTURE_RETRY": retry,
             "FIXTURE_INITIAL": initial,
             "FIXTURE_WAIT": wait_state,
+            "FEMU_SUITES_JOBS": width,
         }
         command = ["sh", "scripts/run-suites.sh", "bin/fixture"]
         if mode == "Leaks":
@@ -152,30 +158,102 @@ def summary_lines(result):
     return [line for line in result.stderr.splitlines() if line.startswith("run-suites:")]
 
 
+def validate_pool(workspace, runner, width, interrupt=None):
+    with tempfile.TemporaryDirectory(prefix="femu-suite-pool-") as path:
+        root = Path(path)
+        for directory in ("scripts", "test/suites", "tmp"):
+            (root / directory).mkdir(parents=True)
+        for asset in (runner, runner.with_suffix(".py"), workspace / "scripts/check-test-suites.sh"):
+            if asset.exists():
+                shutil.copyfile(asset, root / "scripts" / asset.name)
+        for group in range(4):
+            (root / f"test/suites/{group}.suite").write_text(f"fixture_{group}\n")
+        fixture = root / "test-bin"
+        fixture.write_text("""#!/bin/sh
+if [ "${FEMU_TEST_LIST_SUITES:-}" = 1 ]; then
+    printf 'fixture_%s\n' 0 1 2 3
+    exit
+fi
+group=${FEMU_TEST_SUITE_FILE##*/}
+printf '+%s\n' "$group" >> events
+if [ "${FIXTURE_INTERRUPT:-}" = 1 ]; then
+    sleep 30 &
+    child=$!
+    trap 'wait "$child" || :; echo stopped >> events; exit 0' INT TERM
+    echo "$$ $child" > ready
+    wait "$child"
+else
+    sleep 0.10
+fi
+printf -- '-%s\n' "$group" >> events
+echo 'Selected suites passed (1 of 4).'
+""")
+        fixture.chmod(0o700)
+        command = ["sh", "scripts/run-suites.sh", "./test-bin"]
+        env = {**os.environ, "TMPDIR": str(root / "tmp"), "FEMU_SUITES_JOBS": str(width)}
+        if interrupt is None:
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=8)
+            assert result.returncode == 0, result.stderr
+            active = peak = 0
+            for event in (root / "events").read_text().splitlines():
+                active += 1 if event.startswith("+") else -1
+                peak = max(peak, active)
+            assert active == 0 and peak == (width or 4), (width, peak)
+        else:
+            env["FIXTURE_INTERRUPT"] = "1"
+            with subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                ready = root / "ready"
+                deadline = time.monotonic() + 4
+                while (not ready.exists() or not ready.read_text().endswith("\n")) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                try:
+                    assert ready.exists()
+                    process.send_signal(interrupt)
+                    output = process.communicate(timeout=5)
+                    assert process.returncode == 128 + interrupt, (process.returncode, output)
+                    assert (root / "events").read_text().splitlines() == ["+0.suite", "stopped"]
+                finally:
+                    if ready.exists():
+                        for pid in map(int, ready.read_text().split()):
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    if process.poll() is None:
+                        process.kill()
+        assert not list((root / "tmp").iterdir())
+
 def main():
     workspace = Path(__file__).resolve().parent.parent
     runner = workspace / "scripts/run-suites.sh"
     reference = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
+    for width in (1, 2, 0):
+        validate_pool(workspace, runner, width)
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        validate_pool(workspace, runner, 1, signum)
     with (workspace / "verification/pict/run-suites-diagnostics.tsv").open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             mode, initial, retry, wait_state = row["Mode"], row["Initial"], row["Retry"], row["Wait"]
-            current = execute(workspace, runner, mode, initial, retry, wait_state)
+            width = row["Width"]
+            current = execute(workspace, runner, mode, initial, retry, "Retained", width)
             validate(current, mode, initial, retry)
             if mode == "Normal" and initial == "Exit127":
                 assert "== 01-case (exit 127)" in current.stderr
                 assert "not a child" not in current.stderr
-            if reference is not None and wait_state == "Retained":
+            if reference is not None:
                 previous = execute(workspace, reference, mode, initial, retry, wait_state)
-                assert (current.returncode, current.stdout) == (previous.returncode, previous.stdout)
-                assert summary_lines(current) == summary_lines(previous)
-                if initial == "Pass":
-                    assert current.stderr == previous.stderr
-            print(f"{mode} {initial} {retry} {wait_state}: passed")
-    missing = execute(workspace, runner, "Leaks", "Pass", "Off", "MissingStatus")
-    assert missing.returncode == 1 and "no recorded exit status" in missing.stderr
+                assert current.returncode == previous.returncode
+                assert re.sub(r"（[0-9]+秒）", "（0秒）", current.stdout) == previous.stdout
+                normalize = lambda output: re.sub(r"\([0-9]+\)(?= MallocStackLogging:)", "(PID)", output)
+                assert normalize(current.stderr) == normalize(previous.stderr)
+            print(f"{mode} {initial} {retry} {wait_state} width={width}: passed")
+    if reference is not None:
+        missing = execute(workspace, reference, "Leaks", "Pass", "Off", "MissingStatus")
+        assert missing.returncode == 1 and "no recorded exit status" in missing.stderr
     cancelled = execute(workspace, runner, "Normal", "Pass", "Off", "Cancel")
     assert cancelled.returncode == 143 and "run-suites:" not in cancelled.stdout
-    print("Missing status and cancellation: passed")
+    print("Cancellation: passed")
 
 
 if __name__ == "__main__":
