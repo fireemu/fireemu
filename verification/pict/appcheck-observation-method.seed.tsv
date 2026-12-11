@@ -1,0 +1,7 @@
+Availability	Control	Method
+Enabled	Authorized	GET
+Enabled	Authorized	POST
+Enabled	Missing	POST
+Disabled	Authorized	GET
+Disabled	Authorized	POST
+Disabled	Missing	POST
