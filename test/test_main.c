@@ -11959,6 +11959,85 @@ static void check_functions_task_manifest(void) {
   femu_fn_registry_destroy(&registry);
 }
 
+static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16_t control_port, bool strict) {
+  char req[1024], body[512];
+  uint8_t response[16384];
+  static const char stats[] = "GET /queueStats/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static const char idle[] = "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+                             "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+  static const char stats_key[] = "\"queue:demo-m7-us-central1-taskManage\":{";
+  size_t got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  CHECK(strstr((const char *)response, "\"queue:demo-m7-us-central1-taskManage\":{\"completedLastMin\":0") != NULL);
+
+  FILE *rows = fopen("verification/pict/functions-tasks-admin.tsv", "r");
+  char row[96];
+  CHECK(rows != NULL && fgets(row, sizeof(row), rows) != NULL);
+  unsigned checks = 0U;
+  while (fgets(row, sizeof(row), rows) != NULL) {
+    char profile[16], state[16], scope[16];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, state, scope) == 3);
+    if ((strcmp(profile, "Strict") == 0) != strict) continue;
+    bool pending = strcmp(state, "Pending") == 0;
+    bool completed = strcmp(state, "Completed") == 0;
+    bool local = strcmp(scope, "Local") == 0;
+    if (pending || completed) {
+      char when[FEMU_RFC3339_MAX_BYTES], schedule[96] = "";
+      if (pending) {
+        femu_i128_t target;
+        CHECK(femu_i128_checked_add(femu_vclock_sample(&srv->clock, femu_i128_zero()),
+                                    femu_i128_from_sec_nanos(10, 0U), &target));
+        CHECK(femu_format_rfc3339(target, true, when, NULL) == FEMU_CLOCK_OK);
+        CHECK(snprintf(schedule, sizeof(schedule), "\"scheduleTime\":\"%s\",", when) > 0);
+      }
+      int size = snprintf(body, sizeof(body),
+                          "{\"task\":{%s\"name\":\"projects/demo-m7/locations/us-central1/queues/taskManage/tasks/case-%u\","
+                          "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}", schedule, checks);
+      CHECK(size > 0 && (size_t)size < sizeof(body));
+      int n = snprintf(req, sizeof(req),
+                       "POST /projects/demo-m7/locations/us-central1/queues/taskManage/tasks HTTP/1.1\r\n"
+                       "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                       size, body);
+      CHECK(n > 0 && (size_t)n < sizeof(req));
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
+      const char *queue_stats = strstr((const char *)response, stats_key);
+      CHECK(got > 0U && queue_stats != NULL);
+      const char *end = strchr(queue_stats, '}');
+      const char *expected = strstr(queue_stats, pending ? "\"numberOfTasks\":1" : "\"completedLastMin\":1");
+      CHECK(end != NULL && expected != NULL && expected < end);
+    }
+    int n = snprintf(req, sizeof(req),
+                     "DELETE /projects/demo-m7/locations/%s/queues/taskManage/tasks/case-%u HTTP/1.1\r\n"
+                     "Host: localhost\r\nConnection: close\r\n\r\n",
+                     local ? "us-central1" : "europe-west1", checks);
+    got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+    bool removed = pending || (!strict && completed);
+    CHECK(got > 0U && strstr((const char *)response, removed ? "200 OK" : "404 Not Found") != NULL);
+    if (removed) {
+      CHECK(strstr((const char *)response, strict ? "{}\n" : "{\"res\":\"OK\"}") != NULL);
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "404 Not Found") != NULL);
+    }
+    checks++;
+  }
+  CHECK(fclose(rows) == 0 && checks >= 3U);
+  static const char advance[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 15\r\nConnection: close\r\n\r\n{\"seconds\":301}";
+  got = loopback_exchange_eof(srv, control_port, (const uint8_t *)advance, sizeof(advance) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
+  const char *queue_stats = strstr((const char *)response, stats_key);
+  CHECK(got > 0U && queue_stats != NULL);
+  const char *end = strchr(queue_stats, '}');
+  const char *entry = strstr(queue_stats, "\"tasksAdded\":0.0");
+  CHECK(end != NULL && entry != NULL && entry < end);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
   check_functions_task_manifest();
   check_functions_task_retry();
@@ -12305,6 +12384,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskLate.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:2,minBackoffSeconds:0.05,maxBackoffSeconds:0.1}}};\n"
       "export function taskLateReadback(_req,res){res.json(lateTaskAttempts)}\n"
       "taskLateReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
+  CHECK(fputs(
+      "\nexport function taskManage(_req,res){res.status(204).end()}\n"
+      "taskManage.__endpoint={platform:'gcfv2',taskQueueTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -12993,6 +13075,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"extra\":\"relaxed-input\"") != NULL);
 
+  check_task_management(&srv, task_port, cport, false);
+
   /* Wait for the actual next IPC attempt before allowing the expired worker callback to return. */
   srv.functions_tasks_virtual = false;
   static const char late_task_body[] =
@@ -13249,6 +13333,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     if (p != 0U) CHECK(strstr((const char *)resp, "Task size too large") != NULL);
     femu_arena_destroy(&body_arena);
   }
+
+  check_task_management(&srv, task_port, cport, true);
 
   femu_server_destroy(&srv);
 
