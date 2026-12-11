@@ -266,22 +266,22 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   femu_slice_t obs;
 
   /* Instants: before the epoch, the epoch itself, the first days of year 0, the months around the year's
-   * turn, and the clamps at both ends. */
+   * turn, and unformattable dates on either side of the RFC 3339 year range. */
   static const struct {
     int64_t s;
     uint32_t ns;
     const char *at;
   } k_at[] = {
       {-1LL, 5U, "1969-12-31T23:59:59.000000005Z"},
-      {0LL, 0U, "1970-01-01T00:00:00.000000000Z"},
-      {-62162035200LL, 0U, "0000-03-01T00:00:00.000000000Z"},
-      {-62162121600LL, 0U, "0000-02-29T00:00:00.000000000Z"},
-      {1767139200LL, 0U, "2025-12-31T00:00:00.000000000Z"},
-      {1706659200LL, 0U, "2024-01-31T00:00:00.000000000Z"},
-      {1709164800LL, 0U, "2024-02-29T00:00:00.000000000Z"},
-      {1709251200LL, 0U, "2024-03-01T00:00:00.000000000Z"},
-      {-62185708800LL, 0U, "0000-06-01T00:00:00.000000000Z"}, /* -0001-06-01 */
-      {253402300800LL, 0U, "9999-01-01T00:00:00.000000000Z"}, /* 10000-01-01 */
+      {0LL, 0U, "1970-01-01T00:00:00Z"},
+      {-62162035200LL, 0U, "0000-03-01T00:00:00Z"},
+      {-62162121600LL, 0U, "0000-02-29T00:00:00Z"},
+      {1767139200LL, 0U, "2025-12-31T00:00:00Z"},
+      {1706659200LL, 0U, "2024-01-31T00:00:00Z"},
+      {1709164800LL, 0U, "2024-02-29T00:00:00Z"},
+      {1709251200LL, 0U, "2024-03-01T00:00:00Z"},
+      {-62185708800LL, 0U, ""}, /* -0001-06-01 */
+      {253402300800LL, 0U, ""}, /* 10000-01-01 */
   };
   for (size_t i = 0U; i < sizeof(k_at) / sizeof(k_at[0]); i++) {
     d = mac_admit(ac, &arena, FEMU_APPCHECK_SVC_AUTH, "obs-at", "t", FEMU_APPCHECK_BYPASS_NONE, NULL, 0U,
@@ -289,13 +289,13 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
     CHECK(!d.allowed);
   }
   obs = mac_obs(ac, &arena, "obs-at");
-  for (size_t i = 0U; i < sizeof(k_at) / sizeof(k_at[0]); i++) {
-    char want[64];
-    snprintf(want, sizeof(want), "\"at\":\"%s\"", k_at[i].at);
-    if (!ac_body_has(obs, want)) {
-      fprintf(stderr, "missing %s in %.*s\n", want, (int)obs.len, (const char *)obs.ptr);
-      CHECK(false);
-    }
+  femu_json_val_t parsed;
+  CHECK(femu_json_parse(obs, &arena, &parsed) == FEMU_JSON_OK);
+  const femu_json_val_t *rows = femu_json_object_get(&parsed, femu_slice_from_cstr("observations"));
+  CHECK(rows != NULL && rows->kind == FEMU_JSON_ARRAY && rows->u.array_val.count == sizeof(k_at) / sizeof(k_at[0]));
+  for (size_t i = 0U; i < rows->u.array_val.count; i++) {
+    const femu_json_val_t *at = femu_json_object_get(&rows->u.array_val.items[i], femu_slice_from_cstr("at"));
+    CHECK(at != NULL && at->kind == FEMU_JSON_STRING && femu_slice_eq(at->u.str_val, femu_slice_from_cstr(k_at[i].at)));
   }
 
   /* Operation labels: letters, digits and `._-:` are kept, every other byte (the neighbours of each range
