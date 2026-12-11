@@ -108,9 +108,6 @@ def observation_methods(request, availability):
         method = row["Method"]
         status, body, header = request(OBSERVATIONS, control=control, method=method,
                                        body={} if method == "POST" else None, cache_header=True)
-        if not control and status == 403:
-            # The existing native and reference error envelopes differ for missing credentials.
-            body = body["error"]["message"]
         results[f"{availability} {row['Control']} {method}"] = (status, body, header)
     # A nonexistent session is still diagnosed before the HTTP method.
     missing = OBSERVATIONS.replace("/default/", "/missing/")
