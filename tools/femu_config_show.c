@@ -6,6 +6,7 @@
 
 #include "femu_appcheck.h"
 #include "femu_config.h"
+#include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
 #include "femu_services_internal.h"
 
@@ -42,6 +43,65 @@ static const char kStorageDescription[] =
     "STORAGE_EMULATOR_HOST (http://fireemu:<capability>@host:port), which @google-cloud/storage 8.1 and later "
     "(firebase-admin 14.4 and later) refuse, and which a resumable continuation URL does not carry. The Firebase "
     "Storage API (/v0, the client SDKs) always needs an App Check token under enforcement.";
+
+/* Descriptions from the Rust config schema for the fields this command renders. */
+static const struct { const char *key; const char *description; } kPriorityMetadata[] = {
+    {"auth.improvedEmailPrivacy",
+     "Email enumeration protection, as production enables it for every new project: wrong-password and unknown-address sign-ins answer INVALID_LOGIN_CREDENTIALS and a password reset for an unknown address is acknowledged. Defaults to true under the strict profile and to false, the official Auth emulator's default, under the emulator profile; false gives the official Auth emulator's EMAIL_NOT_FOUND and INVALID_PASSWORD answers."},
+    {"daemon.clock",
+     "How the virtual clock moves. realtime runs it with real time from its start; clock:advance, clock:advanceTo and clock:set add an offset on top. frozen keeps it still until it is moved. Unset, the clock follows real time from the start time of the daemon, and a pinned daemon.clockStart (a reproducible run, which a virtual functions.clock also needs) keeps it still. This is the mode the daemon starts in: clock:freeze and clock:resume switch it while the daemon runs."},
+    {"daemon.databasePort",
+     "Port of the Realtime Database emulator, the same setting as emulators.database.port in firebase.json and --database-port. Setting it starts the emulator; the official default port is 9000."},
+    {"database.defaultAccess",
+     "What a database instance without a rules file allows; an instance with one follows its rules. \"open\" (development default, as the official emulator): every request. \"locked\" (productionExact; strict profile only): only the emulator's owner credential (Authorization: Bearer owner), as a new production database in locked mode admits only administrators."},
+    {"firestore.databaseCreateTime",
+     "When the daemon's databases were created: the createTime they report and the instant before which a read_time is refused with INVALID_ARGUMENT. Defaults to the daemon's start; a run compared with a production database names that database's createTime. It must not be after the clock start."},
+    {"firestore.deletedDatabaseIdCooldownSeconds",
+     "How long the id of a deleted database stays unavailable to databases.create. Production's is 300 seconds; a comparison run may shorten it, because how long a transitional state lasts is not compared (FS-CONFIG-LIFECYCLE scope decision C10)."},
+    {"firestore.missingIndexes",
+     "What the strict profile does with a query whose composite index is not defined. refuse (the default under the strict profile, as in production): production's FAILED_PRECONDITION with its console link to the index. report (an explicit opt-out for a project that wants the query to run): run the query as if the index existed, but only where production would refuse it (a query production serves by merging indexes is not reported), and print once per database and index production's refusal text, with the console link, and the firestore.indexes.json entry (an index an Admin create is still building, or one that was deleted, also runs, and is reported in production's wording for that state); the query's answer carries the FS_MISSING_INDEX_REPORTED warning. productionExact does not move this key. The emulator profile always runs the query, as the official emulator checks no composite index, and refuse requires the strict profile."},
+    {"functions.taskNameReuse",
+     "How long a Cloud Tasks queue refuses a new task whose name belongs to a task that finished, was dropped or was deleted. The strict profile's development default is immediate (the name is free at once, so a test can enqueue the same id again); the emulator profile's default is retained. productionExact selects production, which requires the strict profile: the name is refused for up to 3600 seconds with 'existed too recently' (documented as about one hour; the refusal inside the window is recorded, the expiry was not observed). Both retained and production use completed-name history bounded across queues to 65536 names and 8 MiB of queue and task name text; oldest names are evicted when either limit is exceeded. An explicit value wins over productionExact."},
+    {"productionExact",
+     "fireemu is run mostly by tests in CI and on a developer's machine, so where production needs setup a test should not have to do (signed tokens, signing keys, Admin API calls), the default is the development behaviour, in both profiles. true restores production's behaviour for every such default; an explicit key still decides over it. Requires the strict profile. docs/compatibility-contract.md (\"Development defaults\") lists the keys it moves."},
+    {"profile",
+     "Compatibility profile (spec/compatibility/contract.json). strict is recommended, including when migrating from the official emulator; emulator is only for checking alignment with the pinned official emulator and is not needed for a migration. strict behaves like production Firebase where the official emulators do not (composite index validation with production's rules, Standard query limits, ID-token verification); emulator reproduces the pinned official emulators, including their documented limitations. The profile decides the index validation and the ID-token semantics of the Security Rules surfaces and sets the default of firestore.enforceLimits; an explicit enforceLimits wins over it."},
+    {"projects.unknownProjects",
+     "Under the strict profile, refuse a request naming a project other than the daemon's with production's 403 PERMISSION_DENIED (CONSUMER_INVALID) instead of serving it in its own session (scope decision C11 of FS-CONFIG-LIFECYCLE)."},
+    {"pubsub.pushMinimumRedeliveryIntervalMillis",
+     "Minimum interval kept between two push deliveries of the same message while the subscription has no retry policy. The default 0 follows production, which redelivers as soon as possible without a retry policy; a non-zero interval is an opt-in emulator protection against re-requesting a failing push endpoint with no interval at all. A retry policy always decides its own backoff."},
+    {"pubsub.restNegativeCache",
+     "Production's REST frontend answers GET, PATCH and DELETE of a subscription with a cached 404 for about 10.35 seconds, on the same connection, after a real 404 of a GET or PATCH of it, even after the subscription exists. Off by default because it makes tests that create a resource right after probing it flaky. The value \"production\" is an explicit opt-in (strict profile only); productionExact does not select it. gRPC, topics, snapshots and requests with a query string are never affected. Two recordings show a GET 200 seven seconds before the 404 exempting it; four and 13 seconds remain unobserved. The model exempts a GET 200 within its window. DELETE 404 arming and never-created names remain unrecorded. The production window edge varies around 10.2 to 10.5 seconds; the deterministic model's edge is a known difference."},
+    {"storage.undeclaredBuckets",
+     "What an object operation on a bucket nothing declared does. Cloud Storage answers 404 for a bucket nobody created, so a typo in a bucket name passes every local test and fails in production. \"warn\" (the strict profile's default) serves the first write, creates the bucket and prints one note per bucket on standard error. \"create\" does the same silently, as the official emulator does (the emulator profile's only mode and default). productionExact selects \"refuse\" unless the key is explicit. \"refuse\" (strict only) answers 404 \"The specified bucket does not exist.\" to every operation on a bucket that does not exist, writes included, and creates nothing; a bucket exists when it is a default bucket, listed in storage.buckets or storage.publicBuckets, a firebase.json storage target, named by a deployed Storage trigger, or holds imported data. The 404 body of the JSON API is the one production gives for the bucket resource; the XML and Firebase API bodies follow Cloud Storage's documented shapes and have not been observed."},
+    {"auth.apiKeys",
+     "The default project's Web API keys. When present, a client request with any other key is refused with production's 400 API_KEY_INVALID before the service reads it; when absent, any key is accepted, as by the official emulator."},
+    {"auth.allowUnsignedCustomTokens",
+     "Accept well-formed unsigned custom JWTs from the Admin SDK in emulator mode, in both strict and emulator profiles, even when customTokenSigners is configured. Defaults to true, and to false under productionExact. Set false to require signed custom tokens verified by customTokenSigners. Strict claim validation still applies. In the emulator profile, false also disables JSON fake custom tokens. This setting does not affect ID tokens or other credentials; see allowUnsignedIdTokens."},
+    {"auth.allowUnsignedIdTokens",
+     "Allow unsigned mock ID token fallback after normal verification fails on Firestore, Storage and Realtime Database Security Rules surfaces. Defaults to true in both profiles, and to false under productionExact; an explicit value wins. Under strict the fallback accepts only the createMockUserToken shape: exactly three JWT segments, header bytes {\"alg\":\"none\",\"type\":\"JWT\"}, an empty signature, a subject and the routed project as audience; exp is not checked by the fallback. Under emulator the fallback accepts any unsigned token with the required claims. false disables only this fallback: fireemu-issued unsigned ID tokens (header typ, not type) that pass normal verification remain accepted. Changing only an issued token's header to the SDK shape can still pass normal verification. For a refusal test, use the SDK helper's default iat 0 / exp 3600, or that exact shape and those times, with a clock after expiry including Firestore's 30-second allowance. Set auth.idTokenSigning to session-rsa to refuse all unsigned ID tokens. Callable Functions, Identity Toolkit and App Check are not affected."},
+    {"pubsub.authentication.localBearerToken",
+     "A local fixture credential: under the strict profile the Pub/Sub endpoint then accepts only one Authorization header exactly equal to \"Bearer <token>\". The emulator profile ignores it. Never reuse a production credential."},
+    {"pubsub.deadLetterAuthorization",
+     "Whether strict dead-letter forwarding needs production's grants: the Pub/Sub service agent (service-<projectNumber>@gcp-sa-pubsub.iam.gserviceaccount.com) as roles/pubsub.subscriber on the source subscription and roles/pubsub.publisher on the dead-letter topic. The development default \"implicit\" forwards as if both were granted, so a test of dead lettering needs no project number and no SetIamPolicy calls. \"iam\" is production's rule (the default under productionExact, strict profile only): nothing is forwarded until both grants exist."},
+    {"functions.taskRetryDefaults",
+     "The retry settings of a task queue function for each field it does not declare. emulated is the official emulator's (3 attempts); productionExact selects production, which requires the strict profile: 100 attempts, with a 0.1 second minimum backoff, a 3600 second maximum backoff and 16 doublings, which is what Cloud Tasks gave a function that declared no retry options (queue read-back, both recordings of 2026-11-11). A declared value is always kept. An explicit value wins over productionExact."},
+    {"functions.taskRetryBackoff",
+     "The gap between the retries of a task that keeps failing. declared retries at the gaps the queue declares, as the official emulator does; productionExact selects production, which requires the strict profile: from the twelfth gap on the gaps grow past the declared maximum backoff, to 4 seconds (gaps 12 to 14), 8 seconds (15 and 16) and 10 seconds (17 on), as Cloud Tasks did for a queue with a 2 second maximum backoff in both recordings of 2026-11-11. How the growth depends on the declared maximum is not recorded, so production never retries sooner than the declared gap. An explicit value wins over productionExact."},
+    {"functions.isolation",
+     "Which processes serve a codebase. The development default is codebase; productionExact selects function. codebase: one runner process serves every function of the codebase (low startup cost; the functions share one module graph and one process environment, and FUNCTION_TARGET, FUNCTION_SIGNATURE_TYPE and K_SERVICE name the call that started last). function: one dedicated runner process per function, started with that function's identity and secrets in its environment, as a production instance serves one function. function: a dedicated runner starts on the first call, event or task of its function (Blocking Auth functions, and every function when --inspect-functions is given, start with the codebase). Written explicitly it is refused together with functions.runner or a fixed --inspect-functions port, and above 64 functions; selected only by productionExact it gives way to codebase for the first two. Measured on 10 to 22 functions: starting every runner costs about 120 MiB of resident memory and 0.1 s of start-up per function; a runner that starts on first use costs its cold start (about 1 s) on that first trigger instead."},
+    {"functions.authBlockingToken",
+     "The development default is emulated; productionExact selects production, which requires the strict profile. Production delivers a signed token and the Python runner verifies it using the SDK rules. Node functions receive the same production-shaped token but do not verify it, so they behave as before."},
+    {"storage.maxStoredBytes",
+     "The object data the Storage emulator retains, in bytes, a local bound production does not have. Unset, nothing is bounded. A write that would grow the total past it (upload, resumable finalize, copy) is refused with 402 and the message storage.maxStoredBytes limit exceeded, and changes nothing; a resumable session stays open. Each object counts its bytes once (a copy counts again). Import and snapshot restore are not checked against it; an import above it starts with a warning."},
+};
+
+static const char *show_description(const char *key) {
+  for (size_t i = 0U; i < sizeof(kPriorityMetadata) / sizeof(kPriorityMetadata[0]); i++) {
+    if (strcmp(kPriorityMetadata[i].key, key) == 0) return kPriorityMetadata[i].description;
+  }
+  return "";
+}
 
 static const char *const kServices[] = {"auth", "firestore", "storage"};
 
@@ -122,13 +182,8 @@ static bool show_apps(femu_sbuf_t *out, const femu_appcheck_t *ac, size_t count)
 }
 
 static bool show_appcheck(femu_sbuf_t *out, const char *path, const femu_config_t *cfg,
-                          femu_appcheck_t *ac, unsigned targets) {
-  femu_json_val_t root = {0};
-  const femu_json_val_t *section = NULL;
-  if (cfg->appcheck_json != NULL) {
-    if (femu_json_parse(femu_slice_from_cstr(cfg->appcheck_json), out->arena, &root) != FEMU_JSON_OK) return false;
-    section = show_member(&root, "appCheck");
-  }
+                          const femu_json_val_t *document, femu_appcheck_t *ac, unsigned targets) {
+  const femu_json_val_t *section = show_member(document, "appCheck");
   const femu_json_val_t *enabled = show_member(section, "enabled");
   const bool implicit = cfg->profile.kind == FEMU_PROFILE_STRICT && !cfg->profile.production_exact;
   const bool open = cfg->profile.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_ANY;
@@ -169,7 +224,147 @@ static bool show_appcheck(femu_sbuf_t *out, const char *path, const femu_config_
     show_string(out, show_mode(femu_appcheck_service_mode(ac, (femu_appcheck_service_t)i)));
     (void)femu_sbuf_put_byte(out, '}');
   }
-  return femu_sbuf_puts(out, "]\n");
+  return !out->oom;
+}
+
+static bool show_explicit(const femu_json_val_t *document, const char *key) {
+  const char *separator;
+  while ((separator = strchr(key, '.')) != NULL) {
+    document = femu_json_object_get(document, femu_slice_from_bytes((const uint8_t *)key, (size_t)(separator - key)));
+    if (document == NULL) return false;
+    key = separator + 1;
+  }
+  return show_member(document, key) != NULL;
+}
+
+typedef struct {
+  femu_sbuf_t *out;
+  const char *path;
+  const femu_json_val_t *document;
+} show_document_t;
+
+static void show_priority_row(show_document_t view, const char *key, const char *source, femu_json_val_t value) {
+  if (source == NULL) {
+    source = show_explicit(view.document, key) ? "explicit" : value.kind == FEMU_JSON_NULL ? "unset" : "default";
+  }
+  (void)femu_sbuf_put_byte(view.out, ',');
+  show_row(view.out, view.path, key, show_description(key), source);
+  femu_slice_t encoded;
+  if (femu_json_write(&value, view.out->arena, &encoded) != FEMU_JSON_OK) view.out->oom = true;
+  else (void)femu_sbuf_put(view.out, encoded.ptr, encoded.len);
+  (void)femu_sbuf_put_byte(view.out, '}');
+}
+
+static void show_priority_text(show_document_t view, const char *key, const char *source, const char *text) {
+  femu_json_val_t value = {0};
+  if (text != NULL) {
+    value.kind = FEMU_JSON_STRING;
+    value.u.str_val = femu_slice_from_cstr(text);
+  }
+  show_priority_row(view, key, source, value);
+}
+
+static void show_priority_boolean(show_document_t view, const char *key, const char *source, bool flag) {
+  femu_json_val_t value = {.kind = FEMU_JSON_BOOL, .u.bool_val = flag};
+  show_priority_row(view, key, source, value);
+}
+
+static void show_priority_number(show_document_t view, const char *key, const char *source, uint64_t number) {
+  femu_json_val_t value = {.kind = FEMU_JSON_UINT64, .u.uint64_val = number};
+  show_priority_row(view, key, source, value);
+}
+
+static void show_priority_time(show_document_t view, const char *key, bool specified, femu_i128_t time) {
+  char timestamp[FEMU_RFC3339_MAX_BYTES];
+  bool present = specified && femu_format_rfc3339(time, false, timestamp, NULL) == FEMU_CLOCK_OK;
+  show_priority_text(view, key, NULL, present ? timestamp : NULL);
+}
+
+static void show_priority_default(show_document_t view, const femu_profile_t *profile,
+                                  const char *key, femu_devdef_key_t default_key) {
+  char scratch[16];
+  show_priority_text(view, key, femu_profile_development_default_source(profile, default_key),
+                     femu_profile_development_default_value(profile, default_key, scratch));
+}
+
+static void show_priority(show_document_t view, const femu_config_t *cfg) {
+  const femu_profile_t *p = &cfg->profile;
+  const femu_json_val_t *schema = show_member(view.document, "$schema");
+  show_priority_row(view, "$schema", NULL, schema != NULL ? *schema : (femu_json_val_t){0});
+  show_priority_number(view, "schemaVersion", NULL, 1U);
+  show_priority_text(view, "profile", NULL, femu_profile_name(p->kind));
+  show_priority_boolean(view, "productionExact", NULL, p->production_exact);
+  show_priority_boolean(view, "projects.requireDemoPrefix", NULL, cfg->require_demo_prefix);
+  show_priority_text(view, "projects.unknownProjects", NULL, p->refuse_unknown_projects ? "refuse" : "serve");
+
+  show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
+  show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
+  /* A Firebase project file can overlay these listeners. That merge belongs to the startup adapter. */
+  if (cfg->firebase_json[0] == '\0') {
+    show_priority_number(view, "daemon.httpPort", NULL, cfg->has_http_port ? cfg->http_port : FEMU_SERVER_DEFAULT_HTTP_PORT);
+    show_priority_number(view, "daemon.firestorePort", NULL,
+                         cfg->has_firestore_port ? cfg->firestore_port : FEMU_SERVER_DEFAULT_FIRESTORE_PORT);
+    show_priority_number(view, "daemon.functionsPort", NULL,
+                         cfg->has_functions_port ? cfg->functions_port : FEMU_SERVER_DEFAULT_FUNCTIONS_PORT);
+    show_priority_number(view, "daemon.databasePort", NULL,
+                         cfg->has_database_port ? cfg->database_port : femu_product_default_port(FEMU_PRODUCT_DATABASE));
+    show_priority_number(view, "daemon.pubsubPort", NULL,
+                         cfg->has_pubsub_port ? cfg->pubsub_port : femu_product_default_port(FEMU_PRODUCT_PUBSUB));
+    show_priority_number(view, "daemon.tasksPort", NULL,
+                         cfg->has_tasks_port ? cfg->tasks_port : femu_product_default_port(FEMU_PRODUCT_TASKS));
+  }
+
+  show_priority_text(view, "firestore.edition", NULL, p->firestore_enterprise ? "enterprise" : "standard");
+  show_priority_time(view, "firestore.databaseCreateTime", cfg->has_firestore_create_time, cfg->firestore_create_time);
+  show_priority_number(view, "firestore.deletedDatabaseIdCooldownSeconds",
+                       cfg->has_deleted_database_id_cooldown ? "explicit" : "default (schema)",
+                       cfg->has_deleted_database_id_cooldown ? (uint64_t)cfg->deleted_database_id_cooldown_seconds
+                                                            : FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS);
+  show_priority_text(view, "firestore.missingIndexes",
+                     show_explicit(view.document, "firestore.missingIndexes") ? "explicit" : "derived from profile",
+                     p->missing_indexes == FEMU_MISSING_INDEXES_REFUSE ? "refuse" : "report");
+  show_priority_text(view, "auth.idTokenSigning", NULL, p->id_token_signing_session_rsa ? "session-rsa" : "unsigned-emulator");
+  show_priority_boolean(view, "auth.improvedEmailPrivacy",
+                        p->auth_improved_email_privacy_explicit ? "explicit" : "derived from profile",
+                        p->auth_improved_email_privacy);
+
+  const char *api_keys = "auth.apiKeys";
+  (void)femu_sbuf_put_byte(view.out, ',');
+  show_row(view.out, view.path, api_keys, show_description(api_keys), show_explicit(view.document, api_keys) ? "explicit" : "default");
+  (void)femu_sbuf_put_byte(view.out, '[');
+  for (size_t i = 0U; i < p->auth_api_key_count; i++) {
+    if (i != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+    show_string(view.out, "[redacted]");
+  }
+  (void)femu_sbuf_puts(view.out, "]}");
+  show_priority_boolean(view, "auth.allowUnsignedCustomTokens",
+                        femu_profile_development_default_source(p, FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS),
+                        p->auth_allow_unsigned_custom_tokens);
+  show_priority_boolean(view, "auth.allowUnsignedIdTokens",
+                        femu_profile_development_default_source(p, FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS),
+                        p->auth_allow_unsigned_id_tokens);
+  if (p->storage_max_stored_bytes != 0U) {
+    show_priority_number(view, "storage.maxStoredBytes", NULL, p->storage_max_stored_bytes);
+  } else {
+    show_priority_text(view, "storage.maxStoredBytes", NULL, NULL);
+  }
+  show_priority_default(view, p, "storage.undeclaredBuckets", FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS);
+  show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
+  show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
+  show_priority_number(view, "functions.maxGlobalConcurrency", NULL,
+                       cfg->functions_max_running != 0U ? cfg->functions_max_running : FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY);
+  show_priority_default(view, p, "functions.taskNameReuse", FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE);
+  show_priority_default(view, p, "database.defaultAccess", FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS);
+  show_priority_number(view, "pubsub.pushMinimumRedeliveryIntervalMillis", NULL,
+                       (uint64_t)cfg->pubsub_push_minimum_redelivery_interval_millis);
+  show_priority_default(view, p, "functions.taskRetryDefaults", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS);
+  show_priority_default(view, p, "functions.taskRetryBackoff", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF);
+  show_priority_default(view, p, "functions.isolation", FEMU_DEVDEF_FUNCTIONS_ISOLATION);
+  show_priority_default(view, p, "functions.authBlockingToken", FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN);
+  show_priority_default(view, p, "pubsub.deadLetterAuthorization", FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION);
+  show_priority_text(view, "pubsub.authentication.localBearerToken", NULL,
+                     cfg->pubsub_local_bearer_token != NULL ? "[redacted]" : NULL);
+  show_priority_text(view, "pubsub.restNegativeCache", NULL, cfg->pubsub_rest_negative_cache_production ? "production" : "off");
 }
 
 int femu_cli_config_show(int argc, char **argv) {
@@ -194,27 +389,33 @@ int femu_cli_config_show(int argc, char **argv) {
     fprintf(stderr, "error: %s\n", err);
     return 1;
   }
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 16384U)) {
+    fprintf(stderr, "error: %s: out of memory\n", path);
+    return 1;
+  }
   femu_config_t cfg;
-  if (!femu_config_load(path, &cfg, NULL, NULL, err, sizeof(err))) {
+  femu_json_val_t document;
+  if (!femu_config_load_for_show(path, &cfg, &arena, &document, err, sizeof(err))) {
     fprintf(stderr, "error: %s: %s\n", path, err);
+    femu_arena_destroy(&arena);
     return 1;
   }
   femu_appcheck_t *ac = femu_appcheck_create();
-  femu_arena_t arena;
-  bool ok = false;
-  if (ac != NULL && femu_arena_init(&arena, 16384U)) {
-    femu_sbuf_t output;
-    femu_sbuf_init(&output, &arena, 4096U);
-    ok = (cfg.appcheck_json == NULL ||
-          femu_appcheck_configure(ac, femu_slice_from_cstr(cfg.appcheck_json), err, sizeof(err))) &&
-         show_appcheck(&output, path, &cfg, ac, selection.appcheck_targets) &&
-         fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
-    femu_sbuf_free(&output);
-    femu_arena_destroy(&arena);
+  femu_sbuf_t output;
+  femu_sbuf_init(&output, &arena, 4096U);
+  bool ok = ac != NULL &&
+            (cfg.appcheck_json == NULL ||
+             femu_appcheck_configure(ac, femu_slice_from_cstr(cfg.appcheck_json), err, sizeof(err))) &&
+            show_appcheck(&output, path, &cfg, &document, ac, selection.appcheck_targets);
+  if (ok) {
+    show_priority((show_document_t){&output, path, &document}, &cfg);
+    ok = femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
   }
+  femu_sbuf_free(&output);
   femu_appcheck_destroy(ac);
   femu_config_destroy(&cfg);
+  femu_arena_destroy(&arena);
   if (!ok) fprintf(stderr, "error: %s: %s\n", path, err[0] != '\0' ? err : "cannot render configuration");
-  else fprintf(stderr, "note: config show currently reports App Check settings only\n");
   return ok ? 0 : 1;
 }

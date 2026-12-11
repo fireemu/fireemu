@@ -7,6 +7,8 @@
 
 #include "femu_services.h"
 
+#define FEMU_FS_ADMIN_DEFAULT_DELETE_COOLDOWN_SECONDS 300LL
+
 /* The Firestore Admin API (`google.firestore.admin.v1.FirestoreAdmin`) for Standard Native databases, as the reference
  * serves it (`crates/fireemu-adapter-grpc/src/admin/`: `rest.rs` routes and database resources, `catalog.rs` the
  * database catalog, `operations.rs` long-running operations, `indexes.rs` / `index_rest.rs` composite indexes):

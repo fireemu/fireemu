@@ -52,6 +52,11 @@ typedef struct {
   const void *settings;
 } femu_server_product_port_t;
 
+#define FEMU_SERVER_DEFAULT_HTTP_PORT 9099U
+#define FEMU_SERVER_DEFAULT_FIRESTORE_PORT 8080U
+#define FEMU_SERVER_DEFAULT_FUNCTIONS_PORT 5001U
+#define FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY 8U
+
 typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */

@@ -6,11 +6,28 @@ import subprocess
 import tempfile
 
 DIGEST = "a" * 64
+FIXTURE_KEY = "synthetic-fixture-key-not-a-secret"
 APP = {"projectId": "demo-metadata", "projectNumber": "123", "appId": "1:123:web:abc", "debugTokenSha256": [DIGEST]}
 APP_KEYS = {
     "appCheck.enabled", "appCheck.debugTokens", "appCheck.storageServerRequests", "appCheck.tokenSigning",
     "appCheck.tokenTtlSeconds", "appCheck.apps", "appCheck.services.auth", "appCheck.services.firestore",
     "appCheck.services.storage",
+}
+
+PRIORITY_KEYS = {
+    "$schema", "schemaVersion", "profile", "productionExact", "projects.requireDemoPrefix",
+    "projects.unknownProjects", "daemon.clockStart", "daemon.clock",
+    "daemon.httpPort", "daemon.firestorePort", "daemon.functionsPort", "daemon.databasePort",
+    "daemon.pubsubPort", "daemon.tasksPort", "firestore.edition", "firestore.databaseCreateTime",
+    "firestore.deletedDatabaseIdCooldownSeconds", "firestore.missingIndexes", "auth.idTokenSigning",
+    "auth.improvedEmailPrivacy", "storage.undeclaredBuckets", "functions.clock.tasks", "functions.clock.date",
+    "functions.maxGlobalConcurrency", "functions.taskNameReuse", "database.defaultAccess",
+    "pubsub.pushMinimumRedeliveryIntervalMillis", "pubsub.restNegativeCache",
+    "auth.apiKeys", "auth.allowUnsignedCustomTokens",
+    "auth.allowUnsignedIdTokens", "pubsub.authentication.localBearerToken",
+    "pubsub.deadLetterAuthorization", "functions.taskRetryDefaults",
+    "functions.taskRetryBackoff", "functions.isolation",
+    "functions.authBlockingToken", "storage.maxStoredBytes",
 }
 
 
@@ -20,7 +37,7 @@ def run(binary, config, only=None):
         command.extend(["--only", only])
     completed = subprocess.run(command, capture_output=True, text=True, timeout=5)
     assert completed.returncode == 0, completed.stderr
-    assert DIGEST not in completed.stdout and DIGEST not in completed.stderr
+    assert all(secret not in completed.stdout + completed.stderr for secret in (DIGEST, FIXTURE_KEY))
     rows = json.loads(completed.stdout)
     result = {row["key"]: row for row in rows}
     assert len(result) == len(rows), result.keys()
@@ -28,7 +45,19 @@ def run(binary, config, only=None):
 
 
 def known_profile_default(row, key, reference, native):
-    if row["Profile"] != "default" or row["Block"] != "missing":
+    if row["Profile"] != "default":
+        return False
+    expected_values = {
+        "profile": ("strict", "emulator"),
+        "firestore.missingIndexes": ("refuse", "report"),
+        "auth.improvedEmailPrivacy": (True, False),
+        "storage.undeclaredBuckets": ("warn", "create"),
+        "functions.taskNameReuse": ("immediate", "retained"),
+    }
+    if key in expected_values and reference["source"] != "explicit":
+        rust, c = expected_values[key]
+        return reference["value"] == rust and native == {**reference, "value": c}
+    if row["Block"] != "missing":
         return False
     if key == "appCheck.debugTokens":
         return reference["value"] == "any" and native == {**reference, "value": "registered"}
@@ -62,6 +91,21 @@ def configuration(row):
         }
     elif row["Block"] == "open":
         config["appCheck"] = {"debugTokens": "any"}
+    if row["Block"] == "registered":
+        config.update(
+            daemon={"httpPort": 0, "firestorePort": 8181, "functionsPort": 5002,
+                    "tasksPort": 9501, "databasePort": 9002, "pubsubPort": 8087,
+                    "clockStart": "2026-02-01T08:00:00+01:00", "callerTimes": "clockOrWall"},
+            firestore={"edition": "enterprise", "databaseCreateTime": "2026-02-01T06:00:00Z",
+                       "deletedDatabaseIdCooldownSeconds": 30, "missingIndexes": "report"},
+            auth={"idTokenSigning": "unsigned-emulator", "improvedEmailPrivacy": False, "apiKeys": [FIXTURE_KEY]},
+            projects={"requireDemoPrefix": False, "unknownProjects": "serve"},
+            functions={"maxGlobalConcurrency": 4, "taskNameReuse": "retained", "clock": {"date": "virtual", "tasks": "virtual"}},
+            storage={"undeclaredBuckets": "create"},
+            database={"defaultAccess": "open"},
+            pubsub={"restNegativeCache": "off", "pushMinimumRedeliveryIntervalMillis": 24,
+                    "authentication": {"localBearerToken": FIXTURE_KEY}},
+        )
     return config
 
 
@@ -82,7 +126,7 @@ with tempfile.TemporaryDirectory() as directory:
         config.write_text(json.dumps(configuration(row)))
         reference = run(args.reference.resolve(), config, row["Only"])
         native = run(args.native.resolve(), config, row["Only"])
-        assert APP_KEYS <= reference.keys() and APP_KEYS <= native.keys(), row
+        assert APP_KEYS | PRIORITY_KEYS <= reference.keys() and APP_KEYS | PRIORITY_KEYS <= native.keys(), row
         assert native.keys() <= reference.keys(), row
         omissions.update(reference.keys() - native.keys())
         for key in native:
@@ -96,5 +140,27 @@ with tempfile.TemporaryDirectory() as directory:
     config.write_text(json.dumps({"schemaVersion": 1, "appCheck": {"tokenTtlSeconds": 1799, "apps": [APP]}}))
     for binary in (args.reference, args.native):
         validate_refusal(binary.resolve(), config)
+    toml = pathlib.Path(directory) / "fireemu.toml"
+    toml.write_text(
+        'schemaVersion = 1\nprofile = "strict"\n'
+        '[daemon]\nclockStart = "2026-02-01T08:00:00Z"\n'
+        '[appCheck]\nenabled = true\ntokenTtlSeconds = 1800\n'
+        f'[auth]\napiKeys = ["{FIXTURE_KEY}"]\n'
+    )
+    reference = run(args.reference.resolve(), toml, "all")
+    native = run(args.native.resolve(), toml, "all")
+    assert native.keys() == APP_KEYS | PRIORITY_KEYS
+    assert native == {key: reference[key] for key in native}
+    print("TOML retained input: all displayed rows match")
+    config.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "firebaseJson": "firebase.json"}))
+    (config.parent / "firebase.json").write_text(json.dumps({"emulators": {"firestore": {"port": 8282}}}))
+    reference = run(args.reference.resolve(), config, "all")
+    native = run(args.native.resolve(), config, "all")
+    port_rows = {key for key in PRIORITY_KEYS if key.startswith("daemon.") and key.endswith("Port")}
+    assert native.keys() == (APP_KEYS | PRIORITY_KEYS) - port_rows
+    assert reference["daemon.firestorePort"]["value"] == 8282
+    assert native == {key: reference[key] for key in native}
+    print("Firebase overlay: displayed rows match; six unresolved port rows stay omitted")
+
 print(f"{len(rows)} cases, {matches} matching rows, {known_differences} known profile default differences")
 print(f"{len(omissions)} omitted Rust keys: {', '.join(sorted(omissions))}")

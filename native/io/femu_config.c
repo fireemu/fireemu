@@ -1359,14 +1359,16 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->pubsub_project_number_count = 0U;
 }
 
-bool femu_config_parse(femu_slice_t text,
+static bool config_parse_document(femu_slice_t text,
                        bool is_toml,
                        const char *label,
                        femu_config_t *out,
                        femu_config_note_fn_t note,
                        void *note_ctx,
                        char *err,
-                       size_t err_cap) {
+                       size_t err_cap,
+                       femu_arena_t *inspection_arena,
+                       femu_json_val_t *inspection_root) {
   memset(out, 0, sizeof(*out));
   femu_profile_init(&out->profile);
   out->require_demo_prefix = true;
@@ -1374,24 +1376,39 @@ bool femu_config_parse(femu_slice_t text,
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
   if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(&c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
   if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(&c, "config holds a NUL byte");
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 65536U)) return cfg_fail(&c, "out of memory");
+  femu_arena_t scratch;
+  femu_arena_t *arena = inspection_arena != NULL ? inspection_arena : &scratch;
+  if (inspection_arena == NULL && !femu_arena_init(arena, 65536U)) return cfg_fail(&c, "out of memory");
   femu_slice_t json = text;
   bool ok = true;
+  if (inspection_arena != NULL && !is_toml && text.len > 0U) {
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, text.len);
+    if (copy == NULL) ok = cfg_fail(&c, "out of memory");
+    else {
+      memcpy(copy, text.ptr, text.len);
+      json = femu_slice_from_bytes(copy, text.len);
+    }
+  }
   if (is_toml) {
     if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
       ok = cfg_fail(&c, "config is not UTF-8");
     } else {
-      ok = femu_config_toml_to_json(text, label, &arena, &json, err, err_cap);
+      ok = femu_config_toml_to_json(text, label, arena, &json, err, err_cap);
     }
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
-  if (ok && femu_json_parse_ex(json, &arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
-  if (ok) ok = read_document(&c, &root, &arena);
-  femu_arena_destroy(&arena);
+  if (ok && femu_json_parse_ex(json, arena, opts, &root, NULL) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
+  if (ok) ok = read_document(&c, &root, arena);
+  if (ok && inspection_root != NULL) *inspection_root = root;
+  if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok) femu_config_destroy(out);
   return ok;
+}
+
+bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_config_t *out,
+                       femu_config_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
+  return config_parse_document(text, is_toml, label, out, note, note_ctx, err, err_cap, NULL, NULL);
 }
 
 static bool ends_with_toml(const char *path) {
@@ -1407,12 +1424,14 @@ static bool ends_with_toml(const char *path) {
   return true;
 }
 
-bool femu_config_load(const char *path,
+static bool config_load_document(const char *path,
                       femu_config_t *out,
                       femu_config_note_fn_t note,
                       void *note_ctx,
                       char *err,
-                      size_t err_cap) {
+                      size_t err_cap,
+                      femu_arena_t *inspection_arena,
+                      femu_json_val_t *inspection_root) {
   memset(out, 0, sizeof(*out));
   femu_profile_init(&out->profile);
   cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
@@ -1427,10 +1446,20 @@ bool femu_config_load(const char *path,
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? cfg_fail(&c, "cannot read: I/O error")
-                        : femu_config_parse(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
-                                            out, note, note_ctx, err, err_cap);
+                        : config_parse_document(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
+                                            out, note, note_ctx, err, err_cap, inspection_arena, inspection_root);
   free(buf);
   return ok;
+}
+
+bool femu_config_load(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                      char *err, size_t err_cap) {
+  return config_load_document(path, out, note, note_ctx, err, err_cap, NULL, NULL);
+}
+
+bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
+                               char *err, size_t err_cap) {
+  return config_load_document(path, out, NULL, NULL, err, err_cap, arena, document);
 }
 
 /* --- TOML subset --- */

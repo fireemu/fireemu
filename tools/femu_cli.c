@@ -1291,9 +1291,9 @@ static int cmd_up(int argc, char **argv) {
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
-  cfg.http_port = 9099U;
-  cfg.firestore_port = 8080U;
-  cfg.functions_port = 5001U;
+  cfg.http_port = FEMU_SERVER_DEFAULT_HTTP_PORT;
+  cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
+  cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   cfg.project_id = "demo-fireemu";
   const char *only_arg = NULL;
   char auto_fn_dir[512] = {0};

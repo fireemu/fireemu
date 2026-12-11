@@ -105,7 +105,7 @@ static const char *bool_text(bool b) {
 }
 
 /* The value of one development default as `record_development_defaults` spells it; `scratch` holds a number. */
-static const char *devdef_value(const femu_profile_t *p, femu_devdef_key_t key, char scratch[16]) {
+const char *femu_profile_development_default_value(const femu_profile_t *p, femu_devdef_key_t key, char scratch[16]) {
   switch (key) {
     case FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS:
       return bool_text(p->auth_allow_unsigned_custom_tokens);
@@ -223,7 +223,7 @@ static bool put_development_defaults(const femu_profile_t *p, char *buf, size_t 
     if ((k > 0U && !put(buf, cap, len, ",")) || !put(buf, cap, len, "{\"key\":\"") ||
         !put(buf, cap, len, k_devdef_names[k]) || !put(buf, cap, len, "\",\"source\":\"") ||
         !put(buf, cap, len, femu_profile_development_default_source(p, key)) || !put(buf, cap, len, "\",\"value\":\"") ||
-        !put(buf, cap, len, devdef_value(p, key, scratch)) || !put(buf, cap, len, "\"}")) {
+        !put(buf, cap, len, femu_profile_development_default_value(p, key, scratch)) || !put(buf, cap, len, "\"}")) {
       return false;
     }
   }
