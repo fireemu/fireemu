@@ -192,6 +192,12 @@ bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appch
 void femu_appcheck_commit_project_restore(femu_appcheck_t *ac, femu_appcheck_project_restore_t *restore);
 void femu_appcheck_project_restore_destroy(femu_appcheck_project_restore_t *restore);
 
+/* Stage a named session's App Check transition before any fallible store changes. Creation
+ * preserves dynamic debug tokens, while removal consumes the same stage as an empty restore. */
+bool femu_appcheck_prepare_session_transition(femu_appcheck_t *ac, femu_slice_t project,
+                                             femu_appcheck_project_restore_t **out);
+void femu_appcheck_commit_session_creation(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared);
+
 
 /* The key ID of this process's signing key (`fireemu-app-check-` and 16 hexadecimal characters), or
  * `NULL` when the key cannot be generated. Generates the key on first use. */

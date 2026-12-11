@@ -849,8 +849,8 @@ static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_
 }
 
 /* `GET /v1/sessions/{session}/appCheck/observations` (reference `control.rs` `app_check_observations`): the body
- * carries the stable failure reasons public responses collapse, so every method needs the control token. Only the
- * `default` session exists here. `false` when the path is not this route. */
+ * carries the stable failure reasons public responses collapse, so every method needs the control token.
+ * `false` when the path is not this route. */
 static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   static const char k_prefix[] = "/v1/sessions/";
   static const char k_suffix[] = "/appCheck/observations";
@@ -870,8 +870,11 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   }
   femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
   femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
-  if (!femu_slice_eq(session, femu_slice_from_cstr("default"))) {
-    send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
+  const char *project = srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
+  if (project == NULL) {
+    femu_server_route_reply_t reply = {0};
+    (void)femu_control_session_not_found(srv, &reply, session);
+    send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type, NULL, 0U, reply.body, ka);
   } else if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
     send_http1_json(srv, c, 405U, "Method Not Allowed",
                     "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED : this route is read-only\"}}", ka);
@@ -879,7 +882,7 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
     send_http1_json(srv, c, 404U, "Not Found",
                     "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)\"}}",
                     ka);
-  } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(srv->project_id),
+  } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(project),
                                               &srv->scratch_arena, &body)) {
     send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
   } else {

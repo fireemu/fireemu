@@ -98,6 +98,9 @@ const char *femu_sessions_project_of_bucket(const femu_session_registry_t *reg, 
  * projects, one owner per declared bucket and per API key, the default session present. For tests. */
 bool femu_sessions_consistent(const femu_session_registry_t *reg);
 
+/* Diagnostic for an unknown name in session-scoped control routes. */
+bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session);
+
 /* The control port's route entry for the routes above (listed in `femu_server.c`). */
 bool femu_control_sessions_route(femu_server_t *srv,
                                  const femu_http1_req_t *req,
