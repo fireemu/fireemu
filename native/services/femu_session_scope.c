@@ -254,6 +254,19 @@ static bool scope_collect(const femu_cow_btree_t *tree, const scope_sel_t *sel, 
   return !out->failed;
 }
 
+/* Insert only the selected values and share their attachments by reference. */
+static bool scope_copy_keys(const femu_cow_btree_t *from, femu_cow_btree_t *into, const scope_keys_t *keys) {
+  for (size_t i = 0U; i < keys->count; i++) {
+    femu_slice_t val;
+    femu_btree_attachment_t *attachment;
+    if (!femu_btree_get_attached(from, keys->keys[i], &val, &attachment) ||
+        femu_btree_upsert_attached(into, keys->keys[i], val, attachment, NULL) != FEMU_STORE_OK) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* `into` with the selection's keys made `from`'s (`NULL`: none). `into` is a staged tree; `false` when out of
  * memory (the caller then drops it). */
 static bool scope_replace(const femu_cow_btree_t *from, femu_cow_btree_t *into, const scope_sel_t *sel, femu_arena_t *arena) {
@@ -262,18 +275,9 @@ static bool scope_replace(const femu_cow_btree_t *from, femu_cow_btree_t *into, 
   for (size_t i = 0U; i < old_keys.count; i++) {
     if (femu_btree_remove(into, old_keys.keys[i], NULL) != FEMU_STORE_OK) return false;
   }
-  for (size_t i = 0U; i < new_keys.count; i++) {
-    femu_slice_t val;
-    femu_btree_attachment_t *attachment;
-    if (!femu_btree_get_attached(from, new_keys.keys[i], &val, &attachment) ||
-        femu_btree_upsert_attached(into, new_keys.keys[i], val, attachment, NULL) != FEMU_STORE_OK) {
-      return false;
-    }
-  }
-  return true;
+  return scope_copy_keys(from, into, &new_keys);
 }
 
-/* The tree that holds the session's part: its own Auth store, the daemon's Cloud Storage and Firestore trees. */
 static femu_cow_btree_t *scope_live(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t project, femu_session_tree_t t) {
   if (t == FEMU_SESSION_TREE_AUTH) return femu_sessions_auth_store(reg, project);
   return t == FEMU_SESSION_TREE_STORAGE ? &svc->storage_store : svc->firestore_store;
@@ -442,14 +446,20 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
       femu_btree_init(&snap->trees[t]);
       continue;
     }
-    femu_btree_fork_view(live, &snap->trees[t]);
-    /* Provider settings are live control-plane state, including for the snapshot byte limit. */
-    if (t == FEMU_SESSION_TREE_AUTH) {
-      ok = ok && auth_saml_config_drop(&snap->trees[t]) && auth_tenant_drop_saml(&snap->trees[t]);
-    }
     scope_sel_t sel = {(femu_session_tree_t)t, reg, project};
     scope_keys_t keys;
-    ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
+    if (t == FEMU_SESSION_TREE_STORAGE) {
+      /* A fork of the shared tree would also retain other sessions' spill attachments. */
+      femu_btree_init(&snap->trees[t]);
+      ok = ok && scope_collect(live, &sel, &arena, &keys) && scope_copy_keys(live, &snap->trees[t], &keys);
+    } else {
+      femu_btree_fork_view(live, &snap->trees[t]);
+      /* Provider settings are live control-plane state, including for the snapshot byte limit. */
+      if (t == FEMU_SESSION_TREE_AUTH) {
+        ok = ok && auth_saml_config_drop(&snap->trees[t]) && auth_tenant_drop_saml(&snap->trees[t]);
+      }
+      ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
+    }
     if (ok) snap->bytes += keys.bytes;
   }
   femu_arena_destroy(&arena);
