@@ -1,0 +1,3 @@
+Profile: Strict, Emulator
+Value: Zero, SignedPrecise, SignedMin, SignedMax, FirstU64, U64PlusOne, U64Mid, U64Max, Overflow, NegativeOverflow, Fraction, Exponent, Quoted
+Shape: Scalar, Array, Object, Duplicate

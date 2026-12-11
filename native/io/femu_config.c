@@ -59,6 +59,7 @@ static const char *kind_phrase(const femu_json_val_t *v) {
     case FEMU_JSON_BOOL:
       return "a boolean";
     case FEMU_JSON_INT64:
+    case FEMU_JSON_UINT64:
       return "an integer";
     case FEMU_JSON_DOUBLE:
       return "a number";

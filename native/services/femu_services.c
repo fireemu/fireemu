@@ -1309,6 +1309,10 @@ static bool plain_json_to_fs_value_ex(const femu_json_val_t *jv,
       out->kind = FEMU_VAL_INT64;
       out->u.int64_val = jv->u.int64_val;
       return true;
+    case FEMU_JSON_UINT64:
+      out->kind = FEMU_VAL_DOUBLE;
+      out->u.double_val = (double)jv->u.uint64_val;
+      return true;
     case FEMU_JSON_DOUBLE:
       out->kind = FEMU_VAL_DOUBLE;
       out->u.double_val = jv->u.double_val;

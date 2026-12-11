@@ -282,6 +282,9 @@ static void print_canonical_json_summary(const femu_json_val_t *v) {
     case FEMU_JSON_INT64:
       printf("I:%" PRId64, v->u.int64_val);
       break;
+    case FEMU_JSON_UINT64:
+      printf("U:%" PRIu64, v->u.uint64_val);
+      break;
     case FEMU_JSON_DOUBLE: {
       uint64_t bits = 0ULL;
       double dv = v->u.double_val == 0.0 ? 0.0 : v->u.double_val;

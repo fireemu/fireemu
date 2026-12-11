@@ -18,6 +18,7 @@
   X(test_mut_storage_metadata)                   \
   X(test_mut_storage_gcs_metadata_pict)          \
   X(test_mut_storage_gcs_patch_admission_pict)   \
+  X(test_mut_storage_gcs_unsigned_metadata_pict) \
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
   X(test_mut_storage_events)                     \
@@ -1785,6 +1786,105 @@ static FEMU_TEST_NOINLINE void test_mut_storage_gcs_patch_admission_pict(void) {
   }
   CHECK(feof(table) && rows >= 26U);
   CHECK(fclose(table) == 0);
+}
+
+static void mst_gcs_unsigned_metadata_row(const char *profile, const char *number, const char *shape) {
+  static const struct {
+    const char *name;
+    const char *input;
+    const char *output;
+  } numbers[] = {
+      {"Zero", "0", "0"},
+      {"SignedPrecise", "9007199254740993", "9007199254740993"},
+      {"SignedMin", "-9223372036854775808", "-9223372036854775808"},
+      {"SignedMax", "9223372036854775807", "9223372036854775807"},
+      {"FirstU64", "9223372036854775808", "9223372036854775808"},
+      {"U64PlusOne", "9223372036854775809", "9223372036854775809"},
+      {"U64Mid", "12345678901234567890", "12345678901234567890"},
+      {"U64Max", "18446744073709551615", "18446744073709551615"},
+      {"Overflow", "18446744073709551616", "1.8446744073709552e+19"},
+      {"NegativeOverflow", "-9223372036854775809", "-9.223372036854776e+18"},
+      {"Fraction", "9223372036854775809.0", "9.223372036854776e+18"},
+      {"Exponent", "9223372036854775809e0", "9.223372036854776e+18"},
+      {"Quoted", "\"9223372036854775809\"", "\"9223372036854775809\""},
+  };
+  size_t n = 0U;
+  while (n < sizeof(numbers) / sizeof(numbers[0]) && strcmp(numbers[n].name, number) != 0) n++;
+  CHECK(n < sizeof(numbers) / sizeof(numbers[0]));
+  const char *input = numbers[n].input, *output = numbers[n].output;
+  char raw[128], expected[128];
+  if (strcmp(shape, "Scalar") == 0) {
+    (void)snprintf(raw, sizeof(raw), "%s", input);
+    (void)snprintf(expected, sizeof(expected), "%s", strcmp(number, "Quoted") == 0 ? "9223372036854775809" : output);
+  } else if (strcmp(shape, "Array") == 0) {
+    (void)snprintf(raw, sizeof(raw), "[1,%s]", input);
+    (void)snprintf(expected, sizeof(expected), "[1,%s]", output);
+  } else if (strcmp(shape, "Object") == 0) {
+    (void)snprintf(raw, sizeof(raw), "{\"z\":0,\"a\":%s}", input);
+    (void)snprintf(expected, sizeof(expected), "{\"a\":%s,\"z\":0}", output);
+  } else {
+    CHECK(strcmp(shape, "Duplicate") == 0);
+    (void)snprintf(raw, sizeof(raw), "{\"q\":null,\"\\u0071\":%s}", input);
+    (void)snprintf(expected, sizeof(expected), "{\"q\":%s}", output);
+  }
+  femu_arena_t arena;
+  femu_cow_btree_t store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &store);
+  femu_profile_set(&svc.profile, strcmp(profile, "Strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+  svc.project_id = femu_slice_from_cstr(w.project);
+  const char *path = "/storage/v1/b/demo-p1.appspot.com/o/wide";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/demo-p1.appspot.com/o", "uploadType=media&name=wide",
+                "Bearer owner", "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json",
+                mf_fmt("{\"contentType\":9223372036854775809,\"metadata\":{\"probe\":%s}}", raw)) == 200U);
+  for (unsigned readback = 0U; readback < 2U; readback++) {
+    if (readback != 0U) CHECK(sp_text(&w, "GET", path, "", "Bearer owner", NULL, NULL) == 200U);
+    femu_json_val_t reply;
+    CHECK(femu_json_parse(w.body, &arena, &reply) == FEMU_JSON_OK);
+    const femu_json_val_t *metadata = femu_json_object_get(&reply, femu_slice_from_cstr("metadata"));
+    if (metadata == NULL || !mst_gcs_field_is(metadata, "probe", expected)) {
+      fprintf(stderr, "GCS unsigned metadata %s %s %s expected %s (readback=%u)\n",
+              profile, number, shape, expected, readback);
+    }
+    CHECK(metadata != NULL && mst_gcs_field_is(metadata, "probe", expected));
+    CHECK(mst_gcs_field_is(&reply, "metageneration", "2"));
+    CHECK(mst_gcs_field_is(&reply, "contentType", "application/octet-stream"));
+  }
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_storage_gcs_unsigned_metadata_pict(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-unsigned-metadata.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tValue\tShape\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], number[20], shape[16];
+    CHECK(sscanf(line, "%15s %19s %15s", profile, number, shape) == 3);
+    mst_gcs_unsigned_metadata_row(profile, number, shape);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 54U);
+  CHECK(fclose(table) == 0);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_json_val_t common;
+  femu_slice_t input = femu_slice_from_cstr("9223372036854775809"), text;
+  CHECK(femu_json_parse(input, &arena, &common) == FEMU_JSON_OK && common.kind == FEMU_JSON_DOUBLE);
+  CHECK(femu_json_write(&common, &arena, &text) == FEMU_JSON_OK &&
+        femu_slice_eq(text, femu_slice_from_cstr("9.223372036854776e+18")));
+  CHECK(femu_json_parse_preserve_u64(input, &arena, &common) == FEMU_JSON_OK &&
+        common.kind == FEMU_JSON_UINT64 && common.u.uint64_val == UINT64_C(9223372036854775809));
+  input = femu_slice_from_cstr("9223372036854775807");
+  CHECK(femu_json_parse_preserve_u64(input, &arena, &common) == FEMU_JSON_OK &&
+        common.kind == FEMU_JSON_INT64 && common.u.int64_val == INT64_MAX);
+  femu_arena_destroy(&arena);
 }
 
 /* The token list a metadata document leaves on an object, as the JSON API shows it. */

@@ -159,6 +159,8 @@ GCS object PATCH retains explicit empty content types and cache controls, stores
 
 GCS object PATCH treats a zero-byte document as an empty patch and refuses nonempty JSON whitespace before evaluating a guard. A stale strict precondition takes priority over a merged custom map that exceeds 8 KiB. `StorageGcsPatchAdmission` checks bounded admission and subsequent readback, including no publication on refusal. Its negative controls accept whitespace, apply the budget before the guard, or publish a refused write. The PAL proof for `femu_storage_patch_blank_position` checks the accepted byte class, bounds, and trailing column. CBMC checks exact whitespace classification and line/column against the kernel for up to four symbolic bytes. The PICT tests and Rust comparison exercise the public response and GET after every result, including a map at the inclusive 8 KiB limit.
 
+GCS object PATCH preserves bare positive integers from 2^63 through 2^64−1 when converting custom metadata to strings. Its opt-in parser and the JSON writer retain exact decimal digits in scalar, array, and object values, including the last value of a duplicate object member. The default JSON parser and other Storage entry points retain their signed-integer and binary64 behavior. Signed zero is outside this compatibility change. The PAL proof for `femu_json_decimal_append` specifies overflow detection with mathematical integers and the accumulator value on either result. CBMC checks the production step against widened arithmetic for symbolic accumulator, limit, and digit. The PICT fixture checks PATCH and GET in both profiles, and the Rust HTTP comparison checks the same inputs.
+
 ## Reproducing Locally
 
 ```sh
