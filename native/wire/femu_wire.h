@@ -335,4 +335,12 @@ bool femu_grpc_encode_response_trailers(femu_arena_t *arena,
                                         femu_slice_t grpc_message,
                                         femu_slice_t *out_frame);
 
+bool femu_grpc_encode_response_trailers_with_metadata(femu_arena_t *arena,
+                                        uint32_t stream_id,
+                                        uint32_t grpc_status,
+                                        femu_slice_t grpc_message,
+                                        const femu_http_header_t *headers,
+                                        size_t header_count,
+                                        femu_slice_t *out_frame);
+
 #endif

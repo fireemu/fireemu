@@ -315,6 +315,19 @@ bool femu_appcheck_gate_firestore_grpc(femu_appcheck_t *ac,
                                        uint32_t *out_grpc_status,
                                        const char **out_grpc_msg);
 
+/* A refusal returns the public reason as a string literal, safe to retain until trailers are written. */
+bool femu_appcheck_gate_firestore_grpc_with_reason(femu_appcheck_t *ac,
+                                       femu_slice_t project_id,
+                                       bool owner,
+                                       const char *operation,
+                                       const femu_slice_t *header_values,
+                                       size_t header_value_count,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       uint32_t *out_grpc_status,
+                                       const char **out_grpc_msg,
+                                       const char **out_public_reason);
+
 /* Identity Toolkit, Secure Token and the Auth emulator routes. A path that is none of them is admitted
  * untouched. `admin_bypass` is the owner credential (or a control token the server mapped to it). */
 bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,

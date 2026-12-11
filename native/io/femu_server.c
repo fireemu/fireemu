@@ -2186,6 +2186,12 @@ static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint
 /* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
  * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
  * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
+static size_t grpc_appcheck_denial_header(const femu_h2_stream_t *st, uint32_t status, femu_http_header_t *header) {
+  if (status != FEMU_GRPC_PERMISSION_DENIED || !st->appcheck.denial_reason) return 0U;
+  *header = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr(st->appcheck.denial_reason)};
+  return 1U;
+}
+
 static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   if (!c->active || !st->active || !st->resp_waiting_window) {
     return;
@@ -2296,7 +2302,9 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   femu_arena_reset_state(&srv->scratch_arena);
   if (producer_error != NULL) t_msg = femu_slice_from_cstr(producer_error);
   femu_slice_t tframe;
-  if (!femu_grpc_encode_response_trailers(&srv->scratch_arena, st->sid, t_status, t_msg, &tframe) ||
+  femu_http_header_t header;
+  size_t count = grpc_appcheck_denial_header(st, t_status, &header);
+  if (!femu_grpc_encode_response_trailers_with_metadata(&srv->scratch_arena, st->sid, t_status, t_msg, &header, count, &tframe) ||
       !conn_queue_write(srv, c, tframe.ptr, tframe.len)) {
     conn_close(srv, c);
     return;
@@ -2343,7 +2351,8 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
     memcpy(msg_copy, msg, msg_len);
   }
   femu_http_header_t headers[2];
-  size_t header_count = femu_services_grpc_error_headers(msg, headers);
+  size_t header_count = grpc_appcheck_denial_header(st, grpc_status, headers);
+  if (header_count == 0U) header_count = femu_services_grpc_error_headers(msg, headers);
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
   bool sent = femu_grpc_encode_unary_refusal(&srv->scratch_arena,

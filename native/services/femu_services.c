@@ -16148,8 +16148,8 @@ bool femu_services_grpc_admit_appcheck(femu_services_t *svc, femu_grpc_appcheck_
   /* Two field instances classify as malformed regardless of their bytes. */
   femu_slice_t values[2] = {femu_slice_from_bytes(context->value, context->value_len), {0}};
   bool owner = femu_slice_eq(auth_header, femu_slice_from_cstr("Bearer owner"));
-  bool allowed = femu_appcheck_gate_firestore_grpc(svc->appcheck, project, owner, context->operation,
-      values, context->value_count, now, arena, status, message);
+  bool allowed = femu_appcheck_gate_firestore_grpc_with_reason(svc->appcheck, project, owner, context->operation,
+      values, context->value_count, now, arena, status, message, &context->denial_reason);
   free(context->value);
   context->value = NULL;
   context->value_len = 0U;

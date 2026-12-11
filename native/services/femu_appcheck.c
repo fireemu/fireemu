@@ -1826,6 +1826,31 @@ bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                       out_status, out_reason, out_content_type, out_body);
 }
 
+bool femu_appcheck_gate_firestore_grpc_with_reason(femu_appcheck_t *ac,
+                                       femu_slice_t project_id,
+                                       bool owner,
+                                       const char *operation,
+                                       const femu_slice_t *header_values,
+                                       size_t header_value_count,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       uint32_t *out_grpc_status,
+                                       const char **out_grpc_msg,
+                                       const char **out_public_reason) {
+  *out_public_reason = NULL;
+  if (femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF) return true;
+  femu_appcheck_decision_t d;
+  femu_appcheck_admit(ac, FEMU_APPCHECK_SVC_FIRESTORE, project_id, "grpc", femu_slice_from_cstr(operation),
+                      owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE, header_values,
+                      header_values != NULL ? header_value_count : 0U, now, arena, &d);
+  if (d.allowed) return true;
+  *out_public_reason = d.public_reason;
+  *out_grpc_status = 7U; /* PERMISSION_DENIED */
+  *out_grpc_msg = ac_required(&d) ? "App Check token is required by this project's Cloud Firestore enforcement."
+                                  : "App Check token is invalid.";
+  return false;
+}
+
 bool femu_appcheck_gate_firestore_grpc(femu_appcheck_t *ac,
                                        femu_slice_t project_id,
                                        bool owner,
@@ -1836,16 +1861,9 @@ bool femu_appcheck_gate_firestore_grpc(femu_appcheck_t *ac,
                                        femu_arena_t *arena,
                                        uint32_t *out_grpc_status,
                                        const char **out_grpc_msg) {
-  if (femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF) return true;
-  femu_appcheck_decision_t d;
-  femu_appcheck_admit(ac, FEMU_APPCHECK_SVC_FIRESTORE, project_id, "grpc", femu_slice_from_cstr(operation),
-                      owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE, header_values,
-                      header_values != NULL ? header_value_count : 0U, now, arena, &d);
-  if (d.allowed) return true;
-  *out_grpc_status = 7U; /* PERMISSION_DENIED */
-  *out_grpc_msg = ac_required(&d) ? "App Check token is required by this project's Cloud Firestore enforcement."
-                                  : "App Check token is invalid.";
-  return false;
+  const char *public_reason;
+  return femu_appcheck_gate_firestore_grpc_with_reason(ac, project_id, owner, operation, header_values,
+      header_value_count, now, arena, out_grpc_status, out_grpc_msg, &public_reason);
 }
 
 bool femu_appcheck_gate_auth_http1(femu_appcheck_t *ac,

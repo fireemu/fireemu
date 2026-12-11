@@ -1838,6 +1838,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t grpc_status,
                                      femu_slice_t grpc_message,
                                      const femu_slice_t *opt_pb_body,
+                                     bool response_open,
                                      const femu_http_header_t *headers,
                                      size_t header_count,
                                      femu_slice_t *out_frames) {
@@ -1869,6 +1870,8 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
   femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
 
   size_t body_wire_len = opt_pb_body != NULL ? (5U + opt_pb_body->len) : 0U;
+  /* Open responses omit :status and content-type. Preserve the original 96-byte reservation for plain trailers. */
+  if (response_open && header_count == 0U) headers_cap = 96U + (uint32_t)pct_msg.len;
   size_t cap = headers_cap + (opt_pb_body != NULL ? (9U + body_wire_len + 96U) : 0U);
   uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, cap);
   if (buf == NULL) {
@@ -1881,15 +1884,17 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
 
   size_t pos = 0U;
   if (opt_pb_body == NULL) {
-    /* Trailers-Only single `HEADERS` frame (`END_HEADERS | END_STREAM`) */
+    /* Final HEADERS. A trailers-only refusal must also carry the initial response headers. */
     size_t hstart = pos + 9U;
     size_t hp = hstart;
-    buf[hp++] = 0x88U; /* Indexed `:status: 200` (static index 8) */
-    buf[hp++] = 0x0FU; /* Literal without indexing, static index 31 (`content-type`) */
-    buf[hp++] = 0x10U;
-    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
-    memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
-    hp += kContentTypeVal.len;
+    if (!response_open) {
+      buf[hp++] = 0x88U; /* Indexed `:status: 200` (static index 8) */
+      buf[hp++] = 0x0FU; /* Literal without indexing, static index 31 (`content-type`) */
+      buf[hp++] = 0x10U;
+      hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
+      memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
+      hp += kContentTypeVal.len;
+    }
     hp += hpack_write_literal_without_index(buf + hp, kGrpcStatusName, status_slice);
     if (pct_msg.len > 0U) {
       hp += hpack_write_literal_without_index(buf + hp, kGrpcMsgName, pct_msg);
@@ -1951,13 +1956,13 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
 bool femu_grpc_encode_unary_response(femu_arena_t *arena, uint32_t stream_id, uint32_t grpc_status,
                                      femu_slice_t grpc_message, const femu_slice_t *opt_pb_body,
                                      femu_slice_t *out_frames) {
-  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, opt_pb_body, NULL, 0U, out_frames);
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, opt_pb_body, false, NULL, 0U, out_frames);
 }
 
 bool femu_grpc_encode_unary_refusal(femu_arena_t *arena, uint32_t stream_id, uint32_t grpc_status,
                                     femu_slice_t grpc_message, const femu_http_header_t *headers, size_t header_count,
                                     femu_slice_t *out_frames) {
-  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, headers, header_count, out_frames);
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, false, headers, header_count, out_frames);
 }
 
 bool femu_h2_encode_status_response(femu_arena_t *arena,
@@ -2019,36 +2024,17 @@ bool femu_grpc_encode_response_trailers(femu_arena_t *arena,
                                         uint32_t grpc_status,
                                         femu_slice_t grpc_message,
                                         femu_slice_t *out_frame) {
-  if (arena == NULL || out_frame == NULL || stream_id == 0U || stream_id > 2147483647U ||
-      (stream_id & 1U) == 0U || (grpc_message.len > 0U && grpc_message.ptr == NULL)) {
-    return false;
-  }
-  femu_slice_t pct_msg = femu_slice_from_bytes(NULL, 0U);
-  if (grpc_message.len > 0U) {
-    if (!femu_grpc_percent_encode_message(grpc_message, arena, &pct_msg) || pct_msg.len > 16000U) {
-      return false;
-    }
-  }
-  uint8_t status_buf[20];
-  size_t slen = write_u64_dec(status_buf, (uint64_t)grpc_status);
-  femu_slice_t status_slice = femu_slice_from_bytes(status_buf, slen);
-  static const femu_slice_t kGrpcStatusName = {(const uint8_t *)"grpc-status", 11U};
-  static const femu_slice_t kGrpcMsgName = {(const uint8_t *)"grpc-message", 12U};
+  return femu_grpc_encode_response_trailers_with_metadata(arena, stream_id, grpc_status, grpc_message, NULL, 0U, out_frame);
+}
 
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 96U + pct_msg.len);
-  if (buf == NULL) return false;
-  size_t tp = 9U;
-  tp += hpack_write_literal_without_index(buf + tp, kGrpcStatusName, status_slice);
-  if (pct_msg.len > 0U) {
-    tp += hpack_write_literal_without_index(buf + tp, kGrpcMsgName, pct_msg);
-  }
-  femu_h2_write_frame_header(buf,
-                             (uint32_t)(tp - 9U),
-                             FEMU_H2_FRAME_HEADERS,
-                             FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM,
-                             stream_id);
-  *out_frame = femu_slice_from_bytes(buf, tp);
-  return true;
+bool femu_grpc_encode_response_trailers_with_metadata(femu_arena_t *arena,
+                                        uint32_t stream_id,
+                                        uint32_t grpc_status,
+                                        femu_slice_t grpc_message,
+                                        const femu_http_header_t *headers,
+                                        size_t header_count,
+                                        femu_slice_t *out_frame) {
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, true, headers, header_count, out_frame);
 }
 
 #endif /* !C2PULSE */

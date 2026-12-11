@@ -842,6 +842,7 @@ typedef struct {
   size_t value_len;
   size_t value_count;
   bool decided;
+  const char *denial_reason; /* Static public reason from the admission decision. */
 } femu_grpc_appcheck_context_t;
 
 femu_slice_t femu_firestore_grpc_appcheck_project(const char *operation, femu_slice_t message);
