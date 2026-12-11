@@ -1142,6 +1142,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   cfg->functions_task_name_hold_configured = c->functions_task_name_hold_configured;
   cfg->task_clock_only_caller_times = c->task_clock_only_caller_times;
   cfg->functions_runner = c->functions_runner;
+  cfg->functions_manifest = c->has_functions_manifest ? c->functions_manifest : NULL;
   if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
   if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;
   if (c->storage_settings != NULL) {

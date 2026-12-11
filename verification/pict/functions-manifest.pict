@@ -1,0 +1,3 @@
+Profile: strict, emulator
+AppCheck: off, on
+Manifest: Discovery, Subset, Missing, BlockingRemoved, UnexportedHttp

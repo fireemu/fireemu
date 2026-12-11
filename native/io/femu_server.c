@@ -4100,7 +4100,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     }
     char fn_err[256] = {0};
     srv->fn_rt = femu_fn_runtime_create(
-        srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, fn_err, sizeof(fn_err));
+        srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest, fn_err,
+        sizeof(fn_err));
     if (srv->fn_rt == NULL) {
       fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
               fn_err[0] ? fn_err : "unknown error");

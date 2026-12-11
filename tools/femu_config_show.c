@@ -61,6 +61,7 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "How long the id of a deleted database stays unavailable to databases.create. Production's is 300 seconds; a comparison run may shorten it, because how long a transitional state lasts is not compared (FS-CONFIG-LIFECYCLE scope decision C10)."},
     {"firestore.missingIndexes",
      "What the strict profile does with a query whose composite index is not defined. refuse (the default under the strict profile, as in production): production's FAILED_PRECONDITION with its console link to the index. report (an explicit opt-out for a project that wants the query to run): run the query as if the index existed, but only where production would refuse it (a query production serves by merging indexes is not reported), and print once per database and index production's refusal text, with the console link, and the firestore.indexes.json entry (an index an Admin create is still building, or one that was deleted, also runs, and is reported in production's wording for that state); the query's answer carries the FS_MISSING_INDEX_REPORTED warning. productionExact does not move this key. The emulator profile always runs the query, as the official emulator checks no composite index, and refuse requires the strict profile."},
+    {"functions.manifest", "Path of a canonical manifest JSON file (read from the working directory) that replaces what discovery reports as the served functions. One codebase only. The codebase is still loaded and must agree with it: Blocking Auth functions must match, and while App Check is active a callable cannot be listed as another trigger type, a callable and an onRequest function cannot be swapped, App Check options must equal the code's, and an HTTP function the code does not export is refused."},
     {"functions.runner", "Runner command; default: node tools/runner-node/index.mjs"},
     {"functions.source", "Functions codebase directory loaded by the runner (discovery)."},
     {"functions.taskNameReuse",
@@ -358,6 +359,8 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
     show_priority_text(view, "storage.maxStoredBytes", NULL, NULL);
   }
   show_priority_default(view, p, "storage.undeclaredBuckets", FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS);
+  show_priority_text(view, "functions.manifest", cfg->has_functions_manifest ? "explicit" : "unset",
+                     cfg->has_functions_manifest ? cfg->functions_manifest : NULL);
   show_functions_runner(view, cfg->functions_runner);
   show_priority_text(view, "functions.clock.tasks", NULL, cfg->functions_tasks_virtual ? "virtual" : "real");
   show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
