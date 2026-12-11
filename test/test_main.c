@@ -11845,7 +11845,7 @@ static void check_functions_task_manifest(void) {
       "{\"functions\":["
       "{\"name\":\"defaults\",\"trigger\":{\"type\":\"tasks\",\"retryConfig\":{\"maxAttempts\":null},\"rateLimits\":null}},"
       "{\"name\":\"custom\",\"trigger\":{\"type\":\"tasks\","
-      "\"retryConfig\":{\"maxAttempts\":7,\"maxRetrySeconds\":42.125,\"maxBackoffSeconds\":10,"
+      "\"retryConfig\":{\"maxAttempts\":7,\"maxRetrySeconds\":42.125,\"maxBackoffSeconds\":18446744073709552,"
       "\"minBackoffSeconds\":0.2505,\"maxDoublings\":0},"
       "\"rateLimits\":{\"maxConcurrentDispatches\":5000,\"maxDispatchesPerSecond\":1.5}}}]}";
   femu_fn_registry_t registry;
@@ -11861,7 +11861,7 @@ static void check_functions_task_manifest(void) {
         d->max_backoff_ms == 3600000U && d->max_doublings == 16U && d->max_concurrent_dispatches == 1000U &&
         d->max_dispatches_per_second == 500.0);
   CHECK(c->max_attempts == 7U && c->has_max_retry_ms && c->max_retry_ms == 42125U && c->min_backoff_ms == 251U &&
-        c->max_backoff_ms == 10000U && c->max_doublings == 0U && c->max_concurrent_dispatches == 5000U &&
+        c->max_backoff_ms == UINT64_MAX && c->max_doublings == 0U && c->max_concurrent_dispatches == 5000U &&
         c->max_dispatches_per_second == 1.5);
   CHECK(femu_fn_registry_find_http(&registry, "us-central1", "custom") == NULL);
   const char *bad_options[] = {
@@ -12165,7 +12165,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     char metadata[20], https[20], options[20];
     CHECK(sscanf(task_row, "%19s %19s %19s", metadata, https, options) == 3);
     const char *field = strcmp(metadata, "V1Trigger") == 0 ? "__trigger" : "__endpoint";
-    const char *platform = strcmp(metadata, "V2Endpoint") == 0 ? "platform:'gcfv2'," : "";
+    const char *platform = strcmp(metadata, "V2Endpoint") == 0 ? "platform:'gcfv2',"
+                           : strcmp(metadata, "V1Endpoint") == 0 ? "platform:'gcfv1'," : "";
     const char *http = strcmp(https, "Present") == 0 ? "httpsTrigger:{}," : "";
     const char *queue = strcmp(options, "Custom") == 0
         ? "retryConfig:{maxAttempts:7,minBackoffSeconds:0.25},rateLimits:{maxDispatchesPerSecond:1.5}"
@@ -12241,6 +12242,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     CHECK(rlen > 0U && strstr((const char *)resp, "404") != NULL &&
           strstr((const char *)resp, "unexpected task invocation") == NULL);
     CHECK(strstr((const char *)resp, "us-central1-task0,") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-helloHttp,") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-api-echoCall,") != NULL);
   }
 
   /* 3. `onRequest`: subpath rewrite, dotenv precedence (`.env.local > .env.<project> > .env`),

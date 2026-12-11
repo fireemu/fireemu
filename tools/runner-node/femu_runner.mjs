@@ -620,7 +620,7 @@ function resolveVal(v) {
 function isTaskReset(value) {
   return value != null && typeof value === "object" &&
     (value[Symbol.for("firebase-functions:ResetValue:Tag")] === true ||
-     (value.constructor?.name === "ResetValue" && value.toJSON?.() === null));
+     (value.constructor?.name === "ResetValue" && typeof value.toJSON === "function" && value.toJSON() === null));
 }
 
 function taskNumbers(input, fields, label) {
