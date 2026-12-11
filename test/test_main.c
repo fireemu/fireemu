@@ -12632,9 +12632,11 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskConcurrencyWork.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:2}}};\n"
       "export function taskConcurrencyOther(req,res){return holdConcurrentTask(req,res)}\n"
       "taskConcurrencyOther.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:1}}};\n"
-      "export async function concurrencyOrdinary(){while(!taskMarkerExists(concurrencyGate)) "
+      "export async function concurrencyOrdinary(event){"
+      "concurrentTasks.push(Buffer.from(event.data.message.data,'base64').toString());"
+      "while(!taskMarkerExists(concurrencyGate)) "
       "await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
-      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,eventTrigger:{"
+      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,maxInstances:1,concurrency:1,eventTrigger:{retry:true,"
       "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency'}}};\n"
       "export async function concurrencyOrdinaryFast(){concurrentTasks.push('ordinary-fast')}\n"
       "concurrencyOrdinaryFast.__endpoint={platform:'gcfv2',eventTrigger:{"
@@ -13618,7 +13620,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "GET /demo-m7/us-central1/taskConcurrencyReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   static const char concurrent_event[] =
       "POST /v1/sessions/default/pubsub/topics/task-concurrency:publish HTTP/1.1\r\n"
-      "Host: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"messages\":[{}]}";
+      "Host: localhost\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"messages\":[{\"data\":\"YQ==\"}]}";
+  static const char second_event[] =
+      "POST /v1/sessions/default/pubsub/topics/task-concurrency:publish HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"messages\":[{\"data\":\"Yg==\"}]}";
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)concurrent_event, sizeof(concurrent_event) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   bool event_timed_out = false;
@@ -13632,6 +13637,15 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
   }
   CHECK(event_timed_out);
+  /* Make the retry due before offering both a fresh same-owner event and an unrelated event. */
+  static const char advance_owner_retry[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 14\r\nConnection: close\r\n\r\n{\"seconds\":60}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance_owner_retry, sizeof(advance_owner_retry) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)second_event, sizeof(second_event) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+
   /* The timed-out background callback still waits on the gate. A different callback can use spare capacity. */
   static const char fast_event[] =
       "POST /v1/sessions/default/pubsub/topics/task-concurrency-fast:publish HTTP/1.1\r\n"
@@ -13651,9 +13665,12 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
   CHECK(fast_completed);
 
+
+
   FILE *admission_rows = fopen("verification/pict/functions-shared-admission.tsv", "r");
   CHECK(admission_rows != NULL);
   unsigned admission_checks = 0U;
+  unsigned owner_checks = 0U;
   uint64_t saved_global = srv.functions_max_running;
   for (unsigned phase = 0U; phase < 2U; phase++) {
     if (phase == 1U) {
@@ -13697,6 +13714,24 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       if (strstr((const char *)resp, "\"four\"") != NULL) break;
     }
     CHECK(strstr((const char *)resp, "\"one\"") != NULL);
+    FILE *owner_rows = fopen("verification/pict/functions-event-owner.tsv", "r");
+    char owner_row[96];
+    CHECK(owner_rows != NULL && fgets(owner_row, sizeof(owner_row), owner_rows) != NULL);
+    while (fgets(owner_row, sizeof(owner_row), owner_rows) != NULL) {
+      char stage[16], owner[16], origin[16];
+      CHECK(sscanf(owner_row, "%15s %15s %15s", stage, owner, origin) == 3);
+      if ((strcmp(stage, "Released") == 0) != (phase == 1U)) continue;
+      if (strcmp(owner, "Other") == 0) {
+        CHECK(strstr((const char *)resp, "\"ordinary-fast\"") != NULL);
+      } else if (strcmp(origin, "Retry") == 0) {
+        const char *first = strstr((const char *)resp, "\"a\"");
+        CHECK(first != NULL && (strstr(first + 1, "\"a\"") != NULL) == (phase == 1U));
+      } else {
+        CHECK((strstr((const char *)resp, "\"b\"") != NULL) == (phase == 1U));
+      }
+      owner_checks++;
+    }
+    CHECK(fclose(owner_rows) == 0);
     while (fgets(task_row, sizeof(task_row), rows) != NULL) {
       char queue[16], position[16], stage[16];
       CHECK(sscanf(task_row, "%15s %15s %15s", queue, position, stage) == 3);
@@ -13711,6 +13746,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
   CHECK(concurrency_rows == 7U && fclose(rows) == 0);
   CHECK(admission_checks == 5U && fclose(admission_rows) == 0);
+  CHECK(owner_checks == 6U);
 
   femu_i128_t simultaneous;
   CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),

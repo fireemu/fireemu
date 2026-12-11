@@ -795,6 +795,25 @@ function callableAppCheck(fn, ep) {
   };
 }
 
+function functionWorkerCapacity(options, generation) {
+  const maxInstances = resolveVal(options.maxInstances);
+  if (observeAsyncTaskOption(maxInstances) || !Number.isInteger(maxInstances) ||
+      maxInstances <= 0 || maxInstances > 0xffffffff) return undefined;
+  let concurrency = resolveVal(options.concurrency);
+  if (observeAsyncTaskOption(concurrency) || !Number.isInteger(concurrency) ||
+      concurrency <= 0 || concurrency > 0xffffffff) {
+    if (generation === 1) return maxInstances;
+    const cpu = resolveVal(options.cpu);
+    const memory = resolveVal(options.availableMemoryMb) ?? 256;
+    const asyncCpu = observeAsyncTaskOption(cpu);
+    const asyncMemory = observeAsyncTaskOption(memory);
+    if (asyncCpu || asyncMemory) return undefined;
+    const hasCpu = cpu === undefined || cpu === null || (cpu === "gcf_gen1" ? memory >= 2048 : Number(cpu) >= 1);
+    concurrency = hasCpu ? 80 : 1;
+  }
+  return Math.min(Number.MAX_SAFE_INTEGER, maxInstances * concurrency);
+}
+
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
@@ -803,6 +822,7 @@ function describeFunction(name, entryPoint, fn) {
       name,
       entryPoint,
       generation: ft.generation === 1 ? 1 : 2,
+      workerCapacity: functionWorkerCapacity(ft, ft.generation === 1 ? 1 : 2),
       region: ft.region || "us-central1",
       ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
       retry: Boolean(ft.retry),
@@ -825,6 +845,7 @@ function describeFunction(name, entryPoint, fn) {
       entryPoint,
       generation,
       region,
+      workerCapacity: functionWorkerCapacity(ep, generation),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
       ...(secrets && secrets.length > 0 ? { secrets } : {}),
     };
@@ -942,6 +963,7 @@ function describeFunction(name, entryPoint, fn) {
       entryPoint,
       generation: 1,
       region,
+      workerCapacity: functionWorkerCapacity(tr, 1),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };
     if (tr.taskQueueTrigger) return describeTaskQueue(base, tr.taskQueueTrigger);

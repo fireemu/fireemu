@@ -110,6 +110,11 @@ typedef struct {
 #define RT_TASK_STATS_ADDED_NS UINT64_C(300000000000)
 #define RT_TASK_STATS_COMPLETED_NS UINT64_C(60000000000)
 
+typedef struct {
+  char invocation_id[FEMU_FN_REC_ID_CAP];
+  uint32_t function_index;
+} rt_late_event_t;
+
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
@@ -165,7 +170,7 @@ struct femu_fn_runtime {
   size_t stderr_len;
 
   /* An ordinary handler that timed out may still owe a reply and occupy a worker slot. */
-  char late_event_ids[FEMU_FN_MAX_ACTIVE_RECORDS][FEMU_FN_REC_ID_CAP];
+  rt_late_event_t late_events[FEMU_FN_MAX_ACTIVE_RECORDS];
   uint32_t late_event_count;
 
   /* Pending `clock:runDue` IPC reply */
@@ -999,9 +1004,9 @@ static uint64_t rt_result_sequence(femu_fn_runtime_t *rt, const femu_json_val_t 
   if (!value || value->kind != FEMU_JSON_STRING) return 0ULL;
   femu_slice_t id = value->u.str_val;
   for (uint32_t i = 0U; i < rt->late_event_count; i++) {
-    if (!femu_slice_eq(id, femu_slice_from_cstr(rt->late_event_ids[i]))) continue;
+    if (!femu_slice_eq(id, femu_slice_from_cstr(rt->late_events[i].invocation_id))) continue;
     uint32_t last = --rt->late_event_count;
-    if (i != last) memcpy(rt->late_event_ids[i], rt->late_event_ids[last], FEMU_FN_REC_ID_CAP);
+    if (i != last) rt->late_events[i] = rt->late_events[last];
     return 0ULL;
   }
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
@@ -3612,12 +3617,25 @@ typedef struct {
   bool ordinary_running;
 } rt_dispatch_capacity_t;
 
+static bool rt_ordinary_has_owner_capacity(const femu_fn_runtime_t *rt, const char *name) {
+  if (rt->late_event_count == 0U) return true;
+  const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, name);
+  if (def == NULL || def->worker_capacity == 0U) return true;
+  uint32_t index = (uint32_t)(def - rt->registry.defs);
+  uint32_t occupied = 0U;
+  for (uint32_t i = 0U; i < rt->late_event_count; i++) {
+    occupied += rt->late_events[i].function_index == index;
+  }
+  return occupied < def->worker_capacity;
+}
+
 static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *context) {
   const rt_dispatch_capacity_t *capacity = context;
   const femu_fn_runtime_t *rt = capacity->rt;
   if (capacity->running_total >= rt->srv->functions_max_running) return false;
   if (!rec->task_dispatch) {
-    return !capacity->ordinary_running && rt->late_event_count < FEMU_FN_MAX_ACTIVE_RECORDS;
+    return !capacity->ordinary_running && rt->late_event_count < FEMU_FN_MAX_ACTIVE_RECORDS &&
+           rt_ordinary_has_owner_capacity(rt, rec->function_name);
   }
   if (rec->task_queue_index >= rt->task_definition_count ||
       !femu_fn_task_rate_ready(&rt->task_rates[rec->task_queue_index], rt_strict(rt))) return false;
@@ -3667,7 +3685,10 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
         i++;
         continue;
       }
-      rt_attempt_id(rec, rt->late_event_ids[rt->late_event_count++]);
+      rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, rec->function_name);
+      late->function_index = def ? (uint32_t)(def - rt->registry.defs) : UINT32_MAX;
+      rt_attempt_id(rec, late->invocation_id);
     }
     const char *failure = task ? "task dispatch deadline exceeded" : "background function execution timed out";
     bool settled = femu_fn_outbox_complete_at(&rt->outbox, rec->seq_id, false, failure,

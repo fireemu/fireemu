@@ -2435,6 +2435,11 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
     const femu_json_val_t *gen_v = fn_jget(item, "generation");
     def->generation = (gen_v && gen_v->kind == FEMU_JSON_INT64 && gen_v->u.int64_val == 2) ? 2U : 1U;
 
+    const femu_json_val_t *limit = fn_jget(item, "workerCapacity");
+    if (limit && limit->kind == FEMU_JSON_INT64 && limit->u.int64_val > 0) {
+      def->worker_capacity = (uint64_t)limit->u.int64_val;
+    }
+
     const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
     if (to_v && to_v->kind == FEMU_JSON_INT64 && to_v->u.int64_val > 0 && to_v->u.int64_val <= 3600) {
       def->timeout_ms = (uint32_t)(to_v->u.int64_val * 1000);
