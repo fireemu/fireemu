@@ -23724,6 +23724,88 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   femu_arena_destroy(&arena);
 }
 
+static void storage_media_type_row(const char *profile_name, const char *record, const char *content) {
+  static const char k_bucket[] = "/storage/v1/b/demo-app.appspot.com";
+  static const char k_object[] = "/storage/v1/b/demo-app.appspot.com/o/media.txt";
+  static const char k_upload[] = "/upload/storage/v1/b/demo-app.appspot.com/o?uploadType=media&name=media.txt";
+  static const char k_owner[] = "Authorization: Bearer owner\r\n";
+  static const char k_json[] = "Authorization: Bearer owner\r\nContent-Type: application/json\r\n";
+  static const char k_normal[] = "Authorization: Bearer owner\r\nContent-Type: text/x-fixture\r\n";
+  bool legacy = strcmp(record, "Legacy") == 0;
+  bool archived = strcmp(record, "Archived") == 0;
+  bool empty = strcmp(content, "Empty") == 0;
+  bool normal = strcmp(content, "Normal") == 0;
+  femu_profile_t profile;
+  femu_profile_init(&profile);
+  if (strcmp(profile_name, "Strict") == 0) femu_profile_set(&profile, FEMU_PROFILE_STRICT);
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-app";
+  cfg.storage_port_enabled = true;
+  cfg.profile = &profile;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t port = srv.bound_storage_port;
+  uint8_t resp[8192];
+  if (legacy) {
+    char stored[384];
+    int n = snprintf(stored, sizeof(stored),
+                     "{\"name\":\"media.txt\",\"bucket\":\"demo-app.appspot.com\",\"generation\":\"1\","
+                     "\"size\":\"3\",\"dataB64\":\"b2xk\"%s}",
+                     normal ? ",\"contentType\":\"text/x-fixture\"" : empty ? ",\"contentType\":\"\"" : "");
+    CHECK(n > 0 && (size_t)n < sizeof(stored));
+    CHECK(femu_btree_upsert(&srv.services.storage_store, femu_slice_from_cstr("obj/demo-app.appspot.com/media.txt"),
+                            femu_slice_from_cstr(stored), NULL) == FEMU_STORE_OK);
+  } else {
+    if (archived) {
+      CHECK(strstr(ao_send(&srv, port, "PATCH", k_bucket, k_json, "{\"versioning\":{\"enabled\":true}}", resp,
+                           sizeof(resp)), "200 OK") != NULL);
+    }
+    CHECK(strstr(ao_send(&srv, port, "POST", k_upload, normal ? k_normal : k_owner, "old", resp, sizeof(resp)),
+                 "200 OK") != NULL);
+    if (empty) {
+      CHECK(strstr(ao_send(&srv, port, "PATCH", k_object, k_json, "{\"contentType\":\"\"}", resp, sizeof(resp)),
+                   "200 OK") != NULL);
+    }
+  }
+
+  char target[192];
+  snprintf(target, sizeof(target), "%s?alt=media", k_object);
+  if (archived) {
+    char generation[32];
+    const char *head = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
+    CHECK(og_header(head, "x-goog-generation", generation, sizeof(generation)));
+    CHECK(strstr(ao_send(&srv, port, "POST", k_upload, k_normal, "new", resp, sizeof(resp)), "200 OK") != NULL);
+    snprintf(target, sizeof(target), "%s?alt=media&generation=%s", k_object, generation);
+  }
+  const char *reply = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
+  CHECK(strncmp(reply, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+  const char *body = strstr(reply, "\r\n\r\n");
+  CHECK(body != NULL && strcmp(body + 4, "old") == 0);
+  char value[64];
+  CHECK(og_header(reply, "Content-Type", value, sizeof(value)));
+  CHECK(strcmp(value, normal ? "text/x-fixture" : empty && !legacy ? "" : "application/octet-stream") == 0);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_media_content_type(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-media-content-type.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tRecord\tContent\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], record[16], content[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, record, content) == 3);
+    storage_media_type_row(profile, record, content);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 7U);
+  CHECK(fclose(table) == 0);
+}
+
 static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   char ready_path[256];
   snprintf(ready_path, sizeof(ready_path), "build/st_ready_%ld.json", (long)getpid());
@@ -26385,6 +26467,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_m8_storage_port_id_tokens) \
   X(test_m8_token_audience_per_project) \
   X(test_storage_port_json_api_dialect) \
+  X(test_storage_gcs_media_content_type) \
   X(test_storage_port_live_listener) \
   X(test_appcheck_rsa_primitives) \
   X(test_appcheck_configuration) \

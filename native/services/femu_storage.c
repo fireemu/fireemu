@@ -5308,13 +5308,13 @@ static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *
   return se_reply(c, 416U, "application/xml; charset=UTF-8", out);
 }
 
-static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style);
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool gcs_alt_media);
 
 static bool se_send_media(se_ctx_t *c, const se_obj_meta_t *m) {
-  return se_send_media_as(c, m, SE_MEDIA_EMULATOR);
+  return se_send_media_as(c, m, SE_MEDIA_EMULATOR, false);
 }
 
-static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool gcs_alt_media) {
   femu_slice_t bytes;
   if (!se_object_bytes(c, m, &bytes)) return se_oom(c);
   femu_slice_t range_hdr = femu_slice_from_cstr("");
@@ -5375,6 +5375,11 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
     if (style == SE_MEDIA_GCS) se_drop_header(c, "x-goog-hash");
     se_hdr_out(c, "content-range", se_fmt(c, "bytes %" PRIu64 "-%" PRIu64 "/%zu", start, end, bytes.len));
     return se_reply(c, 206U, ct, femu_slice_from_bytes(bytes.ptr + start, (size_t)(end - start + 1ULL)));
+  }
+  if (gcs_alt_media && m->gcs_empty_content_type) {
+    /* The wire formatter omits an empty primary Content-Type. Extra headers can carry the empty value. */
+    se_hdr_out(c, "Content-Type", femu_slice_from_cstr(""));
+    return se_reply(c, 200U, NULL, bytes);
   }
   return se_reply(c, 200U, ct, bytes);
 }
@@ -5935,7 +5940,7 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!found) return se_fb_object_not_found(c);
   femu_slice_t alt;
   if (se_q(c, "alt", &alt) && se_is(alt, "media")) {
-    return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR);
+    return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR, false);
   }
   if (m.download_tokens.len == 0U) {
     /* The Firebase SDK builds download URLs from this field, so the first read mints a token. */
@@ -7004,7 +7009,7 @@ static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool g
          false;
 }
 
-static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
+static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media, bool gcs_alt_media) {
   femu_slice_t method = c->req->method;
   se_obj_meta_t m;
   bool found = false, has_gen = false;
@@ -7023,7 +7028,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
-    return media ? se_send_media_as(c, &m, SE_MEDIA_GCS) : se_reply_gcs_object(c, &m);
+    return media ? se_send_media_as(c, &m, SE_MEDIA_GCS, gcs_alt_media) : se_reply_gcs_object(c, &m);
   }
   if (!se_preconditions(c, "if", &pre)) return true;
   if (!se_generation_param(c, &has_gen, &gen)) return true;
@@ -7068,14 +7073,12 @@ static bool se_upload_guard(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name,
 }
 
 static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media_route) {
-  if (c->strict) {
-    femu_slice_t alt = femu_slice_from_cstr("");
-    (void)se_q(c, "alt", &alt);
-    return se_gcs_object_strict(c, bucket, name, media_route || se_is(alt, "media"));
-  }
-  femu_slice_t method = c->req->method, alt = femu_slice_from_cstr(""), want_gen;
+  femu_slice_t alt = femu_slice_from_cstr("");
   (void)se_q(c, "alt", &alt);
-  bool media = media_route || se_is(alt, "media");
+  bool gcs_alt_media = !media_route && se_is(alt, "media");
+  bool media = media_route || gcs_alt_media;
+  if (c->strict) return se_gcs_object_strict(c, bucket, name, media, gcs_alt_media);
+  femu_slice_t method = c->req->method, want_gen;
   se_obj_meta_t m;
   bool found = false;
   if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
@@ -7086,7 +7089,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   }
   if (se_is(method, "GET")) {
     if (!found) return se_gcs_no_such_object(c, bucket, name, media);
-    return media ? se_send_media(c, &m) : se_reply_gcs_object(c, &m);
+    return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR, gcs_alt_media) : se_reply_gcs_object(c, &m);
   }
   if (se_is(method, "DELETE")) {
     if (!found) return se_gcs_no_such_object(c, bucket, name, false);
