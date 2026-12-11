@@ -23,7 +23,8 @@ typedef enum {
   FEMU_JSON_DOUBLE,
   FEMU_JSON_STRING,
   FEMU_JSON_ARRAY,
-  FEMU_JSON_OBJECT
+  FEMU_JSON_OBJECT,
+  FEMU_JSON_UINT64
 } femu_json_kind_t;
 
 typedef enum {
@@ -54,6 +55,7 @@ struct femu_json_val {
   union {
     bool bool_val;
     int64_t int64_val;
+    uint64_t uint64_val;
     double double_val;
     femu_slice_t str_val; /* Zero-copy slice into input when unescaped; arena slice when escaped */
     struct {
@@ -96,6 +98,20 @@ static inline uint32_t femu_json_utf8_scalar_len(uint32_t cp)
   return 4U;
 }
 
+/* Append one decimal digit without crossing the selected integer range. */
+static inline bool femu_json_decimal_append(uint64_t accumulated, uint64_t limit, uint8_t digit, _out uint64_t *next)
+  _requires(digit <= 9U && digit <= limit)
+  _ensures(return == ((_specint)accumulated * 10 + (_specint)digit <= (_specint)limit))
+  _ensures((_specint)*next == (return ? (_specint)accumulated * 10 + (_specint)digit : (_specint)accumulated))
+{
+  if (accumulated > (limit - (uint64_t)digit) / 10ULL) {
+    *next = accumulated;
+    return false;
+  }
+  *next = accumulated * 10ULL + (uint64_t)digit;
+  return true;
+}
+
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
   _ensures(return >= start && return <= len)
@@ -118,6 +134,10 @@ static inline femu_json_err_t femu_json_parse(femu_slice_t input,
   return femu_json_parse_ex(input, arena, opts, out_root, NULL);
 }
 
+/* The default grammar and depth limit, with bare positive integers above INT64_MAX and through UINT64_MAX
+ * represented as FEMU_JSON_UINT64. This is used for GCS metadata serialization. */
+femu_json_err_t femu_json_parse_preserve_u64(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
+
 /* O(log K) binary-search lookup on a parsed `FEMU_JSON_OBJECT` */
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key);
 
@@ -125,7 +145,7 @@ const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_sli
  * compare by value (`0.0 == -0.0`, NaN is unequal to itself), strings compare after unescaping, objects compare as
  * maps (members are kept sorted, the last duplicate winning), arrays compare in order.
  * Two spellings this parser keeps differently from serde_json are not told apart: `-0` (an integer 0 here, a float
- * `-0.0` there) and integers in [2^63, 2^64) (floats here, `u64` there). Recursion is bounded by the parse depth. */
+ * `-0.0` there) and integers in [2^63, 2^64) parsed without the unsigned opt-in. Recursion is bounded by the parse depth. */
 bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b);
 
 /* Serialize a `femu_json_val_t` into compact canonical RFC 8259 UTF-8 JSON inside `arena` */

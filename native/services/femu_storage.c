@@ -5144,16 +5144,23 @@ static const char *se_apply_patch(se_ctx_t *c,
 }
 
 /* Parses an optional metadata document; an empty body is `{}`. */
-static bool se_parse_body_json(se_ctx_t *c, femu_slice_t body, const femu_json_val_t **out) {
+static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve_u64, const femu_json_val_t **out) {
   static const femu_json_val_t k_empty = {.kind = FEMU_JSON_OBJECT};
   *out = &k_empty;
   if (trim_ascii_ws(body).len == 0U) return true;
   if (body.len > (size_t)FEMU_MAX_STORAGE_META_JSON_BYTES) return false;
   femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(c->arena, body);
-  if (root == NULL || copy.ptr == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK) return false;
+  if (root == NULL || copy.ptr == NULL) return false;
+  femu_json_err_t error = preserve_u64 ? femu_json_parse_preserve_u64(copy, c->arena, root)
+                                      : femu_json_parse(copy, c->arena, root);
+  if (error != FEMU_JSON_OK) return false;
   *out = root;
   return true;
+}
+
+static bool se_parse_body_json(se_ctx_t *c, femu_slice_t body, const femu_json_val_t **out) {
+  return se_parse_metadata_json(c, body, false, out);
 }
 
 static void se_new_meta(se_obj_meta_t *m, femu_slice_t bucket, femu_slice_t name) {
@@ -6432,7 +6439,7 @@ static bool se_gcs_object_document(se_ctx_t *c, bool patch, const femu_json_val_
     (void)se_prod_gcs_err(c, 400U, femu_slice_from_cstr(message), "invalid", NULL, NULL);
     return false;
   }
-  if (!patch_body_too_large && se_parse_body_json(c, body, doc)) return true;
+  if (!patch_body_too_large && se_parse_metadata_json(c, body, patch, doc)) return true;
   (void)se_gcs_body_parse_error(c);
   return false;
 }

@@ -128,9 +128,9 @@ verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \
 verify_kernel "femu_cow_btree" "native/store/femu_cow_btree.c" \
   femu_btree_key_prefix_be64 femu_btree_is_valid_snap_name femu_btree_prefix_lower_bound
 
-# 5. femu_json.{h,c} (3 kernels)
+# 5. femu_json.{h,c} (4 kernels)
 verify_kernel "femu_json" "native/json/femu_json.c" \
-  femu_json_is_ws femu_json_utf8_scalar_len femu_json_skip_ws
+  femu_json_is_ws femu_json_utf8_scalar_len femu_json_skip_ws femu_json_decimal_append
 
 # 6. femu_crypto.{h,c} (5 kernels)
 verify_kernel "femu_crypto" "native/crypto/femu_crypto.c" \

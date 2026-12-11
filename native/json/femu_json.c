@@ -223,6 +223,7 @@ typedef struct {
   size_t pos;
   uint32_t max_depth;
   bool allow_nonfinite_float;
+  bool preserve_u64;
   femu_arena_t *arena;
 } json_parser_t;
 
@@ -440,17 +441,22 @@ static femu_json_err_t parse_number_value(json_parser_t *p, femu_json_val_t *out
 
   if (is_int) {
     uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    if (!neg && p->preserve_u64) limit = UINT64_MAX;
     uint64_t acc = 0ULL;
     bool fits = true;
     for (size_t i = digits_start; i < p->pos; i++) {
-      uint64_t d = (uint64_t)(p->src[i] - '0');
-      if (acc > (limit - d) / 10ULL) {
+      uint8_t digit = (uint8_t)(p->src[i] - '0');
+      if (!femu_json_decimal_append(acc, limit, digit, &acc)) {
         fits = false;
         break;
       }
-      acc = acc * 10ULL + d;
     }
     if (fits) {
+      if (!neg && acc > (uint64_t)INT64_MAX) {
+        out_val->kind = FEMU_JSON_UINT64;
+        out_val->u.uint64_val = acc;
+        return FEMU_JSON_OK;
+      }
       out_val->kind = FEMU_JSON_INT64;
       if (!neg) {
         out_val->u.int64_val = (int64_t)acc;
@@ -758,11 +764,12 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
   }
 }
 
-femu_json_err_t femu_json_parse_ex(femu_slice_t input,
-                                   femu_arena_t *arena,
-                                   femu_json_parse_opts_t opts,
-                                   femu_json_val_t *out_root,
-                                   size_t *out_err_offset) {
+static femu_json_err_t parse_document(femu_slice_t input,
+                                      femu_arena_t *arena,
+                                      femu_json_parse_opts_t opts,
+                                      bool preserve_u64,
+                                      femu_json_val_t *out_root,
+                                      size_t *out_err_offset) {
   if (out_err_offset != NULL) {
     *out_err_offset = 0U;
   }
@@ -782,6 +789,7 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
   p.pos = femu_json_skip_ws(input.ptr, input.len, 0U);
   p.max_depth = eff_max_depth;
   p.allow_nonfinite_float = opts.allow_nonfinite_float;
+  p.preserve_u64 = preserve_u64;
   p.arena = arena;
 
   if (p.pos >= p.len) {
@@ -801,6 +809,19 @@ femu_json_err_t femu_json_parse_ex(femu_slice_t input,
     return FEMU_JSON_ERR_TRAILING_BYTES;
   }
   return FEMU_JSON_OK;
+}
+
+femu_json_err_t femu_json_parse_ex(femu_slice_t input,
+                                   femu_arena_t *arena,
+                                   femu_json_parse_opts_t opts,
+                                   femu_json_val_t *out_root,
+                                   size_t *out_err_offset) {
+  return parse_document(input, arena, opts, false, out_root, out_err_offset);
+}
+
+femu_json_err_t femu_json_parse_preserve_u64(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root) {
+  const femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH, false};
+  return parse_document(input, arena, opts, true, out_root, NULL);
 }
 
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key) {
@@ -834,6 +855,8 @@ bool femu_json_value_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
       return a->u.bool_val == b->u.bool_val;
     case FEMU_JSON_INT64:
       return a->u.int64_val == b->u.int64_val;
+    case FEMU_JSON_UINT64:
+      return a->u.uint64_val == b->u.uint64_val;
     case FEMU_JSON_DOUBLE:
       return a->u.double_val == b->u.double_val;
     case FEMU_JSON_STRING:
@@ -952,6 +975,13 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
     case FEMU_JSON_INT64: {
       char tmp[32];
       int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v->u.int64_val);
+      return (n > 0 && (size_t)n < sizeof(tmp) && jw_put_bytes(w, tmp, (size_t)n))
+                 ? FEMU_JSON_OK
+                 : FEMU_JSON_ERR_OOM;
+    }
+    case FEMU_JSON_UINT64: {
+      char tmp[32];
+      int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v->u.uint64_val);
       return (n > 0 && (size_t)n < sizeof(tmp) && jw_put_bytes(w, tmp, (size_t)n))
                  ? FEMU_JSON_OK
                  : FEMU_JSON_ERR_OOM;

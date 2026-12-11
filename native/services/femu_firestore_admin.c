@@ -1083,6 +1083,8 @@ static bool fsa_json_truthy(const femu_json_val_t *v) {
       return v->u.bool_val;
     case FEMU_JSON_INT64:
       return v->u.int64_val != 0;
+    case FEMU_JSON_UINT64:
+      return v->u.uint64_val != 0U;
     case FEMU_JSON_DOUBLE:
       return v->u.double_val != 0.0;
     case FEMU_JSON_STRING:

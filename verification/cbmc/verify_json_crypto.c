@@ -21,6 +21,18 @@
 
 uint8_t nondet_u8(void);
 uint32_t nondet_u32(void);
+uint64_t nondet_u64(void);
+
+void proof_json_decimal_append(void) {
+  uint64_t accumulated = nondet_u64(), limit = nondet_u64();
+  uint8_t digit = nondet_u8();
+  __CPROVER_assume(digit <= 9U && digit <= limit);
+  __uint128_t expected = (__uint128_t)accumulated * 10U + digit;
+  uint64_t next;
+  bool fits = femu_json_decimal_append(accumulated, limit, digit, &next);
+  assert(fits == (expected <= limit));
+  assert((__uint128_t)next == (fits ? expected : accumulated));
+}
 
 /* Harness 1: Pulse `ct_memeq` exact equivalence + untrusted `Base64url` decoder roundtrips (`0..3` B) */
 void proof_crypto_ct_and_b64url(void) {
