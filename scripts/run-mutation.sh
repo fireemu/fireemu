@@ -12,6 +12,14 @@
 #         別のtmtcを使うときはTMTC_EXE=/path/to/tmtc。
 set -eu
 cd "$(dirname "$0")/.."
+# --help・-hは実行を始めずに、このスクリプトの説明とtmtc analyzeの引数の説明だけを出す。
+case "${1:-}" in
+  -h|--help)
+    sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+    echo
+    "${TMTC_EXE:-tmtc}" analyze --help 2>/dev/null || true
+    exit 0 ;;
+esac
 # 同時に走るミューテーション実行をマシン全体で絞る（既定2本、FEMU_MUT_SLOTSで変更、0で無効）。
 # 複数のworktreeから同時に走らせるとCPUが過負荷になり、基準テストがタイムアウトして1件も判定できなくなる
 # （2026-12-09、3本同時でload average 76、18コア）。枠はPIDを書いたディレクトリで、持ち主が死んでいれば回収する。
