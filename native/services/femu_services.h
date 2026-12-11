@@ -706,8 +706,9 @@ bool femu_auth_extract_bearer(const femu_services_t *svc,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass);
 
-/* `femu_auth_extract_bearer` against the project a request names (empty: the emulator's own). */
-bool femu_auth_extract_bearer_for_project(const femu_services_t *svc,
+/* `femu_auth_extract_bearer` against the project a request names (empty: the emulator's own).
+ * Distinguishes failure to allocate or prepare the project's store from a refused credential. */
+femu_svc_err_t femu_auth_extract_bearer_for_project(const femu_services_t *svc,
                                           femu_slice_t auth_header,
                                           femu_slice_t project,
                                           femu_i128_t now,

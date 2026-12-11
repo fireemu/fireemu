@@ -67,6 +67,7 @@ typedef struct {
   size_t total_used;
   size_t baseline_off;
   uint64_t epoch;
+  bool allocation_failed; /* Sticky until destruction; checkpoint rewinds only affect allocations. */
   femu_arena_ckpt_t checkpoints[FEMU_ARENA_MAX_CHECKPOINTS];
 #if FEMU_ARENA_ASAN
   femu_arena_asan_block_t *asan_blocks; /* Live blocks in allocation (= offset) order */

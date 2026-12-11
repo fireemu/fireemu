@@ -61,6 +61,12 @@ Time zones: scheduled functions resolve IANA zones only from the database compil
 - TLC checks `RtdbMultiPathUpdate` for fork isolation and disjoint paths. `RtdbPatchRules` separately checks a two-path REST update for publication of the complete authorized trial and preservation of both the contents and namespace presence on failure. Its negative control uses the old snapshot as the proposed state and violates `AuthorizedPublication`. These models describe the protocol at separate boundaries, with their correspondence to C established by source review and tests.
 - The REST tests exercise the old `root` and `data` with final `newData`, denial of either path, validation against the complete trial, priority normalization, empty updates, and allocation failures. `rtdb-patch-rules.tsv` supplies eight combinatorial inputs. The production replay compares 124 recorded REST rows and ten server-value rows.
 
+## RTDB credential resource failures
+
+The arena records an unsuccessful allocation until the arena is destroyed or reinitialized. Rollback reclaims allocation space and preserves that diagnostic. The bounded CBMC lifecycle harness checks the diagnostic alongside cursor and checkpoint invariants while heap allocations may fail. TLC checks the corresponding lifetime invariant through nested helpers and rewinds, and rejects a reset that clears the diagnostic.
+
+RTDB reads the diagnostic when building the request's identity. Its ID-token callback also distinguishes successful verification, rejection, and resource failure. The shared project-aware helper reports a failure to prepare a named Auth store, which allocates outside the request arena. Other users of the shared Boolean credential helpers keep their existing verdicts. The composite authorization routing is checked with a REST PICT table and bounded resource fixtures for local decoding and signed/unsigned bearer verification.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:

@@ -213,10 +213,16 @@ typedef enum {
   FEMU_RTDB_RULES_DENY_ALL,      /* everything but the owner credential is denied (`locked`) */
 } femu_rtdb_rules_mode_t;
 
-/* The verifier of `auth=` ID tokens (`IdTokenVerifier`): whether `token` is a user of the project of `ns` at
- * `now_ms`, with the claims of the token as JSON text in `*claims` (allocated in `arena`). */
-typedef bool (*femu_rtdb_id_token_fn)(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms,
-                                      femu_arena_t *arena, femu_slice_t *claims);
+/* The result of obtaining the JSON claims from an `auth=` ID token. */
+typedef enum {
+  FEMU_RTDB_TOKEN_VALID,
+  FEMU_RTDB_TOKEN_INVALID,
+  FEMU_RTDB_TOKEN_RESOURCE_FAILURE
+} femu_rtdb_token_result_t;
+
+/* Valid when `token` names a user of the project of `ns` at `now_ms`. On success, `*claims` is JSON text in `arena`. */
+typedef femu_rtdb_token_result_t (*femu_rtdb_id_token_fn)(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms,
+                                                        femu_arena_t *arena, femu_slice_t *claims);
 
 /* `RestOptions`. */
 typedef struct {
@@ -358,8 +364,8 @@ uint32_t femu_rtdb_scala_improve(uint32_t hash);
 /* `auth=` read as an unverified JWT, or the claims a verifier answered: whether they name a user
  * (`auth_from_claims`): a string `sub`, and an `iat` that is a number as the profile reads one. */
 bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_arena_t *arena);
-/* The claims text of a token shaped as a JWT (three base64url parts, the second UTF-8); false otherwise. */
-bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims);
+/* Read the second JWT segment as UTF-8 and distinguish malformed input from an allocation failure. */
+femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims);
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
 /* Test hook: the `n`th allocation of this layer's own (not the arena's) from now on fails; 0 disarms it. */

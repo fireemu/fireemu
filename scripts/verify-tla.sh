@@ -213,5 +213,7 @@ schedule_tlc_violation RtdbPatchRules old_snapshot AuthorizedPublication
 # アリーナのASanモードのブロック表（native/base/femu_arena.c、FEMU_ARENA_ASAN）: 巻き戻しは目標の位置以降に始まるブロックだけをfreeし、残す範囲は隙間なく生きている、二重freeがない。約13万状態。
 schedule_tlc ArenaAsanBlocks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ArenaAsanBlocks keep_at_target LiveIsPrefix
+schedule_tlc ArenaAllocationFailure "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ArenaAllocationFailure reset_clears ReportsFailureForLifetime
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

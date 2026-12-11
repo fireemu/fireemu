@@ -23,6 +23,7 @@ test_rtdb_13_pict_patch
 test_rtdb_13_rest_writes
 test_rtdb_13_rest_namespaces
 test_rtdb_13_rest_verified_auth
+test_rtdb_13_rest_token_resources
 test_rtdb_13_rest_oom
 test_rtdb_13_pict_decisions
 test_rtdb_13_store_unit

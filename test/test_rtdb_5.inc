@@ -903,7 +903,7 @@ static void rt5_retarget(const char *token, const char *project, char *out, size
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 64U * 1024U));
   femu_slice_t claims, head, body;
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(token), &arena, &claims));
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(token), &arena, &claims) == FEMU_RTDB_TOKEN_VALID);
   static char in[4096], text[4096];
   CHECK(claims.len < sizeof(in));
   memcpy(in, claims.ptr, claims.len);
@@ -958,6 +958,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
   for (int signing = 0; signing <= 1; signing++) {
     rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, signing != 0);
     rt5_sign_up(&srv, token, sizeof(token));
+    char header[sizeof(token) + sizeof("Bearer ")];
+    int header_len = snprintf(header, sizeof(header), "Bearer %s", token);
+    CHECK(header_len > 0 && (size_t)header_len < sizeof(header));
+    femu_arena_t small;
+    CHECK(femu_arena_init_bounded(&small, 16U, 16U));
+    femu_cel_auth_t auth;
+    bool admin = false;
+    CHECK(femu_auth_extract_bearer_for_project(&srv.services, femu_slice_from_cstr(header), srv.services.project_id,
+                                               femu_i128_from_sec_nanos(1700003000LL, 0U), &small, &auth, &admin) ==
+          FEMU_SVC_ERR_OOM);
+    femu_arena_destroy(&small);
     snprintf(target, sizeof(target), "/a.json?ns=demo-test&auth=%s", token);
     CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 200U);
     snprintf(target, sizeof(target), "/a.json?ns=other-default-rtdb&auth=%s", token); /* another project's instance */
@@ -1490,19 +1501,30 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_kernels(void) {
 
   /* The claims of an `auth` token. */
   femu_slice_t claims;
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("aaaa.eyJzdWIiOiJ1In0.sig"), &arena, &claims) &&
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("aaaa.eyJzdWIiOiJ1In0.sig"), &arena, &claims) == FEMU_RTDB_TOKEN_VALID &&
         femu_slice_eq(claims, femu_slice_from_cstr("{\"sub\":\"u\"}")));
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".eyJzdWIiOiJ1In0=."), &arena, &claims) && claims.len == 11U);
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".."), &arena, &claims) && claims.len == 0U);
-  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.eyJzdWIiOiJ1In0"), &arena, &claims));
-  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.b.c.d"), &arena, &claims));
-  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("opaque"), &arena, &claims));
-  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.ey!J.c"), &arena, &claims));
-  CHECK(!femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a._w.c"), &arena, &claims)); /* 0xFF: not UTF-8 */
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8-Pz8_.c"), &arena, &claims) &&
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".eyJzdWIiOiJ1In0=."), &arena, &claims) == FEMU_RTDB_TOKEN_VALID && claims.len == 11U);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr(".."), &arena, &claims) == FEMU_RTDB_TOKEN_VALID && claims.len == 0U);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.eyJzdWIiOiJ1In0"), &arena, &claims) == FEMU_RTDB_TOKEN_INVALID);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.b.c.d"), &arena, &claims) == FEMU_RTDB_TOKEN_INVALID);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("opaque"), &arena, &claims) == FEMU_RTDB_TOKEN_INVALID);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.ey!J.c"), &arena, &claims) == FEMU_RTDB_TOKEN_INVALID);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a._w.c"), &arena, &claims) == FEMU_RTDB_TOKEN_INVALID); /* 0xFF: not UTF-8 */
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8-Pz8_.c"), &arena, &claims) == FEMU_RTDB_TOKEN_VALID &&
         femu_slice_eq(claims, femu_slice_from_cstr("?\?>?\??")));
-  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8+Pz8/.c"), &arena, &claims) &&
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.Pz8+Pz8/.c"), &arena, &claims) == FEMU_RTDB_TOKEN_VALID &&
         femu_slice_eq(claims, femu_slice_from_cstr("?\?>?\??")));
+
+  femu_arena_t small;
+  CHECK(femu_arena_init_bounded(&small, 16U, 16U));
+  CHECK(!small.allocation_failed && femu_arena_checkpoint(&small, 1U));
+  CHECK(femu_arena_alloc(&small, 16U) != NULL);
+  CHECK(femu_rtdb_jwt_claims_text(femu_slice_from_cstr("a.eyJzdWIiOiJ1In0.c"), &small, &claims) ==
+        FEMU_RTDB_TOKEN_RESOURCE_FAILURE);
+  CHECK(small.allocation_failed && femu_arena_restore(&small, 1U));
+  CHECK(femu_arena_alloc(&small, 1U) != NULL && small.allocation_failed);
+  femu_arena_destroy(&small);
+  CHECK(!small.allocation_failed);
   static const struct {
     const char *claims;
     bool emulator, strict;

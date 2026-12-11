@@ -35,6 +35,7 @@
   X(test_rtdb_13_rest_writes)                \
   X(test_rtdb_13_rest_namespaces)            \
   X(test_rtdb_13_rest_verified_auth)         \
+  X(test_rtdb_13_rest_token_resources)     \
   X(test_rtdb_13_rest_oom)                    \
   X(test_rtdb_13_pict_decisions)                \
   X(test_rtdb_13_store_unit)                    \
@@ -1537,17 +1538,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_namespaces(void) {
 }
 
 /* A token's claims become `auth` only after the verifier accepts it; strict refuses one it does not. */
-static bool rt13_verifier(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
+static femu_rtdb_token_result_t rt13_verifier(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms, femu_arena_t *arena,
                           femu_slice_t *claims) {
   (void)ctx;
   (void)now_ms;
   (void)arena;
   static const char k_claims[] = "{\"sub\":\"u1\",\"iat\":1700000000,\"firebase\":{\"sign_in_provider\":\"custom\"}}";
   if (!femu_slice_eq(token, femu_slice_from_cstr("good")) || !femu_slice_eq(ns, femu_slice_from_cstr("fake-server"))) {
-    return false;
+    return FEMU_RTDB_TOKEN_INVALID;
   }
   *claims = femu_slice_from_cstr(k_claims);
-  return true;
+  return FEMU_RTDB_TOKEN_VALID;
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_13_rest_verified_auth(void) {
@@ -1570,6 +1571,52 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_verified_auth(void) {
     CHECK(rt5_do(db, "GET", "/p.json?ns=other&auth=good", NULL, NULL) == 401U);
     rt5_end(db);
   }
+}
+
+/* A stub verifier can report a resource failure directly or through a nested allocation. */
+static femu_rtdb_token_result_t rt13_token_result(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now_ms,
+                                                 femu_arena_t *arena, femu_slice_t *claims) {
+  const char *outcome = ctx;
+  if (strcmp(outcome, "valid") == 0) return rt13_verifier(NULL, token, ns, now_ms, arena, claims);
+  if (strcmp(outcome, "resource") == 0) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  if (strcmp(outcome, "nested") == 0) CHECK(femu_arena_alloc(arena, SIZE_MAX) == NULL);
+  return FEMU_RTDB_TOKEN_INVALID;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_13_rest_token_resources(void) {
+  FILE *fp = fopen("verification/pict/rtdb-credential-result.tsv", "r");
+  CHECK(fp != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), fp) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    char *cols[3];
+    CHECK(rt5_split(line, cols, 3U) == 3U);
+    bool strict = strcmp(cols[0], "strict") == 0;
+    bool valid = strcmp(cols[1], "valid") == 0;
+    bool invalid = strcmp(cols[1], "invalid") == 0;
+    bool write = strcmp(cols[2], "put") == 0;
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    femu_rtdb_options_init(&options.core, strict);
+    options.credentials_strict = strict;
+    options.id_tokens = rt13_token_result;
+    options.id_tokens_ctx = cols[1];
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+    CHECK(db != NULL);
+    const char *path = valid ? "/probe.json?auth=good" : "/probe.json?auth=fixture.rejected";
+    unsigned status = rt5_do(db, write ? "PUT" : "GET", path, NULL, write ? "1" : NULL);
+    unsigned expected = valid || (invalid && !strict) ? 200U : invalid ? 401U : 500U;
+    CHECK(status == expected);
+    if (expected == 500U) {
+      CHECK(rt5_body_is("{\n  \"error\" : \"Internal server error: out of memory\"\n}\n"));
+      CHECK(femu_rtdb_db_namespace_count(db) == 0U);
+    }
+    rt5_end(db);
+    rows++;
+  }
+  CHECK(fclose(fp) == 0 && rows >= 5U);
 }
 
 /* An evaluation that runs out of memory denies (the safe side); a request is never allowed that rules deny. */

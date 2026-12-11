@@ -152,6 +152,7 @@ bool femu_arena_init_bounded(femu_arena_t *arena, size_t initial_chunk_cap, size
   arena->total_used = 0U;
   arena->baseline_off = 0U;
   arena->epoch = 0ULL;
+  arena->allocation_failed = false;
 #if FEMU_ARENA_ASAN
   arena->asan_blocks = NULL;
   arena->asan_count = 0U;
@@ -189,19 +190,18 @@ void femu_arena_destroy(femu_arena_t *arena) {
 }
 
 void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
-  if (arena == NULL || arena->curr == NULL || !is_valid_align(align)) {
-    return NULL;
-  }
+  if (arena == NULL) return NULL;
+  if (arena->curr == NULL || !is_valid_align(align)) goto failed;
   uint64_t hard_max = arena_effective_max_bytes();
   uint64_t eff_max = (uint64_t)arena->max_total_bytes <= hard_max
                          ? (uint64_t)arena->max_total_bytes
                          : hard_max;
   if (eff_max == 0ULL || (uint64_t)size > eff_max) {
-    return NULL;
+    goto failed;
   }
   size_t req_size = size == 0U ? 1U : size;
   if ((uint64_t)req_size > eff_max) {
-    return NULL;
+    goto failed;
   }
 
   femu_arena_chunk_t *curr = arena->curr;
@@ -222,7 +222,7 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
 #if FEMU_ARENA_ASAN
             uint8_t *ptr = (uint8_t *)arena_asan_block(arena, cur_base + aligned_used, size, align);
             if (ptr == NULL) {
-              return NULL;
+              goto failed;
             }
 #else
             uint8_t *ptr = curr->data + aligned_used;
@@ -234,14 +234,14 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
             return ptr;
           }
           if (pad == 0U) {
-            return NULL;
+            goto failed;
           }
         }
       }
     }
 
     if ((uint64_t)cur_used > eff_max - (uint64_t)cur_base) {
-      return NULL;
+      goto failed;
     }
     size_t next_base = cur_base + cur_used;
     if (curr->next != NULL) {
@@ -254,7 +254,7 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
     /* A fresh chunk starts at `used = 0` on a 16-byte aligned base, so zero padding is needed. */
     uint64_t min_needed = (uint64_t)req_size;
     if ((uint64_t)next_base > eff_max - min_needed) {
-      return NULL;
+      goto failed;
     }
     uint64_t rem_cap = eff_max - (uint64_t)next_base;
     uint64_t prev_cap = (uint64_t)curr->cap <= FEMU_ARENA_MAX_TOTAL_BYTES
@@ -266,17 +266,22 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align) {
     }
     femu_arena_chunk_t *fresh = alloc_chunk((size_t)grown_cap, next_base);
     if (fresh == NULL) {
-      return NULL;
+      goto failed;
     }
     curr->next = fresh;
     curr = fresh;
     cur_base = next_base;
     cur_used = 0U;
   }
+
+failed:
+  arena->allocation_failed = true;
+  return NULL;
 }
 
 void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size) {
   if (count != 0U && elem_size > SIZE_MAX / count) {
+    if (arena != NULL) arena->allocation_failed = true;
     return NULL;
   }
   size_t total = count * elem_size;

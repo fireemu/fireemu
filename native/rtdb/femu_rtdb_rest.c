@@ -627,7 +627,7 @@ static bool slice_contains(femu_slice_t s, const char *needle, bool fold_case) {
   return false;
 }
 
-bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims) {
+femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims) {
   size_t dots = 0U, first = 0U, second = 0U;
   for (size_t i = 0U; i < token.len; i++) {
     if (token.ptr[i] != (uint8_t)'.') continue;
@@ -635,11 +635,11 @@ bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_sli
     if (dots == 1U) first = i;
     if (dots == 2U) second = i;
   }
-  if (dots != 2U) return false;
+  if (dots != 2U) return FEMU_RTDB_TOKEN_INVALID;
   const uint8_t *part = token.ptr + first + 1U;
   size_t part_len = second - first - 1U;
   uint8_t *out = (uint8_t *)femu_arena_alloc(arena, part_len + 1U);
-  if (out == NULL) return false;
+  if (out == NULL) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   /* The lenient base64url of the reference: padding skipped, both alphabets read. */
   uint32_t bits = 0U;
   unsigned held = 0U;
@@ -659,7 +659,7 @@ bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_sli
     } else if (b == (uint8_t)'_' || b == (uint8_t)'/') {
       value = 63U;
     } else {
-      return false;
+      return FEMU_RTDB_TOKEN_INVALID;
     }
     bits = (bits << 6) | value;
     held += 6U;
@@ -668,9 +668,9 @@ bool femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_sli
       out[n++] = (uint8_t)((bits >> held) & 0xFFU);
     }
   }
-  if (!femu_utf8_validate(out, n)) return false;
+  if (!femu_utf8_validate(out, n)) return FEMU_RTDB_TOKEN_INVALID;
   *claims = femu_slice_from_bytes(out, n);
-  return true;
+  return FEMU_RTDB_TOKEN_VALID;
 }
 
 bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_arena_t *arena) {
@@ -683,11 +683,14 @@ bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_aren
 static bool token_names_user(const rest_call_t *call, femu_slice_t token, const femu_rtdb_json_t **auth, bool *oom) {
   const femu_rtdb_rest_options_t *options = &call->db->options;
   femu_slice_t claims;
-  if (options->id_tokens != NULL) {
-    if (!options->id_tokens(options->id_tokens_ctx, token, call->ns, call->now_ms, call->arena, &claims)) return false;
-  } else if (!femu_rtdb_jwt_claims_text(token, call->arena, &claims)) {
+  femu_rtdb_token_result_t result = options->id_tokens != NULL
+      ? options->id_tokens(options->id_tokens_ctx, token, call->ns, call->now_ms, call->arena, &claims)
+      : femu_rtdb_jwt_claims_text(token, call->arena, &claims);
+  if (result == FEMU_RTDB_TOKEN_RESOURCE_FAILURE || call->arena->allocation_failed) {
+    *oom = true;
     return false;
   }
+  if (result != FEMU_RTDB_TOKEN_VALID) return false;
   return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom);
 }
 
@@ -712,7 +715,9 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
     if (!femu_rtdb_param(params, "auth_variable_override", &text)) return true;
     /* Only an already accepted administrator can supply Rules input; malformed or scalar overrides fail closed. */
     femu_rtdb_json_read_t read;
-    if (femu_rtdb_json_read(text.ptr, text.len, NULL, call->arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
+    femu_rtdb_json_read_err_t err = femu_rtdb_json_read(text.ptr, text.len, NULL, call->arena, &read);
+    *oom = err == FEMU_RTDB_JSON_READ_OOM;
+    if (err != FEMU_RTDB_JSON_READ_OK) return false;
     if (read.json->kind == FEMU_RTDB_JSON_NULL) {
       *out = FEMU_RTDB_ACCESS_ADMIN_AS_ANONYMOUS;
       return true;
@@ -783,9 +788,9 @@ static bool request_access(rest_call_t *call, const femu_rtdb_params_t *params, 
   bool oom;
   if (access_from_rest(call, params, &call->access, &oom)) return true;
   call->auth = NULL;
-  /* Rules may grant access to anonymous requests, so exhausted identity construction must refuse the request. */
+  /* Credential resource failures use the same response as other failed request allocations. */
   if (oom) {
-    refuse_read(refusal, streaming);
+    refusal->status = 0U;
     return false;
   }
   /* What production answered in the G10 recording, for a data read that is not an event stream and only under the
