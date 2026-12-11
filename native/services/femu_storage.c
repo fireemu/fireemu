@@ -7778,7 +7778,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
       }
       return se_fb_err(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
-    content_type = femu_slice_from_cstr("");
+    /* Production falls back to the data part when the resource does not name a type. */
+    content_type = c->strict ? media_ct : femu_slice_from_cstr("");
   }
   if (doc != NULL && !has_name) {
     const femu_json_val_t *jname = femu_json_object_get(doc, femu_slice_from_cstr("name"));
@@ -7796,7 +7797,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
-    if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-upload-content-type", &content_type);
+    if (jct != NULL && jct->kind == FEMU_JSON_STRING) content_type = femu_slice_from_cstr("");
+    else if (content_type.len == 0U) (void)se_hdr(c, "x-upload-content-type", &content_type);
   } else {
     (void)se_hdr(c, "content-type", &content_type);
   }
