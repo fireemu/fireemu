@@ -700,7 +700,12 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     c->cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
   }
-  static const char *const k_read[] = {"source", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds"};
+  const femu_json_val_t *maximum = member(f, "maxGlobalConcurrency");
+  if (maximum != NULL && maximum->kind == FEMU_JSON_INT64 && maximum->u.int64_val >= 0) {
+    c->cfg->functions_max_running = maximum->u.int64_val == 0 ? 1U : (uint64_t)maximum->u.int64_val;
+  }
+  static const char *const k_read[] = {"source", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds",
+                                      "maxGlobalConcurrency"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }
