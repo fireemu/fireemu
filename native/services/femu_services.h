@@ -503,7 +503,7 @@ typedef struct {
   femu_auth_artifact_flag_t email_privacy;
   femu_auth_artifact_flag_t disable_signup;
   femu_auth_artifact_flag_t disable_deletion;
-  bool restore_allow_tenants;
+  bool allow_tenants;
 } femu_auth_artifact_project_t;
 
 const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_arena_t *arena,

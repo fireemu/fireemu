@@ -340,6 +340,8 @@ CliAuthDynamicProject models preservation of supported project values, omitted-m
 
 CliAuthEffectiveSettings checks that explicit startup settings take precedence at import, the current ordinary project configuration survives default reset, and a named project keeps the ordinary settings it received at creation. The Rust comparison projects only the public settings and covers the recognized tenant sidecar, cross-profile startup, reset and named project inheritance. The drop-at-reset and drop-at-create variants violate the corresponding invariants.
 
+CliAuthTenantSidecar checks that the published sidecar records the effective enabled tenant setting and that reloading under the same profile preserves it. The historical strict-profile rule violates the export invariant. The public Rust comparison covers fresh and replacement artifacts across emulator, strict, and productionExact profiles.
+
 
 The control API seeds a named session's Auth sign-in configuration before publishing its registry row. Later configuration GET and PATCH requests use the selected registry row's store. The AuthSessionConfig model checks that updates to the default project cannot alter the named project's copied flags. The negative control subscribes the named configuration to later default changes. The public Auth project configuration comparison exercises creation, both settings switches, and independent readback in each profile. Registry staging and JSON parsing remain trusted C code.
 
