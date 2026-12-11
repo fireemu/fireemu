@@ -869,6 +869,14 @@ bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
 
 femu_grpc_write_stream_t *femu_services_write_stream_create(const femu_services_t *svc);
 void femu_services_write_stream_destroy(femu_grpc_write_stream_t *ws);
+typedef enum {
+  FEMU_WRITE_TERMINAL_ORDINARY,
+  FEMU_WRITE_TERMINAL_FIRST_TOKEN,
+  FEMU_WRITE_TERMINAL_EMPTY_OPERATION
+} femu_write_terminal_t;
+
+femu_write_terminal_t femu_services_write_terminal(const femu_grpc_write_stream_t *ws);
+
 bool femu_services_write_stream_step(femu_services_t *svc,
                                      femu_grpc_write_stream_t *ws,
                                      femu_slice_t auth_header,

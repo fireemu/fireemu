@@ -149,6 +149,8 @@ typedef struct {
   char bidi_close_msg[1024];
   femu_grpc_listen_stream_t *listen_state;
   femu_grpc_write_stream_t *write_state;
+  uint64_t write_token_deadline_ms;
+  bool write_responded;
   /* A stream a product's route serves (`femu_grpc_stream_route_t`), with the state its `on_open` made. */
   const struct femu_grpc_stream_route *route;
   void *route_state;
@@ -331,6 +333,7 @@ typedef struct {
    * the wall clock (reference `local.rs` DEFAULT_CONTENTION_WAIT, the emulator profile's 15 s), and under the
    * strict profile on the virtual clock too (STRICT_CONTENTION_WAIT, 20 s). */
   uint32_t tx_contention_wait_ms;
+  uint64_t next_write_token_deadline_ms;
   uint64_t next_tx_wait_owner;
 } femu_server_t;
 

@@ -8295,19 +8295,19 @@ static void tx_mint_token(const femu_services_t *svc,
   memcpy(out_tok + 24U, mac, 8U);
 }
 
-static femu_svc_err_t tx_verify_token_header(const femu_services_t *svc,
+static femu_svc_err_t tx_verify_token_header(femu_services_t *svc,
                                              femu_slice_t proj,
                                              femu_slice_t db,
                                              femu_slice_t tok,
                                              uint64_t *out_tx_id,
                                              uint64_t *out_db_hash64) {
   if (tok.len != FEMU_TX_TOKEN_BYTES || tok.ptr == NULL) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
   }
   uint8_t mac[32];
   femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(tok.ptr, 24U), mac);
   if (!femu_ct_slice_eq(femu_slice_from_bytes(tok.ptr + 24U, 8U), femu_slice_from_bytes(mac, 8U))) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid transaction.");
   }
   uint64_t tx_id = femu_tx_unpack_u64_be(tok.ptr);
   uint64_t tok_dbh = femu_tx_unpack_u64_be(tok.ptr + 8U);
@@ -18040,6 +18040,7 @@ bool femu_services_dispatch_grpc_unary(femu_services_t *svc,
 /* --- Bidirectional gRPC `Write` Stream (`google.firestore.v1.Firestore/Write`) --- */
 
 struct femu_grpc_write_stream {
+  femu_write_terminal_t terminal;
   femu_grpc_appcheck_context_t *appcheck;
   bool handshake_done;
   uint64_t incarnation;
@@ -18070,6 +18071,20 @@ void femu_services_write_stream_destroy(femu_grpc_write_stream_t *ws) {
   free(ws);
 }
 
+femu_write_terminal_t femu_services_write_terminal(const femu_grpc_write_stream_t *ws) {
+  return ws->terminal;
+}
+
+static bool write_has_no_operation(femu_slice_t write) {
+  uint32_t pos = 0U;
+  grpc_pb_field_t field;
+  while (pos < write.len) {
+    if (!grpc_pb_next_field(write, &pos, &field)) return false;
+    if (field.number == 1U || field.number == 2U || field.number == 5U || field.number == 6U) return false;
+  }
+  return true;
+}
+
 bool femu_services_write_stream_step(femu_services_t *svc,
                                      femu_grpc_write_stream_t *ws,
                                      femu_slice_t auth_header,
@@ -18085,6 +18100,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   *out_framed_len = 0U;
   if (out_mutated != NULL) *out_mutated = false;
   if (svc == NULL || ws == NULL) return false;
+  ws->terminal = FEMU_WRITE_TERMINAL_ORDINARY;
   s_fs_map_detail = NULL;
   svc->fs_err_detail = NULL;
 
@@ -18099,6 +18115,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   femu_slice_t stream_id = femu_slice_from_cstr("");
   femu_slice_t stream_tok = femu_slice_from_bytes(NULL, 0U);
   size_t wcnt = 0U;
+  bool empty_operation = false;
 
   uint32_t pos = 0U, lim = (uint32_t)pb_msg.len;
   while (pos < lim) {
@@ -18120,8 +18137,10 @@ bool femu_services_write_stream_step(femu_services_t *svc,
       femu_slice_t sl = femu_slice_from_bytes(pb_msg.ptr + pf, (size_t)(pl - pf));
       if (fno == 1U) db_res = sl;
       else if (fno == 2U) stream_id = sl;
-      else if (fno == 3U) wcnt++;
-      else stream_tok = sl;
+      else if (fno == 3U) {
+        wcnt++;
+        if (ws->handshake_done && write_has_no_operation(sl)) empty_operation = true;
+      } else stream_tok = sl;
       pos = pl;
     } else {
       uint32_t sn = 0U;
@@ -18135,7 +18154,19 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   }
 
   femu_slice_t proj, db;
+  if (empty_operation) {
+    ws->terminal = FEMU_WRITE_TERMINAL_EMPTY_OPERATION;
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = "empty write operation";
+    return true;
+  }
   if (!ws->handshake_done) {
+    if (stream_tok.len > 0U && stream_id.len == 0U && wcnt == 0U) ws->terminal = FEMU_WRITE_TERMINAL_FIRST_TOKEN;
+    if (db_res.len == 0U) {
+      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+      *out_grpc_msg = "the first Write request must name the database";
+      return true;
+    }
     if (stream_id.len > 0U) {
       *out_grpc_status = 9U; /* FAILED_PRECONDITION */
       *out_grpc_msg = "write stream resumption is not supported; start a new stream";
