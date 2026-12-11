@@ -294,5 +294,9 @@ schedule_tlc AppCheckStartup "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckStartup early ExplicitStartsReady
 schedule_tlc_violation AppCheckStartup unjoined StoppedHasNoWorker
 schedule_tlc_violation AppCheckStartup partial ReadyIsComplete
+# Cached RTDB Rules answers must match the request even after I/O failure or concurrent publication.
+schedule_tlc RtdbRulesReferenceCache "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbRulesReferenceCache ignore_checksum CorrectReference
+schedule_tlc_violation RtdbRulesReferenceCache persist_transient NoTransientPersistent
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"

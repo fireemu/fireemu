@@ -5,6 +5,7 @@
 //! reference refuses and the C side loads fails the run at once (the loose side); so does any other difference,
 //! except a regular expression the C side refuses as undecided (its own bounds), which is counted and printed.
 
+use fireemu_core_database::rules::RulesError;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -40,26 +41,57 @@ fn hex(bytes: &[u8]) -> String {
 
 /// What `PUT /.settings/rules.json` answers for `body` (rest.rs:687-717): `ok`, or `err`, the 400's text and the
 /// load error.
-fn reference(body: &[u8]) -> String {
+fn reference(body: &[u8]) -> (String, bool) {
     let text = String::from_utf8_lossy(body).into_owned();
     match rules_file::compile(&text) {
-        Ok(_) => "ok".to_owned(),
-        Err(error) => {
-            let detail = rules_file::diagnostics(&text).ok().map_or_else(
-                || format!("{error}\n"),
-                |(errors, truncated)| {
-                    let mut text = if errors.is_empty() {
-                        format!("{error}\n")
-                    } else {
-                        errors.iter().map(|e| format!("{e}\n")).collect()
-                    };
-                    if truncated {
-                        text.push_str("Additional diagnostics were truncated.\n");
-                    }
-                    text
-                },
+        Ok(_) => ("ok".to_owned(), true),
+        Err(error) => reference_refusal(error, rules_file::diagnostics(&text)),
+    }
+}
+
+fn reference_refusal(error: RulesError, diagnostics: Result<(Vec<RulesError>, bool), RulesError>) -> (String, bool) {
+    // The reference turns scoped thread spawn failures into RulesError in both wrappers.
+    let transient = |error: &RulesError| {
+        error.message.starts_with("Could not start reading the rules: ")
+            || error.message.starts_with("Could not start checking the rules: ")
+    };
+    let reusable = !transient(&error) && !diagnostics.as_ref().err().is_some_and(transient);
+    let detail = diagnostics.ok().map_or_else(
+        || format!("{error}\n"),
+        |(errors, truncated)| {
+            let mut text = if errors.is_empty() {
+                format!("{error}\n")
+            } else {
+                errors.iter().map(|e| format!("{e}\n")).collect()
+            };
+            if truncated {
+                text.push_str("Additional diagnostics were truncated.\n");
+            }
+            text
+        },
+    );
+    (format!("err\t{}\t{}", hex(detail.as_bytes()), hex(error.to_string().as_bytes())), reusable)
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn transient_compile_and_diagnostics_refusals_are_not_reusable() {
+        let error = |message: &str| RulesError { line: 1, column: 1, message: message.to_owned() };
+        let (stable, reusable) = reference_refusal(error("Parse error."), Ok((Vec::new(), false)));
+        assert!(reusable);
+        for stage in ["reading", "checking"] {
+            let message = format!("Could not start {stage} the rules: thread resource exhausted");
+            let (answer, reusable) = reference_refusal(error(&message), Ok((Vec::new(), false)));
+            assert!(answer.starts_with("err\t"));
+            assert!(!reusable, "transient compile refusal at {stage}");
+            assert_eq!(
+                reference_refusal(error("Parse error."), Err(error(&message))),
+                (stable.clone(), false),
+                "transient diagnostics refusal at {stage}"
             );
-            format!("err\t{}\t{}", hex(detail.as_bytes()), hex(error.to_string().as_bytes()))
         }
     }
 }
@@ -523,13 +555,14 @@ fn jobs() -> usize {
 /// Splits the cases into `jobs()` interleaved parts (case i goes to part i mod jobs), so that the expensive kinds,
 /// which sit together in the list, are shared out; `answer` answers one part in its order, and the answers are put
 /// back in the order of the cases.
-fn interleaved<F>(cases: &[Vec<u8>], answer: F) -> Vec<String>
+fn interleaved<T, F>(cases: &[Vec<u8>], answer: F) -> Vec<T>
 where
-    F: Fn(&[Vec<u8>]) -> Vec<String> + Sync,
+    T: Send,
+    F: Fn(&[Vec<u8>]) -> Vec<T> + Sync,
 {
     let n = jobs().min(cases.len()).max(1);
     let parts: Vec<Vec<Vec<u8>>> = (0..n).map(|j| cases.iter().skip(j).step_by(n).cloned().collect()).collect();
-    let answers: Vec<Vec<String>> = std::thread::scope(|scope| {
+    let answers: Vec<Vec<T>> = std::thread::scope(|scope| {
         let handles: Vec<_> = parts.iter().map(|part| scope.spawn(|| answer(part))).collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
@@ -543,8 +576,16 @@ fn ask_c(c_cli: &str, cases: &[Vec<u8>]) -> Vec<String> {
 }
 
 /// The reference's answers, from `jobs()` threads.
-fn ask_reference(cases: &[Vec<u8>]) -> Vec<String> {
-    interleaved(cases, |part| part.iter().map(|c| reference(c)).collect())
+fn ask_reference(cases: &[Vec<u8>]) -> (Vec<String>, bool) {
+    let mut reusable = true;
+    let answers = interleaved(cases, |part| part.iter().map(|c| reference(c)).collect())
+        .into_iter()
+        .map(|(answer, cacheable)| {
+            reusable &= cacheable;
+            answer
+        })
+        .collect();
+    (answers, reusable)
 }
 
 fn unhex(text: &str) -> String {
@@ -606,7 +647,7 @@ pub fn run_diff_rtdb_rules(c_cli: &str) {
 
     let answers = ask_c(c_cli, &cases);
     assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} rules lines", answers.len(), cases.len());
-    let wants = ask_reference(&cases);
+    let wants = crate::rtdb_rules_cache::reference_answers(&cases, || ask_reference(&cases));
     let (mut loaded, mut refused, mut undecided, mut loose, mut other) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut kind = 0;
     let mut texts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -679,6 +720,6 @@ pub fn run_rtdb_rules_answers() {
     for line in stdin.lock().lines() {
         let line = line.expect("a line of hex");
         let bytes: Vec<u8> = (0..line.len() / 2).map(|i| u8::from_str_radix(&line[2 * i..2 * i + 2], 16).expect("hex")).collect();
-        writeln!(out, "{}", reference(&bytes)).expect("write the answer");
+        writeln!(out, "{}", reference(&bytes).0).expect("write the answer");
     }
 }

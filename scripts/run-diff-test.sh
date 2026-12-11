@@ -21,4 +21,37 @@ if [ ! -d "$root/../firebase-emulator/crates" ]; then
   fi
 fi
 
-cargo run --release --manifest-path "$manifest" -- diff "$root/build/femu_cli"
+FEMU_RTDB_RULES_CACHE_DIR=${FEMU_RTDB_RULES_CACHE_DIR-"$root/build/rtdb-rules-reference"}
+export FEMU_RTDB_RULES_CACHE_DIR
+# Run a private copy so a concurrent Cargo build cannot replace the executable whose digest the oracle checks.
+run_dir=$(mktemp -d "$root/build/diff-oracle-run.XXXXXXXX")
+trap 'rm -f "$run_dir/oracle"; rmdir "$run_dir"' EXIT
+python3 - "$manifest" "$run_dir/oracle" <<'PYTHON'
+import fcntl
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+manifest = Path(sys.argv[1])
+target = manifest.parent / "target" / "differential-launcher"
+target.mkdir(parents=True, exist_ok=True)
+# Keep the target separate from other Cargo commands and serialize build/copy in this namespace.
+with (target / "launcher.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    command = ["cargo", "build", "--release", "--manifest-path", str(manifest),
+               "--target-dir", str(target), "--message-format=json-render-diagnostics"]
+    executable = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as cargo:
+        for line in cargo.stdout:
+            record = json.loads(line)
+            if record.get("target", {}).get("name") == "femu-diff-oracle" and record.get("executable"):
+                executable = record["executable"]
+        if cargo.wait() != 0:
+            sys.exit(cargo.returncode)
+    if executable is None:
+        sys.exit("run-diff-test: Cargo did not report the differential oracle executable")
+    shutil.copy2(executable, sys.argv[2])
+PYTHON
+"$run_dir/oracle" diff "$root/build/femu_cli"
