@@ -21,6 +21,7 @@
   X(test_server_infra_ws_live)             \
   X(test_server_infra_ws_live_violations)  \
   X(test_server_infra_sse_live)            \
+  X(test_server_infra_owned_initial_bounds) \
   X(test_server_infra_long_poll_live)      \
   X(test_server_infra_deadlines)           \
   X(test_server_infra_conn_limits)         \
@@ -1715,6 +1716,70 @@ static FEMU_TEST_NOINLINE void test_server_infra_sse_live(void) {
   }
   CHECK(!sending && pushed > 0U && g_si.closes == 1);
   close(fd);
+  femu_server_destroy(&srv);
+}
+
+/* A held response can use an exact-sized owned buffer; an empty body leaves the stream open. */
+static FEMU_TEST_NOINLINE void test_server_infra_owned_initial_bounds(void) {
+  femu_product_ops_t ops;
+  si_ops(&ops);
+  femu_server_t srv;
+  si_start(&srv, &ops);
+  static const char payload[] = "0123456789";
+  static const struct {
+    size_t length;
+    size_t capacity;
+    bool accepted;
+  } cases[] = {{0U, 0U, true}, {10U, 10U, true}, {10U, 11U, true}, {10U, 9U, false}};
+  for (unsigned minor = 0U; minor <= 1U; minor++) {
+    char request[80];
+    int request_len = snprintf(request, sizeof(request), "GET /poll HTTP/1.%u\r\nHost: localhost\r\n\r\n", minor);
+    CHECK(request_len > 0 && (size_t)request_len < sizeof(request));
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      int fd = si_connect(&srv);
+      si_send_held(&srv, fd, request);
+      femu_conn_ref_t ref = g_si.held;
+      CHECK(si_mode(&srv, ref) == FEMU_PRODUCT_CONN_HELD);
+      size_t capacity = cases[i].capacity;
+      size_t length = cases[i].length;
+      /* Keep the physical allocation large enough even in the rejected test case. */
+      uint8_t *owner = length == 0U ? NULL : malloc(length > capacity ? length : capacity);
+      if (length != 0U) {
+        CHECK(owner != NULL);
+        memcpy(owner, payload, length);
+      }
+      uint8_t *allocated = owner;
+      femu_product_initial_result_t result = femu_product_stream_begin_owned_initial(
+          &srv, ref, 200U, "OK", "text/plain", NULL, 0U, FEMU_PRODUCT_STREAM_CONNECTION_CLOSE,
+          &owner, length, capacity);
+      CHECK(owner == allocated); /* These bodies fit directly in the send queue. */
+      free(owner);
+      const char *expected;
+      if (cases[i].accepted) {
+        CHECK(result == FEMU_PRODUCT_INITIAL_STARTED);
+        CHECK(femu_product_stream_chunk(&srv, ref, femu_slice_from_cstr("after")));
+        CHECK(femu_product_stream_end(&srv, ref));
+        if (minor == 0U) {
+          expected = length == 0U ? "after" : "0123456789after";
+        } else {
+          expected = length == 0U ? "5\r\nafter\r\n0\r\n\r\n" :
+                                   "A\r\n0123456789\r\n5\r\nafter\r\n0\r\n\r\n";
+        }
+      } else {
+        CHECK(result == FEMU_PRODUCT_INITIAL_FAILED && si_mode(&srv, ref) == FEMU_PRODUCT_CONN_HELD);
+        expected = "fallback";
+        CHECK(femu_product_reply(&srv, ref, 200U, "OK", NULL, NULL, 0U, femu_slice_from_cstr(expected), false));
+      }
+      uint8_t reply[512];
+      bool closed = false;
+      (void)si_read_until(&srv, fd, reply, sizeof(reply), 0U, NULL, &closed);
+      CHECK(closed);
+      const char *body = strstr((const char *)reply, "\r\n\r\n");
+      CHECK(body != NULL && strcmp(body + 4, expected) == 0);
+      close(fd);
+    }
+  }
+  CHECK(femu_product_port_conn_count(&srv, 0U) == 0U);
   femu_server_destroy(&srv);
 }
 
