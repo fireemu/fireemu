@@ -2384,8 +2384,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_limit_wording_edges(void)
     CHECK(sf4_fields_case(&c, "bytes over the limit", b, 400U, "\"The value of property \\\"b\\\" is longer than 1048487 bytes.\""));
     free(b);
   }
-  /* A nested key of 1,500 bytes is a valid name: its implied path is what passes 1,500 bytes (1,501 is refused while
-   * the request is decoded, test_strict_firestore_4_value_limit_refusals). */
+  /* A nested key of 1,500 bytes is a valid name: its implied path is what passes 1,500 bytes (1,501 is refused as an invalid nested entity, test_strict_firestore_4_value_limit_refusals). */
   {
     size_t n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"");
     n = sf4_fill(f, CAP, n, 'k', 1500U);

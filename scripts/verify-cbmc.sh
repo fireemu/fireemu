@@ -289,6 +289,8 @@ done
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
 harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 
+harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_ascii_key 0 "-DFEMU_SCALAR_SCANS" "--unwind 10 --unsigned-overflow-check"
+harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_key_policy 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
 harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"
