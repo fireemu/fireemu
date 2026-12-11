@@ -7757,6 +7757,10 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   femu_arena_destroy(&arena);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+extern void femu_services_test_fail_timeline_capture(void);
+#endif
+
 static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
@@ -7907,11 +7911,29 @@ static FEMU_TEST_NOINLINE void test_m5_r1_review_regressions(void) {
                "Host: localhost\r\nConnection: close\r\n\r\n");
   (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* A failed replacement keeps the previous snapshot available under the same name. */
+  femu_services_test_fail_timeline_capture();
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"name\":\"s_hist\"}",
+               srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "500 Internal Server Error") != NULL);
+#endif
+
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots/s_hist:restore HTTP/1.1\r\nHost: localhost\r\n"
                "Authorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                srv.control_token);
   (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  n = snprintf(req, sizeof(req),
+               "GET /v1/projects/demo-m5r1/databases/(default)/documents/hist/h1 HTTP/1.1\r\n"
+               "Host: localhost\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-m5r1/databases/(default)/documents/hist/h1?readTime=2026-08-29T12:01:15Z HTTP/1.1\r\n"

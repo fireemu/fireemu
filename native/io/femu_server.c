@@ -1149,7 +1149,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\"}}", ka);
       return;
     }
-    femu_store_err_t se = femu_btree_checkpoint(&srv->store, jname->u.str_val);
+    femu_store_err_t se = femu_btree_check_checkpoint(&srv->store, jname->u.str_val);
     if (se == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME) {
       send_http1_json(srv, c, 400U, "Bad Request",
                       "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
@@ -1166,11 +1166,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       return;
     }
     if (femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
-      (void)femu_btree_delete_checkpoint(&srv->store, jname->u.str_val);
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
+    (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
     save_snap_clock(srv, jname->u.str_val, cp);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",

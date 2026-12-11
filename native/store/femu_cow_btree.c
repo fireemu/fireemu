@@ -937,39 +937,43 @@ static int32_t find_snapshot_slot(const femu_cow_btree_t *tree, femu_slice_t nam
   return -1;
 }
 
-femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name) {
-  if (tree == NULL || name.ptr == NULL) {
-    return FEMU_STORE_ERR_INVALID_INPUT;
-  }
-  if (!is_allowed_snap_name(name)) {
-    return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
-  }
-
+static femu_store_err_t checkpoint_slot(const femu_cow_btree_t *tree, femu_slice_t name, size_t *slot) {
+  if (tree == NULL || name.ptr == NULL) return FEMU_STORE_ERR_INVALID_INPUT;
+  if (!is_allowed_snap_name(name)) return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   int32_t existing = find_snapshot_slot(tree, name);
-  uint32_t slot = 0U;
   if (existing >= 0) {
-    slot = (uint32_t)existing;
-    node_release(tree->snapshots[slot].root);
-  } else {
-    int32_t free_idx = -1;
-    for (uint32_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
-      if (!tree->snapshots[i].valid) {
-        free_idx = (int32_t)i;
-        break;
-      }
-    }
-    if (free_idx < 0) {
-      return FEMU_STORE_ERR_SNAPSHOT_LIMIT;
-    }
-    slot = (uint32_t)free_idx;
-    tree->snapshots[slot].valid = true;
-    tree->snapshots[slot].name_len = (uint8_t)name.len;
-    memcpy(tree->snapshots[slot].name, name.ptr, name.len);
+    *slot = (size_t)existing;
+    return FEMU_STORE_OK;
   }
+  for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
+    if (!tree->snapshots[i].valid) {
+      *slot = i;
+      return FEMU_STORE_OK;
+    }
+  }
+  return FEMU_STORE_ERR_SNAPSHOT_LIMIT;
+}
 
-  tree->snapshots[slot].root = node_retain(tree->root);
-  tree->snapshots[slot].entry_count = tree->entry_count;
-  tree->snapshots[slot].commit_version = tree->commit_version;
+femu_store_err_t femu_btree_check_checkpoint(const femu_cow_btree_t *tree, femu_slice_t name) {
+  size_t slot;
+  return checkpoint_slot(tree, name, &slot);
+}
+
+femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name) {
+  size_t slot;
+  femu_store_err_t error = checkpoint_slot(tree, name, &slot);
+  if (error != FEMU_STORE_OK) return error;
+  femu_btree_snapshot_t *snapshot = &tree->snapshots[slot];
+  if (snapshot->valid) {
+    node_release(snapshot->root);
+  } else {
+    snapshot->valid = true;
+    snapshot->name_len = (uint8_t)name.len;
+    memcpy(snapshot->name, name.ptr, name.len);
+  }
+  snapshot->root = node_retain(tree->root);
+  snapshot->entry_count = tree->entry_count;
+  snapshot->commit_version = tree->commit_version;
   return FEMU_STORE_OK;
 }
 

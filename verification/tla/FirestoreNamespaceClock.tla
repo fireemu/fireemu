@@ -78,13 +78,13 @@ Restore(scope) ==
   /\ count' = count + 1
   /\ UNCHANGED <<globalHistory, saved, badFloor, badReplay>>
 
-FailedRestore ==
+FailedCaptureOrRestore ==
   /\ count < MaxOps
   /\ count' = count + 1
   /\ UNCHANGED <<floors, refs, localHistory, globalHistory, saved, badFloor, badReplay>>
 
 Done == count = MaxOps /\ UNCHANGED vars
-Next == Done \/ FailedRestore \/ \E scope \in Scopes :
+Next == Done \/ FailedCaptureOrRestore \/ \E scope \in Scopes :
   Observe(scope) \/ Write(scope) \/ Capture(scope) \/ Restore(scope) \/ (\E t \in Times : Read(scope,t))
 Spec == Init /\ [][Next]_vars
 
