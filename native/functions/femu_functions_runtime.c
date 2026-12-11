@@ -1201,7 +1201,22 @@ static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
-  femu_fn_outbox_on_worker_crash_at(&rt->outbox, reason, now_v_ms, rt_task_now_ms(rt));
+  uint64_t task_now_ms = rt_task_now_ms(rt);
+  uint32_t i = 0U;
+  while (i < rt->outbox.active_count) {
+    femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (record->state != FEMU_FN_EV_RUNNING && record->state != FEMU_FN_EV_LEASED) {
+      i++;
+      continue;
+    }
+    uint64_t sequence = record->seq_id;
+    if (record->task_dispatch) {
+      (void)femu_fn_outbox_complete_at(&rt->outbox, sequence, false, reason, now_v_ms, task_now_ms, 0U);
+    } else {
+      (void)rt_complete_attempt(rt, record, false, reason, now_v_ms, 0U, false);
+    }
+    if (i < rt->outbox.active_count && rt->outbox.active[i].seq_id == sequence) i++;
+  }
   rt_stop_worker(rt);
   if (rt_is_stopping(rt)) {
     return;
@@ -3591,6 +3606,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     limit = retained < cap ? cap - retained : 1U;
   }
   rt->catch_up_backlog_pending = false;
+  bool retry_admission = false;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     femu_fn_def_t *def = &rt->registry.defs[i];
     if (def->kind != FEMU_FN_TRIG_SCHEDULE) continue;
@@ -3613,37 +3629,40 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
       if (!rt_schedule_latest(&def->schedule, def->last_scheduled_ms, now_ms_i64, &latest) ||
           rt_schedule_rejects_overlap(rt, def, overlap) || rt_enqueue_schedule_run(rt, def, latest, now_ms)) {
         def->last_scheduled_ms = now_ms_i64;
+      } else {
+        rt->catch_up_backlog_pending = true;
       }
       continue;
     }
-    int64_t *runs = malloc((size_t)limit * sizeof(*runs));
-    if (runs == NULL) continue;
-    uint32_t count = 0U;
-    bool truncated = false;
-    if (femu_fn_schedule_runs_between(&def->schedule, def->last_scheduled_ms, now_ms_i64,
-                                      limit, runs, &count, &truncated)) {
-      bool stopped_early = false;
-      int64_t last_ok_ms = def->last_scheduled_ms;
-      for (uint32_t r = 0U; r < count; r++) {
-        if (!in_flight && !rt_schedule_rejects_overlap(rt, def, overlap) &&
-            !rt_enqueue_schedule_run(rt, def, runs[r], now_ms)) {
-          stopped_early = true;
-          break;
-        }
-        last_ok_ms = runs[r];
+    int64_t last_ok_ms = def->last_scheduled_ms;
+    bool more_due = false;
+    int64_t next_ms;
+    uint32_t remaining = limit;
+    while (femu_fn_schedule_next_after(&def->schedule, last_ok_ms, &next_ms) && next_ms <= now_ms_i64) {
+      if (remaining == 0U) {
+        /* Strict default drops the remainder of a full batch. Explicit catch-up tracks
+         * the range until completion asks for the next sweep. */
+        more_due = tracked_backlog || overlap != FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT;
+        break;
       }
-      /* A skip-in-flight sweep consumes the rest of a full batch before another tick can
-       * dispatch. Explicit allow and queue instead retain the unadmitted range. */
-      bool more_due = stopped_early || (truncated && (tracked_backlog || overlap != FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT));
-      def->last_scheduled_ms = more_due ? last_ok_ms : now_ms_i64;
-      rt->catch_up_backlog_pending |= more_due;
+      if (!in_flight && !rt_schedule_rejects_overlap(rt, def, overlap) &&
+          !rt_enqueue_schedule_run(rt, def, next_ms, now_ms)) {
+        more_due = true;
+        retry_admission = true;
+        break;
+      }
+      last_ok_ms = next_ms;
+      remaining--;
     }
-    free(runs);
+    def->last_scheduled_ms = more_due ? last_ok_ms : now_ms_i64;
+    rt->catch_up_backlog_pending |= more_due;
   }
+  /* A failed admission leaves the same instant eligible for another tick. */
+  if (retry_admission) rt->catch_up_clock_sampled = false;
 }
 
 static bool rt_has_due_unscheduled_runs(const femu_fn_runtime_t *rt) {
-  if (!rt || !rt->srv || !rt->hello_received || !rt->outbox.background_triggers_enabled) {
+  if (!rt || !rt->srv || !rt->outbox.background_triggers_enabled) {
     return false;
   }
   femu_i128_t now_inst = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
