@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Operator: IS_NULL, IS_NOT_NULL, IS_NAN, IS_NOT_NAN, OTHER_FIELD
+Owner: match, mismatch, duplicate

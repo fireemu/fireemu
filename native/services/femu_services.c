@@ -3814,6 +3814,15 @@ static void collect_query_eq_constraints(const femu_query_filter_t *f,
     }
     return;
   }
+  femu_query_filter_t null_constraint;
+  if (f->kind == FEMU_FILTER_UNARY && f->uop == FEMU_UOP_IS_NULL) {
+    /* Rules see the concrete null selected by IS_NULL (reference abstract_resource). */
+    null_constraint = *f;
+    null_constraint.kind = FEMU_FILTER_FIELD;
+    null_constraint.fop = FEMU_QOP_EQUAL;
+    null_constraint.value = (femu_value_t){.kind = FEMU_VAL_NULL};
+    f = &null_constraint;
+  }
   if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_IN) {
     /* An `in` makes its field one of the candidates (reference `rules.rs` `abstract_resource`, `RulesValue::OneOf`),
      * and a comparison with them is decided only when every candidate answers the same (`eval.rs` `unanimous`). The
@@ -3853,7 +3862,9 @@ static void collect_query_eq_constraints(const femu_query_filter_t *f,
     for (size_t i = 0U; i < plan->count; i++) {
       if (femu_slice_eq(plan->kvs[i].key, f->field_path)) {
         if (!plan->conflicted[i]) {
-          bool eq = fs_values_query_eq_checked(&plan->raw_vals[i], &f->value, arena, &plan->oom);
+          /* Identical null constraints agree even though a query equality to null matches no value. */
+          bool eq = (plan->raw_vals[i].kind == FEMU_VAL_NULL && f->value.kind == FEMU_VAL_NULL) ||
+                    fs_values_query_eq_checked(&plan->raw_vals[i], &f->value, arena, &plan->oom);
           if (plan->oom) return;
           if (!eq) {
             plan->conflicted[i] = true;
@@ -6267,10 +6278,12 @@ static bool auth_session_token_caller(const femu_services_t *svc,
                                       femu_arena_t *arena,
                                       femu_cel_auth_t *out_auth,
                                       femu_bearer_verdict_t *out_verdict,
-                                      bool *out_store_unavailable) {
+                                      bool *out_store_unavailable,
+                                      femu_bearer_result_t *out_signed_result) {
   femu_bearer_policy_t policy = {audience, femu_services_i128_to_ts(now).seconds, expiry_leeway_secs,
                                  svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED};
-  femu_bearer_result_t verified;
+  femu_bearer_result_t scratch;
+  femu_bearer_result_t *verified = out_signed_result != NULL ? out_signed_result : &scratch;
   /* The token is judged against the store of the project it is for (`store_for`): a named session's own. The store
    * is swapped in for the verification only and put back before returning. */
   femu_services_t *scoped = (femu_services_t *)(uintptr_t)svc;
@@ -6280,10 +6293,10 @@ static bool auth_session_token_caller(const femu_services_t *svc,
     *out_verdict = FEMU_BEARER_MALFORMED;
     return false;
   }
-  *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, &verified);
+  *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, verified);
   femu_session_store_leave(scoped, &store);
   if (*out_verdict != FEMU_BEARER_OK) return false;
-  if (auth_from_session_claims(&verified.claims, arena, out_auth)) return true;
+  if (auth_from_session_claims(&verified->claims, arena, out_auth)) return true;
   *out_verdict = FEMU_BEARER_MALFORMED;
   return false;
 }
@@ -6313,7 +6326,8 @@ static bool auth_extract_bearer_checked(const femu_services_t *svc,
     return true;
   }
   femu_bearer_verdict_t verdict;
-  return auth_session_token_caller(svc, tok, audience, now, expiry_leeway_secs, arena, out_auth, &verdict, out_store_unavailable);
+  return auth_session_token_caller(svc, tok, audience, now, expiry_leeway_secs, arena, out_auth, &verdict,
+                                   out_store_unavailable, NULL);
 }
 
 /* `auth_extract_bearer_for` for the emulator's own project. */
@@ -6390,7 +6404,8 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
                                        femu_arena_t *arena,
                                        femu_cel_auth_t *out_auth,
                                        bool *out_is_admin_bypass,
-                                       femu_svc_err_t *out_err) {
+                                       femu_svc_err_t *out_err,
+                                       femu_bearer_result_t *out_signed_result) {
   memset(out_auth, 0, sizeof(*out_auth));
   *out_is_admin_bypass = false;
   *out_err = FEMU_SVC_OK;
@@ -6415,7 +6430,8 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     /* A signing session: only its own RS256 token, and no mock token (`mock_fallback`). Firestore honours a token
      * 30 s past `exp` (`FIRESTORE_EXPIRY_LEEWAY_SECONDS`); only an expired token is UNAUTHENTICATED. */
     femu_bearer_verdict_t verdict;
-    if (!auth_session_token_caller(svc, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict, NULL)) {
+    if (!auth_session_token_caller(svc, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict,
+                                   NULL, out_signed_result)) {
       if (verdict == FEMU_BEARER_EXPIRED) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       return false;
     }
@@ -6496,10 +6512,12 @@ static bool fs_extract_bearer(femu_services_t *svc,
                               femu_arena_t *arena,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass,
-                              femu_svc_err_t *out_err) {
+                              femu_svc_err_t *out_err,
+                              femu_bearer_result_t *out_signed_result) {
   femu_slice_t audience = project.len > 0U ? project : svc->project_id;
   if (svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED) {
-    return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err);
+    return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
+                                      out_signed_result);
   }
   *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
   return auth_extract_bearer_checked(svc, auth_header, audience, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth,
@@ -6573,6 +6591,41 @@ static const char *fs_rest_transcoded_method(const femu_http1_req_t *req) {
     if (femu_slice_eq(action, femu_slice_from_cstr(kActions[i][0]))) return kActions[i][1];
   }
   return NULL;
+}
+
+/* A signed token rejected for the target audience can still name an authenticated caller of another project.
+ * Recheck the already signature-verified claims only to distinguish a RunQuery audience denial from a front-end denial. */
+static bool fs_foreign_run_query_caller(femu_services_t *svc,
+                                       const femu_http1_req_t *req,
+                                       femu_slice_t target,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       femu_bearer_result_t *signed_result) {
+  if (!signed_result->decoded ||
+      (signed_result->verdict != FEMU_BEARER_ISSUER && signed_result->verdict != FEMU_BEARER_AUDIENCE)) {
+    return false;
+  }
+  const femu_json_val_t *aud = femu_json_object_get(&signed_result->claims, femu_slice_from_cstr("aud"));
+  if (aud == NULL || aud->kind != FEMU_JSON_STRING || aud->u.str_val.len == 0U ||
+      femu_slice_eq(aud->u.str_val, target)) {
+    return false;
+  }
+  femu_slice_t issuer_project = aud->u.str_val;
+  if (!femu_slice_eq(issuer_project, svc->project_id) && !femu_session_is_named(svc, issuer_project)) return false;
+  femu_rest_path_t path;
+  if (femu_rest_split_and_decode_path(req->path_raw, arena, &path) != FEMU_WIRE_OK ||
+      path.segment_count < 6U || !femu_slice_eq(path.segments[5], femu_slice_from_cstr("documents")) ||
+      !femu_slice_eq(path.custom_method, femu_slice_from_cstr("runQuery"))) {
+    return false;
+  }
+
+  femu_session_store_scope_t scope;
+  if (!femu_session_store_enter(svc, issuer_project, arena, &scope)) return false;
+  femu_bearer_policy_t policy = {
+      issuer_project, femu_services_i128_to_ts(now).seconds, FS_TOKEN_EXPIRY_LEEWAY_SECS, true};
+  femu_bearer_verdict_t verdict = femu_bearer_check_claims(svc, &policy, arena, signed_result);
+  femu_session_store_leave(svc, &scope);
+  return verdict == FEMU_BEARER_OK;
 }
 
 /* The project of a Firestore resource name (`projects/{p}/databases/...`); empty when it names none. */
@@ -12361,16 +12414,22 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
-  bool auth_ok = http_request_is_firestore(req)
-                     ? fs_extract_bearer(svc, auth_hdr, http_request_audience(svc, req, arena), now, arena, &auth,
-                                         &admin_bypass, &auth_err)
-                     : auth_extract_bearer_checked(svc, auth_hdr, http_request_audience(svc, req, arena), now, 0, arena,
-                                                   &auth, &admin_bypass, NULL);
+  bool firestore = http_request_is_firestore(req);
+  femu_slice_t audience = http_request_audience(svc, req, arena);
+  femu_bearer_result_t signed_result = {0};
+  bool auth_ok = firestore
+                     ? fs_extract_bearer(svc, auth_hdr, audience, now, arena, &auth, &admin_bypass, &auth_err,
+                                         &signed_result)
+                     : auth_extract_bearer_checked(svc, auth_hdr, audience, now, 0, arena, &auth, &admin_bypass, NULL);
   if (!auth_ok) {
-    if (http_request_is_firestore(req) && auth_err == FEMU_SVC_ERR_UNAUTHENTICATED &&
-        svc->fs_err_detail == kFsInvalidCredentials) {
-      const char *rpc = fs_rest_transcoded_method(req);
-      if (rpc != NULL) return reply_fs_credentials_missing(rpc, arena, out_status, out_reason, out_content_type, out_body);
+    const char *rpc = firestore ? fs_rest_transcoded_method(req) : NULL;
+    if (rpc != NULL && auth_err == FEMU_SVC_ERR_UNAUTHENTICATED && svc->fs_err_detail == kFsInvalidCredentials) {
+      return reply_fs_credentials_missing(rpc, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (rpc != NULL && auth_err == FEMU_SVC_ERR_PERMISSION_DENIED && strcmp(rpc, "RunQuery") == 0 &&
+        fs_foreign_run_query_caller(svc, req, audience, now, arena, &signed_result)) {
+      /* A rejected caller still receives the RunQuery response array (R18). */
+      return reply_svc_err_stream(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
     }
     return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
   }
@@ -15388,7 +15447,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
   if (!fs_extract_bearer(svc, auth_header, pb_request_project(rpc, pb_req), now, arena, &auth, &admin_bypass,
-                         &auth_err)) {
+                         &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
@@ -16839,7 +16898,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   femu_slice_t ws_project = ws->project_id != NULL ? femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len)
                                                    : fs_resource_project(pb_first_field1(pb_msg));
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err)) {
+  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
@@ -17473,7 +17532,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
   femu_slice_t ls_project = ls->bound_db ? femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len)
                                          : fs_resource_project(pb_first_field1(pb_msg));
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err)) {
+  if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
@@ -18121,7 +18180,7 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
   if (!fs_extract_bearer(svc, auth_sl, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len), now,
-                         arena, &auth, &admin_bypass, &auth_err)) {
+                         arena, &auth, &admin_bypass, &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
