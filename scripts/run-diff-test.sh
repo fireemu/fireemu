@@ -26,6 +26,11 @@ def cargo_config_paths(directory):
     )
 
 
+def enclosing_manifests(manifest):
+    return tuple(path for ancestor in manifest.parent.parents
+                 if (path := ancestor / "Cargo.toml").is_file())
+
+
 def toolchain(directory):
     # Resolve toolchain overrides from the working directory of each build.
     # Compiler wrappers and path-bearing overrides are handled in isolation.
@@ -60,7 +65,8 @@ if root != origin and (canonical_reference / "crates").is_dir():
         if not same_source:
             sys.exit("run-diff-test: the local oracle differs from the canonical oracle and needs its own Rust reference checkout")
         manifest = canonical_manifest
-    if same_source and (not has_local_reference or local_reference == canonical_reference):
+    if (same_source and (not has_local_reference or local_reference == canonical_reference)
+            and enclosing_manifests(local_manifest) == enclosing_manifests(canonical_manifest)):
         stable_paths = (
             all(Path(part).is_absolute() for part in os.environ.get("PATH", "").split(os.pathsep))
             and all(not os.environ.get(name) or Path(os.environ[name]).is_absolute()

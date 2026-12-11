@@ -167,6 +167,15 @@ def main():
         actual, log = launch(fallback, env)
         assert expected == actual and "cold" in log
         assert (fallback / "tools/diff-oracle/target").is_dir()
+        workspace = base / "workspace-override" / "work"
+        workspace.parent.mkdir()
+        command("git", "worktree", "add", "--detach", str(workspace), cwd=main)
+        (workspace.parent / "firebase-emulator").symlink_to(base / "original/firebase-emulator")
+        (workspace / "Cargo.toml").write_text('[workspace]\nmembers = ["tools/diff-oracle"]\n')
+        inputs(workspace)
+        actual, log = launch(workspace, env)
+        assert expected == actual and "cold" in log
+        assert (workspace / "tools/diff-oracle/target").is_dir()
         explicit = env | {"FEMU_RTDB_RULES_CACHE_DIR": str(base / "explicit")}
         assert "cold" in launch(main, explicit)[1]
         assert "warm" in launch(main, explicit)[1]
