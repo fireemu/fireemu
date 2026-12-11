@@ -1,0 +1,199 @@
+/* Strict signed OIDC attributes belong to the individual refresh session. */
+#define FEMU_TEST_SUITES_OIDC_REFRESH_ATTRIBUTES(X) \
+  X(test_oidc_refresh_attributes_same_second)      \
+  X(test_oidc_refresh_attributes_pict)             \
+  X(test_oidc_refresh_attributes_lifecycle)        \
+  X(test_oidc_refresh_attributes_budget)
+
+static void ora_check_token(a8_env_t *x, const char *token, const char *attributes, int64_t began) {
+  femu_json_val_t payload, expected;
+  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&x->e.arena, token).claims), &x->e.arena, &payload) == FEMU_JSON_OK);
+  const femu_json_val_t *firebase = femu_json_object_get(&payload, femu_slice_from_cstr("firebase"));
+  CHECK(firebase != NULL);
+  const femu_json_val_t *provider = femu_json_object_get(firebase, femu_slice_from_cstr("sign_in_provider"));
+  CHECK(provider != NULL && provider->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(provider->u.str_val, femu_slice_from_cstr(A8_PROVIDER)));
+  const femu_json_val_t *actual = femu_json_object_get(firebase, femu_slice_from_cstr("sign_in_attributes"));
+  if (attributes == NULL) CHECK(actual == NULL);
+  else {
+    CHECK(femu_json_parse(femu_slice_from_cstr(attributes), &x->e.arena, &expected) == FEMU_JSON_OK);
+    CHECK(actual != NULL && femu_json_value_eq(actual, &expected));
+  }
+  const femu_json_val_t *start = femu_json_object_get(&payload, femu_slice_from_cstr("auth_time"));
+  CHECK(start != NULL && start->kind == FEMU_JSON_INT64 && start->u.int64_val == began);
+}
+
+static const char *ora_sign_in(a8_env_t *x, const char *extra) {
+  const char *assertion = a8_token(x, a8_claims(x, extra));
+  CHECK(a8_signed_in(x, a8_body(x, A8_PROVIDER, assertion, "", "")));
+  return sa2_member(&x->e, "refreshToken");
+}
+
+static femu_slice_t ora_session_epoch(a8_env_t *x, const char *token) {
+  femu_json_val_t claims;
+  CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&x->e.arena, token).claims), &x->e.arena, &claims) == FEMU_JSON_OK);
+  const femu_json_val_t *firebase = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
+  CHECK(firebase != NULL);
+  const femu_json_val_t *epoch = femu_json_object_get(firebase, femu_slice_from_cstr("fireemu_session_epoch"));
+  CHECK(epoch != NULL && epoch->kind == FEMU_JSON_STRING);
+  return epoch->u.str_val;
+}
+
+static uint16_t ora_redeem(a8_env_t *x, const char *query, const char *refresh) {
+  return sac_req(&x->e, "POST", "/securetoken.googleapis.com/v1/token", query, NULL, sa2_refresh_body(&x->e, refresh));
+}
+
+static const char *ora_refresh(a8_env_t *x, const char *query, const char *refresh, const char *attributes, int64_t began) {
+  CHECK(ora_redeem(x, query, refresh) == 200U);
+  CHECK(strcmp(sa2_member(&x->e, "refresh_token"), refresh) == 0);
+  const char *id = sa2_member(&x->e, "id_token");
+  CHECK(strcmp(id, sa2_member(&x->e, "access_token")) == 0);
+  ora_check_token(x, id, attributes, began);
+  return id;
+}
+
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_same_second(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  const char *first = ora_sign_in(&x, ",\"department\":\"engineering\"");
+  ora_check_token(&x, sa2_member(&x.e, "idToken"), "{\"department\":\"engineering\"}", A8_NOW);
+  const char *uid = sa2_member(&x.e, "localId");
+  const char *second = ora_sign_in(&x, ",\"roles\":[\"reader\",null,{\"active\":true}]");
+  CHECK(strcmp(uid, sa2_member(&x.e, "localId")) == 0);
+  CHECK(strcmp(first, second) != 0);
+
+  sa2_at(&x.e, A8_NOW + 11, 0U);
+  (void)ora_refresh(&x, "key=fake-api-key", first, "{\"department\":\"engineering\"}", A8_NOW);
+  const char *id = ora_refresh(&x, "key=fake-api-key", second, "{\"roles\":[\"reader\",null,{\"active\":true}]}", A8_NOW);
+  const char *cookie_request = sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", id);
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", cookie_request) == 200U);
+  ora_check_token(&x, sa2_member(&x.e, "sessionCookie"), "{\"roles\":[\"reader\",null,{\"active\":true}]}", A8_NOW);
+  sac_close(&x.e);
+}
+
+static void ora_pict_row(const char *scope, const char *claims, const char *surface) {
+  bool named = strcmp(scope, "named") == 0, tenant_scope = strcmp(scope, "tenant") == 0;
+  bool empty = strcmp(claims, "empty") == 0, scalar = strcmp(claims, "scalar") == 0;
+  bool initial = strcmp(surface, "initial") == 0, cookie = strcmp(surface, "cookie") == 0;
+  CHECK(named || tenant_scope || strcmp(scope, "project") == 0);
+  CHECK(empty || scalar || strcmp(claims, "nested") == 0);
+  CHECK(initial || cookie || strcmp(surface, "refresh") == 0);
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  const char *active_query = named ? "key=second-key" : "key=fake-api-key";
+  const char *other_query = named ? "key=fake-api-key" : "key=second-key";
+  femu_session_registry_t *registry = femu_sessions_create("p1", false);
+  CHECK(registry != NULL);
+  a7_register(registry, A7_P, "second-key");
+  x.e.svc.profile.auth_sessions = registry;
+  if (named) {
+    CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/oauthIdpConfigs",
+                    "oauthIdpConfigId=" A8_PROVIDER,
+                    "{\"clientId\":\"" A8_CLIENT "\",\"issuer\":\"" A8_ISSUER "\",\"enabled\":true,\"responseType\":{\"idToken\":true}}") == 200U);
+  }
+  const char *tenant = tenant_scope ? sat_create(&x.e, "{\"displayName\":\"refresh-scope\"}") : NULL;
+  if (tenant != NULL) CHECK(a8_provider(&x, tenant, A8_PROVIDER, A8_ISSUER, true) == 200U);
+  const char *extra = empty ? "" : scalar ? ",\"department\":\"engineering\"" : ",\"permissions\":{\"roles\":[\"reader\",null],\"write\":false}";
+  const char *expected = empty ? NULL : sa5_fmt(&x.e, "{%s}", extra + 1U);
+  const char *body = a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, extra)), "",
+                           tenant != NULL ? sa5_fmt(&x.e, ",\"tenantId\":\"%s\"", tenant) : "");
+  CHECK(sac_req(&x.e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp", active_query, NULL, body) == 200U);
+  const char *token = sa2_member(&x.e, "idToken"), *refresh = sa2_member(&x.e, "refreshToken");
+  if (!initial) {
+    CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, other_query, refresh), "INVALID_REFRESH_TOKEN"));
+    femu_slice_t old_epoch = femu_slice_from_bytes(NULL, 0U);
+    if (named) {
+      old_epoch = ora_session_epoch(&x, token);
+      femu_slice_t session = femu_slice_from_cstr(A7_P), checkpoint = femu_slice_from_cstr("oidc-refresh-pict");
+      CHECK(femu_session_scope_capture(&x.e.svc, registry, session, checkpoint, "clock", NULL, NULL) == 200U);
+      CHECK(sac_req(&x.e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp", active_query, NULL, body) == 200U);
+      const char *newer = sa2_member(&x.e, "refreshToken");
+      CHECK(femu_session_scope_restore(&x.e.svc, registry, session, checkpoint, NULL) == 200U);
+      CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, active_query, newer), "INVALID_REFRESH_TOKEN"));
+    }
+    token = ora_refresh(&x, active_query, refresh, expected, A8_NOW);
+    if (named) CHECK(!femu_slice_eq(old_epoch, ora_session_epoch(&x, token)));
+  }
+  if (cookie) {
+    const char *path = tenant != NULL
+        ? sa5_fmt(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/tenants/%s:createSessionCookie", tenant)
+        : named ? "/identitytoolkit.googleapis.com/v1/projects/" A7_P ":createSessionCookie"
+                : "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie";
+    body = sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", token);
+    CHECK(sac_owner_post(&x.e, path, body) == 200U);
+    token = sa2_member(&x.e, "sessionCookie");
+  }
+  ora_check_token(&x, token, expected, A8_NOW);
+  x.e.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(registry);
+  sac_close(&x.e);
+}
+
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_pict(void) {
+  FILE *table = fopen("verification/pict/auth-oidc-refresh-attributes.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Scope\tClaims\tSurface\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char scope[16], claims[16], surface[16];
+    CHECK(sscanf(line, "%15s %15s %15s", scope, claims, surface) == 3);
+    ora_pict_row(scope, claims, surface);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 4U);
+  CHECK(fclose(table) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_lifecycle(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  static const char *const update = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update";
+  static const char *const query = "key=fake-api-key";
+  const char *old_claims = "{\"session\":\"captured\"}";
+  femu_slice_t checkpoint = femu_slice_from_cstr("oidc-refresh");
+  const char *first = ora_sign_in(&x, ",\"session\":\"captured\"");
+  const char *uid = sa2_member(&x.e, "localId");
+  CHECK(femu_services_checkpoint(&x.e.svc, checkpoint) == FEMU_STORE_OK);
+  const char *second = ora_sign_in(&x, ",\"session\":\"newer\"");
+  sa2_at(&x.e, A8_NOW + 10, 0U);
+  CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"validSince\":\"%lld\",\"disableUser\":true}", uid, A8_NOW + 1LL)) == 200U);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "USER_DISABLED"));
+  CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"disableUser\":false}", uid)) == 200U);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "TOKEN_EXPIRED"));
+  CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, A8_NOW)) == 200U);
+  (void)ora_refresh(&x, query, first, old_claims, A8_NOW);
+  CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"password\":\"new-password\"}", uid)) == 200U);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "TOKEN_EXPIRED"));
+  CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, A8_NOW)) == 200U);
+  (void)ora_refresh(&x, query, first, old_claims, A8_NOW);
+  CHECK(femu_services_restore(&x.e.svc, checkpoint) == FEMU_STORE_OK);
+  (void)ora_refresh(&x, query, first, old_claims, A8_NOW);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, second), "INVALID_REFRESH_TOKEN"));
+
+  const char *target = sa5_fmt(&x.e, "{\"localId\":\"%s\"}", uid);
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete", target) == 200U);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "USER_NOT_FOUND"));
+  CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", target) == 200U);
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "TOKEN_EXPIRED"));
+  CHECK(femu_services_reset_all(&x.e.svc));
+  CHECK(sa2_secure_token_refusal(&x.e, ora_redeem(&x, query, first), "INVALID_REFRESH_TOKEN"));
+  sac_close(&x.e);
+}
+
+/* The production budget gate should fail before publishing a newly authenticated account or credential. */
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_budget(void) {
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  uint8_t encoded[16];
+  femu_tx_pack_u64_be(encoded, 16384ULL);
+  femu_tx_pack_u64_be(encoded + 8U, 33554432ULL);
+  femu_slice_t key = femu_slice_from_cstr("or#budget"), limit = femu_slice_from_bytes(encoded, sizeof(encoded)), after;
+  CHECK(femu_btree_upsert(&x.e.svc.auth_store, key, limit, NULL) == FEMU_STORE_OK);
+  const char *assertion = a8_token(&x, a8_claims(&x, ",\"department\":\"engineering\""));
+  CHECK(a8_sign_in(&x, a8_body(&x, A8_PROVIDER, assertion, "", "")) != 200U);
+  CHECK(!sac_has(&x.e, "\"refreshToken\"") && !sac_has(&x.e, "\"idToken\""));
+  CHECK(femu_btree_get(&x.e.svc.auth_store, key, &after) && femu_slice_eq(after, limit));
+  CHECK(a8_users(&x) == 0L);
+  sac_close(&x.e);
+}

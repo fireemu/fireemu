@@ -237,5 +237,9 @@ harness verification/cbmc/verify_auth_oidc_attributes.c proof_auth_oidc_sign_in_
 harness verification/cbmc/verify_auth_oidc_reservation.c proof_auth_oidc_release_exact_reservation 0 "" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset memcmp.0:33"
 
+# Strict signed OIDC refresh capacity arithmetic and bounded wire field extents.
+harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_budget 0 "" "--unwind 2"
+harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_split 0 "" "--slice-formula --unwind 15"
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

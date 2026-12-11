@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_oidc_refresh_budget.h"
 #include "femu_pwhash.h"
 #include "femu_session_scope.h"
 
@@ -1095,6 +1096,174 @@ static bool auth_compute_refresh_session_mac(const femu_services_t *svc,
   return true;
 }
 
+/* All refresh formats share an outer tenant route and incarnation. */
+static bool auth_put_refresh_tenant(femu_sbuf_t *buf, femu_slice_t tenant, femu_arena_t *arena) {
+  if (tenant.len == 0U) return true;
+  femu_slice_t b64;
+  if (femu_base64url_encode(tenant, arena, &b64) != FEMU_CRYPTO_OK) return false;
+  char inc[24];
+  int n = snprintf(inc, sizeof(inc), "%" PRIu64, auth_tenant_current_incarnation());
+  return femu_sbuf_puts(buf, "t.") && femu_sbuf_put(buf, b64.ptr, b64.len) && femu_sbuf_put_byte(buf, '.') &&
+         femu_sbuf_put(buf, inc, (size_t)n) && femu_sbuf_put_byte(buf, '.');
+}
+
+#define AUTH_OIDC_REFRESH_NONCE_BYTES 32U
+#define AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES 68U
+#define AUTH_OIDC_REFRESH_KEY_BYTES (AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES + 32U)
+
+static const char kOidcRefreshPrefix[] = "or1.";
+static const char kOidcRefreshBudgetKey[] = "or#budget";
+static const char kOidcRefreshDeleted[] = "D";
+
+/* The owner's SHA-256 in hex, followed by a delimiter. A binary credential digest completes an exact session key. */
+static void auth_oidc_refresh_owner_prefix(femu_slice_t uid, uint8_t key[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES]) {
+  uint8_t digest[32];
+  static const char hex[] = "0123456789abcdef";
+  femu_sha256(uid, digest);
+  memcpy(key, "or/", 3U);
+  for (size_t i = 0U; i < sizeof(digest); i++) {
+    key[3U + 2U * i] = (uint8_t)hex[digest[i] >> 4U];
+    key[4U + 2U * i] = (uint8_t)hex[digest[i] & 15U];
+  }
+  key[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES - 1U] = '/';
+}
+
+static femu_slice_t auth_oidc_refresh_key(femu_slice_t uid, femu_slice_t credential, uint8_t key[AUTH_OIDC_REFRESH_KEY_BYTES]) {
+  auth_oidc_refresh_owner_prefix(uid, key);
+  femu_sha256(credential, key + AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES);
+  return femu_slice_from_bytes(key, AUTH_OIDC_REFRESH_KEY_BYTES);
+}
+
+static bool auth_oidc_refresh_budget_read(const femu_cow_btree_t *tree, uint64_t *rows, uint64_t *charged) {
+  *rows = 0ULL;
+  *charged = 0ULL;
+  femu_slice_t value;
+  if (!femu_btree_get(tree, femu_slice_from_cstr(kOidcRefreshBudgetKey), &value)) return true;
+  if (value.len != 16U) return false;
+  *rows = femu_tx_unpack_u64_be(value.ptr);
+  *charged = femu_tx_unpack_u64_be(value.ptr + 8U);
+  return *rows <= FEMU_OIDC_REFRESH_MAX_ROWS && *charged <= FEMU_OIDC_REFRESH_MAX_BYTES;
+}
+
+static bool auth_oidc_refresh_budget_write(femu_cow_btree_t *staged, uint64_t rows, uint64_t charged) {
+  uint8_t value[16];
+  femu_tx_pack_u64_be(value, rows);
+  femu_tx_pack_u64_be(value + 8U, charged);
+  return femu_btree_upsert(staged, femu_slice_from_cstr(kOidcRefreshBudgetKey),
+                          femu_slice_from_bytes(value, sizeof(value)), NULL) == FEMU_STORE_OK;
+}
+
+/* The inner MAC covers UID, account generation, issuance second, tenant and incarnation. Bind it to the
+ * installed project and this independent random handle under a distinct purpose. */
+static bool auth_oidc_refresh_mac(const femu_services_t *svc, femu_slice_t project, femu_slice_t uid, uint64_t epoch,
+                                  uint64_t issued, const uint8_t nonce[AUTH_OIDC_REFRESH_NONCE_BYTES], femu_arena_t *arena,
+                                  uint8_t out_mac[32]) {
+  static const char label[] = "femu-oidc-refresh-v1";
+  uint8_t message[sizeof(label) + 64U + AUTH_OIDC_REFRESH_NONCE_BYTES];
+  memcpy(message, label, sizeof(label));
+  if (!auth_compute_refresh_mac(svc, uid, epoch, &issued, arena, message + sizeof(label))) return false;
+  femu_sha256(project, message + sizeof(label) + 32U);
+  memcpy(message + sizeof(label) + 64U, nonce, AUTH_OIDC_REFRESH_NONCE_BYTES);
+  return femu_hmac_sha256_ok(svc->jwt_secret, femu_slice_from_bytes(message, sizeof(message)), out_mac);
+}
+
+static bool auth_oidc_refresh_record(femu_arena_t *arena, femu_slice_t provider,
+                                     const femu_json_val_t *attributes, const femu_json_val_t *claims, femu_slice_t *out) {
+  static const femu_json_val_t empty = {.kind = FEMU_JSON_OBJECT};
+  femu_json_val_t provider_json = {.kind = FEMU_JSON_STRING, .u.str_val = provider};
+  femu_json_member_t fields[] = {
+      {femu_slice_from_cstr("attributes"), attributes},
+      {femu_slice_from_cstr("claims"), claims != NULL ? claims : &empty},
+      {femu_slice_from_cstr("provider"), &provider_json},
+  };
+  femu_json_val_t row = {.kind = FEMU_JSON_OBJECT, .u.object_val = {fields, sizeof(fields) / sizeof(fields[0])}};
+  return femu_json_write(&row, arena, out) == FEMU_JSON_OK;
+}
+
+/* Stage the session and its space accounting together with the user. The caller owns publication and rollback. */
+static femu_svc_err_t auth_oidc_refresh_stage(const femu_services_t *svc, femu_cow_btree_t *staged, femu_slice_t project,
+                                             const auth_user_rec_t *user, femu_slice_t provider,
+                                             const femu_json_val_t *attributes, const femu_json_val_t *claims, femu_i128_t now,
+                                             femu_arena_t *arena, femu_slice_t *out_token) {
+  femu_slice_t record;
+  if (!auth_oidc_refresh_record(arena, provider, attributes, claims, &record)) return FEMU_SVC_ERR_OOM;
+  if (record.len > FEMU_OIDC_REFRESH_MAX_RECORD_BYTES) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  uint64_t rows, charged;
+  const uint64_t needed = (uint64_t)record.len + AUTH_OIDC_REFRESH_KEY_BYTES + 128U;
+  if (!auth_oidc_refresh_budget_read(staged, &rows, &charged)) return FEMU_SVC_ERR_OOM;
+  if (!femu_oidc_refresh_budget_fits(rows, charged, needed)) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+
+  uint8_t nonce[AUTH_OIDC_REFRESH_NONCE_BYTES], mac[32], key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
+  if (!femu_crypto_random_bytes(nonce, sizeof(nonce))) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  femu_slice_t nonce_slice = femu_slice_from_bytes(nonce, sizeof(nonce));
+  int64_t time_sec = femu_services_i128_to_ts(now).seconds;
+  uint64_t epoch = auth_refresh_epoch(user), issued = time_sec > 0 ? (uint64_t)time_sec : 0ULL;
+  if (!auth_oidc_refresh_mac(svc, project, user->uid, epoch, issued, nonce, arena, mac)) return FEMU_SVC_ERR_OOM;
+  femu_slice_t uid_b64, nonce_b64, mac_b64;
+  if (femu_base64url_encode(user->uid, arena, &uid_b64) != FEMU_CRYPTO_OK ||
+      femu_base64url_encode(nonce_slice, arena, &nonce_b64) != FEMU_CRYPTO_OK ||
+      femu_base64url_encode(femu_slice_from_bytes(mac, 16U), arena, &mac_b64) != FEMU_CRYPTO_OK) return FEMU_SVC_ERR_OOM;
+  char times[50];
+  int n = snprintf(times, sizeof(times), ".%" PRIu64 ".%" PRIu64 ".", epoch, issued);
+  femu_sbuf_t token;
+  femu_sbuf_init(&token, arena, 256U);
+  if (!auth_put_refresh_tenant(&token, auth_tenant_current(), arena)) {
+    femu_sbuf_free(&token);
+    return FEMU_SVC_ERR_OOM;
+  }
+  (void)femu_sbuf_puts(&token, kOidcRefreshPrefix);
+  (void)femu_sbuf_put(&token, uid_b64.ptr, uid_b64.len);
+  (void)femu_sbuf_put(&token, times, (size_t)n);
+  (void)femu_sbuf_put(&token, nonce_b64.ptr, nonce_b64.len);
+  (void)femu_sbuf_put_byte(&token, '.');
+  (void)femu_sbuf_put(&token, mac_b64.ptr, mac_b64.len);
+  if (!femu_sbuf_finish_arena(&token, out_token)) return FEMU_SVC_ERR_OOM;
+  femu_slice_t key = auth_oidc_refresh_key(user->uid, *out_token, key_bytes);
+  if (femu_btree_get(staged, key, NULL)) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  if (femu_btree_upsert(staged, key, record, NULL) != FEMU_STORE_OK ||
+      !auth_oidc_refresh_budget_write(staged, rows + 1U, charged + needed)) return FEMU_SVC_ERR_OOM;
+  return FEMU_SVC_OK;
+}
+
+typedef struct {
+  femu_cow_btree_t *staged;
+  uint64_t freed, charged;
+  bool ok;
+} auth_oidc_refresh_delete_t;
+
+static bool auth_oidc_refresh_tombstone(femu_slice_t key, femu_slice_t row, void *opaque) {
+  auth_oidc_refresh_delete_t *del = opaque;
+  femu_slice_t tombstone = femu_slice_from_cstr(kOidcRefreshDeleted);
+  if (femu_slice_eq(row, tombstone)) return true;
+  if (row.len <= tombstone.len || row.len - tombstone.len > del->charged - del->freed ||
+      femu_btree_upsert(del->staged, key, tombstone, NULL) != FEMU_STORE_OK) {
+    del->ok = false;
+    return false;
+  }
+  del->freed += (uint64_t)(row.len - tombstone.len);
+  return true;
+}
+
+/* Keep only the deletion marker and the two digests that already identify the row. Traverse a stable view
+ * so a staged update never invalidates the visitor's borrowed key. */
+static bool auth_oidc_refresh_tombstone_user(femu_cow_btree_t *staged, femu_slice_t uid) {
+  uint64_t rows, charged;
+  if (!auth_oidc_refresh_budget_read(staged, &rows, &charged)) return false;
+  if (rows == 0ULL) return true;
+  uint8_t lo[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES], hi[AUTH_OIDC_REFRESH_OWNER_PREFIX_BYTES];
+  auth_oidc_refresh_owner_prefix(uid, lo);
+  memcpy(hi, lo, sizeof(hi));
+  hi[sizeof(hi) - 1U] = '0';
+  femu_range_bound_t start = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes(lo, sizeof(lo))};
+  femu_range_bound_t stop = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes(hi, sizeof(hi))};
+  auth_oidc_refresh_delete_t del = {.staged = staged, .charged = charged, .ok = true};
+  femu_cow_btree_t view;
+  femu_btree_fork_view(staged, &view);
+  (void)femu_btree_range_scan(&view, start, stop, false, 0U, 0U, auth_oidc_refresh_tombstone, &del);
+  femu_btree_destroy(&view);
+  return del.ok && (del.freed == 0ULL || auth_oidc_refresh_budget_write(staged, rows, charged - del.freed));
+}
+
 static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t project_id,
                               const auth_user_rec_t *u,
@@ -1260,6 +1429,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
    * as this emulator's own (USER_NOT_FOUND, or TOKEN_EXPIRED once the identifier is taken again). A strict token is
    * `rt.<uid>.<epoch>.<issued>.<mac>`: the whole second it was issued in, which the account's `validSince` is
    * compared with (`validate_refresh_token`, store.rs 5498-5532). */
+  if (out_refresh_tok == NULL) return true;
   uint64_t epoch = auth_refresh_epoch(u);
   uint64_t issued_sec = iat > 0 ? (uint64_t)iat : 0ULL;
   const uint64_t *issued = strict ? &issued_sec : NULL;
@@ -1277,16 +1447,9 @@ static bool issue_user_tokens(const femu_services_t *svc,
   femu_sbuf_t rb;
   femu_sbuf_init(&rb, arena, 128U);
   /* A tenant's token is `t.<tenant>.<incarnation>.rt...`: the tenant it renews in (`refresh_token_tenant`). */
-  if (tenant.len > 0U) {
-    femu_slice_t b64_tenant;
-    char inc_text[24];
-    int inc_n = snprintf(inc_text, sizeof(inc_text), "%" PRIu64, auth_tenant_current_incarnation());
-    if (femu_base64url_encode(tenant, arena, &b64_tenant) != FEMU_CRYPTO_OK) return false;
-    (void)femu_sbuf_puts(&rb, "t.");
-    (void)femu_sbuf_put(&rb, b64_tenant.ptr, b64_tenant.len);
-    (void)femu_sbuf_put_byte(&rb, '.');
-    (void)femu_sbuf_put(&rb, inc_text, (size_t)inc_n);
-    (void)femu_sbuf_put_byte(&rb, '.');
+  if (!auth_put_refresh_tenant(&rb, tenant, arena)) {
+    femu_sbuf_free(&rb);
+    return false;
   }
   (void)femu_sbuf_puts(&rb, "rt.");
   (void)femu_sbuf_put(&rb, b64_uid.ptr, b64_uid.len);
@@ -3486,7 +3649,8 @@ static bool auth_staged_remove_user(femu_cow_btree_t *staged, const auth_user_re
     if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
   }
   key = auth_uid_key(arena, u->uid);
-  return key.ptr != NULL && femu_btree_remove(staged, key, NULL) == FEMU_STORE_OK;
+  return key.ptr != NULL && femu_btree_remove(staged, key, NULL) == FEMU_STORE_OK &&
+         auth_oidc_refresh_tombstone_user(staged, u->uid);
 }
 
 static bool auth_index_names(const femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t *out_uid) {
@@ -6961,6 +7125,61 @@ static bool auth_parse_refresh_number(femu_slice_t text, bool allow_zero, uint64
   return true;
 }
 
+typedef struct {
+  femu_slice_t provider;
+  const femu_json_val_t *attributes;
+  const femu_json_val_t *claims;
+} auth_oidc_refresh_session_t;
+
+static bool auth_oidc_refresh_redeem(const femu_services_t *svc, femu_slice_t project, femu_slice_t original, femu_slice_t inner,
+                                      femu_arena_t *arena, femu_slice_t *out_uid, auth_user_rec_t *out_user,
+                                      auth_oidc_refresh_session_t *session, int64_t *out_began, const char **out_err) {
+  femu_slice_t parts[5], uid, nonce, mac;
+  uint64_t epoch, issued;
+  if (!femu_oidc_refresh_split(inner, parts) || !auth_parse_refresh_number(parts[1], false, &epoch) ||
+      !auth_parse_refresh_number(parts[2], true, &issued) || issued > (uint64_t)INT64_MAX ||
+      femu_base64url_decode(parts[0], arena, &uid) != FEMU_CRYPTO_OK ||
+      femu_base64url_decode(parts[3], arena, &nonce) != FEMU_CRYPTO_OK || nonce.len != AUTH_OIDC_REFRESH_NONCE_BYTES ||
+      femu_base64url_decode(parts[4], arena, &mac) != FEMU_CRYPTO_OK || mac.len != 16U) return !arena->allocation_failed;
+  uint8_t expected[32], key_bytes[AUTH_OIDC_REFRESH_KEY_BYTES];
+  if (!auth_oidc_refresh_mac(svc, project, uid, epoch, issued, nonce.ptr, arena, expected)) return false;
+  if (!femu_ct_slice_eq(mac, femu_slice_from_bytes(expected, 16U))) return true;
+  femu_slice_t row;
+  if (!femu_btree_get(&svc->auth_store, auth_oidc_refresh_key(uid, original, key_bytes), &row)) return true;
+  bool found;
+  if (!load_user_by_uid(&svc->auth_store, uid, arena, &found, out_user, NULL)) return false;
+  if (femu_slice_eq(row, femu_slice_from_cstr(kOidcRefreshDeleted))) {
+    *out_err = found ? "TOKEN_EXPIRED" : "USER_NOT_FOUND";
+    return true;
+  }
+  if (!found) return true;
+  if (auth_refresh_epoch(out_user) != epoch) {
+    *out_err = "TOKEN_EXPIRED";
+    return true;
+  }
+  if (out_user->disabled) {
+    *out_err = "USER_DISABLED";
+    return true;
+  }
+  if (out_user->has_valid_since && out_user->valid_since_sec > 0 && issued < (uint64_t)out_user->valid_since_sec) {
+    *out_err = "TOKEN_EXPIRED";
+    return true;
+  }
+  femu_json_val_t json;
+  femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH + 1U, false};
+  if (femu_json_parse_ex(row, arena, opts, &json, NULL) != FEMU_JSON_OK || json.kind != FEMU_JSON_OBJECT) return !arena->allocation_failed;
+  const femu_json_val_t *provider = femu_json_object_get(&json, femu_slice_from_cstr("provider"));
+  const femu_json_val_t *attributes = femu_json_object_get(&json, femu_slice_from_cstr("attributes"));
+  const femu_json_val_t *claims = femu_json_object_get(&json, femu_slice_from_cstr("claims"));
+  if (provider == NULL || provider->kind != FEMU_JSON_STRING || attributes == NULL || attributes->kind != FEMU_JSON_OBJECT ||
+      claims == NULL || claims->kind != FEMU_JSON_OBJECT) return true;
+  *session = (auth_oidc_refresh_session_t){provider->u.str_val, attributes, claims};
+  *out_uid = uid;
+  *out_began = (int64_t)issued;
+  *out_err = NULL;
+  return true;
+}
+
 /* The account a refresh token names, or the refusal in `*out_err` (`NULL` when the token is taken); `false` only
  * when the arena is exhausted. `rt.<uid>.<epoch>.<mac>`, or under strict `rt.<uid>.<epoch>.<issued>.<mac>` (see
  * `issue_user_tokens`):
@@ -6970,18 +7189,27 @@ static bool auth_parse_refresh_number(femu_slice_t text, bool allow_zero, uint64
  *   - strict only, issued in a whole second before the account's `validSince`: TOKEN_EXPIRED (`refresh_session`
  *     enforces revocation; the emulator profile's `stateless_refresh_session` does not). */
 static bool auth_redeem_refresh_token(const femu_services_t *svc,
+                                      femu_slice_t project,
                                       femu_slice_t rtok,
                                       bool strict,
                                       femu_arena_t *arena,
                                       femu_slice_t *out_uid,
                                       auth_user_rec_t *out_user,
                                       const femu_json_val_t **out_custom_session,
+                                      auth_oidc_refresh_session_t *out_oidc_session,
                                       int64_t *out_session_began,
                                       const char **out_err) {
   *out_err = "INVALID_REFRESH_TOKEN";
   *out_custom_session = NULL;
+  memset(out_oidc_session, 0, sizeof(*out_oidc_session));
+  femu_slice_t original = rtok;
   /* A tenant's token renews only in the tenant it names (`auth_tenant_enter` chose it from the prefix). */
   if (!auth_tenant_strip_refresh_prefix(rtok, arena, &rtok)) return true;
+  const size_t oidc_prefix = FEMU_OIDC_REFRESH_PREFIX_BYTES;
+  if (strict && rtok.len >= oidc_prefix && memcmp(rtok.ptr, kOidcRefreshPrefix, oidc_prefix) == 0) {
+    return auth_oidc_refresh_redeem(svc, project, original, rtok, arena, out_uid, out_user, out_oidc_session,
+                                    out_session_began, out_err);
+  }
   /* Strict: a custom-token session's token has `<claims>.<mac>` where the plain one has its MAC (five dots, not four). */
   femu_slice_t session_part = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t session_mac_part = femu_slice_from_bytes(NULL, 0U);
@@ -7735,8 +7963,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_slice_t uid;
     auth_user_rec_t urec;
     const femu_json_val_t *custom_session = NULL;
+    auth_oidc_refresh_session_t oidc_session;
     int64_t session_began = 0;
-    if (!auth_redeem_refresh_token(svc, rtok, strict, arena, &uid, &urec, &custom_session, &session_began, &refresh_err)) {
+    if (!auth_redeem_refresh_token(svc, default_project_id, rtok, strict, arena, &uid, &urec, &custom_session, &oidc_session,
+                                   &session_began, &refresh_err)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (refresh_err != NULL) {
@@ -7745,9 +7975,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     /* A custom-token session stays one, with its developer claims (`refresh`: the session's provider and claims). */
     femu_slice_t prov = custom_session != NULL ? femu_slice_from_cstr("custom") : auth_record_provider(&urec);
+    bool oidc_refresh = oidc_session.provider.ptr != NULL;
+    if (oidc_refresh) {
+      prov = oidc_session.provider;
+      custom_session = oidc_session.claims;
+    }
     femu_slice_t id_tok, new_rt;
-    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, NULL, prov, NULL, true,
-                           strict ? &session_began : NULL, now, arena, &id_tok, &new_rt)) {
+    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, oidc_session.attributes, prov, NULL, true,
+                           strict ? &session_began : NULL, now, arena, &id_tok, oidc_refresh ? NULL : &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     /* The issuance is recorded with the response (`finish_token_response`). */
@@ -9384,7 +9619,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return answered;
     }
     uint64_t idp_pre_tver = target_u.token_version;
-    femu_slice_t ujson, id_tok, ref_tok;
+    femu_slice_t ujson, id_tok, ref_tok = femu_slice_from_cstr("");
     femu_slice_t uk = auth_uid_key(arena, target_u.uid);
     const femu_json_val_t *idp_sess_claims = NULL;
     auth_blocking_delta_t idp_delta;
@@ -9550,11 +9785,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new_user) auth_mark_created(&target_u, now);
     auth_mark_signed_in(&target_u, now);
+    bool kept_without_session = auth_new_account_kept_without_session(is_new_user, &idp_refusal, &target_u);
     femu_json_val_t sign_in_attributes;
     if (uk.ptr == NULL || !serialize_stored_user(&target_u, arena, &ujson) ||
         (oidc_verified && !auth_oidc_sign_in_attributes(&oidc, arena, &sign_in_attributes)) ||
         !issue_user_tokens(svc, eff_proj, &target_u, idp_sess_claims, oidc_verified ? &sign_in_attributes : NULL, provider_id,
-                           NULL, false, NULL, now, arena, &id_tok, &ref_tok)) {
+                           NULL, false, NULL, now, arena, &id_tok, oidc_verified ? NULL : &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -9584,6 +9820,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
          (tek.ptr == NULL || femu_btree_upsert(&staged, tek, target_u.uid, NULL) != FEMU_STORE_OK))) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (oidc_verified && !kept_without_session) {
+      femu_svc_err_t refresh = auth_oidc_refresh_stage(svc, &staged, default_project_id, &target_u, provider_id,
+                                                      &sign_in_attributes, idp_sess_claims, now, arena, &ref_tok);
+      if (refresh != FEMU_SVC_OK) {
+        femu_btree_destroy(&staged);
+        return femu_services_reply_svc_err(refresh, arena, AUTH_OUT);
+      }
     }
 
     femu_sbuf_t rb;
@@ -9639,7 +9883,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (assigned_new_tv) svc->next_token_version = assigned_tv + 1ULL;
     if (used_auto_uid) svc->next_uid_seq = next_seq_after;
     if (is_new_user) auth_commit_user_event(svc);
-    if (auth_new_account_kept_without_session(is_new_user, &idp_refusal, &target_u)) {
+    if (kept_without_session) {
       return auth_reply_kept_new_account(&idp_refusal, arena, out_status, out_reason, out_content_type, out_body);
     }
     *out_status = 200U;
@@ -11205,29 +11449,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
-    if (urec.email.len > 0U) {
-      femu_slice_t ek = auth_email_key(arena, urec.email);
-      if (ek.ptr == NULL || femu_btree_remove(&staged, ek, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged);
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-    }
-    if (urec.phone_number.len > 0U) {
-      femu_slice_t pk = auth_phone_key(arena, urec.phone_number);
-      if (pk.ptr == NULL || femu_btree_remove(&staged, pk, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged);
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-    }
-    for (size_t i = 0U; i < urec.provider_count; i++) {
-      femu_slice_t ik = auth_idp_key(arena, urec.providers[i].provider_id, urec.providers[i].raw_id);
-      if (ik.ptr == NULL || femu_btree_remove(&staged, ik, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged);
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-    }
-    femu_slice_t uk = auth_uid_key(arena, uid);
-    if (uk.ptr == NULL || femu_btree_remove(&staged, uk, NULL) != FEMU_STORE_OK) {
+    if (!auth_staged_remove_user(&staged, &urec, arena)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
