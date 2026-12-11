@@ -13,6 +13,7 @@
   X(test_strict_firestore_token_acceptance) \
   X(test_strict_firestore_list_documents_wording) \
   X(test_strict_firestore_list_parameter_binding) \
+  X(test_strict_firestore_list_wide_query) \
   X(test_strict_firestore_gate_pairs)
 
 /* One services instance under `kind` (productionExact off) with an empty store, for one test. */
@@ -935,6 +936,69 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_parameter_binding(void
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "pageSize=%2B-0", "owner", NULL, &rb) == 400U);
     snprintf(query, sizeof(query), "readTime=%s&readTime=", at);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, query, "owner", NULL, &rb) == 400U);
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
+}
+
+/* The shared 32-pair scratch limit does not truncate REST ListDocuments. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_list_wide_query(void) {
+  FILE *table = fopen("verification/pict/firestore-list-wide-query.tsv", "r");
+  CHECK(table != NULL);
+  char row[64];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char profile[12], fields[12], layout[16];
+    CHECK(sscanf(row, "%11s %11s %15s", profile, fields, layout) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool wide = strcmp(fields, "Wide") == 0;
+    bool alias = strcmp(layout, "AliasTail") == 0;
+    bool scalar = strcmp(layout, "ScalarTail") == 0;
+    CHECK(strict || strcmp(profile, "Emulator") == 0);
+    CHECK(wide || strcmp(fields, "Boundary") == 0);
+    CHECK(alias || scalar || strcmp(layout, "Canonical") == 0);
+
+    char body[2048] = "{\"fields\":{";
+    char query[2048] = "";
+    size_t body_len = strlen(body);
+    size_t query_len = 0U;
+    if (scalar) {
+      strcpy(query, "pageSize=1&");
+      query_len = strlen(query);
+    }
+    unsigned count = wide ? 33U : 32U;
+    for (unsigned i = 1U; i <= count; i++) {
+      int n = snprintf(body + body_len, sizeof(body) - body_len,
+                       "%s\"field%02u\":{\"integerValue\":\"%u\"}", i == 1U ? "" : ",", i, i);
+      CHECK(n > 0 && (size_t)n < sizeof(body) - body_len);
+      body_len += (size_t)n;
+      n = snprintf(query + query_len, sizeof(query) - query_len, "%smask.%s=field%02u", i == 1U ? "" : "&",
+                   alias && i == count ? "field_paths" : "fieldPaths", i);
+      CHECK(n > 0 && (size_t)n < sizeof(query) - query_len);
+      query_len += (size_t)n;
+    }
+    CHECK(sizeof(body) - body_len > 2U);
+    strcpy(body + body_len, "}}");
+    if (scalar) {
+      CHECK(sizeof(query) - query_len > strlen("&&pageSize=2&"));
+      strcpy(query + query_len, "&&pageSize=2&");
+    }
+
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/wide/a", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/wide/b", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/wide", query, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_count(rb, "\"name\":") == 2U);
+    for (unsigned i = 1U; i <= count; i++) {
+      char key[16];
+      snprintf(key, sizeof(key), "\"field%02u\":", i);
+      size_t occurrences = i == count && alias && !strict ? 0U : 2U;
+      CHECK(fsc_count(rb, key) == occurrences);
+    }
     sf_close(&c);
     cases++;
   }
