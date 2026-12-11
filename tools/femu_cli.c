@@ -1613,15 +1613,9 @@ static int cmd_up(int argc, char **argv) {
     return 2;
   }
 
-  femu_profile_t restored_profile;
-  if (artifact_config.has_privacy && !cfg.profile->auth_improved_email_privacy_explicit) {
-    restored_profile = *cfg.profile;
-    restored_profile.auth_improved_email_privacy = artifact_config.improved_privacy;
-    cfg.profile = &restored_profile;
-  }
-
   femu_server_t srv;
-  bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document);
+  bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document,
+                                                 import_dir != NULL ? &artifact_config.project : NULL);
   free(import_accounts);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);

@@ -4927,7 +4927,7 @@ typedef struct {
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/"))) return true;
+  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_artifact_is_project_config_key(key)) return true;
   if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
     export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))
                         ? "unsupported Auth project settings edited during the run" : "unsupported additional Auth state";

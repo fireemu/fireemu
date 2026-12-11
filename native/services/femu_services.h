@@ -492,6 +492,22 @@ bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store)
 void femu_services_destroy(femu_services_t *svc);
 
 /* Trusted daemon lifecycle entry points for the ordinary Auth export subset. Errors never include account values. */
+typedef struct {
+  bool present;
+  bool enabled;
+} femu_auth_artifact_flag_t;
+
+typedef struct {
+  femu_auth_artifact_flag_t duplicate_emails;
+  femu_auth_artifact_flag_t email_privacy;
+  femu_auth_artifact_flag_t disable_signup;
+  femu_auth_artifact_flag_t disable_deletion;
+} femu_auth_artifact_project_t;
+
+const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_arena_t *arena,
+                                               femu_auth_artifact_project_t *out);
+bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *arena,
+                                        const femu_auth_artifact_project_t *settings);
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena);
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena);
 const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out);

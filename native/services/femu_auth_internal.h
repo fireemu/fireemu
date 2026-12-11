@@ -451,6 +451,8 @@ typedef struct {
 } auth_project_config_t;
 
 auth_project_config_t auth_load_project_config(const femu_services_t *svc);
+/* These keys are preserved separately from the account list by the project artifact adapter. */
+bool auth_artifact_is_project_config_key(femu_slice_t key);
 
 /* The project's multi-factor configuration (`MfaProjectConfig`, `project_mfa.rs`). */
 typedef enum { AUTH_MFA_DISABLED = 0, AUTH_MFA_ENABLED = 1, AUTH_MFA_MANDATORY = 2 } auth_mfa_state_t;
