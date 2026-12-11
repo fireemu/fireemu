@@ -298,7 +298,8 @@ static void samlc_selector_row(const char *path, const char *selector, const cha
   };
   bool create = strcmp(operation, "create") == 0;
   bool patch = strcmp(operation, "patch") == 0;
-  CHECK(create || patch || strcmp(operation, "get") == 0);
+  bool list = strcmp(operation, "list") == 0;
+  CHECK(create || patch || list || strcmp(operation, "get") == 0);
   const char *items[3];
   for (size_t scope = 0U; scope < 3U; scope++) {
     items[scope] = sa5_fmt(&e, "%s/saml.selector", collections[scope]);
@@ -345,14 +346,15 @@ static void samlc_selector_row(const char *path, const char *selector, const cha
   const char *body = create ? kSamlcValid : patch ? "{\"enabled\":false}" : "";
   if (body_scope != 0U) body = sa5_fmt(&e, "{\"tenantId\":\"%s\",%s", body_scope == 1U ? first : second, body + 1U);
   const char *method = create ? "POST" : patch ? "PATCH" : "GET";
-  CHECK(sac_owner(&e, method, create ? collections[path_scope] : items[path_scope], params, body) == expected);
+  CHECK(sac_owner(&e, method, (create || list) ? collections[path_scope] : items[path_scope], params, body) == expected);
   if (error != NULL) {
     CHECK(sac_has(&e, error));
-  } else if (selected != 0U) {
-    CHECK(sac_has(&e, sa5_fmt(&e, "/tenants/%s/", selected == 1U ? first : second)));
+  } else if (path_scope != 0U) {
+    CHECK(sac_has(&e, sa5_fmt(&e, "/tenants/%s/", first)));
   } else {
     CHECK(!sac_has(&e, "/tenants/"));
   }
+  if (list && error == NULL) CHECK(sac_has(&e, "/saml.selector"));
   for (size_t scope = 0U; scope < 3U; scope++) {
     bool changed = expected == 200U && scope == selected;
     CHECK(sac_owner(&e, "GET", items[scope], "", "") == (create && !changed ? 404U : 200U));

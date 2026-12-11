@@ -11,3 +11,7 @@ project	first	second	patch
 tenant	absent	absent	get
 tenant	malformed	second	patch
 project	lossy	absent	get
+project	first	absent	list
+project	first	absent	get
+project	first	absent	patch
+tenant	absent	absent	list

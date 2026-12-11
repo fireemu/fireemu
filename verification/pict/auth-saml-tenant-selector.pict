@@ -1,5 +1,5 @@
 Path: project, tenant
 Query: absent, first, second, missing, bare, empty, malformed, lossy, duplicate, encoded
 Body: absent, first, second
-Method: create, get, patch
-IF [Method] = "get" THEN [Body] = "absent";
+Method: create, get, patch, list
+IF [Method] IN {"get", "list"} THEN [Body] = "absent";

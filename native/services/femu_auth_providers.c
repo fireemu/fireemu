@@ -292,7 +292,7 @@ void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t 
     shown = femu_slice_from_bytes((const uint8_t *)number, (size_t)n);
     break;
   }
-  femu_slice_t tenant = auth_tenant_current();
+  femu_slice_t tenant = collection == AUTH_IDP_SAML ? auth_tenant_saml_path_id() : auth_tenant_current();
   /* The parts are checked names (the project of the path, a tenant ID, a configuration ID): no escaping is
    * needed, but the whole is still written as one JSON string. */
   uint8_t text[512];

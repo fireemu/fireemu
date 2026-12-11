@@ -483,6 +483,7 @@ bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, 
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);
+femu_slice_t auth_tenant_saml_path_id(void);
 uint64_t auth_tenant_current_incarnation(void);
 /* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);

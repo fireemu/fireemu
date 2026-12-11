@@ -33,6 +33,7 @@ static const char kMismatchIdToken[] = "TENANT_ID_MISMATCH : Specified tenant ID
 
 static struct {
   bool active;
+  bool saml_tenant_from_query;
   uint8_t id[FEMU_AUTH_TENANT_ID_MAX];
   size_t id_len;
   uint64_t incarnation;
@@ -40,6 +41,11 @@ static struct {
 
 femu_slice_t auth_tenant_current(void) {
   return g_tenant.active ? femu_slice_from_bytes(g_tenant.id, g_tenant.id_len) : femu_slice_from_bytes(NULL, 0U);
+}
+
+femu_slice_t auth_tenant_saml_path_id(void) {
+  if (g_tenant.active && g_tenant.saml_tenant_from_query) return femu_slice_from_bytes(NULL, 0U);
+  return auth_tenant_current();
 }
 
 uint64_t auth_tenant_current_incarnation(void) {
@@ -916,6 +922,7 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   memcpy(g_tenant.id, id.ptr, id.len);
   g_tenant.id_len = id.len;
   g_tenant.incarnation = inc;
+  g_tenant.saml_tenant_from_query = false;
   g_tenant.active = true;
   return true;
 }
@@ -1091,7 +1098,11 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
     if (!project_matches) return auth_config_reply_invalid_project(arena, current_project, false, AUTH_OUT);
     return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
   }
-  if (target.ptr != NULL && !tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+  if (target.ptr != NULL) {
+    if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+    /* A query selector picks the store, but resource names follow the requested path. */
+    g_tenant.saml_tenant_from_query = path_tenant.ptr == NULL;
+  }
   return false;
 }
 
