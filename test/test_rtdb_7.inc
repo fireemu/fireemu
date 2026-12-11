@@ -211,6 +211,18 @@ static int rt7_open_snapshot(femu_server_t *srv, bool chunked, const char *node)
   return rt7_open_snapshot_as(srv, chunked, node, "Authorization: Bearer owner\r\n");
 }
 
+/* A successful client write does not mean the reactor has admitted the stream. Wait for the retained frame
+ * before advancing the test clock or adding events behind it, without reading any socket bytes. */
+static size_t rt7_wait_for_retained_snapshot(femu_server_t *srv) {
+  const size_t port = FEMU_PRODUCT_DATABASE;
+  for (unsigned turn = 0U; turn < 3000U && srv->product_retained_initial_bytes[port] == 0U; turn++) {
+    CHECK(femu_server_step(srv, 1));
+  }
+  size_t retained = srv->product_retained_initial_bytes[port];
+  CHECK(retained > 0U);
+  return retained;
+}
+
 static femu_conn_ref_t rt7_snapshot_conn(femu_server_t *srv) {
   for (size_t i = 0U; i < srv->max_conns; i++) {
     femu_conn_t *c = &srv->conns[i];
@@ -427,13 +439,21 @@ static void rt7_keepalive_receive(femu_server_t *srv, int fd, bool chunked, size
 static void rt7_keepalive_case(femu_server_t *srv, bool chunked, bool large, bool reconnect) {
   const char *node = large ? "large" : "missing";
   int fd = rt7_open_snapshot(srv, chunked, node);
-  for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+  if (large) {
+    (void)rt7_wait_for_retained_snapshot(srv);
+  } else {
+    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+  }
   if (reconnect) {
     femu_conn_ref_t old_conn = rt7_snapshot_conn(srv);
     rt7_close_reader(srv, fd);
     g_si_now += 1000ULL;
     fd = rt7_open_snapshot(srv, chunked, node);
-    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+    if (large) {
+      (void)rt7_wait_for_retained_snapshot(srv);
+    } else {
+      for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+    }
     femu_conn_ref_t conn = rt7_snapshot_conn(srv);
     CHECK(conn.index == old_conn.index && conn.gen != old_conn.gen);
   }
@@ -501,7 +521,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive_limit(void) {
   rt7_seed_snapshot(&srv, rt7_large_leaf_len);
   for (unsigned overload = 0U; overload <= 1U; overload++) {
     int fd = rt7_open_snapshot(&srv, true, "large");
-    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
+    (void)rt7_wait_for_retained_snapshot(&srv);
     g_si_now += 1024ULL * rt7_keepalive_period;
     (void)femu_server_step(&srv, 0);
     if (overload != 0U) {
@@ -698,9 +718,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_notify_fifo(void) {
   rt7_seed_snapshot(&srv, rt7_large_leaf_len);
   for (unsigned mode = 0U; mode < 4U; mode++) {
     int fd = rt7_open_snapshot(&srv, true, "large");
-    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
-    size_t initial = srv.product_retained_initial_bytes[port];
-    CHECK(initial > 0U);
+    size_t initial = rt7_wait_for_retained_snapshot(&srv);
     femu_conn_ref_t conn = rt7_snapshot_conn(&srv);
     void **user = femu_product_conn_user(&srv, conn);
     CHECK(user != NULL && *user != NULL);
@@ -1342,9 +1360,7 @@ static void rt7_anonymous_cancel_queue(void) {
     rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":true,\".write\":true}}", 200U);
     ops.stream_keepalive_capacity = cancel_fits ? 2U : 1U;
     int fd = rt7_open_snapshot_as(&srv, true, "large", "");
-    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
-    size_t initial = srv.product_retained_initial_bytes[port];
-    CHECK(initial > 0U);
+    size_t initial = rt7_wait_for_retained_snapshot(&srv);
     femu_conn_ref_t conn = rt7_snapshot_conn(&srv);
     void **user = femu_product_conn_user(&srv, conn);
     CHECK(user != NULL && *user != NULL);
