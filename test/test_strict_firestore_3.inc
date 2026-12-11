@@ -19,6 +19,7 @@
   X(test_strict_firestore_3_grpc_admin_codec) \
   X(test_strict_firestore_3_grpc_admin_requests) \
   X(test_strict_firestore_3_decode_texts) \
+  X(test_strict_firestore_3_query_bound_refusals) \
   X(test_strict_firestore_3_explain_options) \
   X(test_strict_firestore_3_config_keys) \
   X(test_strict_firestore_3_planner_reference) \
@@ -1674,9 +1675,59 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   sf_close(&c);
 }
 
+/* The REST adapter keeps the typed query refusal in both profiles. The profile still determines cursor arity. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_bound_refusals(void) {
+#define SF3_BOUNDS(fields) "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]" fields "}}"
+#define SF3_BOUNDS_CURSOR "Cursor has too many values."
+  static const struct {
+    const char *body;
+    const char *strict;
+    const char *emulator;
+  } rows[] = {
+      {SF3_BOUNDS(",\"offset\":-1"), "offset is negative", "offset is negative"},
+      {SF3_BOUNDS(",\"limit\":-1"), "limit is negative", "limit is negative"},
+      {SF3_BOUNDS(",\"limit\":{\"value\":-2}"), "limit is negative", "limit is negative"},
+      {SF3_BOUNDS(",\"limit\":{\"value\":{\"value\":\"-2147483648\"}}"), "limit is negative", "limit is negative"},
+      {SF3_BOUNDS(",\"limit\":-1,\"offset\":-2147483648"), "offset is negative", "offset is negative"},
+      {SF3_BOUNDS(",\"limit\":0,\"offset\":0"), NULL, NULL},
+      {SF3_BOUNDS(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
+                  "{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"), SF3_BOUNDS_CURSOR, NULL},
+      {SF3_BOUNDS(",\"startAt\":{\"values\":[{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"),
+       SF3_BOUNDS_CURSOR, NULL},
+      {SF3_BOUNDS(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"endAt\":{\"values\":[{\"integerValue\":\"1\"}]}"),
+       NULL, NULL},
+      {SF3_BOUNDS(",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"n\"},\"op\":\"GREATER_THAN\","
+                  "\"value\":{\"integerValue\":\"1\"}}},\"startAt\":{\"values\":[{\"integerValue\":\"2\"}]}"),
+       SF3_BOUNDS_CURSOR, NULL},
+      {SF3_BOUNDS(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
+                  "{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}"), SF3_BOUNDS_CURSOR, SF3_BOUNDS_CURSOR},
+      {SF3_BOUNDS(",\"endAt\":{\"values\":[{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"},"
+                  "{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d2\"}]}"),
+       SF3_BOUNDS_CURSOR, SF3_BOUNDS_CURSOR},
+  };
+#undef SF3_BOUNDS_CURSOR
+#undef SF3_BOUNDS
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    for (int strict = 0; strict <= 1; strict++) {
+      sf_ctx_t c;
+      sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      sf3_seed_numbers(&c);
+      femu_slice_t body;
+      uint16_t status = sf3_post(&c, "runQuery", rows[i].body, &body);
+      const char *expected = strict ? rows[i].strict : rows[i].emulator;
+      char message[128];
+      bool matches = expected == NULL
+          ? status == 200U
+          : status == 400U && sf3_error_message(body, message, sizeof(message)) && strcmp(message, expected) == 0;
+      if (!matches) fprintf(stderr, "query bounds row %zu (strict=%d): %u %.*s\n", i, strict, status, (int)body.len, body.ptr);
+      CHECK(matches);
+      sf_close(&c);
+    }
+  }
+}
+
 /* Reference `decode.rs` (`DecodeError::Refused`), `query_messages.rs` and `query.rs`: the strict profile answers a
- * refused query with production's text; the emulator profile keeps its generic text (and serves the empty `or` and a
- * cursor over the implied order). */
+ * refused filter or vector query with production's text. The emulator profile also accepts the empty `or`. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
 #define SF3_Q(where_and_more) "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]" where_and_more "}}"
 #define SF3_FIELD "\"field\":{\"fieldPath\":\"n\"}"
@@ -1705,9 +1756,6 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"OPERATOR_UNSPECIFIED\",\"filters\":[]}}"),
        "Unsupported CompositeFilter operator.", 400U},
       {SF3_Q(",\"where\":{}"), "Unknown Filter type.", 400U},
-      {SF3_Q(",\"offset\":-1"), "offset is negative", 400U},
-      {SF3_Q(",\"limit\":-1"), "limit is negative", 400U},
-      {SF3_Q(",\"limit\":{\"value\":-2}"), "limit is negative", 400U},
       /* The empty `or`, nested or not; the empty `and` is served. */
       {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"OR\",\"filters\":[]}}"),
        "Composite filter must have at least one sub-filter.", 200U},
@@ -1715,20 +1763,6 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
              "\"filters\":[]}}]}}"),
        "Composite filter must have at least one sub-filter.", 200U},
       {SF3_Q(",\"where\":{\"compositeFilter\":{\"op\":\"AND\",\"filters\":[]}}"), NULL, 200U},
-      /* A cursor positions against the explicit order only. */
-      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
-             "{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"),
-       "Cursor has too many values.", 200U},
-      {SF3_Q(",\"startAt\":{\"values\":[{\"referenceValue\":\"projects/p1/databases/(default)/documents/qn/d1\"}]}"),
-       "Cursor has too many values.", 200U},
-      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"endAt\":{\"values\":[{\"integerValue\":\"1\"}]}"), NULL,
-       200U},
-      {SF3_Q(",\"where\":{\"fieldFilter\":{" SF3_FIELD ",\"op\":\"GREATER_THAN\"," SF3_VALUE "}},\"startAt\":{\"values\":["
-             "{\"integerValue\":\"2\"}]}"),
-       "Cursor has too many values.", 200U},
-      {SF3_Q(",\"orderBy\":[{\"field\":{\"fieldPath\":\"n\"}}],\"startAt\":{\"values\":[{\"integerValue\":\"1\"},"
-             "{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}"),
-       "Cursor has too many values.", 400U},
       /* `findNearest`, in the reference's order: field, vector, measure, limit. */
       {SF3_Q(",\"findNearest\":{\"queryVector\":" SF3_VEC ",\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}"),
        "Invalid empty property path string.", 400U},
@@ -1834,6 +1868,14 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       qn = sn + m5_pb_varint_field(sq + sn, 6U, (uint64_t)(int64_t)-3);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
       CHECK(gmsg != NULL && strcmp(gmsg, strict ? "offset is negative" : "Invalid RunQueryRequest") == 0);
+      /* The non-REST query executor keeps its profile-specific cursor detail. */
+      uint8_t cursor[32], integer[8];
+      size_t in = m5_pb_varint_field(integer, 2U, 1U);
+      size_t cn = fsc_pb_bytes(cursor, 0U, 1U, integer, in);
+      cn = fsc_pb_bytes(cursor, cn, 1U, integer, in);
+      qn = fsc_pb_bytes(sq, sn, 7U, cursor, cn);
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
+      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Cursor has too many values." : "Invalid argument") == 0);
       /* A field filter without an operator, and a unary filter without one. */
       uint8_t ref[32], ff[64], filter[96], uf[64];
       size_t rn = fsc_pb_str(ref, 0U, 2U, "n");
