@@ -1,0 +1,7 @@
+Profile	Destination	Spelling
+Emulator	OtherDatabase	Canonical
+Strict	OtherDatabase	Canonical
+Emulator	OtherProject	Canonical
+Strict	OtherProject	Canonical
+Strict	OtherParent	Proto
+Strict	SameParent	Both

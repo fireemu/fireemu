@@ -20462,6 +20462,72 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_list_collection_ids(void) {
   femu_btree_destroy(&ftree);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_list_collection_ids_cursor_scope(void) {
+  femu_cow_btree_t store;
+  femu_btree_init(&store);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &store));
+  CHECK(femu_services_declare_database(&svc, femu_slice_from_cstr("named")));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1048576U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t reply;
+  const char *root = FSC_DOCS ":listCollectionIds";
+  const char *named = "/v1/projects/p1/databases/named/documents:listCollectionIds";
+  const char *other = "/v1/projects/p2/databases/(default)/documents:listCollectionIds";
+  const char *nested = FSC_DOCS "/outer/missing:listCollectionIds";
+  const char *documents[] = {FSC_DOCS "/alpha/a", FSC_DOCS "/outer/missing/beta/b",
+                              FSC_DOCS "/outer/missing/omega/o", FSC_DOCS "/zeta/z",
+                              "/v1/projects/p1/databases/named/documents/beta/b",
+                              "/v1/projects/p2/databases/(default)/documents/beta/b"};
+  for (size_t i = 0U; i < sizeof(documents) / sizeof(documents[0]); i++) {
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", documents[i], "", "owner", "{\"fields\":{}}", &reply) == 200U);
+  }
+
+  FILE *matrix = fopen("verification/pict/firestore-list-collection-ids.tsv", "r");
+  char row[128];
+  CHECK(matrix != NULL && fgets(row, sizeof(row), matrix) != NULL);
+  unsigned checked = 0U;
+  while (fgets(row, sizeof(row), matrix) != NULL) {
+    char profile[16], destination[16], spelling[16], tok[256], body[640];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, destination, spelling) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool canonical = strcmp(spelling, "Canonical") == 0;
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", "{\"pageSize\":1}", &reply) == 200U);
+    CHECK(fsc_has(reply, "\"collectionIds\":[\"alpha\"]") && fsc_json_str(reply, "nextPageToken", tok, sizeof(tok)));
+    const char *path = root;
+    if (strcmp(destination, "OtherParent") == 0) path = nested;
+    if (strcmp(destination, "OtherDatabase") == 0) path = named;
+    if (strcmp(destination, "OtherProject") == 0) path = other;
+    if (canonical) {
+      CHECK(snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\"}", tok) > 0);
+    } else if (strcmp(spelling, "Both") == 0) {
+      CHECK(snprintf(body, sizeof(body), "{\"page_size\":1,\"pageSize\":2,\"page_token\":\"%s\",\"pageToken\":\"\"}", tok) > 0);
+    } else {
+      CHECK(snprintf(body, sizeof(body), "{\"page_size\":1,\"page_token\":\"%s\",\"request_options\":{}}", tok) > 0);
+    }
+
+    uint16_t status = fsc_req(&svc, &arena, now, "POST", path, "", "owner", body, &reply);
+    if (!strict && !canonical) {
+      CHECK(status == 400U && fsc_has(reply, "Payload isn't valid for request."));
+    } else if (path == named || path == other) {
+      CHECK(status == 400U && fsc_has(reply, "Invalid page token."));
+    } else {
+      CHECK(status == 200U && fsc_has(reply, path == root ? "\"collectionIds\":[\"outer\"]" : "\"collectionIds\":[\"beta\"]"));
+      CHECK(fsc_has(reply, "nextPageToken"));
+    }
+    checked++;
+  }
+  CHECK(checked == 14U && fclose(matrix) == 0);
+  femu_profile_set(&svc.profile, FEMU_PROFILE_STRICT);
+  CHECK(fsc_req(&svc, &arena, now, "POST", root, "", "owner", "{\"read_time\":42}", &reply) == 400U);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&store);
+}
+
 static FEMU_TEST_NOINLINE void test_auth_import_account_display(void) {
   FILE *matrix = fopen("verification/pict/auth-import-display.tsv", "r");
   char row[128];
@@ -27189,6 +27255,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_conformance_list_page_tokens) \
   X(test_fs_conformance_request_query_shape) \
   X(test_fs_conformance_list_collection_ids) \
+  X(test_fs_list_collection_ids_cursor_scope) \
   X(test_auth_import_account_display) \
   X(test_fs_conformance_batch_write) \
   X(test_fs_conformance_grpc_parity) \

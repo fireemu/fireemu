@@ -197,6 +197,9 @@ For a valid signed foreign caller, the REST RunQuery refusal path also decodes t
 
 The REST ListDocuments parameter matrix checks last-value scalar binding, strict proto aliases and accumulated mask paths. `FirestoreListParameterBinding` models decoded parameter sequences and checks that the final consistency selection uses the winning value. The first-value fault reproduces a disagreement. This model leaves token decoding and the transaction or snapshot protocol to their existing checks. REST ListDocuments grows its query storage beyond the shared fixed array when it needs to. The CBMC query-parameter harness compares the pair count with an independent delimiter rule over bounded symbolic byte sequences and checks iterator progress and bounds.
 
+The REST ListCollectionIds matrix checks project and database cursor scope across both profiles, continuation under a different parent in the same database, and strict proto field names. `FirestoreCollectionIdsCursor` models scope equality and epoch invalidation. The model detects a fault that drops database identity. The concrete cursor hash, JSON decoding, and the REST and gRPC bindings are exercised separately by runtime tests.
+
+
 ### Continuation and reservation lifetime
 
 An ordinary account wipe invalidates the in-flight continuations for the installed Auth namespace and removes that namespace's cache entries. Daemon restore and reset advance a generation even while the cache is empty. Publication also checks a named session's current epoch and the selected tenant's live incarnation. Failed or obsolete requests release only their own reservation ticket. Cache expiration and eviction can reuse the same credential key with a new ticket.
