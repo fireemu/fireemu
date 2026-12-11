@@ -388,6 +388,8 @@ schedule_tlc FirestorePipelineSort "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineSort unstable Stable
 schedule_tlc FirestorePipelineSelect "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineSelect omit SelectRemovesNames
+schedule_tlc FirestorePipelineBatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineBatch nocut Bound
 schedule_tlc FirestorePipelineLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineLimit extra Bound
 # femu-registry-end
