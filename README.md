@@ -176,7 +176,7 @@ The adapter passes the configuration to `femu_cli up --config` and prints nothin
 
 The profile and its derived switches (`native/services/femu_profile.h`) are those of the reference's `set_profile` and `set_production_exact` (`config.rs`), and every product reads them from `services.profile`. `GET /v1/capabilities` reports `profile`, `productionExact`, `version` and the 22 `developmentDefaults` with their sources, as the reference's manifest does, and the daemon prints the reference's banner line (`  profile: strict (behaves like production Firebase where the official emulators do not)`).
 
-The default profile is `emulator`, unlike the reference (whose default is `strict`): the products of this build do not yet act on the strict switches, so selecting `strict` today changes what is reported, not what is answered (the daemon says so on stderr). The default becomes `strict` once Auth, Firestore, Storage, Functions, App Check and Rules each implement their strict behaviour.
+CLI startup defaults to the `strict` profile with development defaults. Set `profile` to `emulator` explicitly for the official emulator compatibility profile. `productionExact` is opt-in and requires `strict`. The daemon reports the selected profile on startup.
 
 ### Adding routes without touching the dispatchers
 
@@ -194,9 +194,9 @@ Every listener except the Functions port admits a browser request only when it c
 
 - `--http-port` is the control plane. It also serves Identity Toolkit, Secure Token and `/emulator/v1/projects/...`, as the reference does; with `--require-control-token` the control and emulator-management routes still need the token.
 - `--firestore-port` serves Firestore (REST and gRPC) and, for older clients, Auth and Storage.
-- `--storage-port` serves Storage with the reference's emulator profile. Its GCS JSON API dialect (`/storage/v1`, `/upload`, `/download`, `copyTo`, `rewriteTo`, bucket listing) treats every caller as the owner and evaluates no rules, and it accepts unsigned (`alg: none`) ID tokens without checking `exp`, as the official emulator does. Any page served from another loopback origin can therefore read and write every object through it. The data port's Storage routes keep requiring `Bearer owner` for that dialect.
+- Under an explicit `emulator` profile, `--storage-port` serves the reference's emulator Storage dialect. Its GCS JSON API dialect (`/storage/v1`, `/upload`, `/download`, `copyTo`, `rewriteTo`, bucket listing) treats every caller as the owner and evaluates no rules, and it accepts unsigned (`alg: none`) ID tokens without checking `exp`, as the official emulator does. Any page served from another loopback origin can therefore read and write every object through it. The data port's Storage routes keep requiring `Bearer owner` for that dialect.
 
-ID tokens follow the reference's emulator profile, which is the official emulator's trust model: the emulator issues unsigned (`alg: none`) tokens, and any process on the loopback interface can mint its own. What such a self-made token gets:
+Under the `emulator` profile, ID tokens follow the official emulator's trust model: the emulator issues unsigned (`alg: none`) tokens, and any process on the loopback interface can mint its own. What such a self-made token gets:
 
 | Product | Accepted when | Caller | Revocation and accounts |
 | --- | --- | --- | --- |

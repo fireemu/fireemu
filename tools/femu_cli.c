@@ -1290,6 +1290,10 @@ static int cmd_up(int argc, char **argv) {
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
+  femu_profile_t default_profile = {0};
+  femu_profile_set(&default_profile, FEMU_PROFILE_STRICT);
+  femu_profile_set_production_exact(&default_profile, false);
+  cfg.profile = &default_profile;
   cfg.http_port = 9099U;
   cfg.firestore_port = 8080U;
   cfg.functions_port = 5001U;
@@ -1532,7 +1536,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
-  femu_profile_kind_t kind = cfg.profile != NULL ? cfg.profile->kind : FEMU_PROFILE_EMULATOR;
+  femu_profile_kind_t kind = cfg.profile->kind;
   printf("%s\n", femu_profile_banner_line(kind));
   fflush(stdout);
   if (kind == FEMU_PROFILE_STRICT) {
