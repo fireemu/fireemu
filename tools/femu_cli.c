@@ -1110,6 +1110,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     cfg->storage_port_enabled = true;
     cfg->storage_port = c->storage_port;
   }
+  cfg->has_clock_start = c->has_clock_start;
   if (c->has_clock_start || c->clock_frozen) {
     struct timespec ts;
     (void)clock_gettime(CLOCK_REALTIME, &ts);
@@ -1541,6 +1542,7 @@ static int cmd_up(int argc, char **argv) {
 
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
+    cfg.has_clock_start = true;
     if (femu_i128_cmp(cfg.firestore_create_time, cfg.clock_start) > 0) {
       char created[FEMU_RFC3339_MAX_BYTES], start[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(cfg.firestore_create_time, false, created, NULL);

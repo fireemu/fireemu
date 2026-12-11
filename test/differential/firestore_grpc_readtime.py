@@ -65,11 +65,13 @@ def rpc(host, method, request, root):
     return status, bodyfile.read_bytes()
 
 
-def probe(binary, reference, profile, rows, creation_offset=None):
+def probe(binary, reference, profile, rows, creation_offset=None, epoch_realtime=False):
     with tempfile.TemporaryDirectory() as directory:
         root = pathlib.Path(directory)
         ready, config = root / "ready", root / "fireemu.json"
         settings = {"schemaVersion": 1, "profile": profile, "daemon": {"clockStart": "2026-02-01T08:00:00Z"}}
+        if epoch_realtime:
+            settings["daemon"] = {"clockStart": "1970-01-01T00:00:00Z", "clock": "realtime"}
         if creation_offset is not None:
             creation = {-1: "2026-02-01T07:59:59Z", 0: "2026-02-01T08:00:00Z"}[creation_offset]
             settings["firestore"] = {"databaseCreateTime": creation}
@@ -92,12 +94,14 @@ def probe(binary, reference, profile, rows, creation_offset=None):
             def request(target, method, path, payload, token="owner"):
                 conn = http.client.HTTPConnection(target, timeout=4)
                 try:
-                    conn.request(method, path, json.dumps(payload), {
+                    body = None if payload is None else json.dumps(payload)
+                    conn.request(method, path, body, {
                         "Content-Type": "application/json", "Authorization": f"Bearer {token}"
                     })
                     response = conn.getresponse()
                     body = response.read()
                     assert response.status == 200, (response.status, body)
+                    return json.loads(body)
                 finally:
                     conn.close()
 
@@ -108,6 +112,10 @@ def probe(binary, reference, profile, rows, creation_offset=None):
             def update(value):
                 request(host, "PATCH", f"/v1/{DOCUMENT.decode()}",
                         {"fields": {"v": {"integerValue": str(value)}}})
+
+            if epoch_realtime:
+                clock = request(control.netloc, "GET", "/v1/sessions/default", None, started["controlToken"])["clock"]
+                return clock["running"], clock["clock"].startswith("1970-01-01T00:00:")
 
             if creation_offset is not None:
                 creation_seconds = START + creation_offset
@@ -149,12 +157,14 @@ def probe(binary, reference, profile, rows, creation_offset=None):
                 child.wait(6)
 
 
-def startup_refusal(binary, reference, profile, creation):
+def startup_refusal(binary, reference, profile, creation, epoch_realtime=False):
     with tempfile.TemporaryDirectory() as directory:
         config = pathlib.Path(directory) / "fireemu.json"
         ready = pathlib.Path(directory) / "ready"
+        daemon = ({"clockStart": "1970-01-01T00:00:00Z", "clock": "realtime"} if epoch_realtime
+                  else {"clockStart": "2026-02-01T08:00:00Z"})
         config.write_text(json.dumps({
-            "schemaVersion": 1, "profile": profile, "daemon": {"clockStart": "2026-02-01T08:00:00Z"},
+            "schemaVersion": 1, "profile": profile, "daemon": daemon,
             "firestore": {"databaseCreateTime": creation},
         }))
         args = [binary, "up", "--config", config, "--only", "firestore", "--owner-stdin",
@@ -199,6 +209,19 @@ for profile in ("emulator", "strict"):
         if expected != actual:
             differences += 1
             print(profile, repr(creation), "Rust", expected, "C", actual)
-    print(f"{profile}: compared {len(invalid_creation)} startup refusals")
+    reference_clock = probe(args.reference.resolve(), True, profile, (), epoch_realtime=True)
+    native_clock = probe(args.native.resolve(), False, profile, (), epoch_realtime=True)
+    assert reference_clock == (True, True), reference_clock
+    if reference_clock != native_clock:
+        differences += 1
+        print(profile, "realtime epoch clock", "Rust", reference_clock, "C", native_clock)
+    future_epoch = "1970-01-01T00:00:00.000001Z"
+    expected = startup_refusal(args.reference.resolve(), True, profile, future_epoch, epoch_realtime=True)
+    actual = startup_refusal(args.native.resolve(), False, profile, future_epoch, epoch_realtime=True)
+    assert expected[0] and not expected[1] and expected[2]
+    if expected != actual:
+        differences += 1
+        print(profile, "realtime epoch refusal", "Rust", expected, "C", actual)
+    print(f"{profile}: compared the realtime epoch clock and {len(invalid_creation) + 1} startup refusals")
 print(f"Compared {len(rows)} PICT rows, {differences} differences across the matrix and startup refusals")
 raise SystemExit(1 if differences else 0)

@@ -59,6 +59,7 @@ typedef struct {
   const char *ready_file;    /* Optional atomic `ready.json` path */
   const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
+  bool has_clock_start;     /* Distinguishes an explicit Unix epoch from an unset realtime start. */
   bool pinned_clock;         /* `true` = start frozen at `clock_start`; `false` = follow monotonic */
   femu_i128_t clock_start;
   bool has_firestore_create_time;
