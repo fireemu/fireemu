@@ -436,6 +436,9 @@ schedule_tlc_violation StorageResumableSpill lost-owner FileOwnership
 schedule_tlc StorageSharedResumable "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSharedResumable reject-shared SharedChunkedAccepted
 schedule_tlc_violation StorageSharedResumable retained-file CancelledReleasesFile
+schedule_tlc StorageGcsCancelRoute "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageGcsCancelRoute empty-is-missing UploadIdStatus
+schedule_tlc_violation StorageGcsCancelRoute swap-route RouteOwnsState
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches

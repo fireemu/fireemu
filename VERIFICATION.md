@@ -468,3 +468,7 @@ A Storage-listener upload session keeps the accepted prefix in memory until an a
 ### Resumable Storage across listeners
 
 With the spill setting enabled, chunked Storage POST and PUT requests on the shared data listener use the existing chunk parser and body admission path. GCS DELETE with an upload ID reaches the session cancellation handler on either listener. The public differential uses the reference's dedicated Storage endpoint as the protocol oracle and alternates both native listeners across initiation, chunk receipt, status, finalization or cancellation, and readback. The TLC model checks that shared chunked receipt is admitted, cancellation releases the file, and finalization retains published content. Negative models reject the shared chunked request or retain a cancelled file.
+
+### GCS cancellation IDs and object deletion
+
+The GCS upload collection interprets DELETE as session cancellation on both listeners, including when spilling is disabled. A missing upload ID yields 400 and a supplied empty or unknown ID yields 404. The differential fixture compares the response and the resulting session offset and object data against Rust for cancellation and object deletion. The TLC model checks that cancellation preserves the published object and object deletion preserves the active upload. Negative controls collapse empty and missing IDs and route object deletion to cancellation. The model abstracts parsing, admission, and storage.
