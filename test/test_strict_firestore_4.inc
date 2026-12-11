@@ -2249,13 +2249,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
                           SF4_WORDED("\"Document '" SF4_NAME "c/d' cannot be written because its size (1,048,577 bytes) "
                                      "exceeds the maximum allowed size of 1,048,576 bytes.\"")));
 
-    /* A map key that is empty or over 1,500 bytes is refused while the request is decoded, in both profiles, with
-     * the generic text (the reference words it as an invalid nested entity of the top-level property). */
-    CHECK(sf4_fields_case(&c, "empty key", "{\"m\":{\"mapValue\":{\"fields\":{\"\":{\"integerValue\":\"1\"}}}}}", 400U, NULL));
+    /* Both profiles identify the top-level property when a nested map key is empty or exceeds 1,500 bytes. */
+    CHECK(sf4_fields_case(&c, "empty key", "{\"m\":{\"mapValue\":{\"fields\":{\"\":{\"integerValue\":\"1\"}}}}}", 400U, "Property m contains an invalid nested entity."));
     n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"n\":{\"mapValue\":{\"fields\":{\"");
     n = sf4_fill(f, CAP, n, 'k', 1501U);
     (void)sf4_appendf(f, CAP, n, "\":{\"integerValue\":\"1\"}}}}}}}}");
-    CHECK(sf4_fields_case(&c, "key over 1500 bytes", f, 400U, NULL));
+    CHECK(sf4_fields_case(&c, "key over 1500 bytes", f, 400U, "Property m contains an invalid nested entity."));
 
     /* A key of a map an array holds: 1,494 bytes is written, 1,495 is refused under the strict profile only. */
     n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"");
@@ -2385,8 +2384,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_limit_wording_edges(void)
     CHECK(sf4_fields_case(&c, "bytes over the limit", b, 400U, "\"The value of property \\\"b\\\" is longer than 1048487 bytes.\""));
     free(b);
   }
-  /* A nested key of 1,500 bytes is a valid name: its implied path is what passes 1,500 bytes (1,501 is refused while
-   * the request is decoded, test_strict_firestore_4_value_limit_refusals). */
+  /* A nested key of 1,500 bytes is a valid name: its implied path is what passes 1,500 bytes (1,501 is refused as an invalid nested entity, test_strict_firestore_4_value_limit_refusals). */
   {
     size_t n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{\"");
     n = sf4_fill(f, CAP, n, 'k', 1500U);
