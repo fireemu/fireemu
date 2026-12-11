@@ -1,4 +1,5 @@
 #include "femu_order_key.h"
+#include "femu_map_key_policy.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1186,7 +1187,7 @@ static int cmp_raw_map_items(const void *pa, const void *pb) {
 static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
                                           uint32_t depth,
                                           femu_arena_t *arena,
-                                          femu_value_t *out_val) {
+                                          femu_value_t *out_val, femu_map_key_error_t *key_error) {
   if (rv == NULL || rv->active_fno == 0U) {
     return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
   }
@@ -1253,7 +1254,7 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       }
       size_t i = 0U;
       for (pb_raw_array_node_t *n = rv->u.arr.head; n != NULL; n = n->next) {
-        femu_codec_err_t err = convert_raw_value(n->elem, depth + 1U, arena, &items[i++]);
+        femu_codec_err_t err = convert_raw_value(n->elem, depth + 1U, arena, &items[i++], key_error);
         if (err != FEMU_CODEC_OK) return err;
       }
       out_val->kind = FEMU_VAL_ARRAY;
@@ -1350,17 +1351,12 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
       if (entries == NULL || vals == NULL) return FEMU_CODEC_ERR_OOM;
 
       for (size_t i = 0U; i < unique_count; i++) {
-        /* Match `FieldPath::from_segments` + `decode.rs:319`: control characters are always
-           rejected first; keys > 1500 bytes defer `SegmentTooLong` to write/query context before
-           reserved-segment checks, while keys <= 1500 bytes reject `__.*__` (`len >= 4`). */
-        if (femu_utf8_has_control_char(items[i].key)) {
-          return FEMU_CODEC_ERR_INVALID_FIELD_NAME;
+        uint32_t reason = femu_fs_map_key_classify(items[i].key, items[i].val && items[i].val->active_fno == 2U);
+        if (reason != 0U) {
+          if (key_error) *key_error = (femu_map_key_error_t){reason, items[i].key};
+          return reason == 3U ? FEMU_CODEC_ERR_INVALID_FIELD_NAME : FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
         }
-        if (items[i].key.len <= FEMU_MAX_ID_UTF8_BYTES &&
-            femu_is_dunder_reserved(items[i].key.ptr, items[i].key.len)) {
-          return FEMU_CODEC_ERR_RESERVED_FIELD_NAME;
-        }
-        femu_codec_err_t err = convert_raw_value(items[i].val, depth + 1U, arena, &vals[i]);
+        femu_codec_err_t err = convert_raw_value(items[i].val, depth + 1U, arena, &vals[i], key_error);
         if (err != FEMU_CODEC_OK) return err;
         entries[i].key = items[i].key;
         entries[i].value = &vals[i];
@@ -1381,9 +1377,10 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
   }
 }
 
-femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
+femu_codec_err_t femu_pb_decode_firestore_value_ex(femu_slice_t wire_bytes,
                                                 femu_arena_t *arena,
-                                                femu_value_t *out_val) {
+                                                femu_value_t *out_val, femu_map_key_error_t *key_error) {
+  if (key_error) *key_error = (femu_map_key_error_t){0};
   if (arena == NULL || out_val == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
@@ -1409,7 +1406,11 @@ femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
   if (werr != FEMU_CODEC_OK) {
     return werr;
   }
-  return convert_raw_value(&root, 0U, arena, out_val);
+  return convert_raw_value(&root, 0U, arena, out_val, key_error);
+}
+
+femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes, femu_arena_t *arena, femu_value_t *out_val) {
+  return femu_pb_decode_firestore_value_ex(wire_bytes, arena, out_val, NULL);
 }
 
 #endif /* !C2PULSE */

@@ -178,6 +178,13 @@ femu_codec_err_t femu_firestore_validate_vector_write(const femu_value_t *val);
  *     control characters on all deduplicated `MapValue` keys, rejecting reserved `__.*__` names up
  *     to `1,500` bytes, and deferring empty or `> 1,500`-byte key checks to write vs. query context,
  *     matching `FieldPath::from_segments` + `decode.rs`) on the final merged value. */
+typedef struct {
+  uint32_t reason;
+  femu_slice_t key;
+} femu_map_key_error_t;
+
+femu_codec_err_t femu_pb_decode_firestore_value_ex(femu_slice_t wire_bytes, femu_arena_t *arena,
+                                                   femu_value_t *out_val, femu_map_key_error_t *key_error);
 femu_codec_err_t femu_pb_decode_firestore_value(femu_slice_t wire_bytes,
                                                 femu_arena_t *arena,
                                                 femu_value_t *out_val);
