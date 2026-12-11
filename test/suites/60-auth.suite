@@ -16,3 +16,4 @@ test_m8_refresh_token_mac
 test_m8_token_shapes
 test_m8_token_audience_per_project
 test_auth_admin_config_guard
+test_auth_import_account_display

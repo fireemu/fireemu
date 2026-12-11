@@ -912,10 +912,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_api_keys(void) {
 
 /* --- What an account's answer reports --- */
 
-/* `user_json` (identity_toolkit.rs 10882-10942): under strict an account an administrator created or imported reports
- * `disabled` even when false, and its `validSince`; so does one whose sessions were revoked (the administrator's
- * `validSince`). The emulator profile keeps `disabled` only when true and `validSince` only with a password or a
- * custom-token sign-in. */
+/* An imported account reports `disabled` and `validSince` in both profiles (`import_user_record` and
+ * `user_json`). Strict also reports them for direct administrator creation, and reports `validSince` after
+ * the administrator revokes sessions. */
 static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
   for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
     sac_env_t e;
@@ -937,8 +936,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
                          "{\"users\":[{\"localId\":\"imported\",\"email\":\"imp@example.com\"}]}") == 200U);
     CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"imported\"]}") == 200U);
-    CHECK(sac_has(&e, "\"disabled\":false") == strict);
-    CHECK(sac_has(&e, "\"validSince\":") == strict);
+    CHECK(sac_has(&e, "\"disabled\":false"));
+    CHECK(sac_has(&e, "\"validSince\":"));
     /* An anonymous account: neither, until the administrator revokes its sessions. */
     CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
                   "{\"returnSecureToken\":true}") == 200U);

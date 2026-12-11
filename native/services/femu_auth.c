@@ -4853,11 +4853,11 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     /* `import_user_record`: the emulator's `validSince` is the row's own second. */
     rec.has_emulator_valid_since = rec.has_valid_since;
     rec.emulator_valid_since_sec = rec.valid_since_sec;
-    /* Strict: an imported account is one an administrator created, revoked when its `validSince` is past its
-     * creation second (`import_users`, store.rs 2999-3001). */
+    /* Both profiles record the import as administrative creation and expose its verification flag. */
+    rec.admin_created = true;
+    rec.email_verified_recorded = true;
+    /* Strict: the imported account is revoked when its `validSince` is past its creation second. */
     if (strict) {
-      rec.admin_created = true;
-      rec.email_verified_recorded = true;
       rec.tokens_revoked = rec.has_valid_since && rec.has_created_at &&
                            rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
     }

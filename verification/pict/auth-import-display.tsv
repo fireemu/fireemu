@@ -1,0 +1,14 @@
+Profile	Flags	Operation
+Emulator	Omitted	Fresh
+Emulator	Omitted	Duplicate
+Emulator	Omitted	Overwrite
+Emulator	Omitted	Update
+Strict	Omitted	Overwrite
+Strict	False	Duplicate
+Emulator	True	Overwrite
+Emulator	False	Update
+Strict	True	Fresh
+Emulator	True	Duplicate
+Strict	False	Overwrite
+Strict	False	Fresh
+Strict	True	Update
