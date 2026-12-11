@@ -1,0 +1,16 @@
+Profile	DefaultBucket	Buckets
+emulator	omitted	omitted
+strict	omitted	omitted
+exact	omitted	omitted
+exact	both	empty
+exact	appspot.com	repeated
+exact	firebasestorage.app	repeated
+emulator	firebasestorage.app	omitted
+strict	omitted	repeated
+emulator	appspot.com	omitted
+emulator	both	omitted
+strict	firebasestorage.app	empty
+strict	appspot.com	empty
+emulator	omitted	empty
+strict	both	repeated
+emulator	both	repeated

@@ -28,7 +28,7 @@ PRIORITY_KEYS = {
     "auth.apiKeys", "auth.allowUnsignedCustomTokens",
     "auth.allowUnsignedIdTokens", "pubsub.authentication.localBearerToken",
     "pubsub.deadLetterAuthorization",
-    "storage.maxStoredBytes",
+    "storage.maxStoredBytes", "storage.buckets", "storage.defaultBucket",
 }
 
 RUNTIME_GAPS = {
