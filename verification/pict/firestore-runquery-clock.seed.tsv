@@ -1,0 +1,7 @@
+Profile	QueryResult	WriteDatabase	ReadDatabase
+Emulator	Empty	Default	Same
+Strict	Nonempty	Default	Same
+Strict	Empty	Named	Same
+Emulator	Nonempty	Named	Same
+Emulator	Empty	Named	Other
+Strict	Nonempty	Default	Other

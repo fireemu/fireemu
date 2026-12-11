@@ -11,4 +11,4 @@ Count	Explain	Before	None
 Count	Transaction	Before	None
 AllZero	Transaction	Same	None
 CountWithSum	Explain	Same	None
-Count	Latest	Before	RunQuery
+Count	Latest	Before	AnalyzeQuery

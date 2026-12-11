@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+QueryResult: Empty, Nonempty
+WriteDatabase: Default, Named
+ReadDatabase: Same, Other

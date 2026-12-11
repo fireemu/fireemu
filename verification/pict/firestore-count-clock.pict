@@ -1,4 +1,4 @@
 Aggregations: Count, Positive, CountsWithZero, AllZero, Sum, CountWithSum
 Read: Latest, Explicit, Explain, Transaction
 EarlierCommit: Before, Same
-EarlierRead: None, RunQuery
+EarlierRead: None, AnalyzeQuery
