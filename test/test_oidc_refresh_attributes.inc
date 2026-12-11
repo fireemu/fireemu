@@ -6,7 +6,8 @@
   X(test_oidc_refresh_attributes_budget)           \
   X(test_oidc_refresh_attributes_signed_time)      \
   X(test_oidc_refresh_attributes_depth)            \
-  X(test_oidc_refresh_attributes_deleted_tenant)
+  X(test_oidc_refresh_attributes_deleted_tenant)   \
+  X(test_oidc_refresh_attributes_delete_oom)
 
 static void ora_check_token(a8_env_t *x, const char *token, const char *attributes, int64_t began) {
   femu_json_val_t payload, expected;
@@ -330,4 +331,39 @@ static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_deleted_tenant(void)
   x.e.svc.profile.auth_sessions = NULL;
   femu_sessions_destroy(registry);
   sac_close(&x.e);
+}
+
+static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_delete_oom(void) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  a8_env_t x;
+  a8_open(&x, SAC_EXACT);
+  const char *first = ora_sign_in(&x, ",\"fixture\":\"first\"");
+  const char *uid = sa2_member(&x.e, "localId");
+  const char *second = ora_sign_in(&x, ",\"fixture\":\"second\"");
+  CHECK(strcmp(sa2_member(&x.e, "localId"), uid) == 0);
+  const char *body = sa5_fmt(&x.e, "{\"localId\":\"%s\"}", uid);
+  const char *route = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete";
+  const char *query = "key=fake-api-key";
+  uint64_t charged = ora_charge(&x, 2ULL);
+  /* The first write succeeded on the fork. Fail the second marker, then fail the accounting row. */
+  for (unsigned fail_in = 2U; fail_in <= 3U; fail_in++) {
+    const femu_btree_node_t *root = x.e.svc.auth_store.root;
+    uint64_t version = x.e.svc.auth_store.commit_version;
+    size_t entries = x.e.svc.auth_store.entry_count;
+    femu_auth_test_oidc_refresh_limits(16384ULL, 33554432ULL, fail_in);
+    uint16_t status = sac_owner_post(&x.e, route, body);
+    femu_auth_test_oidc_refresh_limits(16384ULL, 33554432ULL, 0U);
+    CHECK(status == 500U);
+    CHECK(x.e.svc.auth_store.root == root);
+    CHECK(x.e.svc.auth_store.commit_version == version && x.e.svc.auth_store.entry_count == entries);
+    CHECK(ora_charge(&x, 2ULL) == charged && a8_users(&x) == 1L);
+    (void)ora_refresh(&x, query, first, "{\"fixture\":\"first\"}", A8_NOW);
+    (void)ora_refresh(&x, query, second, "{\"fixture\":\"second\"}", A8_NOW);
+  }
+  CHECK(sac_owner_post(&x.e, route, body) == 200U);
+  CHECK(ora_charge(&x, 2ULL) == 2ULL * 229ULL && a8_users(&x) == 0L);
+  ora_expect_refresh_refusal(&x, query, first, "USER_NOT_FOUND");
+  ora_expect_refresh_refusal(&x, query, second, "USER_NOT_FOUND");
+  sac_close(&x.e);
+#endif
 }

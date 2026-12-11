@@ -1261,7 +1261,7 @@ static bool auth_oidc_refresh_tombstone(femu_slice_t key, femu_slice_t row, void
   femu_slice_t tombstone = femu_slice_from_cstr(kOidcRefreshDeleted);
   if (femu_slice_eq(row, tombstone)) return true;
   if (row.len <= tombstone.len || row.len - tombstone.len > del->charged - del->freed ||
-      femu_btree_upsert(del->staged, key, tombstone, NULL) != FEMU_STORE_OK) {
+      !auth_oidc_refresh_put(del->staged, key, tombstone)) {
     del->ok = false;
     return false;
   }
