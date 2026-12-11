@@ -203,6 +203,28 @@ mod tests {
     }
 
     #[test]
+    fn answers_copied_to_a_different_key_are_recomputed() {
+        let dir = Scratch::new();
+        let cases = vec![b"rules".to_vec()];
+        let old_executable = [0; 32];
+        let current_executable = [1; 32];
+        let previous = cache_path(&dir.0, &cache_key(&old_executable, &cases));
+        let current = cache_path(&dir.0, &cache_key(&current_executable, &cases));
+        run(Some(&dir.0), &old_executable, &cases, || {
+            (vec!["ok".to_owned()], true)
+        });
+        fs::copy(previous, current).unwrap();
+
+        let fresh = || (vec!["err\t61\t62".to_owned()], true);
+        let compared = run(Some(&dir.0), &current_executable, &cases, fresh);
+        assert_eq!(compared, ["err\t61\t62"]);
+        let reused = run(Some(&dir.0), &current_executable, &cases, || {
+            panic!("the new reference response should be cached")
+        });
+        assert_eq!(reused, compared);
+    }
+
+    #[test]
     fn cache_directory_read_and_rename_failure_keeps_fresh_result() {
         let dir = Scratch::new();
         let cases = vec![b"one".to_vec()];
