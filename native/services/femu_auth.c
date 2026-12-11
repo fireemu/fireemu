@@ -4843,6 +4843,110 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   return NULL;
 }
 
+/* The first artifact slice admits only ordinary, credential-free accounts. Failures never include their data. */
+const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_i128_t now,
+                                               femu_arena_t *arena) {
+  femu_json_val_t parsed;
+  const char *invalid = "invalid ordinary Auth account artifact";
+  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
+      parsed.u.object_val.count != 2U ||
+      !femu_slice_eq(auth_json_str_member(&parsed, "kind"), femu_slice_from_cstr("identitytoolkit#DownloadAccountResponse"))) {
+    return invalid;
+  }
+  const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
+  if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
+  if (users->u.array_val.count > 1U) return "only one ordinary account is supported";
+  if (users->u.array_val.count == 0U) return NULL;
+  const femu_json_val_t *row = &users->u.array_val.items[0];
+  if (row->kind != FEMU_JSON_OBJECT) return invalid;
+  static const char *const keys[] = {
+      "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince",
+  };
+  for (size_t i = 0U; i < row->u.object_val.count; i++) {
+    femu_slice_t key = row->u.object_val.members[i].key;
+    size_t known = 0U;
+    while (known < sizeof(keys) / sizeof(keys[0]) && !femu_slice_eq(key, femu_slice_from_cstr(keys[known]))) known++;
+    if (known == sizeof(keys) / sizeof(keys[0])) return "unsupported Auth account fields";
+  }
+  auth_user_rec_t rec;
+  uint64_t unused_enrollment = 0U;
+  if (auth_batch_row_user(svc, row, NULL, now, arena, &unused_enrollment, &rec) != NULL ||
+      !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec.created_at_ms) ||
+      !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec.valid_since_sec)) {
+    return invalid;
+  }
+  rec.admin_created = true;
+  rec.email_verified_recorded = true;
+  rec.display_name_empty = rec.display_name.ptr != NULL && rec.display_name.len == 0U;
+  rec.photo_url_empty = rec.photo_url.ptr != NULL && rec.photo_url.len == 0U;
+  rec.has_emulator_valid_since = true;
+  rec.emulator_valid_since_sec = rec.valid_since_sec;
+  rec.tokens_revoked = rec.valid_since_sec > auth_millis_whole_second(rec.created_at_ms);
+  rec.token_version = svc->next_token_version;
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->auth_store, &staged);
+  if (!auth_staged_put_user(&staged, &rec, arena)) {
+    femu_btree_destroy(&staged);
+    return "out of memory";
+  }
+  femu_btree_adopt_fork(&svc->auth_store, &staged);
+  svc->next_token_version++;
+  return NULL;
+}
+
+typedef struct {
+  femu_sbuf_t *output;
+  femu_arena_t *arena;
+  const char *error;
+  bool written;
+} auth_artifact_export_t;
+
+static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
+  auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
+  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/"))) return true;
+  if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
+    export->error = "unsupported additional Auth state";
+    return false;
+  }
+  if (export->written) {
+    export->error = "only one ordinary account is supported";
+    return false;
+  }
+  femu_json_val_t parsed;
+  if (femu_json_parse(value, export->arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) {
+    export->error = "invalid stored Auth account";
+    return false;
+  }
+  auth_user_rec_t rec;
+  parse_stored_user(&parsed, &rec);
+  if (auth_has_password(&rec) || rec.phone_number.len != 0U || rec.provider_count != 0U ||
+      rec.mfa_factors != NULL || rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
+      rec.has_last_login_at || rec.has_last_refresh_at || !rec.has_created_at || !rec.has_valid_since) {
+    export->error = "unsupported Auth account fields";
+    return false;
+  }
+  rec.admin_created = true;
+  rec.email_verified_recorded = true;
+  export->written = auth_put_account_info(export->output, &rec, export->arena, FEMU_PROFILE_EMULATOR);
+  if (!export->written) export->error = "out of memory";
+  return export->written;
+}
+
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out) {
+  femu_sbuf_t output;
+  femu_sbuf_init(&output, arena, 256U);
+  (void)femu_sbuf_puts(&output, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[");
+  auth_artifact_export_t export = {&output, arena, NULL, false};
+  femu_range_bound_t bound = {FEMU_BOUND_UNBOUNDED, femu_slice_from_cstr("")};
+  (void)femu_btree_range_scan(&svc->auth_store, bound, bound, false, 0U, 0U, auth_artifact_export_one, &export);
+  if (export.error != NULL) {
+    femu_sbuf_free(&output);
+    return export.error;
+  }
+  (void)femu_sbuf_puts(&output, "]}");
+  return femu_sbuf_finish_arena(&output, out) ? NULL : "out of memory";
+}
+
 /* Why a row that parsed is still not imported, or NULL: its address (unless `shares_email`: production's import
  * takes an address another account holds, `allow_shared_email`), number or federated identity belongs to another
  * account, or its uid exists and the request does not overwrite. */

@@ -3950,6 +3950,11 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
 }
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
+  return femu_server_init_with_auth_import(srv, cfg, femu_slice_from_bytes(NULL, 0U));
+}
+
+bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_config_t *cfg,
+                                       femu_slice_t auth_accounts) {
   if (srv == NULL || cfg == NULL) return false;
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
@@ -4054,6 +4059,16 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->services.has_grpc_fs_created_ns = true;
   srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
                                                                      : femu_vclock_sample(&srv->clock, init_mono);
+
+  if (auth_accounts.ptr != NULL) {
+    const char *refusal = femu_auth_artifact_import_accounts(&srv->services, auth_accounts,
+                                                             start, &srv->scratch_arena);
+    if (refusal != NULL) {
+      fprintf(stderr, "femu_cli up: cannot import Auth accounts: %s\n", refusal);
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);
