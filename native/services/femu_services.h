@@ -816,6 +816,25 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
                                         size_t *out_framed_len,
                                         bool *out_mutated);
 
+/* ExecutePipeline returns a snapshot-backed producer to the transport. Each pull transfers
+ * one heap-owned framed message, or NULL and zero bytes at EOF. */
+typedef struct femu_grpc_producer femu_grpc_producer_t;
+bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len);
+bool femu_grpc_producer_done(const femu_grpc_producer_t *producer);
+void femu_grpc_producer_free(femu_grpc_producer_t *producer);
+bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
+                                        femu_slice_t grpc_path,
+                                        femu_slice_t auth_header,
+                                        femu_slice_t pb_req,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        uint32_t *out_grpc_status,
+                                        const char **out_grpc_msg,
+                                        uint8_t **out_framed_heap,
+                                        size_t *out_framed_len,
+                                        bool *out_mutated,
+                                        femu_grpc_producer_t **out_producer);
+
 /* Bidirectional gRPC `Listen` & `Write` stream lifecycle and step handlers */
 bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
                                       bool *out_is_listen,
