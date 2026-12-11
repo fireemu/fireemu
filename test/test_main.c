@@ -20200,6 +20200,21 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
   const char *last_error = "{\"writes\":[{},{\"update\":{\"name\":\"" FSC_NAME "/batch/last\",\"fields\":{\"v\":{\"integerValue\":\"bad\"}}}}]}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", last_error, &body) == 400U);
   CHECK(fsc_has(body, "writes[1].update.fields[0].value.integer_value"));
+  /* Parsing the same shape costs the same with either key. Checking one later field for a conversion error
+   * must not allocate a copy to sort it while diagnosing the earlier empty write. */
+  size_t used[2];
+  for (size_t i = 0U; i < 2U; ++i) {
+    char request[256];
+    CHECK(snprintf(request, sizeof(request), "{\"writes\":[{},{\"update\":{\"name\":\"" FSC_NAME "/batch/last\",\"%s\":{\"v\":{\"integerValue\":1}}}}]}",
+                   i == 0U ? "unused" : "fields") > 0);
+    femu_arena_t scratch;
+    CHECK(femu_arena_init(&scratch, 65536U));
+    CHECK(fsc_req(&svc, &scratch, now, "POST", FSC_DOCS ":batchWrite", "", "owner", request, &body) == 400U);
+    CHECK(fsc_has(body, "empty write operation"));
+    used[i] = scratch.total_used;
+    femu_arena_destroy(&scratch);
+  }
+  CHECK(used[0] == used[1]);
   femu_json_val_t parsed;
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"z\":1,\"a\":2,\"z\":3}"), &arena, &parsed) == FEMU_JSON_OK);
   const femu_json_member_t *items = parsed.u.object_val.members;
