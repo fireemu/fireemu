@@ -1099,11 +1099,11 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
 /* --- Firestore JSON <-> `femu_value_t` Codec --- */
 
 static bool parse_i64_decimal_slice(femu_slice_t s, int64_t *out) {
-  if (s.len == 0U) return false;
+  if (s.len == 0U || s.len > 24U) return false;
   size_t i = 0U;
   bool neg = false;
-  if (s.ptr[0] == '-' || s.ptr[0] == '+') {
-    neg = s.ptr[0] == '-';
+  if (s.ptr[0] == '-') {
+    neg = true;
     i = 1U;
   }
   if (i >= s.len) return false;
@@ -1120,6 +1120,7 @@ static bool parse_i64_decimal_slice(femu_slice_t s, int64_t *out) {
   return true;
 }
 
+static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out);
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* A JSON conversion error precedes Firestore's map-key rules. Keep the protobuf path as a stack;
@@ -1140,8 +1141,9 @@ static void fs_json_value_path_write(svc_buf_t *buf, const fs_json_value_path_t 
   (void)sbuf_puts(buf, path->suffix);
 }
 
-static const char *fs_json_integer_problem(const femu_json_val_t *v, const fs_json_value_path_t *path, femu_arena_t *arena) {
-  if (v->kind != FEMU_JSON_OBJECT || v->u.object_val.count != 1U) return NULL;
+static const char *fs_json_value_problem(const femu_json_val_t *v, const fs_json_value_path_t *path, femu_arena_t *arena) {
+  if (v->kind != FEMU_JSON_OBJECT) return "a value must be an object with exactly one *Value key";
+  if (v->u.object_val.count != 1U) return "a value must have exactly one *Value key";
   const femu_json_member_t *member = &v->u.object_val.members[0];
   const femu_json_val_t *payload = member->value;
   if (femu_slice_eq(member->key, femu_slice_from_cstr("integerValue"))) {
@@ -1149,7 +1151,7 @@ static const char *fs_json_integer_problem(const femu_json_val_t *v, const fs_js
     if (payload->kind != FEMU_JSON_STRING)
       return payload->kind == FEMU_JSON_DOUBLE ? "integerValue must be an int64" : "integerValue must be a string or number";
     int64_t parsed;
-    if (parse_i64_decimal_slice(payload->u.str_val, &parsed)) return NULL;
+    if (fs_rust_parse_int(payload->u.str_val, INT64_MIN, INT64_MAX, &parsed)) return NULL;
     femu_slice_t quoted;
     if (femu_json_write(payload, arena, &quoted) != FEMU_JSON_OK) return NULL;
     if (!path) return fs_fmt(arena, "integerValue %.*s is not an int64", (int)quoted.len, (const char *)quoted.ptr);
@@ -1161,39 +1163,47 @@ static const char *fs_json_integer_problem(const femu_json_val_t *v, const fs_js
     return fs_fmt(arena, "Invalid value at '%.*s.integer_value' (TYPE_INT64), %.*s", (int)field.len,
                   (const char *)field.ptr, (int)quoted.len, (const char *)quoted.ptr);
   }
-  if (payload->kind != FEMU_JSON_OBJECT) return NULL;
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("booleanValue")))
+    return payload->kind == FEMU_JSON_BOOL ? NULL : "booleanValue must be a boolean";
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("referenceValue")))
+    return payload->kind == FEMU_JSON_STRING ? NULL : "referenceValue must be a string";
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("stringValue")))
+    return payload->kind == FEMU_JSON_STRING ? NULL : "stringValue must be a string";
   bool map = femu_slice_eq(member->key, femu_slice_from_cstr("mapValue"));
   if (!map && !femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue"))) return NULL;
+  if (payload->kind != FEMU_JSON_OBJECT) return map ? "mapValue must be an object" : "arrayValue must be an object";
   const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr(map ? "fields" : "values"));
-  if (!items || items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return NULL;
+  if (payload->u.object_val.count > (items ? 1U : 0U)) return "Payload isn't valid for request.";
+  if (!items || items->kind == FEMU_JSON_NULL) return NULL;
+  if (items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return map ? "fields must be an object" : "arrayValue.values must be an array";
   size_t count = map ? items->u.object_val.count : items->u.array_val.count;
   for (size_t i = 0U; i < count; i++) {
     fs_json_value_path_t nested = {path, map ? ".map_value.fields" : ".array_value.values", i, map ? ".value" : ""};
     const femu_json_val_t *item = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
-    const char *message = fs_json_integer_problem(item, path ? &nested : NULL, arena);
+    const char *message = fs_json_value_problem(item, path ? &nested : NULL, arena);
     if (message) return message;
   }
   return NULL;
 }
 
-static const char *fs_document_integer_problem(const femu_json_val_t *fields, const fs_json_value_path_t *write,
+static const char *fs_document_value_problem(const femu_json_val_t *fields, const fs_json_value_path_t *write,
                                               femu_arena_t *arena) {
   if (!fields || fields->kind != FEMU_JSON_OBJECT) return NULL;
   for (size_t i = 0U; i < fields->u.object_val.count; i++) {
     fs_json_value_path_t field = {write, write ? ".update.fields" : "document.fields", i, ".value"};
-    const char *problem = fs_json_integer_problem(fields->u.object_val.members[i].value, &field, arena);
+    const char *problem = fs_json_value_problem(fields->u.object_val.members[i].value, &field, arena);
     if (problem) return problem;
   }
   return NULL;
 }
 
-static const char *fs_writes_integer_problem(const femu_json_val_t *writes, femu_arena_t *arena) {
+static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_arena_t *arena) {
   for (size_t i = 0U; i < writes->u.array_val.count; i++) {
     const femu_json_val_t *update = femu_json_object_get(&writes->u.array_val.items[i], femu_slice_from_cstr("update"));
     if (!update) continue;
     const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
     fs_json_value_path_t write = {NULL, "writes", i, ""};
-    const char *problem = fs_document_integer_problem(fields, &write, arena);
+    const char *problem = fs_document_value_problem(fields, &write, arena);
     if (problem) return problem;
   }
   return NULL;
@@ -1257,7 +1267,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
     int64_t iv = 0LL;
     if (pay->kind == FEMU_JSON_INT64) iv = pay->u.int64_val;
     else if (pay->kind == FEMU_JSON_STRING) {
-      if (!parse_i64_decimal_slice(pay->u.str_val, &iv)) return false;
+      if (!fs_rust_parse_int(pay->u.str_val, INT64_MIN, INT64_MAX, &iv)) return false;
     } else {
       return false;
     }
@@ -8005,7 +8015,7 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
       const femu_json_val_t *value = jf->u.object_val.members[i].value;
       if (!fs_json_to_value_ex(value, arena, &vs[i], out_oom)) {
         if (create_problem && !*out_oom)
-          *create_problem = fs_document_integer_problem(jf, NULL, arena);
+          *create_problem = fs_document_value_problem(jf, NULL, arena);
         return false;
       }
       ents[i].key = svc_arena_dup(arena, k);
@@ -11602,7 +11612,7 @@ static bool rest_batch_write(femu_services_t *svc,
     bool op_oom = false;
     if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
       if (!op_oom) {
-        const char *problem = fs_writes_integer_problem(jwrites, arena);
+        const char *problem = fs_writes_value_problem(jwrites, arena);
         if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
       }
       FS_LIST_FAIL(op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
@@ -11654,7 +11664,7 @@ static bool rest_batch_write(femu_services_t *svc,
 static const char kFsUnknownFieldOperator[] = "unknown field filter operator";
 /* A member the document value decoder refuses: answered with the generic text. */
 static const char kFsQueryValueRefused[] = "Invalid argument";
-static const char kFsQueryIntegerRefused[] = "Invalid integer literal";
+static const char kFsQueryJsonRefused[] = "Invalid JSON value";
 static const char kFsQueryOom[] = "Out of memory";
 
 typedef struct {
@@ -11747,10 +11757,10 @@ static const char *fs_rq_field_reference(const femu_json_val_t *v) {
 static const char *fs_rq_value(const femu_json_val_t *v, femu_arena_t *arena) {
   femu_value_t decoded;
   if (femu_fs_json_to_value(v, arena, &decoded)) return NULL;
-  const char *parse_error = fs_json_integer_problem(v, NULL, arena);
+  const char *parse_error = fs_json_value_problem(v, NULL, arena);
   if (parse_error) {
     s_fs_map_detail = parse_error;
-    return kFsQueryIntegerRefused;
+    return kFsQueryJsonRefused;
   }
   return s_fs_map_detail ? s_fs_map_detail : kFsQueryValueRefused;
 }
@@ -12981,7 +12991,7 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
   }
   const char *refusal = fs_rq_body(body, aggregation, counts_checked, arena);
   if (refusal == NULL) return false;
-  if (refusal == kFsQueryIntegerRefused) {
+  if (refusal == kFsQueryJsonRefused) {
     if (production && fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) return true;
     refusal = s_fs_map_detail;
   }
@@ -14130,7 +14140,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           bool op_oom = false;
           if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
             if (!op_oom) {
-              const char *problem = fs_writes_integer_problem(jwrites, arena);
+              const char *problem = fs_writes_value_problem(jwrites, arena);
               if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
             }
             return reply_svc_err(svc, op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
