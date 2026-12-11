@@ -159,7 +159,8 @@ verify_kernel "femu_cel" "native/cel/femu_cel.c" \
 # 12. femu_tx_pal.h + femu_storage_pal.h + femu_services.c (11 kernels)
 verify_kernel "femu_services" "native/services/femu_services.c" \
   femu_tx_pack_u64_be femu_tx_unpack_u64_be femu_agg_is_zero_count femu_agg_clamp_up_to femu_find_nearest_valid_limit femu_tx_incarnation_matches \
-  femu_storage_boundary_len_valid femu_storage_rules_list_version_ok femu_storage_fb_prefix_valid femu_storage_next_metageneration femu_auth_query_slice_window
+  femu_storage_boundary_len_valid femu_storage_rules_list_version_ok femu_storage_fb_prefix_valid femu_storage_next_metageneration femu_auth_query_slice_window \
+  femu_storage_first_unfolded_index
 
 # 13. femu_functions_pal.h + femu_functions.c (5 kernels)
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \

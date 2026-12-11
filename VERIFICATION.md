@@ -117,6 +117,10 @@ PAL checks the explicit zero-cap predicate and the exact minimum used to clamp a
 
 The REST query integration is checked against the Rust daemon on loopback and with a PICT matrix of aggregation composition, read options, and authorization. A protobuf response test checks the shared gRPC timestamp and result. These adapter tests cover the sequencing between the verified predicate and existing query admission. The bounded `FirestoreZeroCountClock` model checks that an ordinary all-zero count preserves the read clock floor and leaves a following frozen-time commit unchanged. Its legacy configuration observes the read clock and violates that invariant.
 
+## GCS zero-size emulator pages
+
+PAL proves that the continuation scan stays between its input cursor and the list length, skips only folded prefixes, and returns the first object or the end. CBMC checks the production scan for all arrays of up to four symbolic flags and all admitted cursor positions, including empty input. The adapter's token membership check, folding and JSON projection are exercised by the PICT tests and a live Rust HTTP comparison.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions & OS Syscall Wrappers**:

@@ -1,0 +1,12 @@
+Objects	Delimiter	Token
+empty	none	missing
+empty	slash	unknown
+direct	none	last
+nested	slash	missing
+nested	none	nested
+mixed	slash	missing
+mixed	slash	last
+mixed	slash	prefix
+mixed	slash	nested
+mixed	slash	unknown
+mixed	none	prefix

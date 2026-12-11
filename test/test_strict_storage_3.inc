@@ -20,6 +20,7 @@
   X(test_strict_storage3_versions_listing)      \
   X(test_strict_storage3_versions_filters)      \
   X(test_strict_storage3_list_filters)          \
+  X(test_strict_storage3_gcs_zero_page) \
   X(test_strict_storage3_trailing_delimiter)    \
   X(test_strict_storage3_list_resume)           \
   X(test_strict_storage3_list_glob)             \
@@ -1167,6 +1168,65 @@ static void s3_put_names(s2_env_t *s, const char *const *names, size_t n) {
     target[at] = '\0';
     (void)s3_upload(s, target, "fire");
   }
+}
+
+static void s3_gcs_zero_row(const char *objects, const char *delimiter, const char *cursor) {
+  static const char *const k_direct[] = {"p/a", "p/d"};
+  static const char *const k_nested[] = {"p/b/", "p/b/1", "p/b/2", "p/z/1"};
+  bool direct = strcmp(objects, "direct") == 0 || strcmp(objects, "mixed") == 0;
+  bool nested = strcmp(objects, "nested") == 0 || strcmp(objects, "mixed") == 0;
+  bool slash = strcmp(delimiter, "slash") == 0;
+  const char *query = slash ? "prefix=p%2F&maxResults=0&delimiter=%2F" : "prefix=p%2F&maxResults=0";
+  const char *token = "";
+  const char *next = direct ? "p/a" : nested && !slash ? "p/b/" : NULL;
+  if (strcmp(cursor, "first") == 0) token = "p%2Fa";
+  if (strcmp(cursor, "last") == 0) {
+    token = "p%2Fd";
+    if (direct) next = "p/d";
+  }
+  if (strcmp(cursor, "prefix") == 0) token = "p%2Fb%2F";
+  if (strcmp(cursor, "nested") == 0) token = "p%2Fb%2F1";
+  if (nested && !slash && strcmp(cursor, "prefix") == 0) next = "p/b/";
+  if (nested && !slash && strcmp(cursor, "nested") == 0) next = "p/b/1";
+  if (strcmp(cursor, "unknown") == 0) token = "p%2Fzz";
+
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  (void)s3_upload(&s, "outside.txt", "x");
+  if (direct) s3_put_names(&s, k_direct, sizeof(k_direct) / sizeof(k_direct[0]));
+  if (nested) s3_put_names(&s, k_nested, sizeof(k_nested) / sizeof(k_nested[0]));
+  CHECK(s3_list(&s, query, token) == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#objects") && !s3_has(&s, "items"));
+  if (slash && nested) CHECK(s3_names_are(&s, "prefixes", "p/b/,p/z/"));
+  else CHECK(!s3_has(&s, "prefixes"));
+  if (next != NULL) CHECK(s3_str_is(&s, "nextPageToken", next));
+  else CHECK(!s3_has(&s, "nextPageToken"));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage3_gcs_zero_page(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-zero-page.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Objects\tDelimiter\tToken\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char objects[16], delimiter[16], token[16];
+    CHECK(sscanf(line, "%15s %15s %15s", objects, delimiter, token) == 3);
+    s3_gcs_zero_row(objects, delimiter, token);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 11U);
+  CHECK(fclose(table) == 0);
+
+  /* Each stored object forms a distinct prefix, so the scan reaches the end of the allocation. */
+  static const char *const k_names[] = {"p/b/1", "p/z/1"};
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  s3_put_names(&s, k_names, sizeof(k_names) / sizeof(k_names[0]));
+  CHECK(s3_list(&s, "prefix=p%2F&maxResults=0&delimiter=%2F", "") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "p/b/,p/z/") && !s3_has(&s, "nextPageToken") && !s3_has(&s, "items"));
+  s2_close(&s);
 }
 
 static const char *const k_s3_trailing[] = {"tl/d1/", "tl/d1/a.txt", "tl/d2/a.txt", "tl/f.txt"};
