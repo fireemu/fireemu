@@ -12103,6 +12103,34 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
   CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
   CHECK(strstr((const char *)response, "\"queue:demo-m7-us-central1-taskManage\":{\"completedLastMin\":0") != NULL);
 
+  static const struct { const char *method, *suffix, *status, *detail; } routes[] = {
+      {"GET", "?responseView=FULL", "405 Method Not Allowed", NULL},
+      {"GET", "/tasks?pageSize=1&pageToken=unused", "405 Method Not Allowed", NULL},
+      {"POST", ":pause", "404 Not Found", "named taskManage:pause in demo-m7/us-central1"},
+      {"POST", ":resume", "404 Not Found", "named taskManage:resume in demo-m7/us-central1"},
+  };
+  for (size_t i = 0U; i < sizeof(routes) / sizeof(routes[0]); i++) {
+    int n = snprintf(req, sizeof(req), "%s /projects/demo-m7/locations/us-central1/queues/taskManage%s HTTP/1.1\r\n"
+        "Host: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", routes[i].method, routes[i].suffix);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+    CHECK(got > 0U && strstr((const char *)response, routes[i].status) != NULL);
+    if (routes[i].detail) CHECK(strstr((const char *)response, routes[i].detail) != NULL);
+  }
+  static const char queue_list[] =
+      "GET /projects/demo-m7/locations/us-central1/queues?pageSize=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  got = loopback_exchange_eof(srv, task_port, (const uint8_t *)queue_list, sizeof(queue_list) - 1U, response, sizeof(response));
+  CHECK(got > 0U && strstr((const char *)response, "404 Not Found") != NULL);
+  if (!strict) {
+    static const char task_read[] =
+        "GET /projects/demo-m7/locations/us-central1/queues/taskManage/tasks/unknown?responseView=FULL&other=x HTTP/1.1\r\n"
+        "Host: localhost\r\nConnection: close\r\n\r\n";
+    got = loopback_exchange_eof(srv, task_port, (const uint8_t *)task_read, sizeof(task_read) - 1U, response, sizeof(response));
+    CHECK(got > 0U && strstr((const char *)response, "404 Not Found") != NULL);
+    CHECK(strstr((const char *)response, "text/html; charset=utf-8") != NULL);
+    CHECK(strstr((const char *)response, "/tasks/unknown?responseView=FULL&amp;other=x</pre>") != NULL);
+  }
+
   FILE *rows = fopen("verification/pict/functions-tasks-admin.tsv", "r");
   char row[96];
   CHECK(rows != NULL && fgets(row, sizeof(row), rows) != NULL);

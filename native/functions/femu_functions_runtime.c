@@ -4637,6 +4637,24 @@ static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, co
                            &changed) == FEMU_STORE_OK && changed;
 }
 
+static void rt_task_unserved_method(fn_dynbuf_t *out, const femu_http1_req_t *req) {
+  fn_db_puts(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+                  "<title>Error</title>\n</head>\n<body>\n<pre>Cannot ");
+  fn_db_append(out, (const char *)req->method.ptr, req->method.len);
+  fn_db_puts(out, " ");
+  for (size_t i = 0U; i < req->target.len; i++) {
+    switch (req->target.ptr[i]) {
+      case '&': fn_db_puts(out, "&amp;"); break;
+      case '<': fn_db_puts(out, "&lt;"); break;
+      case '>': fn_db_puts(out, "&gt;"); break;
+      case '"': fn_db_puts(out, "&quot;"); break;
+      case '\'': fn_db_puts(out, "&#39;"); break;
+      default: fn_db_append(out, (const char *)req->target.ptr + i, 1U); break;
+    }
+  }
+  fn_db_puts(out, "</pre>\n</body>\n</html>\n");
+}
+
 static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                                const femu_http1_req_t *req) {
   (void)ctx;
@@ -4644,6 +4662,7 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
   const char *reason = "Not Found";
   uint16_t status = 404U;
   bool json_error = false;
+  bool html_error = false;
   bool strict = false;
   bool production_response = false;
   fn_dynbuf_t answer;
@@ -4673,7 +4692,8 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
   femu_rest_path_t path;
   if (memchr(req->path_raw.ptr, '%', req->path_raw.len) == NULL &&
       femu_rest_split_and_decode_path(req->path_raw, &arena, &path) == FEMU_WIRE_OK &&
-      path.custom_method.len == 0U && (path.segment_count >= 6U && path.segment_count <= 8U) &&
+      (path.custom_method.len == 0U || path.segment_count == 6U) &&
+      (path.segment_count >= 6U && path.segment_count <= 8U) &&
       rt_slice_eq_cstr(path.segments[0], "projects") && rt_slice_eq_cstr(path.segments[2], "locations") &&
       rt_slice_eq_cstr(path.segments[4], "queues") &&
       (path.segment_count == 6U || rt_slice_eq_cstr(path.segments[6], "tasks"))) {
@@ -4682,7 +4702,7 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
     bool enqueue = path.segment_count == 7U;
     bool item = path.segment_count == 8U;
     const femu_fn_def_t *queue = NULL;
-    if (rt != NULL && rt_slice_eq_cstr(path.segments[1], srv->project_id)) {
+    if (rt != NULL && path.custom_method.len == 0U && rt_slice_eq_cstr(path.segments[1], srv->project_id)) {
       for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
         const femu_fn_def_t *def = &rt->task_definitions[i];
         if (rt_slice_eq_cstr(path.segments[3], def->region) &&
@@ -4714,6 +4734,9 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
           error = strict ? "Requested entity was not found." : "Tried to remove a task that doesn't exist";
         }
       }
+    } else if (item && !strict) {
+      rt_task_unserved_method(&answer, req);
+      html_error = !answer.oom;
     } else if (item || !rt_slice_eq_cstr(req->method, "POST")) {
       status = 405U;
       reason = error = "Method Not Allowed";
@@ -4728,9 +4751,12 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
     } else if (queue == NULL) {
       fn_dynbuf_t message;
       fn_db_init(&message, 0U);
-      fn_db_printf(&message, "no onTaskDispatched function named %.*s in %.*s/%.*s",
-                   (int)path.segments[5].len, (const char *)path.segments[5].ptr,
-                   (int)path.segments[1].len, (const char *)path.segments[1].ptr,
+      fn_db_printf(&message, "no onTaskDispatched function named %.*s",
+                   (int)path.segments[5].len, (const char *)path.segments[5].ptr);
+      if (path.custom_method.len != 0U) {
+        fn_db_printf(&message, ":%.*s", (int)path.custom_method.len, (const char *)path.custom_method.ptr);
+      }
+      fn_db_printf(&message, " in %.*s/%.*s", (int)path.segments[1].len, (const char *)path.segments[1].ptr,
                    (int)path.segments[3].len, (const char *)path.segments[3].ptr);
       if (!message.oom) {
         fn_db_puts(&answer, "{\"error\":");
@@ -4770,12 +4796,13 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
     reason = "Internal Server Error";
     error = "out of memory";
   }
-  const char *type = production_response && (success || json_error) ? "application/json; charset=UTF-8" :
+  const char *type = html_error ? "text/html; charset=utf-8" :
+                     production_response && (success || json_error) ? "application/json; charset=UTF-8" :
                      success && rt_slice_eq_cstr(req->method, "DELETE") ? "application/json; charset=utf-8" :
                      (success || json_error) ? "application/json" : "text/plain; charset=utf-8";
   femu_product_verdict_t verdict = rt_tasks_reply(
       srv, conn, req, status, success ? "OK" : reason, type,
-      success || json_error ? femu_slice_from_bytes((const uint8_t *)answer.buf, answer.len) : femu_slice_from_cstr(error));
+      success || json_error || html_error ? femu_slice_from_bytes((const uint8_t *)answer.buf, answer.len) : femu_slice_from_cstr(error));
   fn_db_free(&answer);
   femu_arena_destroy(&arena);
   return verdict;
