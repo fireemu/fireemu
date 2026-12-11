@@ -10095,6 +10095,7 @@ static int fs_listed_doc_cmp(const void *a, const void *b) {
 typedef struct {
   int64_t page_size;      /* as requested; 0 asks for the default */
   bool show_missing;
+  bool rest_diagnostics;
   femu_slice_t order_by;  /* comma-separated `field [asc|desc]` clauses */
   femu_fs_mask_t mask;
   femu_slice_t page_token; /* empty: the first page */
@@ -10110,6 +10111,11 @@ typedef struct {
   size_t count;
   femu_slice_t next_page_token;
 } fs_list_documents_page_t;
+
+static femu_svc_err_t fs_list_input_error(femu_services_t *svc, const fs_list_documents_req_t *req, const char *message) {
+  return req->rest_diagnostics ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message)
+                               : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message);
+}
 
 /* `ListDocuments` of collection `col_id` below `parent_rel`. Authorization is the same `list`
  * proof a query gets, with the page size as the limit the rules see; the names of missing
@@ -10129,7 +10135,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   out_page->next_page_token = femu_slice_from_cstr("");
   size_t page_size = 0U;
   if (!fs_resolve_page_size(req->page_size, FEMU_FS_MAX_LIST_PAGE_SIZE, &page_size)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Page size must be nonnegative.");
+    return fs_list_input_error(svc, req, "Page size must be nonnegative.");
   }
   bool show_missing = req->show_missing;
   femu_slice_t order_text = req->order_by;
@@ -10144,8 +10150,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (orders == NULL) return FEMU_SVC_ERR_OOM;
   size_t order_cnt = 0U;
   if (!fs_parse_list_order_by(order_text, orders, order_cap, &order_cnt)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   fs_fmt(arena, "Invalid order by clause \"%.*s\".", (int)order_text.len, (const char *)order_text.ptr));
+    return fs_list_input_error(svc, req,
+                               fs_fmt(arena, "Invalid order by clause \"%.*s\".", (int)order_text.len, (const char *)order_text.ptr));
   }
   /* Production refuses a field ordered twice (`order-and-mask#order-by-duplicate`); the emulator profile orders by
    * the first. */
@@ -10215,8 +10221,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (req->page_token.len > 0U) {
     // tmt:ignore[comparison-boundary] order values in a token for an unordered listing are refused either way (no place, or the arity)
     if (!fs_page_token_decode(req->page_token, identity, arena, &after, order_cnt > 0U ? &after_values : NULL)) {
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                     fs_page_token_is_ours(req->page_token, arena) ? kFsTokenForeign : kFsTokenMalformed);
+      if (!fs_page_token_is_ours(req->page_token, arena)) return fs_list_input_error(svc, req, kFsTokenMalformed);
+      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTokenForeign);
     }
     /* Order values, when the token has them: one per clause of the order, ending in the name of
      * the entry itself. */
@@ -10428,6 +10434,109 @@ static bool fs_list_query_scalar(const fs_query_parameters_t *qp, const char *na
   return found;
 }
 
+static const char *fs_tc_timestamp_problem(femu_slice_t text);
+static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s);
+
+static bool fs_reply_list_diagnostic(svc_buf_t *message,
+                                     const char *field,
+                                     uint16_t *out_status,
+                                     const char **out_reason,
+                                     const char **out_ct,
+                                     femu_slice_t *out_body) {
+  femu_arena_t *arena = message->arena;
+  femu_slice_t text;
+  if (sbuf_finish_arena(message, &text)) {
+    svc_buf_t b;
+    sbuf_init(&b, arena, 256U);
+    (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+    (void)sbuf_put_json_str(&b, text);
+    if (field != NULL) {
+      (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\","
+                         "\"fieldViolations\":[{");
+      if (field[0] != '\0') {
+        (void)sbuf_puts(&b, "\"field\":");
+        (void)sbuf_put_json_str(&b, femu_slice_from_cstr(field));
+        (void)sbuf_put_byte(&b, ',');
+      }
+      (void)sbuf_puts(&b, "\"description\":");
+      (void)sbuf_put_json_str(&b, text);
+      (void)sbuf_puts(&b, "}]}]");
+    }
+    (void)sbuf_puts(&b, "}}");
+    if (sbuf_finish_arena(&b, out_body)) {
+      *out_status = 400U;
+      *out_reason = "Bad Request";
+      *out_ct = "application/json";
+      return true;
+    }
+  }
+  return reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+}
+
+static void fs_list_parameter_message(svc_buf_t *b, const char *field, const char *type, femu_slice_t value) {
+  (void)sbuf_puts(b, "Invalid value at '");
+  (void)sbuf_puts(b, field);
+  (void)sbuf_puts(b, "' (");
+  (void)sbuf_puts(b, type);
+  (void)sbuf_puts(b, "), \"");
+  bool cut;
+  int n = fs_echo_len(value, &cut);
+  (void)sbuf_put(b, value.ptr, (size_t)n);
+  if (cut) (void)sbuf_puts(b, "...");
+  (void)sbuf_put_byte(b, '"');
+}
+
+static bool fs_list_time_digit(femu_slice_t text, size_t at) {
+  return at < text.len && text.ptr[at] >= '0' && text.ptr[at] <= '9';
+}
+
+/* The clock parser reports the failing offset. Resolve the expected token for the REST diagnostic. */
+static const char *fs_list_time_expected(femu_slice_t text, size_t at) {
+  static const char *const kSyntax[] = {
+      "four-digit year", "four-digit year", "four-digit year", "four-digit year", "'-' after year",
+      "two-digit month", "two-digit month", "'-' after month", "two-digit day", "two-digit day",
+      "'T' date-time separator", "two-digit hour", "two-digit hour", "':' after hour",
+      "two-digit minute", "two-digit minute", "':' after minute", "two-digit second", "two-digit second",
+  };
+  if (at < sizeof(kSyntax) / sizeof(kSyntax[0])) {
+    if (fs_list_time_digit(text, at)) {
+      switch (at) {
+        case 5U: return "month 01-12";
+        case 8U: return "valid day of month";
+        case 11U: return "hour 00-23";
+        case 14U: return "minute 00-59";
+        case 17U: return "second 00-59";
+        default: break;
+      }
+    }
+    return kSyntax[at];
+  }
+  size_t zone = 19U;
+  if (text.len > zone && text.ptr[zone] == '.') {
+    zone++;
+    if (!fs_list_time_digit(text, zone)) return "fractional digits after '.'";
+    while (zone < at && fs_list_time_digit(text, zone)) zone++;
+    if (zone == 29U && fs_list_time_digit(text, zone)) return "at most nine fractional digits";
+  }
+  if (zone == at || zone >= text.len) return "'Z' or numeric offset";
+  if (text.ptr[zone] == '+' || text.ptr[zone] == '-') {
+    switch (at - zone) {
+      case 1U:
+      case 2U: return "two-digit offset hour";
+      case 3U: return "':' in offset";
+      case 4U:
+      case 5U: return "two-digit offset minute";
+      case 6U:
+        if (text.ptr[zone + 1U] > '2' ||
+            (text.ptr[zone + 1U] == '2' && text.ptr[zone + 2U] > '3') ||
+            text.ptr[zone + 4U] > '5') return "offset within +-23:59";
+        break;
+      default: break;
+    }
+  }
+  return "end of input";
+}
+
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */
 static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t proj,
@@ -10460,6 +10569,7 @@ static bool rest_list_documents(femu_services_t *svc,
 
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
+  lreq.rest_diagnostics = true;
   const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   femu_slice_t v;
   if (fs_list_query_scalar(&params, "pageSize", strict ? "page_size" : NULL, &v)) {
@@ -10468,15 +10578,17 @@ static bool rest_list_documents(femu_services_t *svc,
     femu_slice_t digits = plus ? femu_slice_from_bytes(v.ptr + 1U, v.len - 1U) : v;
     if ((plus && digits.len > 0U && digits.ptr[0] == '-') || !parse_i64_decimal_slice(digits, &lreq.page_size) ||
         lreq.page_size > INT32_MAX || lreq.page_size < INT32_MIN) {
-      (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                    fs_fmt(arena, "Invalid value at 'page_size' (TYPE_INT32), \"%.*s\"", (int)v.len, (const char *)v.ptr));
-      FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+      svc_buf_t message;
+      sbuf_init(&message, arena, 128U);
+      fs_list_parameter_message(&message, "page_size", "TYPE_INT32", v);
+      return fs_reply_list_diagnostic(&message, "page_size", out_status, out_reason, out_content_type, out_body);
     }
   }
   if (fs_list_query_scalar(&params, "showMissing", strict ? "show_missing" : NULL, &v) && !fs_parse_bool_param(v, &lreq.show_missing)) {
-    (void)fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                  fs_fmt(arena, "Invalid value at 'show_missing' (TYPE_BOOL), \"%.*s\"", (int)v.len, (const char *)v.ptr));
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    svc_buf_t message;
+    sbuf_init(&message, arena, 128U);
+    fs_list_parameter_message(&message, "show_missing", "TYPE_BOOL", v);
+    return fs_reply_list_diagnostic(&message, "show_missing", out_status, out_reason, out_content_type, out_body);
   }
   lreq.order_by = femu_slice_from_cstr("");
   (void)fs_list_query_scalar(&params, "orderBy", strict ? "order_by" : NULL, &lreq.order_by);
@@ -10490,11 +10602,47 @@ static bool rest_list_documents(femu_services_t *svc,
   femu_slice_t q_rt = femu_slice_from_cstr("");
   lreq.has_transaction = fs_list_query_scalar(&params, "transaction", NULL, &q_tx);
   lreq.has_read_time = fs_list_query_scalar(&params, "readTime", strict ? "read_time" : NULL, &q_rt);
-  if (lreq.has_transaction && (q_tx.len == 0U || femu_base64_std_decode(q_tx, arena, &lreq.transaction) != FEMU_CRYPTO_OK)) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  size_t offset = 0U;
+  bool bad_time = lreq.has_read_time && femu_parse_rfc3339(q_rt, &lreq.read_time, &offset) != FEMU_CLOCK_OK;
+  const char *problem = strict && bad_time ? fs_tc_timestamp_problem(q_rt) : NULL;
+  if (problem != NULL || (lreq.has_transaction && lreq.has_read_time)) {
+    svc_buf_t message;
+    sbuf_init(&message, arena, 256U);
+    if (problem != NULL) {
+      (void)sbuf_puts(&message, "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), "
+                               "Field 'read_time', ");
+      (void)sbuf_puts(&message, problem);
+      return fs_reply_list_diagnostic(&message, "read_time", out_status, out_reason, out_content_type, out_body);
+    }
+    (void)sbuf_puts(&message,
+                    "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'");
+    return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
-  if (lreq.has_read_time && femu_parse_rfc3339(q_rt, &lreq.read_time, NULL) != FEMU_CLOCK_OK) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  if (lreq.has_transaction) {
+    if (q_tx.len == 0U) {
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", "missing transaction",
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    femu_crypto_err_t result = femu_base64_std_decode(q_tx, arena, &lreq.transaction);
+    if (result == FEMU_CRYPTO_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+    if (result != FEMU_CRYPTO_OK) {
+      svc_buf_t message;
+      sbuf_init(&message, arena, 128U);
+      (void)sbuf_puts(&message, "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for ");
+      (void)sbuf_put_json_str(&message, q_tx);
+      return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
+    }
+  }
+  if (bad_time) {
+    svc_buf_t message;
+    sbuf_init(&message, arena, 256U);
+    (void)sbuf_puts(&message, "invalid timestamp ");
+    fs_put_rust_debug_str(&message, q_rt);
+    const char *suffix = fs_fmt(arena, ": invalid RFC 3339 timestamp at byte %zu: expected %s",
+                               offset, fs_list_time_expected(q_rt, offset));
+    if (suffix == NULL) message.oom = true;
+    else (void)sbuf_puts(&message, suffix);
+    return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
   }
   fs_list_documents_page_t page;
   femu_svc_err_t lerr =
