@@ -121,13 +121,13 @@ def publish(directory, name, data, replace=False):
 
 
 @contextmanager
-def state_lock(directory):
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(".seed-state-lock", flags, 0o600, dir_fd=directory)
+def state_lock(directory, *, shared=False):
+    access = os.O_RDONLY if shared else os.O_RDWR | os.O_CREAT
+    fd = os.open(".seed-state-lock", access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("cache state lock is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -198,9 +198,11 @@ def seed(source, destination, identity):
             skipped += 1
         else:
             verified[name] = proof
-    if read_regular(source, ATTEMPT, 128) != attempt or has_run(source):
-        raise ValueError("source verification changed during import")
-    copied = sum(publish(destination, name, proof) for name, proof in verified.items())
+    # The final check and destination publication must precede any later source begin.
+    with state_lock(source, shared=True):
+        if read_regular(source, ATTEMPT, 128) != attempt or has_run(source):
+            raise ValueError("source verification changed during import")
+        copied = sum(publish(destination, name, proof) for name, proof in verified.items())
     print(f"[cbmc] cache seed: {copied} copied, {len(verified) - copied} existing, {skipped} invalid")
 
 

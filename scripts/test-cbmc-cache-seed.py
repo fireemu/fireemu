@@ -2,11 +2,15 @@
 """Exercise worktree cache seeding with synthetic completion evidence."""
 
 import csv
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+
+sys.dont_write_bytecode = True
 
 WORKSPACE = Path(__file__).resolve().parent.parent
 HELPER = WORKSPACE / "scripts/cbmc-cache-seed.py"
@@ -84,6 +88,74 @@ def check_active_and_symlink(root):
     assert (source / STAMP).read_bytes() == SUCCESS
 
 
+LOCK_PROBE = """
+from pathlib import Path
+import importlib.util
+import sys
+
+sys.dont_write_bytecode = True
+helper_path, source, checkpoint = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("cbmc_seed_probe", helper_path)
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+native = helper.fcntl.flock
+
+def observe(fd, flags):
+    try:
+        native(fd, flags | helper.fcntl.LOCK_NB)
+    except BlockingIOError:
+        checkpoint.write_text("blocked")
+        native(fd, flags)
+    else:
+        checkpoint.write_text("acquired")
+
+helper.fcntl.flock = observe
+with helper.cache_dir(source) as directory:
+    helper.begin(directory, "fixture")
+"""
+
+
+def check_begin_during_publish(root):
+    source_tree, target_tree = root / "source", root / "target"
+    source, target = cache(source_tree), cache(target_tree)
+    (source / STAMP).write_bytes(SUCCESS)
+    record(source_tree)
+    checkpoint = root / "lock-observed"
+    spec = importlib.util.spec_from_file_location("cbmc_seed_test", HELPER)
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    native = helper.publish
+    children = []
+    observations = []
+
+    def publish(directory, name, data):
+        command = [sys.executable, "-c", LOCK_PROBE, str(HELPER), str(source_tree), str(checkpoint)]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        children.append(process)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and process.poll() is None:
+            if checkpoint.exists() and (result := checkpoint.read_text()):
+                observations.append(result)
+                break
+            time.sleep(0.01)
+        if not observations and checkpoint.exists():
+            observations.append(checkpoint.read_text())
+        return native(directory, name, data)
+
+    helper.publish = publish
+    try:
+        with helper.cache_dir(source_tree) as source_dir, helper.cache_dir(target_tree) as target_dir:
+            helper.seed(source_dir, target_dir, "env-a")
+    finally:
+        for child in children:
+            stdout, stderr = child.communicate(timeout=5)
+            assert child.returncode == 0, (stdout, stderr)
+    assert observations == ["blocked"], observations
+    assert (target / STAMP).read_bytes() == SUCCESS
+    assert action(target_tree, "seed", "env-a", source_tree).returncode == 1
+    assert (target / STAMP).read_bytes() == SUCCESS
+
+
 def main():
     with (WORKSPACE / "verification/pict/cbmc-cache-seed.tsv").open() as cases:
         for row in csv.DictReader(cases, delimiter="\t"):
@@ -106,6 +178,9 @@ def main():
         recovery = action(root, "begin", "run.recovery")
         assert recovery.returncode == 0 and recovery.stdout.split()[1] == "1"
     print("Earlier completion and cache-only recovery rejected")
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-seed-lock-check-") as path:
+        check_begin_during_publish(Path(path))
+    print("A later begin waits for publication without withdrawing imported evidence")
 
 
 if __name__ == "__main__":
