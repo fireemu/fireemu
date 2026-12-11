@@ -431,6 +431,7 @@ typedef struct {
   femu_http_header_t headers[FEMU_SERVER_ROUTE_MAX_HEADERS];
   size_t header_count;
   femu_slice_t body;
+  char clock_body[FEMU_RFC3339_MAX_BYTES + 80U]; /* Dispatch-frame storage for reentrant clock notifications. */
   bool notify_listeners; /* the request changed documents: wake this connection's listen streams */
 } femu_server_route_reply_t;
 
