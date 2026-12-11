@@ -1796,6 +1796,15 @@ static bool ac_deny_http(const femu_appcheck_decision_t *d,
   return false;
 }
 
+static femu_slice_t ac_firestore_rest_operation(femu_slice_t method, femu_slice_t custom_method) {
+  if (custom_method.len > 0U) return custom_method;
+  if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) return femu_slice_from_cstr("get");
+  if (femu_slice_eq(method, femu_slice_from_cstr("POST"))) return femu_slice_from_cstr("create");
+  if (femu_slice_eq(method, femu_slice_from_cstr("PATCH"))) return femu_slice_from_cstr("patch");
+  if (femu_slice_eq(method, femu_slice_from_cstr("DELETE"))) return femu_slice_from_cstr("delete");
+  return femu_slice_from_cstr("request");
+}
+
 bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
                                         const femu_http1_req_t *req,
                                         femu_slice_t project_id,
@@ -1810,7 +1819,7 @@ bool femu_appcheck_gate_firestore_http1(femu_appcheck_t *ac,
   if (femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF) return true;
   femu_appcheck_decision_t d;
   femu_appcheck_admit_http1(ac, FEMU_APPCHECK_SVC_FIRESTORE, project_id,
-                            custom_method.len > 0U ? custom_method : req->method,
+                            ac_firestore_rest_operation(req->method, custom_method),
                             owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE, req, now, arena, &d);
   if (d.allowed) return true;
   return ac_deny_http(&d, "App Check token is required by this project's Cloud Firestore enforcement.", 0, arena,

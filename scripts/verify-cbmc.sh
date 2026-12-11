@@ -287,6 +287,7 @@ done
 
 # The Emulator UI's static-file path rules (native/ui).
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
+harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 2"
 
 # Firestore's index accounting arithmetic (native/services/femu_fs_index_charge.h): saturation, entry sizes, the
