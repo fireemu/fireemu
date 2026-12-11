@@ -466,6 +466,12 @@ typedef struct {
 
   /* The Firestore Admin catalog (`femu_firestore_admin.h`): created on first use, freed by `femu_services_destroy`. */
   struct femu_fs_admin *fs_admin;
+
+  /* The nonce-bearing OIDC credentials strict sign-ins used (`femu_auth_oidc.c`): created on first use, freed by
+   * `femu_services_destroy`; the daemon's project forgets its own at a reset and a restore. */
+  struct femu_oidc_used *oidc_used;
+  struct auth_oidc_request *oidc_request; /* The stack of Auth requests currently dispatched by this service. */
+  uint64_t oidc_daemon_generation;
 } femu_services_t;
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either

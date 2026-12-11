@@ -229,5 +229,13 @@ harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_que
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"
 
+# Signed OIDC attributes projected into the issued Firebase token (two independently selected members).
+harness verification/cbmc/verify_auth_oidc_attributes.c proof_auth_oidc_sign_in_attributes 0 "" \
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 6 --unwindset oidc_is_standard_claim.0:35,strlen.0:7"
+
+# A stale OIDC reservation ticket leaves a newer entry for the same credential intact.
+harness verification/cbmc/verify_auth_oidc_reservation.c proof_auth_oidc_release_exact_reservation 0 "" \
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset memcmp.0:33"
+
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"

@@ -96,6 +96,25 @@ typedef struct {
   uint8_t n_be[256];
 } femu_profile_signer_key_t;
 
+/* One public key of `auth.idpSigners` (`IdpSignerTrust`, idp_signers.rs): the OIDC issuer it signs for, its
+ * non-empty `kid` (unique within the issuer) and its RS256 modulus. Only 2048-bit keys with the exponent 65537 are
+ * taken (the reference also takes up to 4096 bits). */
+typedef struct {
+  femu_slice_t issuer;
+  femu_slice_t kid;
+  uint8_t n_be[256];
+} femu_profile_idp_key_t;
+
+/* One issuer of `auth.idpSigners`: what its discovery document would say, given at startup (never fetched). An
+ * empty `authorization_endpoint` means none; `scopes` is `scopes_supported` (`has_scopes` false: none listed). */
+typedef struct {
+  femu_slice_t issuer;
+  femu_slice_t authorization_endpoint;
+  const femu_slice_t *scopes;
+  size_t scope_count;
+  bool has_scopes;
+} femu_profile_idp_issuer_t;
+
 /* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from
  * `femu_services_t.profile` (reference `RuntimeConfig` fields written by `set_profile` and `set_production_exact`).
  * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
@@ -162,6 +181,15 @@ typedef struct {
   const void *auth_sessions;
   const femu_profile_signer_key_t *auth_custom_token_signers; /* `auth.customTokenSigners` */
   size_t auth_custom_token_signer_count;
+  /* `auth.idpSigners`: the issuers whose signed OIDC ID tokens a strict sign-in with signed assertions verifies,
+   * and their keys (none: every such sign-in is refused as an unreachable issuer). */
+  const femu_profile_idp_issuer_t *auth_idp_issuers;
+  size_t auth_idp_issuer_count;
+  const femu_profile_idp_key_t *auth_idp_keys;
+  size_t auth_idp_key_count;
+  /* `auth.idpSigners` was given under the strict profile without `auth.idpAssertions`: signed assertions are
+   * derived from it (reference `parse_idp_assertions`). */
+  bool auth_idp_assertions_from_signers;
 
   /* What the configuration wrote itself (`FEMU_DEVDEF_*` bits), and whether it declared an `appCheck` block. */
   uint32_t explicit_keys;

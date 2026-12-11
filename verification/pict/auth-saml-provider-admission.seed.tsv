@@ -1,0 +1,6 @@
+Operation	Provider	Profile
+uri	absent	strict
+uri	disabled	exact
+uri	signed_request	strict
+fixture	disabled	strict
+fixture	signed_request	exact

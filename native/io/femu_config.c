@@ -769,6 +769,198 @@ static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, fe
   return true;
 }
 
+static unsigned two_way(const femu_json_val_t *v, const char *first, const char *second);
+
+/* `valid_issuer` (idp_signers.rs 300-305): `https://`, a non-empty host, no query, fragment or white space. */
+static bool idp_https_url(femu_slice_t s) {
+  static const char kScheme[] = "https://";
+  size_t p = sizeof(kScheme) - 1U;
+  if (s.len <= p || memcmp(s.ptr, kScheme, p) != 0 || s.ptr[p] == '/') return false;
+  for (size_t i = p; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    /* Rust's `char::is_whitespace` over ASCII; a non-ASCII space is let through (an issuer is compared exactly). */
+    if (ch == '?' || ch == '#' || ch == ' ' || (ch >= 0x09U && ch <= 0x0DU)) return false;
+  }
+  return true;
+}
+
+/* `valid_scopes` (idp_signers.rs 280-298): 1 to 32 scopes of 1 to 128 letters, digits and `._:/-`. */
+static bool read_idp_scopes(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_idp_issuer_t *out) {
+  if (v->kind != FEMU_JSON_ARRAY || v->u.array_val.count == 0U || v->u.array_val.count > 32U) return false;
+  femu_arena_t *arena = auth_arena(c);
+  femu_slice_t *scopes =
+      arena != NULL ? (femu_slice_t *)femu_arena_alloc(arena, v->u.array_val.count * sizeof(*scopes)) : NULL;
+  if (scopes == NULL) return false;
+  for (size_t i = 0U; i < v->u.array_val.count; i++) {
+    const femu_json_val_t *s = &v->u.array_val.items[i];
+    if (s->kind != FEMU_JSON_STRING || s->u.str_val.len == 0U || s->u.str_val.len > 128U) return false;
+    for (size_t j = 0U; j < s->u.str_val.len; j++) {
+      uint8_t ch = s->u.str_val.ptr[j];
+      bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+                ch == '_' || ch == ':' || ch == '/' || ch == '-';
+      if (!ok) return false;
+    }
+    if (!auth_copy(c, s->u.str_val, &scopes[i])) return false;
+  }
+  out->scopes = scopes;
+  out->scope_count = v->u.array_val.count;
+  out->has_scopes = true;
+  return true;
+}
+
+/* One key of an issuer (`IdpSignerTrust::from_jwks` 47-70, `check_signing_key` 258-276, custom_token.rs
+ * `parse_jwk` 172-200), in the reference's order. This build verifies 2048-bit keys with the exponent 65537 only,
+ * so it refuses any other key rather than keep one it could never verify with. */
+static bool read_idp_key(cfg_ctx_t *c, femu_slice_t issuer, const femu_json_val_t *key, femu_profile_idp_key_t *out,
+                         femu_arena_t *scratch) {
+  int il = (int)(issuer.len < 120U ? issuer.len : 120U);
+  const char *ip = (const char *)issuer.ptr;
+  static const char *const kPrivate[] = {"d", "p", "q", "dp", "dq", "qi", "oth", "k"};
+  if (key->kind == FEMU_JSON_OBJECT) {
+    for (size_t i = 0U; i < COUNT_OF(kPrivate); i++) {
+      if (member(key, kPrivate[i]) != NULL) return cfg_fail(c, "auth.idpSigners: %.*s: a key carries private members", il, ip);
+    }
+  }
+  static const char *const kFields[3] = {"kty", "alg", "use"};
+  static const char *const kValues[3] = {"RSA", "RS256", "sig"};
+  static const char *const kMessages[3] = {"every key must have kty RSA", "every key must have alg RS256",
+                                           "every key must have use sig"};
+  for (size_t i = 0U; i < 3U; i++) {
+    const femu_json_val_t *f = key->kind == FEMU_JSON_OBJECT ? member(key, kFields[i]) : NULL;
+    if (f == NULL || f->kind != FEMU_JSON_STRING || !femu_slice_eq(f->u.str_val, femu_slice_from_cstr(kValues[i]))) {
+      return cfg_fail(c, "auth.idpSigners: %.*s: %s", il, ip, kMessages[i]);
+    }
+  }
+  const femu_json_val_t *nv = member(key, "n");
+  const femu_json_val_t *ev = member(key, "e");
+  if ((nv != NULL && nv->kind == FEMU_JSON_STRING && nv->u.str_val.len > 1366U) ||
+      (ev != NULL && ev->kind == FEMU_JSON_STRING && ev->u.str_val.len > 8U)) {
+    return cfg_fail(c, "auth.idpSigners: %.*s: a key's modulus or exponent is too long", il, ip);
+  }
+  femu_slice_t parts[2];
+  const femu_json_val_t *vals[2] = {nv, ev};
+  static const char *const kNames[2] = {"n", "e"};
+  for (size_t i = 0U; i < 2U; i++) {
+    if (vals[i] == NULL || vals[i]->kind != FEMU_JSON_STRING ||
+        femu_base64url_decode_ex(vals[i]->u.str_val, false, scratch, &parts[i]) != FEMU_CRYPTO_OK || parts[i].len == 0U) {
+      return cfg_fail(c, "auth.idpSigners: %.*s: every key needs a base64url %s", il, ip, kNames[i]);
+    }
+    while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
+  }
+  femu_slice_t n = parts[0], e = parts[1];
+  if (n.len == 0U || (n.ptr[n.len - 1U] & 1U) == 0U || e.len == 0U || (e.len == 1U && e.ptr[0] < 3U)) {
+    return cfg_fail(c, "auth.idpSigners: %.*s: an RSA public key is not valid", il, ip);
+  }
+  if (n.len < 256U || (n.len == 256U && n.ptr[0] < 0x80U)) {
+    return cfg_fail(c, "auth.idpSigners: %.*s: every RSA key must be at least 2048 bits", il, ip);
+  }
+  static const uint8_t k65537[3] = {1U, 0U, 1U};
+  if (n.len != 256U || e.len != 3U || memcmp(e.ptr, k65537, 3U) != 0) {
+    return cfg_fail(c, "auth.idpSigners: %.*s: femu_cli verifies 2048-bit keys with the exponent 65537 only "
+                       "(unsupported)", il, ip);
+  }
+  const femu_json_val_t *kid = member(key, "kid");
+  if (kid == NULL || kid->kind != FEMU_JSON_STRING || kid->u.str_val.len == 0U) {
+    return cfg_fail(c, "auth.idpSigners: %.*s: every key needs a kid", il, ip);
+  }
+  memcpy(out->n_be, n.ptr, 256U);
+  if (!auth_copy(c, issuer, &out->issuer) || !auth_copy(c, kid->u.str_val, &out->kid)) return cfg_fail(c, "out of memory");
+  return true;
+}
+
+/* `auth.idpSigners` (`IdpSignerTrust::from_jwks`, idp_signers.rs 37-103; config.rs 6906-6911):
+ * `{"<https issuer>": {"keys": [<RS256 public JWK with a kid>, ...], "authorization_endpoint"?: "<https URL>",
+ * "scopes_supported"?: ["<scope>", ...]}}`, each issuer judged whole before the next, in key order. */
+static bool read_idp_signers(cfg_ctx_t *c, const femu_json_val_t *v, femu_arena_t *scratch) {
+  femu_profile_t *p = &c->cfg->profile;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.idpSigners must be an object");
+  size_t total = 0U;
+  for (size_t i = 0U; i < v->u.object_val.count; i++) {
+    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
+    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
+    if (keys != NULL && keys->kind == FEMU_JSON_ARRAY) total += keys->u.array_val.count;
+  }
+  femu_arena_t *arena = auth_arena(c);
+  size_t issuers = v->u.object_val.count;
+  femu_profile_idp_issuer_t *out_issuers =
+      arena != NULL ? (femu_profile_idp_issuer_t *)femu_arena_alloc(arena, (issuers + 1U) * sizeof(*out_issuers)) : NULL;
+  femu_profile_idp_key_t *out_keys =
+      arena != NULL ? (femu_profile_idp_key_t *)femu_arena_alloc(arena, (total + 1U) * sizeof(*out_keys)) : NULL;
+  if (out_issuers == NULL || out_keys == NULL) return cfg_fail(c, "out of memory");
+  size_t nk = 0U;
+  for (size_t i = 0U; i < issuers; i++) {
+    femu_slice_t issuer = v->u.object_val.members[i].key;
+    int il = (int)(issuer.len < 120U ? issuer.len : 120U);
+    const char *ip = (const char *)issuer.ptr;
+    if (!idp_https_url(issuer)) {
+      char quoted[160];
+      debug_quote(issuer, quoted, sizeof(quoted));
+      return cfg_fail(c, "auth.idpSigners: %s is not an https issuer URL without a query or fragment", quoted);
+    }
+    const femu_json_val_t *jwks = v->u.object_val.members[i].value;
+    const femu_json_val_t *keys = jwks->kind == FEMU_JSON_OBJECT ? member(jwks, "keys") : NULL;
+    if (keys == NULL || keys->kind != FEMU_JSON_ARRAY || keys->u.array_val.count == 0U) {
+      return cfg_fail(c, "auth.idpSigners: %.*s: expected a JWK set with at least one key", il, ip);
+    }
+    size_t first = nk;
+    for (size_t k = 0U; k < keys->u.array_val.count; k++) {
+      if (!read_idp_key(c, issuer, &keys->u.array_val.items[k], &out_keys[nk], scratch)) return false;
+      for (size_t j = first; j < nk; j++) {
+        if (femu_slice_eq(out_keys[j].kid, out_keys[nk].kid)) {
+          return cfg_fail(c, "auth.idpSigners: %.*s: the kid %.*s is repeated", il, ip,
+                          (int)(out_keys[nk].kid.len < 120U ? out_keys[nk].kid.len : 120U),
+                          (const char *)out_keys[nk].kid.ptr);
+        }
+      }
+      nk++;
+    }
+    femu_profile_idp_issuer_t *is = &out_issuers[i];
+    memset(is, 0, sizeof(*is));
+    if (!auth_copy(c, issuer, &is->issuer)) return cfg_fail(c, "out of memory");
+    const femu_json_val_t *endpoint = member(jwks, "authorization_endpoint");
+    if (endpoint != NULL) {
+      if (endpoint->kind != FEMU_JSON_STRING || !idp_https_url(endpoint->u.str_val)) {
+        return cfg_fail(c, "auth.idpSigners: %.*s: authorization_endpoint must be an https URL without a query or "
+                           "fragment", il, ip);
+      }
+      if (!auth_copy(c, endpoint->u.str_val, &is->authorization_endpoint)) return cfg_fail(c, "out of memory");
+    }
+    const femu_json_val_t *scopes = member(jwks, "scopes_supported");
+    if (scopes != NULL && !read_idp_scopes(c, scopes, is)) {
+      return cfg_fail(c, "auth.idpSigners: %.*s: scopes_supported must list 1 to 32 scopes of 1 to 128 letters, "
+                         "digits and ._:/-", il, ip);
+    }
+  }
+  p->auth_idp_issuers = out_issuers;
+  p->auth_idp_issuer_count = issuers;
+  p->auth_idp_keys = out_keys;
+  p->auth_idp_key_count = nk;
+  return true;
+}
+
+/* `parse_idp_assertions` (config.rs 5333-5372), read after `auth.idpSigners`: under the strict profile the keys
+ * select signed assertions when the key is absent, and an explicit `fixture` beside them is refused; `signed`
+ * requires the strict profile. */
+static bool read_idp_assertions(cfg_ctx_t *c, const femu_json_val_t *a, bool has_signers) {
+  femu_profile_t *p = &c->cfg->profile;
+  bool strict = p->kind == FEMU_PROFILE_STRICT;
+  const femu_json_val_t *v = member(a, "idpAssertions");
+  if (v == NULL) {
+    if (strict && has_signers) {
+      p->auth_idp_assertions_signed = true;
+      p->auth_idp_assertions_from_signers = true;
+    }
+    return true;
+  }
+  unsigned mode = two_way(v, "fixture", "signed");
+  if (mode == 2U) return cfg_fail(c, "auth.idpAssertions must be \"fixture\" or \"signed\"");
+  if (mode == 1U && !strict) return cfg_fail(c, "auth.idpAssertions \"signed\" requires the strict profile");
+  if (mode == 0U && strict && has_signers) return cfg_fail(c, "auth.idpSigners requires auth.idpAssertions \"signed\"");
+  p->auth_idp_assertions_signed = mode == 1U;
+  p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_IDP_ASSERTIONS;
+  return true;
+}
+
 static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
@@ -792,13 +984,17 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
   const femu_json_val_t *signers = member(a, "customTokenSigners");
   if (signers != NULL && !read_custom_token_signers(c, signers, scratch)) return false;
+  const femu_json_val_t *idp_signers = member(a, "idpSigners");
+  if (idp_signers != NULL && !read_idp_signers(c, idp_signers, scratch)) return false;
+  if (!read_idp_assertions(c, a, idp_signers != NULL)) return false;
   const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
   if (privacy != NULL) {
     if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
     p->auth_improved_email_privacy = privacy->u.bool_val;
     p->auth_improved_email_privacy_explicit = true;
   }
-  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners"};
+  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners",
+                                       "idpSigners", "idpAssertions"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

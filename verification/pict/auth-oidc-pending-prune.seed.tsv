@@ -1,0 +1,6 @@
+Transition	Issuer	RetiredPending
+reset	unaffected	present
+restore	affected	present
+remove	unaffected	present
+remove	affected	present
+stay	unaffected	present

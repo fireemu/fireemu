@@ -340,6 +340,11 @@ static void tx_slot_clear(femu_tx_entry_t *tx) {
   memset(tx, 0, sizeof(*tx));
 }
 
+/* `femu_auth_oidc.c`: the used OIDC credentials. */
+struct femu_oidc_used;
+void femu_oidc_used_forget_daemon(struct femu_oidc_used *u);
+void femu_oidc_used_destroy(struct femu_oidc_used *u);
+
 void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner) {
   if (svc == NULL || owner == 0ULL) return;
   for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
@@ -607,6 +612,8 @@ void femu_services_destroy(femu_services_t *svc) {
   (void)femu_services_set_storage_rules(svc, femu_slice_from_cstr(""), NULL, NULL);
   femu_fs_admin_destroy(svc->fs_admin);
   svc->fs_admin = NULL;
+  femu_oidc_used_destroy(svc->oidc_used);
+  svc->oidc_used = NULL;
   /* The session signing key is a secret: clear it with the non-elidable wipe rather than leaving it in freed state. */
   femu_rsa2048_wipe(&svc->auth_session_key);
   svc->auth_session_key_ready = false;
@@ -726,6 +733,8 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   /* Replaces the dynamic debug tokens; the rotation after it drops the replaced state's observations. */
   (void)femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
+  femu_oidc_used_forget_daemon(svc->oidc_used); /* As for a reset (`restore_into` binds the live generation) */
+  svc->oidc_daemon_generation++;
   svc->history_head = svc->snap_history_head[slot];
   svc->history_count = svc->snap_history_count[slot];
   for (size_t j = 0U; j < FEMU_TX_HISTORY_SLOTS; j++) {
@@ -799,6 +808,9 @@ bool femu_services_reset_all(femu_services_t *svc) {
   svc->mutation_seq++;
   tx_clear_all_and_history(svc, true);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a reset stop verifying */
+  /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
+  femu_oidc_used_forget_daemon(svc->oidc_used);
+  svc->oidc_daemon_generation++;
   return true;
 }
 

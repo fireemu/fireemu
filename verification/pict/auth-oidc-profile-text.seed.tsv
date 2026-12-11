@@ -1,0 +1,5 @@
+Field	Text	Profile
+subject	c0	strict
+email	c1	exact
+name	unicode	strict
+picture	c0	exact

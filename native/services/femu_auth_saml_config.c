@@ -338,6 +338,22 @@ static bool saml_read_row(femu_slice_t id, femu_slice_t stored, saml_row_t *out)
   return true;
 }
 
+bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena,
+                                  bool *found, bool *enabled) {
+  *found = false;
+  *enabled = false;
+  if (!saml_valid_id(id)) return true;
+  uint8_t key[sizeof(kSamlPrefix) - 1U + SAML_ID_BYTES];
+  femu_slice_t stored;
+  if (!femu_btree_get(&svc->auth_store, saml_key(id, key), &stored)) return true;
+  saml_row_t row;
+  femu_json_val_t document;
+  if (!saml_read_row(id, stored, &row) || femu_json_parse(row.document, arena, &document) != FEMU_JSON_OK ||
+      document.kind != FEMU_JSON_OBJECT || !saml_bool(saml_member(&document, "enabled"), false, enabled)) return false;
+  *found = true;
+  return true;
+}
+
 static void saml_put_row(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, const saml_row_t *row) {
   (void)femu_sbuf_put_byte(b, '{');
   auth_idp_put_name(svc, b, project, AUTH_IDP_SAML, row->id);

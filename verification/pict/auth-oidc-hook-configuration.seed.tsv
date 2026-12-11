@@ -1,0 +1,6 @@
+Hook	Update	Profile
+beforeCreate	unchanged	strict
+beforeCreate	disabled	strict
+beforeSignIn	issuer	exact
+beforeSignIn	client	strict
+beforeSignIn	unrelated	exact
