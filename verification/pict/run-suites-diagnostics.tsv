@@ -1,19 +1,19 @@
-Mode	Initial	Retry	Wait
-Normal	Pass	Off	Retained
-Normal	Pass	Off	Reaped
-Normal	Exit	Off	Retained
-Normal	Missing	Pass	Retained
-Normal	Exit	Fail	Retained
-Normal	Exit127	Off	Reaped
-Normal	Exit127	Fail	Reaped
-Leaks	Pass	Off	Retained
-Leaks	Pass	Off	Reaped
-Leaks	Exit	Off	Retained
-Leaks	Leak	Off	Retained
-Leaks	Leak	Fail	Retained
-Leaks	Missing	Off	Reaped
-Normal	Exit	Pass	Reaped
-Leaks	Leak	Pass	Reaped
-Normal	Exit127	Pass	Retained
-Leaks	Exit127	Off	Reaped
-Leaks	Missing	Fail	Retained
+Mode	Initial	Retry	Wait	Width
+Normal	Pass	Off	Retained	0
+Normal	Pass	Off	Reaped	1
+Normal	Exit	Off	Retained	2
+Normal	Missing	Pass	Retained	0
+Normal	Exit	Fail	Retained	1
+Normal	Exit127	Off	Reaped	2
+Normal	Exit127	Fail	Reaped	0
+Leaks	Pass	Off	Retained	1
+Leaks	Pass	Off	Reaped	2
+Leaks	Exit	Off	Retained	0
+Leaks	Leak	Off	Retained	1
+Leaks	Leak	Fail	Retained	2
+Normal	Exit	Pass	Reaped	2
+Normal	Exit127	Pass	Retained	1
+Leaks	Missing	Fail	Reaped	2
+Normal	Missing	Off	Reaped	1
+Leaks	Leak	Pass	Reaped	0
+Leaks	Exit127	Off	Reaped	0
