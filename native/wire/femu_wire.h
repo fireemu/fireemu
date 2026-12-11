@@ -293,6 +293,11 @@ bool femu_grpc_encode_unary_response(femu_arena_t *arena,
                                      const femu_slice_t *opt_pb_body,
                                      femu_slice_t *out_frames);
 
+/* Trailers-only failure with up to two bounded metadata fields. */
+bool femu_grpc_encode_unary_refusal(femu_arena_t *arena, uint32_t stream_id, uint32_t grpc_status,
+                                    femu_slice_t grpc_message, const femu_http_header_t *headers, size_t header_count,
+                                    femu_slice_t *out_frames);
+
 /* Encode split gRPC HTTP/2 response frames (`HEADERS` and `TRAILERS` independently of flow-controlled `DATA`) */
 /* A plain HTTP/2 answer that ends the stream: `HEADERS` with `:status <status>` (three digits) and, when `body` is not
  * empty, one `DATA` frame carrying it. Used for refusals decided before any call runs. */
