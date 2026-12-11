@@ -331,6 +331,11 @@ static femu_h2_stream_t *h2_alloc_stream(femu_conn_t *c, uint32_t sid) {
   return NULL;
 }
 
+static void storage_body_release(femu_server_t *srv, femu_conn_t *c) {
+  srv->storage_buffered_body_bytes -= c->storage_body_reservation;
+  c->storage_body_reservation = 0U;
+}
+
 static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return;
   if (srv != NULL && srv->fn_rt != NULL) {
@@ -352,6 +357,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->h2_streams);
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
+  storage_body_release(srv, c);
   free(c->rbuf);
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
@@ -384,7 +390,9 @@ void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
 
 size_t femu_server_conn_write_limit(const femu_conn_t *c) {
   return c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
-                              : ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+                              : (c->storage_response_cap > FEMU_MAX_STORAGE_OBJ_BYTES
+                                     ? c->storage_response_cap + 262144U
+                                     : (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
 }
 
 static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *data, size_t len) {
@@ -3584,7 +3592,30 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
-#define FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 65536U)
+static size_t storage_http_body_cap(const femu_server_t *srv) {
+  const femu_profile_t *p = &srv->services.profile;
+  size_t overhead = p->storage_max_object_bytes == 0U ? 65536U : 4U * 1024U * 1024U;
+  return (size_t)femu_storage_object_limit(p) + overhead;
+}
+
+static bool storage_reserve_body(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  femu_slice_t length;
+  size_t wanted = req->body_chunked ? req->chunked_decoded_len : req->body.len;
+  if (femu_http1_get_header(req, "content-length", &length)) {
+    /* The wire parser has already validated this field and the per-request cap. */
+    wanted = 0U;
+    for (size_t i = 0U; i < length.len; i++) wanted = wanted * 10U + (size_t)(length.ptr[i] - '0');
+  }
+  if (wanted <= c->storage_body_reservation) return true;
+  uint64_t configured = srv->services.profile.storage_buffered_body_budget_bytes;
+  size_t limit = configured == 0U ? 1024U * 1024U * 1024U : (size_t)configured;
+  size_t add = wanted - c->storage_body_reservation;
+  if (add > limit - srv->storage_buffered_body_bytes) return false;
+  srv->storage_buffered_body_bytes += add;
+  c->storage_body_reservation = wanted;
+  return true;
+}
+
 
 static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
   size_t sp = 0U;
@@ -3626,7 +3657,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     size_t max_body = c->is_functions_port
                           ? FEMU_FN_MAX_REQUEST_BODY_BYTES
                           : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
-                                           : (is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES
+                                           : (is_st_head ? storage_http_body_cap(srv)
                                                          : FEMU_FIRESTORE_MAX_REQUEST_BYTES));
     /* The Storage port's rules route is privileged and small: it gets the control port's bound, applied while the
      * body arrives, so a caller cannot make this port buffer a ruleset the size of an object. */
@@ -3655,6 +3686,21 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       c->sent_100_continue = false;
       if (!c->active) return;
       if (!whole) break; /* Closing: nothing more is read from this connection. */
+      size_t rest = c->rlen - req.consumed_bytes;
+      if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
+      c->rlen = rest;
+      continue;
+    }
+    if (is_st_head && !is_st_set_rules && req.headers_complete &&
+        (we == FEMU_WIRE_OK || we == FEMU_WIRE_NEED_MORE) && !storage_reserve_body(srv, c, &req)) {
+      static const femu_http_header_t k_retry[] = {
+          {{(const uint8_t *)"Retry-After", 11U}, {(const uint8_t *)"1", 1U}}};
+      bool whole = we == FEMU_WIRE_OK;
+      send_http1_slice(srv, c, 503U, "Service Unavailable", "text/plain; charset=utf-8", k_retry, 1U,
+                       femu_slice_from_cstr("storage upload memory budget exhausted"), whole && req.keep_alive);
+      c->sent_100_continue = false;
+      if (!c->active || !whole) break;
+      storage_body_release(srv, c);
       size_t rest = c->rlen - req.consumed_bytes;
       if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
       c->rlen = rest;
@@ -3706,6 +3752,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
 
     c->sent_100_continue = false;
+    if (is_st_head) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
     size_t consumed = req.consumed_bytes;
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
      * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
@@ -3734,6 +3781,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       handle_firestore_http1(srv, c, &req);
     }
     if (!c->active || c->gen != generation) return;
+    storage_body_release(srv, c);
     if (c->paused_tx_lock) {
       /* Held whole: nothing of the request is consumed, so the next dispatch parses it again. */
       femu_server_sync_conn_events(srv, c);
@@ -3819,15 +3867,15 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       if (!c->active) return;
       continue;
     }
-    bool is_st_head = !c->is_control && !c->is_functions_port &&
+    bool is_st_head = c->is_storage_port || (!c->is_control && !c->is_functions_port &&
                       (c->rlen > 0U ? is_storage_http1_head(c->rbuf, c->rlen)
-                                    : is_storage_http1_head(tmp, (size_t)r));
+                                    : is_storage_http1_head(tmp, (size_t)r)));
     size_t max_buf =
         c->is_functions_port
             ? ((size_t)FEMU_FN_MAX_REQUEST_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U)
             : (c->is_control
                    ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
-                   : ((is_st_head ? FEMU_DATA_HTTP1_STORAGE_MAX_BODY_BYTES : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
+                   : ((is_st_head ? storage_http_body_cap(srv) : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
                       FEMU_HTTP1_MAX_HEADER_BYTES + 1024U));
     if (!c->is_control && !c->is_functions_port && !c->is_storage_port &&
         (c->rlen > 0U ? femu_fs_webchannel_is_head(c->rbuf, c->rlen) : femu_fs_webchannel_is_head(tmp, (size_t)r))) {
@@ -3964,6 +4012,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     slot->is_control = is_control;
     slot->is_functions_port = is_functions_port;
     slot->is_storage_port = is_storage_port;
+    if (is_storage_port) slot->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
     slot->proto = (is_control || is_functions_port || is_storage_port) ? FEMU_CONN_PROTO_HTTP1
                                                                        : FEMU_CONN_PROTO_NEED_MORE;
     slot->gen = ++srv->next_conn_gen;

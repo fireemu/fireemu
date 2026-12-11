@@ -272,6 +272,10 @@ typedef struct femu_grpc_write_stream femu_grpc_write_stream_t;
 #define FEMU_STORAGE_MAX_NOTED_BUCKETS        32U  /* Undeclared buckets noted once each, then one suppression line */
 #define FEMU_STORAGE_NOTED_BUCKET_CAP         224U /* A bucket name (at most 222 bytes) and its NUL */
 #define FEMU_MAX_STORAGE_OBJ_BYTES            (16ULL * 1024ULL * 1024ULL)
+/* Ordinary uploads honor an explicit size limit; the legacy resumable spool has a separate ceiling. */
+static inline uint64_t femu_storage_object_limit(const femu_profile_t *profile) {
+  return profile->storage_max_object_bytes != 0U ? profile->storage_max_object_bytes : FEMU_MAX_STORAGE_OBJ_BYTES;
+}
 #define FEMU_MAX_STORAGE_META_JSON_BYTES      (64ULL * 1024ULL)
 #define FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES  (32ULL * 1024ULL * 1024ULL)
 

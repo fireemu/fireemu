@@ -187,6 +187,7 @@ static bool sel_match(const scope_sel_t *sel, femu_slice_t key) {
 
 typedef struct {
   const scope_sel_t *sel;
+  const femu_cow_btree_t *attachment_source;
   femu_arena_t *arena;
   femu_slice_t *keys;
   size_t count, cap;
@@ -215,7 +216,13 @@ static bool scope_keys_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   }
   if (key.len > 0U) memcpy(copy, key.ptr, key.len);
   k->keys[k->count++] = femu_slice_from_bytes(copy, key.len);
-  k->bytes += (uint64_t)key.len + (uint64_t)val.len;
+  uint64_t charge = (uint64_t)key.len + (uint64_t)val.len;
+  femu_btree_attachment_t *attachment;
+  if (k->attachment_source != NULL &&
+      femu_btree_get_attached(k->attachment_source, key, NULL, &attachment) && attachment != NULL) {
+    charge += attachment->retained_bytes;
+  }
+  k->bytes = charge > UINT64_MAX - k->bytes ? UINT64_MAX : k->bytes + charge;
   return true;
 }
 
@@ -224,6 +231,7 @@ static bool scope_keys_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
 static bool scope_collect(const femu_cow_btree_t *tree, const scope_sel_t *sel, femu_arena_t *arena, scope_keys_t *out) {
   memset(out, 0, sizeof(*out));
   out->sel = sel;
+  if (sel->tree == FEMU_SESSION_TREE_STORAGE) out->attachment_source = tree;
   out->arena = arena;
   if (tree == NULL) return true;
   femu_range_bound_t from = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
@@ -256,7 +264,9 @@ static bool scope_replace(const femu_cow_btree_t *from, femu_cow_btree_t *into, 
   }
   for (size_t i = 0U; i < new_keys.count; i++) {
     femu_slice_t val;
-    if (!femu_btree_get(from, new_keys.keys[i], &val) || femu_btree_upsert(into, new_keys.keys[i], val, NULL) != FEMU_STORE_OK) {
+    femu_btree_attachment_t *attachment;
+    if (!femu_btree_get_attached(from, new_keys.keys[i], &val, &attachment) ||
+        femu_btree_upsert_attached(into, new_keys.keys[i], val, attachment, NULL) != FEMU_STORE_OK) {
       return false;
     }
   }

@@ -109,6 +109,21 @@ uint32_t femu_btree_prefix_lower_bound(_array const uint64_t *prefixes, uint32_t
 
 /* --- Public CoW Persistent B+Tree Lifecycle, Point Ops, O(1) Snapshots & Range Scans --- */
 
+/* Optional ownership associated with a value. The tree retains it once per physical
+ * value; snapshots and forks share that value through the existing CoW refcount. */
+typedef struct femu_btree_attachment {
+  void (*retain)(struct femu_btree_attachment *attachment);
+  void (*release)(struct femu_btree_attachment *attachment);
+  uint64_t retained_bytes;
+} femu_btree_attachment_t;
+
+/* The returned attachment is borrowed until the value's last owning tree is mutated or dropped. */
+bool femu_btree_get_attached(const femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t *out_val,
+                              femu_btree_attachment_t **out_attachment);
+femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t val,
+                                            femu_btree_attachment_t *attachment, bool *out_changed);
+
+
 void femu_btree_init(femu_cow_btree_t *tree);
 void femu_btree_destroy(femu_cow_btree_t *tree);
 

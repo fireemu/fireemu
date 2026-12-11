@@ -28,13 +28,13 @@ uint8_t nondet_u8(void);
 static femu_btree_node_t *harness_leaf(const uint8_t *k0, const uint8_t *v0, const uint8_t *k1, const uint8_t *v1) {
   femu_btree_node_t *leaf = node_alloc(true, 1U);
   __CPROVER_assume(leaf != NULL);
-  femu_btree_kv_t *kv0 = kv_alloc(femu_slice_from_bytes(k0, 1U), femu_slice_from_bytes(v0, 1U));
+  femu_btree_kv_t *kv0 = kv_alloc(femu_slice_from_bytes(k0, 1U), femu_slice_from_bytes(v0, 1U), NULL);
   __CPROVER_assume(kv0 != NULL);
   leaf->count = 1U;
   leaf->prefixes[0U] = kv0->key_prefix_be;
   leaf->keys[0U] = kv0;
   if (k1 != NULL) {
-    femu_btree_kv_t *kv1 = kv_alloc(femu_slice_from_bytes(k1, 1U), femu_slice_from_bytes(v1, 1U));
+    femu_btree_kv_t *kv1 = kv_alloc(femu_slice_from_bytes(k1, 1U), femu_slice_from_bytes(v1, 1U), NULL);
     __CPROVER_assume(kv1 != NULL);
     leaf->count = 2U;
     leaf->prefixes[1U] = kv1->key_prefix_be;
@@ -203,10 +203,10 @@ void proof_cow_btree_remove_rebalance(void) {
   bool has_third = (nondet_u8() & 1U) != 0U;
 
   uint8_t v0 = 11U, v1 = 22U, v2 = 33U;
-  femu_btree_kv_t *kv0 = kv_alloc(femu_slice_from_bytes(&k0, 1U), femu_slice_from_bytes(&v0, 1U));
-  femu_btree_kv_t *kv1 = kv_alloc(femu_slice_from_bytes(&k1, 1U), femu_slice_from_bytes(&v1, 1U));
+  femu_btree_kv_t *kv0 = kv_alloc(femu_slice_from_bytes(&k0, 1U), femu_slice_from_bytes(&v0, 1U), NULL);
+  femu_btree_kv_t *kv1 = kv_alloc(femu_slice_from_bytes(&k1, 1U), femu_slice_from_bytes(&v1, 1U), NULL);
   femu_btree_kv_t *kv2 =
-      has_third ? kv_alloc(femu_slice_from_bytes(&k2, 1U), femu_slice_from_bytes(&v2, 1U)) : NULL;
+      has_third ? kv_alloc(femu_slice_from_bytes(&k2, 1U), femu_slice_from_bytes(&v2, 1U), NULL) : NULL;
   femu_btree_node_t *left = node_alloc(true, 1U);
   femu_btree_node_t *right = node_alloc(true, 1U);
   femu_btree_node_t *root = node_alloc(false, 2U);
@@ -298,4 +298,65 @@ void proof_cow_btree_checkpoint_admission(void) {
   else if (name == 2U && occupied == 3U) expected = FEMU_STORE_ERR_SNAPSHOT_LIMIT;
   assert(femu_btree_check_checkpoint(&tree, femu_slice_from_bytes(&names[name], 1U)) == expected);
   assert(memcmp(&tree, &before, sizeof(tree)) == 0);
+}
+
+typedef struct {
+  femu_btree_attachment_t attachment;
+  unsigned refs;
+} harness_attachment_t;
+
+static void harness_attachment_retain(femu_btree_attachment_t *attachment) {
+  ((harness_attachment_t *)attachment)->refs++;
+}
+
+static void harness_attachment_release(femu_btree_attachment_t *attachment) {
+  harness_attachment_t *owner = (harness_attachment_t *)attachment;
+  assert(owner->refs > 0U);
+  owner->refs--;
+}
+
+/* A shared leaf owns the value until its last tree is released. Allocation failure owns nothing. */
+void proof_cow_btree_attached_value(void) {
+  femu_cow_btree_t live, snapshot;
+  harness_attachment_t owner = {{harness_attachment_retain, harness_attachment_release, 1U}, 1U};
+  femu_slice_t key = femu_slice_from_cstr("k");
+  femu_slice_t value = femu_slice_from_cstr("v");
+  femu_btree_node_t *leaf = node_alloc(true, 1U);
+  __CPROVER_assume(leaf != NULL);
+  femu_btree_kv_t *kv = kv_alloc(key, value, &owner.attachment);
+  if (kv == NULL) {
+    assert(owner.refs == 1U);
+    node_release(leaf);
+    return;
+  }
+  leaf->keys[0] = kv;
+  leaf->prefixes[0] = kv->key_prefix_be;
+  leaf->count = 1U;
+  harness_tree(&live, leaf, 1U);
+  harness_attachment_release(&owner.attachment);
+  assert(owner.refs == 1U);
+  femu_btree_fork_view(&live, &snapshot);
+  femu_btree_destroy(&live);
+  assert(owner.refs == 1U);
+  femu_btree_destroy(&snapshot);
+  assert(owner.refs == 0U);
+}
+
+/* The separator factory copies the key but cannot retain the attached data. */
+void proof_cow_btree_attached_separator(void) {
+  harness_attachment_t owner = {{harness_attachment_retain, harness_attachment_release, 1U}, 1U};
+  femu_slice_t key = femu_slice_from_cstr("k"), val = femu_slice_from_cstr("v");
+  femu_btree_kv_t *value = kv_alloc(key, val, &owner.attachment);
+  __CPROVER_assume(value != NULL);
+  femu_btree_kv_t *separator = kv_separator(value);
+  assert(owner.refs == 2U);
+  kv_release(value);
+  assert(owner.refs == 1U);
+  if (separator != NULL) {
+    assert(femu_slice_eq(kv_key_slice(separator), key));
+    assert(separator->attachment == NULL && separator->val_len == 0U);
+    kv_release(separator);
+  }
+  assert(owner.refs == 1U);
+  harness_attachment_release(&owner.attachment);
 }

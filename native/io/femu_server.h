@@ -228,6 +228,8 @@ typedef struct {
   uint64_t gen;
   struct femu_product_conn *product;
 
+  size_t storage_body_reservation;
+  size_t storage_response_cap;
   uint8_t *rbuf;
   size_t rlen;
   size_t rcap;
@@ -262,6 +264,7 @@ typedef struct {
   uint16_t bound_firestore_port;
   uint16_t bound_functions_port;
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
+  size_t storage_buffered_body_bytes;
   bool require_control_auth;
   bool stop_requested;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth

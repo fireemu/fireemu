@@ -1,0 +1,7 @@
+Profile	BudgetMiB	Observation
+emulator	16	upload
+emulator	24	release
+strict	16	release
+strict	24	load
+emulator	16	load
+strict	24	upload

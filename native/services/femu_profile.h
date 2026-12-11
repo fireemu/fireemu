@@ -176,6 +176,8 @@ typedef struct {
 
   /* The logical per-object upload limit. Zero denotes an omitted setting. */
   uint64_t storage_max_object_bytes;
+  uint64_t storage_buffered_body_budget_bytes;
+  uint64_t storage_spill_object_bytes;
 
   /* `storage.maxStoredBytes` (reference `RuntimeConfig::storage_max_stored_bytes`): the object data the Storage store
    * may retain, across every bucket; `0` bounds nothing (the key is unset; the configuration refuses `0`). The same

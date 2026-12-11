@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "femu_services_internal.h"
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
@@ -11,6 +14,9 @@
 #include "femu_storage_pal.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdarg.h>
 
 /* --- Storage Session Cleanup --- */
@@ -3543,6 +3549,67 @@ static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t nam
   return false;
 }
 
+typedef struct {
+  femu_btree_attachment_t attachment;
+  size_t references;
+  int fd;
+  size_t len;
+  char path[];
+} se_blob_t;
+
+static void se_blob_retain(femu_btree_attachment_t *a) {
+  ((se_blob_t *)a)->references++;
+}
+
+static void se_blob_release(femu_btree_attachment_t *a) {
+  se_blob_t *blob = (se_blob_t *)a;
+  if (--blob->references != 0U) return;
+  (void)close(blob->fd);
+  (void)unlink(blob->path);
+  free(blob);
+}
+
+static se_blob_t *se_blob_write(femu_slice_t bytes) {
+  const char *root = getenv("TMPDIR");
+  if (root == NULL || root[0] == '\0') root = "/tmp";
+  const char suffix[] = "/femu-storage-blob.XXXXXX";
+  size_t len = strlen(root);
+  if (len > SIZE_MAX - sizeof(se_blob_t) - sizeof(suffix)) return NULL;
+  se_blob_t *blob = malloc(sizeof(*blob) + len + sizeof(suffix));
+  if (blob == NULL) return NULL;
+  memcpy(blob->path, root, len);
+  memcpy(blob->path + len, suffix, sizeof(suffix));
+  blob->fd = mkstemp(blob->path);
+  if (blob->fd < 0) {
+    free(blob);
+    return NULL;
+  }
+  blob->references = 1U;
+  blob->len = bytes.len;
+  blob->attachment = (femu_btree_attachment_t){se_blob_retain, se_blob_release, (uint64_t)bytes.len};
+  bool ok = fcntl(blob->fd, F_SETFD, FD_CLOEXEC) == 0;
+  for (size_t done = 0U; ok && done < bytes.len;) {
+    ssize_t n = write(blob->fd, bytes.ptr + done, bytes.len - done);
+    if (n > 0) done += (size_t)n;
+    else if (n == 0 || errno != EINTR) ok = false;
+  }
+  if (ok) return blob;
+  se_blob_release(&blob->attachment);
+  return NULL;
+}
+
+static bool se_blob_read(const se_blob_t *blob, femu_arena_t *arena, femu_slice_t *out) {
+  uint8_t *bytes = femu_arena_alloc(arena, blob->len);
+  if (bytes == NULL) return false;
+  for (size_t done = 0U; done < blob->len;) {
+    ssize_t n = pread(blob->fd, bytes + done, blob->len - done, (off_t)done);
+    if (n > 0) done += (size_t)n;
+    else if (n == 0 || errno != EINTR) return false;
+  }
+  *out = femu_slice_from_bytes(bytes, blob->len);
+  return true;
+}
+
 /* --- Stored Object Metadata --- */
 
 typedef struct {
@@ -3574,6 +3641,8 @@ typedef struct {
   se_kv_t *custom;
   size_t custom_count;
   femu_slice_t data_b64;
+  se_blob_t *blob;
+  femu_slice_t spill_bytes;
   femu_slice_t time_deleted; /* A noncurrent generation's archive time; empty for the live object */
   bool public_read;          /* Strict: an `allUsers` `READER` ACL entry grants anonymous reads of this generation */
 } se_obj_meta_t;
@@ -4156,11 +4225,13 @@ static bool se_load(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_obj_
   if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
   femu_slice_t key, ref;
   if (!build_storage_key(bucket, name, c->arena, &key)) return false;
-  if (!femu_btree_get(&c->svc->storage_store, key, &ref)) return true;
+  femu_btree_attachment_t *attachment;
+  if (!femu_btree_get_attached(&c->svc->storage_store, key, &ref, &attachment)) return true;
   femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
   femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
   if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK) return false;
   if (!se_extract_stored_meta(bucket, name, root, c->arena, out)) return false;
+  out->blob = (se_blob_t *)attachment;
   *found = true;
   return true;
 }
@@ -4248,12 +4319,16 @@ static bool se_prepare_archive(se_ctx_t *c, const se_obj_meta_t *live, se_obj_me
 }
 
 /* The live and noncurrent records share one root. Either both writes become visible or the fork is dropped. */
-static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_slice_t value,
-                               femu_slice_t version_key, femu_slice_t version_record) {
+static femu_store_err_t se_put_value(femu_cow_btree_t *store, femu_slice_t key, femu_slice_t value, se_blob_t *blob) {
+  return femu_btree_upsert_attached(store, key, value, blob != NULL ? &blob->attachment : NULL, NULL);
+}
+
+static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_slice_t value, se_blob_t *blob,
+                               femu_slice_t version_key, femu_slice_t version_record, se_blob_t *archived_blob) {
   femu_cow_btree_t staged;
   femu_btree_fork_view(store, &staged);
-  if (femu_btree_upsert(&staged, key, value, NULL) != FEMU_STORE_OK ||
-      femu_btree_upsert(&staged, version_key, version_record, NULL) != FEMU_STORE_OK) {
+  if (se_put_value(&staged, key, value, blob) != FEMU_STORE_OK ||
+      se_put_value(&staged, version_key, version_record, archived_blob) != FEMU_STORE_OK) {
     femu_btree_destroy(&staged);
     return false;
   }
@@ -4261,7 +4336,7 @@ static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_
   return true;
 }
 
-static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
+static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
   femu_services_t *svc = c->svc;
   femu_slice_t key, stored, event_stored;
   if (!build_storage_key(m->bucket, m->name, c->arena, &key) || !se_serialize_stored(m, c->arena, &stored)) {
@@ -4274,7 +4349,8 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
   bool versioned = false;
   femu_slice_t ref;
   bool replacing = false;
-  if (kind == SE_EV_FINALIZE && femu_btree_get(&svc->storage_store, key, &ref)) {
+  femu_btree_attachment_t *attachment;
+  if (kind == SE_EV_FINALIZE && femu_btree_get_attached(&svc->storage_store, key, &ref, &attachment)) {
     femu_st_bucket_conf_t conf;
     if (!se_bucket_conf(c, m->bucket, &conf)) {
       (void)se_oom(c);
@@ -4289,6 +4365,7 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
         (void)se_oom(c);
         return false;
       }
+      replaced.blob = (se_blob_t *)attachment;
       replacing = replaced.generation != m->generation;
     }
   }
@@ -4312,8 +4389,9 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
     (void)se_oom(c);
     return false;
   }
-  bool written = archive ? se_put_with_archive(&svc->storage_store, key, stored, version_key, version_record)
-                         : femu_btree_upsert(&svc->storage_store, key, stored, NULL) == FEMU_STORE_OK;
+  bool written = archive ? se_put_with_archive(&svc->storage_store, key, stored, m->blob,
+                                                 version_key, version_record, archived.blob)
+                         : se_put_value(&svc->storage_store, key, stored, m->blob) == FEMU_STORE_OK;
   if (!written) {
     if (kind != SE_EV_NONE && svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     (void)se_oom(c);
@@ -4322,6 +4400,19 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
   if (kind == SE_EV_FINALIZE) svc->next_storage_gen = m->generation + 1ULL;
   if (kind != SE_EV_NONE && svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   return true;
+}
+
+static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
+  if (m->spill_bytes.len == 0U) return se_put_materialized(c, m, kind, event_view);
+  se_obj_meta_t stored = *m;
+  stored.blob = se_blob_write(m->spill_bytes);
+  if (stored.blob == NULL) {
+    (void)se_oom(c);
+    return false;
+  }
+  bool ok = se_put_materialized(c, &stored, kind, event_view);
+  se_blob_release(&stored.blob->attachment);
+  return ok;
 }
 
 static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m) {
@@ -4374,12 +4465,16 @@ static bool se_archive_deleted(se_ctx_t *c, const se_obj_meta_t *live) {
     (void)se_oom(c);
     return false;
   }
-  if (femu_btree_upsert(&svc->storage_store, vkey, stored, NULL) != FEMU_STORE_OK ||
-      femu_btree_remove(&svc->storage_store, lkey, NULL) != FEMU_STORE_OK) {
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(&svc->storage_store, &staged);
+  if (se_put_value(&staged, vkey, stored, kept.blob) != FEMU_STORE_OK ||
+      femu_btree_remove(&staged, lkey, NULL) != FEMU_STORE_OK) {
+    femu_btree_destroy(&staged);
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     (void)se_oom(c);
     return false;
   }
+  femu_btree_adopt_fork(&svc->storage_store, &staged);
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   return true;
 }
@@ -4401,11 +4496,13 @@ static bool se_load_generation(se_ctx_t *c, femu_slice_t bucket, femu_slice_t na
   if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
   femu_slice_t key, ref;
   if (!femu_st_version_key(bucket, name, generation, c->arena, &key)) return false;
-  if (!femu_btree_get(&c->svc->storage_store, key, &ref)) return true;
+  femu_btree_attachment_t *attachment;
+  if (!femu_btree_get_attached(&c->svc->storage_store, key, &ref, &attachment)) return true;
   femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
   femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
   if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK) return false;
   if (!se_extract_stored_meta(bucket, name, root, c->arena, out)) return false;
+  out->blob = (se_blob_t *)attachment;
   *found = true;
   return true;
 }
@@ -4416,7 +4513,7 @@ static bool se_put_version(se_ctx_t *c, const se_obj_meta_t *m) {
   femu_slice_t key, stored;
   if (!femu_st_version_key(m->bucket, m->name, m->generation, c->arena, &key) ||
       !se_serialize_stored(m, c->arena, &stored) ||
-      femu_btree_upsert(&c->svc->storage_store, key, stored, NULL) != FEMU_STORE_OK) {
+      se_put_value(&c->svc->storage_store, key, stored, m->blob) != FEMU_STORE_OK) {
     (void)se_oom(c);
     return false;
   }
@@ -4472,14 +4569,18 @@ static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
   m->time_created = se_now_rfc3339(c);
   m->updated = m->time_created;
   m->data_b64 = femu_slice_from_cstr("");
+  m->spill_bytes = c->svc->profile.storage_spill_object_bytes != 0U &&
+                   bytes.len >= c->svc->profile.storage_spill_object_bytes ? bytes : (femu_slice_t){0};
+  m->blob = NULL;
   return m->time_created.ptr != NULL &&
          femu_base64_std_encode(femu_slice_from_bytes(crc_be, 4U), c->arena, &m->crc32c_b64) == FEMU_CRYPTO_OK &&
          femu_base64_std_encode(femu_slice_from_bytes(digest, 16U), c->arena, &m->md5_b64) == FEMU_CRYPTO_OK &&
-         (bytes.len == 0U || femu_base64_std_encode(bytes, c->arena, &m->data_b64) == FEMU_CRYPTO_OK);
+         (bytes.len == 0U || m->spill_bytes.len != 0U || femu_base64_std_encode(bytes, c->arena, &m->data_b64) == FEMU_CRYPTO_OK);
 }
 
 static bool se_object_bytes(se_ctx_t *c, const se_obj_meta_t *m, femu_slice_t *out) {
   *out = femu_slice_from_bytes((const uint8_t *)"", 0U);
+  if (m->blob != NULL) return se_blob_read(m->blob, c->arena, out);
   if (m->data_b64.len == 0U) return true;
   return femu_base64_std_decode(m->data_b64, c->arena, out) == FEMU_CRYPTO_OK;
 }
@@ -6079,7 +6180,7 @@ typedef enum { SE_COMMIT_OK, SE_COMMIT_DENIED, SE_COMMIT_FAILED } se_commit_t;
 /* Publishes an uploaded object through the Firebase dialect: mints the download token, asks the
  * rules with the incoming object as `request.resource`, then stores it. */
 static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
+  if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
     (void)se_fb_err(c, 413U, femu_slice_from_cstr("object too large"));
     return SE_COMMIT_FAILED;
   }
@@ -7873,7 +7974,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (content_type.len > 0U) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, doc);
-  if ((uint64_t)bytes.len > storage_upload_object_limit(c->svc)) {
+  if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   if (!se_upload_guard(c, bucket, name, &pre)) return true;
@@ -8292,7 +8393,7 @@ static bool se_xml_style_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
   }
   if (!se_signed_headers_present(c, &q) || !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
-  if ((uint64_t)c->req->body.len > storage_upload_object_limit(c->svc)) {
+  if ((uint64_t)c->req->body.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   se_obj_meta_t m;

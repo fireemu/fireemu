@@ -719,6 +719,24 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     p->storage_max_object_bytes = (uint64_t)max_object->u.int64_val;
   }
+  const femu_json_val_t *body_budget = member(s, "bufferedBodyBudgetBytes");
+  if (body_budget != NULL) {
+    if (body_budget->kind != FEMU_JSON_INT64 || body_budget->u.int64_val < 1 ||
+        body_budget->u.int64_val > INT32_MAX) {
+      return cfg_fail(c, "storage.bufferedBodyBudgetBytes must be a whole number of bytes between 1 and 2147483647");
+    }
+    p->storage_buffered_body_budget_bytes = (uint64_t)body_budget->u.int64_val;
+  }
+  const femu_json_val_t *spill = member(s, "spillObjectBytes");
+  if (spill != NULL) {
+    if (spill->kind == FEMU_JSON_INT64 && spill->u.int64_val >= 1) {
+      p->storage_spill_object_bytes = (uint64_t)spill->u.int64_val;
+    } else if (spill->kind == FEMU_JSON_UINT64) {
+      p->storage_spill_object_bytes = spill->u.uint64_val;
+    } else {
+      return cfg_fail(c, "storage.spillObjectBytes must be a whole number of bytes, at least 1");
+    }
+  }
   /* `storage.maxStoredBytes` (config.rs 6709-6716): a whole number of bytes, at least 1, in either profile. A value
    * past INT64_MAX reads as a JSON double here and is refused (the reference takes up to UINT64_MAX). */
   const femu_json_val_t *max_stored = member(s, "maxStoredBytes");
@@ -729,7 +747,8 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->storage_max_stored_bytes = (uint64_t)max_stored->u.int64_val;
   }
   static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
-                                       "cors", "signedUrlKeys", "maxObjectBytes", "maxStoredBytes"};
+                                       "cors", "signedUrlKeys", "maxObjectBytes", "maxStoredBytes",
+                                       "bufferedBodyBudgetBytes", "spillObjectBytes"};
   note_unimplemented(c, "storage", s, k_read, COUNT_OF(k_read));
   return true;
 }

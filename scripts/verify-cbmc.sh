@@ -137,16 +137,18 @@ FEMU_SUMMARY_RE='^\*\* [0-9]+ of [0-9]+ failed'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
-BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
-BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get.0:1,femu_btree_upsert.0:1 --unwind 6"
+BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
+BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_upsert_attached.0:1 --unwind 6"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_empty 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_value 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_separator 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_checkpoint_admission 0 "" "--object-bits 12 --unwind 8 --unwindset memcmp.0:256"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
-  "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"
+  "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
 
 harness verification/cbmc/verify_arena.c proof_arena_lifecycle 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_utf8_path.c proof_utf8_rfc3629_equiv 0 "" "--unwind 8"
@@ -327,7 +329,7 @@ harness verification/cbmc/verify_auth_tenant_page_token.c proof_auth_tenant_page
 
 # A strict SAML configuration and its creation sequence are published together.
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
-  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2"
 
 # Empty batch download page sizes are rejected by the production decimal parser.
 harness verification/cbmc/verify_auth_batchget_empty.c proof_auth_batchget_empty_number 0 "-Inative/rtdb -Inative/pubsub" \
