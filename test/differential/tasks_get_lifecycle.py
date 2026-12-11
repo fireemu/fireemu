@@ -83,7 +83,24 @@ def exercise(binary, fixture, output, is_rust):
             assert advance(1)[0]==200
             wait_marker("attempt-1")
             second=[get(), get("FULL")]
-            (fixture/"release-1").touch()
+            status, text = request(cp, "POST", "/v1/sessions",
+                                   json.dumps({"name":"clock-peer", "project":"demo-clock-peer"}), auth)
+            assert status == 200, text
+            # Hold an ordinary awaitIdle request open while observing the shared clock from another session.
+            waiter = http.client.HTTPConnection("127.0.0.1", cp, timeout=10)
+            try:
+                waiter.request("POST", "/v1/sessions/default:awaitIdle", '{"timeoutSeconds":8}',
+                               {"Content-Type":"application/json", **auth})
+                status, text = request(cp, "POST", "/v1/sessions/clock-peer/clock:advance",
+                                       '{"millis":0}', auth)
+                assert status == 200 and json.loads(text) == {
+                    "clock":"2026-02-01T08:00:02Z", "running":False, "backwardsSets":0,
+                }, text
+                (fixture/"release-1").touch()
+                settled = waiter.getresponse()
+                assert settled.status == 200 and json.loads(settled.read())["idle"] is True
+            finally:
+                waiter.close()
             assert idle()[0]==200
             finished=get()
             assert "existed recently" in finished[1]["error"]["message"]

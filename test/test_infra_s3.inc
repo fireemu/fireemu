@@ -1024,6 +1024,18 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/default", NULL, NULL, resp, sizeof(resp)), 200U,
               "{\"clock\":{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"running\":false},\"edition\":"
               "\"standard\",\"requireDemoPrefix\":true,\"session\":\"default\"}"));
+  /* A successful clock reply remains owned by its dispatch frame across worker notifications. */
+  femu_http1_req_t advance = {0};
+  advance.method = femu_slice_from_cstr("POST");
+  advance.path_raw = femu_slice_from_cstr("/v1/sessions/two/clock:advance");
+  advance.body = femu_slice_from_cstr("{\"millis\":0}");
+  femu_server_route_reply_t owned = {0};
+  CHECK(femu_control_sessions_route(&srv, &advance, true, due, &owned));
+  CHECK(owned.status == 200U);
+  uintptr_t body_addr = (uintptr_t)owned.body.ptr;
+  uintptr_t frame_addr = (uintptr_t)&owned;
+  CHECK(body_addr >= frame_addr && body_addr - frame_addr < sizeof(owned));
+  CHECK(owned.body.len <= sizeof(owned) - (body_addr - frame_addr));
   /* A custom verb belongs to the session it names. */
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : femu_cli serves this route for the default session only\"}}"));

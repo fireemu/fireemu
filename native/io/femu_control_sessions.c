@@ -818,11 +818,9 @@ static bool reply_named_clock_advance(femu_server_t *srv, const femu_http1_req_t
   }
 
   char rfc[FEMU_RFC3339_MAX_BYTES];
-  char text[FEMU_RFC3339_MAX_BYTES + 80U];
-  out_t out;
-  if (!out_init(&out, &srv->scratch_arena, sizeof(text))) {
-    return route_error(srv, reply, 500U, "INTERNAL");
-  }
+  /* Relative advances preserve these fields. Notification may dispatch another clock command. */
+  const unsigned backwards_sets = srv->clock.backwards_sets;
+  const bool running = srv->clock.following;
   femu_clock_err_t result = femu_server_advance_clock(srv, delta, rfc);
   if (result != FEMU_CLOCK_OK) {
     const char *message = result == FEMU_CLOCK_ERR_NEGATIVE_DURATION ? "INVALID_ARGUMENT : clock cannot advance by a negative duration"
@@ -830,10 +828,17 @@ static bool reply_named_clock_advance(femu_server_t *srv, const femu_http1_req_t
                           : "INVALID_ARGUMENT : clock overflow";
     return route_error(srv, reply, 400U, message);
   }
-  (void)snprintf(text, sizeof(text), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
-                 (unsigned)srv->clock.backwards_sets, rfc, srv->clock.following ? "true" : "false");
-  out_puts(&out, text);
-  return route_reply(reply, 200U, &out);
+  int length = snprintf(reply->clock_body, sizeof(reply->clock_body),
+                        "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
+                        backwards_sets, rfc, running ? "true" : "false");
+  if (length < 0 || (size_t)length >= sizeof(reply->clock_body)) {
+    return route_error(srv, reply, 500U, "INTERNAL");
+  }
+  reply->status = 200U;
+  reply->reason = "OK";
+  reply->content_type = "application/json";
+  reply->body = femu_slice_from_bytes((const uint8_t *)reply->clock_body, (size_t)length);
+  return true;
 }
 
 static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
