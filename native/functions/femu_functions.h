@@ -388,7 +388,6 @@ typedef struct {
   char task_region[64];
   bool task_strict;
   bool task_name_released;
-  uint64_t task_accepted_ms;
   bool task_has_schedule;
   uint16_t task_previous_response;
   uint32_t task_execution_count;
@@ -463,6 +462,25 @@ typedef struct {
 
 uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text);
 uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds);
+
+#ifndef FEMU_TASK_STAT_BUCKETS
+#define FEMU_TASK_STAT_BUCKETS 512U
+#endif
+typedef struct {
+  femu_u128_t instant;
+  uint64_t count;
+} femu_fn_task_stat_bucket_t;
+
+typedef struct {
+  femu_fn_task_stat_bucket_t *buckets;
+  uint32_t head;
+  uint32_t count;
+  femu_u128_t sum;
+} femu_fn_task_stat_window_t;
+
+bool femu_fn_task_stat_record(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns);
+uint64_t femu_fn_task_stat_count(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns);
+void femu_fn_task_stat_destroy(femu_fn_task_stat_window_t *window);
 
 bool femu_fn_task_strict_id_valid(femu_slice_t id);
 uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter);

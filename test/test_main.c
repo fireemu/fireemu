@@ -11915,6 +11915,21 @@ static void check_functions_task_retry(void) {
   CHECK(fclose(table) == 0 && rows >= 6U);
 }
 
+static void check_task_stat_window(void) {
+  femu_fn_task_stat_window_t window = {0};
+  const uint64_t expiry = 1000U;
+  for (uint64_t i = 0U; i <= FEMU_TASK_STAT_BUCKETS; i++) {
+    femu_u128_t now = {.lo = i};
+    CHECK(femu_fn_task_stat_record(&window, now, expiry));
+  }
+  femu_u128_t now = {.lo = FEMU_TASK_STAT_BUCKETS};
+  CHECK(femu_fn_task_stat_count(&window, now, expiry) == FEMU_TASK_STAT_BUCKETS);
+  CHECK(femu_fn_task_stat_record(&window, now, expiry));
+  CHECK(femu_fn_task_stat_count(&window, now, expiry) == FEMU_TASK_STAT_BUCKETS + 1U);
+  CHECK(femu_fn_task_stat_count(&window, (femu_u128_t){.lo = expiry + 1U}, expiry) == FEMU_TASK_STAT_BUCKETS);
+  femu_fn_task_stat_destroy(&window);
+}
+
 static void check_functions_task_manifest(void) {
   const char manifest[] =
       "{\"functions\":["
@@ -12036,6 +12051,38 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
   const char *end = strchr(queue_stats, '}');
   const char *entry = strstr(queue_stats, "\"tasksAdded\":0.0");
   CHECK(end != NULL && entry != NULL && entry < end);
+
+  if (!strict) {
+    bool was_configured = srv->functions_task_name_hold_configured;
+    uint64_t previous_hold = srv->functions_task_name_hold_ms;
+    srv->functions_task_name_hold_configured = true;
+    srv->functions_task_name_hold_ms = 0U;
+    static const char immediate_body[] =
+        "{\"task\":{\"name\":\"projects/demo-m7/locations/us-central1/queues/taskManage/tasks/immediate\","
+        "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}";
+    static const char delete_immediate[] =
+        "DELETE /projects/demo-m7/locations/us-central1/queues/taskManage/tasks/immediate HTTP/1.1\r\n"
+        "Host: localhost\r\nConnection: close\r\n\r\n";
+    int n = snprintf(req, sizeof(req),
+                     "POST /projects/demo-m7/locations/us-central1/queues/taskManage/tasks HTTP/1.1\r\n"
+                     "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     sizeof(immediate_body) - 1U, immediate_body);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    for (unsigned i = 0U; i < 2U; i++) {
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)delete_immediate,
+                                  sizeof(delete_immediate) - 1U, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      got = loopback_exchange_eof(srv, task_port, (const uint8_t *)delete_immediate,
+                                  sizeof(delete_immediate) - 1U, response, sizeof(response));
+      CHECK(got > 0U && strstr((const char *)response, "404 Not Found") != NULL);
+    }
+    srv->functions_task_name_hold_configured = was_configured;
+    srv->functions_task_name_hold_ms = previous_hold;
+  }
 }
 
 static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, uint16_t function_port,
@@ -12115,6 +12162,7 @@ static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, 
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
   check_functions_task_manifest();
   check_functions_task_retry();
+  check_task_stat_window();
   /* --- Part A: Ring buffer wraparound & loop-rate warning unit checks --- */
   {
     femu_fn_def_t def;

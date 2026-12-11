@@ -588,7 +588,7 @@ void proof_functions_task_cancel_pending(void) {
   const bool pending = selected == 0U;
   femu_fn_event_record_t event = {.state = pending ? FEMU_FN_EV_PENDING : FEMU_FN_EV_RUNNING,
                                   .attempt = selected, .seq_id = 1U, .task_dispatch = true,
-                                  .task_accepted_ms = 20U, .retry = {.max_attempts = 1U}};
+                                  .retry = {.max_attempts = 1U}};
   femu_fn_event_record_t history = {0};
   femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .pending_count = pending, .running_count = !pending,
                              .history = &history};
@@ -596,9 +596,27 @@ void proof_functions_task_cancel_pending(void) {
   assert(removed == pending);
   if (removed) {
     assert(outbox.active_count == 0U && outbox.pending_count == 0U && history.state == FEMU_FN_EV_CANCELLED);
-    assert(history.attempt == 0U && history.task_accepted_ms == 20U && history.task_name_released);
+    assert(history.attempt == 0U && history.task_name_released);
   } else {
     assert(outbox.active_count == 1U && outbox.running_count == 1U && event.state == FEMU_FN_EV_RUNNING);
   }
+}
+#endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_stat_buckets(void) {
+  femu_fn_task_stat_bucket_t buckets[FEMU_TASK_STAT_BUCKETS] = {0};
+  femu_fn_task_stat_window_t window = {.buckets = buckets};
+  const uint64_t duration = 10U;
+  assert(FEMU_TASK_STAT_BUCKETS == 4U);
+  assert(femu_fn_task_stat_record(&window, (femu_u128_t){.lo = 1U}, duration));
+  assert(femu_fn_task_stat_record(&window, (femu_u128_t){.lo = 1U}, duration));
+  assert(window.count == 1U && femu_fn_task_stat_count(&window, (femu_u128_t){.lo = 1U}, duration) == 2U);
+  for (uint64_t stamp = 2U; stamp <= 5U; stamp++) {
+    assert(femu_fn_task_stat_record(&window, (femu_u128_t){.lo = stamp}, duration));
+  }
+  assert(window.count == 4U && femu_fn_task_stat_count(&window, (femu_u128_t){.lo = 5U}, duration) == 4U);
+  assert(femu_fn_task_stat_count(&window, (femu_u128_t){.lo = 12U}, duration) == 3U);
+  assert(femu_fn_task_stat_count(&window, (femu_u128_t){.hi = 1U}, duration) == 0U);
 }
 #endif

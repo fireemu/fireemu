@@ -101,6 +101,15 @@ typedef struct {
   uint64_t finished_ms;
 } rt_task_tombstone_t;
 
+typedef struct {
+  femu_fn_task_stat_window_t added;
+  femu_fn_task_stat_window_t completed;
+  femu_fn_task_stat_window_t failed;
+} rt_task_statistics_t;
+
+#define RT_TASK_STATS_ADDED_NS UINT64_C(300000000000)
+#define RT_TASK_STATS_COMPLETED_NS UINT64_C(60000000000)
+
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
@@ -112,6 +121,7 @@ struct femu_fn_runtime {
   femu_fn_registry_t registry;
   femu_fn_outbox_t outbox;
   femu_fn_def_t *task_definitions;
+  rt_task_statistics_t *task_statistics;
   uint32_t task_definition_count;
   uint64_t next_task;
   femu_cow_btree_t task_tombstone_index;
@@ -330,6 +340,12 @@ static uint64_t rt_task_now_ms(const femu_fn_runtime_t *rt) {
   unsigned __int128 nanos = ((unsigned __int128)elapsed.hi << 64) | elapsed.lo;
   unsigned __int128 millis = nanos / 1000000U;
   return millis <= UINT64_MAX ? (uint64_t)millis : UINT64_MAX;
+}
+
+static femu_u128_t rt_task_stats_now(const femu_fn_runtime_t *rt) {
+  femu_i128_t monotonic = rt_mono_ns();
+  return rt->srv->functions_tasks_virtual ? femu_vclock_elapsed_nanos(&rt->srv->clock, monotonic)
+                                          : (femu_u128_t){.hi = (uint64_t)monotonic.hi, .lo = monotonic.lo};
 }
 
 static femu_i128_t rt_task_wall_time(void) {
@@ -923,7 +939,10 @@ static bool rt_capture_task_definitions(femu_fn_runtime_t *rt, const femu_fn_reg
   }
   if (count == 0U) return true;
   femu_fn_def_t *tasks = calloc(count, sizeof(*tasks));
-  if (tasks == NULL) {
+  rt_task_statistics_t *statistics = calloc(count, sizeof(*statistics));
+  if (tasks == NULL || statistics == NULL) {
+    free(tasks);
+    free(statistics);
     snprintf(error, cap, "out of memory preserving Tasks queue definitions");
     return false;
   }
@@ -932,6 +951,7 @@ static bool rt_capture_task_definitions(femu_fn_runtime_t *rt, const femu_fn_reg
     if (initial->defs[i].kind == FEMU_FN_TRIG_TASKS) tasks[dst++] = initial->defs[i];
   }
   rt->task_definitions = tasks;
+  rt->task_statistics = statistics;
   rt->task_definition_count = count;
   return true;
 }
@@ -3679,6 +3699,14 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
   femu_fn_runtime_tick(rt);
 }
 
+static void rt_task_stats_clear(femu_fn_runtime_t *rt) {
+  for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+    femu_fn_task_stat_destroy(&rt->task_statistics[i].added);
+    femu_fn_task_stat_destroy(&rt->task_statistics[i].completed);
+    femu_fn_task_stat_destroy(&rt->task_statistics[i].failed);
+  }
+}
+
 static void rt_task_tombstones_clear(femu_fn_runtime_t *rt);
 
 bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
@@ -3690,6 +3718,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, clear_history_and_logs, now_ms);
   rt_task_tombstones_clear(rt);
+  rt_task_stats_clear(rt);
 
   /* Re-anchor schedule cursors to current virtual clock after `:restore` or `/reset` */
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
@@ -3813,10 +3842,26 @@ static bool rt_task_tombstone_expire(femu_fn_runtime_t *rt, uint64_t now, uint64
   return true;
 }
 
+static void rt_task_record_statistics(femu_fn_runtime_t *rt, const femu_fn_event_record_t *record) {
+  if (record->attempt == 0U) return;
+  for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+    const femu_fn_def_t *queue = &rt->task_definitions[i];
+    if (strcmp(queue->name, record->function_name) != 0 || strcmp(queue->region, record->task_region) != 0) continue;
+    femu_u128_t now = rt_task_stats_now(rt);
+    (void)femu_fn_task_stat_record(&rt->task_statistics[i].completed, now, RT_TASK_STATS_COMPLETED_NS);
+    if (record->state != FEMU_FN_EV_SUCCEEDED) {
+      (void)femu_fn_task_stat_record(&rt->task_statistics[i].failed, now, RT_TASK_STATS_ADDED_NS);
+    }
+    return;
+  }
+}
+
 static void rt_task_record_retired_name(void *context, const femu_fn_event_record_t *record) {
   femu_fn_runtime_t *rt = context;
+  rt_task_record_statistics(rt, record);
   uint64_t hold = rt_task_name_hold_ms(rt);
-  if (hold == 0U) return;
+  if (hold == 0U && rt_strict(rt)) return;
+  bool immediate_emulator = hold == 0U;
   const char *id = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
   char name[1024];
   int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
@@ -3825,8 +3870,15 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
   femu_slice_t key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
   size_t bytes = key.len + strlen(record->function_name);
   if (bytes > FEMU_TASK_COMPLETED_NAME_BYTES ||
-      !rt_task_tombstone_expire(rt, record->task_finished_ms, hold)) goto unavailable;
-  if (femu_btree_get(&rt->task_tombstone_index, key, NULL)) return;
+      !rt_task_tombstone_expire(rt, record->task_finished_ms, immediate_emulator ? UINT64_MAX : hold)) goto unavailable;
+  uint64_t state[2] = {record->task_finished_ms, record->task_name_released ? 1U : 0U};
+  femu_slice_t value = femu_slice_from_bytes((const uint8_t *)state, sizeof(state));
+  if (femu_btree_get(&rt->task_tombstone_index, key, NULL)) {
+    if (immediate_emulator && femu_btree_upsert(&rt->task_tombstone_index, key, value, NULL) != FEMU_STORE_OK) {
+      goto unavailable;
+    }
+    return;
+  }
   if (rt->task_tombstones == NULL) {
     rt->task_tombstones = calloc(FEMU_TASK_COMPLETED_NAMES, sizeof(*rt->task_tombstones));
     if (rt->task_tombstones == NULL) goto unavailable;
@@ -3841,8 +3893,6 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
     }
   }
   bool changed = false;
-  uint64_t state[2] = {record->task_finished_ms, record->task_name_released ? 1U : 0U};
-  femu_slice_t value = femu_slice_from_bytes((const uint8_t *)state, sizeof(state));
   if (femu_btree_upsert(&rt->task_tombstone_index, key, value, &changed) != FEMU_STORE_OK || !changed) {
     free(stored);
     goto unavailable;
@@ -4325,7 +4375,8 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     rt->outbox.active_bytes += long_id_bytes;
     record->task_dispatch = true;
     snprintf(record->task_region, sizeof(record->task_region), "%s", queue->region);
-    record->task_accepted_ms = rt_task_now_ms(rt);
+    size_t queue_index = (size_t)(queue - rt->task_definitions);
+    (void)femu_fn_task_stat_record(&rt->task_statistics[queue_index].added, rt_task_stats_now(rt), RT_TASK_STATS_ADDED_NS);
     record->task_strict = strict;
     record->task_deadline_seconds = deadline_seconds;
     record->task_attempt_limit = attempts;
@@ -4344,33 +4395,23 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   return 200U;
 }
 
-static bool rt_task_recent(uint64_t now, uint64_t at, uint64_t window) {
-  return now < at || now - at < window;
-}
-
-static void rt_task_stats(const femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
+static void rt_task_stats(femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
   fn_db_puts(result, "{");
   if (rt != NULL) {
-    uint64_t now = rt_task_now_ms(rt);
+    femu_u128_t now = rt_task_stats_now(rt);
     const femu_fn_outbox_t *box = &rt->outbox;
     bool first = true;
     for (uint32_t q = 0U; q < rt->task_definition_count; q++) {
       const femu_fn_def_t *def = &rt->task_definitions[q];
-      unsigned pending = 0U, added = 0U, completed = 0U, failed = 0U;
+      unsigned pending = 0U;
+      rt_task_statistics_t *statistics = &rt->task_statistics[q];
+      uint64_t added = femu_fn_task_stat_count(&statistics->added, now, RT_TASK_STATS_ADDED_NS);
+      uint64_t completed = femu_fn_task_stat_count(&statistics->completed, now, RT_TASK_STATS_COMPLETED_NS);
+      uint64_t failed = femu_fn_task_stat_count(&statistics->failed, now, RT_TASK_STATS_ADDED_NS);
       for (uint32_t i = 0U; i < box->active_count; i++) {
         const femu_fn_event_record_t *rec = &box->active[i];
         if (!rec->task_dispatch || strcmp(rec->function_name, def->name) != 0 || strcmp(rec->task_region, def->region) != 0) continue;
         if (rec->state == FEMU_FN_EV_PENDING && rec->attempt == 0U) pending++;
-        if (rt_task_recent(now, rec->task_accepted_ms, 300000U)) added++;
-      }
-      for (uint32_t i = 0U; i < box->history_count; i++) {
-        uint32_t slot = femu_fn_ring_slot_index(box->history_head, i, FEMU_FN_MAX_HISTORY_RECORDS);
-        const femu_fn_event_record_t *rec = &box->history[slot];
-        if (rec->epoch != box->epoch || !rec->task_dispatch || strcmp(rec->function_name, def->name) != 0 || strcmp(rec->task_region, def->region) != 0) continue;
-        if (rt_task_recent(now, rec->task_accepted_ms, 300000U)) added++;
-        if (rec->attempt == 0U) continue;
-        if (rt_task_recent(now, rec->task_finished_ms, 60000U)) completed++;
-        if (rec->state != FEMU_FN_EV_SUCCEEDED && rt_task_recent(now, rec->task_finished_ms, 300000U)) failed++;
       }
       char key[320];
       int size = snprintf(key, sizeof(key), "queue:%s-%s-%s", rt->srv->project_id, def->region, def->name);
@@ -4380,10 +4421,10 @@ static void rt_task_stats(const femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
       fn_db_put_json_str(result, key, (size_t)size);
       unsigned concurrent = def->task_queue.max_concurrent_dispatches;
       fn_db_printf(result,
-                   ":{\"completedLastMin\":%u,\"failedTasks\":%.1f,\"maxConcurrent\":%u,\"maxRate\":%.17g,"
+                   ":{\"completedLastMin\":%" PRIu64 ",\"failedTasks\":%.1f,\"maxConcurrent\":%u,\"maxRate\":%.17g,"
                    "\"numberOfTasks\":%u,\"runningTasks\":%u,\"tasksAdded\":%.1f}",
-                   completed, failed / 5.0, concurrent, def->task_queue.max_dispatches_per_second,
-                   pending, concurrent, added / 5.0);
+                   completed, (double)failed / 5.0, concurrent, def->task_queue.max_dispatches_per_second,
+                   pending, concurrent, (double)added / 5.0);
     }
   }
   fn_db_puts(result, "}");
@@ -5302,6 +5343,8 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);
   femu_fn_registry_destroy(&rt->registry);
+  rt_task_stats_clear(rt);
+  free(rt->task_statistics);
   free(rt->task_definitions);
   rt_task_tombstones_clear(rt);
   femu_fn_outbox_destroy(&rt->outbox);

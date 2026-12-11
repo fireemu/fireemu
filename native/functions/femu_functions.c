@@ -2241,6 +2241,64 @@ uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds) {
   return now_ms + seconds * 1000U + 1000U;
 }
 
+static unsigned __int128 fn_task_stat_value(femu_u128_t value) {
+  return ((unsigned __int128)value.hi << 64U) | value.lo;
+}
+
+static femu_u128_t fn_task_stat_limbs(unsigned __int128 value) {
+  return (femu_u128_t){.hi = (uint64_t)(value >> 64U), .lo = (uint64_t)value};
+}
+
+static void fn_task_stat_remove_oldest(femu_fn_task_stat_window_t *window) {
+  window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) - window->buckets[window->head].count);
+  window->head = (window->head + 1U) % FEMU_TASK_STAT_BUCKETS;
+  window->count--;
+}
+
+static void fn_task_stat_expire(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns) {
+  unsigned __int128 current = fn_task_stat_value(now);
+  while (window->count != 0U) {
+    unsigned __int128 at = fn_task_stat_value(window->buckets[window->head].instant);
+    if (current < at || current - at < interval_ns) break;
+    fn_task_stat_remove_oldest(window);
+  }
+}
+
+bool femu_fn_task_stat_record(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns) {
+  if (window->buckets == NULL) {
+    window->buckets = calloc(FEMU_TASK_STAT_BUCKETS, sizeof(*window->buckets));
+    if (window->buckets == NULL) return false;
+  }
+  fn_task_stat_expire(window, now, interval_ns);
+  if (window->count != 0U) {
+    uint32_t last = (window->head + window->count - 1U) % FEMU_TASK_STAT_BUCKETS;
+    femu_fn_task_stat_bucket_t *previous = &window->buckets[last];
+    if (previous->instant.hi == now.hi && previous->instant.lo == now.lo) {
+      if (previous->count != UINT64_MAX) {
+        previous->count++;
+        window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) + 1U);
+      }
+      return true;
+    }
+  }
+  if (window->count == FEMU_TASK_STAT_BUCKETS) fn_task_stat_remove_oldest(window);
+  uint32_t slot = (window->head + window->count) % FEMU_TASK_STAT_BUCKETS;
+  window->buckets[slot] = (femu_fn_task_stat_bucket_t){.instant = now, .count = 1U};
+  window->count++;
+  window->sum = fn_task_stat_limbs(fn_task_stat_value(window->sum) + 1U);
+  return true;
+}
+
+uint64_t femu_fn_task_stat_count(femu_fn_task_stat_window_t *window, femu_u128_t now, uint64_t interval_ns) {
+  fn_task_stat_expire(window, now, interval_ns);
+  return window->sum.hi != 0U ? UINT64_MAX : window->sum.lo;
+}
+
+void femu_fn_task_stat_destroy(femu_fn_task_stat_window_t *window) {
+  free(window->buckets);
+  *window = (femu_fn_task_stat_window_t){0};
+}
+
 bool femu_fn_task_strict_id_valid(femu_slice_t id) {
   if (id.len == 0U || id.len > 500U) return false;
   for (size_t i = 0U; i < id.len; i++) {
