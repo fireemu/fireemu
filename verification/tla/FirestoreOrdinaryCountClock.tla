@@ -1,9 +1,9 @@
 -------------------- MODULE FirestoreOrdinaryCountClock --------------------
 EXTENDS Naturals
 
-CONSTANT LegacyCountObservation
+CONSTANTS LegacyCountObservation, LegacyQueryObservation
 
-Kinds == {"count", "zeroCount", "runQuery", "get", "explicit", "explain", "transaction", "sum"}
+Kinds == {"count", "zeroCount", "restQuery", "grpcQuery", "get", "explicit", "explain", "transaction", "sum"}
 
 VARIABLES kind, allowed, initialCommit, initialFloor, floor, reply, commit1, commit2, seen, step
 vars == <<kind, allowed, initialCommit, initialFloor, floor, reply, commit1, commit2, seen, step>>
@@ -24,8 +24,9 @@ Init ==
   /\ step = 0
 
 ObservesFloor ==
-  \/ kind \in {"runQuery", "explain", "transaction", "sum"}
+  \/ kind \in {"grpcQuery", "explain", "transaction", "sum"}
   \/ kind = "count" /\ LegacyCountObservation
+  \/ kind = "restQuery" /\ LegacyQueryObservation
 
 Read ==
   /\ step = 0
@@ -59,17 +60,20 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Read) /\ WF_vars(FirstWrite) /\ WF_vars
 CountDoesNotAdvanceFloor ==
   kind = "count" => floor = initialFloor
 
+QueryDoesNotAdvanceFloor ==
+  kind = "restQuery" => floor = initialFloor
+
 ExistingFloorPersists ==
   floor >= initialFloor
 
-SnapshotShowsFirstCountWrite ==
-  kind = "count" /\ step = 4 => seen = (initialCommit < Frozen /\ initialFloor < Frozen)
+SnapshotShowsFirstWrite ==
+  kind \in {"count", "restQuery"} /\ step = 4 => seen = (initialCommit < Frozen /\ initialFloor < Frozen)
 
 WritesAreOrdered ==
   step >= 3 => commit2 > commit1 /\ commit1 > initialCommit
 
 OtherLatestReadsKeepFloor ==
-  step >= 1 /\ kind \in {"runQuery", "explain", "transaction", "sum"} => floor = Frozen
+  step >= 1 /\ kind \in {"grpcQuery", "explain", "transaction", "sum"} => floor = Frozen
 
 AdmissionIsUnchanged ==
   step >= 1 /\ ~allowed => reply = "denied"
