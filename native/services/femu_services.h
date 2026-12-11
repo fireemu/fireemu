@@ -491,6 +491,11 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
 bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store);
 void femu_services_destroy(femu_services_t *svc);
 
+/* Trusted daemon lifecycle entry points for the ordinary Auth export subset. Errors never include account values. */
+const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_i128_t now,
+                                               femu_arena_t *arena);
+const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out);
+
 /* Coordinate `TestWorld` O(1) snapshot lifecycle across Auth & Storage CoW B+Trees */
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);

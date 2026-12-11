@@ -1282,6 +1282,8 @@ static bool parse_product_port_flag(const char *text, uint16_t *out) {
   return true;
 }
 
+#include "femu_cli_auth_artifact.inc"
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -1302,6 +1304,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   cfg.project_id = "demo-fireemu";
   const char *only_arg = NULL;
+  const char *import_dir = NULL, *export_dir = NULL;
   char auto_fn_dir[512] = {0};
   up_owned_t owned;
   memset(&owned, 0, sizeof(owned));
@@ -1387,6 +1390,10 @@ static int cmd_up(int argc, char **argv) {
       cfg.functions_dir = argv[++i];
     } else if (strcmp(argv[i], "--runner-script") == 0 && i + 1 < argc) {
       cfg.functions_runner_script = argv[++i];
+    } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
+      import_dir = argv[++i];
+    } else if (strcmp(argv[i], "--export-on-exit") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
+      export_dir = argv[++i];
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
@@ -1443,6 +1450,17 @@ static int cmd_up(int argc, char **argv) {
     return 2;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
+  if (import_dir != NULL || export_dir != NULL) {
+    bool auth_only = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
+    for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only = auth_only && !selection.named[i];
+    struct stat destination;
+    if (!auth_only || (export_dir != NULL && (lstat(export_dir, &destination) == 0 || errno != ENOENT))) {
+      fprintf(stderr, "femu_cli up: file artifacts require --only auth and a new export destination\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 2;
+    }
+  }
   bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
 
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
@@ -1561,8 +1579,23 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  char *import_accounts = NULL;
+  femu_slice_t import_document = {0};
+  if (import_dir != NULL) {
+    import_accounts = artifact_load_auth(import_dir, cfg.project_id, kind == FEMU_PROFILE_STRICT,
+                                         &import_document);
+    if (import_accounts == NULL) {
+      fprintf(stderr, "femu_cli up: cannot read the supported Auth-only artifact or its default configuration\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 2;
+    }
+  }
+
   femu_server_t srv;
-  if (!femu_server_init(&srv, &cfg)) {
+  bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document);
+  free(import_accounts);
+  if (!started) {
     fprintf(stderr, "femu_cli up: failed to initialize server\n");
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1581,6 +1614,10 @@ static int cmd_up(int argc, char **argv) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
   int rc = femu_server_run(&srv);
+  if (rc == 0 && export_dir != NULL) {
+    femu_ready_file_withdraw(&srv.ready_file);
+    if (!artifact_export_auth(&srv, export_dir)) rc = 1;
+  }
   femu_server_destroy(&srv);
   free(appcheck_config);
   up_owned_free(&owned);
