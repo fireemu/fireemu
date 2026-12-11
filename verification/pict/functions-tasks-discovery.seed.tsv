@@ -1,0 +1,4 @@
+Metadata	Https	Options
+V2Endpoint	Absent	Default
+V1Endpoint	Present	Custom
+V1Trigger	Present	Reset

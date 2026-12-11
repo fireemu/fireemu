@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2133,6 +2134,7 @@ void femu_fn_registry_init(femu_fn_registry_t *reg) {
 void femu_fn_registry_destroy(femu_fn_registry_t *reg) {
   if (!reg) return;
   free(reg->defs);
+  free(reg->ignored_json);
   memset(reg, 0, sizeof(*reg));
 }
 
@@ -2146,6 +2148,40 @@ static bool fn_jcopy_str(const femu_json_val_t *obj, const char *key, char *dst,
   if (!v || v->kind != FEMU_JSON_STRING) return false;
   fn_copy_cstr(dst, dst_cap, (const char *)v->u.str_val.ptr, v->u.str_val.len);
   return true;
+}
+
+static double fn_task_number(const femu_json_val_t *section, const char *key, double fallback) {
+  const femu_json_val_t *value = fn_jget(section, key);
+  if (value != NULL && value->kind == FEMU_JSON_INT64) return (double)value->u.int64_val;
+  if (value != NULL && value->kind == FEMU_JSON_DOUBLE) return value->u.double_val;
+  return fallback;
+}
+
+static uint32_t fn_task_count(double value) {
+  return (uint32_t)fmin(fmax(value, 0.0), (double)UINT32_MAX);
+}
+
+static uint64_t fn_task_duration_ms(double seconds) {
+  double rounded = round(fmax(seconds, 0.0) * 1000.0);
+  return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
+}
+
+static bool fn_read_task_queue(const femu_json_val_t *trigger, femu_fn_task_queue_options_t *out) {
+  const femu_json_val_t *retry = fn_jget(trigger, "retryConfig");
+  const femu_json_val_t *rate = fn_jget(trigger, "rateLimits");
+  double retry_seconds = fn_task_number(retry, "maxRetrySeconds", NAN);
+  *out = (femu_fn_task_queue_options_t){
+      .max_attempts = fn_task_count(fn_task_number(retry, "maxAttempts", 3.0)),
+      .max_retry_ms = fn_task_duration_ms(retry_seconds),
+      .has_max_retry_ms = !isnan(retry_seconds),
+      .max_backoff_ms = fn_task_duration_ms(fn_task_number(retry, "maxBackoffSeconds", 3600.0)),
+      .max_doublings = fn_task_count(fn_task_number(retry, "maxDoublings", 16.0)),
+      .min_backoff_ms = fn_task_duration_ms(fn_task_number(retry, "minBackoffSeconds", 0.1)),
+      .max_concurrent_dispatches = fn_task_count(fn_task_number(rate, "maxConcurrentDispatches", 1000.0)),
+      .max_dispatches_per_second = fn_task_number(rate, "maxDispatchesPerSecond", 500.0),
+  };
+  return out->max_concurrent_dispatches <= 5000U && out->max_dispatches_per_second > 0.0 &&
+         out->max_dispatches_per_second <= 500.0;
 }
 
 bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
@@ -2365,6 +2401,12 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
       if (!fn_jcopy_str(trig, "topic", def->pubsub_topic, sizeof(def->pubsub_topic)) ||
           def->pubsub_topic[0] == '\0') {
         fn_set_err(err_buf, err_cap, "pubsub trigger %s missing topic", def->name);
+        goto fail;
+      }
+    } else if (strcmp(ttype, "tasks") == 0) {
+      def->kind = FEMU_FN_TRIG_TASKS;
+      if (!fn_read_task_queue(trig, &def->task_queue)) {
+        fn_set_err(err_buf, err_cap, "task queue %s has invalid rateLimits", def->name);
         goto fail;
       }
     } else if (strcmp(ttype, "schedule") == 0) {

@@ -11840,7 +11840,47 @@ static void m7_write_text_file(const char *dir, const char *rel_name, const char
   fclose(fp);
 }
 
+static void check_functions_task_manifest(void) {
+  const char manifest[] =
+      "{\"functions\":["
+      "{\"name\":\"defaults\",\"trigger\":{\"type\":\"tasks\",\"retryConfig\":{\"maxAttempts\":null},\"rateLimits\":null}},"
+      "{\"name\":\"custom\",\"trigger\":{\"type\":\"tasks\","
+      "\"retryConfig\":{\"maxAttempts\":7,\"maxRetrySeconds\":42.125,\"maxBackoffSeconds\":18446744073709552,"
+      "\"minBackoffSeconds\":0.2505,\"maxDoublings\":0},"
+      "\"rateLimits\":{\"maxConcurrentDispatches\":5000,\"maxDispatchesPerSecond\":1.5}}}]}";
+  femu_fn_registry_t registry;
+  femu_fn_registry_init(&registry);
+  char error[128];
+  CHECK(femu_fn_registry_load_manifest_json(&registry, manifest, sizeof(manifest) - 1U, NULL, 0, error, sizeof(error)));
+  const femu_fn_def_t *defaults = femu_fn_registry_find(&registry, "defaults");
+  const femu_fn_def_t *custom = femu_fn_registry_find(&registry, "custom");
+  CHECK(defaults != NULL && defaults->kind == FEMU_FN_TRIG_TASKS && custom != NULL && custom->kind == FEMU_FN_TRIG_TASKS);
+  const femu_fn_task_queue_options_t *d = &defaults->task_queue;
+  const femu_fn_task_queue_options_t *c = &custom->task_queue;
+  CHECK(d->max_attempts == 3U && !d->has_max_retry_ms && d->min_backoff_ms == 100U &&
+        d->max_backoff_ms == 3600000U && d->max_doublings == 16U && d->max_concurrent_dispatches == 1000U &&
+        d->max_dispatches_per_second == 500.0);
+  CHECK(c->max_attempts == 7U && c->has_max_retry_ms && c->max_retry_ms == 42125U && c->min_backoff_ms == 251U &&
+        c->max_backoff_ms == UINT64_MAX && c->max_doublings == 0U && c->max_concurrent_dispatches == 5000U &&
+        c->max_dispatches_per_second == 1.5);
+  CHECK(femu_fn_registry_find_http(&registry, "us-central1", "custom") == NULL);
+  const char *bad_options[] = {
+      "\"maxConcurrentDispatches\":5001", "\"maxDispatchesPerSecond\":0", "\"maxDispatchesPerSecond\":500.5",
+  };
+  for (size_t i = 0U; i < sizeof(bad_options) / sizeof(bad_options[0]); i++) {
+    char invalid[160];
+    int len = snprintf(invalid, sizeof(invalid),
+                       "{\"functions\":[{\"name\":\"bad\",\"trigger\":{\"type\":\"tasks\",\"rateLimits\":{%s}}}]}",
+                       bad_options[i]);
+    CHECK(len > 0 && (size_t)len < sizeof(invalid));
+    CHECK(!femu_fn_registry_load_manifest_json(&registry, invalid, (size_t)len, NULL, 0, error, sizeof(error)));
+    CHECK(strstr(error, "rateLimits") != NULL);
+  }
+  femu_fn_registry_destroy(&registry);
+}
+
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
+  check_functions_task_manifest();
   /* --- Part A: Ring buffer wraparound & loop-rate warning unit checks --- */
   {
     femu_fn_def_t def;
@@ -12113,6 +12153,48 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "  trigger: { type: 'schedule', schedule: 'every 5 minutes', timeZone: 'UTC' },\n"
       "};\n";
   m7_write_text_file(fn_dir, "index.mjs", kIndexMjs);
+  char task_index[320];
+  CHECK(snprintf(task_index, sizeof(task_index), "%s/index.mjs", fn_dir) > 0);
+  FILE *source = fopen(task_index, "a");
+  FILE *rows = fopen("verification/pict/functions-tasks-discovery.tsv", "r");
+  CHECK(source != NULL && rows != NULL);
+  char task_row[128];
+  CHECK(fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned task_count = 0U;
+  unsigned task_generation[9];
+  bool task_custom[9];
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char metadata[20], https[20], options[20];
+    CHECK(sscanf(task_row, "%19s %19s %19s", metadata, https, options) == 3);
+    const char *field = strcmp(metadata, "V1Trigger") == 0 ? "__trigger" : "__endpoint";
+    const char *platform = strcmp(metadata, "V2Endpoint") == 0 ? "platform:'gcfv2',"
+                           : strcmp(metadata, "V1Endpoint") == 0 ? "platform:'gcfv1'," : "";
+    const char *http = strcmp(https, "Present") == 0 ? "httpsTrigger:{}," : "";
+    CHECK(task_count < sizeof(task_generation) / sizeof(task_generation[0]));
+    task_generation[task_count] = strcmp(metadata, "V2Endpoint") == 0 ? 2U : 1U;
+    task_custom[task_count] = strcmp(options, "Custom") == 0;
+    const char *queue = task_custom[task_count]
+        ? "retryConfig:{maxAttempts:7,minBackoffSeconds:{value(){return 0.25}},maxRetrySeconds:42.125},"
+          "rateLimits:{maxDispatchesPerSecond:1.5}"
+        : strcmp(options, "Reset") == 0
+            ? "retryConfig:{maxAttempts:null},rateLimits:{maxDispatchesPerSecond:null}" : "";
+    CHECK(fprintf(source, "\nexport function task%u(_req,res){res.end('unexpected task invocation')}\n"
+                          "task%u.%s={%s%staskQueueTrigger:{%s}};\n",
+                  task_count, task_count, field, platform, http, queue) > 0);
+    task_count++;
+  }
+  CHECK(fputs("\nexport function invalidTaskArray() {}\n"
+              "invalidTaskArray.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:[]},httpsTrigger:{}};\n"
+              "export function invalidTaskPromise() {}\n"
+              "invalidTaskPromise.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:Promise.reject(Error('bad'))}};\n"
+              "export function invalidTaskExpression() {}\n"
+              "invalidTaskExpression.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:"
+              "{maxAttempts:{value(){return Promise.reject(Error('bad'))}}}}};\n"
+              "export function invalidTaskPlatform() {}\n"
+              "invalidTaskPlatform.__endpoint={platform:'unsupported',taskQueueTrigger:{},httpsTrigger:{}};\n",
+              source) >= 0);
+  CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
+
 
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -12157,6 +12239,48 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"api-echoCall\"") != NULL);
+
+  for (unsigned i = 0U; i < task_count; i++) {
+    char expected[192];
+    CHECK(snprintf(expected, sizeof(expected),
+                   "\"name\":\"task%u\",\"entryPoint\":\"task%u\",\"region\":\"us-central1\",\"generation\":%u,\"kind\":\"tasks\"",
+                   i, i, task_generation[i]) > 0);
+    const char *entry = strstr((const char *)resp, expected);
+    CHECK(entry != NULL);
+    const char *config = strstr(entry, ",\"taskQueue\":");
+    CHECK(config != NULL && config < strchr(entry, '}'));
+    const char *expected_config = task_custom[i]
+        ? ",\"taskQueue\":{\"maxAttempts\":7,\"minBackoffMs\":250,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
+          "\"maxRetryMs\":42125,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":1.5}"
+        : ",\"taskQueue\":{\"maxAttempts\":3,\"minBackoffMs\":100,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
+          "\"maxRetryMs\":null,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":500}";
+    CHECK(strncmp(config, expected_config, strlen(expected_config)) == 0);
+  }
+  const char *ignored = strstr((const char *)resp, "\"ignored\":[");
+  CHECK(ignored != NULL);
+  const char *invalid = strstr((const char *)resp, "\"name\":\"invalidTask");
+  CHECK(invalid != NULL && invalid > ignored);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskArray\",\"region\":\"us-central1\","
+                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
+                       "\"reason\":\"the export could not be described: taskQueueTrigger.retryConfig must be an object") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskPromise\"") != NULL);
+  CHECK(strstr(ignored, "taskQueueTrigger.rateLimits expression returned an asynchronous value") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskExpression\"") != NULL);
+  CHECK(strstr(ignored, "taskQueueTrigger.retryConfig.maxAttempts expression returned an asynchronous value") != NULL);
+  CHECK(strstr(ignored, "\"name\":\"invalidTaskPlatform\",\"region\":\"us-central1\","
+                       "\"triggerType\":\"unknown\",\"scope\":\"unsupported\","
+                       "\"reason\":\"endpoint platform is not recognised\"") != NULL);
+  for (unsigned i = 0U; i < task_count; i++) {
+    n = snprintf(req, sizeof(req),
+                 "POST /demo-m7/us-central1/task%u HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n", i);
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "404") != NULL &&
+          strstr((const char *)resp, "unexpected task invocation") == NULL);
+    CHECK(strstr((const char *)resp, "us-central1-task0,") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-helloHttp,") != NULL);
+    CHECK(strstr((const char *)resp, "us-central1-api-echoCall,") != NULL);
+  }
 
   /* 3. `onRequest`: subpath rewrite, dotenv precedence (`.env.local > .env.<project> > .env`),
    *    secret isolation (`leakedSecret: null` on `helloHttp`, `top-secret-42` on `secretHttp`),

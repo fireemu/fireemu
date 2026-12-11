@@ -617,6 +617,71 @@ function resolveVal(v) {
   return v;
 }
 
+// Observe unsupported asynchronous options before discarding the export.
+function observeAsyncTaskOption(value) {
+  try {
+    if (value instanceof Promise) {
+      void Promise.prototype.then.call(value, undefined, () => {});
+      return true;
+    }
+    if ((typeof value === "object" && value !== null) || typeof value === "function") {
+      const then = value.then;
+      if (typeof then === "function") {
+        void Promise.resolve({
+          then(resolve, reject) { Reflect.apply(then, value, [resolve, reject]); },
+        }).catch(() => {});
+        return true;
+      }
+    }
+  } catch {
+    // Diagnostics must also accept a thrown value that cannot be inspected.
+  }
+  return false;
+}
+
+function isTaskReset(value) {
+  return value != null && typeof value === "object" &&
+    (value[Symbol.for("firebase-functions:ResetValue:Tag")] === true ||
+     (value.constructor?.name === "ResetValue" && typeof value.toJSON === "function" && value.toJSON() === null));
+}
+
+function taskNumbers(input, fields, label) {
+  if (input == null || isTaskReset(input)) return {};
+  if (observeAsyncTaskOption(input)) throw new Error(`${label} expression returned an asynchronous value`);
+  if (typeof input !== "object" || Array.isArray(input)) throw new Error(`${label} must be an object`);
+  const numbers = Object.create(null);
+  for (const [key, value] of Object.entries(input)) {
+    if (!fields.includes(key)) {
+      observeAsyncTaskOption(value);
+      throw new Error(`${label}.${key} is not supported`);
+    }
+    if (value === undefined) continue;
+    if (value === null || isTaskReset(value)) {
+      numbers[key] = null;
+      continue;
+    }
+    const resolved = resolveVal(value);
+    if (observeAsyncTaskOption(resolved)) throw new Error(`${label}.${key} expression returned an asynchronous value`);
+    if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
+      throw new Error(`${label}.${key} did not resolve to a finite number`);
+    }
+    numbers[key] = resolved;
+  }
+  return numbers;
+}
+
+function describeTaskQueue(base, queue) {
+  if (observeAsyncTaskOption(queue) || typeof queue !== "object" || Array.isArray(queue)) {
+    throw new Error("taskQueueTrigger must be an object");
+  }
+  const retryConfig = taskNumbers(queue.retryConfig,
+    ["maxAttempts", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
+    "taskQueueTrigger.retryConfig");
+  const rateLimits = taskNumbers(queue.rateLimits, ["maxConcurrentDispatches", "maxDispatchesPerSecond"],
+    "taskQueueTrigger.rateLimits");
+  return { ...base, trigger: { type: "tasks", retryConfig, rateLimits } };
+}
+
 function describeV1Event(base, type, resource, schedule, retry) {
   const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
   if (fsMatch) {
@@ -763,6 +828,14 @@ function describeFunction(name, entryPoint, fn) {
     };
 
     if (resolveVal(ep.omit) === true) return { ...base, omitted: true };
+    if (ep.taskQueueTrigger) {
+      if (ep.platform !== "gcfv1" && ep.platform !== "gcfv2") {
+        observeAsyncTaskOption(ep.taskQueueTrigger);
+        return { ...base, ignored: { triggerType: "unknown", scope: "unsupported",
+          reason: "endpoint platform is not recognised" } };
+      }
+      return describeTaskQueue(base, ep.taskQueueTrigger);
+    }
     if (ep.httpsTrigger) {
       return { ...base, trigger: { type: "http", callable: false } };
     }
@@ -869,6 +942,7 @@ function describeFunction(name, entryPoint, fn) {
       region,
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };
+    if (tr.taskQueueTrigger) return describeTaskQueue(base, tr.taskQueueTrigger);
     if (tr.httpsTrigger) {
       const isCallable = Boolean(tr.labels?.["deployment-callable"]);
       return { ...base, trigger: { type: "http", callable: isCallable } };
@@ -2084,7 +2158,25 @@ async function main() {
   const specs = [];
   const ignored = [];
   for (const [name, item] of collected.functions.entries()) {
-    const desc = describeFunction(name, item.entryPoint, item.fn);
+    let desc;
+    try {
+      desc = describeFunction(name, item.entryPoint, item.fn);
+    } catch (err) {
+      let message = "Function invocation failed";
+      if (observeAsyncTaskOption(err)) {
+        message = "asynchronous endpoint metadata failure";
+      } else {
+        try {
+          const value = typeof err === "string" ? err : err?.message;
+          if (typeof value === "string") message = value;
+        } catch {
+          // Keep a fixed message if the value has a throwing getter.
+        }
+      }
+      ignored.push({ name, triggerType: "unknown", scope: "unsupported",
+        reason: `the export could not be described: ${boundUtf8(message, 4096)}` });
+      continue;
+    }
     if (desc.omitted) continue;
     if (desc.ignored) {
       ignored.push({ name: desc.name, ...desc.ignored });
