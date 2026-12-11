@@ -2,11 +2,13 @@
 """Fingerprint the supported TLC launcher, JVM and local TLA+ module closures."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import zipfile
 
@@ -22,6 +24,8 @@ EXTERNAL_SETTINGS = (
 TOKEN = re.compile(r'\\\*|\(\*|\*\)|"|[A-Za-z_][A-Za-z_0-9]*|\S')
 COMMENT = re.compile(r"\(\*|\*\)")
 STRING = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+RECEIPT = re.compile(r"[A-Za-z_][A-Za-z_0-9.]*@[0-9a-f]{64}\.ok\Z")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z_0-9]*\Z")
 
 
@@ -114,9 +118,10 @@ def module_keys(models, standard):
 
 
 def java_key(scratch):
-    java = shutil.which("java")
-    if java is None:
+    selected = shutil.which("java")
+    if selected is None:
         raise ValueError("missing Java")
+    java = Path(selected).resolve()
     probe = scratch / "TlcProcessors.java"
     probe.write_text(
         "class TlcProcessors { public static void main(String[] args) {"
@@ -130,37 +135,144 @@ def java_key(scratch):
         raise ValueError("unknown Java runtime")
     runtime = Path(home[1]).resolve()
     vm = sorted((runtime / "lib/server").glob("libjvm.*"))
-    if not vm:
-        raise ValueError("unknown JVM layout")
-    files = [Path(java), runtime / "bin/java", runtime / "release", runtime / "lib/modules", *vm]
-    digest = fields(os.fsencode(runtime), str(processors).encode(), *map(file_hash, files)).digest()
-    return java, digest
+    if not vm or java != (runtime / "bin/java").resolve():
+        raise ValueError("unknown JVM layout or launcher shim")
+    files = [java, runtime / "release", runtime / "lib/modules", *vm]
+    identity = [file_identity(path) for path in files]
+    return java, processors, identity
 
 
-def main(launcher, scratch):
+def file_identity(path):
+    path = path.resolve()
+
+    def metadata():
+        info = path.stat()
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    before = metadata()
+    digest = file_hash(path).hex()
+    if before != metadata():
+        raise ValueError("tool changed while reading")
+    return [str(path), *before, digest]
+
+
+def harness_key():
+    script = Path("scripts/verify-tla.sh").read_bytes()
+    script, count = re.subn(rb"^# femu-registry-begin[^\n]*\n.*?^# femu-registry-end[^\n]*\n", b"",
+                            script, flags=re.MULTILINE | re.DOTALL)
+    if count != 1:
+        raise ValueError("unknown TLC registry")
+    return fields(script, file_hash(Path("scripts/verify-lib.sh")), file_hash(Path(__file__))).hexdigest()
+
+
+def receipt_body(name, summary):
+    checksum = fields(name.encode(), summary.encode()).hexdigest()
+    return f"{summary}\n{checksum}\n"
+
+
+def read_receipt(path):
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeError):
+        return "-"
+    summary = text.partition("\n")[0]
+    if summary.startswith("tla-summary: ") and text == receipt_body(path.name, summary):
+        return summary
+    return "-"
+
+
+def stage_key(scratch, cache, label, model, config, mode, requested, workers, expected, *extras):
+    if not re.fullmatch(r"auto|[0-9]+", requested) or not re.fullmatch(r"[0-9]+", workers):
+        return 1
+    session = json.loads((scratch / "session.json").read_text())
+    closure = (scratch / f"closure-{model}.sha256").read_text().strip()
+    if not HEX.fullmatch(session["tool"]) or not HEX.fullmatch(closure):
+        return 1
+    source = scratch / "inputs"
+    dependencies = []
+    for additional in extras:
+        path = Path(additional)
+        if path.parent != Path("verification/tla"):
+            return 1
+        dependencies.extend((additional.encode(), file_hash(source / path)))
+    digest = fields(*(part.encode() for part in (session["tool"], label, model, config, mode,
+                                                  requested, workers, expected, closure)),
+                    file_hash(source / config), *dependencies).hexdigest()
+    name = f"{label}@{digest}.ok"
+    if not RECEIPT.fullmatch(name):
+        return 1
+    print(name, read_receipt(cache / name), sep="\n")
+    return 0
+
+
+def publish(scratch, cache):
+    staged = sorted((scratch / "receipts").glob("*.ok"))
+    if not staged:
+        return 0
+    session = json.loads((scratch / "session.json").read_text())
+    if (session["harness"] != harness_key()
+            or session["runtime"] != [file_identity(Path(entry[0])) for entry in session["runtime"]]
+            or session["jar"] != file_hash(scratch / "tla2tools.jar").hex()):
+        return 1
+    for candidate in staged:
+        summary = candidate.read_text().rstrip("\n")
+        if not RECEIPT.fullmatch(candidate.name) or not summary.startswith("tla-summary: ") or "\n" in summary:
+            continue
+        with tempfile.NamedTemporaryFile(mode="w", dir=cache, prefix=".publish.", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(receipt_body(candidate.name, summary))
+                stream.close()
+                os.replace(temporary, cache / candidate.name)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return 0
+
+
+def prepare(launcher, scratch):
     if any(os.environ.get(name) for name in EXTERNAL_SETTINGS) or launcher.read_bytes() != LAUNCHER:
         return 1
-    jar = Path.home() / ".agents/tools/issue-mece-agent/jars/tla2tools.jar"
-    toolkit = file_hash(jar)
+    supplied = Path.home() / ".agents/tools/issue-mece-agent/jars/tla2tools.jar"
+    jar = scratch / "tla2tools.jar"
+    shutil.copyfile(supplied, jar)
+    toolkit = file_hash(jar).hex()
     with zipfile.ZipFile(jar) as archive:
         standard = {
             Path(resource).stem for resource in archive.namelist()
             if resource.startswith("tla2sany/StandardModules/") and resource.endswith(".tla")
         }
-    java, runtime = java_key(scratch)
-    (scratch / "java.path").write_text(os.path.abspath(java) + "\n")
-    (scratch / "jar.path").write_text(str(jar) + "\n")
-    digest = fields(b"femu-shared-tlc-v1", file_hash(launcher), toolkit,
-                    runtime, file_hash(Path(__file__))).hexdigest()
-    keys = module_keys(Path("verification/tla"), standard)
-    for name, key in keys.items():
+    java, processors, identity = java_key(scratch)
+    harness = harness_key()
+    digest = fields(b"femu-shared-tlc-v2", file_hash(launcher), toolkit.encode(), harness.encode(),
+                    str(processors).encode(),
+                    *(part.encode() for entry in identity for part in (entry[0], entry[-1]))).hexdigest()
+    models = Path("verification/tla")
+    snapshot = scratch / "inputs" / models
+    snapshot.mkdir(parents=True)
+    for model in models.iterdir():
+        if model.suffix in (".tla", ".cfg") and model.is_file():
+            shutil.copyfile(model, snapshot / model.name)
+    for name, key in module_keys(snapshot, standard).items():
         (scratch / f"closure-{name}.sha256").write_text(key.hex() + "\n")
-    print(digest)
+    session = {"tool": digest, "harness": harness, "jar": toolkit, "runtime": identity}
+    (scratch / "session.json").write_text(json.dumps(session))
+    (scratch / "receipts").mkdir()
+    print(java, processors, sep="\n")
     return 0
+
+
+def main(args):
+    if args[0] == "prepare":
+        return prepare(Path(args[1]), Path(args[2]))
+    if args[0] == "lookup":
+        return stage_key(Path(args[1]), Path(args[2]), *args[3:])
+    if args[0] == "publish":
+        return publish(Path(args[1]), Path(args[2]))
+    return 1
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2])))
+        sys.exit(main(sys.argv[1:]))
     except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile):
         sys.exit(1)

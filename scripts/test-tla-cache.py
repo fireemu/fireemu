@@ -16,12 +16,24 @@ JAVA = """#!/usr/bin/env python3
 import os
 from pathlib import Path
 import sys
+import zipfile
 if sys.argv[1] == "-XshowSettings:properties":
     print("    java.home = " + os.environ["HOME"] + "/jdk", file=sys.stderr)
     print("4")
     sys.exit(0)
+if changed := os.environ.get("FEMU_TLA_FIXTURE_EDIT"):
+    Path(changed).write_text("FAKE_FAIL\\n")
+if jar_link := os.environ.get("FEMU_TLA_FIXTURE_JAR_LINK"):
+    link = Path(jar_link)
+    target = Path(os.environ["FEMU_TLA_FIXTURE_JAR_NEXT"])
+    link.unlink()
+    link.symlink_to(target)
+    with zipfile.ZipFile(sys.argv[2]) as archive:
+        assert "changed-after-capture" not in archive.namelist()
 config = Path(sys.argv[sys.argv.index("-config") + 1]).read_text()
-if "FAKE_FAIL" in config:
+if runtime_edit := os.environ.get("FEMU_TLA_FIXTURE_RUNTIME_EDIT"):
+    Path(runtime_edit).write_text("changed JVM while running")
+if "FAKE_FAIL" in config or (os.environ.get("FEMU_TLA_FIXTURE_REFUSE") and "FAKE_PASS" in config):
     print("Error: unexpected failure")
     sys.exit(1)
 if "FAKE_VIOLATION" in config:
@@ -58,9 +70,10 @@ def write(root, name, text, executable=False):
 
 def setup(base):
     env = {"HOME": str(base), "PATH": f"{base / 'bin'}:/usr/bin:/bin", "FEMU_VERIFY_JOBS": "2"}
-    write(base, "bin/java", JAVA, True)
+    write(base, "jdk/bin/java", JAVA, True)
+    (base / "bin").mkdir()
+    (base / "bin/java").symlink_to(base / "jdk/bin/java")
     write(base, "bin/tla2tools", LAUNCHER, True)
-    write(base, "jdk/bin/java", "selected JVM")
     write(base, "jdk/release", "fixture")
     write(base, "jdk/lib/modules", "fixture java modules")
     write(base, "jdk/lib/server/libjvm.dylib", "fixture VM")
@@ -156,6 +169,50 @@ def main():
         assert cached(run(peer, env)) == 0
         assert cached(run(peer, env | {"JAVA_TOOL_OPTIONS": "-Xmx512m"})) == 0
         assert cached(run(peer, env | {"JAVA_TOOL_OPTIONS": "-Xmx512m"})) == 0
+        cfg = peer / "verification/tla/Top.cfg"
+        cfg.write_text("FAKE_PASS edited while running\n")
+        assert cached(run(peer, env | {"FEMU_TLA_FIXTURE_EDIT": str(cfg)})) == 1
+        assert cfg.read_text() == "FAKE_FAIL\n"
+        edited = run(peer, env)
+        assert edited.returncode == 1 and "unexpected failure" in edited.stdout
+        write(base, "bin/shasum", "#!/bin/sh\nexit 1\n", True)
+        cfg.write_text("FAKE_PASS hash command unavailable\n")
+        assert cached(run(peer, env)) == 1
+        assert cached(run(peer, env)) == 2
+        forced = run(peer, env | {"FEMU_TLA_FIXTURE_REFUSE": "1"}, "--no-cache")
+        assert forced.returncode == 1 and "unexpected failure" in forced.stdout
+        cfg.write_text("FAKE_FAIL new configuration\n")
+        assert run(peer, env).returncode == 1
+
+        cfg.write_text("FAKE_PASS runtime changes during proof\n")
+        proof_cache = repo / "build/tla-verified-v1"
+        entries_before = set(proof_cache.glob("*.ok"))
+        runtime_file = base / "jdk/lib/modules"
+        assert cached(run(peer, env | {"FEMU_TLA_FIXTURE_RUNTIME_EDIT": str(runtime_file)})) == 1
+        assert set(proof_cache.glob("*.ok")) == entries_before
+        assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+
+        old_jar = base / "original.jar"
+        new_jar = base / "changed.jar"
+        shutil.copyfile(jar, old_jar)
+        shutil.copyfile(jar, new_jar)
+        with zipfile.ZipFile(new_jar, "a") as archive:
+            archive.writestr("changed-after-capture", "changed toolkit")
+        jar.unlink()
+        jar.symlink_to(old_jar)
+        cfg.write_text("FAKE_PASS jar link changes during proof\n")
+        assert cached(run(peer, env | {
+            "FEMU_TLA_FIXTURE_JAR_LINK": str(jar), "FEMU_TLA_FIXTURE_JAR_NEXT": str(new_jar),
+        })) == 1
+        assert jar.resolve() == new_jar
+        assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 2
+
+        (base / "bin/java").unlink()
+        write(base, "bin/java", JAVA, True)
+        assert cached(run(peer, env)) == 0
+        assert cached(run(peer, env)) == 0
         print(f"{len(rows)} TLC receipt cases with transitive source, JAR, JVM, and force invalidation passed")
 
 

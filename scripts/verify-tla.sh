@@ -11,17 +11,26 @@ fi
 
 femu_verify_init tla build/tla-cache "$@"
 
-# A receipt covers this check's exact semantic inputs and the supported JVM invocation.
-# Leave legacy per-checkout stamps untouched. Their keys did not include the JVM or workers.
+# Shared receipts bind the private input snapshot and the observed TLC environment.
+# Legacy per-checkout stamps remain untouched because they omit JVM and worker identity.
 TLC_SHARED_CACHE=
-if TLC_TOOL_ID=$(python3 scripts/tla-cache-key.py "$tla_bin" "$FEMU_SCRATCH"); then
+TLC_AUTO_WORKERS=auto
+TLC_SCRATCH=$(cd "$FEMU_SCRATCH" && pwd)
+if [ "${FEMU_TLA_CACHE_DIR-default}" != "" ] &&
+   tools=$(python3 scripts/tla-cache-key.py prepare "$tla_bin" "$TLC_SCRATCH"); then
   common_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common_dir=
   if [ -n "$common_dir" ]; then
     canonical=$(cd "$(dirname "$common_dir")" && pwd)
     shared=${FEMU_TLA_CACHE_DIR-"$canonical/build/tla-verified-v1"}
-    if [ -n "$shared" ] && mkdir -p "$shared" 2>/dev/null &&
-       IFS= read -r TLC_JAVA <"$FEMU_SCRATCH/java.path" && IFS= read -r TLC_JAR <"$FEMU_SCRATCH/jar.path"; then
-      TLC_SHARED_CACHE=$shared
+    {
+      IFS= read -r TLC_JAVA
+      IFS= read -r processors
+    } <<EOF
+$tools
+EOF
+    if [ -x "$TLC_JAVA" ] && [ "$processors" -gt 0 ] 2>/dev/null && mkdir -p "$shared" 2>/dev/null; then
+      TLC_SHARED_CACHE=$(cd "$shared" && pwd)
+      TLC_AUTO_WORKERS=$processors
     fi
   fi
 fi
@@ -35,11 +44,12 @@ TLC_WORKERS_HEAVY=${FEMU_TLC_WORKERS_HEAVY:-auto}
 # （2026-12-10に2回、TokenEpochAgreementなど）。実行ごとに別の一時ディレクトリを使う。macOSのJavaはTMPDIRを
 # 見ないので、java.io.tmpdirで渡す。
 tlc() {
-  tmp="$FEMU_SCRATCH/jtmp-$1"
+  tmp="$TLC_SCRATCH/jtmp-$1"
   shift
   mkdir -p "$tmp"
-  if [ -n "$TLC_SHARED_CACHE" ]; then
-    JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$tmp" "$TLC_JAVA" -jar "$TLC_JAR" "$@"
+  if [ "${TLC_USE_SNAPSHOT:-0}" = 1 ]; then
+    (cd "$TLC_SCRATCH/inputs" &&
+      JAVA_TOOL_OPTIONS="-Djava.io.tmpdir=$tmp" "$TLC_JAVA" -jar "$TLC_SCRATCH/tla2tools.jar" "$@")
   else
     JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$tmp" "$tla_bin" "$@"
   fi
@@ -48,7 +58,7 @@ tlc() {
 run_tlc() {
   name=$1
   workers=$2
-  out=$(tlc "$name" -workers "$workers" -metadir "$FEMU_SCRATCH/meta-$name" \
+  out=$(tlc "$name" -workers "$workers" -metadir "$TLC_SCRATCH/meta-$name" \
     -config "verification/tla/$name.cfg" "verification/tla/$name.tla" 2>&1) || {
     printf '%s\n' "$out"
     return 1
@@ -60,67 +70,54 @@ run_tlc() {
   printf '%s\n' "$out" | grep -E 'states generated, .* distinct states found' | tail -n 1 | sed 's/^/tla-summary: /'
 }
 
-# The scratch paths are unique per execution. The model, config and worker arguments are stable.
-tlc_receipt_key() {
-  name=$1
-  config=$2
-  mode=$3
-  workers=$4
-  expected=$5
-  shift 5
-  case "$workers" in
-    auto) ;;
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  if [ -z "$TLC_SHARED_CACHE" ] || ! IFS= read -r closure <"$FEMU_SCRATCH/closure-$name.sha256"; then
-    return 1
-  fi
-  cfg=$(femu_sha256_stdin <"$config") || return 1
-  supplemental=
-  for dependency do
-    digest=$(femu_sha256_stdin <"$dependency") || return 1
-    supplemental="$supplemental $dependency=$digest"
-  done
-  printf '%s\n' "$TLC_TOOL_ID" "$FEMU_SCRIPT_ID" "$name" "$config" "$mode" "$workers" "$expected" "$closure" "$cfg" "$supplemental" |
-    femu_sha256_stdin
-}
-
-tlc_receipt_checksum() {
-  printf '%s\n%s\n' "${1##*/}" "$2" | femu_sha256_stdin
-}
-
+# Use exactly the model and configuration that provided the key for any staged result.
 run_tlc_with_receipt() {
-  receipt=$1
-  shift
-  if [ -z "$receipt" ]; then
-    "$@"
-    return
+  label=$1
+  name=$2
+  config=$3
+  mode=$4
+  requested=$5
+  expected=$6
+  shift 6
+
+  TLC_USE_SNAPSHOT=0
+  workers=$requested
+  if [ "$requested" = auto ]; then workers=$TLC_AUTO_WORKERS; fi
+  receipt=
+  if [ -n "$TLC_SHARED_CACHE" ] &&
+     lookup=$(python3 scripts/tla-cache-key.py lookup "$TLC_SCRATCH" "$TLC_SHARED_CACHE" \
+       "$label" "$name" "$config" "$mode" "$requested" "$workers" "$expected" "$@"); then
+    {
+      IFS= read -r receipt
+      IFS= read -r summary
+    } <<EOF
+$lookup
+EOF
+    if printf '%s\n' "$receipt" | grep -Eq '^[A-Za-z_][A-Za-z_0-9.]*@[0-9a-f]{64}\.ok$'; then
+      if [ "$FEMU_NO_CACHE" = 0 ] && [ "${summary#tla-summary: }" != "$summary" ]; then
+        printf '%s (shared TLC receipt)\n' "$summary"
+        return
+      fi
+      TLC_USE_SNAPSHOT=1
+    else
+      receipt=
+    fi
   fi
-  if [ "$FEMU_NO_CACHE" = 0 ] && [ -f "$receipt" ] &&
-     { IFS= read -r summary && IFS= read -r checksum && ! IFS= read -r extra && [ -z "$extra" ]; } <"$receipt"; then
-    case "$summary" in
-      'tla-summary: '*)
-        if [ "$(tlc_receipt_checksum "$receipt" "$summary")" = "$checksum" ]; then
-          printf '%s (shared TLC receipt)\n' "$summary"
-          return
-        fi
-        ;;
-    esac
-  fi
-  if output=$("$@"); then
-    printf '%s\n' "$output"
+  if [ "$TLC_USE_SNAPSHOT" = 0 ]; then workers=$requested; fi
+
+  rc=0
+  if [ "$mode" = positive ]; then
+    output=$(run_tlc "$name" "$workers") || rc=$?
   else
-    printf '%s\n' "$output"
-    return 1
+    variant=${label#"$name."}
+    output=$(run_tlc_expect_violation "$name" "$variant" "$expected" "$workers") || rc=$?
   fi
+  printf '%s\n' "$output"
+  if [ "$rc" -ne 0 ]; then return "$rc"; fi
   case "$output" in
     'tla-summary: '*)
-      if pending=$(mktemp "$TLC_SHARED_CACHE/.publish.XXXXXX" 2>/dev/null); then
-        trap 'rm -f "$pending"' EXIT
-        if checksum=$(tlc_receipt_checksum "$receipt" "$output") &&
-           printf '%s\n%s\n' "$output" "$checksum" >"$pending"; then
-          mv -f "$pending" "$receipt" || true
-        fi
+      if [ -n "$receipt" ]; then
+        printf '%s\n' "$output" >"$TLC_SCRATCH/receipts/$receipt"
       fi
       ;;
   esac
@@ -130,11 +127,7 @@ schedule_tlc() {
   name=$1
   workers=$2
   shift 2
-  receipt=
-  if key=$(tlc_receipt_key "$name" "verification/tla/$name.cfg" positive "$workers" "" "$@"); then
-    receipt="$TLC_SHARED_CACHE/$name@$key.ok"
-  fi
-  femu_schedule "$name" - run_tlc_with_receipt "$receipt" run_tlc "$name" "$workers"
+  femu_schedule "$name" - run_tlc_with_receipt "$name" "$name" "verification/tla/$name.cfg" positive "$workers" "" "$@"
 }
 
 # 不具合版の設定（`<モデル>.<不具合>.cfg`）では、名前を挙げた不変条件が破れることを確かめる。
@@ -143,8 +136,9 @@ run_tlc_expect_violation() {
   name=$1
   variant=$2
   invariant=$3
+  workers=$4
   rc=0
-  out=$(tlc "$name-$variant" -workers "$TLC_WORKERS_LIGHT" -metadir "$FEMU_SCRATCH/meta-$name-$variant" \
+  out=$(tlc "$name-$variant" -workers "$workers" -metadir "$TLC_SCRATCH/meta-$name-$variant" \
     -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || rc=$?
   if [ "$rc" -ne 12 ] || ! printf '%s\n' "$out" | grep -Fq "Error: Invariant $invariant is violated"; then
     printf '%s\n' "$out"
@@ -158,11 +152,8 @@ schedule_tlc_violation() {
   name=$1
   variant=$2
   invariant=$3
-  receipt=
-  if key=$(tlc_receipt_key "$name" "verification/tla/$name.$variant.cfg" negative "$TLC_WORKERS_LIGHT" "$invariant"); then
-    receipt="$TLC_SHARED_CACHE/$name.$variant@$key.ok"
-  fi
-  femu_schedule "$name.$variant" - run_tlc_with_receipt "$receipt" run_tlc_expect_violation "$name" "$variant" "$invariant"
+  femu_schedule "$name.$variant" - run_tlc_with_receipt "$name.$variant" "$name" \
+    "verification/tla/$name.$variant.cfg" negative "$TLC_WORKERS_LIGHT" "$invariant"
 }
 
 FEMU_SUMMARY_RE='^tla-summary:'
@@ -483,3 +474,6 @@ schedule_tlc_violation FirestoreNamespaceClock shared-floor FloorIsLocal
 schedule_tlc_violation FirestoreNamespaceClock shared-history ReplayUsesItsOwnHistory
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
+if [ -n "$TLC_SHARED_CACHE" ]; then
+  python3 scripts/tla-cache-key.py publish "$TLC_SCRATCH" "$TLC_SHARED_CACHE" || true
+fi
