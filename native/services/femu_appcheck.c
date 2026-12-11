@@ -576,6 +576,25 @@ femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_
   }
 }
 
+femu_appcheck_summary_t femu_appcheck_summary(const femu_appcheck_t *ac) {
+  if (ac == NULL) return (femu_appcheck_summary_t){0};
+  return (femu_appcheck_summary_t){
+      .kid = ac->has_key ? ac->kid : NULL, .app_count = ac->reg.app_count, .token_ttl_seconds = ac->reg.ttl_seconds};
+}
+
+bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_appcheck_app_summary_t *out) {
+  if (ac == NULL || out == NULL || index >= ac->reg.app_count) return false;
+  const ac_app_t *app = &ac->reg.apps[index];
+  const ac_project_t *project = &ac->reg.projects[app->project];
+  *out = (femu_appcheck_app_summary_t){.app_id = app->app_id,
+                                    .project_id = project->id,
+                                    .project_number = project->number,
+                                    .enabled = app->enabled,
+                                    .static_digest_count = app->static_count,
+                                    .dynamic_token_count = app->dynamic_count};
+  return true;
+}
+
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
   if (ac == NULL) return;
   for (size_t i = 0U; i < ac->reg.project_count; i++) {

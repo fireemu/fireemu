@@ -1,0 +1,7 @@
+Project	Tokens	Signer
+all	static	cold
+all	dynamic	ready
+exact	dynamic	cold
+empty	static	cold
+first	static	cold
+oversize	static	cold

@@ -123,6 +123,26 @@ bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char
 bool femu_appcheck_is_served(const femu_appcheck_t *ac);
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service);
 
+typedef struct {
+  const char *kid;
+  size_t app_count;
+  int64_t token_ttl_seconds;
+} femu_appcheck_summary_t;
+
+typedef struct {
+  const char *app_id;
+  const char *project_id;
+  const char *project_number;
+  bool enabled;
+  size_t static_digest_count;
+  size_t dynamic_token_count;
+} femu_appcheck_app_summary_t;
+
+/* Public registry metadata. A NULL key ID means the signing key has not been prepared. Strings are borrowed
+ * until reconfiguration or destruction. App indices follow configuration order. */
+femu_appcheck_summary_t femu_appcheck_summary(const femu_appcheck_t *ac);
+bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_appcheck_app_summary_t *out);
+
 /* Reset and restore: every project gets a fresh epoch, so every token issued before the transition fails
  * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);

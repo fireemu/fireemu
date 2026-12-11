@@ -12,6 +12,7 @@ test_ui_1_auth_front
 test_ui_1_storage_front
 test_ui_1_control_front
 test_ui_1_unwired
+test_ui_1_appcheck_summary
 test_ui_1_forward_path
 test_ui_1_bodies
 test_ui_1_firestore_watch
