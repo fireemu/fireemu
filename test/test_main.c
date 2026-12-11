@@ -19984,6 +19984,45 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
   CHECK(fclose(matrix) == 0 && rows == 28U);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_map_entry(void) {
+  FILE *matrix = fopen("verification/pict/enterprise-pipeline-grpc-map-entry.tsv", "r"); CHECK(matrix != NULL);
+  char line[128]; CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), matrix) != NULL) {
+    char profile[16], key[16], value[16], order[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, key, value, order) == 4);
+    femu_cow_btree_t tree; femu_btree_init(&tree);
+    femu_services_t svc; CHECK(femu_services_init(&svc, &tree));
+    femu_profile_set(&svc.profile, strcmp(profile, "Strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena; CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    uint8_t entry[128], field[128], map[256], arg[512], stage_pb[1024], pipeline[2048], wrapped[2300], request[2500];
+    size_t en = 0U, fn = m5_pb_cstr(field, 19U, "v");
+    for (unsigned i = 0U; i < 2U; i++) {
+      bool is_key = (i == 0U) == (strcmp(order, "KeyFirst") == 0);
+      if (is_key && strcmp(key, "Present") == 0) en += m5_pb_cstr(entry + en, 1U, "out");
+      if (!is_key && strcmp(value, "Present") == 0) en += m5_pb_bytes(entry + en, 2U, field, fn);
+      if (!is_key && strcmp(value, "Empty") == 0) en += m5_pb_bytes(entry + en, 2U, NULL, 0U);
+    }
+    size_t mn = m5_pb_bytes(map, 1U, entry, en);
+    size_t an = m5_pb_cstr(arg, 5U, "/pipe"), sn = m5_pb_cstr(stage_pb, 1U, "collection");
+    sn += m5_pb_bytes(stage_pb + sn, 2U, arg, an); size_t pn = m5_pb_bytes(pipeline, 1U, stage_pb, sn);
+    an = m5_pb_bytes(arg, 6U, map, mn); sn = m5_pb_cstr(stage_pb, 1U, "select");
+    sn += m5_pb_bytes(stage_pb + sn, 2U, arg, an); pn += m5_pb_bytes(pipeline + pn, 1U, stage_pb, sn);
+    size_t wn = m5_pb_bytes(wrapped, 1U, pipeline, pn), rn = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)");
+    rn += m5_pb_bytes(request + rn, 2U, wrapped, wn);
+    uint32_t status = 99U; const char *message = NULL; uint8_t *framed = NULL; size_t framed_len = 0U; bool mutated = false;
+    CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+      femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &framed_len, &mutated));
+    bool valid = strcmp(key, "Present") == 0 && strcmp(value, "Present") == 0;
+    CHECK(status == (valid ? 0U : 12U));
+    if (valid) CHECK(framed != NULL && framed_len > 5U); else CHECK(framed == NULL && framed_len == 0U);
+    free(framed); femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 11U);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_width(void) {
   for (unsigned strict = 0U; strict < 2U; strict++) {
     for (unsigned variant = 0U; variant < 4U; variant++) {
@@ -27936,6 +27975,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_enterprise_pipeline_stage_order) \
   X(test_fs_enterprise_pipeline_grpc) \
   X(test_fs_enterprise_pipeline_grpc_width) \
+  X(test_fs_enterprise_pipeline_grpc_map_entry) \
   X(test_fs_enterprise_pipeline_grpc_depth) \
   X(test_fs_enterprise_pipeline_width) \
   X(test_fs_enterprise_pipeline_batch) \

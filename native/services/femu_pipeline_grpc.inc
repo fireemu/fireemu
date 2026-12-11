@@ -19,6 +19,21 @@ static bool fs_pg_atom(svc_buf_t *out, const grpc_pb_field_t *value) {
   return false;
 }
 
+static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *entry) {
+  if (pb.len > UINT32_MAX) return false;
+  *key = femu_slice_from_cstr("");
+  *entry = femu_slice_from_bytes(NULL, 0U);
+  uint32_t pos = 0U;
+  while (pos < pb.len) {
+    grpc_pb_field_t f;
+    if (!grpc_pb_next_field(pb, &pos, &f) || f.wire_type != 2U) return false;
+    if (f.number == 1U) *key = f.bytes;
+    else if (f.number == 2U) *entry = f.bytes;
+    else return false;
+  }
+  return entry->ptr != NULL;
+}
+
 static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
   if (depth > 8U || pb.len > UINT32_MAX) return false;
   uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
@@ -35,15 +50,8 @@ static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
   uint32_t mp = 0U; size_t count = 0U;
   while (mp < value.bytes.len) {
     if (!grpc_pb_next_field(value.bytes, &mp, &f) || f.number != 1U || f.wire_type != 2U) return false;
-    uint32_t ep = 0U; femu_slice_t key = femu_slice_from_cstr(""), entry = femu_slice_from_bytes(NULL, 0U);
-    grpc_pb_field_t ef;
-    while (ep < f.bytes.len) {
-      if (!grpc_pb_next_field(f.bytes, &ep, &ef) || ef.wire_type != 2U) return false;
-      if (ef.number == 1U) key = ef.bytes;
-      else if (ef.number == 2U) entry = ef.bytes;
-      else return false;
-    }
-    if (!entry.ptr || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_put_json_str(out, key) ||
+    femu_slice_t key, entry;
+    if (!fs_pg_map_entry(f.bytes, &key, &entry) || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_put_json_str(out, key) ||
         !sbuf_put_byte(out, ':') || !fs_pg_value(out, entry, depth + 1U)) return false;
   }
   return sbuf_puts(out, "}}}");
