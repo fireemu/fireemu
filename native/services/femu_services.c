@@ -8022,14 +8022,8 @@ static femu_svc_err_t observe_firestore_read_ns(femu_services_t *svc, femu_slice
   return FEMU_SVC_OK;
 }
 
-static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                             femu_i128_t req_read_ns, femu_i128_t now,
-                                             const femu_cow_btree_t **out_tree) {
-  femu_i128_t upper = eff_firestore_now(svc, proj, db, now);
-  if (femu_i128_cmp(req_read_ns, upper) > 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  if (svc->has_fs_created_ns && femu_i128_cmp(req_read_ns, svc->fs_created_ns) < 0) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  }
+static femu_svc_err_t lookup_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                            femu_i128_t req_read_ns, const femu_cow_btree_t **out_tree) {
   const femu_fs_timeline_t *item = fs_timeline_lookup(svc, proj, db);
   if (item == NULL || !item->has_commit || femu_i128_cmp(req_read_ns, item->commit_ns) >= 0) {
     *out_tree = svc->firestore_store;
@@ -8052,6 +8046,43 @@ static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t 
   }
   *out_tree = &best->tree;
   return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                             femu_i128_t req_read_ns, femu_i128_t now,
+                                             const femu_cow_btree_t **out_tree) {
+  femu_i128_t upper = eff_firestore_now(svc, proj, db, now);
+  if (femu_i128_cmp(req_read_ns, upper) > 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (svc->has_fs_created_ns && femu_i128_cmp(req_read_ns, svc->fs_created_ns) < 0) {
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  return lookup_read_time_tree(svc, proj, db, req_read_ns, out_tree);
+}
+
+static femu_svc_err_t resolve_grpc_read_time(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                             femu_timestamp_t stamp, femu_i128_t now, femu_i128_t *out_ns,
+                                             const femu_cow_btree_t **out_tree) {
+  switch (femu_grpc_read_nanos_class(stamp.nanos)) {
+    case 1U: return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "read_time: nanos out of range");
+    case 2U: return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "timestamp cannot have more than microseconds precision");
+    default: break;
+  }
+  femu_i128_t at = femu_i128_from_sec_nanos(stamp.seconds, stamp.nanos);
+  if (femu_i128_cmp(at, eff_firestore_now(svc, proj, db, now)) > 0) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The requested 'read_time' cannot be in the future.");
+  }
+  if (svc->has_grpc_fs_created_ns || svc->has_fs_created_ns) {
+    femu_i128_t created = svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns;
+    if (femu_i128_cmp(at, created) < 0) {
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The requested 'read_time' cannot be before database creation time.");
+    }
+  }
+  femu_i128_t oldest;
+  if (femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest) && femu_i128_cmp(at, oldest) < 0) {
+    return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "The requested 'read_time' is too old.");
+  }
+  *out_ns = at;
+  return lookup_read_time_tree(svc, proj, db, at, out_tree);
 }
 
 static uint64_t tx_compute_db_hash64(femu_slice_t proj, femu_slice_t db) {
@@ -10103,6 +10134,7 @@ typedef struct {
   femu_slice_t transaction; /* the raw token */
   bool has_read_time;
   femu_i128_t read_time;
+  femu_timestamp_t grpc_read_time;
 } fs_list_documents_req_t;
 
 /* One page of a listing: its entries, and the token of the next page (empty when none follows). */
@@ -10256,7 +10288,9 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     femu_svc_err_t te = tx_touch_for_read(svc, proj, db, req->transaction, now, &rtx, &rtree, &rns);
     if (te != FEMU_SVC_OK) return te;
   } else if (req->has_read_time) {
-    femu_svc_err_t rte = resolve_read_time_tree(svc, proj, db, req->read_time, now, &rtree);
+    femu_i128_t rns;
+    femu_svc_err_t rte = req->rest_diagnostics ? resolve_read_time_tree(svc, proj, db, req->read_time, now, &rtree)
+                                              : resolve_grpc_read_time(svc, proj, db, req->grpc_read_time, now, &rns, &rtree);
     if (rte != FEMU_SVC_OK) return rte;
   }
 
@@ -14153,7 +14187,7 @@ static bool parse_parent_resource_name(femu_slice_t parent_res,
   return true;
 }
 
-static bool pb_parse_timestamp_msg(femu_slice_t pb, femu_timestamp_t *out_ts) {
+static bool pb_parse_timestamp(femu_slice_t pb, bool read_selector, femu_timestamp_t *out_ts) {
   memset(out_ts, 0, sizeof(*out_ts));
   uint32_t pos = 0U, lim = (uint32_t)pb.len;
   while (pos < lim) {
@@ -14171,7 +14205,7 @@ static bool pb_parse_timestamp_msg(femu_slice_t pb, femu_timestamp_t *out_ts) {
       }
       if (fno == 1U) out_ts->seconds = (int64_t)tv;
       else {
-        if (tv >= 1000000000ULL) return false;
+        if (!read_selector && tv >= 1000000000ULL) return false;
         out_ts->nanos = (uint32_t)tv;
       }
       pos = tvn;
@@ -14184,6 +14218,10 @@ static bool pb_parse_timestamp_msg(femu_slice_t pb, femu_timestamp_t *out_ts) {
     }
   }
   return true;
+}
+
+static bool pb_parse_timestamp_msg(femu_slice_t pb, femu_timestamp_t *out_ts) {
+  return pb_parse_timestamp(pb, false, out_ts);
 }
 
 static bool pb_parse_int64_wrapper(femu_slice_t pb, int64_t *out_val) {
@@ -15540,8 +15578,7 @@ static femu_svc_err_t pb_resolve_read_consistency(femu_services_t *svc,
                              out_read_ns);
   }
   if (has_read_time) {
-    *out_read_ns = femu_i128_from_sec_nanos(read_ts_in.seconds, read_ts_in.nanos);
-    return resolve_read_time_tree(svc, proj, db, *out_read_ns, now, out_tree);
+    return resolve_grpc_read_time(svc, proj, db, read_ts_in, now, out_read_ns, out_tree);
   }
   return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
 }
@@ -15655,7 +15692,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
       if (ok && f.number == 1U) parent = f.bytes;
       if (ok && f.number == 2U) requested = grpc_pb_int32(f.varint);
       if (ok && f.number == 3U) token = f.bytes;
-      if (ok && f.number == 4U) ok = has_rt = pb_parse_timestamp_msg(f.bytes, &rts);
+      if (ok && f.number == 4U) ok = has_rt = pb_parse_timestamp(f.bytes, true, &rts);
     }
     if (!ok) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
@@ -15865,11 +15902,9 @@ static void grpc_list_documents(femu_services_t *svc,
           lreq.transaction = f.bytes;
           break;
         case 10U: {
-          femu_timestamp_t ts = {0};
-          ok = f.wire_type == 2U && pb_parse_timestamp_msg(f.bytes, &ts);
+          ok = f.wire_type == 2U && pb_parse_timestamp(f.bytes, true, &lreq.grpc_read_time);
           lreq.has_transaction = false;
           lreq.has_read_time = true;
-          lreq.read_time = femu_i128_from_sec_nanos(ts.seconds, ts.nanos);
           break;
         }
         case 12U: ok = f.wire_type == 0U; lreq.show_missing = f.varint != 0U; break;
@@ -16111,7 +16146,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
           has_tx = true;
           tx_tok = sl;
         } else if (fno == 5U) {
-          if (!pb_parse_timestamp_msg(sl, &rts)) {
+          if (!pb_parse_timestamp(sl, true, &rts)) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
             *out_grpc_msg = "Malformed read_time";
             return true;
@@ -16810,7 +16845,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
           }
           has_new_tx = true;
         } else if (fno == 7U) {
-          if (!pb_parse_timestamp_msg(sl, &rts)) {
+          if (!pb_parse_timestamp(sl, true, &rts)) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
             *out_grpc_msg = "Malformed read_time";
             return true;
@@ -17030,7 +17065,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
           }
           has_new_tx = true;
         } else if (fno == 7U) {
-          if (!pb_parse_timestamp_msg(sl, &rts)) {
+          if (!pb_parse_timestamp(sl, true, &rts)) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
             *out_grpc_msg = "Malformed read_time";
             return true;
@@ -17237,7 +17272,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
           }
           has_new_tx = true;
         } else if (fno == 6U) {
-          if (!pb_parse_timestamp_msg(sl, &rts)) {
+          if (!pb_parse_timestamp(sl, true, &rts)) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
             *out_grpc_msg = "Malformed read_time";
             return true;

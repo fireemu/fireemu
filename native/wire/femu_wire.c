@@ -81,6 +81,15 @@ void femu_grpc_write_frame_header(_array uint8_t *out, uint8_t compressed, uint3
   out[4] = (uint8_t)(msg_len % 256U);
 }
 
+uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
+  _ensures(nanos >= 1000000000 ==> return == 1)
+  _ensures(nanos < 1000000000 && nanos % 1000 != 0 ==> return == 2)
+  _ensures(nanos < 1000000000 && nanos % 1000 == 0 ==> return == 0)
+{
+  if (nanos >= 1000000000U) return 1U;
+  return nanos % 1000U != 0U ? 2U : 0U;
+}
+
 #ifndef C2PULSE
 
 #include <string.h>

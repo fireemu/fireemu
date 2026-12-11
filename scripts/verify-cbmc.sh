@@ -159,6 +159,7 @@ harness verification/cbmc/verify_json_crypto.c proof_json_decimal_append 0 "" "-
 harness verification/cbmc/verify_json_number_kind.c proof_json_single_digit_number_kind 0 "-DFEMU_SCALAR_SCANS" "--unwind 4 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_clock_wire.c proof_vclock_monotonic_and_timers 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_clock_wire.c proof_h2_grpc_and_hpack_wire 0 "" "--object-bits 12 --unwind 7"
+harness verification/cbmc/verify_clock_wire.c proof_grpc_read_nanos_class 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_clock_wire.c proof_rest_path_and_pct_safety 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_query_parameter_count.c proof_query_parameter_count 0 "" "--unwind 8 --unsigned-overflow-check"
 harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"

@@ -369,6 +369,8 @@ typedef struct {
    * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
   bool has_fs_created_ns;
   femu_i128_t fs_created_ns;
+  bool has_grpc_fs_created_ns;
+  femu_i128_t grpc_fs_created_ns;
   femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
   /* Lock contention handshake with the server, for the request being dispatched: the server sets
    * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears

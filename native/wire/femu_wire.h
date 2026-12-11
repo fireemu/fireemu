@@ -285,6 +285,12 @@ femu_wire_err_t femu_hpack_decode_request_trailers(femu_slice_t block,
                                                    femu_hpack_table_t *opt_dyn,
                                                    femu_arena_t *arena);
 
+/* Direct Firestore read_time nanoseconds: 0 is valid, 1 out of range, 2 sub-microsecond. */
+uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
+  _ensures(nanos >= 1000000000 ==> return == 1)
+  _ensures(nanos < 1000000000 && nanos % 1000 != 0 ==> return == 2)
+  _ensures(nanos < 1000000000 && nanos % 1000 == 0 ==> return == 0);
+
 /* Encode unary gRPC HTTP/2 response frames (`HEADERS` + optional `DATA` + `TRAILERS`, or Trailers-Only) */
 bool femu_grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t stream_id,

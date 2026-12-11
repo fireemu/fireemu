@@ -4047,6 +4047,9 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
     return false;
   }
   srv->baseline_clock = femu_vclock_capture(&srv->clock, init_mono);
+  srv->services.has_grpc_fs_created_ns = true;
+  srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
+                                                                     : femu_vclock_sample(&srv->clock, init_mono);
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);

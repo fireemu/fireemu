@@ -188,3 +188,14 @@ void proof_rest_path_and_pct_safety(void) {
     femu_arena_destroy(&arena);
   }
 }
+
+
+void proof_grpc_read_nanos_class(void) {
+  const uint32_t nanos = nondet_u32();
+  const uint32_t outcome = femu_grpc_read_nanos_class(nanos);
+  const bool range_ok = nanos < 1000000000U;
+  const bool aligned = nanos % 1000U == 0U;
+  assert((outcome == 0U) == (range_ok && aligned));
+  assert((outcome == 1U) == !range_ok);
+  assert((outcome == 2U) == (range_ok && !aligned));
+}
