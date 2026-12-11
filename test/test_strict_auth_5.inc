@@ -23,6 +23,7 @@
   X(test_strict_auth_5_mfa_refusal_shape) \
   X(test_strict_auth_5_mfa_display_pict) \
   X(test_strict_auth_5_mfa_display_six_import) \
+  X(test_strict_auth_5_mfa_import_limit_pict) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -2816,4 +2817,74 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_six_import(void) {
     CHECK(id != NULL && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(sa5_fmt(&e, "f%zu", i))));
   }
   sac_close(&e);
+}
+
+/* Every PICT row tests the per-row import limit, error precedence and overwrite isolation through public APIs. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_limit_pict(void) {
+  FILE *table = fopen("verification/pict/auth-mfa-import-limit.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tCount\tAccount\tInput\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], count[16], account[16], input[24];
+    CHECK(sscanf(line, "%15s %15s %15s %23s", profile, count, account, input) == 4);
+    bool strict = strcmp(profile, "strict") == 0, overwrite = strcmp(account, "overwrite") == 0;
+    bool six = strcmp(count, "six") == 0, five = strcmp(count, "five") == 0;
+    bool missing = strcmp(input, "missing_email") == 0, unverified = strcmp(input, "unverified") == 0;
+    bool invalid = strcmp(input, "invalid_phone") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(overwrite || strcmp(account, "new") == 0);
+    CHECK(six || five || strcmp(count, "four") == 0);
+    CHECK(missing || unverified || invalid || strcmp(input, "valid") == 0);
+    size_t n = six ? 6U : five ? 5U : 4U;
+    sac_env_t e;
+    sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    if (overwrite) CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"target\",\"email\":\"old@example.test\"}")));
+    char factors[2048];
+    size_t used = 0U;
+    factors[used++] = '[';
+    for (size_t i = 0U; i < n; i++) {
+      int written = snprintf(factors + used, sizeof(factors) - used, "%s{\"mfaEnrollmentId\":\"f%zu\",\"phoneInfo\":\"%s\"}",
+                             i > 0U ? "," : "", i, invalid && i + 1U == n ? "bad" : sa5_fmt(&e, "+1650555010%zu", i));
+      CHECK(written > 0 && (size_t)written < sizeof(factors) - used);
+      used += (size_t)written;
+    }
+    factors[used++] = ']';
+    factors[used] = '\0';
+    const char *target = sa5_fmt(&e, "{\"localId\":\"target\",%s\"emailVerified\":%s,\"mfaInfo\":%s}",
+                                  missing ? "" : "\"email\":\"new@example.test\",", unverified ? "false" : "true", factors);
+    const char *body = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"before\"},%s,{\"localId\":\"after\"}]}", target);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate", body)));
+    bool refused = missing || unverified || invalid || six;
+    const char *message = missing ? "Second factor account requires email to be presented." :
+                          unverified ? "Second factor account requires email to be verified." :
+                          invalid ? "Phone number format is invalid" : "an imported account has more than 5 second factors";
+    if (refused) CHECK(sac_has(&e, sa5_fmt(&e, "\"index\":1,\"message\":\"%s\"", message)));
+    else CHECK(!sac_has(&e, "\"error\""));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"before\",\"target\",\"after\"]}")));
+    CHECK(sac_has(&e, "\"localId\":\"before\"") && sac_has(&e, "\"localId\":\"after\""));
+    if (refused && !overwrite) CHECK(!sac_has(&e, "\"localId\":\"target\""));
+    else {
+      CHECK(sac_has(&e, "\"localId\":\"target\""));
+      CHECK(sac_has(&e, refused ? "old@example.test" : "new@example.test"));
+      femu_json_val_t decoded;
+      CHECK(femu_json_parse(femu_svc_arena_dup(&e.arena, e.c.body), &e.arena, &decoded) == FEMU_JSON_OK);
+      const femu_json_val_t *users = femu_json_object_get(&decoded, femu_slice_from_cstr("users"));
+      CHECK(users != NULL && users->kind == FEMU_JSON_ARRAY);
+      const femu_json_val_t *target_user = NULL;
+      for (size_t i = 0U; i < users->u.array_val.count; i++) {
+        const femu_json_val_t *candidate = &users->u.array_val.items[i];
+        const femu_json_val_t *uid = femu_json_object_get(candidate, femu_slice_from_cstr("localId"));
+        if (uid != NULL && uid->kind == FEMU_JSON_STRING && femu_slice_eq(uid->u.str_val, femu_slice_from_cstr("target"))) target_user = candidate;
+      }
+      CHECK(target_user != NULL);
+      const femu_json_val_t *saved_factors = femu_json_object_get(target_user, femu_slice_from_cstr("mfaInfo"));
+      if (refused) CHECK(saved_factors == NULL);
+      else CHECK(saved_factors != NULL && saved_factors->kind == FEMU_JSON_ARRAY && saved_factors->u.array_val.count == n);
+    }
+    sac_close(&e);
+    rows++;
+  }
+  CHECK(feof(table) && fclose(table) == 0 && rows == 13U);
 }

@@ -4838,6 +4838,12 @@ static bool auth_admin_batch_create(femu_services_t *svc,
       if (oom) break;
       refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, strict, arena, why, sizeof(why));
     }
+    if (refusal == NULL) {
+      const femu_json_val_t *factors = femu_json_object_get(&rows->u.array_val.items[i], femu_slice_from_cstr("mfaInfo"));
+      if (factors != NULL && factors->kind == FEMU_JSON_ARRAY && factors->u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) {
+        refusal = "an imported account has more than 5 second factors";
+      }
+    }
     if (refusal != NULL) {
       oom = refusal[0] == '\0';
       if (!oom) auth_put_row_error(&errors, i, femu_slice_from_bytes(NULL, 0U), refusal);
