@@ -4,8 +4,9 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
 const parseFile = (file) => JSON.parse(readFileSync(file, "utf8"));
-export const allowance = parseFile(new URL("./storage-probe-bucket-get.json", import.meta.url));
-const target = `${allowance.program}#${allowance.step}`;
+export const allowance = parseFile(new URL("./storage-probe-reviewed-differences.json", import.meta.url));
+const keyOf = ({ program, step }) => `${program}#${step}`;
+const differences = new Map(allowance.differences.map((row) => [keyOf(row), row]));
 
 function requireMatch(condition, message) {
   if (!condition) throw new Error(message);
@@ -19,12 +20,15 @@ function requireStockDifference(log, exitCode) {
   requireMatch(exitCode === 1, `unexpected stock storage probe exit ${exitCode}`);
   const summaries = [...log.matchAll(/^(\d+) storage-probe failure\(s\):$/gm)];
   const markers = [...log.matchAll(/^- (.+)$/gm)];
-  requireMatch(summaries.length === 1 && summaries[0][1] === "1" &&
-    markers.length === 1 && markers[0][1] === `${target}: parity drift`,
-  "stock storage probe did not report exactly the reviewed difference");
-  const value = /^  matrix: (.+)\n  run:    (.+)$/m.exec(log);
-  requireMatch(value && isDeepStrictEqual(JSON.parse(value[1]), allowance.official) &&
-    isDeepStrictEqual(JSON.parse(value[2]), allowance.rust), "stock storage probe reported different values");
+  const rows = [...log.matchAll(/^- (.+): parity drift\n  matrix: (.+)\n  run:    (.+)$/gm)];
+  requireMatch(summaries.length === 1 && Number(summaries[0][1]) === differences.size &&
+    markers.length === differences.size && sameIds(rows.map((row) => row[1]), differences.keys()),
+  "stock storage probe did not report exactly the reviewed differences");
+  for (const [, key, recorded, observed] of rows) {
+    const expected = differences.get(key);
+    requireMatch(isDeepStrictEqual(JSON.parse(recorded), expected.official) &&
+      isDeepStrictEqual(JSON.parse(observed), expected.rust), `stock storage probe reported different values: ${key}`);
+  }
 }
 
 export function auditStorageProbe({ matrix, observed, log, exitCode }) {
@@ -45,9 +49,11 @@ export function auditStorageProbe({ matrix, observed, log, exitCode }) {
     for (const step of program.steps) {
       const key = `${program.id}#${step.id}`;
       const value = actual.steps[step.id];
-      if (key === target) {
-        requireMatch(step.status === "parity" && isDeepStrictEqual(step.value, allowance.official), "official bucket recording changed");
-        requireMatch(isDeepStrictEqual(value, allowance.rust), "bucket GET differs from the reviewed Rust response");
+      const difference = differences.get(key);
+      if (difference) {
+        requireMatch(step.status === "parity" && isDeepStrictEqual(step.value, difference.official),
+          `official storage recording changed: ${key}`);
+        requireMatch(isDeepStrictEqual(value, difference.rust), `storage probe differs from the reviewed Rust response: ${key}`);
         reviewed++;
       } else {
         requireMatch(step.status === "parity" || step.status === "documented-divergence", `unclassified step: ${key}`);
@@ -57,7 +63,7 @@ export function auditStorageProbe({ matrix, observed, log, exitCode }) {
       checked++;
     }
   }
-  requireMatch(checked === 219 && reviewed === 1, "storage probe coverage changed");
+  requireMatch(checked === 219 && reviewed === differences.size, "storage probe coverage changed");
   return { checked, recordedMatches: checked - reviewed, reviewed };
 }
 
@@ -73,7 +79,13 @@ function main([directory, code]) {
     log: readFileSync(files("stock.log"), "utf8"), exitCode: Number(code),
   });
   writeFileSync(files("result.json"), JSON.stringify({ ...result, stockExit: Number(code), allowance }, null, 2) + "\n");
-  console.log(`storage-probe ok: ${result.checked} checks, ${result.recordedMatches} unchanged expectations; ${target} matches Rust 200 (official recording 404)`);
+  console.log(`storage-probe ok: ${result.checked} checks, ${result.recordedMatches} unchanged expectations, ${result.reviewed} reviewed Rust matches against differing official recordings`);
+  for (const row of differences.values()) {
+    const rustMeta = row.rust.headers["x-goog-metageneration"];
+    const officialMeta = row.official.headers["x-goog-metageneration"];
+    const metadata = rustMeta === officialMeta ? "" : `, metageneration Rust ${rustMeta}, official ${officialMeta}`;
+    console.log(`  ${keyOf(row)}: Rust ${row.rust.status}, official recording ${row.official.status}${metadata}`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

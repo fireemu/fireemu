@@ -13,6 +13,7 @@
   X(test_s7c_provisioning_matrix) \
   X(test_s7c_bucket_delete) \
   X(test_s7c_emulator_paging) \
+  X(test_storage_gcs_acl_insert) \
   X(test_s7c_notes_model) \
   X(test_s7c_list_params) \
   X(test_s7c_refuse_modes) \
@@ -247,16 +248,48 @@ static FEMU_TEST_NOINLINE void test_s7c_emulator_paging(void) {
   s2_close(&s);
 }
 
-/* GAP (not registered): `POST /b/demo-app.appspot.com/o/a.txt/acl` with `{"entity":"bogus","role":"WRITER"}` as the
- * owner under the emulator profile, the object existing. Reference: 200, "the official emulator accepts any ACL"
- * (storage_permissive_gaps.rs:712-725). This build: 501 `Not Implemented`; `se_route_object` serves the object ACL
- * only under `c->strict` (femu_storage.c:8174, `acl_route`), and the rest falls to `se_fallthrough`. */
-static __attribute__((unused)) FEMU_TEST_NOINLINE void test_s7c_gap_emulator_any_acl(void) {
+static void s7c_acl_insert_row(bool strict, bool canonical, const char *body_kind) {
   s2_env_t s;
-  s3_open_profile(&s, false);
-  (void)s3_upload(&s, "a.txt", "hello");
-  CHECK(s3_call(&s, "POST", "/b/" S3_BUCKET "/o/a.txt/acl", "{\"entity\":\"bogus\",\"role\":\"WRITER\"}") == 200U);
+  s3_open_profile(&s, strict);
+  uint64_t generation = s3_upload(&s, "a.txt", "data");
+  bool valid = strcmp(body_kind, "Valid") == 0;
+  bool missing = strcmp(body_kind, "MissingFields") == 0;
+  const char *body = valid ? "{\"entity\":\"user-team@example.test\",\"role\":\"READER\"}" :
+                     missing ? "{}" : "{\"entity\":\"bogus\",\"role\":\"WRITER\"}";
+  const char *acl = canonical ? S3_B "/o/a.txt/acl" : "/b/" S3_BUCKET "/o/a.txt/acl";
+  bool accepted = !strict || valid;
+  CHECK(s3_call(&s, "POST", acl, body) == (accepted ? 200U : 400U));
+  if (accepted) {
+    CHECK(s3_str_is(&s, "kind", "storage#objectAccessControl") && s3_gen_of(s3_body(&s)) == generation);
+    if (missing) {
+      const femu_json_val_t *doc = s3_body(&s);
+      const femu_json_val_t *entity = s3_at(doc, "entity"), *role = s3_at(doc, "role");
+      CHECK(entity != NULL && entity->kind == FEMU_JSON_NULL && role != NULL && role->kind == FEMU_JSON_NULL);
+    } else {
+      CHECK(s3_str_is(&s, "entity", valid ? "user-team@example.test" : "bogus"));
+      CHECK(s3_str_is(&s, "role", valid ? "READER" : "WRITER"));
+    }
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o/a.txt", "") == 200U && s3_gen_of(s3_body(&s)) == generation);
+  CHECK(s3_str_is(&s, "metageneration", accepted ? "2" : "1"));
+  CHECK(s3_call(&s, "GET", acl, "") == (strict && !canonical ? 400U : 404U));
   s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_acl_insert(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-acl-insert.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tSpelling\tBody\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], spelling[16], body[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, spelling, body) == 3);
+    s7c_acl_insert_row(strcmp(profile, "Strict") == 0, strcmp(spelling, "Canonical") == 0, body);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 6U);
+  CHECK(fclose(table) == 0);
 }
 
 /* --- Notes: the distinct undeclared buckets written (storage_permissive_gaps.rs:475) --- */

@@ -1,0 +1,9 @@
+Profile	Spelling	Body
+Emulator	Canonical	Valid
+Emulator	Short	InvalidValues
+Emulator	Canonical	MissingFields
+Strict	Canonical	MissingFields
+Strict	Short	InvalidValues
+Strict	Short	Valid
+Emulator	Canonical	InvalidValues
+Emulator	Short	MissingFields

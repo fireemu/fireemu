@@ -4,6 +4,7 @@ test_s7c_survivors
 test_s7c_provisioning_matrix
 test_s7c_bucket_delete
 test_s7c_emulator_paging
+test_storage_gcs_acl_insert
 test_s7c_notes_model
 test_s7c_list_params
 test_s7c_refuse_modes

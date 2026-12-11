@@ -6714,8 +6714,7 @@ static bool se_uniform_access(se_ctx_t *c, femu_slice_t bucket) {
   return se_bucket_conf(c, bucket, &conf) && conf.uniform_access > 0;
 }
 
-/* `POST .../o/{object}/acl` (and, in a bucket with uniform access, `GET`, which production refuses). The call counts
- * as a metadata update (metageneration and event), as the official emulator's stub does. */
+/* An ACL insert counts as an object metadata update. The Rust emulator profile echoes the submitted values. */
 static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (se_is(c->req->method, "GET")) {
     return se_gcs_err(c, 400U,
@@ -6734,14 +6733,21 @@ static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   const femu_json_val_t *entity = femu_json_object_get(doc, femu_slice_from_cstr("entity"));
   const femu_json_val_t *role = femu_json_object_get(doc, femu_slice_from_cstr("role"));
-  if (entity == NULL || entity->kind != FEMU_JSON_STRING || role == NULL || role->kind != FEMU_JSON_STRING) {
-    return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
+  bool text_entity = entity != NULL && entity->kind == FEMU_JSON_STRING;
+  bool text_role = role != NULL && role->kind == FEMU_JSON_STRING;
+  femu_slice_t e = text_entity ? entity->u.str_val : femu_slice_from_cstr("allUsers");
+  if (c->strict) {
+    if (!text_entity || !text_role) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
+    femu_slice_t r = role->u.str_val;
+    if (!se_valid_acl_entity(e) || !(se_is(r, "OWNER") || se_is(r, "READER"))) {
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument"), "invalid");
+    }
+    if (se_is(e, "allUsers") && se_is(r, "READER")) m.public_read = true;
   }
-  femu_slice_t e = entity->u.str_val, r = role->u.str_val;
-  if (!se_valid_acl_entity(e) || !(se_is(r, "OWNER") || se_is(r, "READER"))) {
-    return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument"), "invalid");
-  }
-  if (se_is(e, "allUsers") && se_is(r, "READER")) m.public_read = true;
+  static const femu_json_val_t k_null = {.kind = FEMU_JSON_NULL};
+  femu_slice_t entity_json, role_json;
+  if (femu_json_write(entity != NULL ? entity : &k_null, c->arena, &entity_json) != FEMU_JSON_OK ||
+      femu_json_write(role != NULL ? role : &k_null, c->arena, &role_json) != FEMU_JSON_OK) return se_oom(c);
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
   if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
@@ -6753,14 +6759,16 @@ static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_sbuf_init(&b, c->arena, 256U + m.name.len * 4U);
   (void)femu_sbuf_puts(&b, "{\"bucket\":");
   (void)femu_sbuf_put_json_str(&b, m.bucket);
-  se_put_field(&b, "entity", e);
+  (void)femu_sbuf_puts(&b, ",\"entity\":");
+  (void)femu_sbuf_put(&b, entity_json.ptr, entity_json.len);
   se_put_field(&b, "etag", femu_slice_from_cstr("someEtag"));
   se_put_field(&b, "generation", femu_slice_from_cstr(gen));
   se_put_field(&b, "id", se_fmt(c, "%.*s/%.*s/%s/%.*s", (int)m.bucket.len, (const char *)m.bucket.ptr, (int)m.name.len,
                                 (const char *)m.name.ptr, gen, (int)e.len, (const char *)e.ptr));
   se_put_field(&b, "kind", femu_slice_from_cstr("storage#objectAccessControl"));
   se_put_field(&b, "object", m.name);
-  se_put_field(&b, "role", r);
+  (void)femu_sbuf_puts(&b, ",\"role\":");
+  (void)femu_sbuf_put(&b, role_json.ptr, role_json.len);
   se_put_field(&b, "selfLink", se_fmt(c, "http://%.*s/storage/v1/b/%.*s/o/%.*s/acl/%.*s", (int)c->host.len,
                                       (const char *)c->host.ptr, (int)m.bucket.len, (const char *)m.bucket.ptr,
                                       (int)enc.len, (const char *)enc.ptr, (int)e.len, (const char *)e.ptr));
@@ -8360,11 +8368,10 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   bool copy_route = extra == 5U && se_is(method, "POST") && se_seg_is(p, base + 5U, "b") &&
                     se_seg_is(p, base + 7U, "o") &&
                     (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"));
-  /* Strict serves the object ACL (an entry's insert and delete; the read only to refuse it under uniform access);
-   * the emulator profile keeps the official emulator's 501. */
-  bool acl_route = c->strict && se_seg_is(p, base + 4U, "acl") &&
-                   ((extra == 1U && (se_is(method, "POST") || (se_is(method, "GET") && se_uniform_access(c, bucket)))) ||
-                    (extra == 2U && se_is(method, "DELETE")));
+  bool acl_insert = extra == 1U && se_is(method, "POST");
+  bool acl_route = se_seg_is(p, base + 4U, "acl") &&
+                   (acl_insert || (c->strict && ((extra == 1U && se_is(method, "GET") && se_uniform_access(c, bucket)) ||
+                                                (extra == 2U && se_is(method, "DELETE")))));
   if (acl_route) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
