@@ -241,6 +241,12 @@ harness verification/cbmc/verify_product_initial_flow.c proof_product_initial_fl
 harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_queue 0 "" "--unwind 4 --unsigned-overflow-check --memory-leak-check"
 
+# Identity Platform tenant page size as a signed decimal at both the small and i64 boundaries.
+harness verification/cbmc/verify_auth_tenant_page_size.c proof_auth_tenant_page_size_short 0 "-Inative/rtdb" \
+  "--drop-unused-functions --slice-formula --unwind 6"
+harness verification/cbmc/verify_auth_tenant_page_size.c proof_auth_tenant_page_size_boundaries 0 "-Inative/rtdb" \
+  "--drop-unused-functions --slice-formula --unwind 30"
+
 # A strict SAML configuration and its creation sequence are published together.
 harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2"

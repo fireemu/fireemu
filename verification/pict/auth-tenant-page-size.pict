@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Syntax: ordinary, encoded_plus, raw_plus, leading_zero, suffix_space, non_digit
+Value: zero, negative, five, max_page, over_page, signed_max, signed_overflow, unsigned_max, unsigned_overflow
+Page: initial, continuation
+IF [Syntax] IN {"encoded_plus", "raw_plus"} THEN [Value] <> "negative";

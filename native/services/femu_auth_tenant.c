@@ -316,18 +316,18 @@ static bool tn_is_management(const femu_rest_path_t *rp, femu_slice_t *out_proje
   return true;
 }
 
+/* Both profiles use a signed decimal page size (TenantList in the Rust adapter). */
+static size_t tn_list_page_size(femu_slice_t text) {
+  int64_t wanted;
+  if (!femu_rtdb_parse_i64(text.ptr, text.len, &wanted) || wanted <= 0) return 20U;
+  return wanted > 1000 ? 1000U : (size_t)wanted;
+}
+
 static bool tn_list(const femu_services_t *svc, const femu_qparams_t *qp, femu_slice_t project, bool strict, femu_arena_t *arena,
                     uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
-  /* Production answers every tenant for a size of 0, below 0 or above 1000 (manage#list-size-*): 20 a page, at
-   * most 1000. */
-  size_t page_size = 20U;
-  femu_slice_t size_text, token = femu_slice_from_cstr("");
-  if (femu_svc_get_qparam(qp, "pageSize", &size_text)) {
-    /* A sign is no digit, so a size below 0 does not parse. */
-    uint64_t v;
-    femu_slice_t rest;
-    if (tn_parse_u64(size_text, &v, &rest) && rest.len == 0U && v > 0ULL) page_size = v > 1000ULL ? 1000U : (size_t)v;
-  }
+  femu_slice_t size_text = femu_slice_from_cstr(""), token = femu_slice_from_cstr("");
+  (void)femu_svc_get_qparam(qp, "pageSize", &size_text);
+  size_t page_size = tn_list_page_size(size_text);
   (void)femu_svc_get_qparam(qp, "pageToken", &token);
   femu_slice_t after = femu_slice_from_bytes(NULL, 0U);
   if (token.len > 0U) {
