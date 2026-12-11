@@ -3,7 +3,9 @@
   X(test_rtdb_7_initial_stream) \
   X(test_rtdb_7_initial_stream_memory) \
   X(test_rtdb_7_initial_stream_flow) \
-  X(test_rtdb_7_initial_stream_admission)
+  X(test_rtdb_7_initial_stream_admission) \
+  X(test_rtdb_7_stream_keepalive) \
+  X(test_rtdb_7_stream_keepalive_limit)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -348,4 +350,168 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_admission(void) {
   rt7_close_reader(&srv, retry);
   CHECK(srv.product_retained_initial_bytes[FEMU_PRODUCT_DATABASE] == 0U);
   femu_server_destroy(&srv);
+}
+
+static const char rt7_keepalive_event[] = "event: keep-alive\ndata: null\n\n";
+static const char rt7_keepalive_chunk[] = "1E\r\nevent: keep-alive\ndata: null\n\n\r\n";
+static const uint64_t rt7_keepalive_period = 30000ULL;
+static const size_t rt7_large_leaf_len = 17U * 1024U * 1024U / 2U + 2U;
+
+static void rt7_keepalive_read_initial(femu_server_t *srv, int fd, bool chunked, bool large) {
+  static const char small[] = "event: put\ndata: {\"path\":\"/\",\"data\":null}\n\n";
+  static const char large_prefix[] = "event: put\ndata: {\"path\":\"/\",\"data\":{\"a\":\"";
+  static const char large_middle[] = "\",\"b\":\"";
+  static const char large_suffix[] = "\"}}\n\n";
+  uint8_t head[2048];
+  bool closed;
+  size_t received = si_read_until(srv, fd, head, sizeof(head), 0U, "\r\n\r\n", &closed);
+  const char *status_line = chunked ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.0 200 OK\r\n";
+  CHECK(!closed && strncmp((const char *)head, status_line, strlen(status_line)) == 0);
+  const char *delimiter = strstr((const char *)head, "\r\n\r\n");
+  CHECK(delimiter != NULL);
+  const uint8_t *after_head = (const uint8_t *)delimiter + 4U;
+  CHECK(after_head <= head + received);
+  size_t pos = (size_t)(after_head - head);
+  size_t len = large ? 2U * rt7_large_leaf_len + sizeof(large_prefix) + sizeof(large_middle) + sizeof(large_suffix) - 3U
+                     : sizeof(small) - 1U;
+  char chunk_head[24];
+  int chunk_len = snprintf(chunk_head, sizeof(chunk_head), "%zX\r\n", len);
+  CHECK(chunk_len > 0 && (size_t)chunk_len < sizeof(chunk_head));
+  size_t prefix_len = chunked ? (size_t)chunk_len : 0U;
+  size_t wire_len = prefix_len + len + (chunked ? 2U : 0U);
+  uint8_t *wire = (uint8_t *)malloc(wire_len);
+  CHECK(wire != NULL && received - pos <= wire_len);
+  memcpy(wire, after_head, received - pos);
+  rt7_drain_snapshot(srv, fd, wire, received - pos, wire_len);
+  CHECK(memcmp(wire, chunk_head, prefix_len) == 0);
+  const uint8_t *body = wire + prefix_len;
+  if (large) {
+    CHECK(memcmp(body, large_prefix, sizeof(large_prefix) - 1U) == 0);
+    body += sizeof(large_prefix) - 1U;
+    for (size_t i = 0U; i < rt7_large_leaf_len; i++) CHECK(body[i] == 'x');
+    body += rt7_large_leaf_len;
+    CHECK(memcmp(body, large_middle, sizeof(large_middle) - 1U) == 0);
+    body += sizeof(large_middle) - 1U;
+    for (size_t i = 0U; i < rt7_large_leaf_len; i++) CHECK(body[i] == 'y');
+    body += rt7_large_leaf_len;
+    CHECK(memcmp(body, large_suffix, sizeof(large_suffix) - 1U) == 0);
+  } else {
+    CHECK(memcmp(body, small, len) == 0);
+  }
+  if (chunked) CHECK(memcmp(wire + wire_len - 2U, "\r\n", 2U) == 0);
+  free(wire);
+}
+
+static void rt7_keepalive_receive(femu_server_t *srv, int fd, bool chunked, size_t count) {
+  const char *expected = chunked ? rt7_keepalive_chunk : rt7_keepalive_event;
+  size_t len = strlen(expected);
+  for (size_t i = 0U; i < count; i++) {
+    uint8_t event[sizeof(rt7_keepalive_chunk)];
+    rt7_drain_snapshot(srv, fd, event, 0U, len);
+    CHECK(memcmp(event, expected, len) == 0);
+  }
+}
+
+static void rt7_keepalive_case(femu_server_t *srv, bool chunked, bool large, bool reconnect) {
+  const char *node = large ? "large" : "missing";
+  int fd = rt7_open_snapshot(srv, chunked, node);
+  for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+  if (reconnect) {
+    femu_conn_ref_t old_conn = rt7_snapshot_conn(srv);
+    rt7_close_reader(srv, fd);
+    g_si_now += 1000ULL;
+    fd = rt7_open_snapshot(srv, chunked, node);
+    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(srv, 0);
+    femu_conn_ref_t conn = rt7_snapshot_conn(srv);
+    CHECK(conn.index == old_conn.index && conn.gen != old_conn.gen);
+  }
+  bool closed = false;
+  if (!large) {
+    rt7_keepalive_read_initial(srv, fd, chunked, false);
+    CHECK(si_quiet(srv, fd, 1, &closed) == 0U && !closed);
+  }
+  g_si_now += rt7_keepalive_period - 1ULL;
+  if (large) {
+    (void)femu_server_step(srv, 0);
+    CHECK(srv->product_retained_initial_bytes[FEMU_PRODUCT_DATABASE] > 0U);
+  } else {
+    CHECK(si_quiet(srv, fd, 1, &closed) == 0U && !closed);
+  }
+  g_si_now++;
+  (void)femu_server_step(srv, 0);
+  if (large) {
+    g_si_now += rt7_keepalive_period;
+    (void)femu_server_step(srv, 0);
+    CHECK(srv->product_retained_initial_bytes[FEMU_PRODUCT_DATABASE] > 0U);
+    rt7_keepalive_read_initial(srv, fd, chunked, true);
+  }
+  rt7_keepalive_receive(srv, fd, chunked, large ? 2U : 1U);
+  CHECK(si_quiet(srv, fd, 1, &closed) == 0U && !closed);
+  g_si_now += 2ULL * rt7_keepalive_period + 12ULL;
+  rt7_keepalive_receive(srv, fd, chunked, 2U);
+  CHECK(si_quiet(srv, fd, 1, &closed) == 0U && !closed);
+  g_si_now += rt7_keepalive_period - 12ULL;
+  rt7_keepalive_receive(srv, fd, chunked, 1U);
+  CHECK(si_quiet(srv, fd, 1, &closed) == 0U && !closed);
+  rt7_close_reader(srv, fd);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  g_si_now = 1000ULL;
+  femu_product_port_set_clock(si_clock);
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_seed_snapshot(&srv, rt7_large_leaf_len);
+  FILE *rows = fopen("verification/pict/rtdb-sse-keepalive.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t cases = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char protocol[16], initial[16], session[16];
+    CHECK(sscanf(line, "%15s %15s %15s", protocol, initial, session) == 3);
+    rt7_keepalive_case(&srv, strcmp(protocol, "http11") == 0, strcmp(initial, "large") == 0,
+                      strcmp(session, "reconnect") == 0);
+    cases++;
+  }
+  CHECK(fclose(rows) == 0 && cases >= 4U);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_keepalive_limit(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  g_si_now = 1000ULL;
+  femu_product_port_set_clock(si_clock);
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_seed_snapshot(&srv, rt7_large_leaf_len);
+  for (unsigned overload = 0U; overload <= 1U; overload++) {
+    int fd = rt7_open_snapshot(&srv, true, "large");
+    for (unsigned i = 0U; i < 6U; i++) (void)femu_server_step(&srv, 0);
+    g_si_now += 1024ULL * rt7_keepalive_period;
+    (void)femu_server_step(&srv, 0);
+    if (overload != 0U) {
+      g_si_now += rt7_keepalive_period;
+      (void)femu_server_step(&srv, 0);
+    }
+    CHECK(srv.product_retained_initial_bytes[FEMU_PRODUCT_DATABASE] > 0U);
+    rt7_keepalive_read_initial(&srv, fd, true, true);
+    rt7_keepalive_receive(&srv, fd, true, 1024U);
+    bool closed;
+    if (overload == 0U) {
+      CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
+      g_si_now += rt7_keepalive_period;
+      rt7_keepalive_receive(&srv, fd, true, 1U);
+      CHECK(si_quiet(&srv, fd, 1, &closed) == 0U && !closed);
+    } else {
+      uint8_t end[32];
+      size_t bytes = si_read_until(&srv, fd, end, sizeof(end), 0U, NULL, &closed);
+      CHECK(closed && bytes == 5U && memcmp(end, "0\r\n\r\n", 5U) == 0);
+    }
+    rt7_close_reader(&srv, fd);
+  }
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
 }

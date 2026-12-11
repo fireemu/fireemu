@@ -105,6 +105,9 @@ FEMU_SUMMARY_RE='^pal-summary:'
 verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
   femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits
 
+verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
+  femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
+
 # 1. femu_arena.{h,c} (6 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \

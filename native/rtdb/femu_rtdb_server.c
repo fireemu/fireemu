@@ -239,6 +239,8 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   return FEMU_PRODUCT_REPLIED;
 }
 
+static const uint8_t rtdb_sse_keepalive[] = "event: keep-alive\ndata: null\n\n";
+
 const femu_product_ops_t femu_rtdb_product_ops = {
     .name = "database",
     /* The reference's `ServerConfig::max_body_bytes` (production's REST limit is 256 MB). */
@@ -247,6 +249,10 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .max_pending_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES + 65536U,
     /* The SSE renderer starts at 128 bytes, doubles and adds no NUL; a legal singleton fits this power-of-two cap. */
     .max_retained_initial_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES,
+    /* ServerConfig::keep_alive and stream_queue in the Rust database adapter. */
+    .stream_keepalive = {rtdb_sse_keepalive, sizeof(rtdb_sse_keepalive) - 1U},
+    .stream_keepalive_ms = 30000U,
+    .stream_keepalive_capacity = 1024U,
     .create = rtdb_create,
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,

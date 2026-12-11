@@ -67,6 +67,9 @@ typedef struct femu_product_ops {
   size_t ws_max_message;      /* WebSocket frame and message limit (0 = FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE) */
   size_t max_pending_bytes;   /* queued output per connection (0 = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES) */
   size_t max_retained_initial_bytes; /* capacity of owned initial bodies across this port (0 disables retention) */
+  femu_slice_t stream_keepalive;      /* static frame data for timed HTTP streams */
+  uint32_t stream_keepalive_ms;       /* interval on the product clock (0 disables periodic output) */
+  uint32_t stream_keepalive_capacity; /* waiting keepalives before the stream ends */
   uint32_t header_timeout_ms; /* 0 = FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS */
   uint32_t ws_idle_ms;        /* 0 = FEMU_PRODUCT_DEFAULT_WS_IDLE_MS */
   uint32_t hold_ms;           /* 0 = FEMU_PRODUCT_DEFAULT_HOLD_MS */

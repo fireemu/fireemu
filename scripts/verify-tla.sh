@@ -105,6 +105,10 @@ schedule_tlc_violation RtdbSseFlow overbook Capacity
 schedule_tlc_violation RtdbSseFlow missingTail Complete
 schedule_tlc_violation RtdbSseFlow interleave FrameOrder
 schedule_tlc_violation RtdbSseFlow doubleRelease Ownership
+schedule_tlc RtdbSseKeepalive "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbSseKeepalive tooEarly DueOnly
+schedule_tlc_violation RtdbSseKeepalive overtake FirstSnapshot
+schedule_tlc_violation RtdbSseKeepalive stale SameGeneration
 schedule_tlc_violation ProductPortConn no_quota QuotaRespected
 schedule_tlc_violation ProductPortConn stale_deadline AtMostOneAnswer
 # 制御APIのセッション登録簿（native/io/femu_control_sessions.c）。

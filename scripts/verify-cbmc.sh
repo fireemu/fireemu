@@ -222,5 +222,6 @@ done
 # The HTTP policy shared by the initial SSE head and end of the entity.
 harness verification/cbmc/verify_product_initial_stream.c proof_product_initial_stream_policy 0 "" "--unwind 2"
 harness verification/cbmc/verify_product_initial_flow.c proof_product_initial_flow 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "" "--unwind 2 --unsigned-overflow-check"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
