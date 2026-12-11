@@ -383,9 +383,19 @@ static bool artifact_fill_stage(int parent, const char *stage, const char *proje
   return ok;
 }
 
+static void artifact_report_stage_error(const char *operation, const char *path, const char *stage, int failure) {
+  fprintf(stderr, "femu_cli up: %s beside '%s' at '%s': %s\n", operation, path, stage, strerror(failure));
+}
+
+static void artifact_discard_work_stage(int parent, const char *stage, const char *path) {
+  if (!artifact_remove_known_tree(parent, stage)) {
+    artifact_report_stage_error("cannot remove the private Auth artifact stage", path, stage, errno);
+  }
+}
+
 /* Write privately, then either reserve the destination or exchange it atomically with the captured target. */
-static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *project,
-                                     bool write_settings, bool improved_privacy, femu_slice_t accounts,
+static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *path,
+                                     const char *project, bool write_settings, bool improved_privacy, femu_slice_t accounts,
                                      const char **operation) {
   if (target->present) {
     if (!artifact_open_same_identity(parent, target->name, &target->expected)) { errno = ESTALE; return false; }
@@ -403,18 +413,25 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
   if (!artifact_fill_stage(parent, stage, project, write_settings, improved_privacy, accounts) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) {
     int failure = errno;
-    (void)artifact_remove_known_tree(parent, stage);
+    artifact_discard_work_stage(parent, stage, path);
     errno = failure;
     return false;
   }
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
-    /* A replacement appeared between the identity check and exchange. Keep the prior directory if rollback fails. */
-    if (artifact_atomic_publish(parent, stage, target->name, true)) (void)artifact_remove_known_tree(parent, stage);
+    /* A replacement appeared between the identity check and exchange. Leave the displaced directory if rollback fails. */
+    if (artifact_atomic_publish(parent, stage, target->name, true)) {
+      artifact_discard_work_stage(parent, stage, path);
+    } else {
+      artifact_report_stage_error("cannot restore the Auth artifact after an unexpected exchange", path, stage, errno);
+    }
     errno = ESTALE;
     return false;
   }
   if (target->present && !artifact_remove_known_tree(parent, stage)) {
-    *operation = "cannot remove the displaced Auth artifact";
+    int failure = errno;
+    artifact_report_stage_error("cannot remove the displaced Auth artifact", path, stage, failure);
+    *operation = "cleanup after publishing the new Auth artifact";
+    errno = failure;
     return false;
   }
   return true;
@@ -435,7 +452,7 @@ static bool artifact_export_auth(const femu_server_t *srv, const artifact_destin
     int parent = artifact_make_parents(target->parent, target->missing_parents);
     if (parent >= 0) {
       const femu_profile_t *profile = &srv->services.profile;
-      ok = artifact_publish_auth_at(target, parent, srv->project_id,
+      ok = artifact_publish_auth_at(target, parent, path, srv->project_id,
                                     preserve_settings || profile->kind == FEMU_PROFILE_STRICT,
                                     profile->auth_improved_email_privacy, accounts, &operation);
       int failure = errno;

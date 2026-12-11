@@ -311,7 +311,7 @@ def publication_failures(root, native, portctl):
 
 
 
-def existing_account_and_cleanup(root, native, portctl):
+def existing_account_and_cleanup(root, native, portctl, reference=None):
     config = root / "existing-account.json"
     write_config(config, "emulator")
     source = root / "emulator/rust"
@@ -330,29 +330,46 @@ def existing_account_and_cleanup(root, native, portctl):
     assert artifact(invalid) == original
 
     if os.geteuid() != 0:
-        new = root / "dispose-previous"
-        shutil.copytree(source, new)
-        old = new / "auth_export"
-        old.chmod(0o500)
+        cleanup_denied_case(root, native, False, config, source, portctl, writable_child=False)
+        after_partial = cleanup_denied_case(root, native, False, config, source, portctl, writable_child=True)
+        assert set(after_partial) == {"firebase-export-metadata.json"}
+        if reference is not None:
+            cleanup_denied_case(root, reference, True, config, source, portctl, writable_child=False)
+            cleanup_denied_case(root, reference, True, config, source, portctl, writable_child=True)
+
+
+def cleanup_denied_case(root, binary, reference, config, source, portctl, writable_child):
+    with tempfile.TemporaryDirectory(prefix="auth-displaced-", dir=root) as scratch:
+        case = Path(scratch)
+        output = case / "output"
+        shutil.copytree(source, output)
+        readonly = output if writable_child else output / "auth_export"
+        readonly.chmod(0o500)
         try:
-            with running(native, False, config, ["--import", str(new), "--export-on-exit"], portctl,
+            with running(binary, reference, config, ["--import", str(output), "--export-on-exit"], portctl,
                          exit_codes=(1,)) as address:
                 status, body = request(address, ":batchCreate", {
                     "allowOverwrite": True, "users": [ACCOUNT | {"displayName": "New complete account"}],
                 })
                 assert status == 200 and "error" not in body
             diagnostic = (root / "daemon.log").read_text()
-            assert str(new) in diagnostic and "cannot remove the displaced Auth artifact" in diagnostic
+            message = "cannot remove the displaced export target" if reference else "cannot remove the displaced Auth artifact"
+            assert str(output) in diagnostic and message in diagnostic
             assert os.strerror(errno.EACCES) in diagnostic
-            assert artifact(new)["auth_export/accounts.json"]["users"][0]["displayName"] == "New complete account"
-            displaced, = root.glob(".femu-auth-artifact-*")
-            assert artifact(displaced) == artifact(source)
+            exported = artifact(output)
+            assert exported["auth_export/accounts.json"]["users"][0]["displayName"] == "New complete account"
+            assert set(exported) == set(artifact(source))
+            displaced, = (path for path in case.iterdir() if path != output)
+            residual = artifact(displaced)
+            original = artifact(source)
+            assert all(key in original and original[key] == value for key, value in residual.items())
+            if not reference and not writable_child:
+                assert residual == original
+            return residual
         finally:
-            for path in [old, *(stage / "auth_export" for stage in root.glob(".femu-auth-artifact-*"))]:
-                if path.exists():
+            for path in case.rglob("*"):
+                if path.is_dir():
                     path.chmod(0o700)
-            for stage in root.glob(".femu-auth-artifact-*"):
-                shutil.rmtree(stage)
 
 
 def partial_write_failure(root, native, portctl):
@@ -461,7 +478,7 @@ def main():
             privacy_roundtrip(root, reference, native, args.portctl)
         publication_failures(root, native, args.portctl)
         partial_write_failure(root, native, args.portctl)
-        existing_account_and_cleanup(root, native, args.portctl)
+        existing_account_and_cleanup(root, native, args.portctl, None if args.native_only else reference)
     if args.native_only:
         print(f"Native Auth publication passed in both profiles, {len(replacements)} replacement rows and failure checks")
     else:
