@@ -1,0 +1,11 @@
+Profile	Location	Collection
+Emulator	Structured	One
+Emulator	SourceStage	One
+Strict	Structured	One
+Strict	SourceStage	One
+Strict	SelectStage	One
+Emulator	Absent	Empty
+Strict	Absent	One
+Strict	SourceStage	Empty
+Strict	Structured	Empty
+Emulator	SelectStage	Empty

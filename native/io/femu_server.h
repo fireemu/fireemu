@@ -155,6 +155,7 @@ typedef struct {
 
   bool resp_waiting_window;
   bool resp_headers_sent;
+  femu_grpc_producer_t *response_producer;
   uint8_t *resp_wire;
   size_t resp_wire_len;
   size_t resp_wire_cap;

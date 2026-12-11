@@ -13268,7 +13268,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
       return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
-                                    out_status, out_reason, out_content_type, out_body);
+                                    out_status, out_reason, out_content_type, out_body, NULL);
     }
 
     /* 5.0. `:beginTransaction` & `:rollback` */
@@ -15741,6 +15741,8 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   return true;
 }
 
+#include "femu_pipeline_grpc.inc"
+
 /* A proto3 `int32` as its varint carries it: a negative value is sign-extended to 64 bits. */
 static int64_t grpc_pb_int32(uint64_t varint) {
   return (int64_t)(int32_t)(uint32_t)varint;
@@ -16182,7 +16184,7 @@ size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t 
   return 2U;
 }
 
-bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
+bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                         femu_slice_t grpc_path,
                                         femu_slice_t auth_header,
                                         femu_slice_t pb_req,
@@ -16192,7 +16194,9 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
                                         const char **out_grpc_msg,
                                         uint8_t **out_framed_heap,
                                         size_t *out_framed_len,
-                                        bool *out_mutated) {
+                                        bool *out_mutated,
+                                        femu_grpc_producer_t **out_producer) {
+  *out_producer = NULL;
   *out_framed_heap = NULL;
   *out_framed_len = 0U;
   if (out_mutated != NULL) *out_mutated = false;
@@ -16244,6 +16248,12 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
         return true;
       }
     }
+  }
+
+  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
+    grpc_execute_pipeline(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg,
+                          out_producer);
+    return true;
   }
 
   /* 1. `GetDocument` (`1: name`, `2: mask`, `3: transaction`, `5: read_time`) */
@@ -17584,6 +17594,39 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
   *out_grpc_status = FEMU_GRPC_UNIMPLEMENTED;
   *out_grpc_msg = "Method not implemented";
   return true;
+}
+
+bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
+                                        femu_slice_t grpc_path,
+                                        femu_slice_t auth_header,
+                                        femu_slice_t pb_req,
+                                        femu_i128_t now,
+                                        femu_arena_t *arena,
+                                        uint32_t *out_grpc_status,
+                                        const char **out_grpc_msg,
+                                        uint8_t **out_framed_heap,
+                                        size_t *out_framed_len,
+                                        bool *out_mutated) {
+  femu_grpc_producer_t *producer = NULL;
+  bool handled = femu_services_dispatch_grpc_streaming(svc, grpc_path, auth_header, pb_req, now, arena,
+      out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len, out_mutated, &producer);
+  if (!producer) return handled;
+  svc_buf_t wire;
+  sbuf_init(&wire, arena, 0U);
+  bool ok = true;
+  while (ok && !femu_grpc_producer_done(producer)) {
+    uint8_t *frame;
+    size_t len;
+    ok = femu_grpc_producer_next(producer, &frame, &len, NULL) && sbuf_put(&wire, frame, len);
+    free(frame);
+  }
+  femu_grpc_producer_free(producer);
+  if (!ok || !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
+    sbuf_free(&wire);
+    *out_grpc_status = FEMU_GRPC_INTERNAL;
+    *out_grpc_msg = "Out of memory";
+  }
+  return handled;
 }
 
 bool femu_services_dispatch_grpc_unary(femu_services_t *svc,

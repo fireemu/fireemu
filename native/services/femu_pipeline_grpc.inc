@@ -1,0 +1,249 @@
+/* Translate supported pipeline values into the shared REST engine's input. */
+static bool fs_pg_plain_field(svc_buf_t *out, femu_slice_t value) {
+  return sbuf_puts(out, "{\"fieldReferenceValue\":\"") && sbuf_put(out, value.ptr, value.len) && sbuf_puts(out, "\"}");
+}
+
+static bool fs_pg_atom(svc_buf_t *out, const grpc_pb_field_t *value) {
+  if (value->number == 2U) {
+    char number[64];
+    int64_t signed_value;
+    memcpy(&signed_value, &value->varint, sizeof(signed_value));
+    int n = snprintf(number, sizeof(number), "{\"integerValue\":\"%lld\"}", (long long)signed_value);
+    return n > 0 && (size_t)n < sizeof(number) && sbuf_put(out, number, (size_t)n);
+  }
+  if (value->number == 19U && fs_pipeline_plain_path(value->bytes))
+    return fs_pg_plain_field(out, value->bytes);
+  if (value->number == 5U || value->number == 19U)
+    return sbuf_puts(out, value->number == 5U ? "{\"referenceValue\":" : "{\"fieldReferenceValue\":") &&
+           sbuf_put_json_str(out, value->bytes) && sbuf_put_byte(out, '}');
+  return false;
+}
+
+static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *entry) {
+  if (pb.len > UINT32_MAX) return false;
+  *key = femu_slice_from_cstr("");
+  *entry = femu_slice_from_bytes(NULL, 0U);
+  uint32_t pos = 0U;
+  while (pos < pb.len) {
+    grpc_pb_field_t f;
+    if (!grpc_pb_next_field(pb, &pos, &f) || f.wire_type != 2U) return false;
+    if (f.number == 1U) *key = f.bytes;
+    else if (f.number == 2U) *entry = f.bytes;
+    else return false;
+  }
+  return entry->ptr != NULL;
+}
+
+static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
+  if (depth > 8U || pb.len > UINT32_MAX) return false;
+  uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
+  while (pos < pb.len) {
+    if (!grpc_pb_next_field(pb, &pos, &f)) return false;
+    if ((f.number == 2U && f.wire_type == 0U) ||
+        ((f.number == 5U || f.number == 6U || f.number == 19U) && f.wire_type == 2U)) {
+      value = f; found = true;
+    } else return false;
+  }
+  if (!found) return false;
+  if (value.number != 6U) return fs_pg_atom(out, &value);
+  if (!sbuf_puts(out, "{\"mapValue\":{\"fields\":{")) return false;
+  uint32_t mp = 0U; size_t count = 0U;
+  while (mp < value.bytes.len) {
+    if (!grpc_pb_next_field(value.bytes, &mp, &f) || f.number != 1U || f.wire_type != 2U) return false;
+    femu_slice_t key, entry;
+    if (!fs_pg_map_entry(f.bytes, &key, &entry) || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_put_json_str(out, key) ||
+        !sbuf_put_byte(out, ':') || !fs_pg_value(out, entry, depth + 1U)) return false;
+  }
+  return sbuf_puts(out, "}}}");
+}
+
+static bool fs_pg_stages(svc_buf_t *out, femu_slice_t pb) {
+  if (pb.len > UINT32_MAX || !sbuf_puts(out, "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[")) return false;
+  uint32_t pos = 0U; size_t count = 0U; grpc_pb_field_t f;
+  while (pos < pb.len) {
+    if (!grpc_pb_next_field(pb, &pos, &f) || f.number != 1U || f.wire_type != 2U) return false;
+    uint32_t sp = 0U; femu_slice_t name = femu_slice_from_bytes(NULL, 0U); grpc_pb_field_t sf;
+    while (sp < f.bytes.len) {
+      if (!grpc_pb_next_field(f.bytes, &sp, &sf) || sf.wire_type != 2U) return false;
+      if (sf.number == 1U) name = sf.bytes;
+      else if (sf.number != 2U) return false;
+    }
+    if (!name.ptr || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_puts(out, "{\"name\":") ||
+        !sbuf_put_json_str(out, name) || !sbuf_puts(out, ",\"args\":[")) return false;
+    sp = 0U; size_t ac = 0U;
+    while (sp < f.bytes.len) {
+      if (!grpc_pb_next_field(f.bytes, &sp, &sf)) return false;
+      if (sf.number == 2U && ((ac++ && !sbuf_put_byte(out, ',')) || !fs_pg_value(out, sf.bytes, 0U))) return false;
+    }
+    if (!sbuf_puts(out, "]}")) return false;
+  }
+  return sbuf_puts(out, "]}}}");
+}
+
+void femu_grpc_producer_free(femu_grpc_producer_t *producer) {
+  if (!producer) return;
+  femu_btree_destroy(&producer->view);
+  femu_arena_destroy(&producer->arena);
+  free(producer);
+}
+
+bool femu_grpc_producer_done(const femu_grpc_producer_t *producer) {
+  return producer->emitted && producer->index == producer->count;
+}
+
+bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len, size_t *capacity) {
+  *frame = NULL;
+  *len = 0U;
+  if (capacity != NULL) *capacity = 0U;
+  if (femu_grpc_producer_done(producer)) return true;
+  /* Reserve the gRPC prefix in the output itself; no second batch buffer is needed. */
+  femu_arena_t scratch;
+  if (!femu_arena_init(&scratch, 4096U)) return false;
+  svc_buf_t msg;
+  sbuf_init(&msg, &scratch, 256U);
+  static const uint8_t prefix[5] = {0};
+  bool ok = sbuf_put(&msg, prefix, sizeof(prefix));
+  uint64_t bytes = 0U;
+  size_t index = producer->index;
+  while (ok && index < producer->count) {
+    const femu_fs_doc_t *doc = &producer->docs[index];
+    svc_buf_t encoded;
+    sbuf_init(&encoded, &scratch, 256U);
+    ok = fs_pipeline_encode_doc(doc, producer->selected, &encoded) && !encoded.oom;
+    uint64_t weight = femu_pipeline_sat_add((uint64_t)encoded.len, 11U);
+    if (ok && femu_pipeline_batch_cut(bytes, weight, index != producer->index)) {
+      sbuf_free(&encoded);
+      break;
+    }
+    ok = ok && sbuf_put_tag_len(&msg, 2U, encoded.len) && sbuf_put(&msg, encoded.buf, encoded.len);
+    sbuf_free(&encoded);
+    bytes = femu_pipeline_sat_add(bytes, weight);
+    index++;
+  }
+  ok = ok && encode_pb_timestamp_msg(&msg, 3U, producer->at);
+  femu_arena_destroy(&scratch);
+  if (!ok || msg.len - sizeof(prefix) > UINT32_MAX) {
+    sbuf_free(&msg);
+    return false;
+  }
+  femu_grpc_write_frame_header(msg.buf, 0U, (uint32_t)(msg.len - sizeof(prefix)));
+  size_t frame_capacity = msg.cap;
+  if (!sbuf_finish_heap(&msg, frame, len)) return false;
+  if (capacity != NULL) *capacity = frame_capacity;
+  producer->index = index;
+  producer->emitted = true;
+  return true;
+}
+
+/* Strict gRPC admits only the exact recorded 65-field request, apart from its database. */
+static bool fs_pg_recorded_width(femu_slice_t json, femu_arena_t *arena, bool *recorded) {
+  *recorded = false;
+  femu_json_val_t root;
+  femu_json_err_t parsed = femu_json_parse(json, arena, &root);
+  if (parsed != FEMU_JSON_OK) return parsed != FEMU_JSON_ERR_OOM;
+  const femu_json_val_t *structured = femu_json_object_get(&root, femu_slice_from_cstr("structuredPipeline"));
+  const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
+  const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
+  if (!stages || stages->kind != FEMU_JSON_ARRAY || stages->u.array_val.count != 2U) return true;
+  const femu_json_val_t *source_args = femu_json_object_get(&stages->u.array_val.items[0], femu_slice_from_cstr("args"));
+  if (!source_args || source_args->kind != FEMU_JSON_ARRAY || source_args->u.array_val.count != 1U) return true;
+  const femu_json_val_t *ref = femu_json_object_get(&source_args->u.array_val.items[0], femu_slice_from_cstr("referenceValue"));
+  if (!ref || ref->kind != FEMU_JSON_STRING || !femu_slice_eq(ref->u.str_val, femu_slice_from_cstr("/wide"))) return true;
+  const femu_json_val_t *args = femu_json_object_get(&stages->u.array_val.items[1], femu_slice_from_cstr("args"));
+  if (!args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U) return true;
+  const femu_json_val_t *map = femu_json_object_get(&args->u.array_val.items[0], femu_slice_from_cstr("mapValue"));
+  const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
+  if (!fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 65U) return true;
+  for (size_t i = 0U; i < 65U; i++) {
+    char name[4] = {'a', (char)('0' + i / 10U), (char)('0' + i % 10U), 0};
+    const femu_json_val_t *entry = femu_json_object_get(fields, femu_slice_from_cstr(name));
+    const femu_json_val_t *field = femu_json_object_get(entry, femu_slice_from_cstr("fieldReferenceValue"));
+    if (!entry || entry->kind != FEMU_JSON_OBJECT || entry->u.object_val.count != 1U || !field ||
+        field->kind != FEMU_JSON_STRING || !femu_slice_eq(field->u.str_val, femu_slice_from_cstr("i"))) return true;
+  }
+  *recorded = true;
+  return true;
+}
+
+static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const femu_cel_auth_t *auth, bool admin,
+    femu_i128_t now, femu_arena_t *arena, uint32_t *status, const char **message, femu_grpc_producer_t **out_producer) {
+  femu_grpc_producer_t *producer = NULL;
+  femu_slice_t database = femu_slice_from_bytes(NULL, 0U), structured = database, pipeline = database;
+  uint32_t pos = 0U; grpc_pb_field_t f;
+  if (pb.len > UINT32_MAX) goto invalid;
+  while (pos < pb.len) {
+    if (!grpc_pb_next_field(pb, &pos, &f)) goto invalid;
+    if (f.number == 1U && f.wire_type == 2U) database = f.bytes;
+    else if (f.number == 2U && f.wire_type == 2U) structured = f.bytes;
+    else goto unsupported;
+  }
+  if (!database.ptr || !structured.ptr) goto invalid;
+  pos = 0U;
+  while (pos < structured.len) {
+    if (!grpc_pb_next_field(structured, &pos, &f)) goto invalid;
+    if (f.number == 1U && f.wire_type == 2U) pipeline = f.bytes;
+    else goto unsupported;
+  }
+  if (!pipeline.ptr) goto invalid;
+  femu_slice_t proj, db;
+  if (!fs_resource_database(database, &proj, &db)) goto invalid;
+  svc_buf_t request; sbuf_init(&request, arena, 256U);
+  if (!fs_pg_stages(&request, pipeline)) {
+    bool out_of_memory = request.oom;
+    sbuf_free(&request);
+    if (out_of_memory) goto oom;
+    goto unsupported;
+  }
+  femu_slice_t json;
+  if (!sbuf_finish_arena(&request, &json)) goto oom;
+  uint16_t http_status; const char *reason, *ct; femu_slice_t reply;
+  producer = calloc(1U, sizeof(*producer));
+  if (!producer || !femu_arena_init(&producer->arena, 4096U)) goto oom;
+  femu_btree_fork_view(svc->firestore_store, &producer->view);
+  if (!fs_pipeline_collection(svc, proj, db, json, auth, admin, now, &producer->arena, &http_status,
+                              &reason, &ct, &reply, producer)) goto oom;
+  if (http_status == 200U) {
+    *out_producer = producer;
+    *status = FEMU_GRPC_OK;
+    *message = "";
+    return;
+  }
+  femu_json_val_t root;
+  if (femu_json_parse(reply, arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_ARRAY) goto oom;
+  if (root.u.array_val.count != 1U) goto unsupported;
+  const femu_json_val_t *error = femu_json_object_get(&root.u.array_val.items[0], femu_slice_from_cstr("error"));
+  const femu_json_val_t *text = femu_json_object_get(error, femu_slice_from_cstr("message"));
+  if (!text || text->kind != FEMU_JSON_STRING) goto unsupported;
+  static const char width_prefix[] = "The 'select(...)' stage is limited to ";
+  bool width_refusal = svc->profile.kind == FEMU_PROFILE_STRICT && http_status == 400U &&
+      text->u.str_val.len >= sizeof(width_prefix) - 1U &&
+      memcmp(text->u.str_val.ptr, width_prefix, sizeof(width_prefix) - 1U) == 0;
+  bool recorded_width = false;
+  if (width_refusal && !fs_pg_recorded_width(json, arena, &recorded_width)) goto oom;
+  bool unrecorded_width = width_refusal && !recorded_width;
+  const char *suffix = "; production has not refused a request of this shape with this text, so this refusal is not observed locally";
+  size_t extra = unrecorded_width ? strlen(suffix) : 0U;
+  if (text->u.str_val.len > SIZE_MAX - extra - 1U) goto oom;
+  char *copy = femu_arena_alloc(arena, text->u.str_val.len + extra + 1U);
+  if (!copy) goto oom;
+  memcpy(copy, text->u.str_val.ptr, text->u.str_val.len);
+  if (extra) memcpy(copy + text->u.str_val.len, suffix, extra);
+  copy[text->u.str_val.len + extra] = 0;
+  *status = unrecorded_width || http_status == 501U ? FEMU_GRPC_UNIMPLEMENTED :
+            http_status == 400U ? FEMU_GRPC_INVALID_ARGUMENT :
+            http_status == 401U ? FEMU_GRPC_UNAUTHENTICATED :
+            http_status == 403U ? FEMU_GRPC_PERMISSION_DENIED :
+            http_status == 404U ? FEMU_GRPC_NOT_FOUND :
+            http_status == 429U ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INTERNAL;
+  *message = copy;
+  femu_grpc_producer_free(producer);
+  return;
+invalid:
+  *status = FEMU_GRPC_INVALID_ARGUMENT; *message = "Malformed ExecutePipelineRequest"; return;
+unsupported:
+  femu_grpc_producer_free(producer);
+  *status = FEMU_GRPC_UNIMPLEMENTED; *message = "Unsupported ExecutePipeline request"; return;
+oom:
+  femu_grpc_producer_free(producer);
+  *status = FEMU_GRPC_INTERNAL; *message = "Out of memory";
+}

@@ -25,6 +25,7 @@
 #include "femu_control_sessions.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
+#include "femu_stream_initial.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
@@ -290,6 +291,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
     }
   }
   h2_stream_release_resp_wire(srv, st);
+  femu_grpc_producer_free(st->response_producer);
   femu_services_listen_stream_destroy(st->listen_state);
   femu_services_write_stream_destroy(st->write_state);
   free(st->hdr_buf);
@@ -2168,6 +2170,17 @@ static bool encode_json_doc_to_pb(femu_arena_t *arena,
   return true;
 }
 
+/* The stream owns the frame on success. Stream cleanup returns its entire transport budget. */
+static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len, size_t capacity) {
+  if (capacity > 16U * 1024U * 1024U || !femu_stream_initial_fits(srv->inflight_h2_data_bytes, capacity, FEMU_SERVER_MAX_H2_DATA_BYTES))
+    return false;
+  st->resp_wire = frame;
+  st->resp_wire_len = len;
+  st->resp_wire_cap = st->accounted_resp_bytes = capacity;
+  srv->inflight_h2_data_bytes += capacity;
+  return true;
+}
+
 /* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
  * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
  * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
@@ -2186,6 +2199,23 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     st->resp_headers_sent = true;
   }
 
+  const size_t wbudget = 15U * 1024U * 1024U;
+  uint32_t producer_status = FEMU_GRPC_OK;
+  const char *producer_error = NULL;
+  if (st->response_producer != NULL && st->resp_wire == NULL &&
+      !femu_grpc_producer_done(st->response_producer)) {
+    if (!femu_h2_can_pull(st->peer_window, c->h2_peer_conn_window, c->wlen - c->wpos, wbudget)) return;
+    uint8_t *frame = NULL;
+    size_t len = 0U, capacity = 0U;
+    if (!femu_grpc_producer_next(st->response_producer, &frame, &len, &capacity)) {
+      producer_status = FEMU_GRPC_INTERNAL;
+      producer_error = "Out of memory";
+    } else if (!h2_stream_adopt_frame(srv, st, frame, len, capacity)) {
+      producer_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      producer_error = "HTTP/2 response buffer limit exceeded";
+    }
+    if (producer_error != NULL) free(frame);
+  }
   while (st->resp_wire_pos < st->resp_wire_len) {
     int64_t avail = c->h2_peer_conn_window < st->peer_window ? c->h2_peer_conn_window : st->peer_window;
     if (avail <= 0LL) {
@@ -2204,7 +2234,6 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
      * control frames & sibling stream headers/trailers); `conn_flush_writes` resumes once the
      * socket drains `c->wbuf`, keeping sibling multiplexed RPCs alive! */
     size_t wqueued = c->wlen - c->wpos;
-    size_t wbudget = 15U * 1024U * 1024U;
     if (wqueued + 9U >= wbudget) {
       uint32_t mask = c->peer_eof ? FEMU_EV_WRITE : (FEMU_EV_READ | FEMU_EV_WRITE);
       (void)femu_event_loop_mod(&srv->loop, c->fd, mask, c);
@@ -2249,16 +2278,21 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
    * `Listen`/`Write` streams retain zero response buffer capacity! */
   h2_stream_release_resp_wire(srv, st);
 
+  /* A socket drain or WINDOW_UPDATE resumes this stream after other ready streams can run. */
+  if (st->response_producer != NULL && producer_error == NULL &&
+      !femu_grpc_producer_done(st->response_producer)) return;
+
   if (st->is_bidi && !st->bidi_close_after_data) {
     st->resp_waiting_window = false;
     return;
   }
 
-  uint32_t t_status = st->is_bidi ? st->bidi_close_status : FEMU_GRPC_OK;
+  uint32_t t_status = st->is_bidi ? st->bidi_close_status : producer_status;
   femu_slice_t t_msg = (st->is_bidi && st->bidi_close_msg[0] != '\0')
                            ? femu_slice_from_cstr(st->bidi_close_msg)
                            : femu_slice_from_bytes(NULL, 0U);
   femu_arena_reset_state(&srv->scratch_arena);
+  if (producer_error != NULL) t_msg = femu_slice_from_cstr(producer_error);
   femu_slice_t tframe;
   if (!femu_grpc_encode_response_trailers(&srv->scratch_arena, st->sid, t_status, t_msg, &tframe) ||
       !conn_queue_write(srv, c, tframe.ptr, tframe.len)) {
@@ -2333,21 +2367,13 @@ static void queue_framed_grpc_or_wait_window(femu_server_t *srv,
                                              size_t framed_len) {
   const size_t kMaxStreamRespBytes = 16U * 1024U * 1024U;
   if (st->resp_wire == NULL) {
-    if (framed_len > kMaxStreamRespBytes ||
-        framed_len > FEMU_SERVER_MAX_H2_DATA_BYTES - srv->inflight_h2_data_bytes) {
+    if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len)) {
       free(framed_heap);
       uint32_t sid = st->sid;
       h2_stream_free(srv, st);
       send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
       return;
     }
-    st->resp_wire = framed_heap;
-    st->resp_wire_len = framed_len;
-    st->resp_wire_cap = framed_len;
-    st->resp_wire_pos = 0U;
-    st->resp_frame_rem = 0U;
-    st->accounted_resp_bytes = framed_len;
-    srv->inflight_h2_data_bytes += framed_len;
   } else {
     if (st->resp_wire_pos > 0U) {
       size_t rem = st->resp_wire_len - st->resp_wire_pos;
@@ -2805,7 +2831,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
-  bool handled = femu_services_dispatch_grpc_framed(&srv->services,
+  bool handled = femu_services_dispatch_grpc_streaming(&srv->services,
                                                     path,
                                                     auth_hdr,
                                                     pb_msg,
@@ -2815,7 +2841,8 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
                                                     &gmsg,
                                                     &framed,
                                                     &framed_len,
-                                                    &mutated);
+                                                    &mutated,
+                                                    &st->response_producer);
   if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
     /* Held: the stream keeps its request and is dispatched again (`retry_tx_lock_waiters`). */
     free(framed);

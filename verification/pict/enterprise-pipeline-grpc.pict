@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+Collection: Empty, One, Many
+Stage: Collection, Select, LimitZero, LimitOne, LimitHuge, LimitMax, LimitNegative, LimitMin
+Caller: Owner, Anonymous

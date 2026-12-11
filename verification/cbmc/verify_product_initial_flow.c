@@ -5,6 +5,7 @@
 
 size_t nondet_size_t(void);
 bool nondet_bool(void);
+int64_t nondet_i64(void);
 
 void proof_product_initial_flow(void) {
   size_t offset = nondet_size_t(), len = nondet_size_t(), bound = nondet_size_t();
@@ -25,6 +26,13 @@ void proof_product_initial_flow(void) {
   } else if (used <= budget) {
     assert(capacity > budget - used);
   }
+  int64_t stream = nondet_i64(), connection = nondet_i64();
+  bool pull = femu_h2_can_pull(stream, connection, used, budget);
+  bool ten_bytes_fit = budget >= 10U && used <= budget - 10U;
+  assert(pull == (ten_bytes_fit && stream >= 1 && connection >= 1));
+#ifdef FEMU_H2_PULL_CBMC_REACH
+  if (pull && budget - used == 10U && stream == 1 && connection == 1) assert(false);
+#endif
 #ifdef FEMU_SSE_FLOW_CBMC_REACH
   if (len > offset && len - offset == bound && chunked && capacity == budget && used == 0U) {
     assert(false);

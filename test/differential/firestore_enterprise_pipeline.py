@@ -1,4 +1,4 @@
-import argparse, json, pathlib, subprocess, tempfile, time, urllib.request, urllib.error
+import argparse, csv, json, pathlib, subprocess, tempfile, time, urllib.request, urllib.error
 
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
@@ -38,7 +38,41 @@ def case(binary, profile):
             select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
             overlap={'name':'select','args':[{'mapValue':{'fields':{'m':{'fieldReferenceValue':'v'},'m.r':{'fieldReferenceValue':'v'}}}}]}
+            status, _ = request(host, 'PATCH', path + '/solo/a', {'fields': {'v': {'integerValue': '1'}}})
+            assert status == 200
             result={}
+            options_table = pathlib.Path(__file__).resolve().parents[2] / 'verification/pict/enterprise-pipeline-options.tsv'
+            with options_table.open(newline='') as handle:
+                options_rows = list(csv.DictReader(handle, delimiter='\t'))
+            for row in options_rows:
+                if row['Profile'].lower() != profile: continue
+                ref = '/solo' if row['Collection'] == 'One' else '/empty'
+                source = {'name': 'collection', 'args': [{'referenceValue': ref}]}
+                steps = [source]
+                if row['Location'] == 'SelectStage':
+                    steps.append({'name': 'select', 'args': [{'mapValue': {'fields': {'out': {'fieldReferenceValue': 'v'}}}}], 'options': {}})
+                if row['Location'] == 'SourceStage': source['options'] = {}
+                structured = {'pipeline': {'stages': steps}}
+                if row['Location'] == 'Structured': structured['options'] = {}
+                status, body = request(host, 'POST', path + ':executePipeline', {'structuredPipeline': structured})
+                if isinstance(body, list):
+                    for item in body:
+                        item.pop('executionTime', None)
+                        for doc in item.get('results', []): doc.pop('createTime', None); doc.pop('updateTime', None)
+                result['options_' + row['Location'] + '_' + row['Collection']] = [status, body]
+            for where in ('structured', 'stage'):
+                source = {'name': 'collection', 'args': [{'referenceValue': '/items'}]}
+                structured_options = {'pipeline': {'stages': [source]}}
+                if where == 'structured': structured_options['options'] = {}
+                else: source['options'] = {}
+                status, body = request(host, 'POST', path + ':executePipeline', {'structuredPipeline': structured_options})
+                if isinstance(body, list):
+                    for item in body:
+                        item.pop('executionTime', None)
+                        for doc in item.get('results', []): doc.pop('createTime', None); doc.pop('updateTime', None)
+                result['empty_options_' + where] = [status, body]
+            status, body = run([empty, limit])
+            result['empty_then_limit'] = [status, body]
             limit_invalid = {'name': 'limit', 'args': [{'stringValue': 'x'}]}
             status, body = run([badsort, limit_invalid])
             result['old_sort_then_bad_limit'] = [status, body]
