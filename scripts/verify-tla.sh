@@ -189,6 +189,9 @@ schedule_tlc_violation TenantLifecycle reuse NoStaleAcceptance
 schedule_tlc StorageUploadBinding "$TLC_WORKERS_HEAVY"
 
 # Registration IDs are shared across apps and are not rewound by restoring a snapshot.
+schedule_tlc CbmcCacheSeed "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CbmcCacheSeed overwrite KeepsExisting
+schedule_tlc_violation CbmcCacheSeed ignore_validation ChecksProvenance
 schedule_tlc AppCheckDebugManagement "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckDebugManagement per_app NeverReuse
 schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
