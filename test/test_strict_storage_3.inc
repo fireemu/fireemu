@@ -20,6 +20,7 @@
   X(test_storage_gcs_versioned_paging)          \
   X(test_storage_gcs_version_toggle)             \
   X(test_storage_gcs_version_read_delete)        \
+  X(test_storage_gcs_numbered_delete)            \
   X(test_strict_storage3_versions_listing)      \
   X(test_strict_storage3_versions_filters)      \
   X(test_strict_storage3_list_filters)          \
@@ -1156,6 +1157,65 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_version_read_delete(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 5U);
+  CHECK(fclose(table) == 0);
+}
+
+static void s3_numbered_delete_row(bool strict, bool enabled, const char *target) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  s3_set_versioning(&s, true);
+  uint64_t oldest = s3_upload(&s, "history.txt", "oldest");
+  uint64_t middle = s3_upload(&s, "history.txt", "middle");
+  uint64_t live = s3_upload(&s, "history.txt", "live");
+  if (!enabled) s3_set_versioning(&s, false);
+  bool delete_archive = strcmp(target, "Archived") == 0;
+  bool delete_live = strcmp(target, "Live") == 0;
+  char query[64];
+  if (strcmp(target, "Invalid") == 0) {
+    static const char *const k_invalid[] = {"generation=", "generation=invalid", "generation=-1",
+                                           "generation=18446744073709551616"};
+    for (size_t i = 0U; i < sizeof(k_invalid) / sizeof(k_invalid[0]); i++) {
+      CHECK(s3_object(&s, "DELETE", "history.txt", k_invalid[i], "") == 400U);
+      CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
+    }
+  } else if (strcmp(target, "Missing") == 0) {
+    s3_gq(query, sizeof(query), UINT64_MAX);
+    CHECK(s3_object(&s, "DELETE", "history.txt", query, "") == 404U);
+  } else {
+    uint64_t selected = delete_archive ? middle : live;
+    s3_gq(query, sizeof(query), selected);
+    CHECK(s3_object(&s, "DELETE", "history.txt", query, "") == 204U && g_s2.body.len == 0U);
+    CHECK(s3_object(&s, "GET", "history.txt", query, "") == 404U);
+    CHECK(s3_object(&s, "DELETE", "history.txt", query, "") == 404U);
+  }
+
+  char want[172];
+  size_t at = (size_t)snprintf(want, sizeof(want), "history.txt@%" PRIu64, oldest);
+  if (!delete_archive) at += (size_t)snprintf(want + at, sizeof(want) - at, ",history.txt@%" PRIu64, middle);
+  if (!delete_live) snprintf(want + at, sizeof(want) - at, ",history.txt@%" PRIu64, live);
+  CHECK(s3_walk_is(&s, "prefix=history&versions=true", want));
+  CHECK(s3_media_is(&s, "history.txt", s3_gq(query, sizeof(query), oldest), "oldest"));
+  if (delete_live) {
+    CHECK(s3_object(&s, "GET", "history.txt", "", "") == 404U);
+  } else {
+    CHECK(s3_media_is(&s, "history.txt", "", "live"));
+  }
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_numbered_delete(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-version-delete.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tFlag\tTarget\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], flag[16], target[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, flag, target) == 3);
+    s3_numbered_delete_row(strcmp(profile, "Strict") == 0, strcmp(flag, "Enabled") == 0, target);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 8U);
   CHECK(fclose(table) == 0);
 }
 

@@ -1,7 +1,7 @@
 ---------------------------- MODULE StorageVersioning ----------------------------
 (* Object versioning of one bucket, as native/services/femu_storage.c implements it. Both profiles use the
-   configuration flag, overwrite and plain GCS delete transitions, and generation GET. The full numbered
-   delete transition and public bit describe the strict profile:
+   configuration flag, overwrite, GCS delete transitions and generation GET. The public bit describes
+   the strict profile:
    - a write makes a new live generation; over a live one in a versioned bucket the old one becomes noncurrent
      (events: finalized(new), then archived(old)); in an unversioned bucket the old one is gone;
    - a plain delete archives the live generation in a versioned bucket (event archived) and removes it otherwise
@@ -139,6 +139,13 @@ PlainDeleteFollowsVersioning ==
          /\ IF versioned
               THEN \E n \in Names : live[n] = g /\ old' = old \cup {<<n, g>>}
               ELSE old' = old]_vars
+
+\* A numbered delete removes precisely the selected generation and keeps every other generation.
+NumberedDeletePreservesOtherGenerations ==
+  [][lastStep'[1] = "deleteGen" =>
+       LET g == lastStep'[2] IN
+         /\ old' = {p \in old : p[2] # g}
+         /\ \A n \in Names : live'[n] = IF live[n] = g THEN None ELSE live[n]]_vars
 
 \* A generation is deleted at most once and never archived after its deletion.
 DeletedOnce == [][/\ \A g \in deleted' \ deleted : g \notin deleted
