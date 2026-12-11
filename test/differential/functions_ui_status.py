@@ -130,8 +130,6 @@ def main():
             for phase, expected, actual in zip(PHASES, rust, c):
                 expected = {**expected, "causality": normalize_causality(expected["causality"], rust_ids)}
                 actual = {**actual, "causality": normalize_causality(actual["causality"], native_ids)}
-                if "authEventsPending" not in actual:
-                    expected.pop("authEventsPending")
                 differences = response_differences(expected, actual)
                 print(json.dumps({"profile": profile, "phase": phase, "rust": expected, "c": actual,
                                   "differences": differences}), flush=True)

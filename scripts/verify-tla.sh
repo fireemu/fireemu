@@ -175,6 +175,8 @@ schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsUiStatus count-task TaskIsNotPendingEvent
 schedule_tlc FunctionsUiCausality "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsUiCausality preserve-stale SameEpoch
+schedule_tlc FunctionsAuthPending "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsAuthPending publish-aborted OnlyCommitted
 schedule_tlc_violation FunctionsConfiguredManifest unchecked PublishOnlyOnMatch
 schedule_tlc_violation FunctionsTasksPort direct AuthorizedDelivery
 schedule_tlc_violation FunctionsTasksPort schedule NotEarly

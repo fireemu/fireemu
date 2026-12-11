@@ -149,6 +149,15 @@ typedef struct {
   rt_causal_phase_t phases[RT_CAUSAL_PHASE_LIMIT];
 } rt_causal_entry_t;
 
+typedef struct rt_auth_pending {
+  struct rt_auth_pending *next;
+  femu_i128_t at;
+  femu_fn_auth_event_t kind;
+  uint32_t count;
+  size_t user_len;
+  char targets[][FEMU_FN_REC_NAME_CAP];
+} rt_auth_pending_t;
+
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
@@ -242,6 +251,10 @@ struct femu_fn_runtime {
   uint64_t staged_fs_seq;
   uint64_t staged_st_seq;
   uint64_t staged_auth_seq;
+  rt_auth_pending_t *auth_pending_staged;
+  rt_auth_pending_t *auth_pending_head;
+  rt_auth_pending_t *auth_pending_tail;
+  uint32_t auth_pending_count;
 
   /* Non-blocking upstream HTTP/Callable proxy slots & active Blocking Auth depth */
   uint32_t active_http_count;
@@ -1222,6 +1235,8 @@ static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *
   for (uint32_t i = first; i < rt->outbox.active_count; i++) rt_causal_register(rt, &rt->outbox.active[i]);
 }
 
+static void rt_auth_admit_pending(femu_fn_runtime_t *rt);
+
 static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response) {
   char completing[FEMU_FN_REC_NAME_CAP] = "";
@@ -1254,6 +1269,7 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
     femu_i128_t offset = femu_i128_from_sec_nanos((int64_t)(delay / 1000U), (uint32_t)(delay % 1000U) * 1000000U);
     rec->task_has_retry_schedule = femu_i128_checked_add(epoch_now, offset, &rec->task_retry_schedule);
   }
+  if (settled && rt->outbox.active_count < previous_count) rt_auth_admit_pending(rt);
   if (settled && rt->catch_up_backlog_pending && completing[0] != '\0') {
     int64_t instant = rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
     rt_advance_due_schedules(rt, instant, now_ms, true, completing);
@@ -3294,9 +3310,30 @@ static void rt_ensure_staged_tx(femu_fn_runtime_t *rt) {
   }
 }
 
+static void rt_auth_pending_clear(femu_fn_runtime_t *rt) {
+  free(rt->auth_pending_staged);
+  rt->auth_pending_staged = NULL;
+  while (rt->auth_pending_head != NULL) {
+    rt_auth_pending_t *head = rt->auth_pending_head;
+    rt->auth_pending_head = head->next;
+    free(head);
+  }
+  rt->auth_pending_tail = NULL;
+  rt->auth_pending_count = 0U;
+}
+
 static void rt_cb_trigger_batch_commit(void *ctx) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
-  if (!rt || !rt->has_staged_tx) return;
+  if (!rt) return;
+  if (rt->auth_pending_staged != NULL) {
+    rt_auth_pending_t *held = rt->auth_pending_staged;
+    if (rt->auth_pending_tail == NULL) rt->auth_pending_head = held;
+    else rt->auth_pending_tail->next = held;
+    rt->auth_pending_tail = held;
+    rt->auth_pending_staged = NULL;
+    rt->auth_pending_count++;
+  }
+  if (!rt->has_staged_tx) return;
   rt_commit_trigger_batch(rt, &rt->staged_tx);
   rt->next_fs_event_seq = rt->staged_fs_seq;
   rt->next_st_event_seq = rt->staged_st_seq;
@@ -3306,7 +3343,10 @@ static void rt_cb_trigger_batch_commit(void *ctx) {
 
 static void rt_cb_trigger_batch_abort(void *ctx) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
-  if (!rt || !rt->has_staged_tx) return;
+  if (!rt) return;
+  free(rt->auth_pending_staged);
+  rt->auth_pending_staged = NULL;
+  if (!rt->has_staged_tx) return;
   femu_fn_outbox_stage_abort(&rt->staged_tx);
   rt->has_staged_tx = false;
 }
@@ -3637,52 +3677,122 @@ static bool rt_cb_st_stage_event(void *ctx,
   return true;
 }
 
-static bool rt_cb_auth_stage_event(void *ctx,
-                                   uint8_t auth_event_kind,
-                                   femu_slice_t user_record_json,
-                                   femu_i128_t now_ns) {
+static const char kAuthEventEnvelope[] =
+    "{\"specversion\":\"1.0\",\"id\":\"%s\",\"source\":\"//firebaseauth.googleapis.com/projects/%s\","
+    "\"type\":\"%s\",\"time\":\"%s\",\"datacontenttype\":\"application/json\",\"data\":";
+
+static const char *rt_auth_event_type(femu_fn_auth_event_t kind) {
+  return kind == FEMU_FN_AUTH_DELETE ? "google.firebase.auth.user.v1.deleted"
+                                    : "google.firebase.auth.user.v1.created";
+}
+
+static uint64_t rt_auth_delivery_bytes(const femu_fn_runtime_t *rt, femu_slice_t user,
+                                       const char *type, const char *time) {
+  const char uuid_shape[] = "00000000-0000-0000-0000-000000000000";
+  return (uint64_t)snprintf(NULL, 0, kAuthEventEnvelope, uuid_shape, rt->srv->project_id, type, time) + user.len + 1U;
+}
+
+static bool rt_auth_stage_delivery(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx,
+                                   const femu_fn_def_t *def, femu_slice_t user, femu_i128_t at,
+                                   const char *type, const char *time, uint64_t seq, uint64_t now_ms) {
+  char seed[64], uuid[37];
+  snprintf(seed, sizeof(seed), "default-auth-%" PRIu64, seq);
+  femu_fn_event_id_uuid(seed, uuid);
+  fn_dynbuf_t event;
+  fn_db_init(&event, user.len + 256U);
+  fn_db_printf(&event, kAuthEventEnvelope, uuid, rt->srv->project_id, type, time);
+  fn_db_append(&event, (const char *)user.ptr, user.len);
+  fn_db_puts(&event, "}");
+  bool ok = !event.oom && femu_fn_outbox_stage_add(&rt->outbox, tx, def, "auth", uuid,
+                                                  event.buf, event.len, NULL, 0U, now_ms);
+  fn_db_free(&event);
+  if (ok) rt_causal_mark_staged(tx, type, at);
+  return ok;
+}
+
+static bool rt_auth_stage_deliveries(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx,
+                                    const femu_fn_def_t *const *targets, uint32_t count,
+                                    femu_slice_t user, femu_fn_auth_event_t kind, femu_i128_t at,
+                                    uint64_t *seq) {
+  char time[40];
+  rt_format_rfc3339_ms_cut(at, time);
+  const char *type = rt_auth_event_type(kind);
+  uint64_t bytes = rt_auth_delivery_bytes(rt, user, type, time);
+  if (count == 0U || bytes > FEMU_FN_MAX_ACTIVE_BYTES / count ||
+      !femu_fn_outbox_can_enqueue(&rt->outbox, count, bytes * count)) return false;
+  uint64_t now_ms = rt_now_virtual_ms(rt);
+  for (uint32_t i = 0U; i < count; i++) {
+    if (!rt_auth_stage_delivery(rt, tx, targets[i], user, at, type, time, ++*seq, now_ms)) return false;
+  }
+  return true;
+}
+
+static void rt_auth_admit_pending(femu_fn_runtime_t *rt) {
+  while (rt->auth_pending_head != NULL && rt->outbox.background_triggers_enabled) {
+    rt_auth_pending_t *head = rt->auth_pending_head;
+    const femu_fn_def_t *targets[FEMU_FN_MAX_FUNCTIONS];
+    uint32_t count = 0U;
+    for (uint32_t i = 0U; i < head->count; i++) {
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, head->targets[i]);
+      if (def != NULL) targets[count++] = def;
+    }
+    if (count != 0U) {
+      femu_fn_outbox_tx_t tx;
+      femu_fn_outbox_stage_begin(&tx);
+      uint64_t seq = rt->next_auth_event_seq;
+      femu_slice_t user = femu_slice_from_bytes((const uint8_t *)&head->targets[head->count], head->user_len);
+      if (!rt_auth_stage_deliveries(rt, &tx, targets, count, user, head->kind, head->at, &seq)) {
+        femu_fn_outbox_stage_abort(&tx);
+        return;
+      }
+      rt_commit_trigger_batch(rt, &tx);
+      rt->next_auth_event_seq = seq;
+    }
+    rt->auth_pending_head = head->next;
+    if (rt->auth_pending_head == NULL) rt->auth_pending_tail = NULL;
+    rt->auth_pending_count--;
+    free(head);
+  }
+}
+
+static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
+                                   femu_slice_t user, femu_i128_t at) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
-  if (!rt || !rt->outbox.background_triggers_enabled || user_record_json.len == 0U) return true;
+  if (!rt || !rt->outbox.background_triggers_enabled || user.len == 0U) return true;
 
   femu_fn_auth_event_t kind = (femu_fn_auth_event_t)auth_event_kind;
-  const char *ev_type = (kind == FEMU_FN_AUTH_DELETE) ? "google.firebase.auth.user.v1.deleted"
-                                                      : "google.firebase.auth.user.v1.created";
-  char time_str[40];
-  rt_format_rfc3339_ms_cut(now_ns, time_str);
-  uint64_t now_ms = rt_now_virtual_ms(rt);
-  rt_ensure_staged_tx(rt);
-
+  const femu_fn_def_t *targets[FEMU_FN_MAX_FUNCTIONS];
+  uint32_t count = 0U;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
-    if (def->kind != FEMU_FN_TRIG_AUTH || def->auth_event != kind) continue;
-
-    char seed[64];
-    snprintf(seed, sizeof(seed), "default-auth-%" PRIu64, ++rt->staged_auth_seq);
-    char ev_uuid[37];
-    femu_fn_event_id_uuid(seed, ev_uuid);
-
-    fn_dynbuf_t ce;
-    fn_db_init(&ce, user_record_json.len + 256U);
-    fn_db_printf(&ce,
-                 "{\"specversion\":\"1.0\",\"id\":\"%s\",\"source\":\"//firebaseauth.googleapis.com/projects/%s\","
-                 "\"type\":\"%s\",\"time\":\"%s\",\"datacontenttype\":\"application/json\",\"data\":",
-                 ev_uuid,
-                 rt->srv->project_id,
-                 ev_type,
-                 time_str);
-    fn_db_append(&ce, (const char *)user_record_json.ptr, user_record_json.len);
-    fn_db_puts(&ce, "}");
-
-    bool ok = !ce.oom &&
-              femu_fn_outbox_stage_add(
-                  &rt->outbox, &rt->staged_tx, def, "auth", ev_uuid, ce.buf, ce.len, NULL, 0U, now_ms);
-    fn_db_free(&ce);
-    if (ok) rt_causal_mark_staged(&rt->staged_tx, ev_type, now_ns);
-    if (!ok) {
-      rt_cb_trigger_batch_abort(rt);
-      return false;
-    }
+    if (def->kind == FEMU_FN_TRIG_AUTH && def->auth_event == kind) targets[count++] = def;
   }
+  if (count == 0U) return true;
+
+  if (rt->auth_pending_head == NULL) {
+    rt_ensure_staged_tx(rt);
+    if (rt_auth_stage_deliveries(rt, &rt->staged_tx, targets, count, user, kind, at, &rt->staged_auth_seq)) return true;
+    rt_cb_trigger_batch_abort(rt);
+  }
+  char time[40];
+  rt_format_rfc3339_ms_cut(at, time);
+  if (rt->auth_pending_count == FEMU_FN_MAX_ACTIVE_RECORDS ||
+      rt_auth_delivery_bytes(rt, user, rt_auth_event_type(kind), time) > FEMU_FN_MAX_ACTIVE_BYTES / count) {
+    return true; /* The user change is independent of an exhausted notification backlog. */
+  }
+
+  size_t target_bytes = (size_t)count * FEMU_FN_REC_NAME_CAP;
+  if (user.len > SIZE_MAX - sizeof(rt_auth_pending_t) - target_bytes) return true;
+  rt_auth_pending_t *held = malloc(sizeof(*held) + target_bytes + user.len);
+  if (held == NULL) return true;
+  held->next = NULL;
+  held->at = at;
+  held->kind = kind;
+  held->count = count;
+  held->user_len = user.len;
+  for (uint32_t i = 0U; i < count; i++) memcpy(held->targets[i], targets[i]->name, sizeof(held->targets[i]));
+  memcpy(&held->targets[count], user.ptr, user.len);
+  rt->auth_pending_staged = held;
   return true;
 }
 
@@ -3893,7 +4003,7 @@ static bool rt_has_due_unscheduled_runs(const femu_fn_runtime_t *rt) {
 
 bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all) {
   if (!rt) return true;
-  if (rt->late_event_count != 0U) return false;
+  if (rt->late_event_count != 0U || rt->auth_pending_count != 0U) return false;
   femu_fn_outbox_t ready = {.pending_count = rt->outbox.pending_count, .leased_count = rt->outbox.leased_count,
                             .running_count = rt->outbox.running_count, .retry_waiting_count = rt->outbox.retry_waiting_count};
   femu_i128_t instant = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
@@ -4087,12 +4197,15 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   uint64_t now_v_ms = now_ms_i64 >= 0 ? (uint64_t)now_ms_i64 : 0ULL;
   uint64_t now_m_ms = rt_mono_ms();
 
+  rt_auth_admit_pending(rt);
+
   /* 1. Fire due Cron/Groc schedules when following real time & promote due retries */
   rt_advance_due_schedules(rt, now_ms_i64, now_v_ms, true, NULL);
   (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_v_ms, rt_task_now_ms(rt));
 
   /* 2. Settle expired attempts without restarting the worker. */
   rt_expire_attempts(rt, now_m_ms, now_v_ms);
+  rt_auth_admit_pending(rt);
 
   /* 3. Check active HTTP/Callable proxy deadlines */
   for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
@@ -4281,6 +4394,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
+  rt_auth_pending_clear(rt);
   rt->causal_head = 0U;
   rt->causal_count = 0U;
   rt->causal_reset_gaps += rt->causal_reset_gaps != UINT64_MAX;
@@ -4548,6 +4662,7 @@ static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) 
                pending, running, retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
                catch_up ? "true" : "false",
                tasks, box->failed_tasks_total, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
+  fn_db_printf(out, ",\"authEventsPending\":%u", rt->auth_pending_count);
   rt_ui_causality(rt, out);
   rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);
   fn_db_puts(out, ",\"functions\":");
@@ -5766,6 +5881,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_arena_destroy(&arena);
       if (rt) {
         rt->outbox.background_triggers_enabled = enable;
+        if (!enable) rt_auth_pending_clear(rt);
       }
       femu_server_send_conn_json(
           rt->srv,
@@ -6435,6 +6551,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   free(rt->task_statistics);
   free(rt->task_definitions);
   rt_task_tombstones_clear(rt);
+  rt_auth_pending_clear(rt);
   femu_fn_outbox_destroy(&rt->outbox);
   femu_fn_env_destroy(&rt->user_env);
 
