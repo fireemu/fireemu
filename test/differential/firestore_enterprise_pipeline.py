@@ -39,12 +39,19 @@ def case(binary, profile):
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
             overlap={'name':'select','args':[{'mapValue':{'fields':{'m':{'fieldReferenceValue':'v'},'m.r':{'fieldReferenceValue':'v'}}}}]}
             result={}
-            for n in (64, 65):
+            limit_invalid = {'name': 'limit', 'args': [{'stringValue': 'x'}]}
+            status, body = run([badsort, limit_invalid])
+            result['old_sort_then_bad_limit'] = [status, body]
+            for n in (64, 65, 66):
                 args = {'mapValue': {'fields': {'alias' + str(i): {'fieldReferenceValue': 'v'} for i in range(n)}}}
                 status, body = run([{'name': 'select', 'args': [args]}])
                 if isinstance(body, list):
                     for item in body: item.pop('executionTime', None)
                 result['select' + str(n)] = [status, body]
+                if n == 65:
+                    args['mapValue']['fields']['__x__'] = args['mapValue']['fields'].pop('alias0')
+                    status, body = run([{'name': 'select', 'args': [args]}])
+                    result['select65_reserved'] = [status, body]
             for label, stage in [('limit',limit),('sort',sort),('old-sort',badsort),('nested',select),('empty',empty),('overlap',overlap)]:
                 status, body = run([stage])
                 if isinstance(body,list):

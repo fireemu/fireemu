@@ -157,7 +157,7 @@ verify_kernel "femu_cel" "native/cel/femu_cel.c" \
   femu_cel_budget_charge femu_cel_i64_div_safe femu_cel_i64_neg_safe femu_cel_rules_limits_valid femu_cel_stack_can_push femu_cel_step_kleene_binop
 
 # Pipeline scan-order path suffix bounds.
-verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add
+verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name
 
 # 12. femu_tx_pal.h + femu_storage_pal.h + femu_services.c (12 kernels)
 verify_kernel "femu_services" "native/services/femu_services.c" \

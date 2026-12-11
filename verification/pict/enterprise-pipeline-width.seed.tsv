@@ -1,5 +1,8 @@
-Profile	Width	Collection
-Emulator	At	One
-Emulator	Above	One
-Strict	At	One
-Strict	Above	One
+Profile	Width	Alias	Collection
+Emulator	At	Ordinary	One
+Emulator	Above	Ordinary	One
+Strict	At	Ordinary	One
+Strict	Above	Ordinary	One
+Strict	Above	Reserved	One
+Strict	Beyond	Ordinary	One
+Emulator	Above	Reserved	One

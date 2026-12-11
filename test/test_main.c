@@ -19803,14 +19803,17 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_width(void) {
   char line[96]; CHECK(fgets(line, sizeof(line), matrix) != NULL);
   unsigned rows = 0U;
   while (fgets(line, sizeof(line), matrix) != NULL) {
-    char profile[16], width[16], collection[16];
-    CHECK(sscanf(line, "%15s %15s %15s", profile, width, collection) == 3);
-    size_t n = strcmp(width, "Below") == 0 ? 1U : strcmp(width, "At") == 0 ? 64U : 65U;
+    char profile[16], width[16], alias[16], collection[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, width, alias, collection) == 4);
+    size_t n = strcmp(width, "Below") == 0 ? 1U : strcmp(width, "At") == 0 ? 64U : strcmp(width, "Above") == 0 ? 65U : 66U;
     char request[8192];
     int written = snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{");
     CHECK(written > 0); size_t used = (size_t)written;
     for (size_t i = 0U; i < n; i++) {
-      written = snprintf(request + used, sizeof(request) - used, "%s\"alias%zu\":{\"fieldReferenceValue\":\"v\"}", i ? "," : "", i);
+      if (i == 0U && strcmp(alias, "Reserved") == 0)
+        written = snprintf(request + used, sizeof(request) - used, "\"__x__\":{\"fieldReferenceValue\":\"v\"}");
+      else
+        written = snprintf(request + used, sizeof(request) - used, "%s\"alias%zu\":{\"fieldReferenceValue\":\"v\"}", i ? "," : "", i);
       CHECK(written > 0 && (size_t)written < sizeof(request) - used); used += (size_t)written;
     }
     written = snprintf(request + used, sizeof(request) - used, "}}}]}]}}}");
@@ -19825,12 +19828,13 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_width(void) {
     if (strcmp(collection, "One") == 0)
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
     uint16_t status = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
-    CHECK(status == (n > 64U ? 400U : 200U));
-    if (n > 64U) CHECK(fsc_has(body, "The 'select(...)' stage is limited to 64 fields but this stage has 65."));
+    bool unknown = n > 64U && strcmp(profile, "Strict") == 0 && (n != 65U || strcmp(alias, "Reserved") == 0);
+    CHECK(status == (unknown ? 501U : n > 64U ? 400U : 200U));
+    if (n > 64U) CHECK(fsc_has(body, n == 65U ? "limited to 64 fields but this stage has 65." : "limited to 64 fields but this stage has 66."));
     else if (strcmp(collection, "One") == 0) CHECK(fsc_has(body, "\"alias0\""));
     femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
   }
-  CHECK(fclose(matrix) == 0 && rows == 8U);
+  CHECK(fclose(matrix) == 0 && rows == 12U);
 }
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
