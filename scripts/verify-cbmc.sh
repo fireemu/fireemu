@@ -309,6 +309,10 @@ harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomi
 harness verification/cbmc/verify_auth_batchget_empty.c proof_auth_batchget_empty_number 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --unwind 2"
 
+# Imported phone factor ID equality for every count through five.
+harness verification/cbmc/verify_auth_import_factor_ids.c proof_auth_import_factor_ids 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --object-bits 12 --unwind 7"
+
 # MFA display ordering over five factors with bounded symbolic timestamps and kinds.
 harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order 0 "-Inative/rtdb -Inative/pubsub" \
   "--slice-formula --object-bits 12 --unwind 7"

@@ -291,3 +291,5 @@ The bounded MFA display-order CBMC harness calls the production sort for zero th
 The `MfaImportLimit` TLA+ model checks a staged three-row batch, atomic refusal of a replacement, continuation after a rejected row, publication after all rows, and rollback on an abstract allocation-failure stop. The partial-publication variant violates the replacement invariant. The model abstracts row parsing, the concrete tree, and allocator behavior.
 
 The `proof_auth_batchget_empty_number` CBMC harness calls the production page-size parser with an empty slice and verifies rejection and preservation of the output value. It does not model query decoding or the surrounding HTTP handler.
+
+The `proof_auth_import_factor_ids` CBMC harness calls the production duplicate-ID comparison with zero through five one-byte symbolic IDs, covering every equality pattern. JSON parsing, ID generation, row validation and allocation are outside this bounded harness.
