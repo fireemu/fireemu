@@ -1873,7 +1873,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_records_and_paging(void) {
   CHECK(mst_read(&w, "resource.generation < 0", "/v0/b/b1/o/legacy", anon) == 403U);
   CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
 
-  /* JSON API paging: the token names the first entry of the next page, which that page then starts at. */
+  /* JSON API paging: a current token names the first entry of the next page. An unknown token restarts. */
   static const char *const k_names[] = {"p%2Fa", "p%2Fb", "p%2Fc"};
   for (size_t i = 0U; i < 3U; i++) {
     CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", mf_fmt("uploadType=media&name=%s", k_names[i]), NULL,
@@ -1890,7 +1890,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_records_and_paging(void) {
       {"prefix=p%2F&maxResults=3", "p/a,p/b,p/c", NULL},
       {"prefix=p%2F&pageToken=p%2Fb", "p/b,p/c", NULL},
       {"prefix=p%2F&pageToken=p%2Fb&maxResults=1", "p/b", "p/c"},
-      {"prefix=p%2F&pageToken=p%2Fbb", "p/c", NULL},
+      {"prefix=p%2F&pageToken=p%2Fbb", "p/a,p/b,p/c", NULL},
   };
   for (size_t i = 0U; i < sizeof(k_pages) / sizeof(k_pages[0]); i++) {
     CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o", k_pages[i].query, NULL, NULL, NULL) == 200U);
@@ -2475,7 +2475,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(sp_body_has(&w, "\"reason\": \"invalid\"\n      }\n    ]\n  }\n}\n"));
   CHECK(!sp_body_has(&w, "location"));
 
-  /* JSON API page tokens of one byte, and one past every entry. */
+  /* A one-byte token naming an entry resumes there. A token past every entry restarts. */
   static const char *const k_short[] = {"a", "b", "c"};
   for (size_t i = 0U; i < 3U; i++) {
     CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b2/o", mf_fmt("uploadType=media&name=%s", k_short[i]), NULL,
@@ -2484,7 +2484,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=b", NULL, NULL, NULL) == 200U);
   CHECK(!sp_body_has(&w, "\"name\":\"a\"") && sp_body_has(&w, "\"name\":\"b\"") && sp_body_has(&w, "\"name\":\"c\""));
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b2/o", "pageToken=z", NULL, NULL, NULL) == 200U);
-  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}")));
+  CHECK(sp_body_has(&w, "\"name\":\"a\"") && sp_body_has(&w, "\"name\":\"b\"") && sp_body_has(&w, "\"name\":\"c\""));
+  CHECK(!sp_body_has(&w, "\"nextPageToken\""));
 
   /* Removing a token from an object without any mints one; removing an absent one keeps a one-byte token. */
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b2/o", "uploadType=media&name=nt", NULL, "text/plain", "x") == 200U);
