@@ -402,6 +402,32 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
   return FEMU_CRYPTO_OK;
 }
 
+femu_crypto_err_t femu_base64_std_decode_task_body(femu_slice_t b64, femu_arena_t *arena, femu_slice_t *out_raw) {
+  if (arena == NULL || out_raw == NULL || (b64.len > 0U && b64.ptr == NULL)) {
+    return FEMU_CRYPTO_ERR_INVALID_INPUT;
+  }
+  size_t capacity = (b64.len / 4U) * 3U + ((b64.len % 4U) * 3U) / 4U;
+  uint8_t *dst = (uint8_t *)femu_arena_alloc_aligned(arena, capacity == 0U ? 1U : capacity, 1U);
+  if (dst == NULL) return FEMU_CRYPTO_ERR_OOM;
+  uint32_t acc = 0U;
+  unsigned bits = 0U;
+  size_t out = 0U;
+  for (size_t i = 0U; i < b64.len; i++) {
+    uint8_t byte = b64.ptr[i];
+    if (byte == '=' || byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == '\f') continue;
+    uint8_t digit = FemuCrypto_b64std_decode_byte(byte);
+    if (digit >= 64U) return FEMU_CRYPTO_ERR_INVALID_BASE64;
+    acc = (acc << 6U) | (uint32_t)digit;
+    bits += 6U;
+    if (bits >= 8U) {
+      bits -= 8U;
+      dst[out++] = (uint8_t)(acc >> bits);
+    }
+  }
+  *out_raw = femu_slice_from_bytes(dst, out);
+  return FEMU_CRYPTO_OK;
+}
+
 /* --- FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 --- */
 
 void femu_sha256_init(femu_sha256_ctx_t *ctx) {

@@ -12918,6 +12918,47 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
   CHECK(fclose(rows) == 0 && clock_rows >= 4U);
 
+  rows = fopen("verification/pict/functions-tasks-body.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned body_rows = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char encoding[20], payload[16], queue_kind[16];
+    CHECK(sscanf(task_row, "%19s %15s %15s", encoding, payload, queue_kind) == 3);
+    bool available = strcmp(queue_kind, "Task") == 0;
+    bool valid = strcmp(payload, "Valid") == 0;
+    bool relaxed = strcmp(encoding, "Relaxed") == 0;
+    bool invalid_alphabet = strcmp(encoding, "InvalidAlphabet") == 0;
+    bool empty = strcmp(encoding, "Empty") == 0;
+    const char *encoded = invalid_alphabet ? "e-==" : empty ? "=" : valid ?
+        (relaxed ? "e=yJkY\\tXRhIjp7IngiOjd9fQ" : "eyJkYXRhIjp7IngiOjd9fQ==") :
+        (relaxed ? "aG=VsbG8" : "aGVsbG8=");
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"task\":{\"httpRequest\":{\"body\":\"%s\",\"headers\":{\"x-extra\":\"relaxed-input\"}}}}", encoded);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/us-central1/queues/%s/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 available ? "taskDelivery" : "missing", size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U);
+    if (!available) {
+      CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+    } else if (valid) {
+      CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"body\":{\"data\":{\"x\":7}}") != NULL);
+    } else {
+      CHECK(strstr((const char *)resp, "400 Bad Request") != NULL);
+      const char *message = invalid_alphabet ? "the task's httpRequest body is not base64" :
+                            empty ? "EOF while parsing a value at line 1 column 0" : "expected value at line 1 column 1";
+      CHECK(strstr((const char *)resp, message) != NULL);
+    }
+    body_rows++;
+  }
+  CHECK(fclose(rows) == 0 && body_rows >= 6U);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"extra\":\"relaxed-input\"") != NULL);
+
   femu_server_destroy(&srv);
 
   /* Clean up temporary Functions fixture directory */

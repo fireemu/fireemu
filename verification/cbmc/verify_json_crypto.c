@@ -103,3 +103,39 @@ void proof_json_escape_bounds(void) {
     assert(cp == 0U && next_off == 0U);
   }
 }
+
+void proof_crypto_task_base64(void) {
+  uint32_t len = nondet_u32();
+  __CPROVER_assume(len <= 4U);
+  uint8_t encoded[] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  uint8_t digits[4] = {0};
+  size_t count = 0U;
+  bool valid = true;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t c = encoded[i];
+    switch (c) {
+      case '=': case ' ': case '\t': case '\n': case '\r': case '\f': continue;
+      case '+': digits[count++] = 62U; continue;
+      case '/': digits[count++] = 63U; continue;
+      default: break;
+    }
+    if (c >= 'A' && c <= 'Z') digits[count++] = (uint8_t)(c - 'A');
+    else if (c >= 'a' && c <= 'z') digits[count++] = (uint8_t)(c - 'a' + 26U);
+    else if (c >= '0' && c <= '9') digits[count++] = (uint8_t)(c - '0' + 52U);
+    else valid = false;
+  }
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 64U)) return;
+  femu_slice_t out;
+  femu_crypto_err_t result = femu_base64_std_decode_task_body(femu_slice_from_bytes(encoded, len), &arena, &out);
+  if (result != FEMU_CRYPTO_ERR_OOM) {
+    assert(result == (valid ? FEMU_CRYPTO_OK : FEMU_CRYPTO_ERR_INVALID_BASE64));
+    if (result == FEMU_CRYPTO_OK) {
+      assert(out.len == (count * 6U) / 8U);
+      if (out.len > 0U) assert(out.ptr[0] == (uint8_t)((digits[0] << 2U) | (digits[1] >> 4U)));
+      if (out.len > 1U) assert(out.ptr[1] == (uint8_t)((digits[1] << 4U) | (digits[2] >> 2U)));
+      if (out.len > 2U) assert(out.ptr[2] == (uint8_t)((digits[2] << 6U) | digits[3]));
+    }
+  }
+  femu_arena_destroy(&arena);
+}

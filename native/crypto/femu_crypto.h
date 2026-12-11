@@ -116,6 +116,8 @@ femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw,
 femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
                                          femu_arena_t *arena,
                                          femu_slice_t *out_raw);
+/* Emulator task dialect: the standard alphabet, with ASCII whitespace and '=' ignored. */
+femu_crypto_err_t femu_base64_std_decode_task_body(femu_slice_t b64, femu_arena_t *arena, femu_slice_t *out_raw);
 
 /* FIPS 180-4 SHA-256 (cumulative message length <= `FEMU_SHA256_MAX_INPUT_BYTES`, i.e., < 2^61 B)
  * & RFC 2104 HMAC-SHA256 (`key.len <= FEMU_SHA256_MAX_INPUT_BYTES` and `message.len <=

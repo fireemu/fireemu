@@ -1,0 +1,7 @@
+Encoding	Payload	Queue
+Canonical	Valid	Task
+Relaxed	Valid	Task
+Relaxed	Invalid	Task
+InvalidAlphabet	Invalid	Task
+Empty	Invalid	Task
+Relaxed	Invalid	Missing
