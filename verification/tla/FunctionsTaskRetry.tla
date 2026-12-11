@@ -1,7 +1,7 @@
 ----------------------- MODULE FunctionsTaskRetry -----------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS ForgetResponse, IgnoreWait, IgnoreBudget, MaxAttempts, Budget, MaxTime
+CONSTANTS ForgetResponse, IgnoreWait, IgnoreBudget, IgnoreLeaseBudget, MaxAttempts, Budget, MaxTime
 VARIABLES now, attempt, phase, due, attemptStart, previous, executions, outcomes
 vars == <<now, attempt, phase, due, attemptStart, previous, executions, outcomes>>
 
@@ -29,17 +29,23 @@ Fail(status) ==
   /\ outcomes' = Append(outcomes, status)
   /\ UNCHANGED <<now, attempt, attemptStart>>
 
-StartRetry ==
+PromoteRetry ==
   /\ phase = "waiting"
   /\ (IgnoreWait \/ now >= due)
   /\ (IgnoreBudget \/ attempt < MaxAttempts \/ now <= Budget)
+  /\ phase' = "pending"
+  /\ UNCHANGED <<now, attempt, due, attemptStart, previous, executions, outcomes>>
+
+LeaseRetry ==
+  /\ phase = "pending"
+  /\ (IgnoreLeaseBudget \/ IgnoreBudget \/ attempt < MaxAttempts \/ now <= Budget)
   /\ phase' = "running"
   /\ attempt' = attempt + 1
   /\ attemptStart' = now
   /\ UNCHANGED <<now, due, previous, executions, outcomes>>
 
 Expire ==
-  /\ phase = "waiting"
+  /\ phase \in {"pending", "waiting"}
   /\ attempt >= MaxAttempts
   /\ now > Budget
   /\ phase' = "done"
@@ -52,5 +58,5 @@ NoEarlyRetry == phase = "running" => attemptStart >= due
 WithinBudget == attempt > MaxAttempts => attemptStart <= Budget
 
 Idle == UNCHANGED vars
-Spec == Init /\ [][Tick \/ (\E code \in {0, 404, 503} : Fail(code)) \/ StartRetry \/ Expire \/ Idle]_vars
+Spec == Init /\ [][Tick \/ (\E code \in {0, 404, 503} : Fail(code)) \/ PromoteRetry \/ LeaseRetry \/ Expire \/ Idle]_vars
 ==========================================================================

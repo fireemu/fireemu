@@ -3492,17 +3492,24 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   if (rt->hello_received && !rt->has_inflight_bg && rt->outbox.pending_count > 0U) {
     const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next_at(&rt->outbox, now_v_ms, now_inst, rt_task_now_ms(rt));
     if (rec) {
+      char task_invocation_id[64];
+      bool task = rec->task_dispatch;
+      const char *invocation = rec->invocation_id;
+      if (task) {
+        (void)snprintf(task_invocation_id, sizeof(task_invocation_id), "task-%" PRIu64 "-%u",
+                       rec->seq_id, rec->attempt);
+        invocation = task_invocation_id;
+      }
       fn_dynbuf_t inv;
       fn_db_init(&inv, rec->event_json_len + rec->params_json_len + 256U);
       fn_db_puts(&inv, "{\"type\":\"invoke\",\"invocationId\":");
-      fn_db_put_json_str(&inv, rec->invocation_id, strlen(rec->invocation_id));
+      fn_db_put_json_str(&inv, invocation, strlen(invocation));
       fn_db_puts(&inv, ",\"function\":");
       fn_db_put_json_str(&inv, rec->function_name, strlen(rec->function_name));
       fn_db_puts(&inv, ",\"entryPoint\":");
       fn_db_put_json_str(&inv, rec->entry_point, strlen(rec->entry_point));
       fn_db_puts(&inv, ",\"trigger\":");
       fn_db_put_json_str(&inv, rec->trigger_type, strlen(rec->trigger_type));
-      bool task = rec->task_dispatch;
       fn_db_printf(&inv, ",\"attempt\":%u", rec->attempt);
       if (task) {
         fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\",\"taskExecutionCount\":%u",
@@ -3520,7 +3527,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       if (!inv.oom && rt_send_ipc_json(rt, inv.buf, inv.len)) {
         rt->has_inflight_bg = true;
         rt->inflight_bg_seq_id = rec->seq_id;
-        snprintf(rt->inflight_bg_inv_id, sizeof(rt->inflight_bg_inv_id), "%s", rec->invocation_id);
+        snprintf(rt->inflight_bg_inv_id, sizeof(rt->inflight_bg_inv_id), "%s", invocation);
         rt->inflight_bg_task = task;
         rt->inflight_bg_deadline_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
                                                : now_m_ms + (uint64_t)rec->timeout_ms;
