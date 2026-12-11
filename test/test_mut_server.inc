@@ -1504,12 +1504,33 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_app_check_refusal_names(void) 
 #undef MS_N54
 }
 
+/* The project extractor follows protobuf merge semantics for a singular scalar and a nested Document. */
+static void check_grpc_appcheck_resource(void) {
+  uint8_t message[256], nested[96];
+  size_t n = m5_pb_cstr(message, 1U, "projects/first");
+  n += m5_pb_cstr(message + n, 1U, "projects/second/databases/(default)");
+  CHECK(femu_slice_eq(femu_firestore_grpc_appcheck_project("GetDocument", femu_slice_from_bytes(message, n)),
+                      femu_slice_from_cstr("second")));
+  size_t inner = m5_pb_cstr(nested, 1U, "projects/first");
+  n = m5_pb_bytes(message, 1U, nested, inner);
+  n += m5_pb_bytes(message + n, 1U, nested, 0U);
+  CHECK(femu_slice_eq(femu_firestore_grpc_appcheck_project("UpdateDocument", femu_slice_from_bytes(message, n)),
+                      femu_slice_from_cstr("first")));
+  inner = m5_pb_cstr(nested, 1U, "projects/second");
+  n += m5_pb_bytes(message + n, 1U, nested, inner);
+  CHECK(femu_slice_eq(femu_firestore_grpc_appcheck_project("UpdateDocument", femu_slice_from_bytes(message, n)),
+                      femu_slice_from_cstr("second")));
+  n = m5_pb_cstr(message, 1U, "relative");
+  CHECK(femu_firestore_grpc_appcheck_project("GetDocument", femu_slice_from_bytes(message, n)).len == 0U);
+}
+
 /* --- `admit_grpc_appcheck`: repeated App Check metadata --- */
 
 /* Firestore gRPC under enforced App Check: one valid `x-firebase-appcheck` value is admitted, and the same valid value
  * sent two, four or five times is refused with PERMISSION_DENIED (more values than the gate keeps are still several),
  * as is the valid value after an invalid one. */
 static FEMU_TEST_NOINLINE void test_mut_server_grpc_appcheck_repeated(void) {
+  check_grpc_appcheck_resource();
   static const char kConfig[] =
       "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,"
       "\"apps\":[{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\",\"appId\":\"" AC_APP "\","

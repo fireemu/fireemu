@@ -317,6 +317,12 @@ The default reset stages all selected replacement epochs before any store or obs
 
 Firestore REST observations use the reference labels `get`, `create`, `patch`, `delete`, and `request` for HTTP verbs. The routed custom operation takes precedence. The PICT differential sends real requests in both profiles and both App Check modes and compares HTTP statuses and the full observation response, including the counters. CBMC checks the production classifier against its mapping for symbolic method bytes through length seven and verifies that nonempty symbolic custom slices are returned unchanged. The check abstracts dispatch, admission policy, and observation storage.
 
+### Firestore gRPC App Check observations
+
+Firestore data RPCs use their short method name and the project in the protobuf resource for App Check. Unary-input methods resolve the resource when the request arrives. Listen and Write bind their opening metadata to the project in their first valid database handshake. Stream continuations and transaction retries reuse the admission decision. The public differential compares observation records and counters for two projects under both enforcement modes, including empty streams, unregistered routes, and sibling services.
+
+The bounded `FirestoreGrpcAppCheck` model checks one observation per admission decision for a request with a nonempty project, and the observed operation and project. Its negative controls observe at headers, reuse the daemon project, and repeat admission on continuation. CBMC compares the project extractor with an independent segment specification for symbolic resource names up to 15 bytes, and compares routing for symbolic method suffixes up to seven bytes and all final separator bytes. The state model abstracts token classification, protobuf decoding, and HTTP/2 dispatch.
+
 ### Implicit App Check startup and key ownership
 
 The native CLI applies the effective profile and selected products before it advertises the App Check endpoints. The strict development profile can serve App Check implicitly when the configuration omits the block. A present block supplies its own activation settings. The guarded UI reports selected baselines, while admission on the native server's existing shared routes retains the configured protection even if a product is absent from `--only`. The native CLI and configuration parser select the strict development profile when the profile is omitted. Embedded initialization without a daemon configuration continues to select the emulator profile.
