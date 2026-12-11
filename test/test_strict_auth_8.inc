@@ -26,7 +26,8 @@
   X(test_strict_auth_8_answer_shape)              \
   X(test_strict_auth_8_create_auth_uri)           \
   X(test_strict_auth_8_sign_in_attributes)       \
-  X(test_strict_auth_8_continuation_generation)
+  X(test_strict_auth_8_continuation_generation)  \
+  X(test_strict_auth_8_prune_retired_pending)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -876,12 +877,15 @@ static void a8_begin_ordinary_continuation(sac_env_t *e, femu_slice_t project, a
                                     &e->arena, ctx, &message) == AUTH_OIDC_NOT_MINE);
 }
 
-static void a8_finish_ordinary_continuation(sac_env_t *e, const auth_oidc_request_t *ctx, bool current) {
+static femu_slice_t a8_finish_ordinary_continuation(sac_env_t *e, const auth_oidc_request_t *ctx, bool current) {
   femu_slice_t answer = femu_slice_from_cstr("{\"providerId\":\"oidc.example\",\"needConfirmation\":true}");
   CHECK(auth_oidc_continuation_finish(&e->svc, ctx, e->c.now, &e->arena, &answer) == current);
   femu_json_val_t parsed;
   CHECK(femu_json_parse(answer, &e->arena, &parsed) == FEMU_JSON_OK);
-  CHECK((femu_json_object_get(&parsed, femu_slice_from_cstr("pendingToken")) != NULL) == current);
+  const femu_json_val_t *token = femu_json_object_get(&parsed, femu_slice_from_cstr("pendingToken"));
+  CHECK((token != NULL) == current);
+  CHECK(token == NULL || token->kind == FEMU_JSON_STRING);
+  return token != NULL ? token->u.str_val : femu_slice_from_bytes(NULL, 0U);
 }
 
 static void a8_continuation_generation_row(bool named, const char *transition, bool same) {
@@ -946,6 +950,66 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_continuation_generation(void) 
     rows++;
   }
   CHECK(feof(table) && rows >= 9U);
+  CHECK(fclose(table) == 0);
+}
+
+static bool a8_cached_continuation(sac_env_t *e, const auth_oidc_request_t *ctx, femu_slice_t token) {
+  femu_slice_t request;
+  int64_t now = femu_services_i128_to_ts(e->c.now).seconds;
+  return femu_oidc_pending_get(e->svc.oidc_used, token, ctx->ns, ctx->authority, now, &request);
+}
+
+static void a8_prune_pending_row(const char *operation, bool same_issuer, bool present) {
+  a7_env_t a;
+  a7_open(&a, true, false, true);
+  sac_env_t *e = &a.x.e;
+  femu_slice_t named = femu_slice_from_cstr(A7_P), other = femu_slice_from_cstr(A7_Q);
+  femu_slice_t daemon = femu_slice_from_cstr("p1"), snap = femu_slice_from_cstr("pending-prune");
+  auth_oidc_request_t retired, retained, default_request, fresh;
+  a8_begin_ordinary_continuation(e, named, &retired);
+  femu_slice_t old_token = present ? a8_finish_ordinary_continuation(e, &retired, true) : femu_slice_from_bytes(NULL, 0U);
+  a8_begin_ordinary_continuation(e, other, &retained);
+  femu_slice_t other_token = a8_finish_ordinary_continuation(e, &retained, true);
+  a8_begin_ordinary_continuation(e, daemon, &default_request);
+  femu_slice_t daemon_token = a8_finish_ordinary_continuation(e, &default_request, true);
+  bool stay = strcmp(operation, "stay") == 0;
+  if (strcmp(operation, "reset") == 0) {
+    CHECK(femu_session_scope_reset(&e->svc, a.reg, named) == 200U);
+  } else if (strcmp(operation, "restore") == 0) {
+    CHECK(femu_session_scope_capture(&e->svc, a.reg, named, snap, "c", NULL, NULL) == 200U);
+    CHECK(femu_session_scope_restore(&e->svc, a.reg, named, snap, NULL) == 200U);
+  } else if (strcmp(operation, "remove") == 0) {
+    CHECK(femu_session_scope_remove(&e->svc, a.reg, named) == 200U);
+    if (same_issuer) a7_register(a.reg, A7_P, "recreated-key");
+  } else {
+    CHECK(stay);
+  }
+  a8_begin_ordinary_continuation(e, same_issuer ? named : daemon, &fresh);
+  femu_slice_t new_token = a8_finish_ordinary_continuation(e, &fresh, true);
+  CHECK(femu_oidc_pending_count(e->svc.oidc_used) == (present && stay ? 4U : 3U));
+  if (present) CHECK(a8_cached_continuation(e, &retired, old_token) == stay);
+  CHECK(a8_cached_continuation(e, &retained, other_token));
+  CHECK(a8_cached_continuation(e, &default_request, daemon_token));
+  CHECK(a8_cached_continuation(e, &fresh, new_token));
+  a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_8_prune_retired_pending(void) {
+  FILE *table = fopen("verification/pict/auth-oidc-pending-prune.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Transition\tIssuer\tRetiredPending\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char transition[24], issuer[24], pending[24];
+    CHECK(sscanf(line, "%23s %23s %23s", transition, issuer, pending) == 3);
+    bool same = strcmp(issuer, "affected") == 0, present = strcmp(pending, "present") == 0;
+    CHECK(same || strcmp(issuer, "unaffected") == 0);
+    CHECK(present || strcmp(pending, "absent") == 0);
+    a8_prune_pending_row(transition, same, present);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 4U);
   CHECK(fclose(table) == 0);
 }
 

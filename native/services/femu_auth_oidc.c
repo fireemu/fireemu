@@ -50,6 +50,8 @@ typedef struct {
 typedef struct {
   uint8_t ns[32];
   bool daemon;
+  uintptr_t registry_id;
+  uint64_t named_serial;
   uint8_t authority;
   char token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U];
   size_t token_len;
@@ -66,6 +68,7 @@ struct femu_oidc_used {
   oidc_pending_entry_t *pending;
   size_t pending_count;
   size_t pending_cap;
+  size_t pending_named_count;
   uint64_t last_ticket;
 };
 
@@ -150,6 +153,7 @@ static void oidc_pending_filter(femu_oidc_used_t *u, bool (*keep)(const oidc_pen
     if (keep(&u->pending[r], ctx)) {
       u->pending[w++] = u->pending[r];
     } else {
+      if (!u->pending[r].daemon) u->pending_named_count--;
       free(u->pending[r].request);
     }
   }
@@ -283,6 +287,7 @@ femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const ui
   memset(e, 0, sizeof(*e));
   memcpy(e->ns, ns, 32U);
   e->daemon = daemon;
+  if (!daemon) u->pending_named_count++;
   e->authority = authority;
   memcpy(e->token, out_token, n + 1U);
   e->token_len = n;
@@ -291,6 +296,58 @@ femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const ui
   e->issued = now;
   e->expires = now + OIDC_PENDING_TTL_SECONDS;
   return FEMU_OIDC_PENDING_REMEMBERED;
+}
+
+typedef struct {
+  uintptr_t registry_id;
+  size_t count;
+  uint64_t serials[FEMU_SESSIONS_MAX];
+} oidc_live_sessions_t;
+
+static int oidc_compare_session_serial(const void *a, const void *b) {
+  uint64_t left = *(const uint64_t *)a, right = *(const uint64_t *)b;
+  return (left > right) - (left < right);
+}
+
+static bool oidc_pending_session_live(const oidc_pending_entry_t *entry, const void *ctx) {
+  const oidc_live_sessions_t *live = ctx;
+  return entry->daemon ||
+         (entry->registry_id == live->registry_id &&
+          bsearch(&entry->named_serial, live->serials, live->count, sizeof(live->serials[0]), oidc_compare_session_serial) != NULL);
+}
+
+/* A named reset, restore or removal retires its registry serial. Sweep before enforcing the shared quota. */
+static void oidc_pending_prune_sessions(femu_oidc_used_t *u, const femu_session_registry_t *registry) {
+  if (u == NULL || u->pending_named_count == 0U) return;
+  oidc_live_sessions_t live = {.registry_id = (uintptr_t)registry};
+  size_t projects = registry != NULL ? femu_sessions_count(registry) : 0U;
+  for (size_t i = 0U; i < projects; i++) {
+    femu_slice_t project = femu_slice_from_cstr(femu_sessions_project_at(registry, i));
+    uint64_t serial;
+    if (femu_sessions_named_serial(registry, project, &serial)) live.serials[live.count++] = serial;
+  }
+  qsort(live.serials, live.count, sizeof(live.serials[0]), oidc_compare_session_serial);
+  oidc_pending_filter(u, oidc_pending_session_live, &live);
+}
+
+static femu_oidc_pending_t oidc_pending_remember_for_scope(femu_services_t *svc, const auth_oidc_request_t *ctx,
+                                                           int64_t now, char token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U],
+                                                           size_t *token_len) {
+  const femu_session_registry_t *registry = svc->profile.auth_sessions;
+  uint64_t serial = 0U;
+  if (!ctx->daemon && (registry == NULL || !femu_sessions_named_serial(registry, ctx->project, &serial))) {
+    return FEMU_OIDC_PENDING_FULL;
+  }
+  oidc_pending_prune_sessions(svc->oidc_used, registry);
+  femu_oidc_pending_t kept = femu_oidc_pending_remember(&svc->oidc_used, ctx->ns, ctx->daemon, ctx->authority,
+                                                       ctx->request_json, now, token, token_len);
+  if (kept == FEMU_OIDC_PENDING_REMEMBERED && !ctx->daemon) {
+    femu_oidc_used_t *u = svc->oidc_used;
+    oidc_pending_entry_t *entry = &u->pending[u->pending_count - 1U];
+    entry->registry_id = (uintptr_t)registry;
+    entry->named_serial = serial;
+  }
+  return kept;
 }
 
 bool femu_oidc_pending_get(const femu_oidc_used_t *u, femu_slice_t token, const uint8_t ns[32], uint8_t authority, int64_t now,
@@ -1087,9 +1144,8 @@ bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request
   femu_slice_t token = ctx->incoming;
   if (token.len == 0U) {
     size_t minted_len = 0U;
-    femu_oidc_pending_t kept = femu_oidc_pending_remember(&svc->oidc_used, ctx->ns, ctx->daemon, ctx->authority,
-                                                          ctx->request_json, femu_services_i128_to_ts(now).seconds, minted,
-                                                          &minted_len);
+    femu_oidc_pending_t kept = oidc_pending_remember_for_scope(svc, ctx, femu_services_i128_to_ts(now).seconds, minted,
+                                                             &minted_len);
     /* As `remember_idp_sign_in` answering `None`: the sign-in stands, without a continuation. */
     if (kept != FEMU_OIDC_PENDING_REMEMBERED) return true;
     token = femu_slice_from_bytes((const uint8_t *)minted, minted_len);

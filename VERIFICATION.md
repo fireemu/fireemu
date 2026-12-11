@@ -121,6 +121,7 @@ An ordinary account wipe invalidates the in-flight continuations for the install
 - The `auth-oidc-generation` PICT table drives daemon and named-project transitions through the public wipe and the control operations. It checks both the affected and unaffected request contexts, then a fresh request.
 - `OidcGeneration` checks publication at the captured generation and preservation of another request's reservation in a bounded model. Its stale-publication and key-only-release variants violate the respective invariants.
 - `verify_auth_oidc_reservation.c` imports the production reservation and cache code. With an already allocated entry slot it checks one original reservation and one replacement, with a namespace clear or an expiration between them. Cache growth is outside this harness.
+- Before minting another handle, the cache reclaims pending entries whose named registry serial was retired. The current daemon and other live named sessions retain their entries. `OidcPendingPrune` checks that a retired entry cannot consume the bounded issuance quota and that live entries are preserved. Its keep-retired variant violates `NoRetiredOnIssuance`. The `auth-oidc-pending-prune` PICT tests cover ordinary reset, restore and removal, including issuance in an unaffected session and after registering the same project again.
 - These checks cover the pending handle and used-credential state. General account publication during nested project or tenant dispatch and refresh-token state have separate lifecycles.
 
 ## Strict inbound SAML provider configuration
