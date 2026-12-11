@@ -6526,6 +6526,8 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
                           &tight,
                           &qdocs,
                           &qcnt) == FEMU_SVC_ERR_OOM);
+  CHECK(femu_fs_run_query(&svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr("(default)"), &q_oom, NULL,
+                          true, now, &arena, NULL, &qcnt) == FEMU_SVC_ERR_INVALID_ARGUMENT);
 
   /* 5. Auth `accounts:signUp` OOM atomicity, `accounts:update` email index update, & RE2 `\p{L}` parity! */
   uint64_t seq_before = svc.next_uid_seq;
