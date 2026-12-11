@@ -341,6 +341,8 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
+  v = femu_json_object_get(ju, femu_slice_from_cstr("federatedCreated"));
+  if (v != NULL && v->kind == FEMU_JSON_BOOL) out->federated_created = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("adminCreated"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->admin_created = v->u.bool_val;
   v = femu_json_object_get(ju, femu_slice_from_cstr("tokensRevoked"));
@@ -444,6 +446,7 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
     (void)femu_sbuf_put(&b, tb, (size_t)tn);
   }
   if (u->custom_auth) (void)femu_sbuf_puts(&b, ",\"customAuth\":true");
+  if (u->federated_created) (void)femu_sbuf_puts(&b, ",\"federatedCreated\":true");
   if (u->admin_created) (void)femu_sbuf_puts(&b, ",\"adminCreated\":true");
   if (u->tokens_revoked) (void)femu_sbuf_puts(&b, ",\"tokensRevoked\":true");
   if (u->mfa_factors_json.ptr != NULL) {
@@ -680,8 +683,9 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
     }
   }
   /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
-   * administrator created or whose sessions were revoked (`user_json`). */
-  if (u->has_valid_since && (auth_has_password(u) || u->custom_auth || u->admin_created || u->tokens_revoked)) {
+   * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`). */
+  if (u->has_valid_since &&
+      (auth_has_password(u) || u->custom_auth || u->admin_created || u->tokens_revoked || u->federated_created)) {
     int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
     (void)femu_sbuf_put(b, tb, (size_t)tn);
   }
@@ -2653,6 +2657,43 @@ static int cmp_auth_query_rows(const void *a, const void *b) {
 }
 
 /* --- OAuth IDP Assertion Parser (Raw JSON or 3-Segment JWT Payload) --- */
+
+/* A strict OIDC answer without tokens: the answer's base members (`auth_oidc_put_answer_base`), then `extra` (each
+ * member with its leading comma). `maybe_idp_credential_error` and the confirmation request answer this way. */
+static bool auth_oidc_reply_base(const auth_oidc_verified_t *v, bool email_verified, femu_slice_t extra, femu_arena_t *arena,
+                                 uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                                 femu_slice_t *out_body) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 1024U + v->id_token.len + extra.len);
+  (void)femu_sbuf_put_byte(&b, '{');
+  bool ok = auth_oidc_put_answer_base(v, email_verified, arena, &b);
+  if (extra.len > 0U) (void)femu_sbuf_put(&b, extra.ptr, extra.len);
+  (void)femu_sbuf_put_byte(&b, '}');
+  if (!ok || !femu_sbuf_finish_arena(&b, out_body)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  return true;
+}
+
+/* A refused strict OIDC link (`maybe_idp_credential_error`): with `returnIdpCredential`, 200 with the base members and
+ * the refusal as `errorMessage`; otherwise the 400. */
+static bool auth_oidc_link_refusal(const auth_oidc_verified_t *v, bool email_verified, bool return_credential,
+                                   const char *refusal, femu_arena_t *arena, uint16_t *out_status, const char **out_reason,
+                                   const char **out_content_type, femu_slice_t *out_body) {
+  if (!return_credential) return auth_reply_invalid(arena, refusal, out_status, out_reason, out_content_type, out_body);
+  femu_sbuf_t e;
+  femu_sbuf_init(&e, arena, 64U);
+  (void)femu_sbuf_puts(&e, ",\"errorMessage\":");
+  (void)femu_sbuf_put_json_str(&e, femu_slice_from_cstr(refusal));
+  femu_slice_t extra;
+  if (!femu_sbuf_finish_arena(&e, &extra)) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  return auth_oidc_reply_base(v, email_verified, extra, arena, out_status, out_reason, out_content_type, out_body);
+}
 
 static bool parse_idp_assertion(femu_slice_t raw_tok,
                                 femu_slice_t provider_id,
@@ -7406,10 +7447,10 @@ static bool auth_path_is_firestore_documents(const femu_rest_path_t *rp) {
          femu_slice_eq(rp->segments[5], femu_slice_from_cstr("documents"));
 }
 
-/* The nonce-bearing OIDC credential the request being dispatched reserved (`auth_oidc_reserve`), released unless it
- * answers 200. A request served while another runs a blocking function is dispatched inside it, so each dispatch
- * keeps the outer one's and puts it back. */
-static auth_oidc_verified_t *g_oidc_pending;
+/* The `signInWithIdp` request being dispatched: the nonce-bearing OIDC credential it reserved (`auth_oidc_reserve`),
+ * released unless it answers 200, and its `pendingToken` continuation. A request served while another runs a
+ * blocking function is dispatched inside it, so each dispatch keeps the outer one's and puts it back. */
+static auth_oidc_request_t *g_oidc_request;
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
@@ -7441,15 +7482,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   /* A request for another project a session registered runs in that project's store (`femu_auth_project.c`). */
   auth_project_scope_t project;
   if (!auth_project_enter(svc, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
-  auth_oidc_verified_t reserved;
-  memset(&reserved, 0, sizeof(reserved));
-  auth_oidc_verified_t *outer = g_oidc_pending;
-  g_oidc_pending = &reserved;
+  auth_oidc_request_t idp;
+  memset(&idp, 0, sizeof(idp));
+  auth_oidc_request_t *outer = g_oidc_request;
+  g_oidc_request = &idp;
   bool answered = auth_dispatch_in_project(svc, req, rp, qp, project.active ? project.project : default_project_id, admin_bypass,
                                            now, arena, AUTH_OUT);
-  g_oidc_pending = outer;
+  g_oidc_request = outer;
   bool left = auth_project_leave(svc, &project, arena);
-  if (!left || !answered || *out_status != 200U) auth_oidc_release(svc, &reserved);
+  if (left && answered && *out_status == 200U && idp.continuation) {
+    (void)auth_oidc_continuation_finish(svc, &idp, now, arena, out_body);
+  }
+  if (!left || !answered || *out_status != 200U) auth_oidc_release(svc, &idp.reserved);
   if (!left) return auth_reply_oom(arena, AUTH_OUT);
   return answered;
 }
@@ -8754,6 +8798,25 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
   /* 3f. `accounts:createAuthUri` */
   if (femu_slice_eq(cm, femu_slice_from_cstr("createAuthUri"))) {
+    /* Strict reads a `providerId` first, as production answers it (record-oidc 39209e). */
+    const femu_json_val_t *jprov = femu_json_object_get(&jb, femu_slice_from_cstr("providerId"));
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && jprov != NULL && jprov->kind != FEMU_JSON_NULL) {
+      femu_slice_t answer, refusal;
+      auth_oidc_outcome_t uri = auth_oidc_create_auth_uri(svc, &jb, arena, &answer, &refusal);
+      if (uri == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+      if (uri == AUTH_OIDC_REFUSED) {
+        return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
+      }
+      if (uri == AUTH_OIDC_VERIFIED) {
+        *out_status = 200U;
+        *out_reason = "OK";
+        *out_content_type = "application/json";
+        *out_body = answer;
+        return true;
+      }
+      return femu_services_reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", "Sign-in with IDP is not yet supported.",
+                                          out_status, out_reason, out_content_type, out_body);
+    }
     const femu_json_val_t *jcu = femu_json_object_get(&jb, femu_slice_from_cstr("continueUri"));
     if (jcu == NULL || jcu->kind != FEMU_JSON_STRING || jcu->u.str_val.len == 0U) {
       return auth_reply_invalid(arena, "MISSING_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
@@ -8846,6 +8909,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
   /* 3g. `accounts:signInWithIdp` (OAuth IDP sign-in, linking, & unverified-email `needConfirmation`) */
   if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithIdp"))) {
+    bool strict_signed = svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.auth_idp_assertions_signed;
+    /* Strict keeps bounded local `pendingToken` continuations (`IdpContinuationPolicy::LocalBounded`): one resumed
+     * here, before anything else is read, becomes the request it continues, which is verified again. */
+    bool resuming = false;
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && g_oidc_request != NULL) {
+      femu_slice_t refusal;
+      auth_oidc_outcome_t resumed =
+          auth_oidc_continuation_begin(svc, eff_proj, strict_signed ? FEMU_OIDC_AUTHORITY_SIGNED : FEMU_OIDC_AUTHORITY_FIXTURE,
+                                       &jb, now, arena, g_oidc_request, &refusal);
+      if (resumed == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+      if (resumed == AUTH_OIDC_REFUSED) {
+        return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
+      }
+      resuming = resumed == AUTH_OIDC_VERIFIED;
+    }
     const femu_json_val_t *jru = femu_json_object_get(&jb, femu_slice_from_cstr("requestUri"));
     if (jru == NULL || jru->kind != FEMU_JSON_STRING || jru->u.str_val.len == 0U) {
       return auth_reply_invalid(arena, "MISSING_REQUEST_URI", out_status, out_reason, out_content_type, out_body);
@@ -8858,9 +8936,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
      * sign-in answers 200 (`femu_auth_dispatch_http1` settles it). */
     auth_oidc_verified_t oidc;
     bool oidc_verified = false;
-    if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.auth_idp_assertions_signed) {
+    if (strict_signed) {
       femu_slice_t refusal;
-      auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, eff_proj, &jb, now, arena, &oidc, &refusal);
+      auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, eff_proj, &jb, resuming, now, arena, &oidc, &refusal);
       if (verdict == AUTH_OIDC_VERIFIED) verdict = auth_oidc_reserve(svc, &oidc, now, arena, &refusal);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
@@ -8868,7 +8946,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       if (verdict == AUTH_OIDC_VERIFIED) {
         oidc_verified = true;
-        if (g_oidc_pending != NULL) *g_oidc_pending = oidc;
+        if (g_oidc_request != NULL) g_oidc_request->reserved = oidc;
       }
     } else if (svc->profile.kind == FEMU_PROFILE_STRICT) {
       femu_slice_t refusal;
@@ -8986,6 +9064,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           !verify_id_token_uid(svc, eff_proj, jtok->u.str_val, now, arena, &sess_uid, &terr)) {
         return auth_reply_invalid(arena, terr, out_status, out_reason, out_content_type, out_body);
       }
+      if (has_existing_idp && !femu_slice_eq(existing_idp_uid, sess_uid) && oidc_verified) {
+        return auth_oidc_link_refusal(&oidc, a_ev, return_idp_cred, "FEDERATED_USER_ID_ALREADY_LINKED", arena, out_status,
+                                      out_reason, out_content_type, out_body);
+      }
       if (has_existing_idp && !femu_slice_eq(existing_idp_uid, sess_uid)) {
         if (return_idp_cred) {
           femu_sbuf_t rb;
@@ -9017,18 +9099,66 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!found) {
         return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
       }
+      /* `strict_oidc_link_refusal`: an address another account holds, checked first, then another identity of a
+       * provider the account already has (which keeps its identity). */
+      if (oidc_verified) {
+        femu_slice_t owner_ref;
+        femu_slice_t owner_key = a_email.len > 0U ? auth_email_key(arena, a_email) : femu_slice_from_cstr("");
+        if (a_email.len > 0U && owner_key.ptr == NULL) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
+        const char *refusal = NULL;
+        if (a_email.len > 0U && femu_btree_get(&svc->auth_store, owner_key, &owner_ref) && !femu_slice_eq(owner_ref, target_u.uid)) {
+          refusal = "EMAIL_EXISTS";
+        }
+        for (size_t i = 0U; refusal == NULL && i < target_u.provider_count; i++) {
+          if (femu_slice_eq(target_u.providers[i].provider_id, provider_id) && !femu_slice_eq(target_u.providers[i].raw_id, raw_sub)) {
+            refusal = "PROVIDER_ALREADY_LINKED";
+          }
+        }
+        if (refusal != NULL) {
+          return auth_oidc_link_refusal(&oidc, a_ev, return_idp_cred, refusal, arena, out_status, out_reason, out_content_type,
+                                        out_body);
+        }
+      }
     } else if (has_existing_idp) {
       target_u = idp_owner_u;
       resolved_by_idp_index = true;
     }
 
+    /* Strict OIDC (`sign_in_with_idp_as`): the address is matched only when the project keeps one account per
+     * address; `emailRecycled` reports that its owner already linked this provider under another subject. */
+    bool oidc_owner_recycled = false;
+    bool match_email = !oidc_verified || !auth_load_project_config(svc).allow_duplicate_emails;
     if (!has_session_tok && !has_existing_idp) {
       femu_slice_t em_uid_ref;
       femu_slice_t lookup_ek = a_email.len > 0U ? auth_email_key(arena, a_email) : femu_slice_from_cstr("");
       if (a_email.len > 0U && lookup_ek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      if (a_email.len > 0U && femu_btree_get(&svc->auth_store, lookup_ek, &em_uid_ref)) {
+      if (match_email && a_email.len > 0U && femu_btree_get(&svc->auth_store, lookup_ek, &em_uid_ref)) {
+        if (!a_ev && oidc_verified) {
+          /* The owner must confirm before linking: its ID and the providers it links (an empty list left out). */
+          bool owner_found = false;
+          auth_user_rec_t owner;
+          if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, em_uid_ref), arena, &owner_found, &owner, NULL) ||
+              !owner_found) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          femu_sbuf_t x;
+          femu_sbuf_init(&x, arena, 256U);
+          (void)femu_sbuf_puts(&x, ",\"localId\":");
+          (void)femu_sbuf_put_json_str(&x, owner.uid);
+          (void)femu_sbuf_puts(&x, ",\"needConfirmation\":true");
+          for (size_t i = 0U; i < owner.provider_count; i++) {
+            (void)femu_sbuf_puts(&x, i == 0U ? ",\"verifiedProvider\":[" : ",");
+            (void)femu_sbuf_put_json_str(&x, owner.providers[i].provider_id);
+          }
+          if (owner.provider_count > 0U) (void)femu_sbuf_put_byte(&x, ']');
+          femu_slice_t extra;
+          if (!femu_sbuf_finish_arena(&x, &extra)) {
+            return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          return auth_oidc_reply_base(&oidc, a_ev, extra, arena, out_status, out_reason, out_content_type, out_body);
+        }
         if (!a_ev) {
           /* Unverified email collision -> `200 OK` `needConfirmation: true`, no tokens minted! */
           femu_sbuf_t rb;
@@ -9051,6 +9181,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         bool found = false;
         if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, em_uid_ref), arena, &found, &target_u, NULL) || !found) {
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        for (size_t i = 0U; oidc_verified && i < target_u.provider_count; i++) {
+          if (femu_slice_eq(target_u.providers[i].provider_id, provider_id) && !femu_slice_eq(target_u.providers[i].raw_id, raw_sub)) {
+            oidc_owner_recycled = true;
+          }
         }
     if (!target_u.email_verified && !target_u.disabled) {
           /* Verified IDP assertion onto an unverified account recycles old unverified credentials (`store.rs:4606-4612, 4653-4678`) */
@@ -9075,6 +9210,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
         target_u.email = a_email;
         target_u.email_verified = a_ev;
+        /* Strict OIDC: a new account does not take an address another account holds
+         * (`DuplicateIdpEmail::Omitted`, record-saml 7789f0, observed for OIDC). */
+        if (oidc_verified && a_email.len > 0U &&
+            auth_email_taken(&svc->auth_store, arena, a_email, femu_slice_from_bytes(NULL, 0U))) {
+          target_u.email = femu_slice_from_cstr("");
+          target_u.email_verified = false;
+        }
+        target_u.federated_created = oidc_verified;
         target_u.display_name = a_dname;
         target_u.photo_url = a_photo;
         target_u.token_version = assigned_tv;
@@ -9088,8 +9231,25 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "USER_DISABLED", out_status, out_reason, out_content_type, out_body);
     }
 
+    /* Strict OIDC (record-oidc 39209e): a returning account signs in with its stored identity, so its profile and
+     * provider information stay as they were (`stored_identity_or`); a link sets no address (`link_federated`);
+     * otherwise the identity's name and picture replace the account's (`link_profile_from_identity`). */
+    bool oidc_keeps_address = oidc_verified && (has_session_tok || resolved_by_idp_index);
+    femu_slice_t oidc_dname = a_dname, oidc_photo = a_photo;
+    if (oidc_verified && resolved_by_idp_index) {
+      oidc_dname = femu_slice_from_cstr("");
+      oidc_photo = femu_slice_from_cstr("");
+      for (size_t i = 0U; i < target_u.provider_count; i++) {
+        if (femu_slice_eq(target_u.providers[i].provider_id, provider_id) && femu_slice_eq(target_u.providers[i].raw_id, raw_sub)) {
+          oidc_dname = target_u.providers[i].display_name;
+          oidc_photo = target_u.providers[i].photo_url;
+        }
+      }
+    }
     bool claim_email = false;
-    if (target_u.email.len == 0U && a_email.len > 0U) {
+    if (oidc_keeps_address) {
+      /* Nothing about the address. */
+    } else if (target_u.email.len == 0U && a_email.len > 0U) {
       femu_slice_t cek = auth_email_key(arena, a_email);
       if (cek.ptr == NULL) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -9104,13 +9264,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     } else if (a_ev && a_email.len > 0U && ascii_case_eq(target_u.email, a_email)) {
       target_u.email_verified = true;
     }
-    // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
-    if (target_u.display_name.len == 0U && a_dname.len > 0U) target_u.display_name = a_dname;
-    // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
-    if (target_u.photo_url.len == 0U && a_photo.len > 0U) target_u.photo_url = a_photo;
+    if (oidc_verified) {
+      if (!has_session_tok && oidc_dname.len > 0U) target_u.display_name = oidc_dname;
+      if (!has_session_tok && oidc_photo.len > 0U) target_u.photo_url = oidc_photo;
+    } else {
+      // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
+      if (target_u.display_name.len == 0U && a_dname.len > 0U) target_u.display_name = a_dname;
+      // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
+      if (target_u.photo_url.len == 0U && a_photo.len > 0U) target_u.photo_url = a_photo;
+    }
 
     bool p_exists = false;
     for (size_t i = 0U; i < target_u.provider_count; i++) {
+      if (oidc_verified && resolved_by_idp_index && femu_slice_eq(target_u.providers[i].provider_id, provider_id) &&
+          femu_slice_eq(target_u.providers[i].raw_id, raw_sub)) {
+        p_exists = true; /* the stored identity, unchanged */
+        break;
+      }
       if (femu_slice_eq(target_u.providers[i].provider_id, provider_id)) {
         // tmt:ignore[comparison-boundary,integer-threshold] after a recycle the account has no identity left, so at most one is replaced here
         if (!femu_slice_eq(target_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
@@ -9274,7 +9444,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         auth_advance_valid_since(&live_u, now);
         live_u.tokens_revoked = live_u.tokens_revoked || svc->profile.kind == FEMU_PROFILE_STRICT;
         auth_assign_emulator_valid_since(&live_u, now);
-      } else {
+      } else if (!oidc_keeps_address) {
         if (live_u.email.len == 0U && a_email.len > 0U) {
           femu_slice_t cek = auth_email_key(arena, a_email);
           if (cek.ptr == NULL) {
@@ -9290,13 +9460,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           live_u.email_verified = true;
         }
       }
-      // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
-      if (live_u.display_name.len == 0U && a_dname.len > 0U) live_u.display_name = a_dname;
-      // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
-      if (live_u.photo_url.len == 0U && a_photo.len > 0U) live_u.photo_url = a_photo;
+      if (oidc_verified) {
+        if (!has_session_tok && oidc_dname.len > 0U) live_u.display_name = oidc_dname;
+        if (!has_session_tok && oidc_photo.len > 0U) live_u.photo_url = oidc_photo;
+      } else {
+        // tmt:ignore[comparison-boundary] an empty name over an empty name changes nothing
+        if (live_u.display_name.len == 0U && a_dname.len > 0U) live_u.display_name = a_dname;
+        // tmt:ignore[comparison-boundary] an empty photo over an empty photo changes nothing
+        if (live_u.photo_url.len == 0U && a_photo.len > 0U) live_u.photo_url = a_photo;
+      }
 
       bool p_ex2 = false;
       for (size_t i = 0U; i < live_u.provider_count; i++) {
+        if (oidc_verified && resolved_by_idp_index && femu_slice_eq(live_u.providers[i].provider_id, provider_id) &&
+            femu_slice_eq(live_u.providers[i].raw_id, raw_sub)) {
+          p_ex2 = true; /* the stored identity, unchanged */
+          break;
+        }
         if (femu_slice_eq(live_u.providers[i].provider_id, provider_id)) {
           // tmt:ignore[comparison-boundary,integer-threshold] after a recycle the account has no identity left, so at most one is replaced here
           if (!femu_slice_eq(live_u.providers[i].raw_id, raw_sub) && removed_prov_cnt < FEMU_AUTH_MAX_PROVIDERS) {
@@ -9371,6 +9551,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 512U);
+    if (oidc_verified) {
+      /* `strict_oidc_answer` over `idp_response_base`, `isNewUser` only when true, the stored account deciding
+       * `emailVerified` when its address is the identity's (`stored_email_verified`). */
+      bool answer_verified = (target_u.email.len > 0U && femu_slice_eq(target_u.email, a_email)) ? target_u.email_verified : a_ev;
+      (void)femu_sbuf_put_byte(&rb, '{');
+      bool based = auth_oidc_put_answer_base(&oidc, answer_verified, arena, &rb);
+      (void)femu_sbuf_puts(&rb, ",\"localId\":");
+      (void)femu_sbuf_put_json_str(&rb, target_u.uid);
+      if (oidc_owner_recycled) (void)femu_sbuf_puts(&rb, ",\"emailRecycled\":true");
+      if (is_new_user) (void)femu_sbuf_puts(&rb, ",\"isNewUser\":true");
+      (void)femu_sbuf_puts(&rb, ",\"idToken\":");
+      (void)femu_sbuf_put_json_str(&rb, id_tok);
+      (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
+      (void)femu_sbuf_put_json_str(&rb, ref_tok);
+      (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+      if (!based) rb.oom = true; /* finishing then fails, and frees the buffer */
+    } else {
     (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"federatedId\":");
     (void)femu_sbuf_put_json_str(&rb, raw_sub);
     (void)femu_sbuf_puts(&rb, ",\"providerId\":");
@@ -9391,6 +9588,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&rb, ref_tok);
     (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\",\"isNewUser\":");
     (void)femu_sbuf_puts(&rb, is_new_user ? "true}" : "false}");
+    }
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

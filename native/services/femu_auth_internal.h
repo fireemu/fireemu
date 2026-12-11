@@ -167,6 +167,7 @@ typedef enum { AUTH_OIDC_NOT_MINE = 0, AUTH_OIDC_VERIFIED, AUTH_OIDC_REFUSED, AU
 auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
                                            femu_slice_t project,
                                            const femu_json_val_t *body,
+                                           bool resuming,
                                            femu_i128_t now,
                                            femu_arena_t *arena,
                                            auth_oidc_verified_t *out,
@@ -187,12 +188,58 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
  * a boolean `email_verified` (else false), `name` and `picture`. */
 bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, femu_slice_t *out_sub, femu_slice_t *out_email,
                          bool *out_email_verified, femu_slice_t *out_name, femu_slice_t *out_picture);
+/* The members every strict OIDC answer starts with (`idp_response_base` after `strict_oidc_answer`), without
+ * braces: kind, provider, `<provider>/<sub>` as the federated ID, the ID token, the name (as `displayName` and
+ * `fullName`), `screenName`, the lowercased email, `emailVerified` (always), `photoUrl` and the claims as
+ * `rawUserInfo`. */
+bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verified, femu_arena_t *arena, femu_sbuf_t *b);
+/* Strict `createAuthUri` with a `providerId` (`create_auth_uri`, `strict_oidc_auth_uri`): NOT_FOUND for a provider
+ * without a configuration, then the continue URI's refusals, DISABLED (REFUSED with the message); the authorization
+ * endpoint's URI of the ID-token flow (VERIFIED, the answer in `out_answer`) for an issuer of `auth.idpSigners` with
+ * one; NOT_MINE (not implemented) otherwise. */
+auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
+                                              femu_slice_t *out_answer, femu_slice_t *out_message);
 /* Forgets the reservation: the sign-in that made it did not succeed. */
 void auth_oidc_release(femu_services_t *svc, const auth_oidc_verified_t *v);
 /* The digest naming the request's Auth namespace, and whether it is the daemon's project's. */
 bool auth_oidc_namespace(const femu_services_t *svc, femu_slice_t project, uint8_t out_ns[32], bool *out_daemon);
 /* The issuer `issuer` of `auth.idpSigners`, or `NULL`. */
 const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, femu_slice_t issuer);
+
+/* --- `pendingToken` continuations (strict: `IdpContinuationPolicy::LocalBounded`) --- */
+
+#define FEMU_OIDC_AUTHORITY_SIGNED 1U
+#define FEMU_OIDC_AUTHORITY_FIXTURE 2U
+#define FEMU_OIDC_PENDING_TOKEN_MAX 256U
+
+/* One `signInWithIdp` request's continuation and reserved credential, kept by `femu_auth_dispatch_http1` around the
+ * dispatch: the credential is released unless the answer is 200, and a continuation is remembered for the answers
+ * the reference gives one to. */
+typedef struct {
+  auth_oidc_verified_t reserved;
+  bool continuation;         /* strict `signInWithIdp`: the answer may carry a `pendingToken` */
+  uint8_t authority;         /* FEMU_OIDC_AUTHORITY_SIGNED or FEMU_OIDC_AUTHORITY_FIXTURE */
+  uint8_t ns[32];
+  bool daemon;
+  uint64_t generation;       /* the daemon's reset generation when the request began */
+  femu_slice_t request_json; /* `{"postBody":...,"requestUri":...}` of the (resumed) request */
+  femu_slice_t incoming;     /* the continuation resumed, answered again as is */
+} auth_oidc_request_t;
+
+/* Begins a strict `signInWithIdp`: names its namespace and, when the body carries a `pendingToken`, replaces `body`
+ * with the request it continues (`resume_idp_body`): the original `postBody`, no `pendingToken`. REFUSED with
+ * production's message for a handle that is malformed, unknown, expired, of another namespace or authority, beside a
+ * `postBody` or `pendingIdToken`, or (INVALID_REQUEST_URI) under another `requestUri`; VERIFIED when resumed;
+ * NOT_MINE otherwise. */
+auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slice_t project, uint8_t authority,
+                                                 femu_json_val_t *body, femu_i128_t now, femu_arena_t *arena,
+                                                 auth_oidc_request_t *ctx, femu_slice_t *out_message);
+/* Adds a `pendingToken` to a 200 answer that names its provider and carries an ID token, a pending second factor, a
+ * confirmation request or a link refusal (`EMAIL_EXISTS`, `FEDERATED_USER_ID_ALREADY_LINKED`,
+ * `PROVIDER_ALREADY_LINKED`): the handle resumed, else a new one unless the daemon was reset meanwhile or the bounds
+ * are reached. Out of memory, the answer is left as it is (the sign-in stands without a continuation). */
+bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request_t *ctx, femu_i128_t now, femu_arena_t *arena,
+                                   femu_slice_t *body);
 
 /* The used credentials (`IdpSignerTrust::used`): each until its token's `exp`, at most 10000 in a daemon. */
 typedef struct femu_oidc_used femu_oidc_used_t;
@@ -206,6 +253,18 @@ void femu_oidc_used_forget_namespace(femu_oidc_used_t *u, const uint8_t ns[32]);
 void femu_oidc_used_forget_daemon(femu_oidc_used_t *u);
 size_t femu_oidc_used_count(const femu_oidc_used_t *u);
 void femu_oidc_used_destroy(femu_oidc_used_t *u);
+/* How many times the daemon's own project was reset (`forget_daemon`). */
+uint64_t femu_oidc_daemon_generation(const femu_oidc_used_t *u);
+typedef enum { FEMU_OIDC_PENDING_REMEMBERED = 0, FEMU_OIDC_PENDING_FULL, FEMU_OIDC_PENDING_OOM } femu_oidc_pending_t;
+/* Remembers `request` under a new opaque handle for 300 seconds (`remember_idp_sign_in`); FULL past the bounds
+ * (256 handles or 1 MiB a namespace, 64 KiB an entry) or without randomness. */
+femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const uint8_t ns[32], bool daemon, uint8_t authority,
+                                               femu_slice_t request, int64_t now, char out_token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U],
+                                               size_t *out_token_len);
+/* The request remembered under `token` in namespace `ns` for `authority`, while it lives (`pending_idp_sign_in`). */
+bool femu_oidc_pending_get(const femu_oidc_used_t *u, femu_slice_t token, const uint8_t ns[32], uint8_t authority, int64_t now,
+                           femu_slice_t *out_request);
+size_t femu_oidc_pending_count(const femu_oidc_used_t *u);
 
 /* --- The Stored Account --- */
 
@@ -266,6 +325,9 @@ typedef struct {
   int64_t valid_since_sec;
   /* Set by any custom-token sign-in (`identity_toolkit.rs`, `sign_in_with_custom_token`). */
   bool custom_auth;
+  /* Created by a strict `oidc.` sign-in (`UserRecord::provider` is `Federated("oidc.…")`): its `validSince` is part
+   * of its answers (`user_json`, record-oidc 39209e). */
+  bool federated_created;
   /* Strict only: the account was created or imported by an administrator (`UserRecord::admin_created`), and its
    * sessions were revoked at least once (`UserRecord::tokens_revoked`). Either makes an account's `validSince`
    * part of its answers, and the first its `disabled` (`user_json`). */

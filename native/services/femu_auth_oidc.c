@@ -43,10 +43,28 @@ typedef struct {
   bool daemon;      /* in the daemon's own project (a named session has an epoch instead) */
 } oidc_used_entry_t;
 
+/* A `pendingToken` continuation (federation.rs `PendingIdpCache`): the original request's `requestUri` and `postBody`
+ * as JSON, resumable by its handle in its namespace and under its authority until it expires. */
+typedef struct {
+  uint8_t ns[32];
+  bool daemon;
+  uint8_t authority;
+  char token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U];
+  size_t token_len;
+  uint8_t *request;
+  size_t request_len;
+  int64_t issued;
+  int64_t expires;
+} oidc_pending_entry_t;
+
 struct femu_oidc_used {
   oidc_used_entry_t *entries;
   size_t count;
   size_t cap;
+  oidc_pending_entry_t *pending;
+  size_t pending_count;
+  size_t pending_cap;
+  uint64_t daemon_generation; /* advanced by every reset of the daemon's own project */
 };
 
 /* Drops what expired at `now`. */
@@ -115,6 +133,33 @@ void femu_oidc_used_release(femu_oidc_used_t *u, const uint8_t ns[32], const uin
   u->count--;
 }
 
+/* Keeps the continuations `keep` says to keep, freeing the rest. */
+static void oidc_pending_filter(femu_oidc_used_t *u, bool (*keep)(const oidc_pending_entry_t *, const void *),
+                                const void *ctx) {
+  size_t w = 0U;
+  for (size_t r = 0U; r < u->pending_count; r++) {
+    if (keep(&u->pending[r], ctx)) {
+      u->pending[w++] = u->pending[r];
+    } else {
+      free(u->pending[r].request);
+    }
+  }
+  u->pending_count = w;
+}
+
+static bool oidc_pending_other_ns(const oidc_pending_entry_t *e, const void *ns) {
+  return memcmp(e->ns, ns, 32U) != 0;
+}
+
+static bool oidc_pending_not_daemon(const oidc_pending_entry_t *e, const void *ctx) {
+  (void)ctx;
+  return !e->daemon;
+}
+
+static bool oidc_pending_live(const oidc_pending_entry_t *e, const void *now) {
+  return *(const int64_t *)now < e->expires;
+}
+
 void femu_oidc_used_forget_namespace(femu_oidc_used_t *u, const uint8_t ns[32]) {
   if (u == NULL) return;
   size_t w = 0U;
@@ -122,6 +167,7 @@ void femu_oidc_used_forget_namespace(femu_oidc_used_t *u, const uint8_t ns[32]) 
     if (memcmp(u->entries[r].ns, ns, 32U) != 0) u->entries[w++] = u->entries[r];
   }
   u->count = w;
+  oidc_pending_filter(u, oidc_pending_other_ns, ns);
 }
 
 void femu_oidc_used_forget_daemon(femu_oidc_used_t *u) {
@@ -131,16 +177,135 @@ void femu_oidc_used_forget_daemon(femu_oidc_used_t *u) {
     if (!u->entries[r].daemon) u->entries[w++] = u->entries[r];
   }
   u->count = w;
+  oidc_pending_filter(u, oidc_pending_not_daemon, NULL);
+  u->daemon_generation++;
 }
 
 size_t femu_oidc_used_count(const femu_oidc_used_t *u) {
   return u == NULL ? 0U : u->count;
 }
 
+uint64_t femu_oidc_daemon_generation(const femu_oidc_used_t *u) {
+  return u == NULL ? 0U : u->daemon_generation;
+}
+
 void femu_oidc_used_destroy(femu_oidc_used_t *u) {
   if (u == NULL) return;
+  for (size_t i = 0U; i < u->pending_count; i++) free(u->pending[i].request);
+  free(u->pending);
   free(u->entries);
   free(u);
+}
+
+/* --- `pendingToken` continuations (federation.rs) --- */
+
+/* What one namespace's continuations may hold (`MAX_PENDING_IDP_TOKENS`, `MAX_PENDING_IDP_ENTRY_BYTES`,
+ * `MAX_PENDING_IDP_BYTES`), how long each lives (`PENDING_IDP_TTL_SECONDS`), and this daemon's bound on all of them
+ * together (an emulator bound: the reference keeps them in each store). */
+#define OIDC_PENDING_PER_NAMESPACE 256U
+#define OIDC_PENDING_ENTRY_BYTES 65536U
+#define OIDC_PENDING_NAMESPACE_BYTES 1048576U
+#define OIDC_PENDING_TTL_SECONDS 300
+#define OIDC_PENDING_TOTAL 16384U
+
+/* The authority's name (`idp_continuation_authority`), whose length counts toward the bounds. */
+static size_t oidc_authority_len(uint8_t authority) {
+  return authority == FEMU_OIDC_AUTHORITY_SIGNED ? sizeof("strict-signed-oidc-v1") - 1U : sizeof("fixture-idp-v1") - 1U;
+}
+
+/* `PendingIdpCache::bytes` of one entry. */
+static size_t oidc_pending_bytes(const oidc_pending_entry_t *e) {
+  return e->token_len + e->request_len + oidc_authority_len(e->authority) + 256U;
+}
+
+femu_oidc_pending_t femu_oidc_pending_remember(femu_oidc_used_t **slot, const uint8_t ns[32], bool daemon, uint8_t authority,
+                                               femu_slice_t request, int64_t now, char out_token[FEMU_OIDC_PENDING_TOKEN_MAX + 1U],
+                                               size_t *out_token_len) {
+  if (*slot == NULL) {
+    femu_oidc_used_t *fresh = (femu_oidc_used_t *)calloc(1U, sizeof(*fresh));
+    if (fresh == NULL) return FEMU_OIDC_PENDING_OOM;
+    *slot = fresh;
+  }
+  femu_oidc_used_t *u = *slot;
+  oidc_pending_filter(u, oidc_pending_live, &now);
+  /* `can_insert`: a request, within the entry bound, the namespace's count and bytes, and a representable expiry. */
+  size_t authority_len = oidc_authority_len(authority);
+  if (request.len == 0U || request.len > OIDC_PENDING_ENTRY_BYTES - authority_len || now > INT64_MAX - OIDC_PENDING_TTL_SECONDS) {
+    return FEMU_OIDC_PENDING_FULL;
+  }
+  size_t in_ns = 0U, bytes = 0U;
+  for (size_t i = 0U; i < u->pending_count; i++) {
+    if (memcmp(u->pending[i].ns, ns, 32U) != 0) continue;
+    in_ns++;
+    bytes += oidc_pending_bytes(&u->pending[i]);
+  }
+  if (in_ns >= OIDC_PENDING_PER_NAMESPACE || bytes + request.len + authority_len + 512U > OIDC_PENDING_NAMESPACE_BYTES ||
+      u->pending_count >= OIDC_PENDING_TOTAL) {
+    return FEMU_OIDC_PENDING_FULL;
+  }
+  /* An opaque bearer handle: 32 bytes of the system's CSPRNG (the reference draws from the store's credential
+   * entropy, which the daemon installs from the same source). */
+  uint8_t random[32];
+  if (!femu_crypto_random_bytes(random, sizeof(random))) return FEMU_OIDC_PENDING_FULL;
+  static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  static const char k_prefix[] = "pidp1-";
+  size_t n = sizeof(k_prefix) - 1U;
+  memcpy(out_token, k_prefix, n);
+  uint32_t acc = 0U;
+  unsigned bits = 0U;
+  for (size_t i = 0U; i < sizeof(random); i++) {
+    acc = (acc << 8U) | random[i];
+    bits += 8U;
+    while (bits >= 6U) {
+      bits -= 6U;
+      out_token[n++] = k_b64[(acc >> bits) & 0x3FU];
+    }
+  }
+  if (bits > 0U) out_token[n++] = k_b64[(acc << (6U - bits)) & 0x3FU];
+  out_token[n] = '\0';
+  *out_token_len = n;
+  if (u->pending_count == u->pending_cap) {
+    size_t cap = u->pending_cap == 0U ? 8U : u->pending_cap * 2U;
+    if (cap > OIDC_PENDING_TOTAL) cap = OIDC_PENDING_TOTAL;
+    oidc_pending_entry_t *grown = (oidc_pending_entry_t *)realloc(u->pending, cap * sizeof(*grown));
+    if (grown == NULL) return FEMU_OIDC_PENDING_OOM;
+    u->pending = grown;
+    u->pending_cap = cap;
+  }
+  uint8_t *copy = (uint8_t *)malloc(request.len);
+  if (copy == NULL) return FEMU_OIDC_PENDING_OOM;
+  memcpy(copy, request.ptr, request.len);
+  oidc_pending_entry_t *e = &u->pending[u->pending_count++];
+  memset(e, 0, sizeof(*e));
+  memcpy(e->ns, ns, 32U);
+  e->daemon = daemon;
+  e->authority = authority;
+  memcpy(e->token, out_token, n + 1U);
+  e->token_len = n;
+  e->request = copy;
+  e->request_len = request.len;
+  e->issued = now;
+  e->expires = now + OIDC_PENDING_TTL_SECONDS;
+  return FEMU_OIDC_PENDING_REMEMBERED;
+}
+
+bool femu_oidc_pending_get(const femu_oidc_used_t *u, femu_slice_t token, const uint8_t ns[32], uint8_t authority, int64_t now,
+                           femu_slice_t *out_request) {
+  if (u == NULL) return false;
+  for (size_t i = 0U; i < u->pending_count; i++) {
+    const oidc_pending_entry_t *e = &u->pending[i];
+    if (e->token_len != token.len || memcmp(e->token, token.ptr, token.len) != 0) continue;
+    /* `get`: the same authority, issued at or before now and not yet expired; and (here) the same namespace, which
+     * the reference has by keeping each namespace's continuations in its own store. */
+    if (memcmp(e->ns, ns, 32U) != 0 || e->authority != authority || e->issued > now || now >= e->expires) return false;
+    *out_request = femu_slice_from_bytes(e->request, e->request_len);
+    return true;
+  }
+  return false;
+}
+
+size_t femu_oidc_pending_count(const femu_oidc_used_t *u) {
+  return u == NULL ? 0U : u->pending_count;
 }
 
 /* SHA-256 over each part with its length before it, so no two lists of parts share a digest. */
@@ -424,6 +589,7 @@ static void oidc_sha256_hex(femu_slice_t raw, char out[65]) {
 auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
                                            femu_slice_t project,
                                            const femu_json_val_t *body,
+                                           bool resuming,
                                            femu_i128_t now,
                                            femu_arena_t *arena,
                                            auth_oidc_verified_t *out,
@@ -530,9 +696,11 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   out->daemon_namespace = daemon;
   femu_slice_t cred[4] = {config.issuer, config.client_id, out->subject, out->nonce};
   oidc_digest(cred, 4U, out->credential);
-  out->has_credential = true;
+  /* A resumed continuation carries the credential the request that issued it consumed: it neither checks nor
+   * reserves the used set, and is verified again in every other way. */
+  out->has_credential = !resuming;
   int64_t now_s = femu_services_i128_to_ts(now).seconds;
-  if (femu_oidc_used_contains(svc->oidc_used, out->namespace_digest, out->credential, now_s)) {
+  if (!resuming && femu_oidc_used_contains(svc->oidc_used, out->namespace_digest, out->credential, now_s)) {
     return oidc_refuse(arena, kDuplicate, out_message);
   }
   char hashed[65];
@@ -618,5 +786,254 @@ bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, fem
   femu_slice_t picture = oidc_text(&v->claims, "picture");
   *out_name = name.ptr != NULL ? name : femu_slice_from_cstr("");
   *out_picture = picture.ptr != NULL ? picture : femu_slice_from_cstr("");
+  return true;
+}
+
+bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verified, femu_arena_t *arena, femu_sbuf_t *b) {
+  femu_slice_t sub, email, name, picture;
+  bool claimed_verified = false;
+  if (!auth_oidc_user_info(v, arena, &sub, &email, &claimed_verified, &name, &picture)) return false;
+  femu_slice_t raw_user_info;
+  if (femu_json_write(&v->claims, arena, &raw_user_info) != FEMU_JSON_OK) return false;
+  (void)femu_sbuf_puts(b, "\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"providerId\":");
+  (void)femu_sbuf_put_json_str(b, v->provider_id);
+  /* `strict_oidc_answer`: the federated ID names the provider; no context, raw ID or access token. */
+  uint8_t *federated = (uint8_t *)femu_arena_alloc(arena, v->provider_id.len + 1U + sub.len);
+  if (federated == NULL) return false;
+  memcpy(federated, v->provider_id.ptr, v->provider_id.len);
+  federated[v->provider_id.len] = '/';
+  if (sub.len > 0U) memcpy(federated + v->provider_id.len + 1U, sub.ptr, sub.len);
+  (void)femu_sbuf_puts(b, ",\"federatedId\":");
+  (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes(federated, v->provider_id.len + 1U + sub.len));
+  (void)femu_sbuf_puts(b, ",\"oauthIdToken\":");
+  (void)femu_sbuf_put_json_str(b, v->id_token);
+  /* `idp_response_base`: the name twice, the screen name, the address and its verification, the picture, and the
+   * claims as the raw user information. */
+  if (name.len > 0U || oidc_text(&v->claims, "name").ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"displayName\":");
+    (void)femu_sbuf_put_json_str(b, name);
+    (void)femu_sbuf_puts(b, ",\"fullName\":");
+    (void)femu_sbuf_put_json_str(b, name);
+  }
+  femu_slice_t screen = oidc_text(&v->claims, "screen_name");
+  if (screen.ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"screenName\":");
+    (void)femu_sbuf_put_json_str(b, screen);
+  }
+  if (oidc_text(&v->claims, "email").ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"email\":");
+    (void)femu_sbuf_put_json_str(b, email);
+  }
+  (void)femu_sbuf_puts(b, email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
+  if (oidc_text(&v->claims, "picture").ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"photoUrl\":");
+    (void)femu_sbuf_put_json_str(b, picture);
+  }
+  (void)femu_sbuf_puts(b, ",\"rawUserInfo\":");
+  (void)femu_sbuf_put_json_str(b, raw_user_info);
+  return true;
+}
+
+/* --- `createAuthUri` for an OIDC provider: identity_toolkit.rs `create_auth_uri` 16157-16190, `strict_oidc_auth_uri`
+ * 15943-15996. --- */
+
+/* An opaque value (`next_opaque_value`): 24 bytes of the system's CSPRNG as 32 base64url characters. */
+static bool oidc_opaque(femu_arena_t *arena, femu_slice_t *out) {
+  uint8_t random[24];
+  if (!femu_crypto_random_bytes(random, sizeof(random))) return false;
+  return femu_base64url_encode(femu_slice_from_bytes(random, sizeof(random)), arena, out) == FEMU_CRYPTO_OK;
+}
+
+static bool oidc_scope_listed(const femu_profile_idp_issuer_t *issuer, const char *scope) {
+  for (size_t i = 0U; issuer->has_scopes && i < issuer->scope_count; i++) {
+    if (femu_slice_eq(issuer->scopes[i], femu_slice_from_cstr(scope))) return true;
+  }
+  return false;
+}
+
+auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
+                                              femu_slice_t *out_answer, femu_slice_t *out_message) {
+  const femu_json_val_t *provider = femu_json_object_get(body, OIDC_S("providerId"));
+  auth_oidc_config_t config;
+  bool found = false;
+  if (provider != NULL && provider->kind == FEMU_JSON_STRING &&
+      !auth_oidc_config_get(svc, provider->u.str_val, arena, &found, &config)) {
+    return AUTH_OIDC_OOM;
+  }
+  /* Strict refuses a provider without a configuration (this build keeps no SAML configuration). */
+  if (!found) return oidc_refuse(arena, kNotFound, out_message);
+  femu_slice_t continue_uri = oidc_text(body, "continueUri");
+  if (continue_uri.ptr == NULL || continue_uri.len == 0U) return oidc_refuse(arena, "MISSING_CONTINUE_URI", out_message);
+  if (!oidc_uri_is_absolute(continue_uri)) return oidc_refuse(arena, "INVALID_CONTINUE_URI", out_message);
+  if (!config.enabled) return oidc_refuse(arena, kDisabled, out_message);
+  /* Only an issuer with a configured authorization endpoint (no discovery document is fetched), and the ID-token
+   * flow; anything else is not implemented. */
+  const femu_profile_idp_issuer_t *issuer = svc->profile.auth_idp_assertions_signed ? oidc_issuer(&svc->profile, config.issuer) : NULL;
+  if (issuer == NULL || issuer->authorization_endpoint.len == 0U || !config.id_token) return AUTH_OIDC_NOT_MINE;
+  femu_slice_t state, raw_nonce, session_id;
+  if (!oidc_opaque(arena, &state) || !oidc_opaque(arena, &raw_nonce) || !oidc_opaque(arena, &session_id)) return AUTH_OIDC_OOM;
+  char nonce[65];
+  oidc_sha256_hex(raw_nonce, nonce);
+  /* `openid`, then `email` and `profile` when the issuer lists them, in that order. */
+  femu_sbuf_t uri;
+  femu_sbuf_init(&uri, arena, issuer->authorization_endpoint.len + config.client_id.len + continue_uri.len + 256U);
+  (void)femu_sbuf_put(&uri, issuer->authorization_endpoint.ptr, issuer->authorization_endpoint.len);
+  (void)femu_sbuf_puts(&uri, "?response_type=id_token&client_id=");
+  (void)femu_sbuf_put(&uri, config.client_id.ptr, config.client_id.len);
+  (void)femu_sbuf_puts(&uri, "&redirect_uri=");
+  (void)femu_sbuf_put(&uri, continue_uri.ptr, continue_uri.len);
+  (void)femu_sbuf_puts(&uri, "&state=");
+  (void)femu_sbuf_put(&uri, state.ptr, state.len);
+  (void)femu_sbuf_puts(&uri, "&scope=openid");
+  if (oidc_scope_listed(issuer, "email")) (void)femu_sbuf_puts(&uri, "+email");
+  if (oidc_scope_listed(issuer, "profile")) (void)femu_sbuf_puts(&uri, "+profile");
+  (void)femu_sbuf_puts(&uri, "&nonce=");
+  (void)femu_sbuf_put(&uri, nonce, 64U);
+  femu_slice_t auth_uri;
+  if (!femu_sbuf_finish_arena(&uri, &auth_uri)) return AUTH_OIDC_OOM;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, auth_uri.len + provider->u.str_val.len + 160U);
+  (void)femu_sbuf_puts(&b, "{\"kind\":\"identitytoolkit#CreateAuthUriResponse\",\"authUri\":");
+  (void)femu_sbuf_put_json_str(&b, auth_uri);
+  (void)femu_sbuf_puts(&b, ",\"providerId\":");
+  (void)femu_sbuf_put_json_str(&b, provider->u.str_val);
+  (void)femu_sbuf_puts(&b, ",\"sessionId\":");
+  (void)femu_sbuf_put_json_str(&b, session_id);
+  (void)femu_sbuf_put_byte(&b, '}');
+  return femu_sbuf_finish_arena(&b, out_answer) ? AUTH_OIDC_VERIFIED : AUTH_OIDC_OOM;
+}
+
+/* --- `pendingToken` continuations: identity_toolkit.rs `resume_idp_body` 15573-15612, the dispatch's issuance
+ * 5360-5410, `idp_continuation_authority` 15359-15388; federation.rs. --- */
+
+static const char kInvalidPendingToken[] = "INVALID_PENDING_TOKEN";
+
+static bool oidc_is_null(const femu_json_val_t *v) {
+  return v == NULL || v->kind == FEMU_JSON_NULL;
+}
+
+static const femu_json_val_t kOidcNull = {FEMU_JSON_NULL, {false}};
+
+/* `{"postBody":<postBody or null>,"requestUri":<requestUri or null>}` of `body` (`json!` of the two, sorted). */
+static bool oidc_request_json(const femu_json_val_t *body, femu_arena_t *arena, femu_slice_t *out) {
+  const femu_json_val_t *pb = femu_json_object_get(body, OIDC_S("postBody"));
+  const femu_json_val_t *ru = femu_json_object_get(body, OIDC_S("requestUri"));
+  femu_json_member_t *members = (femu_json_member_t *)femu_arena_alloc(arena, 2U * sizeof(*members));
+  if (members == NULL) return false;
+  members[0] = (femu_json_member_t){OIDC_S("postBody"), pb != NULL ? pb : &kOidcNull};
+  members[1] = (femu_json_member_t){OIDC_S("requestUri"), ru != NULL ? ru : &kOidcNull};
+  femu_json_val_t obj;
+  memset(&obj, 0, sizeof(obj));
+  obj.kind = FEMU_JSON_OBJECT;
+  obj.u.object_val.members = members;
+  obj.u.object_val.count = 2U;
+  return femu_json_write(&obj, arena, out) == FEMU_JSON_OK;
+}
+
+/* `body` without `pendingToken` and with `postBody` = `post_body`, its members still sorted. */
+static bool oidc_resumed_body(const femu_json_val_t *body, const femu_json_val_t *post_body, femu_arena_t *arena,
+                              femu_json_val_t *out) {
+  size_t n = body->u.object_val.count;
+  femu_json_member_t *members = (femu_json_member_t *)femu_arena_alloc(arena, (n + 1U) * sizeof(*members));
+  if (members == NULL) return false;
+  size_t w = 0U;
+  bool placed = false;
+  femu_slice_t pb_key = OIDC_S("postBody");
+  for (size_t i = 0U; i < n; i++) {
+    const femu_json_member_t *m = &body->u.object_val.members[i];
+    if (femu_slice_eq(m->key, OIDC_S("pendingToken")) || femu_slice_eq(m->key, pb_key)) continue;
+    if (!placed && femu_slice_cmp(pb_key, m->key) < 0) {
+      members[w++] = (femu_json_member_t){pb_key, post_body};
+      placed = true;
+    }
+    members[w++] = *m;
+  }
+  if (!placed) members[w++] = (femu_json_member_t){pb_key, post_body};
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_JSON_OBJECT;
+  out->u.object_val.members = members;
+  out->u.object_val.count = w;
+  return true;
+}
+
+auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slice_t project, uint8_t authority,
+                                                 femu_json_val_t *body, femu_i128_t now, femu_arena_t *arena,
+                                                 auth_oidc_request_t *ctx, femu_slice_t *out_message) {
+  ctx->continuation = true;
+  ctx->authority = authority;
+  (void)auth_oidc_namespace(svc, project, ctx->ns, &ctx->daemon);
+  ctx->generation = femu_oidc_daemon_generation(svc->oidc_used);
+  auth_oidc_outcome_t verdict = AUTH_OIDC_NOT_MINE;
+  const femu_json_val_t *pt = femu_json_object_get(body, OIDC_S("pendingToken"));
+  if (!oidc_is_null(pt)) {
+    if (pt->kind != FEMU_JSON_STRING || pt->u.str_val.len == 0U || pt->u.str_val.len > FEMU_OIDC_PENDING_TOKEN_MAX ||
+        !oidc_is_null(femu_json_object_get(body, OIDC_S("postBody"))) ||
+        !oidc_is_null(femu_json_object_get(body, OIDC_S("pendingIdToken")))) {
+      return oidc_refuse(arena, kInvalidPendingToken, out_message);
+    }
+    femu_slice_t remembered;
+    int64_t now_s = femu_services_i128_to_ts(now).seconds;
+    if (!femu_oidc_pending_get(svc->oidc_used, pt->u.str_val, ctx->ns, authority, now_s, &remembered)) {
+      return oidc_refuse(arena, kInvalidPendingToken, out_message);
+    }
+    /* The arena's copy: a blocking function run by this request may serve another that forgets the original. */
+    femu_slice_t raw = femu_svc_arena_dup(arena, remembered);
+    femu_json_val_t original;
+    if (raw.ptr == NULL) return AUTH_OIDC_OOM;
+    if (femu_json_parse(raw, arena, &original) != FEMU_JSON_OK || original.kind != FEMU_JSON_OBJECT) {
+      return oidc_refuse(arena, kInvalidPendingToken, out_message);
+    }
+    femu_slice_t uri = oidc_text(&original, "requestUri");
+    if (uri.ptr == NULL) return oidc_refuse(arena, kInvalidPendingToken, out_message);
+    femu_slice_t asked = oidc_text(body, "requestUri");
+    if (asked.ptr == NULL || !femu_slice_eq(asked, uri)) return oidc_refuse(arena, "INVALID_REQUEST_URI", out_message);
+    const femu_json_val_t *pb = femu_json_object_get(&original, OIDC_S("postBody"));
+    femu_json_val_t resumed;
+    if (!oidc_resumed_body(body, pb != NULL ? pb : &kOidcNull, arena, &resumed)) return AUTH_OIDC_OOM;
+    ctx->incoming = femu_svc_arena_dup(arena, pt->u.str_val);
+    if (ctx->incoming.ptr == NULL) return AUTH_OIDC_OOM;
+    *body = resumed;
+    verdict = AUTH_OIDC_VERIFIED;
+  }
+  if (!oidc_request_json(body, arena, &ctx->request_json)) return AUTH_OIDC_OOM;
+  return verdict;
+}
+
+bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request_t *ctx, femu_i128_t now, femu_arena_t *arena,
+                                   femu_slice_t *body) {
+  femu_json_val_t answer;
+  if (femu_json_parse(*body, arena, &answer) != FEMU_JSON_OK || answer.kind != FEMU_JSON_OBJECT) return true;
+  if (oidc_text(&answer, "providerId").ptr == NULL) return true;
+  const femu_json_val_t *confirm = femu_json_object_get(&answer, OIDC_S("needConfirmation"));
+  femu_slice_t refusal = oidc_text(&answer, "errorMessage");
+  bool continued = oidc_text(&answer, "idToken").ptr != NULL || oidc_text(&answer, "mfaPendingCredential").ptr != NULL ||
+                   (confirm != NULL && confirm->kind == FEMU_JSON_BOOL && confirm->u.bool_val) ||
+                   femu_slice_eq(refusal, OIDC_S("EMAIL_EXISTS")) ||
+                   femu_slice_eq(refusal, OIDC_S("FEDERATED_USER_ID_ALREADY_LINKED")) ||
+                   femu_slice_eq(refusal, OIDC_S("PROVIDER_ALREADY_LINKED"));
+  if (!continued) return true;
+  /* A reset while a blocking function ran must not mint a continuation in the next incarnation from a pre-reset
+   * assertion (a tenant's or a named session's namespace changes with its incarnation or epoch instead). */
+  if (ctx->daemon && femu_oidc_daemon_generation(svc->oidc_used) != ctx->generation) return true;
+  char minted[FEMU_OIDC_PENDING_TOKEN_MAX + 1U];
+  femu_slice_t token = ctx->incoming;
+  if (token.len == 0U) {
+    size_t minted_len = 0U;
+    femu_oidc_pending_t kept = femu_oidc_pending_remember(&svc->oidc_used, ctx->ns, ctx->daemon, ctx->authority,
+                                                          ctx->request_json, femu_services_i128_to_ts(now).seconds, minted,
+                                                          &minted_len);
+    /* As `remember_idp_sign_in` answering `None`: the sign-in stands, without a continuation. */
+    if (kept != FEMU_OIDC_PENDING_REMEMBERED) return true;
+    token = femu_slice_from_bytes((const uint8_t *)minted, minted_len);
+  }
+  /* The answer is a JSON object written by this service: its last byte is its closing brace. */
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, body->len + token.len + 32U);
+  (void)femu_sbuf_put(&b, body->ptr, body->len - 1U);
+  (void)femu_sbuf_puts(&b, ",\"pendingToken\":");
+  (void)femu_sbuf_put_json_str(&b, token);
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_slice_t continued_body;
+  if (femu_sbuf_finish_arena(&b, &continued_body)) *body = continued_body;
   return true;
 }
