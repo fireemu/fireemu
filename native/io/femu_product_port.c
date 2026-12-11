@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_product_port.h"
+#include "femu_stream_initial.h"
 
 #ifndef C2PULSE
 
@@ -11,6 +12,14 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The output queue owns the copied bytes; this keeps the rest of a large initial body alive. */
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  size_t capacity;
+  size_t offset;
+} femu_product_initial_body_t;
 
 /* The per-connection state of a product port (`femu_conn_t.product`). */
 struct femu_product_conn {
@@ -25,6 +34,7 @@ struct femu_product_conn {
   uint64_t request_since_ms;  /* HTTP/1: when the request being read began arriving (0 = none) */
   uint64_t hold_deadline_ms;  /* HELD: when `on_hold_expired` runs */
   uint64_t last_rx_ms;        /* WEBSOCKET: the last byte received */
+  femu_product_initial_body_t initial;
   femu_ws_assembler_t ws;
   void *user;
 };
@@ -182,15 +192,15 @@ bool femu_product_hold(femu_server_t *srv, femu_conn_ref_t conn, uint32_t hold_m
   return true;
 }
 
-/* `HTTP/1.1 <status> <reason>` and the headers of a streamed answer. */
+/* The status line and headers of a streamed answer. */
 static bool format_stream_head(femu_arena_t *arena, uint16_t status, const char *reason, const char *content_type,
-                               const femu_http_header_t *headers, size_t count, bool chunked, const char *connection_header,
-                               femu_slice_t *out) {
+                               const femu_http_header_t *headers, size_t count, bool chunked, bool reply_http10,
+                               const char *connection_header, femu_slice_t *out) {
   size_t cap = 128U + strlen(reason) + (content_type != NULL ? strlen(content_type) : 0U);
   for (size_t i = 0U; i < count; i++) cap += headers[i].name.len + headers[i].value.len + 4U;
   uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, cap);
   if (dst == NULL) return false;
-  int n = snprintf((char *)dst, cap, "HTTP/1.1 %u %s\r\n%s%s", (unsigned)status, reason,
+  int n = snprintf((char *)dst, cap, "HTTP/1.%u %u %s\r\n%s%s", reply_http10 ? 0U : 1U, (unsigned)status, reason,
                    chunked ? "Transfer-Encoding: chunked\r\n" : "", connection_header);
   if (n < 0 || (size_t)n >= cap) return false;
   size_t pos = (size_t)n;
@@ -215,48 +225,116 @@ static bool format_stream_head(femu_arena_t *arena, uint16_t status, const char 
   return true;
 }
 
-static bool queue_stream_chunk(femu_server_t *srv, femu_conn_t *c, bool chunked, femu_slice_t data) {
-  if (data.len == 0U) return true; /* an empty chunk would end the answer */
-  if (!chunked) return product_write(srv, c, data.ptr, data.len);
-  char size_line[24];
-  int n = snprintf(size_line, sizeof(size_line), "%zx\r\n", data.len);
-  return n > 0 && (size_t)n < sizeof(size_line) && product_write(srv, c, (const uint8_t *)size_line, (size_t)n) &&
-         product_write(srv, c, data.ptr, data.len) && product_write(srv, c, (const uint8_t *)"\r\n", 2U);
+#define FEMU_STREAM_SIZE_LINE_CAP (2U * sizeof(size_t) + 3U)
+#define FEMU_STREAM_INITIAL_PIECE (64U * 1024U)
+
+static bool queue_stream_size(femu_server_t *srv, femu_conn_t *c, size_t len, bool uppercase) {
+  char size_line[FEMU_STREAM_SIZE_LINE_CAP];
+  int n = snprintf(size_line, sizeof(size_line), uppercase ? "%zX\r\n" : "%zx\r\n", len);
+  return n > 0 && (size_t)n < sizeof(size_line) && product_write(srv, c, (const uint8_t *)size_line, (size_t)n);
 }
 
-bool femu_product_stream_begin_initial(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
-                                      const char *content_type, const femu_http_header_t *headers, size_t header_count,
-                                      femu_product_stream_connection_t connection, femu_slice_t initial) {
+static bool queue_stream_chunk(femu_server_t *srv, femu_conn_t *c, bool chunked, femu_slice_t data,
+                               bool uppercase) {
+  if (data.len == 0U) return true; /* an empty chunk would end the answer */
+  if (!chunked) return product_write(srv, c, data.ptr, data.len);
+  return queue_stream_size(srv, c, data.len, uppercase) && product_write(srv, c, data.ptr, data.len) &&
+         product_write(srv, c, (const uint8_t *)"\r\n", 2U);
+}
+
+static void release_initial_body(femu_server_t *srv, struct femu_product_conn *pc) {
+  if (pc->initial.bytes == NULL) return;
+  srv->product_retained_initial_bytes[pc->port_index] -= pc->initial.capacity;
+  free(pc->initial.bytes);
+  pc->initial = (femu_product_initial_body_t){0};
+}
+
+void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c) {
+  struct femu_product_conn *pc = c->product;
+  femu_product_initial_body_t *body = &pc->initial;
+  if (body->bytes == NULL) return;
+  size_t next = femu_stream_initial_next(body->offset, body->len, FEMU_STREAM_INITIAL_PIECE);
+  bool trailer = femu_stream_initial_trailer(!pc->http10, next, body->len);
+  if (!product_write(srv, c, body->bytes + body->offset, next - body->offset) ||
+      (trailer && !product_write(srv, c, (const uint8_t *)"\r\n", 2U))) return;
+  body->offset = next;
+  if (next == body->len) release_initial_body(srv, pc);
+}
+
+static femu_product_initial_result_t stream_begin_initial(
+    femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason, const char *content_type,
+    const femu_http_header_t *headers, size_t header_count, femu_product_stream_connection_t connection,
+    femu_slice_t initial, uint8_t **owner, size_t capacity) {
   femu_conn_t *c = conn_of(srv, conn);
-  if (c == NULL || reason == NULL) return false;
+  if (c == NULL || reason == NULL) return FEMU_PRODUCT_INITIAL_FAILED;
   struct femu_product_conn *pc = c->product;
   bool answering = (pc->mode == FEMU_PRODUCT_CONN_HTTP1 && pc->in_handler && !pc->replied) ||
                    pc->mode == FEMU_PRODUCT_CONN_HELD;
   if (!answering || status < 200U || status == 204U || status == 304U || !text_safe(reason) ||
-      !text_safe(content_type) || !header_list_valid(headers, header_count)) return false;
+      !text_safe(content_type) || !header_list_valid(headers, header_count)) return FEMU_PRODUCT_INITIAL_FAILED;
   femu_arena_t tmp;
   if (!femu_arena_init(&tmp, 1024U)) {
     femu_server_close_conn(srv, c);
-    return false;
+    return FEMU_PRODUCT_INITIAL_FAILED;
   }
   bool chunked = !pc->http10;
   femu_product_stream_connection_t effective = femu_product_stream_policy(pc->http10, pc->keep_alive, connection);
   const char *line = effective == FEMU_PRODUCT_STREAM_CONNECTION_CLOSE ? "Connection: close\r\n" :
                      effective == FEMU_PRODUCT_STREAM_CONNECTION_IMPLICIT ? "" : "Connection: keep-alive\r\n";
   femu_slice_t head;
-  bool ok = format_stream_head(&tmp, status, reason, content_type, headers, header_count, chunked, line, &head) &&
-            (initial.len == 0U || product_room(srv, c)) &&
-            product_write(srv, c, head.ptr, head.len) && queue_stream_chunk(srv, c, chunked, initial);
+  bool owned = owner != NULL;
+  bool reply_http10 = owned && pc->http10;
+  bool ok = format_stream_head(&tmp, status, reason, content_type, headers, header_count, chunked, reply_http10,
+                               line, &head) &&
+            (initial.len == 0U || product_room(srv, c));
+  bool retain = false;
+  if (ok && owned && initial.len != 0U) {
+    size_t queue_room = femu_server_conn_write_limit(c) - c->wlen;
+    size_t overhead = head.len + (chunked ? FEMU_STREAM_SIZE_LINE_CAP + 2U : 0U);
+    retain = overhead > queue_room || initial.len > queue_room - overhead;
+    if (retain) {
+      size_t *retained = &srv->product_retained_initial_bytes[pc->port_index];
+      size_t budget = port_ops(srv, c)->max_retained_initial_bytes;
+      if (!femu_stream_initial_fits(*retained, capacity, budget)) {
+        femu_arena_destroy(&tmp);
+        return FEMU_PRODUCT_INITIAL_LIMIT;
+      }
+      pc->initial = (femu_product_initial_body_t){.bytes = *owner, .len = initial.len, .capacity = capacity};
+      *owner = NULL;
+      *retained += capacity;
+    }
+  }
+  if (ok) {
+    ok = product_write(srv, c, head.ptr, head.len) &&
+         (retain ? (!chunked || queue_stream_size(srv, c, initial.len, true))
+                 : queue_stream_chunk(srv, c, chunked, initial, owned));
+  }
   femu_arena_destroy(&tmp);
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);
-    return false;
+    return FEMU_PRODUCT_INITIAL_FAILED;
   }
   pc->keep_alive = effective != FEMU_PRODUCT_STREAM_CONNECTION_CLOSE;
   pc->replied = true;
   pc->mode = FEMU_PRODUCT_CONN_STREAMING;
   femu_server_flush_conn(srv, c);
-  return c->active;
+  return c->active ? FEMU_PRODUCT_INITIAL_STARTED : FEMU_PRODUCT_INITIAL_FAILED;
+}
+
+bool femu_product_stream_begin_initial(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
+                                      const char *content_type, const femu_http_header_t *headers, size_t header_count,
+                                      femu_product_stream_connection_t connection, femu_slice_t initial) {
+  return stream_begin_initial(srv, conn, status, reason, content_type, headers, header_count, connection,
+                              initial, NULL, 0U) == FEMU_PRODUCT_INITIAL_STARTED;
+}
+
+femu_product_initial_result_t femu_product_stream_begin_owned_initial(
+    femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason, const char *content_type,
+    const femu_http_header_t *headers, size_t header_count, femu_product_stream_connection_t connection,
+    uint8_t **bytes, size_t len, size_t capacity) {
+  if (bytes == NULL || len > capacity || (len != 0U && *bytes == NULL)) return FEMU_PRODUCT_INITIAL_FAILED;
+  return stream_begin_initial(srv, conn, status, reason, content_type, headers, header_count, connection,
+                              femu_slice_from_bytes(*bytes, len), bytes, capacity);
 }
 
 bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
@@ -267,16 +345,16 @@ bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_
 
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data) {
   femu_conn_t *c = conn_of(srv, conn);
-  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING) return false;
+  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING || c->product->initial.bytes != NULL) return false;
   if (data.len == 0U) return true;
-  if (!product_room(srv, c) || !queue_stream_chunk(srv, c, !c->product->http10, data)) return false;
+  if (!product_room(srv, c) || !queue_stream_chunk(srv, c, !c->product->http10, data, false)) return false;
   femu_server_flush_conn(srv, c);
   return c->active;
 }
 
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data) {
   femu_conn_t *c = conn_of(srv, conn);
-  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING) return false;
+  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING || c->product->initial.bytes != NULL) return false;
   /* An event name with a line break would start another field (an injected event). */
   if (event != NULL && (strchr(event, '\r') != NULL || strchr(event, '\n') != NULL)) return false;
   size_t elen = event != NULL ? strlen(event) : 0U;
@@ -316,7 +394,7 @@ bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char
 
 bool femu_product_stream_end(femu_server_t *srv, femu_conn_ref_t conn) {
   femu_conn_t *c = conn_of(srv, conn);
-  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING) return false;
+  if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING || c->product->initial.bytes != NULL) return false;
   if (c->product->http10) {
     c->close_after_write = true;
   } else if (!product_write(srv, c, (const uint8_t *)"0\r\n\r\n", 5U)) {
@@ -586,6 +664,7 @@ void femu_product_port_on_conn_close(femu_server_t *srv, femu_conn_t *c) {
   c->product = NULL; /* every reference to the connection is stale from here on */
   const femu_product_ops_t *ops = srv->product_ops[pc->port_index];
   femu_conn_ref_t ref = {(uint32_t)(c - srv->conns), c->gen};
+  release_initial_body(srv, pc);
   if (ops != NULL && ops->on_close != NULL) ops->on_close(srv, srv->product_ctx[pc->port_index], ref, pc->user);
   femu_ws_assembler_destroy(&pc->ws);
   free(pc);

@@ -102,6 +102,9 @@ verify_kernel() {
 FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
+verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
+  femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits
+
 # 1. femu_arena.{h,c} (6 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \

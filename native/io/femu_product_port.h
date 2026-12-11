@@ -66,6 +66,7 @@ typedef struct femu_product_ops {
   size_t max_body_bytes;      /* HTTP/1 request body limit (0 = FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES) */
   size_t ws_max_message;      /* WebSocket frame and message limit (0 = FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE) */
   size_t max_pending_bytes;   /* queued output per connection (0 = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES) */
+  size_t max_retained_initial_bytes; /* capacity of owned initial bodies across this port (0 disables retention) */
   uint32_t header_timeout_ms; /* 0 = FEMU_PRODUCT_DEFAULT_HEADER_TIMEOUT_MS */
   uint32_t ws_idle_ms;        /* 0 = FEMU_PRODUCT_DEFAULT_WS_IDLE_MS */
   uint32_t hold_ms;           /* 0 = FEMU_PRODUCT_DEFAULT_HOLD_MS */
@@ -110,6 +111,19 @@ bool femu_product_stream_begin(femu_server_t *srv, femu_conn_ref_t conn, uint16_
 bool femu_product_stream_begin_initial(femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason,
                                       const char *content_type, const femu_http_header_t *headers, size_t header_count,
                                       femu_product_stream_connection_t connection, femu_slice_t initial);
+typedef enum {
+  FEMU_PRODUCT_INITIAL_STARTED,
+  FEMU_PRODUCT_INITIAL_FAILED,
+  FEMU_PRODUCT_INITIAL_LIMIT
+} femu_product_initial_result_t;
+
+/* Uses the request's HTTP minor version and the reference's uppercase initial chunk size. When the initial body
+ * cannot be queued whole, takes its malloc-compatible allocation and clears *bytes. LIMIT leaves the request
+ * unanswered and ownership with the caller. Chunks and end refuse until the retained frame is fully queued. */
+femu_product_initial_result_t femu_product_stream_begin_owned_initial(
+    femu_server_t *srv, femu_conn_ref_t conn, uint16_t status, const char *reason, const char *content_type,
+    const femu_http_header_t *headers, size_t header_count, femu_product_stream_connection_t connection,
+    uint8_t **bytes, size_t len, size_t capacity);
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data);
 /* One server-sent event (`event:` line when `event` is not empty, one `data:` line per line of `data`). */
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data);
@@ -141,6 +155,7 @@ size_t femu_product_port_conn_count(const femu_server_t *srv, size_t port_index)
 bool femu_product_port_on_accept(femu_server_t *srv, femu_conn_t *c, size_t port_index);
 void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c);
 void femu_product_port_on_conn_close(femu_server_t *srv, femu_conn_t *c);
+void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c);
 void femu_product_port_tick(femu_server_t *srv);
 /* Replaces the monotonic millisecond clock the deadlines read (NULL restores it), so tests step time exactly. */
 void femu_product_port_set_clock(uint64_t (*now_ms)(void));

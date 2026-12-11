@@ -341,6 +341,11 @@ void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+size_t femu_server_conn_write_limit(const femu_conn_t *c) {
+  return c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
+                              : ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+}
+
 static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *data, size_t len) {
   if (!c->active) return false;
   if (len == 0U) return true;
@@ -354,12 +359,10 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
     c->wlen = rem;
     c->wpos = 0U;
   }
-  size_t max_wcap = c->is_functions_port ? ((size_t)FEMU_FN_MAX_RESPONSE_BYTES + 262144U)
-                                         : ((size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
   if (buf_append_ex(&c->wbuf,
                     &c->wlen,
                     &c->wcap,
-                    max_wcap,
+                    femu_server_conn_write_limit(c),
                     data,
                     len) != APPEND_OK) {
     conn_close(srv, c);
@@ -399,6 +402,10 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     if (c->close_after_write || (c->peer_eof && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
+    }
+    if (c->product != NULL) {
+      femu_product_port_on_output_drained(srv, c);
+      if (!c->active) return;
     }
     if (c->proto == FEMU_CONN_PROTO_H2C && c->h2_peer_conn_window > 0LL) {
       flush_all_waiting_h2_streams(srv, c);

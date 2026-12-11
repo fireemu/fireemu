@@ -1,0 +1,5 @@
+protocol	size	reader
+http11	small	drain
+http11	large	drain
+http10	large	drain
+http11	large	drop

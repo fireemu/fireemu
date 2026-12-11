@@ -215,11 +215,22 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
     femu_product_stream_connection_t connection = srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED
                                                       ? FEMU_PRODUCT_STREAM_CONNECTION_CLOSE
                                                       : FEMU_PRODUCT_STREAM_CONNECTION_IMPLICIT;
-    bool ok = femu_product_stream_begin_initial(srv, conn, response.status, reason_of(response.status),
-                                                content_type, out, count, connection,
-                                                femu_slice_from_bytes(response.body.bytes, response.body.len));
+    femu_product_initial_result_t result = femu_product_stream_begin_owned_initial(
+        srv, conn, response.status, reason_of(response.status), content_type, out, count, connection,
+        &response.body.bytes, response.body.len, response.body.cap);
     femu_rtdb_response_free(&response);
-    if (!ok) (void)femu_product_close(srv, conn);
+    if (result == FEMU_PRODUCT_INITIAL_LIMIT) {
+      const femu_http_header_t headers[] = {
+          {femu_slice_from_cstr("Access-Control-Allow-Origin"), femu_slice_from_cstr("*")},
+          {femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-cache")},
+      };
+      (void)femu_product_reply(srv, conn, 500U, reason_of(500U), "application/json; charset=utf-8",
+                               headers, sizeof(headers) / sizeof(headers[0]),
+                               femu_slice_from_cstr("{\n  \"error\" : \"Internal server error: out of memory\"\n}\n"),
+                               req->keep_alive);
+      return FEMU_PRODUCT_REPLIED;
+    }
+    if (result == FEMU_PRODUCT_INITIAL_FAILED) (void)femu_product_close(srv, conn);
     return FEMU_PRODUCT_STREAMING;
   }
   (void)femu_product_reply(srv, conn, response.status, reason_of(response.status), content_type, out, count,
@@ -234,6 +245,8 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .max_body_bytes = FEMU_RTDB_REST_MAX_BODY_BYTES,
     /* An answer may be as large as the largest the handler makes, with its head. */
     .max_pending_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES + 65536U,
+    /* The SSE renderer starts at 128 bytes, doubles and adds no NUL; a legal singleton fits this power-of-two cap. */
+    .max_retained_initial_bytes = FEMU_RTDB_REST_MAX_RESPONSE_BYTES,
     .create = rtdb_create,
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,
