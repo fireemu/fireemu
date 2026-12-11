@@ -10,9 +10,25 @@ if [ ! -x "$z3_bin" ]; then
 fi
 
 femu_verify_init smt build/smt-cache "$@"
-Z3_VER=$("$z3_bin" --version)
-Z3_BINARY_SHA=$(femu_sha256_stdin <"$z3_bin")
-Z3_PLATFORM=$(uname -srm)
+# Identify the private executable that actually runs the proofs. Launchers may
+# depend on their original location or on other commands, so run them uncached.
+Z3_BINARY_SHA=""
+mkdir "$FEMU_SCRATCH/tool"
+z3_snapshot="$FEMU_SCRATCH/tool/${z3_bin##*/}"
+if cp "$z3_bin" "$z3_snapshot" && chmod 500 "$z3_snapshot"; then
+  case $(od -An -tx1 -N4 "$z3_snapshot" | tr -d '[:space:]') in
+    7f454c46|feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca)
+      if Z3_VER=$("$z3_snapshot" --version); then
+        z3_bin=$z3_snapshot
+        Z3_BINARY_SHA=$(femu_sha256_stdin <"$z3_bin")
+        Z3_PLATFORM=$(uname -srm)
+      fi
+      ;;
+  esac
+fi
+if [ -z "$Z3_BINARY_SHA" ]; then
+  echo '[smt] Running Z3 without cache because its native executable could not be pinned' >&2
+fi
 
 SMT_SEED_DIR=""
 if [ "$FEMU_NO_CACHE" = "0" ] && [ -n "${FEMU_SMT_SEED_FROM:-}" ]; then
@@ -62,11 +78,14 @@ schedule_smt() {
   label=$(basename "$file" .smt2)
   snapshot="$FEMU_SCRATCH/$label.smt2"
   cp "$file" "$snapshot"
-  digest=$({
-    printf 'z3=%s\nbinary=%s\nplatform=%s\nexpected=%s\n' "$Z3_VER" "$Z3_BINARY_SHA" "$Z3_PLATFORM" "$expected"
-    cat "$snapshot"
-  } | femu_sha256_stdin)
-  seed_smt "$label" "$digest" "$expected"
+  digest=-
+  if [ -n "$Z3_BINARY_SHA" ]; then
+    digest=$({
+      printf 'z3=%s\nbinary=%s\nplatform=%s\nexpected=%s\n' "$Z3_VER" "$Z3_BINARY_SHA" "$Z3_PLATFORM" "$expected"
+      cat "$snapshot"
+    } | femu_sha256_stdin)
+    seed_smt "$label" "$digest" "$expected"
+  fi
   femu_schedule "$label" "$digest" check_smt "$file" "$expected" "$snapshot"
 }
 

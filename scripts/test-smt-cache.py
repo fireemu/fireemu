@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise SMT seed decisions with genuine small Z3 proofs in isolated fixtures."""
+"""Exercise SMT caching and native solver replacement in isolated fixtures."""
 
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -31,13 +32,15 @@ def tree(root):
     return root
 
 
-def run(root, z3, donor=None, force=False):
+def run(root, z3, donor=None, force=False, extra_env=None):
     env = dict(os.environ)
     env.pop("FEMU_VERIFY_NOCACHE", None)
     env.pop("FEMU_SMT_SEED_FROM", None)
     env.update(Z3_EXE=str(z3), FEMU_VERIFY_JOBS="1")
     if donor:
         env["FEMU_SMT_SEED_FROM"] = str(donor)
+    if extra_env:
+        env.update(extra_env)
     cmd = ["sh", "scripts/verify-smt.sh"] + (["--no-cache"] if force else [])
     return subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True, check=False)
 
@@ -52,7 +55,7 @@ def marker(root):
     return entries[0]
 
 
-def matrix(root, row, z3):
+def matrix(root, row, z3, stand_in):
     donor = tree(root / "donor")
     initial = run(donor, z3)
     assert initial.returncode == 0 and set(states(initial).values()) == {"OK"}, initial.stdout
@@ -75,9 +78,7 @@ def matrix(root, row, z3):
         proof = receiver / "verification/smt" / f"{TARGET}.smt2"
         proof.write_text(proof.read_text() + "; This changes the proof input key.\n")
     elif row["Key"] == "Tool":
-        tool = root / "z3-wrapper"
-        tool.write_text(f"#!/bin/sh\nexec {shlex.quote(str(z3))} \"$@\"\n")
-        tool.chmod(0o700)
+        tool = stand_in
     force = row["Run"] == "Forced"
     result = run(receiver, tool, donor, force)
     assert result.returncode == 0, (row, result.stdout, result.stderr)
@@ -104,6 +105,66 @@ def negative(root, z3):
     assert list(states(result).values()).count("CACHED") == len(PROOFS) - 1
 
 
+def stand_in_solver(root, z3):
+    version = subprocess.check_output([z3, "--version"], text=True).strip()
+    source, output = root / "solver.c", root / "stand-in-solver"
+    source.write_text(r'''#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    if (strcmp(argv[1], "--version") == 0) {
+        puts(VERSION);
+        return 0;
+    }
+    FILE *proof = fopen(argv[1], "r");
+    if (!proof) return 1;
+    char line[120];
+    while (fgets(line, sizeof(line), proof)) {
+        if (strstr(line, "(check-sat)")) puts("unsat");
+    }
+    return fclose(proof) != 0;
+}
+''')
+    compiler = shlex.split(os.environ.get("CC", "cc"))
+    subprocess.run([*compiler, "-DVERSION=" + json.dumps(version), str(source), "-o", str(output)], check=True)
+    return output
+
+
+def replacement(root, z3, stand_in):
+    receiver = tree(root / "receiver")
+    proof = receiver / "verification/smt" / f"{TARGET}.smt2"
+    proof.write_text("(set-logic QF_BV)\n(assert true)\n" + "(check-sat)\n" * PROOFS["functions"])
+    current = root / "chosen-z3"
+    incoming = root / "incoming-z3"
+    shutil.copy2(z3, current)
+    shutil.copy2(stand_in, incoming)
+    real_uname = shutil.which("uname")
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    uname = bin_dir / "uname"
+    uname.write_text(f"#!/bin/sh\nset -eu\n"
+                     f"mv {shlex.quote(str(incoming))} {shlex.quote(str(current))}\n"
+                     f"exec {shlex.quote(real_uname)} \"$@\"\n")
+    uname.chmod(0o700)
+    result = run(receiver, current, extra_env={"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]})
+    assert not incoming.exists(), "replacement hook did not run"
+    assert result.returncode == 1 and states(result)[TARGET] == "FAILED", (result.stdout, result.stderr)
+    assert result.stdout.splitlines().count("sat") == PROOFS["functions"]
+    assert not list((receiver / CACHE).glob(f"{TARGET}@*.ok"))
+
+
+def wrapper(root, z3):
+    donor = tree(root / "donor")
+    tool = root / "z3-wrapper"
+    tool.write_text(f"#!/bin/sh\nexec {shlex.quote(str(z3))} \"$@\"\n")
+    tool.chmod(0o700)
+    for _ in range(2):
+        result = run(donor, tool)
+        assert result.returncode == 0 and set(states(result).values()) == {"OK"}, (result.stdout, result.stderr)
+        assert not list((donor / CACHE).glob("*.ok"))
+
+
 def main():
     path = os.environ.get("Z3_EXE") or shutil.which("z3")
     if path is None:
@@ -114,10 +175,13 @@ def main():
         cases = list(csv.DictReader(table, delimiter="\t"))
     with tempfile.TemporaryDirectory(prefix="smt-seed-fixture-") as temp:
         root = Path(temp)
+        stand_in = stand_in_solver(root, z3)
+        replacement(root / "replacement", z3, stand_in)
+        wrapper(root / "wrapper", z3)
         for i, case in enumerate(cases):
-            matrix(root / f"case-{i}", case, z3)
+            matrix(root / f"case-{i}", case, z3, stand_in)
         negative(root / "negative", z3)
-    print(f"SMT cache fixture passed {len(cases)} rows and the SAT negative control")
+    print(f"SMT cache fixture passed {len(cases)} rows, solver replacement, wrapper, and SAT controls")
 
 
 if __name__ == "__main__":

@@ -148,9 +148,9 @@ After a trusted local worktree completes `make verify-smt` with the current veri
 FEMU_SMT_SEED_FROM=/absolute/path/to/completed/worktree make verify-smt
 ```
 
-Each receiving proof hashes its own standalone SMT input, expected UNSAT count, Z3 executable bytes and version, platform, and verifier scripts. The verifier only imports a regular marker whose full key and exact success summary match. It reads the source cache and atomically writes missing markers to its own `build/smt-cache`. Cache seeding assumes the source markers came from a trusted run. Use the same local solver and runtime environment, including any wrapper dependencies or options. Use `sh scripts/verify-smt.sh --no-cache` for an independent check, or `python3 scripts/test-smt-cache.py` for the integration fixture.
+Each receiving proof hashes its own standalone SMT input, expected UNSAT count, platform, and verifier scripts. The verifier copies native Z3 into private scratch and reads its version, hashes its bytes, and runs each proof using that copy. The source cache is read-only and a regular marker is imported only if its full key and exact success summary match. The verifier atomically writes missing markers to its own `build/smt-cache`. Use a trusted source and the same local runtime environment, including native library dependencies and options. Shell wrappers and native launchers that cannot start from the private copy run from their configured path with caching disabled. Use `sh scripts/verify-smt.sh --no-cache` for an independent check, or `python3 scripts/test-smt-cache.py` for the integration fixture.
 
-With three verification jobs on macOS arm64, an empty cache took 117.02 seconds. A fresh worktree seeded from that run took 0.55 seconds. The eight success markers matched exactly and recorded 38 UNSAT results. Changing one proof reran only that proof and took 0.85 seconds. The upgraded verifier generates fresh keys on its first run.
+With three verification jobs on macOS arm64 while other gates were running, a cold run took 208.20 seconds. A fresh worktree seeded from that run took 1.32 seconds. The eight success markers matched exactly and recorded 38 UNSAT results. Changing one proof reran only that proof and took 2.04 seconds. The upgraded verifier generates fresh keys on its first run.
 
 ### Reusing verified PAL results across worktrees
 
