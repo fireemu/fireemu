@@ -42,11 +42,14 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
             args.extend(["--auth-port", "0", "--ui-port", "0", "--eventarc-port", "0"])
         child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         try:
-            for _ in range(300):
+            # Explicitly enabled App Check generates its signing key before readiness.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
                 if ready.exists():
                     break
                 assert child.poll() is None, child.returncode
                 time.sleep(.02)
+            assert ready.exists(), f"{binary} did not publish readiness"
             startup = json.loads(ready.read_text())
             base = "http://" + urlsplit(startup["controlUrl"]).netloc
 
