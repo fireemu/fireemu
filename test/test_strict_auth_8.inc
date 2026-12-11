@@ -24,7 +24,8 @@
   X(test_strict_auth_8_config)                    \
   X(test_strict_auth_8_used_set)                  \
   X(test_strict_auth_8_answer_shape)              \
-  X(test_strict_auth_8_create_auth_uri)
+  X(test_strict_auth_8_create_auth_uri)           \
+  X(test_strict_auth_8_sign_in_attributes)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -984,4 +985,63 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_create_auth_uri(void) {
   CHECK(feof(table));
   CHECK(fclose(table) == 0);
   CHECK(rows >= 8U);
+}
+
+/* Verified nonstandard claims survive under firebase.sign_in_attributes, using the same values in a session cookie. */
+static FEMU_TEST_NOINLINE void test_strict_auth_8_sign_in_attributes(void) {
+  static const char kStandard[] = ",\"name\":\"OIDC User\",\"email\":\"oidc-user@example.test\",\"email_verified\":true,"
+                                 "\"given_name\":\"OIDC\",\"phone_number_verified\":false,\"jti\":\"normal-id\"";
+  static const char kScalar[] = ",\"department\":\"engineering\",\"screen_name\":\"oidc-user\"";
+  static const char kStructured[] = ",\"roles\":[\"reader\",null,true,7,2.5],\"properties\":{\"email\":\"contact\",\"enabled\":false}";
+  FILE *table = fopen("verification/pict/auth-oidc-attributes.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tClaims\tSurface\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], claims[16], surface[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, claims, surface) == 3);
+    bool strict = strcmp(profile, "strict") == 0;
+    CHECK(strict || strcmp(profile, "exact") == 0);
+    bool standard = strcmp(claims, "standard") == 0;
+    bool scalar = strcmp(claims, "scalar") == 0;
+    CHECK(standard || scalar || strcmp(claims, "structured") == 0);
+    bool cookie = strcmp(surface, "cookie") == 0;
+    CHECK(cookie || strcmp(surface, "id_token") == 0);
+
+    a8_env_t x;
+    a8_open(&x, strict ? SAC_STRICT : SAC_EXACT);
+    const char *extra = standard ? "" : scalar ? kScalar : kStructured;
+    const char *input = a8_claims(&x, sa5_fmt(&x.e, "%s%s", kStandard, extra));
+    CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, input), "", "")));
+    const char *token = sa2_member(&x.e, "idToken");
+    CHECK(token[0] != '\0');
+    if (cookie) {
+      const char *body = sa5_fmt(&x.e, "{\"idToken\":\"%s\",\"validDuration\":\"3600\"}", token);
+      CHECK(sac_owner_post(&x.e, "/identitytoolkit.googleapis.com/v1/projects/p1:createSessionCookie", body) == 200U);
+      token = sa2_member(&x.e, "sessionCookie");
+      CHECK(token[0] != '\0');
+    }
+    femu_json_val_t decoded;
+    femu_slice_t payload = femu_slice_from_cstr(sa2_jwt(&x.e.arena, token).claims);
+    CHECK(femu_json_parse(payload, &x.e.arena, &decoded) == FEMU_JSON_OK);
+    const femu_json_val_t *firebase = femu_json_object_get(&decoded, femu_slice_from_cstr("firebase"));
+    CHECK(firebase != NULL && firebase->kind == FEMU_JSON_OBJECT);
+    const femu_json_val_t *attributes = femu_json_object_get(firebase, femu_slice_from_cstr("sign_in_attributes"));
+    CHECK(femu_json_object_get(&decoded, femu_slice_from_cstr("sign_in_attributes")) == NULL);
+    CHECK(femu_json_object_get(&decoded, femu_slice_from_cstr("department")) == NULL);
+    if (standard) {
+      CHECK(attributes == NULL);
+    } else {
+      femu_json_val_t expected;
+      const char *expected_text = sa5_fmt(&x.e, "{%s}", extra + 1U);
+      CHECK(femu_json_parse(femu_slice_from_cstr(expected_text), &x.e.arena, &expected) == FEMU_JSON_OK);
+      CHECK(attributes != NULL && femu_json_value_eq(attributes, &expected));
+    }
+    sac_close(&x.e);
+    rows++;
+  }
+  CHECK(feof(table));
+  CHECK(fclose(table) == 0);
+  CHECK(rows >= 3U);
 }

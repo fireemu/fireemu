@@ -1,0 +1,3 @@
+Profile: strict, exact
+Claims: standard, scalar, structured
+Surface: id_token, cookie

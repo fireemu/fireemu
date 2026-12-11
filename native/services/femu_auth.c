@@ -1054,6 +1054,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t project_id,
                               const auth_user_rec_t *u,
                               const femu_json_val_t *session_claims_opt,
+                              const femu_json_val_t *sign_in_attributes,
                               femu_slice_t sign_in_provider,
                               const auth_second_factor_t *second_factor,
                               bool refreshed,
@@ -1073,8 +1074,8 @@ static bool issue_user_jwt_and_refresh_mfa(const femu_services_t *svc,
                                            femu_arena_t *arena,
                                            femu_slice_t *out_id_tok,
                                            femu_slice_t *out_refresh_tok) {
-  return issue_user_tokens(svc, project_id, u, session_claims_opt, sign_in_provider, second_factor, false, NULL, now, arena,
-                           out_id_tok, out_refresh_tok);
+  return issue_user_tokens(svc, project_id, u, session_claims_opt, NULL, sign_in_provider, second_factor, false, NULL, now,
+                           arena, out_id_tok, out_refresh_tok);
 }
 
 /* The MAC of a custom-token session's claims, bound to the refresh token they ride on by that token's own MAC
@@ -1098,6 +1099,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
                               femu_slice_t project_id,
                               const auth_user_rec_t *u,
                               const femu_json_val_t *session_claims_opt,
+                              const femu_json_val_t *sign_in_attributes,
                               femu_slice_t sign_in_provider,
                               const auth_second_factor_t *second_factor,
                               bool refreshed,
@@ -1163,6 +1165,16 @@ static bool issue_user_tokens(const femu_services_t *svc,
     if (strict) {
       auth_put_identities_claim(&pb, u);
       (void)femu_sbuf_put_byte(&pb, ',');
+      if (sign_in_attributes != NULL && sign_in_attributes->u.object_val.count > 0U) {
+        femu_slice_t attributes;
+        if (femu_json_write(sign_in_attributes, arena, &attributes) != FEMU_JSON_OK) {
+          femu_sbuf_free(&pb);
+          return false;
+        }
+        (void)femu_sbuf_puts(&pb, "\"sign_in_attributes\":");
+        (void)femu_sbuf_put(&pb, attributes.ptr, attributes.len);
+        (void)femu_sbuf_put_byte(&pb, ',');
+      }
     }
     (void)femu_sbuf_puts(&pb, "\"sign_in_provider\":");
     (void)femu_sbuf_put_json_str(&pb, sign_in_provider);
@@ -7730,8 +7742,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* A custom-token session stays one, with its developer claims (`refresh`: the session's provider and claims). */
     femu_slice_t prov = custom_session != NULL ? femu_slice_from_cstr("custom") : auth_record_provider(&urec);
     femu_slice_t id_tok, new_rt;
-    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, prov, NULL, true, strict ? &session_began : NULL, now,
-                           arena, &id_tok, &new_rt)) {
+    if (!issue_user_tokens(svc, default_project_id, &urec, custom_session, NULL, prov, NULL, true,
+                           strict ? &session_began : NULL, now, arena, &id_tok, &new_rt)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     /* The issuance is recorded with the response (`finish_token_response`). */
@@ -9515,9 +9527,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new_user) auth_mark_created(&target_u, now);
     auth_mark_signed_in(&target_u, now);
+    femu_json_val_t sign_in_attributes;
     if (uk.ptr == NULL || !serialize_stored_user(&target_u, arena, &ujson) ||
-        !issue_user_jwt_and_refresh_ex(
-            svc, eff_proj, &target_u, idp_sess_claims, provider_id, now, arena, &id_tok, &ref_tok)) {
+        (oidc_verified && !auth_oidc_sign_in_attributes(&oidc, arena, &sign_in_attributes)) ||
+        !issue_user_tokens(svc, eff_proj, &target_u, idp_sess_claims, oidc_verified ? &sign_in_attributes : NULL, provider_id,
+                           NULL, false, NULL, now, arena, &id_tok, &ref_tok)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 

@@ -789,6 +789,46 @@ bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, fem
   return true;
 }
 
+/* Standard top-level OIDC claims are excluded from sign-in attributes (Rust OIDC_STANDARD_CLAIMS). */
+static bool oidc_is_standard_claim(femu_slice_t name) {
+#define OIDC_CLAIM(name) {(const uint8_t *)(name), sizeof(name) - 1U}
+  static const femu_slice_t standard[] = {
+      OIDC_CLAIM("iss"), OIDC_CLAIM("sub"), OIDC_CLAIM("aud"), OIDC_CLAIM("exp"),
+      OIDC_CLAIM("iat"), OIDC_CLAIM("auth_time"), OIDC_CLAIM("nonce"), OIDC_CLAIM("acr"),
+      OIDC_CLAIM("amr"), OIDC_CLAIM("azp"), OIDC_CLAIM("at_hash"), OIDC_CLAIM("c_hash"),
+      OIDC_CLAIM("nbf"), OIDC_CLAIM("jti"), OIDC_CLAIM("sid"), OIDC_CLAIM("name"),
+      OIDC_CLAIM("given_name"), OIDC_CLAIM("family_name"), OIDC_CLAIM("middle_name"), OIDC_CLAIM("nickname"),
+      OIDC_CLAIM("preferred_username"), OIDC_CLAIM("profile"), OIDC_CLAIM("picture"), OIDC_CLAIM("website"),
+      OIDC_CLAIM("email"), OIDC_CLAIM("email_verified"), OIDC_CLAIM("gender"), OIDC_CLAIM("birthdate"),
+      OIDC_CLAIM("zoneinfo"), OIDC_CLAIM("locale"), OIDC_CLAIM("phone_number"), OIDC_CLAIM("phone_number_verified"),
+      OIDC_CLAIM("address"), OIDC_CLAIM("updated_at"),
+  };
+#undef OIDC_CLAIM
+  for (size_t i = 0U; i < sizeof(standard) / sizeof(standard[0]); i++) {
+    if (femu_slice_eq(name, standard[i])) return true;
+  }
+  return false;
+}
+
+bool auth_oidc_sign_in_attributes(const auth_oidc_verified_t *verified, femu_arena_t *arena, femu_json_val_t *out) {
+  *out = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
+  const femu_json_member_t *source = verified->claims.u.object_val.members;
+  size_t count = verified->claims.u.object_val.count;
+  femu_json_member_t *members = NULL;
+  size_t used = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    if (oidc_is_standard_claim(source[i].key)) continue;
+    if (members == NULL) {
+      members = femu_arena_calloc(arena, count, sizeof(*members));
+      if (members == NULL) return false;
+    }
+    members[used++] = source[i];
+  }
+  out->u.object_val.members = members;
+  out->u.object_val.count = used;
+  return true;
+}
+
 bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verified, femu_arena_t *arena, femu_sbuf_t *b) {
   femu_slice_t sub, email, name, picture;
   bool claimed_verified = false;

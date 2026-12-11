@@ -188,6 +188,9 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
  * a boolean `email_verified` (else false), `name` and `picture`. */
 bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, femu_slice_t *out_sub, femu_slice_t *out_email,
                          bool *out_email_verified, femu_slice_t *out_name, femu_slice_t *out_picture);
+/* Projects the verified object's nonstandard members, borrowing their keys and values from the assertion.
+ * The result stays empty if the projection has no members or an allocation fails. */
+bool auth_oidc_sign_in_attributes(const auth_oidc_verified_t *verified, femu_arena_t *arena, femu_json_val_t *out);
 /* The members every strict OIDC answer starts with (`idp_response_base` after `strict_oidc_answer`), without
  * braces: kind, provider, `<provider>/<sub>` as the federated ID, the ID token, the name (as `displayName` and
  * `fullName`), `screenName`, the lowercased email, `emailVerified` (always), `photoUrl` and the claims as
