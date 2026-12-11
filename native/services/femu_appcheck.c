@@ -747,6 +747,8 @@ void femu_appcheck_project_restore_destroy(femu_appcheck_project_restore_t *rest
   free(restore);
 }
 
+static ac_observed_project_t *ac_observed_find(femu_appcheck_t *ac, femu_slice_t project);
+
 static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t project) {
   for (size_t i = 0U; i < ac->observed_count; i++) {
     ac_observed_project_t *entry = &ac->observed[i];
@@ -757,6 +759,25 @@ static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t proj
     memset(&ac->observed[--ac->observed_count], 0, sizeof(*entry));
     return;
   }
+}
+
+bool femu_appcheck_prepare_session_transition(femu_appcheck_t *ac, femu_slice_t project,
+                                             femu_appcheck_project_restore_t **out) {
+  *out = NULL;
+  if (!femu_appcheck_is_served(ac)) return true;
+  if (project.len == 0U || project.len > FEMU_APPCHECK_MAX_PROJECT_ID_BYTES) return false;
+  if (ac_project_by_id(&ac->reg, project) == NULL && ac_observed_find(ac, project) == NULL) return true;
+  femu_appcheck_project_snapshot_t empty = {0};
+  memcpy(empty.project, project.ptr, project.len);
+  return femu_appcheck_prepare_project_restore(ac, &empty, out);
+}
+
+void femu_appcheck_commit_session_creation(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared) {
+  if (prepared == NULL) return;
+  femu_slice_t project = femu_slice_from_cstr(prepared->copy.project);
+  if (prepared->rotate) ac_install_project_epoch(ac_project_by_id(&ac->reg, project), prepared->epoch);
+  ac_clear_project_observations(ac, project);
+  femu_appcheck_project_restore_destroy(prepared);
 }
 
 void femu_appcheck_commit_project_restore(femu_appcheck_t *ac, femu_appcheck_project_restore_t *restore) {
