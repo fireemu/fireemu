@@ -158,7 +158,7 @@ def summary_lines(result):
     return [line for line in result.stderr.splitlines() if line.startswith("run-suites:")]
 
 
-def validate_pool(workspace, runner, width, interrupt=None):
+def validate_pool(workspace, runner, width, interrupt=None, split_group=False):
     with tempfile.TemporaryDirectory(prefix="femu-suite-pool-") as path:
         root = Path(path)
         for directory in ("scripts", "test/suites", "tmp"):
@@ -177,7 +177,11 @@ fi
 group=${FEMU_TEST_SUITE_FILE##*/}
 printf '+%s\n' "$group" >> events
 if [ "${FIXTURE_INTERRUPT:-}" = 1 ]; then
-    sleep 30 &
+    if [ "${FIXTURE_SPLIT_GROUP:-}" = 1 ]; then
+        python3 -c 'import os, time; os.setpgid(0, 0); open("child-group", "w").close(); time.sleep(30)' &
+    else
+        sleep 30 &
+    fi
     child=$!
     trap 'wait "$child" || :; echo stopped >> events; exit 0' INT TERM
     echo "$$ $child" > ready
@@ -201,14 +205,18 @@ echo 'Selected suites passed (1 of 4).'
             assert active == 0 and peak == (width or 4), (width, peak)
         else:
             env["FIXTURE_INTERRUPT"] = "1"
+            env["FIXTURE_SPLIT_GROUP"] = "1" if split_group else "0"
             with subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
                 ready = root / "ready"
                 deadline = time.monotonic() + 4
-                while (not ready.exists() or not ready.read_text().endswith("\n")) and time.monotonic() < deadline:
+                def child_ready():
+                    return (ready.exists() and ready.read_text().endswith("\n")
+                            and (not split_group or (root / "child-group").exists()))
+                while not child_ready() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 try:
-                    assert ready.exists()
+                    assert child_ready()
                     process.send_signal(interrupt)
                     output = process.communicate(timeout=5)
                     assert process.returncode == 128 + interrupt, (process.returncode, output)
@@ -232,6 +240,7 @@ def main():
         validate_pool(workspace, runner, width)
     for signum in (signal.SIGTERM, signal.SIGINT):
         validate_pool(workspace, runner, 1, signum)
+        validate_pool(workspace, runner, 1, signum, split_group=True)
     with (workspace / "verification/pict/run-suites-diagnostics.tsv").open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             mode, initial, retry, wait_state = row["Mode"], row["Initial"], row["Retry"], row["Wait"]

@@ -47,13 +47,27 @@ class Processes:
     def close(self):
         # Keep unreaped group IDs reserved until shutdown signals have been sent.
         pending = list(self.active.values())
+        if not pending:
+            return
+        sessions = {process.pid for process in pending}
+        self.signal_sessions(sessions, signal.SIGTERM)
+        time.sleep(0.25)
+        self.signal_sessions(sessions, signal.SIGKILL)
         for process in pending:
-            self.signal_group(process.pid, signal.SIGTERM)
-        if pending:
-            time.sleep(0.25)
-        for process in pending:
-            self.signal_group(process.pid, signal.SIGKILL)
             process.wait()
+
+    def signal_sessions(self, sessions, signum):
+        # Functions workers may move to another process group inside the suite's session.
+        pids = subprocess.check_output(["ps", "-ax", "-o", "pid="], text=True)
+        groups = set(sessions)
+        for pid in map(int, pids.split()):
+            try:
+                if os.getsid(pid) in sessions:
+                    groups.add(os.getpgid(pid))
+            except ProcessLookupError:
+                pass
+        for group in groups:
+            self.signal_group(group, signum)
 
     @staticmethod
     def signal_group(pid, signum):
