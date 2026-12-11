@@ -1551,6 +1551,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
     }
   }
   femu_btree_adopt_fork(&srv->store, &wiped);
+  femu_fs_timeline_reset_database(&srv->services, proj, db, true);
   femu_services_bump_incarnation(&srv->services);
   return true;
 }

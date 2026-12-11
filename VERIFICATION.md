@@ -119,6 +119,10 @@ The REST query integration is checked against the Rust daemon on loopback and wi
 
 An ordinary count-only aggregation samples the latest snapshot time without establishing a read floor. A later write at that instant can appear in an explicit replay of the same read time. The `FirestoreOrdinaryCountClock` model checks the visibility rule, the effect of existing read and commit floors, and the order of two successive writes. Its legacy configuration reproduces the extra microsecond caused by recording a COUNT as a read floor. REST comparisons against the Rust daemon and a PICT matrix exercise commit times and replay visibility. A gRPC test covers the same latest-count decision. Other aggregate operations and consistency options use the existing snapshot paths.
 
+### Firestore clock isolation
+
+The commit floor, observed read floor, and bounded history ring belong to a Firestore project/database namespace. Historical entries retain copy-on-write views of the shared document tree, and lookups use the requested namespace's ring. A default checkpoint retains the applicable namespace histories. A named session snapshot keeps only the visible document view and each database's last commit time, following the Rust snapshot's history boundary and visible-document byte estimate. The `FirestoreNamespaceClock` model checks bounded interleavings of reads, writes and checkpoint restoration. Its two negative configurations expose a shared clock floor and a shared chronological history independently. The model abstracts B+Tree ownership, while the REST and lifecycle suites exercise the implementation.
+
 ## GCS zero-size emulator pages
 
 PAL proves that the continuation scan stays between its input cursor and the list length, skips only folded prefixes, and returns the first object or the end. CBMC checks the production scan for all arrays of up to four symbolic flags and all admitted cursor positions, including empty input. The adapter's token membership check, folding and JSON projection are exercised by the PICT tests and a live Rust HTTP comparison.
