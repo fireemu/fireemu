@@ -10,3 +10,4 @@ project	absent	first	create
 project	first	second	patch
 tenant	absent	absent	get
 tenant	malformed	second	patch
+project	lossy	absent	get

@@ -312,8 +312,8 @@ static void samlc_selector_row(const char *path, const char *selector, const cha
   } else if (strcmp(selector, "second") == 0) {
     query_id = sa5_fmt(&e, "tenantId=%s", second);
     query_scope = 2U;
-  } else if (strcmp(selector, "missing") == 0) {
-    query_id = "tenantId=unregistered";
+  } else if (strcmp(selector, "missing") == 0 || strcmp(selector, "lossy") == 0) {
+    query_id = strcmp(selector, "lossy") == 0 ? "tenantId=%FF" : "tenantId=unregistered";
     query_scope = 3U;
   } else if (strcmp(selector, "absent") != 0) {
     query_id = strcmp(selector, "bare") == 0 ? "tenantId" : strcmp(selector, "empty") == 0 ? "tenantId="
@@ -371,6 +371,16 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
   }
   CHECK(feof(table) && rows >= 10U);
   CHECK(fclose(table) == 0);
+
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  CHECK(sac_owner(&e, "PUT", SAMLC_PATH "/saml.unknown", "", "{}") == 405U);
+  CHECK(sac_has(&e, "METHOD_NOT_ALLOWED") && sac_has(&e, "\"errors\""));
+  const char *absent = "/identitytoolkit.googleapis.com/v2/projects/p1/tenants/unregistered/inboundSamlConfigs/saml.unknown";
+  CHECK(sac_owner(&e, "PUT", absent, "", "{}") == 404U);
+  CHECK(sac_has(&e, "TENANT_NOT_FOUND") && sac_has(&e, "\"errors\""));
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "", "") == 200U && sac_body_is(&e, "{}"));
+  sac_close(&e);
 }
 
 static void samlc_tenant_snapshot_row(bool named, const char *membership, const char *settings) {

@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_rtdb_rest.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1001,25 +1002,37 @@ static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_s
       (void)femu_svc_percent_decode_ex(name, true, arena, &name);
     }
     if (!femu_slice_eq(name, key)) continue;
-    if (out->ptr != NULL || !has_value || value.len == 0U || !femu_svc_percent_decode_ex(value, true, arena, out)) {
+    if (out->ptr != NULL || !has_value || value.len == 0U || !femu_rtdb_escapes_well_formed(value.ptr, value.len) ||
+        !femu_rtdb_percent_decode(value.ptr, value.len, true, arena, out)) {
       return false;
     }
   }
   return !arena->allocation_failed;
 }
 
+static bool tn_saml_selector_error(femu_arena_t *arena, bool matched, const char *message, uint16_t *out_status,
+                                    const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
+  if (matched) return auth_idp_reply_v2(arena, 400U, message, AUTH_OUT);
+  return auth_reply_identity_error(arena, 400U, "Bad Request", message, AUTH_OUT);
+}
+
 static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
                            femu_slice_t current_project, femu_slice_t path_tenant, femu_arena_t *arena,
                            auth_tenant_scope_t *scope, uint16_t *out_status, const char **out_reason,
                            const char **out_content_type, femu_slice_t *out_body) {
+  size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+  if (tn_is(rp->segments[v], "admin")) v++;
+  bool has_id = scope->rp.segment_count == v + 5U;
+  bool matched = tn_is(req->method, "GET") ||
+                 (has_id ? tn_is(req->method, "PATCH") || tn_is(req->method, "DELETE") : tn_is(req->method, "POST"));
   femu_slice_t requested;
   if (!tn_saml_query_tenant(req->query_raw, arena, &requested)) {
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
-    return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+    return tn_saml_selector_error(arena, matched, "INVALID_ARGUMENT", AUTH_OUT);
   }
   femu_slice_t target = path_tenant.ptr != NULL ? path_tenant : requested;
   if (path_tenant.ptr != NULL && requested.ptr != NULL && !femu_slice_eq(path_tenant, requested)) {
-    return auth_idp_reply_v2(arena, 400U, "TENANT_ID_MISMATCH", AUTH_OUT);
+    return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
   }
   if (req->body.len > 0U) {
     femu_json_val_t body;
@@ -1027,22 +1040,25 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
       const femu_json_val_t *tenant = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
       if (tenant != NULL && tenant->kind == FEMU_JSON_STRING &&
           (target.ptr == NULL || !femu_slice_eq(tenant->u.str_val, target))) {
-        return auth_idp_reply_v2(arena, 400U, "TENANT_ID_MISMATCH", AUTH_OUT);
+        return tn_saml_selector_error(arena, matched, "TENANT_ID_MISMATCH", AUTH_OUT);
       }
     } else if (arena->allocation_failed) {
       return auth_reply_oom(arena, AUTH_OUT);
     }
   }
-  if (target.ptr == NULL) return false;
-  size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
-  if (tn_is(rp->segments[v], "admin")) v++;
+  bool project_matches = femu_slice_eq(rp->segments[v + 2U], current_project);
   uint64_t inc;
   const femu_json_val_t *doc;
-  if (!femu_slice_eq(rp->segments[v + 2U], current_project) || !tn_load(&svc->auth_store, target, arena, &inc, &doc)) {
+  if (target.ptr != NULL && (!project_matches || !tn_load(&svc->auth_store, target, arena, &inc, matched ? &doc : NULL))) {
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
-    return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+    if (matched) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+    return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
   }
-  if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!matched) {
+    if (!project_matches) return auth_config_reply_invalid_project(arena, current_project, false, AUTH_OUT);
+    return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
+  }
+  if (target.ptr != NULL && !tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);
   return false;
 }
 
