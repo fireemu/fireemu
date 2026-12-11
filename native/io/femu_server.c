@@ -738,6 +738,9 @@ static bool control_port_serves_auth(femu_slice_t path) {
   return false;
 }
 
+static const femu_http_header_t k_no_store[1] = {
+      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+
 /* App Check lives with the services so every product gate reaches it. It is created even without a configuration:
  * callables verify App Check tokens whatever the product modes are, and the control plane mints test tokens. */
 static void wipe_bytes(void *p, size_t n) {
@@ -842,8 +845,6 @@ static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_
                                   &body)) {
     return false;
   }
-  static const femu_http_header_t k_no_store[1] = {
-      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
   send_http1_slice(srv, c, status, reason, "application/json", k_no_store, 1U, body, req->keep_alive);
   return true;
 }
@@ -859,35 +860,45 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
   if (p.len < pn + sn || memcmp(p.ptr, k_prefix, pn) != 0 || memcmp(p.ptr + p.len - sn, k_suffix, sn) != 0) {
     return false;
   }
-  bool ka = req->keep_alive;
+  uint16_t status;
+  const char *reason;
+  femu_slice_t body;
   if (!request_token_matches(srv, req)) {
-    send_http1_json(srv, c, 403U, "Forbidden",
-                    "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : App "
-                    "Check observations carry privileged failure reasons and need Authorization: Bearer <control token> "
-                    "on every method\"}}",
-                    ka);
-    return true;
-  }
-  femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
-  femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
-  const char *project = srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
-  if (project == NULL) {
-    femu_server_route_reply_t reply = {0};
-    (void)femu_control_session_not_found(srv, &reply, session);
-    send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type, NULL, 0U, reply.body, ka);
-  } else if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
-    send_http1_json(srv, c, 405U, "Method Not Allowed",
-                    "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED : this route is read-only\"}}", ka);
-  } else if (!femu_appcheck_is_served(srv->services.appcheck)) {
-    send_http1_json(srv, c, 404U, "Not Found",
-                    "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)\"}}",
-                    ka);
-  } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(project),
-                                              &srv->scratch_arena, &body)) {
-    send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+    status = 403U;
+    reason = "Forbidden";
+    body = femu_slice_from_cstr(
+        "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : App "
+        "Check observations carry privileged failure reasons and need Authorization: Bearer <control token> on every method\"}}");
   } else {
-    send_http1_slice(srv, c, 200U, "OK", "application/json", NULL, 0U, body, ka);
+    femu_slice_t session = femu_slice_from_bytes(p.ptr + pn, p.len - pn - sn);
+    const char *project = srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
+    if (project == NULL) {
+      femu_server_route_reply_t reply = {0};
+      (void)femu_control_session_not_found(srv, &reply, session);
+      status = reply.status;
+      reason = reply.reason;
+      body = reply.body;
+    } else if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
+      status = 405U;
+      reason = "Method Not Allowed";
+      body = femu_slice_from_cstr(
+          "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED : this route is read-only\"}}");
+    } else if (!femu_appcheck_is_served(srv->services.appcheck)) {
+      status = 404U;
+      reason = "Not Found";
+      body = femu_slice_from_cstr(
+          "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)\"}}");
+    } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(project),
+                                                &srv->scratch_arena, &body)) {
+      status = 500U;
+      reason = "Internal Server Error";
+      body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}");
+    } else {
+      status = 200U;
+      reason = "OK";
+    }
   }
+  send_http1_slice(srv, c, status, reason, "application/json", k_no_store, 1U, body, req->keep_alive);
   return true;
 }
 

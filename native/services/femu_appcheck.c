@@ -692,10 +692,14 @@ static void ac_install_project_epoch(ac_project_t *project, const uint8_t fresh[
   project->generation += 1U;
 }
 
-void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
+static void ac_clear_project_observations(femu_appcheck_t *ac, femu_slice_t project);
+
+void femu_appcheck_rotate_epochs_where(femu_appcheck_t *ac, femu_appcheck_project_filter_t includes,
+                                      const void *ctx) {
   if (ac == NULL) return;
   for (size_t i = 0U; i < ac->reg.project_count; i++) {
     ac_project_t *p = &ac->reg.projects[i];
+    if (includes != NULL && !includes(ctx, femu_slice_from_cstr(p->id))) continue;
     uint8_t fresh[AC_EPOCH_BYTES];
     if (!femu_crypto_random_bytes(fresh, sizeof(fresh))) {
       /* No entropy: still never keep the old epoch. Hash it forward; old tokens stop verifying. */
@@ -705,7 +709,19 @@ void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
     }
     ac_install_project_epoch(p, fresh);
   }
-  ac_observations_clear(ac);
+  if (includes == NULL) {
+    ac_observations_clear(ac);
+  } else {
+    for (size_t i = 0U; i < ac->observed_count;) {
+      femu_slice_t project = femu_slice_from_cstr(ac->observed[i].project);
+      if (includes(ctx, project)) ac_clear_project_observations(ac, project);
+      else i++;
+    }
+  }
+}
+
+void femu_appcheck_rotate_epochs(femu_appcheck_t *ac) {
+  femu_appcheck_rotate_epochs_where(ac, NULL, NULL);
 }
 
 bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appcheck_project_snapshot_t *snapshot,
@@ -772,7 +788,7 @@ bool femu_appcheck_prepare_session_transition(femu_appcheck_t *ac, femu_slice_t 
   return femu_appcheck_prepare_project_restore(ac, &empty, out);
 }
 
-void femu_appcheck_commit_session_creation(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared) {
+void femu_appcheck_commit_session_refresh(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared) {
   if (prepared == NULL) return;
   femu_slice_t project = femu_slice_from_cstr(prepared->copy.project);
   if (prepared->rotate) ac_install_project_epoch(ac_project_by_id(&ac->reg, project), prepared->epoch);
