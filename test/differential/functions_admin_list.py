@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=True):
+def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=True, after_enqueue=None):
     ready = scratch / "ready.json"
     argv = [str(binary), "up", "--only", "functions" if configured else "firestore",
             "--project", "demo-app", "--http-port", "0", "--firestore-port", "0",
@@ -65,7 +65,7 @@ def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=T
             created_times = {}
             for name, due in (("z-job", "2026-02-01T17:01:00.25+09:00"), ("a-job", "2026-02-01T08:00:30.250Z")):
                 msg = {"task": {"name": f"{queue}/{name}", "scheduleTime": due,
-                                "httpRequest": {"body": base64.b64encode(b'{"data":{}}').decode()}}}
+                                "httpRequest": {"body": base64.b64encode(json.dumps({"data": {"id": name}}).encode()).decode()}}}
                 post = Request(f"http://{tasks}/{queue}", data=json.dumps(msg).encode(),
                                headers={"Content-Type": "application/json"})
                 with urlopen(post, timeout=5) as response:
@@ -75,7 +75,8 @@ def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=T
             queued = read()
             tasks = next(row["pendingTasks"] for row in queued[1]["functions"] if row["name"] == "mQueue")
             assert {task["id"]: task["scheduleTime"] for task in tasks} == created_times
-            return snapshots + [queued]
+            later = [] if after_enqueue is None else after_enqueue(descriptor, read)
+            return snapshots + [queued] + later
         finally:
             child.stdin.close()
             try:

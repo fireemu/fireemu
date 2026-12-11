@@ -3164,6 +3164,12 @@ static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   if (rec->task_dispatch && rec->epoch == ob->epoch && ob->task_name_retired != NULL) {
     ob->task_name_retired(ob->task_name_context, rec);
   }
+  if (rec->state == FEMU_FN_EV_SUCCEEDED && !rec->task_dispatch) {
+    ob->succeeded_events_total += ob->succeeded_events_total != UINT64_MAX;
+  } else if (rec->state == FEMU_FN_EV_DEAD_LETTERED) {
+    uint64_t *total = rec->task_dispatch ? &ob->failed_tasks_total : &ob->dead_lettered_events_total;
+    *total += *total != UINT64_MAX;
+  }
   fn_outbox_push_history(ob, rec);
   if (rec->state == FEMU_FN_EV_DEAD_LETTERED) {
     fn_outbox_push_dead_letter(ob, rec);
@@ -3194,6 +3200,7 @@ static bool fn_outbox_retire_expired_task(femu_fn_outbox_t *outbox, uint32_t ind
   rec->state = (femu_fn_event_state_t)state;
   rec->finished_ms = now_ms;
   rec->task_finished_ms = task_now_ms;
+  outbox->failed_tasks_total += outbox->failed_tasks_total != UINT64_MAX;
   fn_outbox_retire_active_at(outbox, index);
   return true;
 }
@@ -3492,6 +3499,7 @@ void femu_fn_outbox_bump_epoch_and_clear(femu_fn_outbox_t *ob,
   ob->recent_head = 0U;
   ob->recent_count = 0U;
 
+  ob->failed_tasks_total = 0U;
   if (clear_history_and_logs) {
     ob->history_head = 0U;
     ob->history_count = 0U;
