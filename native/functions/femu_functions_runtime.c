@@ -3500,6 +3500,15 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
   return ok;
 }
 
+static bool rt_schedule_handler_running(const femu_fn_runtime_t *rt, const femu_fn_def_t *def) {
+  if (rt->outbox.running_count == 0U) return false;
+  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (record->state == FEMU_FN_EV_RUNNING && strcmp(record->function_name, def->name) == 0) return true;
+  }
+  return false;
+}
+
 static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
                                      int64_t now_ms_i64,
                                      uint64_t now_ms,
@@ -3516,7 +3525,9 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     if (now_ms_i64 <= def->last_scheduled_ms) {
       continue;
     }
-    if (!rt->outbox.background_triggers_enabled) {
+    /* A strict sweep drops occurrences that overlap an executing handler of this job.
+     * Enqueueing during this sweep only adds pending records; manual runs bypass this sweep. */
+    if (!rt->outbox.background_triggers_enabled || (rt_strict(rt) && rt_schedule_handler_running(rt, def))) {
       def->last_scheduled_ms = now_ms_i64;
       continue;
     }
