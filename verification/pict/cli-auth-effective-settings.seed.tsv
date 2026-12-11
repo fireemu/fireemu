@@ -1,0 +1,10 @@
+Profile	Sidecar	FileFlags	Override	Operation
+Emulator	Allow	Enabled	Absent	Read
+Strict	Absent	Enabled	Partial	Read
+Strict	Allow	Enabled	AllOff	Reset
+Emulator	Allow	Enabled	Absent	Reset
+Strict	Allow	Enabled	Absent	Named
+Emulator	Absent	Enabled	Partial	Named
+Emulator	Allow	Enabled	Absent	Named
+Strict	Absent	Disabled	AllOn	Reset
+Emulator	Absent	Disabled	AllOn	Read

@@ -302,8 +302,14 @@ def publication_failures(root, native, portctl):
         finally:
             blocked.chmod(0o700)
     with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
-        response = project_config(address, {"emailPrivacyConfig": {"enableImprovedEmailPrivacy": True}})
-        assert response["emailPrivacyConfig"]["enableImprovedEmailPrivacy"] is True
+        connection = http.client.HTTPConnection(address, timeout=5)
+        try:
+            route = f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=multiTenant.allowTenants"
+            connection.request("PATCH", route, json.dumps({"multiTenant": {"allowTenants": True}}), HEADERS)
+            response = connection.getresponse()
+            assert response.status == 200 and json.loads(response.read())["multiTenant"]["allowTenants"] is True
+        finally:
+            connection.close()
     assert artifact(previous) == original
     log = (root / "daemon.log").read_text()
     assert str(previous) in log and "unsupported Auth project settings edited during the run" in log

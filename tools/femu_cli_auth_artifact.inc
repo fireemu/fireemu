@@ -19,11 +19,13 @@ static const char k_artifact_accounts[] = "accounts.json";
 static const char k_artifact_config[] = "config.json";
 static const char k_artifact_settings[] = "fireemu-auth-settings.json";
 static const char k_artifact_manifest_json[] = "{\"auth\":{\"path\":\"auth_export\",\"version\":\"15.28.2\"},\"version\":\"15.28.2\"}";
-static const char k_auth_config_emulator[] = "{\"client\":{\"permissions\":{\"disabledUserDeletion\":false,\"disabledUserSignup\":false}},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":false},\"signIn\":{\"allowDuplicateEmails\":false}}";
-static const char k_auth_config_strict[] = "{\"client\":{\"permissions\":{\"disabledUserDeletion\":false,\"disabledUserSignup\":false}},\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":true},\"signIn\":{\"allowDuplicateEmails\":false}}";
-
-static const char *artifact_auth_config(bool improved_privacy) {
-  return improved_privacy ? k_auth_config_strict : k_auth_config_emulator;
+static bool artifact_write_project_json(const femu_auth_artifact_project_t *project, char *buf, size_t cap) {
+  const char *literal[] = {"false", "true"};
+  int n = snprintf(buf, cap, "{\"client\":{\"permissions\":{\"disabledUserDeletion\":%s,\"disabledUserSignup\":%s}},"
+                   "\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":%s},\"signIn\":{\"allowDuplicateEmails\":%s}}",
+                   literal[project->disable_deletion.enabled], literal[project->disable_signup.enabled],
+                   literal[project->email_privacy.enabled], literal[project->duplicate_emails.enabled]);
+  return n > 0 && (size_t)n < cap;
 }
 
 static bool artifact_default_auth_settings(const char *project, char *out, size_t cap) {
@@ -127,24 +129,58 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
 }
 
 typedef struct {
-  bool has_privacy;
-  bool improved_privacy;
+  femu_auth_artifact_project_t project;
   bool has_settings;
 } artifact_auth_config_t;
+
+/* An optional config object may omit known members. Never drop an unfamiliar member. */
+static bool artifact_config_keys(const femu_json_val_t *object, const char *first,
+                                 const char *second, const char *third) {
+  if (object == NULL) return true;
+  if (object->kind != FEMU_JSON_OBJECT) return false;
+  for (size_t i = 0U; i < object->u.object_val.count; i++) {
+    femu_slice_t key = object->u.object_val.members[i].key;
+    if (!femu_slice_eq(key, femu_slice_from_cstr(first)) &&
+        (second == NULL || !femu_slice_eq(key, femu_slice_from_cstr(second))) &&
+        (third == NULL || !femu_slice_eq(key, femu_slice_from_cstr(third)))) return false;
+  }
+  return true;
+}
+
+static bool artifact_config_flag(const femu_json_val_t *object, const char *name, femu_auth_artifact_flag_t *flag) {
+  const femu_json_val_t *value = femu_json_object_get(object, femu_slice_from_cstr(name));
+  if (value == NULL) return true;
+  if (value->kind != FEMU_JSON_BOOL) return false;
+  *flag = (femu_auth_artifact_flag_t){true, value->u.bool_val};
+  return true;
+}
 
 static bool artifact_load_config_at(int auth, femu_arena_t *arena, artifact_auth_config_t *config) {
   struct stat st;
   if (fstatat(auth, k_artifact_config, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno == ENOENT;
   if (!S_ISREG(st.st_mode)) return false;
-  if (artifact_canonical_file_matches(auth, k_artifact_config, artifact_auth_config(true), arena)) {
-    config->has_privacy = true;
-    config->improved_privacy = true;
-    return true;
+  femu_slice_t text = {0};
+  char *data = artifact_read_at(auth, k_artifact_config, &text);
+  if (data == NULL) return false;
+  femu_json_val_t root;
+  bool ok = femu_json_parse(text, arena, &root) == FEMU_JSON_OK &&
+            artifact_config_keys(&root, "client", "emailPrivacyConfig", "signIn");
+  if (ok) {
+    const femu_json_val_t *client = femu_json_object_get(&root, femu_slice_from_cstr("client"));
+    const femu_json_val_t *permissions = femu_json_object_get(client, femu_slice_from_cstr("permissions"));
+    const femu_json_val_t *privacy = femu_json_object_get(&root, femu_slice_from_cstr("emailPrivacyConfig"));
+    const femu_json_val_t *sign_in = femu_json_object_get(&root, femu_slice_from_cstr("signIn"));
+    ok = artifact_config_keys(client, "permissions", NULL, NULL) &&
+         artifact_config_keys(permissions, "disabledUserDeletion", "disabledUserSignup", NULL) &&
+         artifact_config_keys(privacy, "enableImprovedEmailPrivacy", NULL, NULL) &&
+         artifact_config_keys(sign_in, "allowDuplicateEmails", NULL, NULL) &&
+         artifact_config_flag(permissions, "disabledUserDeletion", &config->project.disable_deletion) &&
+         artifact_config_flag(permissions, "disabledUserSignup", &config->project.disable_signup) &&
+         artifact_config_flag(privacy, "enableImprovedEmailPrivacy", &config->project.email_privacy) &&
+         artifact_config_flag(sign_in, "allowDuplicateEmails", &config->project.duplicate_emails);
   }
-  if (!artifact_canonical_file_matches(auth, k_artifact_config, artifact_auth_config(false), arena)) return false;
-  config->has_privacy = true;
-  config->improved_privacy = false;
-  return true;
+  free(data);
+  return ok;
 }
 
 static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *accounts,
@@ -161,6 +197,7 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
         artifact_read_manifest(root, &arena) && artifact_load_config_at(auth, &arena, config) &&
         (!config->has_settings || (artifact_default_auth_settings(project, expected, sizeof(expected)) &&
                                    artifact_canonical_file_matches(auth, k_artifact_settings, expected, &arena)))) {
+      config->project.allow_tenants = config->has_settings;
       data = artifact_read_at(auth, k_artifact_accounts, accounts);
     }
     femu_arena_destroy(&arena);
@@ -364,17 +401,18 @@ static bool artifact_atomic_publish(int parent, const char *stage, const char *n
 }
 
 static bool artifact_fill_stage(int parent, const char *stage, const char *project,
-                                bool write_settings, bool improved_privacy, femu_slice_t accounts) {
+                                const femu_auth_artifact_project_t *settings_values, femu_slice_t accounts) {
   int root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0) return false;
   int auth = mkdirat(root, k_artifact_auth, 0700) == 0
                  ? openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-  char settings[512];
-  bool ok = auth >= 0 &&
+  char settings[512], config_json[256];
+  bool ok = auth >= 0 && artifact_write_project_json(settings_values, config_json, sizeof(config_json)) &&
             artifact_write_at(auth, k_artifact_accounts, accounts) &&
-            artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(artifact_auth_config(improved_privacy))) &&
-            (!write_settings || (artifact_default_auth_settings(project, settings, sizeof(settings)) &&
-                         artifact_write_at(auth, k_artifact_settings, femu_slice_from_cstr(settings)))) &&
+            artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(config_json)) &&
+            (!settings_values->allow_tenants ||
+             (artifact_default_auth_settings(project, settings, sizeof(settings)) &&
+              artifact_write_at(auth, k_artifact_settings, femu_slice_from_cstr(settings)))) &&
             artifact_write_at(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json));
   int failure = errno;
   if (auth >= 0) (void)close(auth);
@@ -395,7 +433,8 @@ static void artifact_discard_work_stage(int parent, const char *stage, const cha
 
 /* Write privately, then either reserve the destination or exchange it atomically with the captured target. */
 static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *path,
-                                     const char *project, bool write_settings, bool improved_privacy, femu_slice_t accounts,
+                                     const char *project, const femu_auth_artifact_project_t *settings_values,
+                                     femu_slice_t accounts,
                                      const char **operation) {
   if (target->present) {
     if (!artifact_open_same_identity(parent, target->name, &target->expected)) { errno = ESTALE; return false; }
@@ -410,7 +449,7 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
   char stage[64];
   (void)snprintf(stage, sizeof(stage), ".femu-auth-artifact-%016" PRIx64, nonce);
   if (mkdirat(parent, stage, 0700) != 0) return false;
-  if (!artifact_fill_stage(parent, stage, project, write_settings, improved_privacy, accounts) ||
+  if (!artifact_fill_stage(parent, stage, project, settings_values, accounts) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) {
     int failure = errno;
     artifact_discard_work_stage(parent, stage, path);
@@ -438,23 +477,23 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
 }
 
 static bool artifact_export_auth(const femu_server_t *srv, const artifact_destination_t *target,
-                                 const char *path, bool preserve_settings) {
+                                 const char *path, bool restored_allow_tenants) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
     fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': out of memory\n", path);
     return false;
   }
   femu_slice_t accounts;
-  const char *refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
+  femu_auth_artifact_project_t settings_values;
+  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, restored_allow_tenants, &settings_values);
+  if (refusal == NULL) refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
   bool ok = false;
   const char *operation = NULL;
   if (refusal == NULL) {
     int parent = artifact_make_parents(target->parent, target->missing_parents);
     if (parent >= 0) {
-      const femu_profile_t *profile = &srv->services.profile;
       ok = artifact_publish_auth_at(target, parent, path, srv->project_id,
-                                    preserve_settings || profile->kind == FEMU_PROFILE_STRICT,
-                                    profile->auth_improved_email_privacy, accounts, &operation);
+                                    &settings_values, accounts, &operation);
       int failure = errno;
       (void)close(parent);
       errno = failure;
