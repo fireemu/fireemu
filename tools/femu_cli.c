@@ -1129,6 +1129,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
   }
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
+  cfg->scheduler = c->scheduler;
   cfg->functions_max_running = c->functions_max_running;
   cfg->functions_date_configured = c->functions_date_configured;
   cfg->functions_date_virtual = c->functions_date_virtual;
