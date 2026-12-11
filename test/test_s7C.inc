@@ -277,11 +277,43 @@ static void s7c_acl_insert_row(bool strict, bool canonical, const char *body_kin
     CHECK(s3_call(&s, "POST", acl, "{\"entity\":\"allUsers\"}") == 400U);
     CHECK(s3_call(&s, "POST", acl, "{\"role\":\"READER\"}") == 400U);
     CHECK(s3_call(&s, "POST", acl, "{\"entity\":true,\"role\":17}") == 400U);
+    CHECK(s3_call(&s, "POST", acl, "{\"entity\":\"allUsers\",\"role\":17}") == 400U);
+    CHECK(s3_str_is(&s, "error.message", "Required"));
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
+    CHECK(s3_call(&s, "GET", S3_B "/o/a.txt", "") == 200U && s3_str_is(&s, "metageneration", "1"));
   }
   if (!strict && missing) {
     CHECK(s3_call(&s, "POST", acl, "{\"entity\":true,\"role\":17}") == 200U);
     CHECK(s3_str_is(&s, "id", mf_fmt(S3_BUCKET "/a.txt/%" PRIu64 "/allUsers", generation)));
   }
+  s2_close(&s);
+}
+
+static void s7c_acl_insert_oom(void) {
+  const char *acl = S3_B "/o/a.txt/acl";
+  const char *input = "{\"entity\":\"allUsers\",\"role\":\"READER\"}";
+  s2_env_t s;
+  s3_open_profile(&s, false);
+  CHECK(s3_upload(&s, "a.txt", "body") != 0U);
+
+  size_t refused = 0U;
+  bool succeeded = false;
+  for (size_t cap = 512U; cap <= 32768U; cap += 8U) {
+    femu_arena_t original = s.e.arena;
+    CHECK(femu_arena_init_bounded(&s.e.arena, cap, cap));
+    uint16_t status = s3_call(&s, "POST", acl, input);
+    bool oom = femu_slice_eq(g_s2.body, femu_slice_from_cstr("{\"error\":{\"code\":500,\"message\":\"Out of memory\"}}"));
+    bool failed = s.e.arena.allocation_failed;
+    femu_arena_destroy(&s.e.arena);
+    s.e.arena = original;
+    if (status == 200U) {
+      succeeded = true;
+      break;
+    }
+    CHECK(status == 500U && oom && failed);
+    refused++;
+  }
+  CHECK(refused > 0U && succeeded);
   s2_close(&s);
 }
 
@@ -299,6 +331,7 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_acl_insert(void) {
   }
   CHECK(feof(table) && rows >= 6U);
   CHECK(fclose(table) == 0);
+  s7c_acl_insert_oom();
 }
 
 /* --- Notes: the distinct undeclared buckets written (storage_permissive_gaps.rs:475) --- */
