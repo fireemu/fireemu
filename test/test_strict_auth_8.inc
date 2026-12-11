@@ -28,7 +28,8 @@
   X(test_strict_auth_8_sign_in_attributes)       \
   X(test_strict_auth_8_continuation_generation)  \
   X(test_strict_auth_8_prune_retired_pending) \
-  X(test_strict_auth_8_hook_configuration)
+  X(test_strict_auth_8_hook_configuration) \
+  X(test_strict_auth_8_saml_provider_admission)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -1324,6 +1325,65 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_hook_configuration(void) {
     x.e.svc.on_auth_blocking = NULL;
     x.e.svc.trigger_ctx = NULL;
     CHECK(a8_users(&x) == (accepted || before_sign_in ? 1L : 0L));
+    sac_close(&x.e);
+    seen++;
+  }
+  CHECK(feof(rows) && seen >= 5U);
+  CHECK(fclose(rows) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_8_saml_provider_admission(void) {
+  FILE *rows = fopen("verification/pict/auth-saml-provider-admission.tsv", "r");
+  CHECK(rows != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), rows) != NULL && strcmp(line, "Operation\tProvider\tProfile\n") == 0);
+  size_t seen = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char operation[12], provider[24], profile[12];
+    CHECK(sscanf(line, "%11s %23s %11s", operation, provider, profile) == 3);
+    bool uri = strcmp(operation, "uri") == 0;
+    bool enabled = strcmp(provider, "signed_request") == 0;
+    bool absent = strcmp(provider, "absent") == 0;
+    bool exact = strcmp(profile, "exact") == 0;
+    CHECK(uri || strcmp(operation, "fixture") == 0);
+    CHECK(enabled || absent || strcmp(provider, "disabled") == 0);
+    CHECK(exact || strcmp(profile, "strict") == 0);
+    a8_env_t x;
+    a8_open(&x, exact ? SAC_EXACT : SAC_STRICT);
+    if (!absent) {
+      const char *doc = sa5_fmt(&x.e, "{\"idpConfig\":{\"idpEntityId\":\"idp\",\"ssoUrl\":\"https://idp.example.test/login\","
+                                     "\"idpCertificates\":[{\"x509Certificate\":\"test-config\"}],\"signRequest\":true},"
+                                     "\"spConfig\":{\"spEntityId\":\"sp\",\"callbackUri\":\"https://app.example.test/return\"},"
+                                     "\"enabled\":%s}", enabled ? "true" : "false");
+      CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs",
+                      "inboundSamlConfigId=saml.fixture", doc) == 200U);
+    }
+    if (uri) {
+      static const char request[] = "{\"providerId\":\"saml.fixture\",\"continueUri\":\"https://app.example.test/return\"}";
+      uint16_t status = sac_client(&x.e, "createAuthUri", request);
+      if (enabled) {
+        CHECK(status == 501U && sac_has(&x.e, "Sign-in with IDP is not yet supported."));
+      } else {
+        CHECK(a8_is_refusal(&x, status, absent ? kA8NotFound : kA8Disabled));
+      }
+      if (!absent) {
+        status = sac_client(&x.e, "createAuthUri", "{\"providerId\":\"saml.fixture\"}");
+        CHECK(a8_is_refusal(&x, status, "MISSING_CONTINUE_URI"));
+        status = sac_client(&x.e, "createAuthUri", "{\"providerId\":\"saml.fixture\",\"continueUri\":\"/return\"}");
+        CHECK(a8_is_refusal(&x, status, "INVALID_CONTINUE_URI"));
+      }
+    } else {
+      x.e.svc.profile.auth_idp_assertions_signed = false;
+      const char *fixture = a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, ""));
+      const char *body = a8_body(&x, "saml.fixture", fixture, "", "");
+      if (enabled) {
+        CHECK(a8_signed_in(&x, body));
+        CHECK(strcmp(sa2_member(&x.e, "providerId"), "saml.fixture") == 0);
+      } else {
+        CHECK(a8_refused(&x, body, absent ? kA8NotFound : kA8Disabled));
+      }
+    }
+    CHECK(a8_users(&x) == (!uri && enabled ? 1L : 0L));
     sac_close(&x.e);
     seen++;
   }

@@ -95,6 +95,9 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              const char **out_content_type,
                              femu_slice_t *out_body);
 /* The shared provider router has applied the strict profile and owner check. */
+/* Looks up the registered SAML provider in the installed scope. */
+bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena,
+                                  bool *found, bool *enabled);
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
                              femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body);
