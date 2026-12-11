@@ -834,6 +834,22 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                         size_t *out_framed_len,
                                         bool *out_mutated,
                                         femu_grpc_producer_t **out_producer);
+/* The transport owns the opening metadata until the RPC ends. A known operation is admitted
+ * once after decoding its target, including when a held request is dispatched again. */
+typedef struct {
+  const char *operation;
+  uint8_t *value;
+  size_t value_len;
+  size_t value_count;
+  bool decided;
+} femu_grpc_appcheck_context_t;
+
+femu_slice_t femu_firestore_grpc_appcheck_project(const char *operation, femu_slice_t message);
+bool femu_services_grpc_admit_appcheck(femu_services_t *svc, femu_grpc_appcheck_context_t *context,
+                                      femu_slice_t auth_header, femu_slice_t project, femu_i128_t now,
+                                      femu_arena_t *arena, uint32_t *status, const char **message);
+void femu_services_grpc_stream_bind_appcheck(femu_grpc_listen_stream_t *listen, femu_grpc_write_stream_t *write,
+                                           femu_grpc_appcheck_context_t *context);
 
 /* Bidirectional gRPC `Listen` & `Write` stream lifecycle and step handlers */
 bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_server.h"
+#include "femu_grpc_appcheck_context.h"
 
 #ifndef C2PULSE
 
@@ -292,6 +293,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   }
   h2_stream_release_resp_wire(srv, st);
   femu_grpc_producer_free(st->response_producer);
+  free(st->appcheck.value);
   femu_services_listen_stream_destroy(st->listen_state);
   femu_services_write_stream_destroy(st->write_state);
   free(st->hdr_buf);
@@ -2804,6 +2806,14 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   uint8_t *framed = NULL;
   size_t framed_len = 0U;
   bool mutated = false;
+  if (st->appcheck.operation && !st->appcheck.decided) {
+    femu_slice_t project = femu_firestore_grpc_appcheck_project(st->appcheck.operation, pb_msg);
+    if (!femu_services_grpc_admit_appcheck(&srv->services, &st->appcheck, auth_hdr, project, now,
+                                          &srv->scratch_arena, &gstatus, &gmsg)) {
+      send_trailers_only_and_close_stream(srv, c, st, gstatus, gmsg);
+      return;
+    }
+  }
   if (c->product_port != 0U) {
     /* A product port's unary methods are the product's alone: none reaches Firestore's. */
     femu_server_grpc_unary_route_fn_t fn = srv->product_ops[c->product_port - 1U]->grpc_unary;
@@ -2868,28 +2878,21 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
       srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
 }
 
-/* App Check for one Firestore gRPC call (unary or bidi), decided once its request headers are complete and before
- * any message is read. Every `x-firebase-appcheck` value goes to the admission gate; the exact owner credential
- * bypasses. `false` once the denial has been sent. */
-static bool admit_grpc_appcheck(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st,
-                                const femu_h2_req_headers_t *hdrs) {
-  femu_slice_t values[4];
-  size_t count = 0U;
+/* The HPACK decoder borrows scratch storage. Preserve one token until the first request
+ * resolves the project. Duplicate fields are malformed independently of their contents. */
+static bool capture_grpc_appcheck(femu_grpc_appcheck_context_t *context, const femu_h2_req_headers_t *hdrs) {
+  femu_slice_t value = femu_slice_from_cstr("");
   for (size_t i = 0U; i < hdrs->extra_count; i++) {
     if (!hdr_name_ieq(hdrs->extras[i].name, "x-firebase-appcheck")) continue;
-    if (count < 4U) values[count] = hdrs->extras[i].value;
-    if (count < 4U) count++;
+    if (++context->value_count == 2U) return true;
+    value = hdrs->extras[i].value;
   }
-  bool owner = st->auth_hdr_len == 12U && memcmp(st->auth_hdr, "Bearer owner", 12U) == 0;
-  uint32_t status = 0U;
-  const char *message = NULL;
-  femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
-  if (femu_appcheck_gate_firestore_grpc(srv->services.appcheck, femu_slice_from_cstr(srv->project_id), owner, st->path,
-                                        values, count, now, &srv->scratch_arena, &status, &message)) {
-    return true;
-  }
-  send_trailers_only_and_close_stream(srv, c, st, status, message);
-  return false;
+  if (value.len == 0U || value.len > FEMU_APPCHECK_MAX_TOKEN_BYTES) return true;
+  context->value = malloc(value.len);
+  if (!context->value) return false;
+  memcpy(context->value, value.ptr, value.len);
+  context->value_len = value.len;
+  return true;
 }
 
 /* The `Origin` gate of an HTTP/2 request (reference `serve.rs` `has_forbidden_origin`, ahead of gRPC): refused with HTTP
@@ -2985,8 +2988,15 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   st->auth_hdr_len = hdrs.authorization.len;
   st->has_content_length = hdrs.has_content_length;
   st->expected_content_length = hdrs.content_length;
-  /* App Check gates Firestore's methods; a product port's are the product's. */
-  if (c->product_port == 0U && !admit_grpc_appcheck(srv, c, st, &hdrs)) return c->active; /* Denied: trailers-only PERMISSION_DENIED */
+  if (c->product_port == 0U &&
+      femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_FIRESTORE) != FEMU_APPCHECK_MODE_OFF) {
+    st->appcheck.operation = femu_firestore_grpc_appcheck_operation(
+        femu_slice_from_bytes((const uint8_t *)st->path, st->path_len));
+    if (st->appcheck.operation && !capture_grpc_appcheck(&st->appcheck, &hdrs)) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
+      return c->active;
+    }
+  }
 
   free(st->hdr_buf);
   st->hdr_buf = NULL;
@@ -3050,6 +3060,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
         return c->active;
       }
     }
+    femu_services_grpc_stream_bind_appcheck(st->listen_state, st->write_state, &st->appcheck);
     /* Send initial HTTP/2 response `HEADERS` (`:status 200`, `content-type: application/grpc`) */
     st->resp_waiting_window = true;
     try_flush_h2_stream_response(srv, c, st);

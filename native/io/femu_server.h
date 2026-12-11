@@ -129,6 +129,7 @@ typedef struct {
    * than 1 KiB, and production takes it (conformance R18 `auth-fs-cross/foreign-project`). */
   char auth_hdr[8192];
   size_t auth_hdr_len;
+  femu_grpc_appcheck_context_t appcheck;
 
   uint8_t *hdr_buf;
   size_t hdr_len;

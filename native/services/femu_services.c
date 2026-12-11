@@ -9,6 +9,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
 #include "femu_appcheck.h"
+#include "femu_grpc_appcheck_context.h"
 #include "femu_bearer.h"
 #include "femu_session_scope.h"
 
@@ -6914,50 +6915,6 @@ static femu_bearer_verdict_t fs_foreign_run_query_caller(femu_services_t *svc,
   femu_bearer_verdict_t verdict = femu_bearer_check_claims(svc, &policy, arena, signed_result);
   femu_session_store_leave(svc, &scope);
   return verdict;
-}
-
-/* The project of a Firestore resource name (`projects/{p}/databases/...`); empty when it names none. */
-static femu_slice_t fs_resource_project(femu_slice_t resource) {
-  static const char kPrefix[] = "projects/";
-  size_t n = sizeof(kPrefix) - 1U;
-  // tmt:ignore[comparison-boundary,comparison-margin] 'projects/' alone names no project either way; a shorter resource is only read past its end
-  if (resource.len <= n || memcmp(resource.ptr, kPrefix, n) != 0) return femu_slice_from_bytes(NULL, 0U);
-  size_t end = n;
-  // tmt:ignore[comparison-boundary] end <= len only reads one byte past the resource
-  while (end < resource.len && resource.ptr[end] != '/') end++;
-  return femu_slice_from_bytes(resource.ptr + n, end - n);
-}
-
-/* The first length-delimited field 1 of a protobuf message; empty when it has none. */
-static femu_slice_t pb_first_field1(femu_slice_t pb) {
-  uint32_t pos = 0U, lim = (uint32_t)pb.len;
-  // tmt:ignore[comparison-boundary,comparison-margin] a field 1 needs two bytes or more, and a tag read at lim fails: the scan ends the same
-  while (pos < lim) {
-    uint32_t fno = 0U, next = 0U;
-    uint8_t wt = 0U;
-    if (FemuPbWire_pb_read_tag((uint8_t *)(uintptr_t)pb.ptr, lim, pos, lim, &fno, &wt, &next) != 0U) break;
-    pos = next;
-    if (wt == 2U) {
-      uint32_t pf = 0U, pl = 0U;
-      if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)pb.ptr, lim, pos, lim, &pf, &pl) != 0U) break;
-      if (fno == 1U) return femu_slice_from_bytes(pb.ptr + pf, (size_t)(pl - pf));
-      pos = pl;
-    } else {
-      uint32_t sn = 0U;
-      if (FemuPbWire_pb_skip_payload((uint8_t *)(uintptr_t)pb.ptr, lim, wt, pos, lim, &sn) != 0U) break;
-      pos = sn;
-    }
-  }
-  return femu_slice_from_bytes(NULL, 0U);
-}
-
-/* The project a Firestore gRPC request names (reference `service.rs`, `caller`: the resource each method names):
- * its field 1 (`name`, `parent` or `database`), or for `UpdateDocument` its document's name. Empty when it names
- * none, which leaves the emulator's own project. */
-static femu_slice_t pb_request_project(femu_slice_t rpc, femu_slice_t pb_req) {
-  femu_slice_t resource = pb_first_field1(pb_req);
-  if (femu_slice_eq(rpc, femu_slice_from_cstr("UpdateDocument"))) resource = pb_first_field1(resource);
-  return fs_resource_project(resource);
 }
 
 /* --- Query-String & REST StructuredQuery / Commit Parsers --- */
@@ -16184,6 +16141,78 @@ size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t 
   return 2U;
 }
 
+bool femu_services_grpc_admit_appcheck(femu_services_t *svc, femu_grpc_appcheck_context_t *context,
+                                      femu_slice_t auth_header, femu_slice_t project, femu_i128_t now,
+                                      femu_arena_t *arena, uint32_t *status, const char **message) {
+  if (!context || !context->operation || context->decided) return true;
+  /* Two field instances classify as malformed regardless of their bytes. */
+  femu_slice_t values[2] = {femu_slice_from_bytes(context->value, context->value_len), {0}};
+  bool owner = femu_slice_eq(auth_header, femu_slice_from_cstr("Bearer owner"));
+  bool allowed = femu_appcheck_gate_firestore_grpc(svc->appcheck, project, owner, context->operation,
+      values, context->value_count, now, arena, status, message);
+  free(context->value);
+  context->value = NULL;
+  context->value_len = 0U;
+  context->decided = allowed;
+  return allowed;
+}
+
+/* Stream admission follows database_parent: ill-formed IDs fail while resolving the
+ * opening request, before an App Check observation or any user credential check. */
+static bool grpc_stream_parent_ids(femu_slice_t project, femu_slice_t database, femu_arena_t *arena,
+                                   uint32_t *status, const char **message) {
+  if (!fs_lowercase_hyphenated_id_is_valid(project)) {
+    *status = FEMU_GRPC_INVALID_ARGUMENT;
+    if (project.len > 63U) {
+      *message = fs_fmt(arena, "invalid parent: identifier is %zu UTF-8 bytes, maximum is 63", project.len);
+    } else {
+      *message = "invalid parent: identifier starts or ends with '-'";
+      for (size_t i = 0U; i < project.len; i++) {
+        uint8_t c = project.ptr[i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') continue;
+        *message = fs_fmt(arena, "invalid parent: invalid character at byte offset %zu", i);
+        break;
+      }
+    }
+  } else if (!fs_database_id_is_valid(database)) {
+    *status = FEMU_GRPC_NOT_FOUND;
+    *message = fs_unknown_database_text(arena, project, database);
+  } else {
+    return true;
+  }
+  if (!*message) {
+    *status = FEMU_GRPC_INTERNAL;
+    *message = "Out of memory";
+  }
+  return false;
+}
+
+/* A singular protobuf resource takes the last supplied value. Repeated message fields merge:
+ * an UpdateDocument fragment that omits the name preserves the earlier fragment's name. */
+static femu_slice_t grpc_request_resource(femu_slice_t operation, femu_slice_t message) {
+  femu_slice_t resource = femu_slice_from_bytes(NULL, 0U);
+  bool nested = femu_slice_eq(operation, femu_slice_from_cstr("UpdateDocument"));
+  uint32_t pos = 0U;
+  grpc_pb_field_t field;
+  while (pos < message.len && grpc_pb_next_field(message, &pos, &field)) {
+    if (field.number != 1U || field.wire_type != 2U) continue;
+    if (!nested) {
+      resource = field.bytes;
+      continue;
+    }
+    uint32_t inner = 0U;
+    grpc_pb_field_t member;
+    while (inner < field.bytes.len && grpc_pb_next_field(field.bytes, &inner, &member)) {
+      if (member.number == 1U && member.wire_type == 2U) resource = member.bytes;
+    }
+  }
+  return resource;
+}
+
+femu_slice_t femu_firestore_grpc_appcheck_project(const char *operation, femu_slice_t message) {
+  return fs_resource_project(grpc_request_resource(femu_slice_from_cstr(operation), message));
+}
+
 bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                         femu_slice_t grpc_path,
                                         femu_slice_t auth_header,
@@ -16215,7 +16244,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, pb_request_project(rpc, pb_req), now, arena, &auth, &admin_bypass,
+  femu_slice_t resource = grpc_request_resource(rpc, pb_req);
+  if (!fs_extract_bearer(svc, auth_header, fs_resource_project(resource), now, arena, &auth, &admin_bypass,
                          &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
@@ -16235,8 +16265,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
   {
     /* The database every method names in its field 1 (`UpdateDocument`: its document's name) must exist. */
-    femu_slice_t resource = pb_first_field1(pb_req);
-    if (femu_slice_eq(rpc, femu_slice_from_cstr("UpdateDocument"))) resource = pb_first_field1(resource);
     femu_slice_t rproj, rdb;
     /* Under the emulator profile every method keeps its own reading of a malformed name. */
     if (fs_resource_database(resource, &rproj, &rdb)) {
@@ -17670,6 +17698,7 @@ bool femu_services_dispatch_grpc_unary(femu_services_t *svc,
 /* --- Bidirectional gRPC `Write` Stream (`google.firestore.v1.Firestore/Write`) --- */
 
 struct femu_grpc_write_stream {
+  femu_grpc_appcheck_context_t *appcheck;
   bool handshake_done;
   uint64_t incarnation;
   char *project_id;
@@ -17722,16 +17751,6 @@ bool femu_services_write_stream_step(femu_services_t *svc,
     return true;
   }
 
-  femu_cel_auth_t auth;
-  bool admin_bypass = false;
-  femu_slice_t ws_project = ws->project_id != NULL ? femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len)
-                                                   : fs_resource_project(pb_first_field1(pb_msg));
-  femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
-    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
-    return true;
-  }
-
   /* `WriteRequest { 1: string database, 2: string stream_id, 3: repeated Write writes, 4: bytes stream_token }` */
   femu_slice_t db_res = femu_slice_from_cstr("");
   femu_slice_t stream_id = femu_slice_from_cstr("");
@@ -17772,6 +17791,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
     }
   }
 
+  femu_slice_t proj, db;
   if (!ws->handshake_done) {
     if (stream_id.len > 0U) {
       *out_grpc_status = 9U; /* FAILED_PRECONDITION */
@@ -17783,12 +17803,26 @@ bool femu_services_write_stream_step(femu_services_t *svc,
       *out_grpc_msg = "resuming a stream not supported";
       return true;
     }
-    femu_slice_t proj, db;
     if (wcnt > 0U || !parse_database_resource_name(db_res, &proj, &db)) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
       *out_grpc_msg = "Write handshake requires database and empty writes";
       return true;
     }
+    if (!grpc_stream_parent_ids(proj, db, arena, out_grpc_status, out_grpc_msg)) return true;
+    if (!femu_services_grpc_admit_appcheck(svc, ws->appcheck, auth_header, proj, now, arena,
+                                         out_grpc_status, out_grpc_msg)) return true;
+  }
+  femu_cel_auth_t auth;
+  bool admin_bypass = false;
+  femu_slice_t ws_project = ws->project_id != NULL ? femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len)
+                                                   : proj;
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
+    return true;
+  }
+
+  if (!ws->handshake_done) {
     {
       bool live = false;
       femu_svc_err_t admit = svc->profile.kind == FEMU_PROFILE_STRICT ? fs_admit_database(svc, proj, db, arena)
@@ -17870,8 +17904,8 @@ bool femu_services_write_stream_step(femu_services_t *svc,
     next_acked_seq = tok_seq;
   }
 
-  femu_slice_t proj = femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len);
-  femu_slice_t db = femu_slice_from_bytes((const uint8_t *)ws->database_id, ws->database_id_len);
+  proj = femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len);
+  db = femu_slice_from_bytes((const uint8_t *)ws->database_id, ws->database_id_len);
   uint64_t prev_mut = svc->mutation_seq;
 
   fs_write_op_t *ops = NULL;
@@ -18016,6 +18050,7 @@ typedef struct {
 } listen_target_t;
 
 struct femu_grpc_listen_stream {
+  femu_grpc_appcheck_context_t *appcheck;
   bool bound_db;
   uint64_t incarnation;
   char *project_id;
@@ -18026,6 +18061,12 @@ struct femu_grpc_listen_stream {
   size_t auth_hdr_len;
   listen_target_t targets[FEMU_MAX_LISTEN_TARGETS];
 };
+
+void femu_services_grpc_stream_bind_appcheck(femu_grpc_listen_stream_t *listen, femu_grpc_write_stream_t *write,
+                                           femu_grpc_appcheck_context_t *context) {
+  if (listen) listen->appcheck = context;
+  if (write) write->appcheck = context;
+}
 
 static void listen_free_view(listen_doc_snap_t *view, size_t cnt) {
   if (view == NULL) return;
@@ -18357,16 +18398,6 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
     ls->auth_hdr_len = auth_header.len;
   }
 
-  femu_cel_auth_t auth;
-  bool admin_bypass = false;
-  femu_slice_t ls_project = ls->bound_db ? femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len)
-                                         : fs_resource_project(pb_first_field1(pb_msg));
-  femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
-    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
-    return true;
-  }
-
   /* `ListenRequest { 1: string database, 2: Target add_target, 3: int32 remove_target, 4: labels }` */
   femu_slice_t db_res = femu_slice_from_cstr("");
   bool has_add = false, has_rem = false;
@@ -18426,13 +18457,28 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
     }
   }
 
+  femu_slice_t proj, db;
   if (!ls->bound_db) {
-    femu_slice_t proj, db;
     if (!parse_database_resource_name(db_res, &proj, &db)) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
       *out_grpc_msg = "Listen requires database on first request";
       return true;
     }
+    if (!grpc_stream_parent_ids(proj, db, arena, out_grpc_status, out_grpc_msg)) return true;
+    if (!femu_services_grpc_admit_appcheck(svc, ls->appcheck, auth_header, proj, now, arena,
+                                         out_grpc_status, out_grpc_msg)) return true;
+  }
+  femu_cel_auth_t auth;
+  bool admin_bypass = false;
+  femu_slice_t ls_project = ls->bound_db ? femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len)
+                                         : proj;
+  femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+    *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
+    return true;
+  }
+
+  if (!ls->bound_db) {
     {
       bool live = false;
       femu_svc_err_t admit = svc->profile.kind == FEMU_PROFILE_STRICT ? fs_admit_database(svc, proj, db, arena)
