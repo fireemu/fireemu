@@ -387,7 +387,7 @@ typedef struct {
   bool task_dispatch;
   char task_region[64];
   uint32_t task_queue_index;
-  uint64_t task_watchdog_mono_ms;
+  uint64_t watchdog_mono_ms;
   bool task_strict;
   bool task_name_released;
   bool task_has_schedule;
