@@ -294,6 +294,7 @@ done
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
 harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 
+harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 2"
@@ -386,6 +387,7 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "-Inative/
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "-Inative/rtdb" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
+harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end

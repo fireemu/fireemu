@@ -1,0 +1,8 @@
+Profile: strict, emulator
+Expect: yes, no
+Arrival: head, split, coalesced
+Outcome: complete, early, waiting, timeout, eof, reset
+Size: boundary, large
+Route: commit, query
+IF [Outcome] = "early" THEN [Size] = "large" AND [Route] = "query";
+IF [Outcome] = "waiting" THEN [Size] = "large" AND [Route] = "commit";

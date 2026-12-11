@@ -10298,7 +10298,7 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   CHECK(strcmp(pre_reset_up, post_reset_up) != 0);
 
   /* Transport body limit: Storage route allows > 11 MiB up to 16 MiB and rejects > 16 MiB+64 KiB with `413`,
-   * whereas Firestore route rejects > 11,534,336 B immediately on header parse with `400`! */
+   * whereas Firestore waits for the oversized body before its `400` response. */
   n = snprintf(req, sizeof(req),
                "POST /v0/b/b1/o?name=huge.bin HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Length: 20000000\r\nConnection: close\r\n\r\n");
@@ -10309,10 +10309,18 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   n = snprintf(req, sizeof(req),
                "POST /v1/projects/demo-test/databases/(default)/documents/c HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Length: 12000000\r\nConnection: close\r\n\r\n");
-  rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL &&
-        strstr((const char *)resp, "11534336") != NULL);
+  int over_fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(over_fd >= 0);
+  struct sockaddr_in over_addr = {0};
+  over_addr.sin_family = AF_INET;
+  over_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  over_addr.sin_port = htons(fport);
+  CHECK(connect(over_fd, (const struct sockaddr *)&over_addr, sizeof(over_addr)) == 0);
+  CHECK(write(over_fd, req, (size_t)n) == n);
+  for (int turn = 0; turn < 20; turn++) (void)femu_server_step(&srv, 1);
+  CHECK(recv(over_fd, resp, sizeof(resp), MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  close(over_fd);
+  (void)femu_server_step(&srv, 1);
 
   femu_server_destroy(&srv);
 }
@@ -20164,6 +20172,27 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
 
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/err/a", "", "owner",
                 "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/bad%2Finside", "documentId=x", "owner",
+                "{\"fields\":{}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id \\\"bad/inside\\\" is invalid because it contains \\\"/\\\"."));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/err/a/bad%2finside", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id \\\"bad/inside\\\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/bad%2Fparent/a/bad%2Finside", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "encoded '/' in a path segment"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/%2E", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "identifier must not be '.' or '..'"));
+
+  char boundary[sizeof(FSC_DOCS) + 8194U] = FSC_DOCS "/";
+  const size_t prefix = strlen(boundary);
+  memset(boundary + prefix, 'a', 8190U);
+  memcpy(boundary + prefix + 8189U, "%2F", 4U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", boundary, "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id"));
+  boundary[prefix + 8189U] = 'a';
+  memcpy(boundary + prefix + 8190U, "%2F", 4U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", boundary, "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "encoded '/' in a path segment"));
 
   /* An unknown custom method, a known one with another HTTP method, and a method the route table
    * has no entry for all answer the plain-text 404 (reference `rest/mod.rs` `not_found_text`). */

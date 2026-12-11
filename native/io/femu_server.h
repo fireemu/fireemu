@@ -251,6 +251,9 @@ typedef struct {
   femu_slice_t wc_discard_query;
   femu_slice_t wc_discard_origin;
   bool wc_discard_listen;
+  bool wc_discard_rest;
+  bool wc_discard_responded;
+  uint64_t wc_discard_after;
 } femu_conn_t;
 
 typedef struct {
@@ -501,6 +504,7 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
 bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len);
 size_t femu_fs_webchannel_max_body(femu_server_t *srv);
 bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
+bool femu_fs_http_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool commit);
 void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c);
 int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms);
 /* Resume at most one batch from a previous reactor boundary; true makes the following poll nonblocking. */

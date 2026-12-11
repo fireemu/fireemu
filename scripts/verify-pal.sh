@@ -108,6 +108,9 @@ verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
 verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
+verify_kernel "femu_http_drain" "native/io/femu_server.c" \
+  femu_http_drain_take
+
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
 
@@ -167,6 +170,7 @@ verify_kernel "femu_cel" "native/cel/femu_cel.c" \
   femu_cel_budget_charge femu_cel_i64_div_safe femu_cel_i64_neg_safe femu_cel_rules_limits_valid femu_cel_stack_can_push femu_cel_step_kleene_binop
 
 # Pipeline scan-order path suffix bounds.
+verify_kernel "femu_fs_create_collection" "native/services/femu_fs_create_collection_path.h" femu_fs_create_collection_slash_eligible
 verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name
 
 # 12. femu_tx_pal.h + femu_storage_pal.h + femu_services.c (12 kernels)
