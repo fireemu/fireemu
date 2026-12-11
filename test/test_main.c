@@ -19946,6 +19946,23 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
     CHECK(framed[5] == (empty ? 0x1aU : 0x12U));
     if (!empty && strcmp(stage, "Select") == 0) CHECK(fsc_has(femu_slice_from_bytes(framed, framed_len), "out"));
     if (!empty && strcmp(stage, "Select") != 0) CHECK(fsc_has(femu_slice_from_bytes(framed, framed_len), "/pipe/"));
+    /* Mutating the live collection and recycling its request arena preserve the captured batch. */
+    if (strcmp(stage, "Collection") == 0 && !empty) {
+      femu_grpc_producer_t *producer = NULL;
+      uint8_t *frame = NULL;
+      size_t len = 0U;
+      CHECK(femu_services_dispatch_grpc_streaming(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+        femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &frame, &len,
+        &mutated, &producer));
+      CHECK(status == 0U && producer && !femu_grpc_producer_done(producer) && !frame && !len);
+      femu_arena_reset_state(&arena);
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"stringValue\":\"changed\"}}}", &body) == 200U);
+      CHECK(femu_grpc_producer_next(producer, &frame, &len));
+      CHECK(len == framed_len && memcmp(framed, frame, len) == 0 && femu_grpc_producer_done(producer));
+      free(frame);
+      CHECK(femu_grpc_producer_next(producer, &frame, &len) && !frame && !len);
+      femu_grpc_producer_free(producer);
+    }
     free(framed);
     if (rows == 0U) {
       femu_arena_t small; CHECK(femu_arena_init_bounded(&small, 64U, 64U));

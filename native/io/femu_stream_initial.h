@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "pal.h"
 
@@ -26,6 +27,13 @@ static inline bool femu_stream_initial_fits(size_t used, size_t capacity, size_t
   _ensures(return == (used <= budget && capacity <= budget - used))
 {
   return used <= budget && capacity <= budget - used;
+}
+
+/* A DATA frame needs both peer credits, a nine-byte header, and at least one payload byte. */
+static inline bool femu_h2_can_pull(int64_t stream_credit, int64_t connection_credit, size_t queued, size_t high_water)
+  _ensures(return == (stream_credit > 0 && connection_credit > 0 && queued < high_water && high_water - queued > 9))
+{
+  return stream_credit > 0 && connection_credit > 0 && queued < high_water && high_water - queued > 9U;
 }
 
 #endif
