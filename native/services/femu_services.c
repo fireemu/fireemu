@@ -444,7 +444,8 @@ static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc,
       if (fresh) free(item);
       return NULL;
     }
-    fs_timeline_add_history(item, svc->firestore_store, femu_i128_from_sec_nanos(-62135596800LL, 0U));
+    femu_i128_t baseline = item->has_commit ? item->commit_ns : femu_i128_from_sec_nanos(-62135596800LL, 0U);
+    fs_timeline_add_history(item, svc->firestore_store, baseline);
   }
   if (fresh) {
     item->next = svc->fs_timelines;
@@ -460,14 +461,14 @@ static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *it
   fs_timeline_add_history(item, svc->firestore_store, commit_ns);
 }
 
-static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source) {
+static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, bool retain_history) {
   femu_fs_timeline_t *copy = fs_timeline_alloc(source->project, source->database);
   if (copy == NULL) return NULL;
   copy->has_commit = source->has_commit;
-  copy->has_read = source->has_read;
+  copy->has_read = retain_history && source->has_read;
   copy->commit_ns = source->commit_ns;
   copy->read_ns = source->read_ns;
-  if (source->history != NULL) {
+  if (retain_history && source->history != NULL) {
     copy->history = (femu_tx_history_entry_t *)calloc(FEMU_TX_HISTORY_SLOTS, sizeof(*copy->history));
     if (copy->history == NULL) {
       free(copy);
@@ -494,7 +495,10 @@ static bool fs_timeline_copy_list(const femu_services_t *svc, const femu_slice_t
   *out = NULL;
   for (; list != NULL; list = list->next) {
     if (svc != NULL && !fs_timeline_in_scope(svc, list, project)) continue;
-    femu_fs_timeline_t *item = fs_timeline_clone(list);
+    /* A named snapshot retains the visible root and commit time. Earlier versions are compacted on restore. */
+    bool retain_history = project == NULL;
+    if (!retain_history && !list->has_commit) continue;
+    femu_fs_timeline_t *item = fs_timeline_clone(list, retain_history);
     if (item == NULL) {
       femu_fs_timeline_list_destroy(*out);
       *out = NULL;
@@ -544,14 +548,16 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
   while (*at != NULL) {
     femu_fs_timeline_t *item = *at;
     if (femu_slice_eq(item->project, project) && femu_slice_eq(item->database, database)) {
-      if (keep_commit && item->history != NULL) {
-        for (size_t i = 0U; i < FEMU_TX_HISTORY_SLOTS; i++) {
-          if (item->history[i].valid) femu_btree_destroy(&item->history[i].tree);
-          item->history[i].valid = false;
+      if (keep_commit && item->has_commit) {
+        if (item->history != NULL) {
+          for (size_t i = 0U; i < FEMU_TX_HISTORY_SLOTS; i++) {
+            if (item->history[i].valid) femu_btree_destroy(&item->history[i].tree);
+            item->history[i].valid = false;
+          }
+          item->history_head = 0U;
+          fs_timeline_add_history(item, svc->firestore_store, item->commit_ns);
         }
-        item->history_head = 0U;
         item->has_read = false;
-        fs_timeline_add_history(item, svc->firestore_store, item->commit_ns);
       } else {
         *at = item->next;
         item->next = NULL;
@@ -7961,7 +7967,7 @@ static femu_svc_err_t observe_firestore_read_ns(femu_services_t *svc, femu_slice
   return FEMU_SVC_OK;
 }
 
-static femu_svc_err_t resolve_read_time_tree(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                              femu_i128_t req_read_ns, femu_i128_t now,
                                              const femu_cow_btree_t **out_tree) {
   femu_i128_t upper = eff_firestore_now(svc, proj, db, now);
@@ -7975,14 +7981,20 @@ static femu_svc_err_t resolve_read_time_tree(const femu_services_t *svc, femu_sl
     return FEMU_SVC_OK;
   }
   const femu_tx_history_entry_t *best = NULL;
-  for (size_t i = 0U; i < FEMU_TX_HISTORY_SLOTS; i++) {
-    const femu_tx_history_entry_t *entry = &item->history[i];
-    if (entry->valid && femu_i128_cmp(entry->commit_ns, req_read_ns) <= 0 &&
-        (best == NULL || femu_i128_cmp(entry->commit_ns, best->commit_ns) > 0)) {
-      best = entry;
+  if (item->history != NULL) {
+    for (size_t i = 0U; i < FEMU_TX_HISTORY_SLOTS; i++) {
+      const femu_tx_history_entry_t *entry = &item->history[i];
+      if (entry->valid && femu_i128_cmp(entry->commit_ns, req_read_ns) <= 0 &&
+          (best == NULL || femu_i128_cmp(entry->commit_ns, best->commit_ns) > 0)) {
+        best = entry;
+      }
     }
   }
-  if (best == NULL) return FEMU_SVC_ERR_FAILED_PRECONDITION;
+  if (best == NULL) {
+    svc->fs_err_detail = "The requested 'read_time' is no longer retained by this database.";
+    svc->fs_err_detail_code = FEMU_SVC_ERR_FAILED_PRECONDITION;
+    return FEMU_SVC_ERR_FAILED_PRECONDITION;
+  }
   *out_tree = &best->tree;
   return FEMU_SVC_OK;
 }

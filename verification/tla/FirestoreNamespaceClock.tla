@@ -66,7 +66,7 @@ Read(scope, t) ==
 
 Capture(scope) ==
   /\ count < MaxOps
-  /\ saved' = [saved EXCEPT ![scope] = [floor |-> floors[scope], ref |-> refs[scope], history |-> localHistory[scope]]]
+  /\ saved' = [saved EXCEPT ![scope] = [floor |-> 0, ref |-> refs[scope], history |-> <<Last(localHistory[scope])>>]]
   /\ count' = count + 1
   /\ UNCHANGED <<floors, refs, localHistory, globalHistory, badFloor, badReplay>>
 

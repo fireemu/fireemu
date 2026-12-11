@@ -16,6 +16,7 @@
   X(test_strict_firestore_3_zero_count_pict) \
   X(test_strict_firestore_3_count_clock_pict) \
   X(test_strict_firestore_3_namespace_clock_pict) \
+  X(test_strict_firestore_3_named_snapshot_clock) \
   X(test_strict_firestore_3_name_cursor_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
   X(test_strict_firestore_3_grpc_admin) \
@@ -895,6 +896,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_namespace_clock_pict(void
         snprintf(path, sizeof(path), "%s/items/second-seed", target);
         CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{\"fields\":{}}", &rb) == 200U);
       }
+    } else {
+      c.now = frozen;
+      char empty_replay[384];
+      snprintf(empty_replay, sizeof(empty_replay), "{\"readTime\":\"%s\",%s", instant, aggregate + 1);
+      snprintf(path, sizeof(path), "%s:runAggregationQuery", target);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", path, "", "owner", empty_replay, &rb) == 200U);
+      CHECK(fsc_has(rb, "\"c\":{\"integerValue\":\"0\"}"));
     }
     c.now = frozen;
     for (unsigned i = 0U; i < writes; i++) {
@@ -933,6 +941,43 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_namespace_clock_pict(void
   }
   CHECK(ferror(table) == 0 && fclose(table) == 0 && cases > 0U);
 }
+
+#define SF3_CLOCK_TARGET "/v1/projects/p2/databases/(default)/documents"
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_named_snapshot_clock(void) {
+  static const char aggregation[] =
+      "{\"readTime\":\"%s\",\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+      "\"aggregations\":[{\"alias\":\"c\",\"count\":{}}]}}";
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  femu_session_registry_t *registry = femu_sessions_create("p1", false);
+  CHECK(registry != NULL);
+  femu_slice_t project = femu_slice_from_cstr("p2");
+  femu_session_request_t request = {.has_project = true, .project = project};
+  CHECK(femu_sessions_add(registry, &request, NULL, 0U) == 200U);
+  c.svc.profile.auth_sessions = registry;
+  femu_slice_t rb;
+  char earlier[FEMU_RFC3339_MAX_BYTES], captured[FEMU_RFC3339_MAX_BYTES], body[384];
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_CLOCK_TARGET "/items/first", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "updateTime", earlier, sizeof(earlier)));
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_CLOCK_TARGET "/items/second", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(fsc_json_str(rb, "updateTime", captured, sizeof(captured)));
+  femu_slice_t snapshot = femu_slice_from_cstr("clock");
+  CHECK(femu_session_scope_capture(&c.svc, registry, project, snapshot, captured, NULL, NULL) == 200U);
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_CLOCK_TARGET "/items/third", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  CHECK(femu_session_scope_restore(&c.svc, registry, project, snapshot, NULL) == 200U);
+  snprintf(body, sizeof(body), aggregation, earlier);
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", SF3_CLOCK_TARGET ":runAggregationQuery", "", "owner", body, &rb) == 400U);
+  CHECK(fsc_has(rb, "The requested 'read_time' is no longer retained by this database."));
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_CLOCK_TARGET "/items/fourth", "", "owner", "{\"fields\":{}}", &rb) == 200U);
+  snprintf(body, sizeof(body), aggregation, captured);
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", SF3_CLOCK_TARGET ":runAggregationQuery", "", "owner", body, &rb) == 200U);
+  CHECK(fsc_has(rb, "\"c\":{\"integerValue\":\"2\"}"));
+  c.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(registry);
+  sf_close(&c);
+}
+
+#undef SF3_CLOCK_TARGET
 
 /* Only a strict cursor ordered by the document name requires a reference at that position. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_name_cursor_pict(void) {

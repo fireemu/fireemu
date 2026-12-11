@@ -347,7 +347,7 @@ typedef struct {
 
 typedef struct femu_fs_timeline femu_fs_timeline_t;
 
-/* --- Unified Stateful Services Container (CoW B+Tree backed for O(1) Snapshots) --- */
+/* --- Unified Stateful Services Container (CoW document roots and namespace histories) --- */
 
 typedef struct {
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */

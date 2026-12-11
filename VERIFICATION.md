@@ -107,7 +107,7 @@ An ordinary count-only aggregation samples the latest snapshot time without esta
 
 ### Firestore clock isolation
 
-The commit floor, observed read floor, and bounded history ring belong to a Firestore project/database namespace. Historical entries retain copy-on-write views of the shared document tree, and lookups use the requested namespace's ring. A checkpoint retains the applicable namespace histories alongside the existing document and service state. The `FirestoreNamespaceClock` model checks bounded interleavings of reads, writes and checkpoint restoration. Its two negative configurations expose a shared clock floor and a shared chronological history independently. The model abstracts B+Tree ownership, while the REST and lifecycle suites exercise the implementation.
+The commit floor, observed read floor, and bounded history ring belong to a Firestore project/database namespace. Historical entries retain copy-on-write views of the shared document tree, and lookups use the requested namespace's ring. A default checkpoint retains the applicable namespace histories. A named session snapshot keeps only the visible document view and each database's last commit time, following the Rust snapshot's history boundary and visible-document byte estimate. The `FirestoreNamespaceClock` model checks bounded interleavings of reads, writes and checkpoint restoration. Its two negative configurations expose a shared clock floor and a shared chronological history independently. The model abstracts B+Tree ownership, while the REST and lifecycle suites exercise the implementation.
 
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
