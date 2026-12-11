@@ -3950,11 +3950,11 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
 }
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
-  return femu_server_init_with_auth_import(srv, cfg, femu_slice_from_bytes(NULL, 0U));
+  return femu_server_init_with_auth_import(srv, cfg, femu_slice_from_bytes(NULL, 0U), NULL);
 }
 
 bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_config_t *cfg,
-                                       femu_slice_t auth_accounts) {
+                                       femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings) {
   if (srv == NULL || cfg == NULL) return false;
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
@@ -4060,6 +4060,11 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
                                                                      : femu_vclock_sample(&srv->clock, init_mono);
 
+  if (!femu_auth_artifact_restore_project(&srv->services, &srv->scratch_arena, auth_settings)) {
+    fprintf(stderr, "femu_cli up: cannot restore Auth artifact settings\n");
+    femu_server_destroy(srv);
+    return false;
+  }
   if (auth_accounts.ptr != NULL) {
     const char *refusal = femu_auth_artifact_import_accounts(&srv->services, auth_accounts, &srv->scratch_arena);
     if (refusal != NULL) {
