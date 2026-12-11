@@ -621,6 +621,28 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_fixture_profiles(void) {
   CHECK(a8_refused(&x, a8_body(&x, "saml.unconfigured", a8_token(&x, a8_claims(&x, "")), "", ""), kA8NotFound));
   CHECK(a8_patch_enabled(&x, false) == 200U);
   CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, "")), "", ""), kA8Disabled));
+  CHECK(a8_patch_enabled(&x, true) == 200U);
+  CHECK(a8_provider(&x, NULL, "oidc.other", A8_ISSUER, true) == 200U);
+  const char *token = a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, ""));
+  const char *const cases[] = {
+      "{\"requestUri\":\"https://localhost?providerId=" A8_PROVIDER "&providerId=oidc.other\","
+      "\"postBody\":\"id_token=%s\",\"returnSecureToken\":true}",
+      "{\"requestUri\":\"https://localhost\",\"postBody\":\"providerId=" A8_PROVIDER
+      "&providerId=oidc.other&id_token=%s\",\"returnSecureToken\":true}",
+      "{\"requestUri\":\"https://localhost#providerId=" A8_PROVIDER "&providerId=oidc.other\","
+      "\"postBody\":\"id_token=%s\",\"returnSecureToken\":true}",
+      "{\"requestUri\":\"https://localhost?providerId=" A8_PROVIDER "#providerId=oidc.other\","
+      "\"postBody\":\"providerId=" A8_PROVIDER "&id_token=%s\",\"returnSecureToken\":true}",
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    CHECK(a8_signed_in(&x, sa5_fmt(&x.e, cases[i], token)));
+    CHECK(strcmp(sa2_member(&x.e, "providerId"), "oidc.other") == 0);
+  }
+  const char *empty_provider = sa5_fmt(&x.e, "{\"requestUri\":\"https://localhost?providerId=" A8_PROVIDER "#providerId=\","
+                                             "\"postBody\":\"id_token=%s\",\"returnSecureToken\":true}", token);
+  const char *empty_message = "INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: "
+                              "https://localhost?providerId=" A8_PROVIDER "#providerId=";
+  CHECK(a8_refused(&x, empty_provider, empty_message));
   /* A built-in provider is not checked. */
   CHECK(a8_signed_in(&x, a8_body(&x, "google.com", a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, "")), "", "")));
   sac_close(&x.e);

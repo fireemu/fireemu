@@ -8939,6 +8939,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
      * sign-in answers 200 (`femu_auth_dispatch_http1` settles it). */
     auth_oidc_verified_t oidc;
     bool oidc_verified = false;
+    bool strict_fixture = svc->profile.kind == FEMU_PROFILE_STRICT && !strict_signed;
+    auth_idp_fixture_t fixture = {0};
     if (strict_signed) {
       femu_slice_t refusal;
       auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, default_project_id, &jb, resuming, now, arena, &oidc, &refusal);
@@ -8952,56 +8954,60 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         oidc_verified = true;
         if (svc->oidc_request != NULL) svc->oidc_request->reservation = reservation;
       }
-    } else if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    } else if (strict_fixture) {
       femu_slice_t refusal;
-      auth_oidc_outcome_t verdict = auth_oidc_fixture_check(svc, &jb, arena, &refusal);
+      auth_oidc_outcome_t verdict = auth_oidc_fixture_check(svc, &jb, arena, &fixture, &refusal);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
-    /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
-    femu_slice_t ru = jru->u.str_val;
-    size_t qmark = SIZE_MAX, hash = SIZE_MAX;
-    // tmt:ignore[comparison-boundary,comparison-margin] a '?' or '#' as the last byte, or one past the end, leaves an empty part that sets nothing
-    for (size_t i = 0U; i < ru.len; i++) {
-      if (ru.ptr[i] == '#' && hash == SIZE_MAX) { hash = i; break; }
-      if (ru.ptr[i] == '?' && qmark == SIZE_MAX) qmark = i;
-    }
-    femu_qparams_t qp_uri, qp_post, qp_frag;
-    memset(&qp_uri, 0, sizeof(qp_uri));
-    memset(&qp_post, 0, sizeof(qp_post));
-    memset(&qp_frag, 0, sizeof(qp_frag));
-    if (qmark != SIZE_MAX) {
-      size_t qe = (hash != SIZE_MAX) ? hash : ru.len;
-      femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + qmark + 1U, qe - qmark - 1U), arena, &qp_uri);
-    }
-    const femu_json_val_t *jpb = femu_json_object_get(&jb, femu_slice_from_cstr("postBody"));
-    // tmt:ignore[comparison-boundary,integer-threshold] an empty or one-byte postBody holds no key=value pair to read
-    if (jpb != NULL && jpb->kind == FEMU_JSON_STRING && jpb->u.str_val.len > 0U) {
-      femu_svc_parse_qparams(jpb->u.str_val, arena, &qp_post);
-    }
-    // tmt:ignore[comparison-boundary,comparison-margin] an empty or one-byte fragment holds no key=value pair to read
-    if (hash != SIZE_MAX && hash + 1U < ru.len) {
-      femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + hash + 1U, ru.len - hash - 1U), arena, &qp_frag);
-    }
-
     femu_slice_t provider_id = femu_slice_from_cstr("");
-    femu_slice_t idp_id_tok = femu_slice_from_cstr("");
-    femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
-    const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
-    for (size_t l = 0U; l < 3U; l++) {
-      femu_slice_t v;
-      if (femu_svc_get_qparam(layers[l], "providerId", &v) && v.len > 0U) provider_id = v;
-      if (femu_svc_get_qparam(layers[l], "id_token", &v) && v.len > 0U) idp_id_tok = v;
-      if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) idp_id_tok = v;
-      if (femu_svc_get_qparam(layers[l], "access_token", &v) && v.len > 0U) idp_acc_tok = v;
-    }
-    femu_slice_t cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
+    femu_slice_t cred_tok = femu_slice_from_cstr("");
     if (oidc_verified) {
-      /* Only what was verified is read: the provider and token the check took, never another member. */
       provider_id = oidc.provider_id;
       cred_tok = oidc.id_token;
+    } else if (strict_fixture) {
+      provider_id = fixture.provider;
+      cred_tok = fixture.credential;
+    } else {
+      /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
+      femu_slice_t ru = jru->u.str_val;
+      size_t qmark = SIZE_MAX, hash = SIZE_MAX;
+      // tmt:ignore[comparison-boundary,comparison-margin] a '?' or '#' as the last byte, or one past the end, leaves an empty part that sets nothing
+      for (size_t i = 0U; i < ru.len; i++) {
+        if (ru.ptr[i] == '#' && hash == SIZE_MAX) { hash = i; break; }
+        if (ru.ptr[i] == '?' && qmark == SIZE_MAX) qmark = i;
+      }
+      femu_qparams_t qp_uri, qp_post, qp_frag;
+      memset(&qp_uri, 0, sizeof(qp_uri));
+      memset(&qp_post, 0, sizeof(qp_post));
+      memset(&qp_frag, 0, sizeof(qp_frag));
+      if (qmark != SIZE_MAX) {
+        size_t qe = (hash != SIZE_MAX) ? hash : ru.len;
+        femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + qmark + 1U, qe - qmark - 1U), arena, &qp_uri);
+      }
+      const femu_json_val_t *jpb = femu_json_object_get(&jb, femu_slice_from_cstr("postBody"));
+      // tmt:ignore[comparison-boundary,integer-threshold] an empty or one-byte postBody holds no key=value pair to read
+      if (jpb != NULL && jpb->kind == FEMU_JSON_STRING && jpb->u.str_val.len > 0U) {
+        femu_svc_parse_qparams(jpb->u.str_val, arena, &qp_post);
+      }
+      // tmt:ignore[comparison-boundary,comparison-margin] an empty or one-byte fragment holds no key=value pair to read
+      if (hash != SIZE_MAX && hash + 1U < ru.len) {
+        femu_svc_parse_qparams(femu_slice_from_bytes(ru.ptr + hash + 1U, ru.len - hash - 1U), arena, &qp_frag);
+      }
+
+      femu_slice_t idp_id_tok = femu_slice_from_cstr("");
+      femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
+      const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
+      for (size_t l = 0U; l < 3U; l++) {
+        femu_slice_t v;
+        if (femu_svc_get_qparam(layers[l], "providerId", &v) && v.len > 0U) provider_id = v;
+        if (femu_svc_get_qparam(layers[l], "id_token", &v) && v.len > 0U) idp_id_tok = v;
+        if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) idp_id_tok = v;
+        if (femu_svc_get_qparam(layers[l], "access_token", &v) && v.len > 0U) idp_acc_tok = v;
+      }
+      cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
     }
     if (provider_id.len == 0U || cred_tok.len == 0U) {
       return auth_reply_invalid(arena, "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);

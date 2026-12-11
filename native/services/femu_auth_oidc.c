@@ -785,15 +785,24 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
 }
 
 auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
-                                            femu_slice_t *out_message) {
+                                            auth_idp_fixture_t *out, femu_slice_t *out_message) {
+  *out = (auth_idp_fixture_t){0};
   const femu_json_val_t *ru = femu_json_object_get(body, OIDC_S("requestUri"));
   if (ru == NULL || ru->kind != FEMU_JSON_STRING || !auth_idp_uri_is_absolute(ru->u.str_val)) return AUTH_OIDC_NOT_MINE;
   const femu_json_val_t *pb = femu_json_object_get(body, OIDC_S("postBody"));
   femu_slice_t post_body = pb != NULL && pb->kind == FEMU_JSON_STRING ? pb->u.str_val : femu_slice_from_bytes(NULL, 0U);
   oidc_params_t params;
   oidc_params(ru->u.str_val, post_body, arena, &params);
+  if (arena->allocation_failed) return AUTH_OIDC_OOM;
   femu_slice_t provider_id;
-  if (!oidc_param(&params, "providerId", &provider_id) || provider_id.len == 0U) return AUTH_OIDC_NOT_MINE;
+  if (!oidc_param(&params, "providerId", &provider_id) || provider_id.len == 0U) {
+    femu_slice_t parts[2] = {OIDC_S("INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: "), ru->u.str_val};
+    return oidc_refuse_parts(arena, parts, 2U, out_message);
+  }
+  out->provider = provider_id;
+  if (!oidc_param(&params, "id_token", &out->credential) || out->credential.len == 0U) {
+    (void)oidc_param(&params, "access_token", &out->credential);
+  }
   /* Only `oidc.` and `saml.` providers (in any case) are checked; a mixed-case one names no configuration. */
   static const char kOidc[] = "oidc.";
   static const char kSaml[] = "saml.";

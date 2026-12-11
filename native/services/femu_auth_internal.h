@@ -188,8 +188,13 @@ bool auth_oidc_reply_refusal(femu_arena_t *arena, femu_slice_t message, uint16_t
 /* Strict with fixture assertions skips the signature but not the configuration checks production makes first
  * (`strict_fixture_provider_configuration`): an `oidc.`/`saml.` provider that is mixed-case or unconfigured is
  * NOT_FOUND, a disabled one DISABLED (REFUSED with the message); anything else is NOT_MINE. */
+typedef struct {
+  femu_slice_t provider;
+  femu_slice_t credential;
+} auth_idp_fixture_t;
+
 auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
-                                            femu_slice_t *out_message);
+                                            auth_idp_fixture_t *out, femu_slice_t *out_message);
 /* What the fake identity provider reads of a verified token (`fake_fetch_user_info`): `sub`, the lowercased `email`,
  * a boolean `email_verified` (else false), `name` and `picture`. */
 bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, femu_slice_t *out_sub, femu_slice_t *out_email,
