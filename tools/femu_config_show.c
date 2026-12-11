@@ -6,6 +6,7 @@
 
 #include "femu_appcheck.h"
 #include "femu_config.h"
+#include "femu_firebase_json.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
 #include "femu_services_internal.h"
@@ -60,6 +61,7 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "How long the id of a deleted database stays unavailable to databases.create. Production's is 300 seconds; a comparison run may shorten it, because how long a transitional state lasts is not compared (FS-CONFIG-LIFECYCLE scope decision C10)."},
     {"firestore.missingIndexes",
      "What the strict profile does with a query whose composite index is not defined. refuse (the default under the strict profile, as in production): production's FAILED_PRECONDITION with its console link to the index. report (an explicit opt-out for a project that wants the query to run): run the query as if the index existed, but only where production would refuse it (a query production serves by merging indexes is not reported), and print once per database and index production's refusal text, with the console link, and the firestore.indexes.json entry (an index an Admin create is still building, or one that was deleted, also runs, and is reported in production's wording for that state); the query's answer carries the FS_MISSING_INDEX_REPORTED warning. productionExact does not move this key. The emulator profile always runs the query, as the official emulator checks no composite index, and refuse requires the strict profile."},
+    {"functions.source", "Functions codebase directory loaded by the runner (discovery)."},
     {"functions.taskNameReuse",
      "How long a Cloud Tasks queue refuses a new task whose name belongs to a task that finished, was dropped or was deleted. The strict profile's development default is immediate (the name is free at once, so a test can enqueue the same id again); the emulator profile's default is retained. productionExact selects production, which requires the strict profile: the name is refused for up to 3600 seconds with 'existed too recently' (documented as about one hour; the refusal inside the window is recorded, the expiry was not observed). Both retained and production use completed-name history bounded across queues to 65536 names and 8 MiB of queue and task name text; oldest names are evicted when either limit is exceeded. An explicit value wins over productionExact."},
     {"productionExact",
@@ -352,6 +354,39 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
                      cfg->pubsub_local_bearer_token != NULL ? "[redacted]" : NULL);
 }
 
+static bool show_functions_source(show_document_t view, const femu_config_t *cfg, char *err, size_t err_cap) {
+  static const char key[] = "functions.source";
+  const char *canonical = cfg->functions_source[0] != '\0' ? cfg->functions_source : NULL;
+  if (cfg->firebase_json[0] != '\0') {
+    char path[FEMU_FIREBASE_JSON_MAX_PATH];
+    if (!femu_firebase_json_join(view.path, cfg->firebase_json, path, sizeof(path))) {
+      (void)snprintf(err, err_cap, "firebaseJson: the path is too long");
+      return false;
+    }
+    femu_firebase_json_t firebase;
+    if (!femu_firebase_json_load(path, &firebase, NULL, NULL, err, err_cap)) return false;
+    if (firebase.functions_source[0] != '\0') {
+      femu_sbuf_t *out = view.out;
+      (void)femu_sbuf_puts(out, ",{\"key\":\"functions.source\",\"description\":");
+      show_string(out, show_description(key));
+      (void)femu_sbuf_puts(out, ",\"source\":\"explicit\",\"file\":");
+      show_string(out, path);
+      (void)femu_sbuf_puts(out, ",\"originKey\":\"functions\",\"value\":");
+      show_string(out, firebase.functions_source);
+      if (canonical != NULL) {
+        (void)femu_sbuf_puts(out, ",\"shadowed\":[{\"file\":");
+        show_string(out, view.path);
+        (void)femu_sbuf_puts(out, ",\"key\":\"functions.source\",\"value\":");
+        show_string(out, canonical);
+        (void)femu_sbuf_puts(out, "}]");
+      }
+      return femu_sbuf_put_byte(out, '}');
+    }
+  }
+  show_priority_text(view, key, NULL, canonical);
+  return !view.out->oom;
+}
+
 int femu_cli_config_show(int argc, char **argv) {
   const char *path = NULL, *only = NULL;
   bool json = false;
@@ -394,8 +429,9 @@ int femu_cli_config_show(int argc, char **argv) {
              femu_appcheck_configure(ac, femu_slice_from_cstr(cfg.appcheck_json), err, sizeof(err))) &&
             show_appcheck(&output, path, &cfg, &document, ac, selection.appcheck_targets);
   if (ok) {
-    show_priority((show_document_t){&output, path, &document}, &cfg);
-    ok = femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
+    show_document_t view = {&output, path, &document};
+    show_priority(view, &cfg);
+    ok = show_functions_source(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
   }
   femu_sbuf_free(&output);
   femu_appcheck_destroy(ac);
