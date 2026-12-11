@@ -20528,6 +20528,65 @@ static FEMU_TEST_NOINLINE void test_fs_list_collection_ids_cursor_scope(void) {
   femu_btree_destroy(&store);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_list_collection_ids_clock(void) {
+  femu_i128_t past = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1, 0U);
+  char instant[FEMU_RFC3339_MAX_BYTES], later[FEMU_RFC3339_MAX_BYTES], replay[128];
+  CHECK(femu_format_rfc3339(now, true, instant, NULL) == FEMU_CLOCK_OK);
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1, 1000U),
+                            true, later, NULL) == FEMU_CLOCK_OK);
+  CHECK(snprintf(replay, sizeof(replay), "{\"readTime\":\"%s\"}", instant) > 0);
+  FILE *matrix = fopen("verification/pict/firestore-list-collection-ids-clock.tsv", "r");
+  char row[128];
+  CHECK(matrix != NULL && fgets(row, sizeof(row), matrix) != NULL);
+  unsigned checked = 0U;
+  while (fgets(row, sizeof(row), matrix) != NULL) {
+    char profile[16], database[16], prior[16];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, database, prior) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool named = strcmp(database, "Named") == 0;
+    bool seeded = strcmp(prior, "Seeded") == 0;
+    const char *prefix = named ? "/v1/projects/p1/databases/named/documents" : FSC_DOCS;
+    char list[128], seed[128], first[128], second[128], update[FEMU_RFC3339_MAX_BYTES];
+    CHECK(snprintf(list, sizeof(list), "%s:listCollectionIds", prefix) > 0);
+    CHECK(snprintf(seed, sizeof(seed), "%s/alpha/a", prefix) > 0);
+    CHECK(snprintf(first, sizeof(first), "%s/beta/b", prefix) > 0);
+    CHECK(snprintf(second, sizeof(second), "%s/gamma/g", prefix) > 0);
+
+    femu_cow_btree_t store;
+    femu_btree_init(&store);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &store));
+    CHECK(femu_services_declare_database(&svc, femu_slice_from_cstr("named")));
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 1048576U));
+    femu_slice_t reply;
+    if (seeded) {
+      CHECK(fsc_req(&svc, &arena, past, "PATCH", seed, "", "owner", "{\"fields\":{}}", &reply) == 200U);
+    }
+    CHECK(fsc_req(&svc, &arena, now, "POST", list, "", "owner", "{}", &reply) == 200U);
+    CHECK(fsc_is(reply, seeded ? "{\"collectionIds\":[\"alpha\"]}" : "{}"));
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", first, "", "owner", "{\"fields\":{}}", &reply) == 200U);
+    CHECK(fsc_json_str(reply, "updateTime", update, sizeof(update)) && strcmp(update, instant) == 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", list, "", "owner", "{}", &reply) == 200U);
+    CHECK(fsc_is(reply, seeded ? "{\"collectionIds\":[\"alpha\",\"beta\"]}" : "{\"collectionIds\":[\"beta\"]}"));
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", second, "", "owner", "{\"fields\":{}}", &reply) == 200U);
+    CHECK(fsc_json_str(reply, "updateTime", update, sizeof(update)) && strcmp(update, later) == 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", list, "", "owner", replay, &reply) == 200U);
+    CHECK(fsc_is(reply, seeded ? "{\"collectionIds\":[\"alpha\",\"beta\"]}" : "{\"collectionIds\":[\"beta\"]}"));
+    CHECK(fsc_req(&svc, &arena, now, "POST", list, "", "owner", "{}", &reply) == 200U);
+    CHECK(fsc_is(reply, seeded ? "{\"collectionIds\":[\"alpha\",\"beta\",\"gamma\"]}" :
+                                 "{\"collectionIds\":[\"beta\",\"gamma\"]}"));
+
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&store);
+    checked++;
+  }
+  CHECK(checked == 7U && fclose(matrix) == 0);
+}
+
 static FEMU_TEST_NOINLINE void test_auth_import_account_display(void) {
   FILE *matrix = fopen("verification/pict/auth-import-display.tsv", "r");
   char row[128];
@@ -27256,6 +27315,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_conformance_request_query_shape) \
   X(test_fs_conformance_list_collection_ids) \
   X(test_fs_list_collection_ids_cursor_scope) \
+  X(test_fs_list_collection_ids_clock) \
   X(test_auth_import_account_display) \
   X(test_fs_conformance_batch_write) \
   X(test_fs_conformance_grpc_parity) \
