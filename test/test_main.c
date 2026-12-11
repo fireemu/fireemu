@@ -20165,6 +20165,27 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/err/a", "", "owner",
                 "{\"fields\":{\"a\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
 
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/bad%2Finside", "documentId=x", "owner",
+                "{\"fields\":{}}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id \\\"bad/inside\\\" is invalid because it contains \\\"/\\\"."));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/err/a/bad%2finside", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id \\\"bad/inside\\\""));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/bad%2Fparent/a/bad%2Finside", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "encoded '/' in a path segment"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/%2E", "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "identifier must not be '.' or '..'"));
+
+  char boundary[sizeof(FSC_DOCS) + 8194U] = FSC_DOCS "/";
+  const size_t prefix = strlen(boundary);
+  memset(boundary + prefix, 'a', 8190U);
+  memcpy(boundary + prefix + 8189U, "%2F", 4U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", boundary, "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "Collection id"));
+  boundary[prefix + 8189U] = 'a';
+  memcpy(boundary + prefix + 8190U, "%2F", 4U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", boundary, "documentId=x", "owner", "{}", &rb) == 400U);
+  CHECK(fsc_has(rb, "encoded '/' in a path segment"));
+
   /* An unknown custom method, a known one with another HTTP method, and a method the route table
    * has no entry for all answer the plain-text 404 (reference `rest/mod.rs` `not_found_text`). */
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":doSomething", "", "owner", "{}", &rb) == 404U);

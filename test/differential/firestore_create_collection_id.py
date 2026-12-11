@@ -93,6 +93,10 @@ def exercise(binary, profile, reference, rows):
                        ("reserved", "__name__"), ("control after UTF-8", "%C3%A9%1Fxx")]
         for label, encoded in invalid_ids:
             out[label] = request(host, "POST", f"{DOCS}/{encoded}?documentId=x", BODY)
+        if profile == "strict":
+            absent = DOCS.replace("(default)", "absent")
+            out["reserved before missing database"] = request(host, "POST", absent + "/__name__?documentId=x", BODY)
+            out["valid collection in missing database"] = request(host, "POST", absent + "/items?documentId=x", BODY)
         out["body before reserved collection"] = request(host, "POST", DOCS + "/__name__?documentId=x",
                                                          {"fields": {"v": {"integerValue": "wrong"}}})
         out["ignore query collection ID"] = request(host, "POST", DOCS + "/fromPath?collectionId=fromQuery&documentId=x", BODY)
@@ -116,6 +120,14 @@ def main():
         r10 = expected["Recorded", "Document"]
         assert r10[0] == 400 and r10[1]["error"]["status"] == "INVALID_ARGUMENT", r10
         assert r10[1]["error"]["message"] == 'Collection id "bad/inside" is invalid because it contains "/".', r10
+        if profile == "strict":
+            assert expected["reserved before missing database"][0] == 400
+            assert expected["valid collection in missing database"][0] == 404
+            document = RESOURCE + "/bad/inside/x"
+            assert expected["R10 readback"] == (400, [{"error": {
+                "code": 400, "status": "INVALID_ARGUMENT",
+                "message": f'Document name "{document}" lacks "/" at index 72.'
+            }}])
         assert expected["after refusals"] == (200, {}), expected["after refusals"]
         assert expected["split path remains absent"][0] == 404
         assert expected["ignore query collection ID"][1]["name"] == RESOURCE + "/fromPath/x"
