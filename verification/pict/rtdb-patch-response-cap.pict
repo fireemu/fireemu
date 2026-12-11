@@ -1,0 +1,4 @@
+# The configured limit is measured against the compact PATCH echo.
+namespace: absent, seeded
+cap: below_echo, exact_echo, above_echo
+output: echo, silent
