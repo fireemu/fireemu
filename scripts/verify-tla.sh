@@ -100,6 +100,7 @@ schedule_tlc_violation FunctionsTaskRetry rewind RetryIgnoresInitialSchedule
 schedule_tlc_violation FunctionsTaskAttemptIdentity reuse OnlyCurrentAttemptSettles
 schedule_tlc ScheduledOverlap "$TLC_WORKERS_LIGHT"
 schedule_tlc SchedulerCatchUpRoom "$TLC_WORKERS_LIGHT"
+schedule_tlc SchedulerSharedSweepRoom "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsTaskGetLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskGetLifecycle evict LatestMatchesHistory
 schedule_tlc AuthSessionConfig "$TLC_WORKERS_LIGHT"

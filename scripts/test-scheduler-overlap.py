@@ -227,6 +227,66 @@ def parallel_child(profile, running, due, overlap, catch_up):
     print(json.dumps({"overlap": overlap, "beforeRelease": before, "afterRelease": observed(2)}), flush=True)
 
 
+def review_child(scenario):
+    control = os.environ["FIREEMU_CONTROL_URL"].rstrip("/") + "/sessions/default"
+    token = os.environ["FIREEMU_CONTROL_TOKEN"]
+    url = f'http://{os.environ["FIREEMU_FUNCTIONS_HOST"]}/demo-overlap/us-central1/receipt'
+
+    def command(suffix, body=None):
+        try:
+            return request(control + suffix, body, token)
+        except HTTPError as exc:
+            return exc.code, json.load(exc)
+
+    def advance(minute):
+        assert command("/clock:advanceTo", {"instant": f"2026-08-29T12:{minute:02d}:00Z"})[0] == 200
+
+    def await_result():
+        status, body = command(":awaitIdle", {"timeoutSeconds": 0, "scope": "runnable", "compact": True})
+        diagnostics = body.get("error", {}).get("status", {})
+        return status, diagnostics
+
+    def wait_until(predicate, seconds=3):
+        end = time.monotonic() + seconds
+        while not predicate():
+            assert time.monotonic() < end, scenario
+            time.sleep(0.02)
+
+    def dead_lettered():
+        _, body = command("/functions")
+        return body.get("deadLettered", body.get("diagnostics", {}).get("deadLetters", 0)) >= 1
+
+    advance(15 if scenario in ("watchdog-sweep", "backlog-room") else 5)
+    wait_until(lambda: any(kind == "probe" for kind, _ in request(url)[1]))
+    snapshot = {}
+    if scenario == "shared-room":
+        until = time.monotonic() + 0.3
+        while time.monotonic() < until and len(request(url)[1]) < 2:
+            time.sleep(0.01)
+        snapshot["before"] = sorted(kind for kind, _ in request(url)[1])
+    elif scenario == "backlog-room":
+        snapshot["priorBacklog"] = await_result()[1]["catchUpPending"]
+        advance(20)
+        snapshot["heldBacklog"] = await_result()[1]["catchUpPending"]
+        snapshot["before"] = sorted(kind for kind, _ in request(url)[1])
+    elif scenario in ("watchdog-sweep", "late-manual"):
+        wait_until(dead_lettered)
+        if scenario == "watchdog-sweep":
+            status, diagnostics = await_result()
+            snapshot.update(status=status, backlog=diagnostics["catchUpPending"])
+        else:
+            snapshot["manual"] = command("/functions/probe:run", {})[0]
+    else:
+        advance(10)
+        status, diagnostics = await_result()
+        snapshot.update(status=status, rejected=diagnostics["overlapRejected"])
+    request(url, {})
+    status, _ = command(":awaitIdle", {"timeoutSeconds": 2, "scope": "runnable"})
+    snapshot["after"] = sorted(kind for kind, _ in request(url)[1])
+    snapshot["finalStatus"] = status
+    print(json.dumps({"review": scenario, **snapshot}), flush=True)
+
+
 def parent(launcher, sdk, output, mode=None):
     root = Path(__file__).resolve().parent.parent
     output = output.resolve()
@@ -234,7 +294,12 @@ def parent(launcher, sdk, output, mode=None):
     table_name = "scheduler-explicit.tsv" if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")) else ("scheduler-catch-up.tsv" if mode else "scheduler-overlap.tsv")
     with (root / "verification/pict" / table_name).open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
-    if mode == Path("backlog-probe"):
+    if mode == Path("review-probe"):
+        with (root / "verification/pict/scheduler-room-review.tsv").open() as table:
+            rows = [{"Profile": "strict", "Running": "Same", "Due": "1", "Review": row["Scenario"],
+                     "Overlap": row["Overlap"], "Cap": row["Cap"]}
+                    for row in csv.DictReader(table, delimiter="\t")]
+    elif mode == Path("backlog-probe"):
         rows = [{"Profile":"strict", "Running":"None", "Due":"6", "Overlap":"skip-in-flight", "CatchUp":"all"}]
     elif mode == Path("parallel-probe"):
         rows = [{"Profile": "strict", "Running": "Same", "Due": "1", "Overlap": policy, "CatchUp": "all"}
@@ -242,10 +307,14 @@ def parent(launcher, sdk, output, mode=None):
     elif mode and mode not in (Path("catch-up"), Path("policy-probe")):
         rows = [row for row in rows if "-".join(row.values()) == str(mode)]
     assert rows
-    explicit = mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe"))
+    golden_name = None
+    if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
+        golden_name = "scheduler-explicit.expected.jsonl"
+    elif mode == Path("review-probe"):
+        golden_name = "scheduler-room-review.expected.jsonl"
     expected = []
-    if explicit:
-        golden = root / "verification/pict/scheduler-explicit.expected.jsonl"
+    if golden_name:
+        golden = root / "verification/pict" / golden_name
         expected = [json.loads(line) for line in golden.read_text().splitlines()]
     for row in rows:
         profile, running, due = (row[key] for key in ("Profile", "Running", "Due"))
@@ -257,6 +326,11 @@ def parent(launcher, sdk, output, mode=None):
                 fixture_code = fixture_code.replace("1 0 * * *", "0 0 1 1 *").replace('timeZone: "UTC"', 'timeZone: "UTC", concurrency: 1, maxInstances: 1')
             if mode == Path("parallel-probe"):
                 fixture_code = fixture_code.replace("concurrency: 1", "concurrency: 2")
+            scenario = row.get("Review")
+            if scenario in ("watchdog-sweep", "late-manual"):
+                fixture_code = fixture_code.replace("concurrency: 1", "concurrency: 1, timeoutSeconds: 1")
+            if scenario == "shared-room":
+                fixture_code = fixture_code.replace("0 0 1 1 *", "*/5 * * * *")
             (fixture / "index.cjs").write_text(fixture_code)
             (fixture / "node_modules").symlink_to(sdk.resolve())
             config = fixture / "fireemu.json"
@@ -265,6 +339,12 @@ def parent(launcher, sdk, output, mode=None):
             }}
             if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
                 settings["scheduler"] = {"overlap": row["Overlap"], "catchUp": row["CatchUp"], "maxCatchUpRuns": 2}
+            if scenario is not None:
+                settings["scheduler"] = {
+                    "overlap": row["Overlap"],
+                    "catchUp": "latest" if scenario == "latest-reject" else "all",
+                    "maxCatchUpRuns": int(row["Cap"]),
+                }
             overlap = os.environ.get("SCHEDULER_REFERENCE_OVERLAP")
             if overlap:
                 settings.setdefault("scheduler", {})["overlap"] = overlap
@@ -285,6 +365,8 @@ def parent(launcher, sdk, output, mode=None):
                     profile, running, due]
             if mode in (Path("policy-probe"), Path("backlog-probe"), Path("parallel-probe")):
                 args.extend((row["Overlap"], row["CatchUp"]))
+            if scenario is not None:
+                args[-4:] = ["review-child", scenario]
             case_name = "-".join(row.values())
             log_path = output / f"{case_name}.log"
             with log_path.open("wb") as log:
@@ -301,14 +383,16 @@ def parent(launcher, sdk, output, mode=None):
                         raise
                 if status:
                     raise AssertionError(f"{case_name} failed with status {status}; see {log_path}")
-            if explicit:
+            if golden_name:
                 rows_of_json = [json.loads(line) for line in log_path.read_text().splitlines()
-                                if line.startswith(('{"profile"', '{"overlap"'))]
+                                if line.startswith(('{"profile"', '{"overlap"', '{"review"'))]
                 assert len(rows_of_json) == 1 and rows_of_json[0] in expected, rows_of_json
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "parallel-child":
+    if sys.argv[1] == "review-child":
+        review_child(*sys.argv[2:])
+    elif sys.argv[1] == "parallel-child":
         parallel_child(*sys.argv[2:])
     elif sys.argv[1] == "policy-child":
         policy_child(*sys.argv[2:])

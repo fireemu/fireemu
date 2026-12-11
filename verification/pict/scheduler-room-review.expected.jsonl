@@ -1,0 +1,7 @@
+{"review": "backlog-room", "priorBacklog": true, "heldBacklog": true, "before": ["probe"], "after": ["probe", "probe", "probe", "probe"], "finalStatus": 200}
+{"review": "full-reject", "status": 504, "rejected": 1, "after": ["probe"], "finalStatus": 200}
+{"review": "full-skip", "status": 504, "rejected": 0, "after": ["probe"], "finalStatus": 200}
+{"review": "late-manual", "manual": 400, "after": ["probe"], "finalStatus": 200}
+{"review": "latest-reject", "status": 504, "rejected": 1, "after": ["probe"], "finalStatus": 200}
+{"review": "shared-room", "before": ["other", "probe"], "after": ["other", "probe"], "finalStatus": 200}
+{"review": "watchdog-sweep", "status": 504, "backlog": false, "after": ["probe", "probe"], "finalStatus": 200}

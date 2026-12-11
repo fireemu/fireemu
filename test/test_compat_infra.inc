@@ -550,7 +550,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
   static const char *const k_sections[] = {"limits", "network", "events", "eventarc",
                                            "hosting", "scheduler", "remoteConfig", "trace"};
   static const char *const k_known[] = {"catalog", "allowedHosts", "delivery", "authentication",
-                                        "cacheControl", "overlap", "updateUser",
+                                        "cacheControl", "clock", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
     femu_config_t cfg;
@@ -564,12 +564,27 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
     snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
-    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":1}}", k_sections[i], k_known[i]);
+    const char *value = strcmp(k_sections[i], "scheduler") == 0 ? "\"virtual\"" : "1";
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":%s}}", k_sections[i], k_known[i], value);
     CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);
     femu_config_destroy(&cfg);
+  }
+  {
+    femu_config_t cfg;
+    char err[256] = {0};
+    const char *valid = "{\"schemaVersion\":1,\"scheduler\":{\"overlap\":\"reject\","
+                        "\"catchUp\":\"latest\",\"maxCatchUpRuns\":2}}";
+    CHECK(femu_config_parse(femu_slice_from_cstr(valid), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(cfg.scheduler.overlap == FEMU_SCHED_OVERLAP_REJECT);
+    CHECK(cfg.scheduler.catch_up == FEMU_SCHED_CATCH_UP_LATEST);
+    CHECK(cfg.scheduler.max_catch_up_runs == 2U);
+    femu_config_destroy(&cfg);
+    const char *invalid = "{\"schemaVersion\":1,\"scheduler\":{\"overlap\":1}}";
+    CHECK(!femu_config_parse(femu_slice_from_cstr(invalid), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "scheduler.overlap must be one of allow, skip, queue, reject, skip-in-flight") == 0);
   }
   /* Two sections at once are both read (the walk does not stop after one). */
   {
