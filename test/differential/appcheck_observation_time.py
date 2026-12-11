@@ -117,6 +117,11 @@ def observation_methods(request, availability):
     status, _, header = request(missing, control=True, method="POST", body={}, cache_header=True)
     assert status == 404
     results[f"{availability} absent session"] = (status, header)
+    for length in (128, 129, 1024):
+        unknown = OBSERVATIONS.replace("default", "a" * length)
+        result = request(unknown, control=True, cache_header=True)
+        assert result[0] == 404 and result[2] == "no-store", result
+        results[f"{availability} absent session of {length} bytes"] = result
     return results
 
 

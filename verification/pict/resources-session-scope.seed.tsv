@@ -7,3 +7,5 @@ disabled	named	browserWithoutToken
 enabled	deleted	control
 enabled	recreated	control
 enabled	encoded	control
+enabled	longUnknown	control
+disabled	longUnknown	control
