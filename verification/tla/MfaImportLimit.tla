@@ -23,10 +23,12 @@ Publish == /\ ~stopped /\ ~done /\ index > Len(Rows)
 AllocationFailure == /\ ~stopped /\ ~done
                      /\ stopped' = TRUE
                      /\ UNCHANGED <<live, staged, index, refused, done, bad>>
-Next == Accept \/ RejectTarget \/ Publish \/ AllocationFailure \/ UNCHANGED vars
+Progress == Accept \/ RejectTarget \/ Publish \/ AllocationFailure
+Next == Progress \/ ((stopped \/ done) /\ UNCHANGED vars)
 RejectedOverwritePreserved == refused => /\ staged["target"] = "old" /\ live["target"] = "old"
 EarlierRowStaged == index > 1 => staged["before"] = "new"
 CompletedRowsPublished == done => /\ live["before"] = "new" /\ live["after"] = "new"
 AllocationRollback == stopped => live = InitialAccounts
-Spec == Init /\ [][Next]_vars
+EventuallyFinished == <> (stopped \/ done)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 =============================================================================
