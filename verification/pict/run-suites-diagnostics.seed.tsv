@@ -1,0 +1,9 @@
+Mode	Initial	Retry
+Normal	Pass	Off
+Normal	Exit	Off
+Normal	Missing	Pass
+Normal	Exit	Fail
+Leaks	Pass	Off
+Leaks	Exit	Off
+Leaks	Leak	Off
+Leaks	Leak	Fail
