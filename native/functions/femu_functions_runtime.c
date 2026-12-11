@@ -1885,7 +1885,7 @@ static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *o
       fn_db_puts(out, d->region);
       fn_db_puts(out, "-");
       fn_db_puts(out, d->name);
-      if (d->kind != FEMU_FN_TRIG_HTTPS && d->kind != FEMU_FN_TRIG_CALLABLE) {
+      if (d->kind != FEMU_FN_TRIG_HTTPS && d->kind != FEMU_FN_TRIG_CALLABLE && d->kind != FEMU_FN_TRIG_TASKS) {
         fn_db_puts(out, "-0");
       }
     }
@@ -3628,6 +3628,7 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
     case FEMU_FN_TRIG_AUTH_BLOCKING: return "blockingAuth";
     case FEMU_FN_TRIG_PUBSUB: return "pubsub";
     case FEMU_FN_TRIG_SCHEDULE: return "schedule";
+    case FEMU_FN_TRIG_TASKS: return "tasks";
   }
   return "unknown";
 }

@@ -233,7 +233,8 @@ typedef enum {
   FEMU_FN_TRIG_AUTH = 4,
   FEMU_FN_TRIG_AUTH_BLOCKING = 5,
   FEMU_FN_TRIG_PUBSUB = 6,
-  FEMU_FN_TRIG_SCHEDULE = 7
+  FEMU_FN_TRIG_SCHEDULE = 7,
+  FEMU_FN_TRIG_TASKS = 8
 } femu_fn_trigger_kind_t;
 
 typedef enum {
@@ -261,6 +262,17 @@ typedef enum {
   FEMU_FN_BLOCK_BEFORE_SEND_EMAIL = 2,
   FEMU_FN_BLOCK_BEFORE_SEND_SMS = 3
 } femu_fn_blocking_event_t;
+
+typedef struct {
+  uint32_t max_attempts;
+  uint64_t max_retry_ms;
+  bool has_max_retry_ms;
+  uint64_t max_backoff_ms;
+  uint32_t max_doublings;
+  uint64_t min_backoff_ms;
+  uint32_t max_concurrent_dispatches;
+  double max_dispatches_per_second;
+} femu_fn_task_queue_options_t;
 
 typedef struct {
   char name[128];        /* flattened export id (`group-fn`) */
@@ -300,6 +312,8 @@ typedef struct {
 
   /* Pub/Sub trigger options */
   char pubsub_topic[128];
+
+  femu_fn_task_queue_options_t task_queue;
 
   /* Schedule trigger options */
   char schedule_expr[128];

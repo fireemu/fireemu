@@ -438,3 +438,17 @@ void proof_functions_outbox_stage_cap_boundary(void) {
   femu_fn_outbox_destroy(&ob);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+/* The conversion helpers receive finite JSON numbers, apart from the absent-duration sentinel. */
+void proof_functions_task_option_conversions(void) {
+  uint8_t sample = nondet_u8();
+  __CPROVER_assume(sample < 6U);
+  const double durations[] = {-1.0, 0.0, 0.0005, 0.25, 0x1p64, NAN};
+  const uint64_t expected_ms[] = {0U, 0U, 1U, 250U, UINT64_MAX, 0U};
+  const double counts[] = {-1.0, 0.0, 1.9, 5000.0, 0x1p64, 42.0};
+  const uint32_t expected_count[] = {0U, 0U, 1U, 5000U, UINT32_MAX, 42U};
+  assert(fn_task_duration_ms(durations[sample]) == expected_ms[sample]);
+  assert(fn_task_count(counts[sample]) == expected_count[sample]);
+}
+#endif
