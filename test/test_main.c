@@ -11974,6 +11974,28 @@ static void check_functions_task_manifest(void) {
   femu_fn_registry_destroy(&registry);
 }
 
+static void check_task_concurrent_enqueue(femu_server_t *srv, const char *queue, const char *id,
+                                          const char *schedule) {
+  char body[512], req[1024], time_json[96] = "";
+  uint8_t response[8192];
+  if (schedule != NULL) {
+    int n = snprintf(time_json, sizeof(time_json), "\"scheduleTime\":\"%s\",", schedule);
+    CHECK(n > 0 && (size_t)n < sizeof(time_json));
+  }
+  int len = snprintf(body, sizeof(body),
+      "{\"task\":{%s\"name\":\"projects/demo-m7/locations/us-central1/queues/%s/tasks/%s\","
+      "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7fX0=\"}}}", time_json, queue, id);
+  CHECK(len > 0 && (size_t)len < sizeof(body));
+  int n = snprintf(req, sizeof(req),
+      "POST /projects/demo-m7/locations/us-central1/queues/%s/tasks HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+      queue, len, body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  CHECK(loopback_exchange_eof(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], (const uint8_t *)req,
+                              (size_t)n, response, sizeof(response)) > 0U);
+  CHECK(strstr((const char *)response, "200 OK") != NULL);
+}
+
 static void check_task_rate_boundaries(void) {
   static const uint64_t ticks[] = {499999999ULL, 500000000ULL, 999999999ULL, 1000000000ULL, 2000000000ULL};
   static const char *const tick_names[] = {"FirstBefore", "FirstAt", "SecondBefore", "SecondAt", "Last"};
@@ -12583,6 +12605,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "taskConcurrencyWork.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:2}}};\n"
       "export function taskConcurrencyOther(req,res){return holdConcurrentTask(req,res)}\n"
       "taskConcurrencyOther.__endpoint={platform:'gcfv2',taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:1}}};\n"
+      "export async function concurrencyOrdinary(){while(!taskMarkerExists(concurrencyGate)) "
+      "await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
+      "concurrencyOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,eventTrigger:{"
+      "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency'}}};\n"
       "export function taskConcurrencyReadback(_req,res){res.json(concurrentTasks)}\n"
       "taskConcurrencyReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
@@ -13552,23 +13578,33 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   static const char *const task_ids[] = {"one", "two", "three", "four"};
   for (size_t i = 0U; i < sizeof(task_ids) / sizeof(task_ids[0]); i++) {
     const char *queue = i == 3U ? "taskConcurrencyOther" : "taskConcurrencyWork";
-    char body[512];
-    int len = snprintf(body, sizeof(body),
-        "{\"task\":{\"name\":\"projects/demo-m7/locations/us-central1/queues/%s/tasks/%s\","
-        "\"httpRequest\":{\"body\":\"eyJkYXRhIjp7fX0=\"}}}", queue, task_ids[i]);
-    CHECK(len > 0 && (size_t)len < sizeof(body));
-    n = snprintf(req, sizeof(req),
-        "POST /projects/demo-m7/locations/us-central1/queues/%s/tasks HTTP/1.1\r\n"
-        "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-        queue, len, body);
-    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    check_task_concurrent_enqueue(&srv, queue, task_ids[i], NULL);
   }
   unsigned concurrency_rows = 0U;
   rows = fopen("verification/pict/functions-task-concurrency.tsv", "r");
   CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
   static const char concurrent_readback[] =
       "GET /demo-m7/us-central1/taskConcurrencyReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static const char concurrent_event[] =
+      "POST /v1/sessions/default/pubsub/topics/task-concurrency:publish HTTP/1.1\r\n"
+      "Host: localhost\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"messages\":[{}]}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)concurrent_event, sizeof(concurrent_event) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  bool event_timed_out = false;
+  for (unsigned p = 0U; p < 300U; p++) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "background function execution timed out") != NULL) {
+      event_timed_out = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  CHECK(event_timed_out);
+  FILE *admission_rows = fopen("verification/pict/functions-shared-admission.tsv", "r");
+  CHECK(admission_rows != NULL);
+  unsigned admission_checks = 0U;
+  uint64_t saved_global = srv.functions_max_running;
   for (unsigned phase = 0U; phase < 2U; phase++) {
     if (phase == 1U) {
       CHECK(snprintf(release_path, sizeof(release_path), "%s/release-concurrent-tasks", fn_dir) > 0);
@@ -13579,6 +13615,29 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       CHECK(unlink(release_path) == 0);
       rewind(rows);
       CHECK(fgets(task_row, sizeof(task_row), rows) != NULL);
+    }
+    rewind(admission_rows);
+    char admission_row[96];
+    CHECK(fgets(admission_row, sizeof(admission_row), admission_rows) != NULL);
+    while (fgets(admission_row, sizeof(admission_row), admission_rows) != NULL) {
+      char stage[16], limit[16], observation[24];
+      CHECK(sscanf(admission_row, "%15s %15s %23s", stage, limit, observation) == 3);
+      if ((strcmp(stage, "Released") == 0) != (phase == 1U)) continue;
+      srv.functions_max_running = strcmp(limit, "Shared") == 0 ? 4U : saved_global;
+      bool rejected = phase == 0U && srv.functions_max_running == 4U;
+      rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                  sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+      srv.functions_max_running = saved_global;
+      CHECK(rlen > 0U);
+      if (strcmp(observation, "Status") == 0) {
+        CHECK(strstr((const char *)resp, rejected ? "502 Bad Gateway" : "200 OK") != NULL);
+      } else {
+        CHECK((strstr((const char *)resp, "\"four\"") != NULL) == !rejected);
+        if (rejected) {
+          CHECK(strstr((const char *)resp, "function taskConcurrencyReadback is at its concurrency limit; retry later") != NULL);
+        }
+      }
+      admission_checks++;
     }
     for (unsigned poll = 0U; poll < 100U; poll++) {
       rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
@@ -13599,6 +13658,34 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     }
   }
   CHECK(concurrency_rows == 8U && fclose(rows) == 0);
+  CHECK(admission_checks == 8U && fclose(admission_rows) == 0);
+
+  femu_i128_t simultaneous;
+  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
+                              femu_i128_from_sec_nanos(1, 0U), &simultaneous));
+  char due[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(simultaneous, true, due, NULL) == FEMU_CLOCK_OK);
+  srv.functions_max_running = 1U;
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyWork", "work-1", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyWork", "work-2", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyOther", "other-1", due);
+  check_task_concurrent_enqueue(&srv, "taskConcurrencyOther", "other-2", due);
+  release = fopen(release_path, "w");
+  CHECK(release != NULL && fclose(release) == 0);
+  static const char advance_round_robin[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":1}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)advance_round_robin,
+                              sizeof(advance_round_robin) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(unlink(release_path) == 0);
+  srv.functions_max_running = saved_global;
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                              sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"other-1\",\"work-1\",\"other-2\",\"work-2\"") != NULL);
+
 
 
   femu_server_destroy(&srv);

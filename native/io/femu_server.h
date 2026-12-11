@@ -64,6 +64,7 @@ typedef struct {
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   bool functions_tasks_virtual;
+  uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
@@ -291,6 +292,7 @@ typedef struct {
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
   bool functions_tasks_virtual;
+  uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
