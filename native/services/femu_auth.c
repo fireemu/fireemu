@@ -7459,11 +7459,6 @@ static bool auth_path_is_firestore_documents(const femu_rest_path_t *rp) {
          femu_slice_eq(rp->segments[5], femu_slice_from_cstr("documents"));
 }
 
-/* The `signInWithIdp` request being dispatched: the nonce-bearing OIDC credential it reserved (`auth_oidc_reserve`),
- * released unless it answers 200, and its `pendingToken` continuation. A request served while another runs a
- * blocking function is dispatched inside it, so each dispatch keeps the outer one's and puts it back. */
-static auth_oidc_request_t *g_oidc_request;
-
 bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const femu_http1_req_t *req,
                               const femu_rest_path_t *rp,
@@ -7496,16 +7491,15 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   if (!auth_project_enter(svc, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
   auth_oidc_request_t idp;
   memset(&idp, 0, sizeof(idp));
-  auth_oidc_request_t *outer = g_oidc_request;
-  g_oidc_request = &idp;
+  idp.outer = svc->oidc_request;
+  svc->oidc_request = &idp;
   bool answered = auth_dispatch_in_project(svc, req, rp, qp, project.active ? project.project : default_project_id, admin_bypass,
                                            now, arena, AUTH_OUT);
-  g_oidc_request = outer;
+  svc->oidc_request = idp.outer;
   bool left = auth_project_leave(svc, &project, arena);
-  if (left && answered && *out_status == 200U && idp.continuation) {
-    (void)auth_oidc_continuation_finish(svc, &idp, now, arena, out_body);
-  }
-  if (!left || !answered || *out_status != 200U) auth_oidc_release(svc, &idp.reserved);
+  bool succeeded = left && answered && *out_status == 200U;
+  if (succeeded && idp.continuation) succeeded = auth_oidc_continuation_finish(svc, &idp, now, arena, out_body);
+  if (!succeeded) femu_oidc_used_release(svc->oidc_used, idp.reservation);
   if (!left) return auth_reply_oom(arena, AUTH_OUT);
   return answered;
 }
@@ -7679,10 +7673,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         femu_slice_eq(leaf, femu_slice_from_cstr("accounts"))) {
       if (!auth_wipe_accounts(svc, arena)) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       /* The store's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
-      uint8_t ns[32];
-      bool daemon_ns = false;
-      (void)auth_oidc_namespace(svc, rp->segments[3], ns, &daemon_ns);
-      femu_oidc_used_forget_namespace(svc->oidc_used, ns);
+      auth_oidc_forget_scope(svc, default_project_id);
       *out_status = 200U;
       *out_reason = "OK";
       *out_content_type = "application/json";
@@ -8925,11 +8916,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* Strict keeps bounded local `pendingToken` continuations (`IdpContinuationPolicy::LocalBounded`): one resumed
      * here, before anything else is read, becomes the request it continues, which is verified again. */
     bool resuming = false;
-    if (svc->profile.kind == FEMU_PROFILE_STRICT && g_oidc_request != NULL) {
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->oidc_request != NULL) {
       femu_slice_t refusal;
       auth_oidc_outcome_t resumed =
-          auth_oidc_continuation_begin(svc, eff_proj, strict_signed ? FEMU_OIDC_AUTHORITY_SIGNED : FEMU_OIDC_AUTHORITY_FIXTURE,
-                                       &jb, now, arena, g_oidc_request, &refusal);
+          auth_oidc_continuation_begin(svc, default_project_id, strict_signed ? FEMU_OIDC_AUTHORITY_SIGNED : FEMU_OIDC_AUTHORITY_FIXTURE,
+                                       &jb, now, arena, svc->oidc_request, &refusal);
       if (resumed == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (resumed == AUTH_OIDC_REFUSED) {
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
@@ -8950,15 +8941,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool oidc_verified = false;
     if (strict_signed) {
       femu_slice_t refusal;
-      auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, eff_proj, &jb, resuming, now, arena, &oidc, &refusal);
-      if (verdict == AUTH_OIDC_VERIFIED) verdict = auth_oidc_reserve(svc, &oidc, now, arena, &refusal);
+      auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, default_project_id, &jb, resuming, now, arena, &oidc, &refusal);
+      uint64_t reservation = 0U;
+      if (verdict == AUTH_OIDC_VERIFIED) verdict = auth_oidc_reserve(svc, &oidc, now, arena, &refusal, &reservation);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
       if (verdict == AUTH_OIDC_VERIFIED) {
         oidc_verified = true;
-        if (g_oidc_request != NULL) g_oidc_request->reserved = oidc;
+        if (svc->oidc_request != NULL) svc->oidc_request->reservation = reservation;
       }
     } else if (svc->profile.kind == FEMU_PROFILE_STRICT) {
       femu_slice_t refusal;

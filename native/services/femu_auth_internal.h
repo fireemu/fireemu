@@ -175,7 +175,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
 /* Reserves the verified nonce-bearing credential (a sign-in checked while this one runs a blocking function sees
  * it): `AUTH_OIDC_REFUSED` with the duplicate's message when another sign-in took it meanwhile. */
 auth_oidc_outcome_t auth_oidc_reserve(femu_services_t *svc, const auth_oidc_verified_t *v, femu_i128_t now,
-                                      femu_arena_t *arena, femu_slice_t *out_message);
+                                      femu_arena_t *arena, femu_slice_t *out_message, uint64_t *out_ticket);
 /* Identity Toolkit's 400 with `message` (which may hold any byte: it is JSON-escaped). */
 bool auth_oidc_reply_refusal(femu_arena_t *arena, femu_slice_t message, uint16_t *out_status, const char **out_reason,
                              const char **out_content_type, femu_slice_t *out_body);
@@ -202,10 +202,8 @@ bool auth_oidc_put_answer_base(const auth_oidc_verified_t *v, bool email_verifie
  * one; NOT_MINE (not implemented) otherwise. */
 auth_oidc_outcome_t auth_oidc_create_auth_uri(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
                                               femu_slice_t *out_answer, femu_slice_t *out_message);
-/* Forgets the reservation: the sign-in that made it did not succeed. */
-void auth_oidc_release(femu_services_t *svc, const auth_oidc_verified_t *v);
-/* The digest naming the request's Auth namespace, and whether it is the daemon's project's. */
-bool auth_oidc_namespace(const femu_services_t *svc, femu_slice_t project, uint8_t out_ns[32], bool *out_daemon);
+/* Clears used credentials, pending handles and in-flight continuations of the installed Auth scope. */
+void auth_oidc_forget_scope(femu_services_t *svc, femu_slice_t project);
 /* The issuer `issuer` of `auth.idpSigners`, or `NULL`. */
 const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, femu_slice_t issuer);
 
@@ -218,13 +216,18 @@ const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, fe
 /* One `signInWithIdp` request's continuation and reserved credential, kept by `femu_auth_dispatch_http1` around the
  * dispatch: the credential is released unless the answer is 200, and a continuation is remembered for the answers
  * the reference gives one to. */
-typedef struct {
-  auth_oidc_verified_t reserved;
+typedef struct auth_oidc_request {
+  struct auth_oidc_request *outer;
+  uint64_t reservation;
   bool continuation;         /* strict `signInWithIdp`: the answer may carry a `pendingToken` */
+  bool invalidated;          /* The addressed namespace was wiped while this request was active. */
   uint8_t authority;         /* FEMU_OIDC_AUTHORITY_SIGNED or FEMU_OIDC_AUTHORITY_FIXTURE */
   uint8_t ns[32];
   bool daemon;
   uint64_t generation;       /* the daemon's reset generation when the request began */
+  femu_slice_t project;
+  femu_slice_t tenant;
+  uint64_t tenant_incarnation;
   femu_slice_t request_json; /* `{"postBody":...,"requestUri":...}` of the (resumed) request */
   femu_slice_t incoming;     /* the continuation resumed, answered again as is */
 } auth_oidc_request_t;
@@ -239,8 +242,8 @@ auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slic
                                                  auth_oidc_request_t *ctx, femu_slice_t *out_message);
 /* Adds a `pendingToken` to a 200 answer that names its provider and carries an ID token, a pending second factor, a
  * confirmation request or a link refusal (`EMAIL_EXISTS`, `FEDERATED_USER_ID_ALREADY_LINKED`,
- * `PROVIDER_ALREADY_LINKED`): the handle resumed, else a new one unless the daemon was reset meanwhile or the bounds
- * are reached. Out of memory, the answer is left as it is (the sign-in stands without a continuation). */
+ * `PROVIDER_ALREADY_LINKED`): the handle resumed, else a new one. An obsolete namespace returns false and leaves the
+ * response unchanged. Out of memory or at the cache bounds, the sign-in stands without a continuation. */
 bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request_t *ctx, femu_i128_t now, femu_arena_t *arena,
                                    femu_slice_t *body);
 
@@ -250,14 +253,13 @@ typedef enum { FEMU_OIDC_USED_RESERVED = 0, FEMU_OIDC_USED_TAKEN, FEMU_OIDC_USED
 bool femu_oidc_used_contains(femu_oidc_used_t *u, const uint8_t ns[32], const uint8_t key[32], int64_t now);
 /* Checks and reserves in one step; creates the set on first use. */
 femu_oidc_used_reserve_t femu_oidc_used_reserve(femu_oidc_used_t **slot, const uint8_t ns[32], const uint8_t key[32],
-                                                bool daemon, int64_t expires, int64_t now);
-void femu_oidc_used_release(femu_oidc_used_t *u, const uint8_t ns[32], const uint8_t key[32]);
+                                                bool daemon, int64_t expires, int64_t now, uint64_t *out_ticket);
+/* A zero or obsolete ticket releases nothing. */
+void femu_oidc_used_release(femu_oidc_used_t *u, uint64_t ticket);
 void femu_oidc_used_forget_namespace(femu_oidc_used_t *u, const uint8_t ns[32]);
 void femu_oidc_used_forget_daemon(femu_oidc_used_t *u);
 size_t femu_oidc_used_count(const femu_oidc_used_t *u);
 void femu_oidc_used_destroy(femu_oidc_used_t *u);
-/* How many times the daemon's own project was reset (`forget_daemon`). */
-uint64_t femu_oidc_daemon_generation(const femu_oidc_used_t *u);
 typedef enum { FEMU_OIDC_PENDING_REMEMBERED = 0, FEMU_OIDC_PENDING_FULL, FEMU_OIDC_PENDING_OOM } femu_oidc_pending_t;
 /* Remembers `request` under a new opaque handle for 300 seconds (`remember_idp_sign_in`); FULL past the bounds
  * (256 handles or 1 MiB a namespace, 64 KiB an entry) or without randomness. */
@@ -635,6 +637,7 @@ bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t ke
 femu_slice_t auth_tenant_current(void);
 femu_slice_t auth_tenant_saml_path_id(void);
 uint64_t auth_tenant_current_incarnation(void);
+bool auth_tenant_live_matches(const femu_cow_btree_t *project_store, femu_slice_t tenant, uint64_t incarnation);
 /* Copies the tenants' keys of the project's store `from` into `to` (the project's account wipe keeps them). */
 bool auth_tenant_copy_registry(const femu_cow_btree_t *from, femu_cow_btree_t *to, femu_arena_t *arena);
 /* Called by `femu_services_reset_all` and `femu_services_restore` once the project's store is replaced, with a view

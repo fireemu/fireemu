@@ -1,0 +1,5 @@
+Scope: daemon, named
+Transition: stay, wipe, reset, restore, remove
+Target: same, other
+IF [Transition] = "stay" THEN [Target] = "same";
+IF [Scope] = "daemon" AND [Transition] = "remove" THEN [Target] = "other";

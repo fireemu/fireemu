@@ -222,6 +222,9 @@ schedule_tlc_violation SamlTenantSnapshot partial FailedRestoreIsInvisible
 schedule_tlc SamlParentAdmission "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SamlParentAdmission bypass TenantAdmission
 schedule_tlc_violation SamlParentAdmission clear TogglePreserves
+schedule_tlc OidcGeneration "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation OidcGeneration stale-publish CurrentPublication
+schedule_tlc_violation OidcGeneration key-release ExactRelease
 # Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
 schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly

@@ -734,6 +734,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   (void)femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
   femu_oidc_used_forget_daemon(svc->oidc_used); /* As for a reset (`restore_into` binds the live generation) */
+  svc->oidc_daemon_generation++;
   svc->history_head = svc->snap_history_head[slot];
   svc->history_count = svc->snap_history_count[slot];
   for (size_t j = 0U; j < FEMU_TX_HISTORY_SLOTS; j++) {
@@ -809,6 +810,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a reset stop verifying */
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
+  svc->oidc_daemon_generation++;
   return true;
 }
 

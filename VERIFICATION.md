@@ -114,6 +114,15 @@ These composite paths are checked by the Firestore rule suites, the 16-row null-
 
 For a valid signed foreign caller, the REST RunQuery refusal path also decodes the query and the consistency selector and validates the query structure before choosing the error response. Selector decoding is shared with the ordinary read path. Transaction acquisition, index processing, snapshot access, and clock observation stay in the ordinary read path. The foreign query PICT table checks the request and credential combinations directly, including invalid target IDs, malformed selectors, and signed credentials that expired in their issuer's store.
 
+### Continuation and reservation lifetime
+
+An ordinary account wipe invalidates the in-flight continuations for the installed Auth namespace and removes that namespace's cache entries. Daemon restore and reset advance a generation even while the cache is empty. Publication also checks a named session's current epoch and the selected tenant's live incarnation. Failed or obsolete requests release only their own reservation ticket. Cache expiration and eviction can reuse the same credential key with a new ticket.
+
+- The `auth-oidc-generation` PICT table drives daemon and named-project transitions through the public wipe and the control operations. It checks both the affected and unaffected request contexts, then a fresh request.
+- `OidcGeneration` checks publication at the captured generation and preservation of another request's reservation in a bounded model. Its stale-publication and key-only-release variants violate the respective invariants.
+- `verify_auth_oidc_reservation.c` imports the production reservation and cache code. With an already allocated entry slot it checks one original reservation and one replacement, with a namespace clear or an expiration between them. Cache growth is outside this harness.
+- These checks cover the pending handle and used-credential state. General account publication during nested project or tenant dispatch and refresh-token state have separate lifecycles.
+
 ## Strict inbound SAML provider configuration
 
 The strict management route stores SAML provider settings and returns them in creation order within the selected project or tenant. Supplied IdP certificate text is opaque management data. Assertion verification and generated SP certificates are outside this route.

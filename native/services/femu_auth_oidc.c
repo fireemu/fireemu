@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_control_sessions.h"
 #include "femu_session_scope.h"
 
 #include <inttypes.h>
@@ -40,6 +41,7 @@ typedef struct {
   uint8_t ns[32];   /* the namespace: project, tenant (and its incarnation), the named session's epoch */
   uint8_t key[32];  /* the credential: issuer, client, subject, nonce */
   int64_t expires;  /* the token's `exp`: remembered while `expires > now` */
+  uint64_t ticket;  /* the reservation that alone may release this entry */
   bool daemon;      /* in the daemon's own project (a named session has an epoch instead) */
 } oidc_used_entry_t;
 
@@ -64,7 +66,7 @@ struct femu_oidc_used {
   oidc_pending_entry_t *pending;
   size_t pending_count;
   size_t pending_cap;
-  uint64_t daemon_generation; /* advanced by every reset of the daemon's own project */
+  uint64_t last_ticket;
 };
 
 /* Drops what expired at `now`. */
@@ -90,7 +92,8 @@ bool femu_oidc_used_contains(femu_oidc_used_t *u, const uint8_t ns[32], const ui
 }
 
 femu_oidc_used_reserve_t femu_oidc_used_reserve(femu_oidc_used_t **slot, const uint8_t ns[32], const uint8_t key[32],
-                                                bool daemon, int64_t expires, int64_t now) {
+                                                bool daemon, int64_t expires, int64_t now, uint64_t *out_ticket) {
+  if (out_ticket != NULL) *out_ticket = 0U;
   if (*slot == NULL) {
     femu_oidc_used_t *u = (femu_oidc_used_t *)calloc(1U, sizeof(*u));
     if (u == NULL) return FEMU_OIDC_USED_OOM;
@@ -101,6 +104,7 @@ femu_oidc_used_reserve_t femu_oidc_used_reserve(femu_oidc_used_t **slot, const u
   if (oidc_used_find(u, ns, key) != SIZE_MAX) return FEMU_OIDC_USED_TAKEN;
   /* One already expired is never remembered: there is nothing to reserve. */
   if (expires <= now) return FEMU_OIDC_USED_RESERVED;
+  if (u->last_ticket == UINT64_MAX) return FEMU_OIDC_USED_OOM;
   if (u->count == OIDC_USED_CAPACITY) {
     size_t first = 0U;
     for (size_t i = 1U; i < u->count; i++) {
@@ -122,15 +126,20 @@ femu_oidc_used_reserve_t femu_oidc_used_reserve(femu_oidc_used_t **slot, const u
   memcpy(e->key, key, 32U);
   e->expires = expires;
   e->daemon = daemon;
+  e->ticket = ++u->last_ticket;
+  if (out_ticket != NULL) *out_ticket = e->ticket;
   return FEMU_OIDC_USED_RESERVED;
 }
 
-void femu_oidc_used_release(femu_oidc_used_t *u, const uint8_t ns[32], const uint8_t key[32]) {
-  if (u == NULL) return;
-  size_t i = oidc_used_find(u, ns, key);
-  if (i == SIZE_MAX) return;
-  u->entries[i] = u->entries[u->count - 1U];
-  u->count--;
+void femu_oidc_used_release(femu_oidc_used_t *u, uint64_t ticket) {
+  if (u == NULL || ticket == 0U) return;
+  for (size_t i = 0U; i < u->count; i++) {
+    if (u->entries[i].ticket == ticket) {
+      u->entries[i] = u->entries[u->count - 1U];
+      u->count--;
+      return;
+    }
+  }
 }
 
 /* Keeps the continuations `keep` says to keep, freeing the rest. */
@@ -178,15 +187,10 @@ void femu_oidc_used_forget_daemon(femu_oidc_used_t *u) {
   }
   u->count = w;
   oidc_pending_filter(u, oidc_pending_not_daemon, NULL);
-  u->daemon_generation++;
 }
 
 size_t femu_oidc_used_count(const femu_oidc_used_t *u) {
   return u == NULL ? 0U : u->count;
-}
-
-uint64_t femu_oidc_daemon_generation(const femu_oidc_used_t *u) {
-  return u == NULL ? 0U : u->daemon_generation;
 }
 
 void femu_oidc_used_destroy(femu_oidc_used_t *u) {
@@ -325,10 +329,10 @@ static void oidc_digest(const femu_slice_t *parts, size_t count, uint8_t out[32]
 /* The namespace of the request's store (`used_credential_key`: the project, the tenant and the store's reset
  * generation). A named session's epoch moves on at its reset and restore; the daemon's project forgets its
  * credentials when it is reset or restored (`femu_oidc_used_forget_daemon`) and wiped (`..._forget_namespace`). */
-bool auth_oidc_namespace(const femu_services_t *svc, femu_slice_t project, uint8_t out_ns[32], bool *out_daemon) {
-  femu_slice_t tenant = auth_tenant_current();
+static void oidc_namespace(const femu_services_t *svc, femu_slice_t project, femu_slice_t tenant, uint64_t tenant_incarnation,
+                           uint8_t out_ns[32], bool *out_daemon) {
   char incarnation[24];
-  int n = snprintf(incarnation, sizeof(incarnation), "%" PRIu64, (uint64_t)auth_tenant_current_incarnation());
+  int n = snprintf(incarnation, sizeof(incarnation), "%" PRIu64, tenant_incarnation);
   char epoch[FEMU_SESSION_EPOCH_HEX + 1U];
   bool named = femu_session_epoch(svc, project, tenant, epoch);
   femu_slice_t parts[4] = {project, tenant, femu_slice_from_bytes((const uint8_t *)incarnation, (size_t)n),
@@ -336,7 +340,16 @@ bool auth_oidc_namespace(const femu_services_t *svc, femu_slice_t project, uint8
                                  : femu_slice_from_bytes(NULL, 0U)};
   oidc_digest(parts, 4U, out_ns);
   *out_daemon = !named;
-  return true;
+}
+
+void auth_oidc_forget_scope(femu_services_t *svc, femu_slice_t project) {
+  uint8_t ns[32];
+  bool daemon;
+  oidc_namespace(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), ns, &daemon);
+  femu_oidc_used_forget_namespace(svc->oidc_used, ns);
+  for (auth_oidc_request_t *ctx = svc->oidc_request; ctx != NULL; ctx = ctx->outer) {
+    if (ctx->continuation && memcmp(ctx->ns, ns, sizeof(ns)) == 0) ctx->invalidated = true;
+  }
 }
 
 /* --- The request's parameters --- */
@@ -692,7 +705,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   femu_slice_t raw;
   if (!oidc_param(&params, "nonce", &raw) || raw.len == 0U) return oidc_refuse(arena, kNonceMissing, out_message);
   bool daemon = false;
-  (void)auth_oidc_namespace(svc, project, out->namespace_digest, &daemon);
+  oidc_namespace(svc, project, auth_tenant_current(), auth_tenant_current_incarnation(), out->namespace_digest, &daemon);
   out->daemon_namespace = daemon;
   femu_slice_t cred[4] = {config.issuer, config.client_id, out->subject, out->nonce};
   oidc_digest(cred, 4U, out->credential);
@@ -751,18 +764,15 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
 }
 
 auth_oidc_outcome_t auth_oidc_reserve(femu_services_t *svc, const auth_oidc_verified_t *v, femu_i128_t now,
-                                      femu_arena_t *arena, femu_slice_t *out_message) {
+                                      femu_arena_t *arena, femu_slice_t *out_message, uint64_t *out_ticket) {
+  *out_ticket = 0U;
   if (!v->has_credential) return AUTH_OIDC_VERIFIED;
   int64_t now_s = femu_services_i128_to_ts(now).seconds;
   femu_oidc_used_reserve_t r =
-      femu_oidc_used_reserve(&svc->oidc_used, v->namespace_digest, v->credential, v->daemon_namespace, v->expires, now_s);
+      femu_oidc_used_reserve(&svc->oidc_used, v->namespace_digest, v->credential, v->daemon_namespace, v->expires, now_s, out_ticket);
   if (r == FEMU_OIDC_USED_OOM) return AUTH_OIDC_OOM;
   if (r == FEMU_OIDC_USED_TAKEN) return oidc_refuse(arena, kDuplicate, out_message);
   return AUTH_OIDC_VERIFIED;
-}
-
-void auth_oidc_release(femu_services_t *svc, const auth_oidc_verified_t *v) {
-  if (v->has_credential) femu_oidc_used_release(svc->oidc_used, v->namespace_digest, v->credential);
 }
 
 bool auth_oidc_user_info(const auth_oidc_verified_t *v, femu_arena_t *arena, femu_slice_t *out_sub, femu_slice_t *out_email,
@@ -1001,8 +1011,15 @@ auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slic
                                                  auth_oidc_request_t *ctx, femu_slice_t *out_message) {
   ctx->continuation = true;
   ctx->authority = authority;
-  (void)auth_oidc_namespace(svc, project, ctx->ns, &ctx->daemon);
-  ctx->generation = femu_oidc_daemon_generation(svc->oidc_used);
+  ctx->project = project;
+  femu_slice_t tenant = auth_tenant_current();
+  if (tenant.len != 0U) {
+    ctx->tenant = femu_svc_arena_dup(arena, tenant);
+    if (ctx->tenant.ptr == NULL) return AUTH_OIDC_OOM;
+  }
+  ctx->tenant_incarnation = auth_tenant_current_incarnation();
+  oidc_namespace(svc, project, ctx->tenant, ctx->tenant_incarnation, ctx->ns, &ctx->daemon);
+  ctx->generation = svc->oidc_daemon_generation;
   auth_oidc_outcome_t verdict = AUTH_OIDC_NOT_MINE;
   const femu_json_val_t *pt = femu_json_object_get(body, OIDC_S("pendingToken"));
   if (!oidc_is_null(pt)) {
@@ -1039,8 +1056,22 @@ auth_oidc_outcome_t auth_oidc_continuation_begin(femu_services_t *svc, femu_slic
   return verdict;
 }
 
+/* Resolve the exact scope again after the request's project and tenant staging scopes have been left. */
+static bool oidc_current_scope(const femu_services_t *svc, const auth_oidc_request_t *ctx) {
+  if (ctx->invalidated || (ctx->daemon && svc->oidc_daemon_generation != ctx->generation)) return false;
+  uint8_t current[32];
+  bool daemon;
+  oidc_namespace(svc, ctx->project, ctx->tenant, ctx->tenant_incarnation, current, &daemon);
+  if (daemon != ctx->daemon || memcmp(current, ctx->ns, sizeof(current)) != 0) return false;
+  if (ctx->tenant.len == 0U) return true;
+  femu_session_registry_t *reg = (femu_session_registry_t *)(uintptr_t)svc->profile.auth_sessions;
+  const femu_cow_btree_t *project_store = daemon ? &svc->auth_store : femu_sessions_auth_store(reg, ctx->project);
+  return auth_tenant_live_matches(project_store, ctx->tenant, ctx->tenant_incarnation);
+}
+
 bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request_t *ctx, femu_i128_t now, femu_arena_t *arena,
                                    femu_slice_t *body) {
+  if (!oidc_current_scope(svc, ctx)) return false;
   femu_json_val_t answer;
   if (femu_json_parse(*body, arena, &answer) != FEMU_JSON_OK || answer.kind != FEMU_JSON_OBJECT) return true;
   if (oidc_text(&answer, "providerId").ptr == NULL) return true;
@@ -1052,9 +1083,6 @@ bool auth_oidc_continuation_finish(femu_services_t *svc, const auth_oidc_request
                    femu_slice_eq(refusal, OIDC_S("FEDERATED_USER_ID_ALREADY_LINKED")) ||
                    femu_slice_eq(refusal, OIDC_S("PROVIDER_ALREADY_LINKED"));
   if (!continued) return true;
-  /* A reset while a blocking function ran must not mint a continuation in the next incarnation from a pre-reset
-   * assertion (a tenant's or a named session's namespace changes with its incarnation or epoch instead). */
-  if (ctx->daemon && femu_oidc_daemon_generation(svc->oidc_used) != ctx->generation) return true;
   char minted[FEMU_OIDC_PENDING_TOKEN_MAX + 1U];
   femu_slice_t token = ctx->incoming;
   if (token.len == 0U) {

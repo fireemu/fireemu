@@ -458,6 +458,15 @@ bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *st
   return auth_tenant_drop_saml(staged) && tn_transfer_saml(live, staged, false);
 }
 
+bool auth_tenant_live_matches(const femu_cow_btree_t *project_store, femu_slice_t tenant, uint64_t incarnation) {
+  if (project_store == NULL || !tn_id_ok(tenant)) return false;
+  uint8_t key[FEMU_AUTH_TENANT_ID_MAX + 8U];
+  femu_slice_t stored;
+  uint64_t live;
+  return femu_btree_get(project_store, tn_fixed_key(key, kRegPrefix, tenant), &stored) &&
+         tn_parse_u64(stored, &live, NULL) && live == incarnation;
+}
+
 /* Whether a reset or a restore removed tenant `id` (its ID is not handed out again). */
 static bool tn_past(const femu_cow_btree_t *store, femu_slice_t id) {
   return tn_id_ok(id) && tn_has(store, kPastPrefix, id);

@@ -25,7 +25,8 @@
   X(test_strict_auth_8_used_set)                  \
   X(test_strict_auth_8_answer_shape)              \
   X(test_strict_auth_8_create_auth_uri)           \
-  X(test_strict_auth_8_sign_in_attributes)
+  X(test_strict_auth_8_sign_in_attributes)       \
+  X(test_strict_auth_8_continuation_generation)
 
 #define A8_ISSUER "https://issuer.example.test/oidc/run"
 #define A8_PROVIDER "oidc.strict"
@@ -805,32 +806,43 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
 static FEMU_TEST_NOINLINE void test_strict_auth_8_used_set(void) {
   femu_oidc_used_t *u = NULL;
   uint8_t ns[32] = {1}, ns2[32] = {2}, k[32] = {9}, k2[32] = {8};
+  uint64_t ticket = 0U, later = 0U;
   CHECK(!femu_oidc_used_contains(u, ns, k, 0));
-  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 10) == FEMU_OIDC_USED_RESERVED);
-  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 11) == FEMU_OIDC_USED_TAKEN);
-  CHECK(femu_oidc_used_reserve(&u, ns2, k, false, 100, 11) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 10, &ticket) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 11, NULL) == FEMU_OIDC_USED_TAKEN);
+  CHECK(femu_oidc_used_reserve(&u, ns2, k, false, 100, 11, NULL) == FEMU_OIDC_USED_RESERVED);
   CHECK(femu_oidc_used_contains(u, ns, k, 99) && !femu_oidc_used_contains(u, ns, k2, 99));
-  femu_oidc_used_release(u, ns, k);
+  femu_oidc_used_release(u, ticket);
   CHECK(!femu_oidc_used_contains(u, ns, k, 12) && femu_oidc_used_contains(u, ns2, k, 12));
-  femu_oidc_used_release(u, ns, k); /* releasing an absent one changes nothing */
+  femu_oidc_used_release(u, ticket); /* releasing an absent one changes nothing */
   CHECK(femu_oidc_used_count(u) == 1U);
-  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 13) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 13, NULL) == FEMU_OIDC_USED_RESERVED);
   CHECK(!femu_oidc_used_contains(u, ns, k, 100)); /* expired at its exp */
   CHECK(femu_oidc_used_count(u) == 0U);
-  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 50, 50) == FEMU_OIDC_USED_RESERVED); /* already expired: not kept */
-  CHECK(femu_oidc_used_count(u) == 0U);
-  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 51, 50) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 50, 50, &later) == FEMU_OIDC_USED_RESERVED); /* already expired: not kept */
+  CHECK(later == 0U && femu_oidc_used_count(u) == 0U);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 51, 50, NULL) == FEMU_OIDC_USED_RESERVED);
   CHECK(femu_oidc_used_count(u) == 1U);
-  CHECK(femu_oidc_used_reserve(&u, ns2, k2, false, 500, 50) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns2, k2, false, 500, 50, NULL) == FEMU_OIDC_USED_RESERVED);
   femu_oidc_used_forget_daemon(u);
   CHECK(!femu_oidc_used_contains(u, ns, k, 50) && femu_oidc_used_contains(u, ns2, k2, 50));
   femu_oidc_used_forget_namespace(u, ns2);
   CHECK(femu_oidc_used_count(u) == 0U);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 60, 50, &ticket) == FEMU_OIDC_USED_RESERVED && ticket != 0U);
+  femu_oidc_used_forget_namespace(u, ns);
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 60, 51, &later) == FEMU_OIDC_USED_RESERVED && later != ticket);
+  femu_oidc_used_release(u, ticket);
+  CHECK(femu_oidc_used_contains(u, ns, k, 51));
+  CHECK(femu_oidc_used_reserve(&u, ns, k, true, 100, 60, &ticket) == FEMU_OIDC_USED_RESERVED && later != ticket);
+  femu_oidc_used_release(u, later);
+  CHECK(femu_oidc_used_contains(u, ns, k, 60));
+  femu_oidc_used_release(u, ticket);
+  CHECK(!femu_oidc_used_contains(u, ns, k, 60));
   /* The capacity: 10000 kept, the next forgets the one expiring first. */
   for (uint32_t i = 0U; i < 10000U; i++) {
     uint8_t key[32] = {0};
     memcpy(key, &i, sizeof(i));
-    CHECK(femu_oidc_used_reserve(&u, ns, key, true, 1000 + (int64_t)(i == 4321U ? 0 : 1) + (int64_t)i % 7, 0) == FEMU_OIDC_USED_RESERVED);
+    CHECK(femu_oidc_used_reserve(&u, ns, key, true, 1000 + (int64_t)(i == 4321U ? 0 : 1) + (int64_t)i % 7, 0, NULL) == FEMU_OIDC_USED_RESERVED);
   }
   CHECK(femu_oidc_used_count(u) == 10000U);
   uint8_t first[32] = {0};
@@ -841,7 +853,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_used_set(void) {
   CHECK(femu_oidc_used_contains(u, ns, key0, 0));
   uint8_t late[32] = {0};
   late[31] = 1U; /* no key of the loop above has a last byte */
-  CHECK(femu_oidc_used_reserve(&u, ns, late, true, 5000, 0) == FEMU_OIDC_USED_RESERVED);
+  CHECK(femu_oidc_used_reserve(&u, ns, late, true, 5000, 0, NULL) == FEMU_OIDC_USED_RESERVED);
   CHECK(femu_oidc_used_count(u) == 10000U);
   CHECK(femu_oidc_used_contains(u, ns, late, 0) && femu_oidc_used_contains(u, ns, first, 0));
   size_t at_1001 = 0U;
@@ -852,6 +864,89 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_used_set(void) {
   }
   CHECK(at_1001 == (10000U + 6U) / 7U - 1U);
   femu_oidc_used_destroy(u);
+}
+
+static void a8_begin_ordinary_continuation(sac_env_t *e, femu_slice_t project, auth_oidc_request_t *ctx) {
+  femu_json_val_t doc;
+  femu_slice_t message;
+  femu_slice_t request = femu_slice_from_cstr("{\"requestUri\":\"http://localhost/return\",\"postBody\":\"providerId=oidc.example\"}");
+  CHECK(femu_json_parse(request, &e->arena, &doc) == FEMU_JSON_OK);
+  memset(ctx, 0, sizeof(*ctx));
+  CHECK(auth_oidc_continuation_begin(&e->svc, project, FEMU_OIDC_AUTHORITY_FIXTURE, &doc, e->c.now,
+                                    &e->arena, ctx, &message) == AUTH_OIDC_NOT_MINE);
+}
+
+static void a8_finish_ordinary_continuation(sac_env_t *e, const auth_oidc_request_t *ctx, bool current) {
+  femu_slice_t answer = femu_slice_from_cstr("{\"providerId\":\"oidc.example\",\"needConfirmation\":true}");
+  CHECK(auth_oidc_continuation_finish(&e->svc, ctx, e->c.now, &e->arena, &answer) == current);
+  femu_json_val_t parsed;
+  CHECK(femu_json_parse(answer, &e->arena, &parsed) == FEMU_JSON_OK);
+  CHECK((femu_json_object_get(&parsed, femu_slice_from_cstr("pendingToken")) != NULL) == current);
+}
+
+static void a8_continuation_generation_row(bool named, const char *transition, bool same) {
+  a7_env_t a;
+  a7_open(&a, true, false, named);
+  sac_env_t *e = &a.x.e;
+  const char *other = named ? A7_Q : A7_P;
+  const char *project = named ? A7_P : "p1";
+  const char *target = same ? project : other;
+  bool target_daemon = strcmp(target, "p1") == 0;
+  femu_slice_t project_id = femu_slice_from_cstr(project), target_id = femu_slice_from_cstr(target);
+  femu_slice_t snap = femu_slice_from_cstr("oidc-generation");
+  auth_oidc_request_t old_request, other_request, new_request;
+  a8_begin_ordinary_continuation(e, project_id, &old_request);
+  a8_begin_ordinary_continuation(e, femu_slice_from_cstr(other), &other_request);
+  old_request.outer = &other_request;
+  e->svc.oidc_request = &old_request;
+  bool stay = strcmp(transition, "stay") == 0;
+  bool remove = strcmp(transition, "remove") == 0;
+  if (strcmp(transition, "wipe") == 0) {
+    CHECK(femu_oidc_pending_count(e->svc.oidc_used) == 0U);
+    CHECK(sac_owner(e, "DELETE", sa5_fmt(e, "/emulator/v1/projects/%s/accounts", target), "", "") == 200U);
+  } else if (strcmp(transition, "reset") == 0) {
+    if (target_daemon) CHECK(femu_services_reset_all(&e->svc));
+    else CHECK(femu_session_scope_reset(&e->svc, a.reg, target_id) == 200U);
+  } else if (strcmp(transition, "restore") == 0) {
+    if (target_daemon) {
+      CHECK(femu_services_checkpoint(&e->svc, snap) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&e->svc, snap) == FEMU_STORE_OK);
+    } else {
+      CHECK(femu_session_scope_capture(&e->svc, a.reg, target_id, snap, "c", NULL, NULL) == 200U);
+      CHECK(femu_session_scope_restore(&e->svc, a.reg, target_id, snap, NULL) == 200U);
+    }
+  } else if (remove) {
+    CHECK(!target_daemon && femu_session_scope_remove(&e->svc, a.reg, target_id) == 200U);
+  } else {
+    CHECK(stay);
+  }
+  CHECK(e->svc.oidc_request == &old_request);
+  e->svc.oidc_request = NULL;
+  a8_finish_ordinary_continuation(e, &old_request, stay || !same);
+  a8_finish_ordinary_continuation(e, &other_request, stay || same);
+  if (remove && same) a7_register(a.reg, project, "fresh-key");
+  a8_begin_ordinary_continuation(e, project_id, &new_request);
+  a8_finish_ordinary_continuation(e, &new_request, true);
+  a7_close(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_8_continuation_generation(void) {
+  FILE *table = fopen("verification/pict/auth-oidc-generation.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Scope\tTransition\tTarget\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char scope[24], transition[24], target[24];
+    CHECK(sscanf(line, "%23s %23s %23s", scope, transition, target) == 3);
+    bool named = strcmp(scope, "named") == 0, same = strcmp(target, "same") == 0;
+    CHECK(named || strcmp(scope, "daemon") == 0);
+    CHECK(same || strcmp(target, "other") == 0);
+    a8_continuation_generation_row(named, transition, same);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 9U);
+  CHECK(fclose(table) == 0);
 }
 
 /* A first verified sign-in publishes the provider-qualified subject, original assertion, and profile. */

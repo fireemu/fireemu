@@ -1,0 +1,10 @@
+Scope	Transition	Target
+daemon	stay	same
+daemon	wipe	same
+daemon	reset	same
+daemon	restore	same
+named	wipe	same
+named	wipe	other
+named	reset	same
+named	restore	same
+named	remove	same
