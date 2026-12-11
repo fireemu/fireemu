@@ -6,7 +6,8 @@ Writers == {1, 2}
 Keys == {1, 2}
 Empty == 0
 Broken == 3
-Stages == {"idle", "writing", "ready"}
+Transient == 4
+Stages == {"idle", "writing", "ready", "transient"}
 
 VARIABLES files, stage, job, checked, answer, fromCache
 vars == <<files, stage, job, checked, answer, fromCache>>
@@ -25,14 +26,14 @@ Begin(w, k) ==
     /\ job' = [job EXCEPT ![w] = k]
     /\ UNCHANGED <<files, checked, answer, fromCache>>
 
-Finish(w) ==
+Finish(w, reusable) ==
     /\ stage[w] = "writing"
-    /\ stage' = [stage EXCEPT ![w] = "ready"]
+    /\ stage' = [stage EXCEPT ![w] = IF reusable THEN "ready" ELSE "transient"]
     /\ UNCHANGED <<files, job, checked, answer, fromCache>>
 
 Publish(w) ==
-    /\ stage[w] = "ready"
-    /\ files' = [files EXCEPT ![job[w]] = job[w]]
+    /\ (stage[w] = "ready" \/ (Fault = "persist_transient" /\ stage[w] = "transient"))
+    /\ files' = [files EXCEPT ![job[w]] = IF stage[w] = "ready" THEN job[w] ELSE Transient]
     /\ stage' = [stage EXCEPT ![w] = "idle"]
     /\ UNCHANGED <<job, checked, answer, fromCache>>
 
@@ -55,18 +56,19 @@ Compare(k, cacheEnabled, readable) ==
 
 Next ==
     \/ \E w \in Writers, k \in Keys : Begin(w, k)
-    \/ \E w \in Writers : Finish(w) \/ Publish(w) \/ FailSave(w)
+    \/ \E w \in Writers : (\E reusable \in BOOLEAN : Finish(w, reusable)) \/ Publish(w) \/ FailSave(w)
     \/ \E k \in Keys, value \in Keys \cup {Broken} : Damage(k, value)
     \/ \E k \in Keys, enabled \in BOOLEAN, readable \in BOOLEAN : Compare(k, enabled, readable)
 
 TypeOK ==
-    /\ files \in [Keys -> Keys \cup {Empty, Broken}]
+    /\ files \in [Keys -> Keys \cup {Empty, Broken, Transient}]
     /\ stage \in [Writers -> Stages]
     /\ job \in [Writers -> Keys]
     /\ checked \in Keys
-    /\ answer \in Keys \cup {Empty, Broken}
+    /\ answer \in Keys \cup {Empty, Broken, Transient}
     /\ fromCache \in BOOLEAN
 
 CorrectReference == answer = Empty \/ answer = checked
+NoTransientPersistent == \A k \in Keys : files[k] # Transient
 
 ====

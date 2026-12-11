@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 
 pub(super) fn reference_answers(
     cases: &[Vec<u8>],
-    compute: impl FnOnce() -> Vec<String>,
+    compute: impl FnOnce() -> (Vec<String>, bool),
 ) -> Vec<String> {
     let Some(dir) = std::env::var_os("FEMU_RTDB_RULES_CACHE_DIR").filter(|dir| !dir.is_empty())
     else {
-        return compute();
+        return compute().0;
     };
     let Ok(executable) = std::env::current_exe().and_then(fs::read) else {
-        return compute();
+        return compute().0;
     };
     run(Some(Path::new(&dir)), &sha256(&executable), cases, compute)
 }
@@ -21,9 +21,9 @@ fn run(
     dir: Option<&Path>,
     executable: &[u8; 32],
     cases: &[Vec<u8>],
-    compute: impl FnOnce() -> Vec<String>,
+    compute: impl FnOnce() -> (Vec<String>, bool),
 ) -> Vec<String> {
-    let Some(dir) = dir else { return compute() };
+    let Some(dir) = dir else { return compute().0 };
     let key = cache_key(executable, cases);
     let path = cache_path(dir, &key);
     if let Some(answers) = read(&path, &key, cases.len()) {
@@ -33,8 +33,8 @@ fn run(
         );
         return answers;
     }
-    let answers = compute();
-    if answers.len() == cases.len() {
+    let (answers, reusable) = compute();
+    if reusable && answers.len() == cases.len() {
         if let Err(error) = save(&path, &key, &answers) {
             eprintln!("[diff-rtdb-rules] could not save reference answers: {error}");
         }
@@ -127,10 +127,13 @@ mod tests {
     #[test]
     fn reference_cache_covers_pict_rows() {
         let mut rows = ROWS.lines();
-        assert_eq!(rows.next().unwrap(), "Selection\tIdentity\tEntry\tSave");
+        assert_eq!(
+            rows.next().unwrap(),
+            "Selection\tIdentity\tEntry\tSave\tReference"
+        );
         for row in rows {
             let columns: Vec<_> = row.split('\t').collect();
-            let [selection, identity, entry, save] = columns.as_slice() else {
+            let [selection, identity, entry, save, reference] = columns.as_slice() else {
                 panic!("invalid PICT row: {row}");
             };
             let dir = Scratch::new();
@@ -149,7 +152,9 @@ mod tests {
             let answers = vec!["ok".to_owned(), "err\t61\t62".to_owned()];
             let writes = Cell::new(0);
             if *entry != "absent" {
-                run(Some(&dir.0), &[0; 32], &seed_cases, || answers.clone());
+                run(Some(&dir.0), &[0; 32], &seed_cases, || {
+                    (answers.clone(), true)
+                });
                 assert!(old_path.is_file(), "{row}");
             }
             if *entry == "corrupt" {
@@ -172,17 +177,20 @@ mod tests {
                 &cases,
                 || {
                     writes.set(writes.get() + 1);
-                    answers.clone()
+                    (answers.clone(), *reference == "stable")
                 },
             );
             assert_eq!(actual, answers, "{row}");
             let hit = *selection == "enabled" && *identity == "match" && *entry == "valid";
             assert_eq!(writes.get(), usize::from(!hit), "{row}");
-            if *selection == "enabled" && *save == "writable" {
+            if *selection == "enabled" && *save == "writable" && (hit || *reference == "stable") {
                 let warm = run(Some(&dir.0), &executable, &cases, || {
                     panic!("saved result missed: {row}")
                 });
                 assert_eq!(warm, answers, "{row}");
+            }
+            if !hit && *reference == "transient" && (*entry == "absent" || *identity != "match") {
+                assert!(!path.exists(), "transient reference was persisted: {row}");
             }
             if *save == "blocked" {
                 assert_eq!(
@@ -202,7 +210,10 @@ mod tests {
         let path = cache_path(&dir.0, &key);
         fs::create_dir(&path).unwrap();
         assert_eq!(
-            run(Some(&dir.0), &[0; 32], &cases, || vec!["ok".to_owned()]),
+            run(Some(&dir.0), &[0; 32], &cases, || (
+                vec!["ok".to_owned()],
+                true
+            )),
             ["ok"]
         );
         assert!(path.is_dir());
