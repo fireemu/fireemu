@@ -48,6 +48,9 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
 /* Quiescence check (`scope_all = true` includes `RetryWaiting`; `false` checks runnable + active HTTP). */
 bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all);
 
+/* Serialize a read-only Functions console inventory; the caller frees the result. */
+char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt);
+
 /* Proxy an incoming HTTP/1.1 request on `--functions-port` (`onRequest` or `onCall`) non-blockingly. */
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,

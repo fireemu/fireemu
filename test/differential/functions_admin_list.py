@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Compare the Functions console inventory against a built Rust reference."""
+
+import base64
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+
+def inventory(binary, fixture, scratch, reference, *, configured=True):
+    ready = scratch / "ready.json"
+    argv = [str(binary), "up", "--only", "functions" if configured else "firestore",
+            "--project", "demo-app", "--http-port", "0", "--firestore-port", "0",
+            "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto", "--owner-stdin",
+            "--config", str(fixture / "settings.json"), "--ready-file", str(ready)]
+    if reference:
+        argv += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
+    else:
+        argv += ["--runner-script", str(Path(__file__).resolve().parents[2] / "tools/runner-node/femu_runner.mjs")]
+    log = scratch / "daemon.log"
+    with log.open("wb") as output:
+        child = subprocess.Popen(argv, cwd=fixture, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 20
+            url = None
+            while time.monotonic() < deadline and child.poll() is None:
+                if ready.is_file():
+                    url = json.loads(ready.read_text()).get("uiUrl")
+                    if not url:
+                        match = re.search(r"Emulator UI: (http://127\.0\.0\.1:[0-9]+)", log.read_text())
+                        if match:
+                            url = match[1]
+                    if url:
+                        break
+                time.sleep(0.05)
+            assert url, log.read_text()
+            endpoint = re.sub(r"/ui/?$", "", url.rstrip("/")) + "/ui/api/functions"
+            descriptor = json.loads(ready.read_text())
+            auth = {"Authorization": "Bearer " + descriptor["controlToken"]}
+            def read():
+                try:
+                    with urlopen(Request(endpoint, headers=auth), timeout=5) as response:
+                        return response.status, json.load(response)
+                except HTTPError as error:
+                    return error.code, json.load(error)
+            snapshots = [read()]
+            if not configured:
+                return snapshots
+            # Insertion order differs from alphabetical name and schedule order.
+            tasks = descriptor["environment"]["CLOUD_TASKS_EMULATOR_HOST"]
+            queue = "projects/demo-app/locations/us-central1/queues/mQueue/tasks"
+            for name, due in (("z-job", "2026-02-01T08:01:00Z"), ("a-job", "2026-02-01T08:00:30Z")):
+                msg = {"task": {"name": f"{queue}/{name}", "scheduleTime": due,
+                                "httpRequest": {"body": base64.b64encode(b'{"data":{}}').decode()}}}
+                post = Request(f"http://{tasks}/{queue}", data=json.dumps(msg).encode(),
+                               headers={"Content-Type": "application/json"})
+                with urlopen(post, timeout=5) as response:
+                    assert response.status == 200
+            return snapshots + [read()]
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def response_differences(reference, native):
+    """Report missing or differing public JSON Pointer paths."""
+    paths = {"referenceOnly": [], "nativeOnly": [], "differentValue": []}
+
+    def walk(expected, actual, path):
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            for key in sorted(expected.keys() | actual.keys()):
+                child = f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
+                if key not in actual:
+                    paths["referenceOnly"].append(child)
+                elif key not in expected:
+                    paths["nativeOnly"].append(child)
+                else:
+                    walk(expected[key], actual[key], child)
+        elif isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+            for index, (ref, got) in enumerate(zip(expected, actual)):
+                walk(ref, got, f"{path}/{index}")
+        elif expected != actual:
+            paths["differentValue"].append(path)
+
+    def normalize(body):
+        if "functionsAddr" not in body:
+            return body
+        match = re.fullmatch(r"(127\.0\.0\.1):[1-9][0-9]*", body["functionsAddr"])
+        assert match, body["functionsAddr"]
+        return {**body, "functionsAddr": match[1]}
+
+    walk(normalize(reference), normalize(native), "")
+    return {"counts": {kind: len(values) for kind, values in paths.items()}, **paths}
+
+
+def main():
+    native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
+    for profile in ("strict", "emulator"):
+        with tempfile.TemporaryDirectory(prefix="femu-functions-inventory-") as path:
+            directory = Path(path) / "codebase"
+            directory.mkdir()
+            (directory / "node_modules").symlink_to(sdk, target_is_directory=True)
+            (directory / "settings.json").write_text(json.dumps({
+                "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
+                "daemon": {"clockStart": "2026-02-01T08:00:00Z"},
+                "functions": {"source": ".", "clock": {"tasks": "virtual"}},
+            }))
+            (directory / "package.json").write_text('{"name":"inventory-fixture","main":"index.cjs","engines":{"node":"22"}}')
+            (directory / "index.cjs").write_text("""
+const {onCall, onRequest} = require("firebase-functions/v2/https");
+const {onTaskDispatched} = require("firebase-functions/v2/tasks");
+exports.zHttp = onRequest({region: "europe-west1", timeoutSeconds: 31, concurrency: 3}, (req, res) => res.send("ok"));
+exports.mQueue = onTaskDispatched({retryConfig: {maxAttempts: 4}, rateLimits: {maxConcurrentDispatches: 7}}, () => {});
+exports.aCallable = onCall(() => "ok");
+""")
+            results = []
+            for binary, is_reference in ((reference, True), (native, False)):
+                base = directory.parent / ("rust" if is_reference else "c")
+                base.mkdir()
+                (base / "loaded").mkdir()
+                (base / "unloaded").mkdir()
+                responses = inventory(binary, directory, base / "loaded", is_reference)
+                responses += inventory(binary, directory, base / "unloaded", is_reference, configured=False)
+                print(json.dumps({"profile": profile, "reference": is_reference, "responses": responses}), flush=True)
+                results.append(responses)
+            expected, actual = results
+            for phase, (ref, got) in zip(("empty", "queued", "unconfigured"), zip(expected, actual)):
+                assert ref[0] == got[0] == 200, (phase, ref, got)
+                print(json.dumps({"profile": profile, "phase": phase,
+                                  "responseDelta": response_differences(ref[1], got[1])}), flush=True)
+                if phase == "unconfigured":
+                    assert ref == got and ref[1]["configured"] is False
+                    continue
+                keys = ("configured", "project", "session", "source", "clock", "codebases", "functions")
+                for key in keys:
+                    assert ref[1][key] == got[1][key], (profile, phase, key, ref[1][key], got[1][key])
+                assert [f["name"] for f in got[1]["functions"]] == ["zHttp", "mQueue", "aCallable"]
+
+
+
+if __name__ == "__main__":
+    main()

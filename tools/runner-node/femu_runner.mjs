@@ -803,10 +803,15 @@ function isEndpointResetValue(value) {
 }
 
 // Ordinary events use effective per-instance concurrency. The HTTP instance limit is a separate policy.
-function functionEventConcurrency(options, generation) {
+function configuredFunctionConcurrency(options) {
   const concurrency = resolveVal(options.concurrency);
   if (!observeAsyncTaskOption(concurrency) &&
       Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 1000) return concurrency;
+  return undefined;
+}
+
+function functionEventConcurrency(options, generation, configured) {
+  if (configured !== undefined) return configured;
   if (generation === 1) return 1;
   const rawCpu = options.cpu;
   const cpu = isEndpointResetValue(rawCpu) ? undefined : resolveVal(rawCpu);
@@ -822,11 +827,13 @@ function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
     const ft = fn.__femuTrigger;
+    const configuredConcurrency = configuredFunctionConcurrency(ft);
     return {
       name,
       entryPoint,
       generation: ft.generation === 1 ? 1 : 2,
-      eventConcurrency: functionEventConcurrency(ft, ft.generation === 1 ? 1 : 2),
+      eventConcurrency: functionEventConcurrency(ft, ft.generation === 1 ? 1 : 2, configuredConcurrency),
+      configuredConcurrency,
       region: ft.region || "us-central1",
       ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
       retry: Boolean(ft.retry),
@@ -844,12 +851,14 @@ function describeFunction(name, entryPoint, fn) {
     const secrets = Array.isArray(ep.secretEnvironmentVariables)
       ? ep.secretEnvironmentVariables.map((s) => s?.key).filter(Boolean)
       : undefined;
+    const configuredConcurrency = configuredFunctionConcurrency(ep);
     const base = {
       name,
       entryPoint,
       generation,
       region,
-      eventConcurrency: functionEventConcurrency(ep, generation),
+      eventConcurrency: functionEventConcurrency(ep, generation, configuredConcurrency),
+      configuredConcurrency,
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
       ...(secrets && secrets.length > 0 ? { secrets } : {}),
     };
@@ -967,7 +976,7 @@ function describeFunction(name, entryPoint, fn) {
       entryPoint,
       generation: 1,
       region,
-      eventConcurrency: functionEventConcurrency(tr, 1),
+      eventConcurrency: functionEventConcurrency(tr, 1, configuredFunctionConcurrency(tr)),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };
     if (tr.taskQueueTrigger) return describeTaskQueue(base, tr.taskQueueTrigger);
