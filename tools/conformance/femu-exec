@@ -18,8 +18,7 @@
   解釈しない値付きオプションは捨て、何を捨てたかを標準エラーに出す（黙って捨てると「掛かっている
   つもりで掛かっていない」検査ができるため）。
 
-使い方（適合テスト側から）:
-  FIREEMU_BIN=<このファイル> pnpm -C ~/work/firebase-emulator/conformance run matrix:check
+For fixed-port conformance checks, run tools/conformance/run-check.sh matrix:check.
 """
 import json
 import os
@@ -31,6 +30,8 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+from conformance_lock import LockError, worker_lease
 
 REPO = Path(__file__).resolve().parent.parent.parent
 FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
@@ -83,7 +84,7 @@ def firebase_json_entry(section, key):
     return None, []
 
 
-def main() -> int:
+def main(lease_fd) -> int:
     argv = sys.argv[1:]
     if argv and argv[0] in ("--version", "-V"):
         # 適合テストは記録に残すために`--version`を読む。C版自身の版を答える。
@@ -185,9 +186,11 @@ def main() -> int:
     firestore_cfg = config.get("firestore", {}) if isinstance(config.get("firestore"), dict) else {}
     runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
     # デーモンの標準出力（プロファイルの行を含む）はそのまま適合テストへ流す。
+    lifecycle = ["--owner-stdin"] if lease_fd is not None else []
     daemon = subprocess.Popen([str(FEMU_CLI), "up", "--ready-file", str(ready_file),
-                               "--runner-script", str(runner), *up_args],
-                              stdin=subprocess.DEVNULL)
+                               "--runner-script", str(runner), *lifecycle, *up_args],
+                              stdin=subprocess.PIPE if lifecycle else subprocess.DEVNULL,
+                              pass_fds=(lease_fd,) if lifecycle else ())
     child_proc = None
 
     def stop(*_):
@@ -276,4 +279,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        with worker_lease() as fd:
+            sys.exit(main(fd))
+    except (LockError, OSError) as error:
+        note(str(error))
+        sys.exit(1)
