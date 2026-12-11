@@ -452,6 +452,9 @@ typedef struct {
   uint32_t leased_count;
   uint32_t running_count;
   uint32_t retry_waiting_count;
+  uint64_t succeeded_events_total;
+  uint64_t dead_lettered_events_total;
+  uint64_t failed_tasks_total;
   femu_fn_event_record_t *active;
 
   /* Retained terminal history ring (`1000` records, heap-allocated on demand) */
