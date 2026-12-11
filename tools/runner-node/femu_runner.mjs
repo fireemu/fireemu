@@ -18,6 +18,7 @@ import { TextDecoder, format as utilFormat } from "node:util";
 import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_check.mjs";
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
 import { scheduleTaskDeadline } from "./femu_task_deadline.mjs";
+import { localTaskAuthorization } from "./femu_task_identity.mjs";
 
 const {
   setTimeout: nativeSetTimeout,
@@ -1913,6 +1914,9 @@ function invokeTask(spec, msg, server) {
     const lower = name.toLowerCase();
     if (msg.taskStrict && (lower === "user-agent" || lower.startsWith("x-google-") || lower.startsWith("x-appengine-"))) continue;
     if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) headers[lower] = value;
+  }
+  if (msg.taskStrict && msg.event.oidc) {
+    headers.authorization = localTaskAuthorization(msg.event.oidc, msg.taskEpochSeconds);
   }
   headers["x-fireemu-invocation-id"] = msg.invocationId;
   headers["x-fireemu-runner-secret"] = process.env.FIREEMU_RUNNER_SECRET || "";

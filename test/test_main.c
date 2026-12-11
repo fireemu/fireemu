@@ -12281,7 +12281,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "export function taskDelivery(req,res) { "
       "taskCalls.push({body:req.body,raw:req.rawBody.toString(),queue:req.headers['x-cloudtasks-queuename'],"
       "id:req.headers['x-cloudtasks-taskname'],attempt:req.headers['x-cloudtasks-taskretrycount'],"
-      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret'],agent:req.headers['user-agent']});"
+      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret'],agent:req.headers['user-agent'],auth:req.headers.authorization});"
       "if (!req.body.data.hang) res.status(204).end(); }\n"
       "taskDelivery.run=()=>{throw Error('use the SDK HTTP wrapper')};\n"
       "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
@@ -13122,6 +13122,43 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     }
     CHECK(dispatched == immediate + (phase == 0U ? 0U : deferred));
   }
+  static const char oidc_task[] =
+      "{\"task\":{\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\","
+      "\"headers\":{\"Authorization\":\"Bearer task-caller\"},"
+      "\"oidcToken\":{\"serviceAccountEmail\":\"task-worker@example.iam.gserviceaccount.com\"}}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(oidc_task) - 1U, oidc_task);
+  rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "Bearer task-caller") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)strict_get, sizeof(strict_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "Bearer task-caller") == NULL);
+  static const char oidc_prefix[] = "\"auth\":\"Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.";
+  const char *claims = strstr((const char *)resp, oidc_prefix);
+  CHECK(claims != NULL);
+  claims += sizeof(oidc_prefix) - 1U;
+  const char *signature = strchr(claims, '.');
+  CHECK(signature != NULL && signature[1] == '"');
+  femu_arena_t token_arena;
+  CHECK(femu_arena_init(&token_arena, 1024U));
+  femu_slice_t jwt_payload;
+  CHECK(femu_base64url_decode(femu_slice_from_bytes((const uint8_t *)claims, (size_t)(signature - claims)),
+                              &token_arena, &jwt_payload) == FEMU_CRYPTO_OK);
+  femu_json_val_t jwt_claims;
+  CHECK(femu_json_parse(jwt_payload, &token_arena, &jwt_claims) == FEMU_JSON_OK);
+  const femu_json_val_t *audience = femu_json_object_get(&jwt_claims, femu_slice_from_cstr("aud"));
+  const femu_json_val_t *issued = femu_json_object_get(&jwt_claims, femu_slice_from_cstr("iat"));
+  CHECK(issued != NULL && issued->kind == FEMU_JSON_INT64 && issued->u.int64_val == 1700000102);
+  char task_audience[160];
+  CHECK(snprintf(task_audience, sizeof(task_audience),
+                 "http://127.0.0.1:%u/demo-m7/us-central1/taskDelivery", (unsigned)fnport) > 0);
+  CHECK(audience != NULL && audience->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(audience->u.str_val, femu_slice_from_cstr(task_audience)));
+  femu_arena_destroy(&token_arena);
   femu_server_destroy(&srv);
 
   /* Clean up temporary Functions fixture directory */

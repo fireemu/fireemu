@@ -3524,6 +3524,10 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       if (task) {
         fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\",\"taskExecutionCount\":%u,\"taskStrict\":%s",
                      rec->task_deadline_seconds, rec->task_execution_count, rec->task_strict ? "true" : "false");
+        if (rec->task_strict) {
+          __int128 epoch = femu_i128_to_native(rt_task_schedule_clock(rt, now_inst)) / 1000000000;
+          fn_db_printf(&inv, ",\"taskEpochSeconds\":%" PRIu64, epoch < 0 ? 0U : (uint64_t)epoch);
+        }
         if (rec->task_previous_response != 0U) fn_db_printf(&inv, ",\"taskPreviousResponse\":%u", (unsigned)rec->task_previous_response);
       }
       fn_db_puts(&inv, ",\"event\":");
@@ -4045,6 +4049,20 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     fn_db_put_json_str(&metadata, (const char *)schedule.ptr, schedule.len);
   } else {
     fn_db_puts(&metadata, "null");
+  }
+  if (strict) {
+    const femu_json_val_t *oidc = rt_task_field(http, "oidcToken");
+    const femu_json_val_t *email = rt_task_field(oidc, "serviceAccountEmail");
+    if (email != NULL && email->kind == FEMU_JSON_STRING) {
+      const femu_json_val_t *audience = rt_task_field(oidc, "audience");
+      femu_slice_t target = audience != NULL && audience->kind == FEMU_JSON_STRING && audience->u.str_val.len != 0U
+                                ? audience->u.str_val : femu_slice_from_cstr(uri);
+      fn_db_puts(&metadata, ",\"oidc\":{\"serviceAccountEmail\":");
+      fn_db_put_json_str(&metadata, (const char *)email->u.str_val.ptr, email->u.str_val.len);
+      fn_db_puts(&metadata, ",\"audience\":");
+      fn_db_put_json_str(&metadata, (const char *)target.ptr, target.len);
+      fn_db_puts(&metadata, "}");
+    }
   }
   fn_db_puts(&metadata, "}");
 
