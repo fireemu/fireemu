@@ -17,6 +17,7 @@
   X(test_strict_storage3_versioned_delete)      \
   X(test_strict_storage3_versioned_copy)        \
   X(test_strict_storage3_versioned_patch)       \
+  X(test_storage_gcs_versioned_paging)          \
   X(test_strict_storage3_versions_listing)      \
   X(test_strict_storage3_versions_filters)      \
   X(test_strict_storage3_list_filters)          \
@@ -973,6 +974,72 @@ static bool s3_walk_is(s2_env_t *s, const char *query, const char *want) {
   const char *got = s3_walk(s, query);
   if (strcmp(got, want) != 0) fprintf(stderr, "%s:\n  got  %s\n  want %s\n", query, got, want);
   return strcmp(got, want) == 0;
+}
+
+static void s3_versioned_paging_row(bool strict, bool slash, const char *page) {
+  s2_env_t s;
+  s3_open_profile(&s, strict);
+  if (strict) s3_set_versioning(&s, true);
+  uint64_t old = s3_upload(&s, "tree%2Fa", "old");
+  uint64_t live = s3_upload(&s, "tree%2Fa", "live");
+  uint64_t x = s3_upload(&s, "tree%2Fbox%2Fx", "x");
+  uint64_t y = s3_upload(&s, "tree%2Fbox%2Fy", "y");
+  uint64_t last = s3_upload(&s, "tree%2Fz", "last");
+  (void)s3_upload(&s, "outside", "outside");
+  char query[128];
+  const char *size = strcmp(page, "Zero") == 0 ? "&maxResults=0" : strcmp(page, "One") == 0 ? "&maxResults=1" : "";
+  snprintf(query, sizeof(query), "versions=true&prefix=tree%%2F%s%s", slash ? "&delimiter=%2F" : "", size);
+  if (strcmp(page, "Zero") == 0) {
+    char token[96];
+    snprintf(token, sizeof(token), "i:%" PRIu64 ":tree/a", live);
+    CHECK(s3_list(&s, query, "") == 200U);
+    CHECK(!s3_has(&s, "items") && !s3_has(&s, "prefixes"));
+    CHECK(strict ? !s3_has(&s, "nextPageToken") : s3_str_is(&s, "nextPageToken", token));
+    s2_close(&s);
+    return;
+  }
+
+  char want[256];
+  size_t used = strict ? (size_t)snprintf(want, sizeof(want), "tree/a@%" PRIu64 ",", old) : 0U;
+  if (slash) {
+    snprintf(want + used, sizeof(want) - used, "tree/a@%" PRIu64 ",tree/z@%" PRIu64 "|tree/box/", live, last);
+  } else {
+    snprintf(want + used, sizeof(want) - used, "tree/a@%" PRIu64 ",tree/box/x@%" PRIu64 ",tree/box/y@%" PRIu64
+             ",tree/z@%" PRIu64, live, x, y, last);
+  }
+  CHECK(s3_walk_is(&s, query, want));
+  if (!strict && slash && strcmp(page, "One") == 0) {
+    CHECK(s3_list(&s, query, "") == 200U);
+    CHECK(s3_str_is(&s, "nextPageToken", "p:tree/box/"));
+    CHECK(s3_list(&s, query, "p%3Atree%2Fbox%2F") == 200U);
+    CHECK(s3_names_are(&s, "prefixes", "tree/box/") && !s3_has(&s, "items"));
+    char token[96];
+    snprintf(token, sizeof(token), "i:%" PRIu64 ":tree/z", last);
+    CHECK(s3_str_is(&s, "nextPageToken", token));
+    CHECK(s3_list(&s, query, "tree%2Fbox%2F") == 400U && s3_str_is(&s, "error.message", "Invalid pageToken"));
+    CHECK(s3_list(&s, "prefix=tree%2F&delimiter=%2F&maxResults=1", "") == 200U);
+    CHECK(s3_str_is(&s, "nextPageToken", "tree/box/"));
+    CHECK(s3_list(&s, "versions=true&prefix=tree%2F&startOffset=tree%2Fz&includeTrailingDelimiter=unsupported"
+                      "&matchGlob=%5B&endOffset=tree%2Fa&delimiter=%2F&maxResults=1", "") == 200U);
+    CHECK(s3_names_are(&s, "items", "tree/a"));
+  }
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_storage_gcs_versioned_paging(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-version-list.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tDelimiter\tPage\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], delimiter[16], page[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, delimiter, page) == 3);
+    s3_versioned_paging_row(strcmp(profile, "Strict") == 0, strcmp(delimiter, "Slash") == 0, page);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 6U);
+  CHECK(fclose(table) == 0);
 }
 
 /* Ports `versions_true_lists_every_generation_by_name_then_generation` (storage_versioning.rs:375),

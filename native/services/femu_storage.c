@@ -5658,14 +5658,14 @@ static bool se_found_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, se_li
   return !s.oom;
 }
 
-/* One entry of a strict page: an object (a generation of one in a versions listing) or a folded prefix. */
+/* One scanned list entry: an object (a generation of one in a versions listing) or a folded prefix. */
 typedef struct {
   femu_slice_t key;
   bool is_prefix;
   bool trailing_item; /* `includeTrailingDelimiter`: an object named like the prefix stands for it too */
   uint64_t generation;
   bool noncurrent;
-} se_strict_entry_t;
+} se_gcs_scan_entry_t;
 
 /* The prefix `name` folds into under `delimiter` (the first delimiter after `prefix`), or an empty slice. */
 static femu_slice_t se_fold(femu_slice_t name, femu_slice_t prefix, femu_slice_t delimiter) {
@@ -5717,7 +5717,7 @@ static bool se_strict_list_options(se_ctx_t *c, femu_slice_t delimiter, bool *tr
 
 /* The JSON resource of a listed generation: the live object or a noncurrent one (with its `timeDeleted`). Absent
  * (`*found` false) when it went in the meantime. */
-static bool se_listed_json(se_ctx_t *c, femu_slice_t bucket, const se_strict_entry_t *e, bool versions, bool *found,
+static bool se_listed_json(se_ctx_t *c, femu_slice_t bucket, const se_gcs_scan_entry_t *e, bool versions, bool *found,
                            femu_slice_t *json) {
   se_obj_meta_t m;
   bool ok = versions ? se_load_generation(c, bucket, e->key, e->generation, &m, found)
@@ -5727,26 +5727,24 @@ static bool se_listed_json(se_ctx_t *c, femu_slice_t bucket, const se_strict_ent
   return se_gcs_json(&m, c->host, c->arena, json);
 }
 
-/* `GET /storage/v1/b/{bucket}/o` under strict: the offsets and the glob filter the names before they fold at the
- * delimiter; a page token continues at the first entry at or after the one it names (when it lies under the
- * prefix); `includeTrailingDelimiter=true` lists an object named like its prefix as an item too (one entry of the
- * page); `versions=true` lists every generation, by name then generation, with cursor tokens (`i:{gen}:{name}`,
- * `p:{prefix}`) a write between two pages cannot shift. */
-static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
+/* A versions listing in either profile orders entries by name then generation and uses typed cursor tokens.
+ * Strict filters names by offsets and glob before folding; for a live listing the strict trailing delimiter
+ * option can emit the object named like its prefix in the same page entry. */
+static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), raw, token, pattern;
   (void)se_q(c, "prefix", &prefix);
   (void)se_q(c, "delimiter", &delimiter);
   bool trailing = false;
-  if (!se_strict_list_options(c, delimiter, &trailing, &pattern)) return true;
+  pattern = femu_slice_from_bytes(NULL, 0U);
+  if (c->strict && !se_strict_list_options(c, delimiter, &trailing, &pattern)) return true;
   uint64_t max = 1000ULL;
   if (se_q(c, "maxResults", &raw) && se_parse_usize(raw, &max)) {
     /* Production's `maxResults=0`: the bare kind. */
-    if (max == 0ULL) {
+    if (max == 0ULL && c->strict) {
       return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
     }
     if (max > 1000ULL) max = 1000ULL;
   }
-  bool versions = se_q(c, "versions", &raw) && se_is(raw, "true");
   bool has_token = se_q(c, "pageToken", &token) && token.len > 0U;
   femu_st_version_cursor_t cursor;
   if (versions && has_token && !femu_st_version_cursor_parse(token, &cursor)) {
@@ -5755,8 +5753,8 @@ static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
   se_list_filter_t filter;
   memset(&filter, 0, sizeof(filter));
   filter.prefix = prefix;
-  filter.has_start = se_q(c, "startOffset", &filter.start);
-  filter.has_end = se_q(c, "endOffset", &filter.end);
+  filter.has_start = c->strict && se_q(c, "startOffset", &filter.start);
+  filter.has_end = c->strict && se_q(c, "endOffset", &filter.end);
   femu_st_glob_t glob;
   if (pattern.len > 0U) {
     if (!femu_st_glob_compile(pattern, c->arena, &glob)) return se_oom(c);
@@ -5769,7 +5767,7 @@ static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
   if (versions && !se_found_scan(c, bucket, true, &filter, &old)) return se_oom(c);
   /* Merge by name; the live generation of a name is newer than every noncurrent one of it. */
   size_t total = live.count + old.count;
-  se_strict_entry_t *entries = (se_strict_entry_t *)femu_arena_alloc(c->arena, (total + 1U) * sizeof(*entries));
+  se_gcs_scan_entry_t *entries = (se_gcs_scan_entry_t *)femu_arena_alloc(c->arena, (total + 1U) * sizeof(*entries));
   if (entries == NULL) return se_oom(c);
   size_t count = 0U, li = 0U, oi = 0U;
   bool resume = has_token && !versions && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
@@ -5789,7 +5787,7 @@ static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
     }
     if (versions && has_token && se_before_cursor(&f, &cursor)) continue;
     femu_slice_t folded = se_fold(f.name, prefix, delimiter);
-    se_strict_entry_t e = {folded.ptr != NULL ? folded : f.name, folded.ptr != NULL, false, f.generation, f.noncurrent};
+    se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, folded.ptr != NULL, false, f.generation, f.noncurrent};
     if (resume && femu_slice_cmp(e.key, token) < 0) continue;
     if (e.is_prefix && count > 0U && entries[count - 1U].is_prefix && femu_slice_eq(entries[count - 1U].key, e.key)) {
       continue;
@@ -5803,7 +5801,7 @@ static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
   femu_sbuf_init(&b, c->arena, 512U);
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#objects\"");
   if (count > shown) {
-    const se_strict_entry_t *next = &entries[shown];
+    const se_gcs_scan_entry_t *next = &entries[shown];
     femu_slice_t t = next->key;
     femu_st_version_cursor_t nc = {next->is_prefix, next->key, next->generation};
     if (versions && !femu_st_version_cursor_format(&nc, c->arena, &t)) return se_oom(c);
@@ -5838,7 +5836,9 @@ static bool se_gcs_list_strict(se_ctx_t *c, femu_slice_t bucket) {
 }
 
 static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
-  if (c->strict) return se_gcs_list_strict(c, bucket);
+  femu_slice_t raw;
+  bool versions = se_q(c, "versions", &raw) && se_is(raw, "true");
+  if (c->strict || versions) return se_gcs_list_scan(c, bucket, versions);
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
   (void)se_q(c, "prefix", &prefix);
   (void)se_q(c, "delimiter", &delimiter);
