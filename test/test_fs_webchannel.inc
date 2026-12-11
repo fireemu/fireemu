@@ -30,6 +30,7 @@
   X(test_fs_webchannel_pict_rows) \
   X(test_fs_webchannel_server_body_limits) \
   X(test_fs_webchannel_body_refusal_pict) \
+  X(test_shared_storage_response_cap) \
   X(test_fs_http_body_refusal_pict) \
   X(test_fs_webchannel_resume_pict) \
   X(test_fs_webchannel_resume_public) \
@@ -1593,6 +1594,36 @@ static int fswc_live_send(femu_server_t *srv, const char *text) {
   int fd = m7_connect_loopback(srv->bound_firestore_port);
   m7_send_all(srv, fd, text, strlen(text));
   return fd;
+}
+
+static FEMU_TEST_NOINLINE void test_shared_storage_response_cap(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  fswc_server_open(&srv, &profile, true);
+  srv.services.profile.storage_max_object_bytes = 20U * 1024U * 1024U;
+  srv.services.profile.storage_spill_object_bytes = 8U * 1024U * 1024U;
+  int fd = fswc_live_send(&srv, "POST /v0/b/demo-wc.appspot.com/o?name=small HTTP/1.1\r\n"
+                              "Host: 127.0.0.1\r\nAuthorization: Bearer owner\r\nContent-Length: 1\r\n\r\nx");
+  char response[4096] = {0};
+  size_t got = 0U;
+  fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
+  CHECK(strstr(response, "HTTP/1.1 200") != NULL);
+  femu_conn_t *shared = NULL;
+  for (size_t i = 0; i < FEMU_SERVER_MAX_CONNS; i++) {
+    if (srv.conns[i].active && srv.conns[i].proto == FEMU_CONN_PROTO_HTTP1) shared = &srv.conns[i];
+  }
+  CHECK(shared != NULL);
+  CHECK(femu_server_conn_write_limit(shared) == FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  const char firestore[] = "GET /v1/projects/demo-wc/databases/(default)/documents/items/missing HTTP/1.1\r\n"
+                           "Host: 127.0.0.1\r\nAuthorization: Bearer owner\r\n\r\n";
+  m7_send_all(&srv, fd, firestore, sizeof(firestore) - 1U);
+  response[0] = '\0';
+  got = 0U;
+  fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
+  CHECK(strstr(response, "HTTP/1.1 404") != NULL);
+  CHECK(shared->active && femu_server_conn_write_limit(shared) == FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
+  close(fd);
+  femu_server_destroy(&srv);
 }
 
 static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {

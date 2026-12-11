@@ -404,8 +404,15 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
     c->wpos = 0U;
     c->wlen = 0U;
   }
+  size_t limit = femu_server_conn_write_limit(c);
   size_t rem = c->wlen - c->wpos;
-  if (c->wpos > 0U && rem + len > c->wcap) {
+  /* A pipelined response can follow a large Storage response still queued on
+   * the shared socket. Keep the previous queue allowance while its bytes are
+   * pending, but apply the current response limit to the new response. */
+  if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem > limit && len <= limit && c->storage_response_cap == 0U) {
+    limit = c->wcap;
+  }
+  if (c->wpos > 0U && len <= limit && (c->wlen > limit - len || rem + len > c->wcap)) {
     memmove(c->wbuf, c->wbuf + c->wpos, rem);
     c->wlen = rem;
     c->wpos = 0U;
@@ -413,7 +420,7 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
   if (buf_append_ex(&c->wbuf,
                     &c->wlen,
                     &c->wcap,
-                    femu_server_conn_write_limit(c),
+                    limit,
                     data,
                     len) != APPEND_OK) {
     conn_close(srv, c);
@@ -1966,7 +1973,9 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
                                  &st_code, &st_reason, &st_ct, extra, sizeof(extra) / sizeof(extra[0]), &extra_cnt,
                                  &rbody);
   c->paused_reentrant = prev_paused;
+  if (!c->is_storage_port) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
   send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
+  if (!c->is_storage_port) c->storage_response_cap = 0U;
 }
 
 /* --- Multiplexed `h2c` (Prior-Knowledge HTTP/2 + Multi-Stream HPACK + gRPC Unary) --- */
@@ -3795,7 +3804,6 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
 
     c->sent_100_continue = false;
-    if (is_st_head) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
     size_t consumed = req.consumed_bytes;
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
      * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
@@ -3808,7 +3816,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
     } else if (c->is_storage_port ||
-               (is_st_head && femu_storage_request_uses_blob(&srv->services, &req, &srv->scratch_arena))) {
+               (is_st_head && femu_storage_request_needs_storage_handler(&srv->services, &req, &srv->scratch_arena))) {
       handle_storage_port_http1(srv, c, &req);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
