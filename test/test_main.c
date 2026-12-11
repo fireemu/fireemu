@@ -19951,6 +19951,74 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_list_collection_ids(void) {
   femu_btree_destroy(&ftree);
 }
 
+static FEMU_TEST_NOINLINE void test_auth_import_account_display(void) {
+  FILE *matrix = fopen("verification/pict/auth-import-display.tsv", "r");
+  char row[128];
+  CHECK(matrix != NULL && fgets(row, sizeof(row), matrix) != NULL);
+  unsigned checked = 0U;
+  while (fgets(row, sizeof(row), matrix) != NULL) {
+    char profile[16], flags[16], operation[16];
+    CHECK(sscanf(row, "%15s %15s %15s", profile, flags, operation) == 3);
+    bool strict = strcmp(profile, "Strict") == 0;
+    bool duplicate = strcmp(operation, "Duplicate") == 0;
+    bool overwrite = strcmp(operation, "Overwrite") == 0;
+    bool update = strcmp(operation, "Update") == 0;
+    bool retained = duplicate && !strict;
+    bool input_true = strcmp(flags, "True") == 0;
+    bool expected_true = retained || input_true;
+    femu_i128_t first = femu_i128_from_sec_nanos(1700000000LL, 0U);
+    femu_i128_t later = femu_i128_from_sec_nanos(1700000002LL, 0U);
+    femu_arena_t arena;
+    femu_cow_btree_t store;
+    femu_services_t svc;
+    CHECK(femu_arena_init(&arena, 32768U));
+    femu_btree_init(&store);
+    CHECK(femu_services_init(&svc, &store));
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_http_header_t owner = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+    femu_http_header_t headers[12];
+    size_t header_count = 0U;
+    femu_slice_t reply;
+    static const char upload[] = "/v1/projects/p1/accounts:batchCreate";
+    if (duplicate || overwrite) {
+      CHECK(m6_dispatch_req(&svc, &arena, first, "POST", upload, "", &owner, 1U,
+          femu_slice_from_cstr("{\"users\":[{\"localId\":\"imported\",\"emailVerified\":true,\"disabled\":true}]}"),
+          headers, &header_count, &reply) == 200U);
+    }
+    const char *attrs = strcmp(flags, "Omitted") == 0 ? "" :
+        input_true ? ",\"emailVerified\":true,\"disabled\":true" :
+                                    ",\"emailVerified\":false,\"disabled\":false";
+    char body[256];
+    CHECK(snprintf(body, sizeof(body), "{\"users\":[{\"localId\":\"imported\"%s}],\"allowOverwrite\":%s}",
+        attrs, overwrite ? "true" : "false") > 0);
+    CHECK(m6_dispatch_req(&svc, &arena, later, "POST", upload, "", &owner, 1U,
+        femu_slice_from_cstr(body), headers, &header_count, &reply) == 200U);
+    CHECK((strstr((const char *)reply.ptr, "\"error\"") != NULL) == retained);
+    if (update) {
+      CHECK(m6_dispatch_req(&svc, &arena, femu_i128_from_sec_nanos(1700000004LL, 0U), "POST",
+          "/v1/projects/p1/accounts:update", "", &owner, 1U,
+          femu_slice_from_cstr("{\"localId\":\"imported\",\"displayName\":\"Changed\"}"),
+          headers, &header_count, &reply) == 200U);
+    }
+    for (unsigned lookup = 0U; lookup < 2U; lookup++) {
+      CHECK(m6_dispatch_req(&svc, &arena, later, lookup ? "POST" : "GET",
+          lookup ? "/v1/projects/p1/accounts:lookup" : "/v1/projects/p1/accounts:batchGet", "", &owner, 1U,
+          femu_slice_from_cstr(lookup ? "{\"localId\":[\"imported\"]}" : ""),
+          headers, &header_count, &reply) == 200U);
+      CHECK(strstr((const char *)reply.ptr, "\"localId\":\"imported\"") != NULL);
+      CHECK(strstr((const char *)reply.ptr, expected_true ? "\"emailVerified\":true" : "\"emailVerified\":false") != NULL);
+      CHECK(strstr((const char *)reply.ptr, expected_true ? "\"disabled\":true" : "\"disabled\":false") != NULL);
+      CHECK(strstr((const char *)reply.ptr, retained ? "\"validSince\":\"1700000000\"" : "\"validSince\":\"1700000002\"") != NULL);
+      if (update) CHECK(strstr((const char *)reply.ptr, "\"displayName\":\"Changed\"") != NULL);
+    }
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&store);
+    femu_arena_destroy(&arena);
+    checked++;
+  }
+  CHECK(checked == 13U && fclose(matrix) == 0);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_batch_write(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -26447,6 +26515,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_conformance_list_page_tokens) \
   X(test_fs_conformance_request_query_shape) \
   X(test_fs_conformance_list_collection_ids) \
+  X(test_auth_import_account_display) \
   X(test_fs_conformance_batch_write) \
   X(test_fs_conformance_grpc_parity) \
   X(test_fs_conformance_error_messages) \
