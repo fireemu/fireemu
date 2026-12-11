@@ -1516,6 +1516,12 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
   femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)pfx, (size_t)n)};
   femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)pfx_end, (size_t)n)};
 
+  /* The parsed identifiers use the scratch arena. Keep views into the stack prefix across the resets. */
+  const uint8_t *project_start = lo.key.ptr + sizeof("projects/") - 1U;
+  const uint8_t *database_start = project_start + proj.len + sizeof("/databases/") - 1U;
+  femu_slice_t project = femu_slice_from_bytes(project_start, proj.len);
+  femu_slice_t database = femu_slice_from_bytes(database_start, db.len);
+
   /* Stage all deletions on an isolated CoW fork so partial OOM leaves live store untouched! */
   femu_cow_btree_t wiped;
   femu_btree_fork_view(&srv->store, &wiped);
@@ -1538,7 +1544,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
     }
   }
   femu_btree_adopt_fork(&srv->store, &wiped);
-  femu_fs_timeline_reset_database(&srv->services, proj, db, true);
+  femu_fs_timeline_reset_database(&srv->services, project, database, true);
   femu_services_bump_incarnation(&srv->services);
   return true;
 }
