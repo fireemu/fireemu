@@ -10723,9 +10723,11 @@ static bool fs_owner_only_refuses(const femu_services_t *svc, bool admin_bypass)
 }
 
 /* The listing a `ListCollectionIds` token belongs to: a cursor of collection ids within one
- * session, which the reference continues under another parent. */
-static uint64_t fs_collection_ids_identity(const femu_services_t *svc) {
-  return fs_fnv1a_session(fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListCollectionIds")), svc);
+ * database and session, which the reference continues under another parent. */
+static uint64_t fs_collection_ids_identity(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db) {
+  uint64_t identity = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListCollectionIds"));
+  identity = fs_fnv1a_session(identity, svc);
+  return fs_fnv1a(fs_fnv1a(identity, proj), db);
 }
 
 /* One page of the collection ids directly below `parent_rel` (empty: the database root) in
@@ -10765,7 +10767,7 @@ static femu_svc_err_t fs_collection_ids_page(const femu_services_t *svc,
       *out_ids = page;
       *out_count = emit;
       if (remaining > emit) {
-        ok = fs_page_token_encode(fs_collection_ids_identity(svc), page[emit - 1U], NULL, arena, out_token);
+        ok = fs_page_token_encode(fs_collection_ids_identity(svc, proj, db), page[emit - 1U], NULL, arena, out_token);
       }
     }
   }
@@ -10774,6 +10776,8 @@ static femu_svc_err_t fs_collection_ids_page(const femu_services_t *svc,
 }
 
 /* REST `:listCollectionIds` below the database root (`parent_rel` empty) or a document. */
+static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
+
 static bool rest_list_collection_ids(femu_services_t *svc,
                                      femu_slice_t proj,
                                      femu_slice_t db,
@@ -10787,13 +10791,33 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
   static const char *const kKeys[] = {"pageSize", "pageToken", "readTime", "requestOptions"};
+  static const char *const kProtoKeys[] = {"page_size", "page_token", "read_time", "request_options"};
   femu_json_val_t jbody;
   femu_json_err_t jerr = femu_json_parse(body.len > 0U ? body : femu_slice_from_cstr("{}"), arena, &jbody);
   if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT ||
-      !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
+                          out_status, out_reason, out_content_type, out_body);
   }
+  const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  femu_json_member_t normalized[sizeof(kKeys) / sizeof(kKeys[0])];
+  size_t recognized = 0U;
+  size_t field_count = 0U;
+  for (size_t i = 0U; i < sizeof(kKeys) / sizeof(kKeys[0]); i++) {
+    femu_slice_t key = femu_slice_from_cstr(kKeys[i]);
+    const femu_json_val_t *canonical = femu_json_object_get(&jbody, key);
+    const femu_json_val_t *proto = strict ? femu_json_object_get(&jbody, femu_slice_from_cstr(kProtoKeys[i])) : NULL;
+    recognized += (size_t)(canonical != NULL) + (size_t)(proto != NULL);
+    /* The reference visits the sorted object keys, so the proto spelling wins. */
+    const femu_json_val_t *value = proto != NULL ? proto : canonical;
+    if (value != NULL) normalized[field_count++] = (femu_json_member_t){key, value};
+  }
+  if (recognized != jbody.u.object_val.count) {
+    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
+                          out_status, out_reason, out_content_type, out_body);
+  }
+  jbody.u.object_val.members = normalized;
+  jbody.u.object_val.count = field_count;
   if (!fs_parent_doc_is_valid(parent_rel)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
@@ -10809,7 +10833,11 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
     if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     if (jtok->u.str_val.len > 0U) {
-      if (!fs_page_token_decode(jtok->u.str_val, fs_collection_ids_identity(svc), arena, &after, NULL)) {
+      if (!fs_page_token_decode(jtok->u.str_val, fs_collection_ids_identity(svc, proj, db), arena, &after, NULL)) {
+        if (fs_page_token_is_ours(jtok->u.str_val, arena)) {
+          return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsTokenForeign,
+                                out_status, out_reason, out_content_type, out_body);
+        }
         FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
       }
       has_after = true;
@@ -11442,7 +11470,6 @@ static const char kFsUnknownFieldOperator[] = "unknown field filter operator";
 /* A member the document value decoder refuses: answered with the generic text. */
 static const char kFsQueryValueRefused[] = "Invalid argument";
 static const char kFsQueryOom[] = "Out of memory";
-static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
 
 typedef struct {
   const char *name;
@@ -15693,7 +15720,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
     return;
   }
   femu_slice_t after = femu_slice_from_cstr("");
-  if (token.len > 0U && !fs_page_token_decode(token, fs_collection_ids_identity(svc), arena, &after, NULL)) {
+  if (token.len > 0U && !fs_page_token_decode(token, fs_collection_ids_identity(svc, proj, db), arena, &after, NULL)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
     *out_grpc_msg = "Invalid page token";
     return;
