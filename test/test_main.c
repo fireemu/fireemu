@@ -24199,7 +24199,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   /* Every method needs the control token, and a refused call registers nothing. */
   CHECK(ac_http(ac, &arena, false, "GET", k_tokens, NULL, &body) == 403U && ac_body_is(body, k_guard));
   CHECK(ac_http(ac, &arena, false, "POST", k_tokens, "{\"generate\":true}", &body) == 403U && ac_body_is(body, k_guard));
-  CHECK(ac_http(ac, &arena, false, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+  CHECK(ac_http(ac, &arena, false, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-1", NULL,
                 &body) == 403U && ac_body_is(body, k_guard));
   CHECK(ac_http(ac, &arena, false, "PUT", k_tokens, "{}", &body) == 403U);
   CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U && ac_body_is(body, "{\"debugTokens\":[]}"));
@@ -24210,7 +24210,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   femu_slice_t token_id = ac_json_str(&arena, body, "tokenId");
   femu_slice_t prefix = ac_json_str(&arena, body, "digestPrefix");
   CHECK(secret.len == 36U && secret.ptr[14] == '4' && prefix.len == 8U);
-  CHECK(femu_slice_eq(token_id, femu_slice_from_cstr("dbg-0")));
+  CHECK(femu_slice_eq(token_id, femu_slice_from_cstr("dbg-1")));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("ci")));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "createdAt"), femu_slice_from_cstr("2026-01-02T03:04:05.000000000Z")));
   {
@@ -24225,7 +24225,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   secret_text[36] = '\0';
   /* The list shows the prefix: never the secret, never the whole digest. */
   CHECK(ac_http(ac, &arena, true, "GET", k_tokens, NULL, &body) == 200U);
-  CHECK(ac_body_has(body, "\"tokenId\":\"dbg-0\"") && ac_body_has(body, "\"displayName\":\"ci\"") &&
+  CHECK(ac_body_has(body, "\"tokenId\":\"dbg-1\"") && ac_body_has(body, "\"displayName\":\"ci\"") &&
         ac_body_has(body, "\"digestPrefix\":\"") && !ac_body_has(body, secret_text) && !ac_body_has(body, "debugToken\":"));
   /* The generated secret exchanges; a second generated one differs. */
   char exchange_body[96];
@@ -24235,7 +24235,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
   femu_slice_t issued = ac_json_str(&arena, body, "token");
   CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"generate\":true}", &body) == 200U);
   CHECK(!femu_slice_eq(ac_json_str(&arena, body, "debugToken"), secret));
-  CHECK(femu_slice_eq(ac_json_str(&arena, body, "tokenId"), femu_slice_from_cstr("dbg-1")));
+  CHECK(femu_slice_eq(ac_json_str(&arena, body, "tokenId"), femu_slice_from_cstr("dbg-2")));
   CHECK(femu_slice_eq(ac_json_str(&arena, body, "displayName"), femu_slice_from_cstr("debug token")));
   /* A supplied secret is canonicalized, so its upper-case spelling exchanges too. */
   CHECK(ac_http(ac, &arena, true, "POST", k_tokens, "{\"debugToken\":\"ABCDEF01-2345-4678-9ABC-DEF012345678\"}", &body) ==
@@ -24271,21 +24271,21 @@ static FEMU_TEST_NOINLINE void test_appcheck_debug_token_management(void) {
         ac_body_is(body, k_not_configured));
   CHECK(ac_http(ac, &arena, true, "POST", "/emulator/v1/projects/demo-nobody/apps/" AC_APP "/debugTokens",
                 "{\"generate\":true}", &body) == 404U && ac_body_is(body, k_not_configured));
-  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/1:222:web:other/debugTokens/dbg-0", NULL,
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/1:222:web:other/debugTokens/dbg-1", NULL,
                 &body) == 404U && ac_body_is(body, k_not_configured));
   CHECK(ac_http(ac, &arena, true, "DELETE", k_tokens, NULL, &body) == 405U);
-  CHECK(ac_http(ac, &arena, true, "GET", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL, &body) ==
+  CHECK(ac_http(ac, &arena, true, "GET", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-1", NULL, &body) ==
         405U);
   CHECK(ac_http(ac, &arena, true, "PATCH", k_tokens, "{}", &body) == 405U);
 
   /* Delete stops future exchanges; it does not revoke a token already issued. */
   CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-9", NULL,
                 &body) == 404U);
-  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
-                &body) == 200U && ac_body_is(body, "{\"deleted\":true,\"tokenId\":\"dbg-0\"}"));
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-1", NULL,
+                &body) == 200U && ac_body_is(body, "{\"deleted\":true,\"tokenId\":\"dbg-1\"}"));
   CHECK(ac_http(ac, &arena, false, "POST", k_exchange, exchange_body, &body) == 403U);
   CHECK(ac_verify(ac, &arena, issued, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_NONE);
-  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-0", NULL,
+  CHECK(ac_http(ac, &arena, true, "DELETE", "/emulator/v1/projects/demo-ac/apps/" AC_APP "/debugTokens/dbg-1", NULL,
                 &body) == 404U);
 
   /* At most 128 digests per app, static and dynamic together (one static and two dynamic exist). */

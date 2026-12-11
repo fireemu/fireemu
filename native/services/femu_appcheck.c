@@ -46,7 +46,6 @@ typedef struct {
   size_t static_count;
   ac_dynamic_token_t *dynamic;
   size_t dynamic_count;
-  uint64_t next_seq;
 } ac_app_t;
 
 typedef struct {
@@ -56,6 +55,7 @@ typedef struct {
   ac_app_t *apps;
   size_t app_count;
   size_t app_cap;
+  uint64_t next_debug_token_seq; /* Registry-wide; snapshots only restore registrations. */
   bool enabled;
   bool enabled_named;
   bool has_block;
@@ -309,6 +309,7 @@ const char *femu_appcheck_failure_code(femu_appcheck_failure_t failure) {
 static void ac_registry_init(ac_registry_t *reg) {
   memset(reg, 0, sizeof(*reg));
   reg->ttl_seconds = FEMU_APPCHECK_DEFAULT_TOKEN_TTL_SECONDS;
+  reg->next_debug_token_seq = 1U;
   reg->storage_loopback = true;
 }
 
@@ -2394,7 +2395,8 @@ static void ac_put_debug_token(femu_sbuf_t *b, const ac_dynamic_token_t *t, cons
   (void)femu_sbuf_put_byte(b, '}');
 }
 
-static bool ac_create_debug_token(ac_app_t *app,
+static bool ac_create_debug_token(ac_registry_t *reg,
+                                  ac_app_t *app,
                                   const femu_http1_req_t *req,
                                   femu_i128_t now,
                                   femu_arena_t *arena,
@@ -2405,17 +2407,22 @@ static bool ac_create_debug_token(ac_app_t *app,
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
     return AC_INVALID("the request body must be one JSON object");
   }
-  femu_slice_t display_name = femu_slice_from_cstr("debug token");
+  femu_slice_t default_name = femu_slice_from_cstr("debug token");
+  femu_slice_t display_name = default_name;
   const femu_json_val_t *supplied = NULL;
   bool generate = false;
   for (size_t i = 0U; i < body.u.object_val.count; i++) {
     femu_slice_t key = body.u.object_val.members[i].key;
     const femu_json_val_t *v = body.u.object_val.members[i].value;
     if (ac_slice_is(key, "displayName")) {
-      if (v->kind != FEMU_JSON_STRING || !ac_text_ok(v->u.str_val, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
-        return AC_INVALID("displayName must be 1 to 128 bytes without control characters");
+      if (v->kind == FEMU_JSON_NULL) {
+        display_name = default_name;
+      } else {
+        if (v->kind != FEMU_JSON_STRING || !ac_text_ok(v->u.str_val, FEMU_APPCHECK_MAX_DISPLAY_NAME_BYTES)) {
+          return AC_INVALID("displayName must be 1 to 128 bytes without control characters");
+        }
+        display_name = v->u.str_val;
       }
-      display_name = v->u.str_val;
     } else if (ac_slice_is(key, "debugToken")) {
       if (v->kind != FEMU_JSON_STRING) return AC_INVALID("debugToken must be a canonical UUIDv4");
       supplied = v;
@@ -2444,6 +2451,8 @@ static bool ac_create_debug_token(ac_app_t *app,
   } else {
     return AC_INVALID("pass a debugToken or ask for generate: true");
   }
+  /* A valid attempt consumes a number even if the app is already at capacity. */
+  uint64_t seq = reg->next_debug_token_seq++;
   if (app->static_count + app->dynamic_count >= FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) {
     return ac_reply_error(arena, 429U, "RESOURCE_EXHAUSTED", "this app already has 128 debug tokens", NULL, out_status,
                           out_reason, out_body);
@@ -2457,7 +2466,7 @@ static bool ac_create_debug_token(ac_app_t *app,
   ac_dynamic_token_t *t = &app->dynamic[app->dynamic_count++];
   memset(t, 0, sizeof(*t));
   femu_sha256(femu_slice_from_bytes((const uint8_t *)secret, 36U), t->digest);
-  t->seq = app->next_seq++;
+  t->seq = seq;
   memcpy(t->display_name, display_name.ptr, display_name.len);
   t->created_at = now;
   femu_sbuf_t b;
@@ -2523,7 +2532,7 @@ static bool ac_handle_debug_tokens(femu_appcheck_t *ac,
     return ac_reply_error(arena, 404U, "NOT_FOUND", "no such debug token", NULL, out_status, out_reason, out_body);
   }
   if (ac_slice_is(req->method, "POST")) {
-    return ac_create_debug_token(app, req, now, arena, out_status, out_reason, out_body);
+    return ac_create_debug_token(&ac->reg, app, req, now, arena, out_status, out_reason, out_body);
   }
   if (ac_slice_is(req->method, "DELETE")) {
     return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "DELETE needs a debug-token identifier", NULL, out_status,
