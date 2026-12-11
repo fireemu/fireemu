@@ -630,23 +630,22 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   return route_reply(reply, 200U, &o);
 }
 
-/* `NOT_FOUND : no session "<name>" (POST /v1/sessions creates one)`. The name comes from the request path, so it is
- * repeated only when it is short printable ASCII (Rust's `{:?}` then only escapes `"` and `\`). */
+/* For printable ASCII session names, a JSON string uses the same escaping as Rust's debug formatter. */
 bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session) {
-  char message[2U * 128U + 96U];
-  size_t n = 0U;
-  bool repeat = session.len > 0U && session.len <= 128U;
+  bool repeat = session.len > 0U && session.len < FEMU_HTTP1_MAX_HEADER_BYTES;
   for (size_t i = 0U; repeat && i < session.len; i++) {
     repeat = session.ptr[i] >= 0x20U && session.ptr[i] < 0x7FU && session.ptr[i] != '/';
   }
   if (!repeat) return route_error(srv, reply, 404U, "NOT_FOUND");
-  n = (size_t)snprintf(message, sizeof(message), "NOT_FOUND : no session \"");
-  for (size_t i = 0U; i < session.len; i++) {
-    if (session.ptr[i] == '"' || session.ptr[i] == '\\') message[n++] = '\\';
-    message[n++] = (char)session.ptr[i];
-  }
-  (void)snprintf(message + n, sizeof(message) - n, "\" (POST /v1/sessions creates one)");
-  return route_error(srv, reply, 404U, message);
+
+  femu_sbuf_t message;
+  femu_sbuf_init(&message, &srv->scratch_arena, 0U);
+  (void)femu_sbuf_puts(&message, "NOT_FOUND : no session ");
+  (void)femu_sbuf_put_json_str(&message, session);
+  (void)femu_sbuf_puts(&message, " (POST /v1/sessions creates one)");
+  femu_slice_t text;
+  if (!femu_sbuf_finish_arena(&message, &text)) return route_error(srv, reply, 404U, "NOT_FOUND");
+  return route_error(srv, reply, 404U, (const char *)text.ptr);
 }
 
 static void append_resource_gauge(femu_sbuf_t *buf, const char *id, const char *measure,

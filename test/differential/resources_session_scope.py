@@ -16,7 +16,8 @@ PROJECT = "demo-resources"
 NAMED_PROJECT = "demo-resources-named"
 SESSIONS = "/v1/sessions"
 SESSION_NAME = {"default": "default", "named": "held", "unknown": "missing",
-                "encoded": "%68eld", "deleted": "held", "recreated": "held"}
+                "encoded": "%68eld", "deleted": "held", "recreated": "held",
+                "longUnknown": "a" * 129}
 EXPECTED_ROOTS = {"default": ["a-default", "z-default"], "named": ["only-named"], "recreated": []}
 
 
@@ -112,7 +113,7 @@ def project_resources(result, enabled, session, caller, reference):
     if caller == "browserWithoutToken":
         assert status == 403, result
         return status, cache
-    if session in {"unknown", "encoded", "deleted"}:
+    if session in {"unknown", "encoded", "deleted", "longUnknown"}:
         assert status == 404, result
         return status, cache, document
     assert status == 200 and document["complete"] == reference, result

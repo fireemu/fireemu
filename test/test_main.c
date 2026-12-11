@@ -26788,6 +26788,22 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   CHECK(ace_call(&srv, cport, "GET", "/v1/sessions/other/appCheck/observations", control, NULL, NULL, resp,
                  sizeof(resp)) == 404U);
 
+  static const size_t lengths[] = {128U, 129U, 1024U};
+  static const char *const suffixes[] = {"/appCheck/observations", "/resources", ""};
+  char missing_name[1025], missing_path[1100], missing_body[1150];
+  for (size_t i = 0U; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+    memset(missing_name, 'a', lengths[i]);
+    missing_name[lengths[i]] = '\0';
+    snprintf(missing_body, sizeof(missing_body),
+             "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session \\\"%s\\\" (POST /v1/sessions creates one)\"}}",
+             missing_name);
+    for (size_t j = 0U; j < sizeof(suffixes) / sizeof(suffixes[0]); j++) {
+      snprintf(missing_path, sizeof(missing_path), "/v1/sessions/%s%s", missing_name, suffixes[j]);
+      CHECK(ace_call(&srv, cport, "GET", missing_path, control, NULL, NULL, resp, sizeof(resp)) == 404U);
+      CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, missing_body) == 0);
+    }
+  }
+
   /* A reset rotates the project epoch: the earlier token stops verifying, a fresh exchange works. */
   CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) == 200U);
   CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 403U);
