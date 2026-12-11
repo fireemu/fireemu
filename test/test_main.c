@@ -15040,6 +15040,7 @@ typedef struct {
   femu_i128_t now;
   uint32_t calls[4];
   int reject_kind;              /* -1 = allow everything */
+  uint16_t reject_http;
   const char *reentrant_update; /* `accounts:update` body issued (as owner) while beforeSignIn runs */
   const char *overrides[4];     /* response body per hook kind; NULL answers `{}` */
   bool sign_in_saw_disabled;    /* the user record handed to the last beforeSignIn was disabled */
@@ -15091,7 +15092,7 @@ static bool r3_blocking_stub(void *ctx,
                           xh, &xhc, &rbody) == 200U);
   }
   if (stub->reject_kind == (int)blocking_kind) {
-    *out_http_status = 400U;
+    *out_http_status = stub->reject_http != 0U ? stub->reject_http : 400U;
     snprintf(out_err_status, err_status_cap, "PERMISSION_DENIED");
     snprintf(out_err_msg, err_msg_cap, "refused by policy");
     return false;
@@ -15301,6 +15302,17 @@ static FEMU_TEST_NOINLINE void test_m7_refused_new_account_is_kept(void) {
                         femu_slice_from_cstr(phone_req), xh, &xhc, &rbody) == 400U);
   CHECK(strstr((const char *)rbody.ptr, "refused by policy") == NULL);
 
+  /* Admission refusal has the same masked status in both daemon profiles. */
+  stub.reject_kind = 0;
+  stub.reject_http = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    femu_profile_set(&svc.profile, strict != 0U ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signUp", "", NULL, 0U,
+                          femu_slice_from_cstr("{\"email\":\"busy@example.com\",\"password\":\"pw123456\"}"),
+                          xh, &xhc, &rbody) == 503U);
+    CHECK(strstr((const char *)rbody.ptr, "\"message\":\"Error code: 47\"") != NULL);
+    CHECK(strstr((const char *)rbody.ptr, "\"reason\":\"backendError\"") != NULL);
+  }
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&reentrant_arena);

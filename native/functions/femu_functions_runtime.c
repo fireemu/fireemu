@@ -2693,7 +2693,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     return true;
   }
   if (rt_running_worker_count(rt) >= rt->srv->functions_max_running) {
-    if (out_http_status) *out_http_status = 503U;
+    if (out_http_status) *out_http_status = FEMU_SVC_AUTH_BLOCKING_CAPACITY;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
     if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "function %s is at its concurrency limit; retry later", def->name);
     return false;
