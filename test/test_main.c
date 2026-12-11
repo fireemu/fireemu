@@ -12206,9 +12206,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "export function taskDelivery(req,res) { "
       "taskCalls.push({body:req.body,raw:req.rawBody.toString(),queue:req.headers['x-cloudtasks-queuename'],"
       "id:req.headers['x-cloudtasks-taskname'],attempt:req.headers['x-cloudtasks-taskretrycount'],"
-      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret']});res.status(204).end(); }\n"
+      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret']});"
+      "if (!req.body.data.hang) res.status(204).end(); }\n"
       "taskDelivery.run=()=>{throw Error('use the SDK HTTP wrapper')};\n"
-      "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{}};\n"
+      "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:1}}};\n"
       "export function taskReadback(_req,res){res.json({calls:taskCalls,host:process.env.CLOUD_TASKS_EMULATOR_HOST})}\n"
       "taskReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n",source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
@@ -12790,6 +12791,26 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   const char *second = strstr((const char *)resp, "\"id\":\"4\"");
   CHECK(rlen > 0U && first != NULL && second != NULL && first < second);
 
+
+  /* A hung task expires in real time without restarting the worker or losing its existing globals. */
+  static const char task_hung[] =
+      "{\"task\":{\"dispatchDeadline\":\"1s\",\"httpRequest\":{\"body\":\"eyJkYXRhIjp7ImhhbmciOnRydWV9fQ==\"}}}";
+  n = snprintf(req, sizeof(req),
+               "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+               "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+               sizeof(task_hung) - 1U, task_hung);
+  rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/bumpGlobal HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"count\":2") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"count\":3") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"hang\":true") != NULL);
 
   rows = fopen("verification/pict/functions-tasks-clock.tsv", "r");
   CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);

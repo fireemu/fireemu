@@ -134,6 +134,7 @@ struct femu_fn_runtime {
   uint64_t inflight_bg_seq_id;
   char inflight_bg_inv_id[64];
   uint64_t inflight_bg_deadline_mono_ms;
+  bool inflight_bg_task;
 
   /* Pending `clock:runDue` IPC reply */
   bool waiting_clock_ran;
@@ -287,7 +288,7 @@ static femu_i128_t rt_mono_ns(void) {
 }
 
 static int64_t rt_i128_to_epoch_ms(femu_i128_t inst) {
-  __int128 v = ((__int128)inst.hi << 64) | (__uint128_t)inst.lo;
+  __int128 v = femu_i128_to_native(inst);
   __int128 q = v / 1000000;
   __int128 r = v % 1000000;
   if (r < 0) q -= 1;
@@ -301,7 +302,7 @@ static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
 }
 
 static void rt_format_i128_decimal(femu_i128_t v, char out[48]) {
-  __int128 x = ((__int128)v.hi << 64) | (__uint128_t)v.lo;
+  __int128 x = femu_i128_to_native(v);
   if (x == 0) {
     strcpy(out, "0");
     return;
@@ -3455,7 +3456,13 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 2. Check active background invocation deadline */
   if (rt->has_inflight_bg && now_m_ms >= rt->inflight_bg_deadline_mono_ms) {
-    rt_recover_after_worker_death(rt, "background function execution timed out");
+    if (rt->inflight_bg_task) {
+      rt->has_inflight_bg = false;
+      (void)femu_fn_outbox_complete(&rt->outbox, rt->inflight_bg_seq_id, false,
+                                    "task dispatch deadline exceeded", now_v_ms);
+    } else {
+      rt_recover_after_worker_death(rt, "background function execution timed out");
+    }
   }
 
   /* 3. Check active HTTP/Callable proxy deadlines */
@@ -3484,7 +3491,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       fn_db_put_json_str(&inv, rec->entry_point, strlen(rec->entry_point));
       fn_db_puts(&inv, ",\"trigger\":");
       fn_db_put_json_str(&inv, rec->trigger_type, strlen(rec->trigger_type));
+      bool task = strcmp(rec->trigger_type, "tasks") == 0;
       fn_db_printf(&inv, ",\"attempt\":%u", rec->attempt);
+      if (task) fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\"", rec->task_deadline_seconds);
       fn_db_puts(&inv, ",\"event\":");
       fn_db_append(&inv, rec->event_json, rec->event_json_len);
       if (rec->params_json && rec->params_json_len > 0U) {
@@ -3497,7 +3506,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rt->has_inflight_bg = true;
         rt->inflight_bg_seq_id = rec->seq_id;
         snprintf(rt->inflight_bg_inv_id, sizeof(rt->inflight_bg_inv_id), "%s", rec->invocation_id);
-        rt->inflight_bg_deadline_mono_ms = now_m_ms + (uint64_t)rec->timeout_ms;
+        rt->inflight_bg_task = task;
+        rt->inflight_bg_deadline_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
+                                               : now_m_ms + (uint64_t)rec->timeout_ms;
       } else {
         (void)femu_fn_outbox_complete(&rt->outbox, rec->seq_id, false, "IPC write failed", now_v_ms);
       }
@@ -3835,6 +3846,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   fn_db_puts(answer, "}}");
 
   femu_fn_def_t delivery = *queue;
+  const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
+  uint64_t deadline_seconds = femu_fn_task_emulator_deadline_seconds(
+      deadline != NULL && deadline->kind == FEMU_JSON_STRING ? deadline->u.str_val : (femu_slice_t){0});
   delivery.retry_policy = (femu_fn_retry_policy_t){
       .max_attempts = queue->task_queue.max_attempts == 0U ? 1U : queue->task_queue.max_attempts,
       .min_backoff_ms = queue->task_queue.min_backoff_ms,
@@ -3845,10 +3859,13 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   bool accepted = !metadata.oom && !answer->oom &&
       femu_fn_outbox_enqueue(&rt->outbox, &delivery, "tasks", id, metadata.buf, metadata.len, NULL, 0U,
                              now, &seq_id) && seq_id != 0U;
-  if (accepted && rt->srv->functions_tasks_virtual) {
+  if (accepted) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
-    record->task_has_schedule = true;
-    record->task_schedule = due;
+    record->task_deadline_seconds = deadline_seconds;
+    if (rt->srv->functions_tasks_virtual) {
+      record->task_has_schedule = true;
+      record->task_schedule = due;
+    }
   }
   fn_db_free(&metadata);
   if (!accepted) {

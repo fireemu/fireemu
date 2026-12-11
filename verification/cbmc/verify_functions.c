@@ -465,3 +465,19 @@ void proof_functions_task_lease_due(void) {
   assert(event.state == (now >= due ? FEMU_FN_EV_RUNNING : FEMU_FN_EV_PENDING));
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_deadline_ms(void) {
+  const uint32_t sample = nondet_u32();
+  __CPROVER_assume(sample < 8U);
+  const char *const durations[] = {"", "0s", "1s", "+60ss", "1.5s", "-1s", "18446744073709551615s",
+                                   "18446744073709551616s"};
+  const size_t lengths[] = {0U, 2U, 2U, 5U, 4U, 3U, 21U, 21U};
+  const uint64_t expected[] = {60U, 0U, 1U, 60U, 60U, 60U, UINT64_MAX, 60U};
+  femu_slice_t duration = femu_slice_from_bytes((const uint8_t *)durations[sample], lengths[sample]);
+  assert(femu_fn_task_emulator_deadline_seconds(duration) == expected[sample]);
+  assert(femu_fn_task_watchdog_deadline_ms(10U, 2147484U) == 2147485010U);
+  assert(femu_fn_task_watchdog_deadline_ms(10U, UINT64_MAX) == UINT64_MAX);
+  assert(femu_fn_task_watchdog_deadline_ms(UINT64_MAX - 1000U, 0U) == UINT64_MAX);
+}
+#endif

@@ -2218,6 +2218,29 @@ static uint32_t fn_task_count(double value) {
   return (uint32_t)fmin(fmax(value, 0.0), (double)UINT32_MAX);
 }
 
+uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text) {
+  size_t length = text.len;
+  while (length > 0U && text.ptr[length - 1U] == 's') length--;
+  size_t start = length > 0U && text.ptr[0] == '+' ? 1U : 0U;
+  if (start == length) return 60U;
+  uint64_t seconds = 0U;
+  for (size_t i = start; i < length; i++) {
+    uint8_t byte = text.ptr[i];
+    if (byte < '0' || byte > '9') return 60U;
+    uint64_t digit = (uint64_t)(byte - '0');
+    if (seconds > (UINT64_MAX - digit) / 10U) return 60U;
+    seconds = seconds * 10U + digit;
+  }
+  return seconds;
+}
+
+uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds) {
+  /* The native request timer reports first. Leave one second for its IPC response. */
+  uint64_t space = UINT64_MAX - now_ms;
+  if (space < 1000U || seconds > (space - 1000U) / 1000U) return UINT64_MAX;
+  return now_ms + seconds * 1000U + 1000U;
+}
+
 static uint64_t fn_task_duration_ms(double seconds) {
   double rounded = round(fmax(seconds, 0.0) * 1000.0);
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
