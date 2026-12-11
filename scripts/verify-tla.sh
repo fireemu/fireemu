@@ -127,6 +127,9 @@ schedule_tlc_violation RtdbSsePost refusal OnlyCommitted
 schedule_tlc_violation RtdbSsePost wrongChild ExactChild
 schedule_tlc_violation RtdbSsePost duplicate ExactlyOnce
 schedule_tlc_violation RtdbSsePost lostOnEcho BeforeAnswer
+schedule_tlc RtdbSseAnonymousRules "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbSseAnonymousRules cancelFirst CancelLast
+schedule_tlc_violation RtdbSseAnonymousRules notifyRevoked RevokedDetached
 schedule_tlc RtdbSseFilteredOwner "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbSseFilteredOwner leak ExactOwnership
 schedule_tlc_violation RtdbSseFilteredOwner relativePatch PatchWhole

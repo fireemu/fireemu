@@ -370,13 +370,21 @@ static void notify_stream_exhausted(femu_server_t *srv, femu_conn_t *c, const fe
   ops->on_stream_exhausted(port_ctx(srv, c), user);
 }
 
-void femu_product_stream_exhaust(femu_server_t *srv, femu_conn_ref_t conn) {
+static void stop_stream(femu_server_t *srv, femu_conn_ref_t conn, bool force_close) {
   femu_conn_t *c = conn_of(srv, conn);
   if (c == NULL || c->product->mode != FEMU_PRODUCT_CONN_STREAMING || c->product->stream.exhausted) return;
   c->product->stream.exhausted = true;
-  c->product->keep_alive = false;
+  if (force_close) c->product->keep_alive = false;
   notify_stream_exhausted(srv, c, port_ops(srv, c));
   femu_server_flush_conn(srv, c);
+}
+
+void femu_product_stream_exhaust(femu_server_t *srv, femu_conn_ref_t conn) {
+  stop_stream(srv, conn, true);
+}
+
+void femu_product_stream_finish_queued(femu_server_t *srv, femu_conn_ref_t conn) {
+  stop_stream(srv, conn, false);
 }
 
 bool femu_product_stream_enqueue_owned(femu_server_t *srv, femu_conn_ref_t conn, uint8_t **owner,

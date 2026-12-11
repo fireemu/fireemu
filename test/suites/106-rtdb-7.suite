@@ -11,3 +11,4 @@ test_rtdb_7_stream_timer_resume
 test_rtdb_7_stream_post
 test_rtdb_7_stream_patch
 test_rtdb_7_stream_filtered_owner
+test_rtdb_7_stream_anonymous_rules

@@ -135,6 +135,8 @@ bool femu_product_stream_enqueue_owned(femu_server_t *srv, femu_conn_ref_t conn,
                                        size_t len, size_t capacity);
 /* Stop accepting new frames, drain those already accepted, then send the final chunk and close. */
 void femu_product_stream_exhaust(femu_server_t *srv, femu_conn_ref_t conn);
+/* Stop accepting frames and end after the accepted queue drains, preserving the admitted connection policy. */
+void femu_product_stream_finish_queued(femu_server_t *srv, femu_conn_ref_t conn);
 bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_slice_t data);
 /* One server-sent event (`event:` line when `event` is not empty, one `data:` line per line of `data`). */
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data);

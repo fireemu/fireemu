@@ -26,6 +26,7 @@ typedef struct rtdb_subscription {
   femu_rtdb_path_t path;
   femu_rtdb_format_t format;
   femu_rtdb_sse_query_t *filter;
+  bool anonymous;
   size_t ns_len;
   uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
 } rtdb_subscription_t;
@@ -40,6 +41,7 @@ typedef struct {
   rtdb_server_t *server;
   femu_conn_ref_t conn;
   rtdb_subscription_t *prepared;
+  int64_t now_ms;
 } rtdb_observation_t;
 
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
@@ -197,8 +199,8 @@ static bool path_is(femu_slice_t path, const char *text) {
   return path.len == len && memcmp(path.ptr, text, len) == 0;
 }
 
-static bool rtdb_prepare_owner_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                      femu_rtdb_format_t format, const femu_rtdb_query_t *query) {
+static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
+                                 const femu_rtdb_query_t *query, bool anonymous) {
   rtdb_observation_t *observation = (rtdb_observation_t *)ctx;
   rtdb_subscription_t *sub = (rtdb_subscription_t *)malloc(sizeof(*sub));
   if (sub == NULL) return false;
@@ -206,7 +208,8 @@ static bool rtdb_prepare_owner_stream(void *ctx, femu_slice_t ns, const femu_rtd
     free(sub);
     return false;
   }
-  *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format, .ns_len = ns.len};
+  *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format,
+                               .anonymous = anonymous, .ns_len = ns.len};
   if (query != NULL) {
     sub->filter = femu_rtdb_sse_query_copy(query);
     if (sub->filter == NULL) {
@@ -238,6 +241,36 @@ static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, v
   (void)srv;
   (void)conn;
   remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
+}
+
+static void rtdb_cancel_stream(rtdb_server_t *server, femu_conn_ref_t conn) {
+  static const char cancel[] = "event: cancel\ndata: Permission denied\n\n";
+  const size_t len = sizeof(cancel) - 1U;
+  uint8_t *event = (uint8_t *)malloc(len);
+  if (event != NULL) {
+    memcpy(event, cancel, len);
+    (void)femu_product_stream_enqueue_owned(server->srv, conn, &event, len, len);
+    free(event);
+  }
+  /* A full queue still drains and ends. The cancel, if admitted, is its final frame. */
+  femu_product_stream_finish_queued(server->srv, conn);
+}
+
+static void rtdb_update_delivery_failed(rtdb_server_t *server, femu_conn_ref_t conn, bool anonymous) {
+  if (anonymous) femu_product_stream_finish_queued(server->srv, conn);
+  else femu_product_stream_exhaust(server->srv, conn);
+}
+
+static void rtdb_recheck_anonymous(void *ctx, femu_slice_t ns) {
+  const rtdb_observation_t *observation = (const rtdb_observation_t *)ctx;
+  rtdb_server_t *server = observation->server;
+  for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
+    next = sub->next; /* Closing a stream may release the current subscription. */
+    if (!sub->anonymous || !femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
+    if (!femu_rtdb_rest_anonymous_can_stream(server->db, ns, &sub->path, observation->now_ms)) {
+      rtdb_cancel_stream(server, sub->conn);
+    }
+  }
 }
 
 /* Both paths are normalized and location contains path. The formatted suffix includes its opening slash. */
@@ -346,6 +379,7 @@ static bool rtdb_stream_change(rtdb_server_t *server, const rtdb_subscription_t 
 static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
                              const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after, bool push) {
   rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
+  rtdb_recheck_anonymous(ctx, ns);
   bool priority = femu_rtdb_path_is_priority(path);
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     /* Sending can close this socket and remove its subscription. */
@@ -354,9 +388,10 @@ static void rtdb_observe_set(void *ctx, femu_slice_t ns, const femu_rtdb_path_t 
     bool inside = femu_rtdb_path_contains(&sub->path, path);
     if (!inside && !femu_rtdb_path_contains(path, &sub->path)) continue;
     femu_conn_ref_t conn = sub->conn;
+    bool anonymous = sub->anonymous;
     bool ok = sub->filter != NULL ? rtdb_stream_filter_change(server, sub, inside ? path : NULL, before, after)
                                   : rtdb_stream_change(server, sub, path, before, after, inside, push);
-    if (!ok) femu_product_stream_exhaust(server->srv, conn);
+    if (!ok) rtdb_update_delivery_failed(server, conn, anonymous);
   }
 }
 
@@ -442,6 +477,7 @@ static bool rtdb_stream_patch(rtdb_server_t *server, const rtdb_subscription_t *
 static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
                                size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
   rtdb_server_t *server = ((rtdb_observation_t *)ctx)->server;
+  rtdb_recheck_anonymous(ctx, ns);
   uint8_t *effects = NULL;
   bool tried = false;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
@@ -461,8 +497,9 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
       effects = (uint8_t *)calloc(count, sizeof(*effects));
       tried = true;
     }
+    bool anonymous = sub->anonymous;
     if (!rtdb_stream_patch(server, sub, base, paths, count, before, after, effects)) {
-      femu_product_stream_exhaust(server->srv, conn);
+      rtdb_update_delivery_failed(server, conn, anonymous);
     }
   }
   free(effects);
@@ -474,10 +511,11 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   femu_rtdb_response_t response;
   femu_rtdb_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_rtdb_request_t request;
-  rtdb_observation_t observation = {.server = server, .conn = conn};
+  rtdb_observation_t observation = {.server = server, .conn = conn, .now_ms = now_millis(srv)};
   const femu_rtdb_rest_observer_t observer = {
       .ctx = &observation,
-      .prepare_owner_stream = rtdb_prepare_owner_stream,
+      .prepare_stream = rtdb_prepare_stream,
+      .read_permissions_changed = server->subscriptions != NULL ? rtdb_recheck_anonymous : NULL,
       .committed_set = server->subscriptions != NULL ? rtdb_observe_set : NULL,
       .committed_patch = server->subscriptions != NULL ? rtdb_observe_patch : NULL,
   };
@@ -494,7 +532,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   if (path_is(req->path_raw, "/.ws") || path_is(req->path_raw, "/.lp")) {
     femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, &response);
   } else {
-    femu_rtdb_rest_handle_observed(server->db, &request, now_millis(srv), false, &observer, &response);
+    femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, false, &observer, &response);
   }
   femu_http_header_t out[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   const char *content_type = NULL;
