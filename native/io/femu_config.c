@@ -675,6 +675,21 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     static const char *const k_clock_read[] = {"tasks", "date"};
     note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
   }
+  const femu_json_val_t *reuse = member(f, "taskNameReuse");
+  if (reuse != NULL) {
+    const char *invalid = "functions.taskNameReuse must be \"retained\", \"immediate\" or \"production\"";
+    if (reuse->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s", invalid);
+    femu_slice_t value = reuse->u.str_val;
+    if (femu_slice_eq(value, femu_slice_from_cstr("retained"))) c->cfg->functions_task_name_hold_ms = UINT64_MAX;
+    else if (femu_slice_eq(value, femu_slice_from_cstr("immediate"))) c->cfg->functions_task_name_hold_ms = 0U;
+    else if (femu_slice_eq(value, femu_slice_from_cstr("production"))) {
+      if (c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+        return cfg_fail(c, "functions.taskNameReuse \"production\" requires the strict profile");
+      }
+      c->cfg->functions_task_name_hold_ms = 3600000U;
+    } else return cfg_fail(c, "%s", invalid);
+    c->cfg->functions_task_name_hold_configured = true;
+  }
   const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");
   if (deadline != NULL) {
     if (deadline->kind != FEMU_JSON_INT64 || deadline->u.int64_val < 15 || deadline->u.int64_val > 1800) {

@@ -3708,30 +3708,40 @@ static femu_product_verdict_t rt_tasks_reply(femu_server_t *srv, femu_conn_ref_t
   return FEMU_PRODUCT_REPLIED;
 }
 
-static bool rt_task_record_named(const femu_fn_event_record_t *record, const char *id) {
-  size_t length = strlen(id);
-  if (length < sizeof(record->event_id)) return strcmp(record->event_id, id) == 0;
-  static const char prefix[] = "{\"id\":\"";
-  size_t offset = sizeof(prefix) - 1U;
-  return record->event_json != NULL && record->event_json_len > offset + length &&
-         memcmp(record->event_json, prefix, offset) == 0 &&
-         memcmp(record->event_json + offset, id, length) == 0 &&
-         record->event_json[offset + length] == '"';
+typedef enum {
+  RT_TASK_NAME_FREE,
+  RT_TASK_NAME_ACTIVE,
+  RT_TASK_NAME_RETAINED,
+} rt_task_name_state_t;
+
+static uint64_t rt_task_name_hold_ms(const femu_fn_runtime_t *rt) {
+  if (rt->srv->functions_task_name_hold_configured) return rt->srv->functions_task_name_hold_ms;
+  if (!rt_strict(rt)) return UINT64_MAX;
+  return rt->srv->services.profile.production_exact ? 3600000U : 0U;
 }
 
-static bool rt_task_name_used(const femu_fn_outbox_t *outbox, const char *queue, const char *id) {
+static bool rt_task_record_named(const femu_fn_event_record_t *record, const char *queue, const char *id) {
+  const char *stored = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
+  return record->task_dispatch && strcmp(record->function_name, queue) == 0 && strcmp(stored, id) == 0;
+}
+
+static rt_task_name_state_t rt_task_name_state(const femu_fn_runtime_t *rt, const char *queue, const char *id) {
+  const femu_fn_outbox_t *outbox = &rt->outbox;
   for (uint32_t i = 0U; i < outbox->active_count; i++) {
-    const femu_fn_event_record_t *record = &outbox->active[i];
-    if (strcmp(record->trigger_type, "tasks") == 0 && strcmp(record->function_name, queue) == 0 &&
-        rt_task_record_named(record, id)) return true;
+    if (rt_task_record_named(&outbox->active[i], queue, id)) return RT_TASK_NAME_ACTIVE;
   }
+  uint64_t hold = rt_task_name_hold_ms(rt);
+  if (hold == 0U) return RT_TASK_NAME_FREE;
+  uint64_t now = rt_task_now_ms(rt);
   for (uint32_t i = 0U; i < outbox->history_count; i++) {
     uint32_t slot = femu_fn_ring_slot_index(outbox->history_head, i, FEMU_FN_MAX_HISTORY_RECORDS);
     const femu_fn_event_record_t *record = &outbox->history[slot];
-    if (strcmp(record->trigger_type, "tasks") == 0 && strcmp(record->function_name, queue) == 0 &&
-        rt_task_record_named(record, id)) return true;
+    if (record->epoch != outbox->epoch || !rt_task_record_named(record, queue, id)) continue;
+    if (hold == UINT64_MAX || now < record->task_finished_ms || now - record->task_finished_ms < hold) {
+      return RT_TASK_NAME_RETAINED;
+    }
   }
-  return false;
+  return RT_TASK_NAME_FREE;
 }
 
 static const femu_json_val_t *rt_task_field(const femu_json_val_t *obj, const char *key) {
@@ -3938,6 +3948,21 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     *error = "the task's httpRequest must carry a base64 body";
     return 400U;
   }
+  if (strict) {
+    size_t task_size = (encoded->u.str_val.len / 4U) * 3U;
+    const femu_json_val_t *headers = rt_task_field(http, "headers");
+    if (headers != NULL && headers->kind == FEMU_JSON_OBJECT) {
+      for (size_t i = 0U; i < headers->u.object_val.count; i++) {
+        const femu_json_member_t *header = &headers->u.object_val.members[i];
+        task_size += header->key.len;
+        if (header->value->kind == FEMU_JSON_STRING) task_size += header->value->u.str_val.len;
+      }
+    }
+    if (task_size > 1048576U) {
+      *error = "Task size too large";
+      return 400U;
+    }
+  }
   femu_slice_t decoded, dispatch_body;
   femu_crypto_err_t decode = femu_base64_std_decode_task_body(encoded->u.str_val, arena, &decoded);
   if (decode == FEMU_CRYPTO_ERR_OOM) {
@@ -4065,8 +4090,11 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     }
     schedule = femu_slice_from_cstr(clock_text);
   }
-  if (rt_task_name_used(&rt->outbox, queue->name, id)) {
-    *error = strict ? "Requested entity already exists" : "A task with the same name already exists";
+  rt_task_name_state_t held = rt_task_name_state(rt, queue->name, id);
+  if (held != RT_TASK_NAME_FREE) {
+    *error = !strict ? "A task with the same name already exists" :
+             held == RT_TASK_NAME_ACTIVE ? "Requested entity already exists" :
+             "The task cannot be created because a task with this name existed too recently. For more information about task de-duplication see https://cloud.google.com/tasks/docs/reference/rest/v2/projects.locations.queues.tasks/create#body.request_body.FIELDS.task.";
     return 409U;
   }
   fn_dynbuf_t metadata;
@@ -4133,11 +4161,16 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       .max_doublings = queue->task_queue.max_doublings,
   };
   uint64_t seq_id = 0U;
-  bool accepted = !metadata.oom && !answer->oom &&
+  size_t long_id_bytes = strlen(id) >= FEMU_FN_REC_ID_CAP ? strlen(id) + 1U : 0U;
+  char *long_id = long_id_bytes != 0U ? strdup(id) : NULL;
+  bool accepted = !metadata.oom && !answer->oom && (long_id_bytes == 0U || long_id != NULL) &&
+      femu_fn_outbox_can_enqueue(&rt->outbox, 1U, (uint64_t)metadata.len + long_id_bytes) &&
       femu_fn_outbox_enqueue(&rt->outbox, &delivery, "tasks", id, metadata.buf, metadata.len, NULL, 0U,
                              now, &seq_id) && seq_id != 0U;
   if (accepted) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
+    record->task_extended_id = long_id;
+    rt->outbox.active_bytes += long_id_bytes;
     record->task_dispatch = true;
     record->task_strict = strict;
     record->task_deadline_seconds = deadline_seconds;
@@ -4150,6 +4183,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   }
   fn_db_free(&metadata);
   if (!accepted) {
+    free(long_id);
     *error = "the local task queue capacity is exhausted";
     return 429U;
   }
@@ -4262,6 +4296,7 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
 const femu_product_ops_t femu_tasks_product_ops = {
     .name = "tasks",
     .max_body_bytes = 100U * 1024U,
+    .strict_max_body_bytes = 4U * 1024U * 1024U,
     .on_request = rt_tasks_request,
 };
 

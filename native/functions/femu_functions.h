@@ -390,6 +390,8 @@ typedef struct {
   uint16_t task_previous_response;
   uint32_t task_execution_count;
   uint64_t task_deadline_seconds;
+  uint64_t task_finished_ms;
+  char *task_extended_id;
   uint64_t task_retry_budget_ms;
   uint64_t task_retry_expiry_ms;
   uint32_t task_attempt_limit;

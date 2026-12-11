@@ -67,6 +67,8 @@ typedef struct {
   bool functions_date_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
+  uint64_t functions_task_name_hold_ms;
+  bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
@@ -292,6 +294,8 @@ typedef struct {
   bool functions_date_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
+  uint64_t functions_task_name_hold_ms;
+  bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   /* The control API's session registry (`femu_control_sessions.h`), made on first use. */
   struct femu_session_registry *sessions;

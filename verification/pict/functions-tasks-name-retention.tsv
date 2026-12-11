@@ -1,0 +1,8 @@
+Length	Retention	Moment
+Short	Immediate	Finished
+Long	Immediate	Finished
+Short	Production	BeforeExpiry
+Long	Production	AtExpiry
+Short	Production	Finished
+Short	Immediate	AtExpiry
+Long	Immediate	BeforeExpiry

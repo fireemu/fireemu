@@ -3953,6 +3953,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->functions_date_configured = cfg->functions_date_configured;
   srv->functions_date_virtual = cfg->functions_date_virtual;
   srv->functions_task_deadline_seconds = cfg->functions_task_deadline_seconds;
+  srv->functions_task_name_hold_ms = cfg->functions_task_name_hold_ms;
+  srv->functions_task_name_hold_configured = cfg->functions_task_name_hold_configured;
   srv->task_clock_only_caller_times = cfg->task_clock_only_caller_times;
   srv->sessions_allow_non_demo_projects = cfg->sessions_allow_non_demo_projects;
 

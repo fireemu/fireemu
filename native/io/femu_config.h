@@ -44,6 +44,8 @@ typedef struct {
   bool functions_date_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
+  uint64_t functions_task_name_hold_ms;
+  bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
   uint16_t database_port, pubsub_port, tasks_port;
 

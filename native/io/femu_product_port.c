@@ -57,7 +57,10 @@ static void *port_ctx(const femu_server_t *srv, const femu_conn_t *c) {
   return srv->product_ctx[c->product->port_index];
 }
 
-static size_t ops_max_body(const femu_product_ops_t *ops) {
+static size_t ops_max_body(const femu_server_t *srv, const femu_product_ops_t *ops) {
+  if (srv->services.profile.kind == FEMU_PROFILE_STRICT && ops->strict_max_body_bytes != 0U) {
+    return ops->strict_max_body_bytes;
+  }
   return ops->max_body_bytes != 0U ? ops->max_body_bytes : FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES;
 }
 
@@ -607,7 +610,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
     femu_wire_err_t we =
-        femu_http1_parse_request_ex(femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(ops), false, true, &req);
+        femu_http1_parse_request_ex(femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(srv, ops), false, true, &req);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     if (req.headers_complete && origin_forbidden(&req)) {
@@ -718,7 +721,7 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   const femu_product_ops_t *ops = port_ops(srv, c);
   uint8_t tmp[16384];
-  size_t max_buf = (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_ws_max(ops) : ops_max_body(ops)) +
+  size_t max_buf = (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_ws_max(ops) : ops_max_body(srv, ops)) +
                    FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
   for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof; chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));

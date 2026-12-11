@@ -548,3 +548,23 @@ void proof_functions_task_strict_fields(void) {
   assert(id >= UINT64_C(1000000000000000000) && id < UINT64_C(9000000000000000000));
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_long_name_transfer(void) {
+  const char text[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-task";
+  char *name = (char *)malloc(sizeof(text));
+  if (name == NULL) return;
+  memcpy(name, text, sizeof(text));
+  femu_fn_event_record_t event = {.state = FEMU_FN_EV_RUNNING, .attempt = 1U, .seq_id = 1U,
+                                  .task_dispatch = true, .task_extended_id = name,
+                                  .retry = {.max_attempts = 1U}};
+  femu_fn_event_record_t history = {0};
+  femu_fn_outbox_t outbox = {.active_count = 1U, .active = &event, .running_count = 1U,
+                             .active_bytes = sizeof(text), .history = &history};
+  assert(femu_fn_outbox_complete_at(&outbox, 1U, true, NULL, 100U, 150U, 0U));
+  assert(outbox.active_count == 0U && outbox.active_bytes == 0U && event.task_extended_id == NULL);
+  assert(history.task_finished_ms == 150U && history.task_extended_id == name);
+  assert(strcmp(history.task_extended_id, text) == 0);
+  free(history.task_extended_id);
+}
+#endif
