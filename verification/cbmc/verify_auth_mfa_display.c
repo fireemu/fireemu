@@ -4,7 +4,7 @@
 bool nondet_bool(void);
 unsigned nondet_uint(void);
 
-/* All validity, kind and three timestamp choices for five stored factors. */
+/* Every count through five, all validity/kind choices and three timestamp values. */
 void proof_auth_mfa_display_order(void) {
   femu_i128_t times[5];
   bool valid[5], phone[5];
@@ -16,10 +16,12 @@ void proof_auth_mfa_display_order(void) {
     valid[i] = nondet_bool();
     phone[i] = nondet_bool();
   }
-  auth_mfa_display_order(5U, times, valid, phone, order);
-  for (size_t i = 0U; i < 5U; i++) {
-    assert(order[i] < 5U);
-    for (size_t j = i + 1U; j < 5U; j++) {
+  unsigned count = nondet_uint();
+  __CPROVER_assume(count <= 5U);
+  auth_mfa_display_order(count, times, valid, phone, order);
+  for (size_t i = 0U; i < count; i++) {
+    assert(order[i] < count);
+    for (size_t j = i + 1U; j < count; j++) {
       size_t a = order[i], b = order[j];
       assert(a != b);
       assert(valid[a] || !valid[b]);
