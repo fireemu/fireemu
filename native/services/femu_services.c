@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -514,7 +515,21 @@ bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timelin
   return fs_timeline_copy_list(NULL, NULL, list, out);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static atomic_bool g_fail_timeline_capture;
+
+void femu_services_test_fail_timeline_capture(void) {
+  atomic_store(&g_fail_timeline_capture, true);
+}
+#endif
+
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (atomic_exchange(&g_fail_timeline_capture, false)) {
+    *out = NULL;
+    return false;
+  }
+#endif
   return fs_timeline_copy_list(svc, project, svc->fs_timelines, out);
 }
 
@@ -791,19 +806,10 @@ static int find_svc_snap_slot(const femu_services_t *svc, femu_slice_t name) {
 }
 
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name) {
-  femu_fs_timeline_t *captured = NULL;
-  if (!femu_fs_timeline_capture(svc, NULL, &captured)) return FEMU_STORE_ERR_OOM;
-  femu_store_err_t e1 = femu_btree_checkpoint(&svc->auth_store, name);
-  if (e1 != FEMU_STORE_OK) {
-    femu_fs_timeline_list_destroy(captured);
-    return e1;
-  }
-  femu_store_err_t e2 = femu_btree_checkpoint(&svc->storage_store, name);
-  if (e2 != FEMU_STORE_OK) {
-    (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
-    femu_fs_timeline_list_destroy(captured);
-    return e2;
-  }
+  femu_store_err_t error = femu_btree_check_checkpoint(&svc->auth_store, name);
+  if (error != FEMU_STORE_OK) return error;
+  error = femu_btree_check_checkpoint(&svc->storage_store, name);
+  if (error != FEMU_STORE_OK) return error;
   int slot = find_svc_snap_slot(svc, name);
   if (slot < 0) {
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -813,25 +819,26 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
       }
     }
   }
-  if (slot >= 0 && name.len <= FEMU_BTREE_MAX_SNAP_NAME_LEN) {
-    /* App Check's dynamic debug tokens are session state (reference `snapshots.rs` `AppCheck`). */
-    if (!femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot)) {
-      (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
-      (void)femu_btree_delete_checkpoint(&svc->storage_store, name);
-      femu_fs_timeline_list_destroy(captured);
-      return FEMU_STORE_ERR_OOM;
-    }
-    svc->snap_valid[slot] = true;
-    svc->snap_name_len[slot] = (uint8_t)name.len;
-    memcpy(svc->snap_name[slot], name.ptr, name.len);
-    svc->snap_uid_seq[slot] = svc->next_uid_seq;
-    svc->snap_oob_seq[slot] = svc->next_oob_seq;
-    svc->snap_storage_gen[slot] = svc->next_storage_gen;
-    femu_fs_timeline_list_destroy(svc->snap_fs_timelines[slot]);
-    svc->snap_fs_timelines[slot] = captured;
-  } else {
+  if (slot < 0) return FEMU_STORE_ERR_SNAPSHOT_LIMIT;
+
+  femu_fs_timeline_t *captured = NULL;
+  if (!femu_fs_timeline_capture(svc, NULL, &captured)) return FEMU_STORE_ERR_OOM;
+  if (!femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot)) {
     femu_fs_timeline_list_destroy(captured);
+    return FEMU_STORE_ERR_OOM;
   }
+
+  /* The root updates allocate nothing after the slot checks and fallible service captures. */
+  (void)femu_btree_checkpoint(&svc->auth_store, name);
+  (void)femu_btree_checkpoint(&svc->storage_store, name);
+  svc->snap_valid[slot] = true;
+  svc->snap_name_len[slot] = (uint8_t)name.len;
+  memcpy(svc->snap_name[slot], name.ptr, name.len);
+  svc->snap_uid_seq[slot] = svc->next_uid_seq;
+  svc->snap_oob_seq[slot] = svc->next_oob_seq;
+  svc->snap_storage_gen[slot] = svc->next_storage_gen;
+  femu_fs_timeline_list_destroy(svc->snap_fs_timelines[slot]);
+  svc->snap_fs_timelines[slot] = captured;
   return FEMU_STORE_OK;
 }
 

@@ -113,6 +113,7 @@ harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_empty 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_checkpoint_admission 0 "" "--object-bits 12 --unwind 8 --unwindset memcmp.0:256"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
   "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get.0:2,femu_btree_upsert.0:2 --unwind 4"

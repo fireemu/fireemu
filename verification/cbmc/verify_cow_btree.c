@@ -277,3 +277,25 @@ void proof_cow_btree_remove_rebalance(void) {
   femu_btree_destroy(&tree);
   assert(tree.root == NULL);
 }
+
+void proof_cow_btree_checkpoint_admission(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  uint8_t occupied = nondet_u8() & 3U;
+  static const uint8_t names[] = {'a', 'b', 'c', '!'};
+  for (size_t slot = 0U; slot < FEMU_BTREE_MAX_SNAPSHOTS; slot++) {
+    if ((occupied & (1U << slot)) != 0U) {
+      tree.snapshots[slot].valid = true;
+      tree.snapshots[slot].name_len = 1U;
+      tree.snapshots[slot].name[0] = (char)names[slot];
+    }
+  }
+  femu_cow_btree_t before;
+  memcpy(&before, &tree, sizeof(tree));
+  uint8_t name = nondet_u8() & 3U;
+  femu_store_err_t expected = FEMU_STORE_OK;
+  if (name == 3U) expected = FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
+  else if (name == 2U && occupied == 3U) expected = FEMU_STORE_ERR_SNAPSHOT_LIMIT;
+  assert(femu_btree_check_checkpoint(&tree, femu_slice_from_bytes(&names[name], 1U)) == expected);
+  assert(memcmp(&tree, &before, sizeof(tree)) == 0);
+}
