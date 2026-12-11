@@ -11,11 +11,9 @@
  * The request's project is its path's (`.../projects/{p}/...`), else the project that declared its API key, else the
  * daemon's. A project other than the daemon's that a session registered runs with `svc->auth_store` swapped for a
  * fork view of the store the session's row owns (`femu_sessions_auth_store`): taking it costs the same whatever the
- * session holds, and what the request changed is adopted back into the row when it leaves. The first request of
- * such a project copies the daemon's configuration (the session copies the sign-in baseline, as `POST /v1/sessions`
- * does in the reference). A path naming a project no session registered keeps the daemon's store, as before. The
- * scope never outlives one request and the service is single-threaded; a fork view keeps the nodes it reads alive
- * even when the session is reset, restored or removed before it leaves. */
+ * session holds, and what the request changed is adopted back into the row when it leaves.
+ * Session registration copies the sign-in baseline before publishing the named store. A path naming an unregistered project keeps the daemon's store for route validation.
+ * The scope lasts one request. Its fork keeps the nodes alive through a session reset, restore or removal. */
 
 static bool pj_is(femu_slice_t s, const char *text) {
   return femu_slice_eq(s, femu_slice_from_cstr(text));
@@ -55,14 +53,7 @@ bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, 
   const femu_cow_btree_t *owned = reg != NULL ? femu_sessions_auth_store(reg, project) : NULL;
   if (owned == NULL) return false;
   femu_btree_fork_view(owned, out);
-  /* A project's first request starts from the daemon's configuration (`upsert` copies the bytes). */
-  bool ok = true;
-  for (size_t i = 0U; ok && out->entry_count == 0U && i < auth_config_store_key_count(); i++) {
-    femu_slice_t k = femu_slice_from_cstr(auth_config_store_key_at(i)), v;
-    if (femu_btree_get(&svc->auth_store, k, &v)) ok = femu_btree_upsert(out, k, v, NULL) == FEMU_STORE_OK;
-  }
-  if (!ok) femu_btree_destroy(out);
-  return ok;
+  return true;
 }
 
 bool auth_project_enter(femu_services_t *svc,

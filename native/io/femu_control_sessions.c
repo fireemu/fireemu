@@ -283,8 +283,8 @@ static bool copy_sorted_set(const femu_slice_t *items, size_t count, char ***out
   return true;
 }
 
-uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_request_t *request, char *message,
-                           size_t message_cap) {
+static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_request_t *request,
+                             const femu_services_t *services, char *message, size_t message_cap) {
   if (!request->has_project) return refuse(message, message_cap, 400U, "INVALID_ARGUMENT : project is required");
   femu_slice_t project = request->project;
   if (!valid_id(project)) {
@@ -355,7 +355,8 @@ uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_requ
   memcpy(row.project, project.ptr, project.len);
   femu_btree_init(&row.auth);
   if (!copy_sorted_set(request->buckets, request->bucket_count, &row.buckets, &row.bucket_count) ||
-      !copy_sorted_set(request->api_keys, request->api_key_count, &row.api_keys, &row.api_key_count)) {
+      !copy_sorted_set(request->api_keys, request->api_key_count, &row.api_keys, &row.api_key_count) ||
+      (services != NULL && !femu_auth_seed_session_config(services, &row.auth))) {
     session_release(&row);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }
@@ -366,6 +367,11 @@ uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_requ
   reg->rows[at] = row;
   reg->count++;
   return 200U;
+}
+
+uint16_t femu_sessions_add(femu_session_registry_t *reg, const femu_session_request_t *request, char *message,
+                           size_t message_cap) {
+  return sessions_add(reg, request, NULL, message, message_cap);
 }
 
 uint16_t femu_sessions_remove(femu_session_registry_t *reg, femu_slice_t name) {
@@ -592,7 +598,7 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
     return route_error(srv, reply, 500U, "INTERNAL");
   }
   char message[512];
-  uint16_t status = femu_sessions_add(reg, &request, message, sizeof(message));
+  uint16_t status = sessions_add(reg, &request, &srv->services, message, sizeof(message));
   if (status != 200U) return route_error(srv, reply, status, message);
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
