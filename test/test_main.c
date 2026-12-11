@@ -11974,6 +11974,58 @@ static void check_functions_task_manifest(void) {
   femu_fn_registry_destroy(&registry);
 }
 
+static void check_task_rate_boundaries(void) {
+  static const uint64_t ticks[] = {499999999ULL, 500000000ULL, 999999999ULL, 1000000000ULL, 2000000000ULL};
+  static const char *const tick_names[] = {"FirstBefore", "FirstAt", "SecondBefore", "SecondAt", "Last"};
+  static const unsigned expected[2][5][2] = {
+      {{0U,0U}, {0U,0U}, {0U,0U}, {2U,1U}, {3U,1U}},
+      {{0U,0U}, {1U,1U}, {1U,1U}, {2U,1U}, {3U,1U}},
+  };
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    femu_fn_task_rate_t bucket[2];
+    unsigned deliveries[2] = {0U, 0U};
+    for (unsigned q = 0U; q < 2U; q++) femu_fn_task_rate_init(&bucket[q], 2.0, strict != 0U, 0U);
+    for (unsigned t = 0U; t < 5U; t++) {
+      for (unsigned q = 0U; q < 2U; q++) {
+        femu_fn_task_rate_refill(&bucket[q], 2.0, strict != 0U, ticks[t]);
+        while (deliveries[q] < (q == 0U ? 3U : 1U) && femu_fn_task_rate_ready(&bucket[q], strict != 0U)) {
+          femu_fn_task_rate_take(&bucket[q], strict != 0U);
+          deliveries[q]++;
+        }
+      }
+      FILE *rows = fopen("verification/pict/functions-task-rate.tsv", "r");
+      char row[96];
+      CHECK(rows != NULL && fgets(row, sizeof(row), rows) != NULL);
+      unsigned checked = 0U;
+      while (fgets(row, sizeof(row), rows) != NULL) {
+        char profile[16], tick[16], queue[16];
+        CHECK(sscanf(row, "%15s %15s %15s", profile, tick, queue) == 3);
+        if ((strcmp(profile, "Strict") == 0) != (strict != 0U) || strcmp(tick, tick_names[t]) != 0) continue;
+        unsigned q = strcmp(queue, "Work") == 0 ? 0U : 1U;
+        CHECK(deliveries[q] == expected[strict][t][q]);
+        checked++;
+      }
+      CHECK(checked == 2U && fclose(rows) == 0);
+    }
+  }
+  femu_fn_task_rate_t bucket;
+  femu_fn_task_rate_init(&bucket, 1.0, true, 100U);
+  for (unsigned i = 0U; i < 10U; i++) {
+    CHECK(femu_fn_task_rate_ready(&bucket, true));
+    femu_fn_task_rate_take(&bucket, true);
+  }
+  CHECK(!femu_fn_task_rate_ready(&bucket, true));
+  femu_fn_task_rate_init(&bucket, 3.0, true, 100U);
+  CHECK(bucket.period_nanos == 333333334U);
+  femu_fn_task_rate_init(&bucket, 0.5, false, 0U);
+  femu_fn_task_rate_refill(&bucket, 0.5, false, 1000000000U);
+  CHECK(!femu_fn_task_rate_ready(&bucket, false) && bucket.tokens == 0.5);
+  femu_fn_task_rate_refill(&bucket, 0.5, false, 2000000000U);
+  CHECK(femu_fn_task_rate_ready(&bucket, false));
+  femu_fn_task_rate_take(&bucket, false);
+  CHECK(bucket.tokens == 0.0);
+}
+
 static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16_t control_port, bool strict) {
   char req[1024], body[512];
   uint8_t response[16384];
@@ -12160,6 +12212,7 @@ static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, 
 }
 
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
+  check_task_rate_boundaries();
   check_functions_task_manifest();
   check_functions_task_retry();
   check_task_stat_window();
@@ -12638,6 +12691,19 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
 
   uint16_t task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
   CHECK(task_port != 0U && task_port != fnport);
+  /* Fill the emulator buckets while preserving this fixture's wall-clock assertions. */
+  static const char prime_clock[] =
+      "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":1}";
+  static const char rewind_clock_body[] = "{\"instant\":\"2023-11-14T22:15:00Z\",\"allowBackwards\":true}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)prime_clock, sizeof(prime_clock) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  n = snprintf(req, sizeof(req),
+      "POST /v1/sessions/default/clock:set HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", sizeof(rewind_clock_body) - 1U, rewind_clock_body);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rows = fopen("verification/pict/functions-tasks-port.tsv", "r");
   CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
   unsigned task_route_rows = 0U;

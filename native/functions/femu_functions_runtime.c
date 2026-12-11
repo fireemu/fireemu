@@ -122,6 +122,7 @@ struct femu_fn_runtime {
   femu_fn_outbox_t outbox;
   femu_fn_def_t *task_definitions;
   rt_task_statistics_t *task_statistics;
+  femu_fn_task_rate_t task_rates[FEMU_FN_MAX_FUNCTIONS];
   uint32_t task_definition_count;
   uint64_t next_task;
   femu_cow_btree_t task_tombstone_index;
@@ -345,6 +346,19 @@ static femu_u128_t rt_task_stats_now(const femu_fn_runtime_t *rt) {
   femu_i128_t monotonic = rt_mono_ns();
   return rt->srv->functions_tasks_virtual ? femu_vclock_elapsed_nanos(&rt->srv->clock, monotonic)
                                           : (femu_u128_t){.hi = (uint64_t)monotonic.hi, .lo = monotonic.lo};
+}
+
+static unsigned __int128 rt_task_rate_now(const femu_fn_runtime_t *rt) {
+  femu_u128_t now = rt_task_stats_now(rt);
+  return ((unsigned __int128)now.hi << 64) | now.lo;
+}
+
+static void rt_task_rates_reset(femu_fn_runtime_t *rt) {
+  unsigned __int128 now = rt_task_rate_now(rt);
+  for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+    femu_fn_task_rate_init(&rt->task_rates[i],
+        rt->task_definitions[i].task_queue.max_dispatches_per_second, rt_strict(rt), now);
+  }
 }
 
 static femu_i128_t rt_task_wall_time(void) {
@@ -952,6 +966,7 @@ static bool rt_capture_task_definitions(femu_fn_runtime_t *rt, const femu_fn_reg
   rt->task_definitions = tasks;
   rt->task_statistics = statistics;
   rt->task_definition_count = count;
+  rt_task_rates_reset(rt);
   return true;
 }
 
@@ -3563,7 +3578,8 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
   const rt_dispatch_capacity_t *capacity = context;
   const femu_fn_runtime_t *rt = capacity->rt;
   if (!rec->task_dispatch) return !rt->has_inflight_bg;
-  if (rec->task_queue_index >= rt->task_definition_count) return false;
+  if (rec->task_queue_index >= rt->task_definition_count ||
+      !femu_fn_task_rate_ready(&rt->task_rates[rec->task_queue_index], rt_strict(rt))) return false;
   unsigned running = capacity->running_total + rt->active_http_count + rt->active_blocking_count +
                      (rt->has_inflight_bg ? 1U : 0U);
   if (running >= RT_TASK_DEFAULT_MAX_RUNNING) return false;
@@ -3619,6 +3635,13 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     }
   }
 
+  if (rt->hello_received && rt->outbox.pending_count > 0U && rt->task_definition_count > 0U) {
+    unsigned __int128 rate_now = rt_task_rate_now(rt);
+    for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+      femu_fn_task_rate_refill(&rt->task_rates[i],
+          rt->task_definitions[i].task_queue.max_dispatches_per_second, rt_strict(rt), rate_now);
+    }
+  }
   /* Allocate queue slots across retries and worker slots across active attempts. */
   while (rt->hello_received && rt->outbox.pending_count > 0U) {
     rt_dispatch_capacity_t capacity = {.rt = rt};
@@ -3637,6 +3660,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     bool task = rec->task_dispatch;
     const char *invocation = rec->invocation_id;
     if (task) {
+      femu_fn_task_rate_take(&rt->task_rates[rec->task_queue_index], rt_strict(rt));
       rt_task_invocation_id(rec, task_invocation_id);
       invocation = task_invocation_id;
     }
@@ -3781,6 +3805,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, clear_history_and_logs, now_ms);
   rt_task_tombstones_clear(rt);
   rt_task_stats_clear(rt);
+  rt_task_rates_reset(rt);
 
   /* Re-anchor schedule cursors to current virtual clock after `:restore` or `/reset` */
   for (uint32_t i = 0U; i < rt->registry.count; i++) {

@@ -3160,6 +3160,68 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_out
   return femu_fn_outbox_lease_selected(ob, now_ms, instant, task_now_ms, NULL, NULL);
 }
 
+/* Divide one second by the exact binary64 rate and round upward once. */
+static unsigned __int128 fn_task_rate_period(double rate) {
+  uint64_t bits;
+  memcpy(&bits, &rate, sizeof(bits));
+  unsigned exponent = (unsigned)((bits >> 52) & 0x7ffU);
+  uint64_t significand = (bits & UINT64_C(0xfffffffffffff)) | (exponent == 0U ? 0U : UINT64_C(1) << 52);
+  unsigned __int128 maximum = (unsigned __int128)UINT64_MAX * 1000000000U + 999999999U;
+  if (significand == 0U) return 0U;
+  unsigned __int128 quotient = 1000000000U / significand;
+  uint64_t remainder = 1000000000U % significand;
+  for (unsigned bit = exponent == 0U ? 1U : exponent; bit < 1075U; bit++) {
+    remainder *= 2U;
+    quotient = quotient * 2U + remainder / significand;
+    if (quotient > maximum) return 0U;
+    remainder %= significand;
+  }
+  quotient += remainder != 0U;
+  return quotient <= maximum ? quotient : 0U;
+}
+
+static uint32_t fn_task_strict_capacity(double rate) {
+  if (rate == 1.0) return 10U;
+  if (rate == 500.0) return 100U;
+  return rate > 1.0 ? (uint32_t)rate : 1U;
+}
+
+void femu_fn_task_rate_init(femu_fn_task_rate_t *bucket, double rate, bool strict, unsigned __int128 now) {
+  *bucket = (femu_fn_task_rate_t){.last_nanos = now};
+  if (!strict || !(rate > 0.0 && rate <= 500.0)) return;
+  bucket->period_nanos = fn_task_rate_period(rate);
+  if (rate == 1.0 || rate == 500.0) {
+    bucket->budget_nanos = bucket->period_nanos * fn_task_strict_capacity(rate);
+  }
+}
+
+void femu_fn_task_rate_refill(femu_fn_task_rate_t *bucket, double rate, bool strict, unsigned __int128 now) {
+  unsigned __int128 elapsed = now < bucket->last_nanos ? 0U : now - bucket->last_nanos;
+  if (strict) {
+    if (bucket->period_nanos != 0U) {
+      unsigned __int128 capacity = bucket->period_nanos * fn_task_strict_capacity(rate);
+      unsigned __int128 room = capacity - bucket->budget_nanos;
+      bucket->budget_nanos += elapsed < room ? elapsed : room;
+    }
+  } else {
+    if (elapsed < 1000000000U) return;
+    double seconds = (double)(elapsed / 1000000000U) + (double)(elapsed % 1000000000U) / 1.0e9;
+    bucket->tokens = fmin(bucket->tokens + seconds * rate, fmax(rate, 1.1));
+  }
+  bucket->last_nanos = now;
+}
+
+bool femu_fn_task_rate_ready(const femu_fn_task_rate_t *bucket, bool strict) {
+  return strict ? bucket->period_nanos != 0U && bucket->budget_nanos >= bucket->period_nanos
+                : bucket->tokens >= 1.0;
+}
+
+void femu_fn_task_rate_take(femu_fn_task_rate_t *bucket, bool strict) {
+  if (!femu_fn_task_rate_ready(bucket, strict)) return;
+  if (strict) bucket->budget_nanos -= bucket->period_nanos;
+  else bucket->tokens -= 1.0;
+}
+
 femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
     uint64_t now_ms, femu_i128_t instant, uint64_t task_now_ms,
     femu_fn_dispatch_eligible_t eligible, void *context) {

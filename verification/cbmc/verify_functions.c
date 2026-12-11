@@ -454,6 +454,18 @@ void proof_functions_task_option_conversions(void) {
 #endif
 
 #ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_rate_refill(void) {
+  unsigned int elapsed = nondet_u32();
+  __CPROVER_assume(elapsed <= 10U);
+  femu_fn_task_rate_t bucket = {.period_nanos = 3U, .budget_nanos = 1U};
+  femu_fn_task_rate_refill(&bucket, 2.0, true, elapsed);
+  unsigned expected = elapsed > 5U ? 6U : 1U + elapsed;
+  assert(bucket.budget_nanos == expected && bucket.last_nanos == elapsed);
+  assert(femu_fn_task_rate_ready(&bucket, true) == (expected >= 3U));
+  femu_fn_task_rate_take(&bucket, true);
+  assert(bucket.budget_nanos == (expected >= 3U ? expected - 3U : expected));
+}
+
 static bool proof_task_select_queue(const femu_fn_event_record_t *event, void *context) {
   return event->task_queue_index == *(const uint32_t *)context;
 }

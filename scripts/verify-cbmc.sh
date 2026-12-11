@@ -135,6 +135,7 @@ harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kern
 harness verification/cbmc/verify_functions.c proof_functions_task_option_conversions 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_lease_due 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_lease_selected 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_functions.c proof_functions_task_rate_refill 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_stat_buckets 0 "-DCBMC_LINK_FUNCTIONS_C -DFEMU_TASK_STAT_BUCKETS=4" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_functions.c proof_functions_task_cancel_pending 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_long_name_transfer 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6 --unwindset strlen.0:72,strcmp.0:72"
