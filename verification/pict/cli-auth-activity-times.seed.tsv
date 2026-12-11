@@ -1,0 +1,13 @@
+Profile	Login	Refresh
+Emulator	Absent	Absent
+Strict	Decimal	Whole
+Emulator	Signed	Nanoseconds
+Strict	Min	Offset
+Emulator	Max	UpperOutside
+Strict	Absent	LowerOutside
+Emulator	Malformed	Nanoseconds
+Strict	Overflow	Whole
+Strict	Decimal	Malformed
+Emulator	Decimal	WrongType
+Strict	Null	Whole
+Emulator	Decimal	Null

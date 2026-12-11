@@ -341,6 +341,10 @@ harness verification/cbmc/verify_auth_import_factor_ids.c proof_auth_import_fact
 harness verification/cbmc/verify_auth_import_totp.c proof_auth_import_totp_secret 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 8"
 
+# The artifact login parser accepts exactly the final decimal digits inside the signed i64 bounds.
+harness verification/cbmc/verify_cli_auth_login_millis.c proof_cli_auth_login_millis 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --object-bits 12 --unwind 22"
+
 # The CLI TOTP artifact adapter rejects all symbolic inputs of up to five bytes.
 harness verification/cbmc/verify_cli_auth_artifact_totp.c proof_cli_auth_artifact_totp 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 8"

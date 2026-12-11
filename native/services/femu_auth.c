@@ -188,17 +188,38 @@ static bool auth_parse_millis(femu_slice_t s, int64_t *out) {
   return true;
 }
 
-static int64_t auth_instant_millis(femu_i128_t at) {
-  femu_timestamp_t ts = femu_services_i128_to_ts(at);
-  return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000);
+/* File lastLoginAt is a signed decimal i64, with an optional sign and no surrounding whitespace. */
+static bool auth_parse_login_millis(femu_slice_t s, int64_t *out) {
+  if (s.len == 0U) return false;
+  bool negative = s.ptr[0] == '-';
+  size_t first = negative || s.ptr[0] == '+' ? 1U : 0U;
+  if (first == s.len) return false;
+  uint64_t value = 0U;
+  uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1U : 0U);
+  for (size_t i = first; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c < '0' || c > '9' || !femu_json_decimal_append(value, limit, (uint8_t)(c - '0'), &value)) return false;
+  }
+  *out = negative ? (value == limit ? INT64_MIN : -(int64_t)value) : (int64_t)value;
+  return true;
 }
 
-static void auth_decode_last_refresh_at(femu_slice_t text, auth_user_rec_t *u) {
+static int64_t auth_timestamp_millis(femu_timestamp_t ts) {
+  return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000U);
+}
+
+static int64_t auth_instant_millis(femu_i128_t at) {
+  return auth_timestamp_millis(femu_services_i128_to_ts(at));
+}
+
+static bool auth_decode_last_refresh_at(femu_slice_t text, auth_user_rec_t *u) {
   femu_i128_t at;
-  if (femu_parse_rfc3339(text, &at, NULL) == FEMU_CLOCK_OK) {
-    u->has_last_refresh_at = true;
-    u->last_refresh_at_ms = auth_instant_millis(at);
-  }
+  if (femu_parse_rfc3339(text, &at, NULL) != FEMU_CLOCK_OK) return false;
+  femu_timestamp_t ts = femu_services_i128_to_ts(at);
+  u->has_last_refresh_at = true;
+  u->last_refresh_at_ms = auth_timestamp_millis(ts);
+  u->last_refresh_sub_ms_ns = ts.nanos % 1000000U;
+  return true;
 }
 
 /* Millisecond RFC 3339. The protobuf timestamp form omits the fractional part at exact seconds. */
@@ -228,6 +249,15 @@ static int64_t auth_millis_whole_second(int64_t ms) {
   int64_t sec = ms / 1000LL;
   if (ms % 1000LL < 0) sec -= 1LL;
   return sec;
+}
+
+static size_t auth_format_artifact_refresh(const auth_user_rec_t *u, char text[FEMU_RFC3339_MAX_BYTES]) {
+  int64_t millis = u->last_refresh_at_ms % 1000LL;
+  if (millis < 0LL) millis += 1000LL;
+  uint32_t nanos = (uint32_t)millis * 1000000U + u->last_refresh_sub_ms_ns;
+  femu_i128_t at = femu_i128_from_sec_nanos(auth_millis_whole_second(u->last_refresh_at_ms), nanos);
+  size_t len = 0U;
+  return femu_format_rfc3339(at, false, text, &len) == FEMU_CLOCK_OK ? len : 0U;
 }
 
 /* The refresh epoch of an account: the stored one, or for an account not stored yet its creation's
@@ -265,8 +295,14 @@ static void auth_mark_password_set(auth_user_rec_t *u, femu_i128_t now) {
 
 /* A token issuance never moves `lastRefreshAt` backwards (`store.rs`, `record_token_issuance`). */
 static void auth_mark_token_issued(auth_user_rec_t *u, femu_i128_t now) {
-  int64_t ms = auth_instant_millis(now);
-  if (!u->has_last_refresh_at || ms > u->last_refresh_at_ms) u->last_refresh_at_ms = ms;
+  femu_timestamp_t ts = femu_services_i128_to_ts(now);
+  int64_t ms = auth_timestamp_millis(ts);
+  uint32_t sub_ms = ts.nanos % 1000000U;
+  if (!u->has_last_refresh_at || ms > u->last_refresh_at_ms ||
+      (ms == u->last_refresh_at_ms && sub_ms > u->last_refresh_sub_ms_ns)) {
+    u->last_refresh_at_ms = ms;
+    u->last_refresh_sub_ms_ns = sub_ms;
+  }
   u->has_last_refresh_at = true;
 }
 
@@ -332,7 +368,7 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastLoginAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_last_login_at = auth_parse_millis(v->u.str_val, &out->last_login_at_ms);
+    out->has_last_login_at = auth_parse_login_millis(v->u.str_val, &out->last_login_at_ms);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
   if (v != NULL) {
@@ -442,7 +478,8 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
   }
   if (u->has_last_refresh_at) {
     char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
-    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, false, rfc);
+    size_t rl = u->last_refresh_sub_ms_ns != 0U ? auth_format_artifact_refresh(u, rfc)
+                                                : auth_format_millis_rfc3339(u->last_refresh_at_ms, false, rfc);
     if (rl > 0U) {
       (void)femu_sbuf_puts(&b, ",\"lastRefreshAt\":\"");
       (void)femu_sbuf_put(&b, rfc, rl);
@@ -677,7 +714,8 @@ static void auth_put_email_verified(femu_sbuf_t *b, const auth_user_rec_t *u) {
   (void)femu_sbuf_puts(b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
 }
 
-static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, femu_profile_kind_t profile) {
+static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, femu_profile_kind_t profile,
+                                   bool cli_artifact) {
   char tb[64];
   if (u->has_password_updated_at) {
     int tn = snprintf(tb, sizeof(tb), ",\"passwordUpdatedAt\":%" PRId64, u->password_updated_at_ms);
@@ -693,10 +731,13 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, fem
   }
   if (u->has_last_refresh_at) {
     char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
-    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, profile == FEMU_PROFILE_STRICT, rfc);
-    (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
-    (void)femu_sbuf_put(b, rfc, rl);
-    (void)femu_sbuf_put_byte(b, '"');
+    size_t rl = cli_artifact ? auth_format_artifact_refresh(u, rfc)
+                             : auth_format_millis_rfc3339(u->last_refresh_at_ms, profile == FEMU_PROFILE_STRICT, rfc);
+    if (!cli_artifact || rl > 0U) {
+      (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
+      (void)femu_sbuf_put(b, rfc, rl);
+      (void)femu_sbuf_put_byte(b, '"');
+    }
   }
   /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
    * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`). */
@@ -856,7 +897,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   }
   auth_put_provider_user_info(b, u);
   auth_put_password_hash(b, u);
-  auth_put_account_times(b, u, profile);
+  auth_put_account_times(b, u, profile, cli_artifact);
   /* A tenant's account names its tenant (`user_json`: `tenantId`). */
   femu_slice_t tenant = auth_tenant_current();
   if (tenant.len > 0U) {
@@ -5010,6 +5051,16 @@ static bool auth_artifact_read_factors(const femu_json_val_t *row, auth_user_rec
   return femu_sbuf_finish_arena(&buffer, &rec->mfa_factors_json);
 }
 
+static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_user_rec_t *rec) {
+  femu_slice_t login, refresh;
+  if (!auth_artifact_optional_text(row, "lastLoginAt", &login) ||
+      (login.ptr != NULL && !auth_parse_login_millis(login, &rec->last_login_at_ms))) return "invalid lastLoginAt";
+  if (!auth_artifact_optional_text(row, "lastRefreshAt", &refresh) ||
+      (refresh.ptr != NULL && !auth_decode_last_refresh_at(refresh, rec))) return "invalid lastRefreshAt";
+  rec->has_last_login_at = login.ptr != NULL;
+  return NULL;
+}
+
 /* An ordinary backup can include enrolled factors without other credential or session data. */
 static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena, bool production,
                                                auth_user_rec_t *rec, bool *has_account) {
@@ -5029,6 +5080,7 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
+      "lastLoginAt", "lastRefreshAt",
   };
   if (!auth_artifact_fields_known(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   memset(rec, 0, sizeof(*rec));
@@ -5038,6 +5090,8 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
       !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
     return invalid;
   }
+  const char *activity_refusal = auth_artifact_read_activity(row, rec);
+  if (activity_refusal != NULL) return activity_refusal;
   if (!auth_artifact_read_factors(row, rec, production, arena)) return "invalid Auth MFA artifact";
   rec->has_created_at = true;
   rec->has_valid_since = true;
@@ -5102,7 +5156,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   parse_stored_user(&parsed, &rec);
   if (auth_has_password(&rec) || rec.phone_number.len != 0U || rec.provider_count != 0U ||
       rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
-      rec.has_last_login_at || rec.has_last_refresh_at || !rec.has_created_at || !rec.has_valid_since) {
+      !rec.has_created_at || !rec.has_valid_since) {
     export->error = "unsupported Auth account fields";
     return false;
   }
