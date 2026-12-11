@@ -24,7 +24,8 @@ Expire == /\ Len(history) > 0 /\ phase = "Gone"
           /\ history' = Tail(history)
           /\ latest' = IF PreserveLatest /\ latest # Head(history) THEN latest ELSE 0
           /\ UNCHANGED <<phase, dispatches, responses, lastResponse>>
-Next == Dispatch \/ Retry \/ Finish \/ Recreate \/ Delete \/ Expire
+Done == /\ phase = "Gone" /\ Len(history) = 0 /\ UNCHANGED vars
+Next == Dispatch \/ Retry \/ Finish \/ Recreate \/ Delete \/ Expire \/ Done
 Spec == Init /\ [][Next]_vars
 ResponseMatchesAttempt == /\ responses <= dispatches
                           /\ (phase = "Running" => ~lastResponse)
