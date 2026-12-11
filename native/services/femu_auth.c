@@ -3722,11 +3722,7 @@ static const char *auth_parse_identity(const femu_json_val_t *v, femu_arena_t *a
 
 /* E.164 as `validate_phone_number` reads it: `+` and 7 to 15 digits. */
 static bool auth_phone_is_e164(femu_slice_t phone) {
-  if (phone.len < 8U || phone.len > 16U || phone.ptr[0] != (uint8_t)'+') return false;
-  for (size_t i = 1U; i < phone.len; i++) {
-    if (phone.ptr[i] < (uint8_t)'0' || phone.ptr[i] > (uint8_t)'9') return false;
-  }
-  return true;
+  return phone.len >= 8U && phone.len <= 16U && femu_auth_phone_digits(phone.ptr, (uint32_t)phone.len);
 }
 
 static uint8_t auth_keypad_digit(uint8_t upper) {
@@ -3779,6 +3775,62 @@ static bool auth_opt_bool(const femu_json_val_t *obj, const char *name, bool fal
   return true;
 }
 
+/* The primary index names the smallest UID for this phone. Additional owners from a trusted
+ * file restore are ordered by UID below phoneown/<number> followed by a zero separator. */
+static femu_slice_t auth_phone_owner_key(femu_arena_t *arena, femu_slice_t phone, uint8_t separator, femu_slice_t uid) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 64U);
+  (void)femu_sbuf_puts(&b, "phoneown/");
+  (void)femu_sbuf_put(&b, phone.ptr, phone.len);
+  (void)femu_sbuf_put_byte(&b, separator);
+  if (uid.len != 0U) (void)femu_sbuf_put(&b, uid.ptr, uid.len);
+  femu_slice_t key = {0};
+  (void)femu_sbuf_finish_arena(&b, &key);
+  return key;
+}
+
+static bool auth_phone_add_owner(femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t phone, femu_slice_t uid) {
+  femu_slice_t key = auth_phone_key(arena, phone), current;
+  if (key.ptr == NULL) return false;
+  if (femu_btree_get(tree, key, &current)) {
+    int order = femu_slice_cmp(uid, current);
+    if (order == 0) return true;
+    femu_slice_t other = order < 0 ? femu_svc_arena_dup(arena, current) : uid;
+    if (other.ptr == NULL) return false;
+    femu_slice_t extra = auth_phone_owner_key(arena, phone, 0U, other);
+    if (extra.ptr == NULL || femu_btree_upsert(tree, extra, other, NULL) != FEMU_STORE_OK) return false;
+    if (order > 0) return true;
+  }
+  return femu_btree_upsert(tree, key, uid, NULL) == FEMU_STORE_OK;
+}
+
+static bool auth_phone_first_owner(femu_slice_t key, femu_slice_t uid, void *context) {
+  (void)key;
+  *(femu_slice_t *)context = uid;
+  return false;
+}
+
+static bool auth_phone_remove_owner(femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t phone, femu_slice_t uid) {
+  femu_slice_t key = auth_phone_key(arena, phone), current;
+  if (key.ptr == NULL) return false;
+  if (!femu_btree_get(tree, key, &current)) return true;
+  if (!femu_slice_eq(current, uid)) {
+    femu_slice_t extra = auth_phone_owner_key(arena, phone, 0U, uid);
+    return extra.ptr != NULL && femu_btree_remove(tree, extra, NULL) == FEMU_STORE_OK;
+  }
+  femu_slice_t empty = {0}, next = {0};
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, auth_phone_owner_key(arena, phone, 0U, empty)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, auth_phone_owner_key(arena, phone, 1U, empty)};
+  if (lo.key.ptr == NULL || hi.key.ptr == NULL) return false;
+  (void)femu_btree_range_scan(tree, lo, hi, false, 0U, 1U, auth_phone_first_owner, &next);
+  if (next.ptr == NULL) return femu_btree_remove(tree, key, NULL) == FEMU_STORE_OK;
+  next = femu_svc_arena_dup(arena, next);
+  if (next.ptr == NULL) return false;
+  femu_slice_t extra = auth_phone_owner_key(arena, phone, 0U, next);
+  return extra.ptr != NULL && femu_btree_remove(tree, extra, NULL) == FEMU_STORE_OK &&
+         femu_btree_upsert(tree, key, next, NULL) == FEMU_STORE_OK;
+}
+
 /* Writes the account and every index that names it into a staged tree. */
 static bool auth_staged_put_user(femu_cow_btree_t *staged, const auth_user_rec_t *u, femu_arena_t *arena) {
   femu_slice_t record;
@@ -3792,8 +3844,7 @@ static bool auth_staged_put_user(femu_cow_btree_t *staged, const auth_user_rec_t
     if (key.ptr == NULL || femu_btree_upsert(staged, key, u->uid, NULL) != FEMU_STORE_OK) return false;
   }
   if (u->phone_number.len > 0U) {
-    key = auth_phone_key(arena, u->phone_number);
-    if (key.ptr == NULL || femu_btree_upsert(staged, key, u->uid, NULL) != FEMU_STORE_OK) return false;
+    if (!auth_phone_add_owner(staged, arena, u->phone_number, u->uid)) return false;
   }
   for (size_t i = 0U; i < u->provider_count; i++) {
     key = auth_idp_key(arena, u->providers[i].provider_id, u->providers[i].raw_id);
@@ -3810,8 +3861,7 @@ static bool auth_staged_remove_user(femu_cow_btree_t *staged, const auth_user_re
     if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
   }
   if (u->phone_number.len > 0U) {
-    key = auth_phone_key(arena, u->phone_number);
-    if (key.ptr == NULL || femu_btree_remove(staged, key, NULL) != FEMU_STORE_OK) return false;
+    if (!auth_phone_remove_owner(staged, arena, u->phone_number, u->uid)) return false;
   }
   for (size_t i = 0U; i < u->provider_count; i++) {
     key = auth_idp_key(arena, u->providers[i].provider_id, u->providers[i].raw_id);
@@ -5061,6 +5111,24 @@ static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_
   return NULL;
 }
 
+/* The file codec validates the phone provider metadata, then regenerates it from the top-level number. */
+static bool auth_artifact_phone_providers(const femu_json_val_t *row) {
+  const femu_json_val_t *providers = femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo"));
+  if (providers == NULL) return true;
+  if (providers->kind != FEMU_JSON_ARRAY) return false;
+  static const char *const fields[] = {"providerId", "rawId", "federatedId", "email", "displayName", "photoUrl", "phoneNumber", "screenName"};
+  for (size_t i = 0U; i < providers->u.array_val.count; i++) {
+    const femu_json_val_t *provider = &providers->u.array_val.items[i];
+    if (!auth_artifact_fields_known(provider, fields, sizeof(fields) / sizeof(fields[0])) ||
+        !femu_slice_eq(auth_json_str_member(provider, "providerId"), femu_slice_from_cstr("phone"))) return false;
+    for (size_t j = 0U; j < provider->u.object_val.count; j++) {
+      const femu_json_val_t *v = provider->u.object_val.members[j].value;
+      if (v->kind != FEMU_JSON_STRING || auth_has_control_character(v->u.str_val)) return false;
+    }
+  }
+  return true;
+}
+
 /* Decode each row before publishing any of an ordinary artifact's accounts. */
 static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena_t *arena, bool production,
                                           auth_user_rec_t *rec) {
@@ -5068,12 +5136,13 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
-      "lastLoginAt", "lastRefreshAt",
+      "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo",
   };
   if (!auth_artifact_fields_known(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   memset(rec, 0, sizeof(*rec));
-  femu_slice_t unused_claims;
-  if (auth_read_import_profile(row, rec, &unused_claims) != NULL ||
+  femu_slice_t unused_claims, phone;
+  if (!auth_artifact_optional_text(row, "phoneNumber", &phone) || !auth_artifact_phone_providers(row) ||
+      auth_read_import_profile(row, rec, &unused_claims) != NULL ||
       !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec->created_at_ms) ||
       !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
     return invalid;
@@ -5171,8 +5240,8 @@ static int auth_artifact_item_cmp(const void *a, const void *b) {
 
 static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void *opaque) {
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
-  if (auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) ||
-      auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
+  if (auth_batch_has_prefix(key, femu_slice_from_cstr("phone/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("phoneown/")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
       femu_slice_eq(key, femu_slice_from_cstr(kAuthEmailOwnerSeq)) || auth_artifact_is_project_config_key(key)) return true;
   if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
     export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))
@@ -5186,7 +5255,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   }
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
-  if (auth_has_password(&rec) || rec.phone_number.len != 0U || rec.provider_count != 0U ||
+  if (auth_has_password(&rec) || rec.provider_count != 0U ||
       rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
       !rec.has_created_at || !rec.has_valid_since) {
     export->error = "unsupported Auth account fields";
@@ -9704,7 +9773,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (written) em++;
       }
     }
-    if (strict_lookup && em == 0U) {
+    if (em == 0U) {
       /* No match is an absent `users`, not an empty list (`lookup`, 11148-11153). */
       femu_sbuf_free(&rb);
       femu_sbuf_init(&rb, arena, 64U);
@@ -10258,8 +10327,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       bool staged_ok = true;
       // tmt:ignore[comparison-boundary,integer-threshold] removing an absent key succeeds, and a stored phone number is at least eight bytes
       if (recycled_old_phone.len > 0U) {
-        femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
-        staged_ok = opk.ptr != NULL && femu_btree_remove(&gate_staged, opk, NULL) == FEMU_STORE_OK;
+        staged_ok = auth_phone_remove_owner(&gate_staged, arena, recycled_old_phone, target_u.uid);
       }
       for (size_t i = 0U; staged_ok && i < removed_prov_cnt; i++) {
         femu_slice_t oik = auth_idp_key(arena, removed_provs[i].provider_id, removed_provs[i].raw_id);
@@ -10477,8 +10545,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_btree_fork_view(&svc->auth_store, &staged);
     // tmt:ignore[comparison-boundary,integer-threshold] removing an absent key succeeds, and a stored phone number is at least eight bytes
     if (recycled_old_phone.len > 0U) {
-      femu_slice_t opk = auth_phone_key(arena, recycled_old_phone);
-      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+      if (!auth_phone_remove_owner(&staged, arena, recycled_old_phone, target_u.uid)) {
         femu_btree_destroy(&staged);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -11472,14 +11539,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_cow_btree_t staged;
     femu_btree_fork_view(&svc->auth_store, &staged);
     if (old_phone.len > 0U && !femu_slice_eq(old_phone, phone)) {
-      femu_slice_t opk = auth_phone_key(arena, old_phone);
-      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+      if (!auth_phone_remove_owner(&staged, arena, old_phone, urec.uid)) {
         femu_btree_destroy(&staged);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
     }
     if (femu_btree_upsert(&staged, uk, ujson, NULL) != FEMU_STORE_OK ||
-        femu_btree_upsert(&staged, pkey, urec.uid, NULL) != FEMU_STORE_OK ||
+        !auth_phone_add_owner(&staged, arena, phone, urec.uid) ||
         (!by_proof && femu_btree_remove(&staged, vkey, NULL) != FEMU_STORE_OK)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -12036,8 +12102,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
     if (old_phone.len > 0U && !femu_slice_eq(old_phone, urec.phone_number)) {
-      femu_slice_t opk = auth_phone_key(arena, old_phone);
-      if (opk.ptr == NULL || femu_btree_remove(&staged, opk, NULL) != FEMU_STORE_OK) {
+      if (!auth_phone_remove_owner(&staged, arena, old_phone, urec.uid)) {
         femu_btree_destroy(&staged);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -12069,9 +12134,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
     femu_slice_t uek = urec.email.len > 0U ? auth_email_key(arena, urec.email) : femu_slice_from_cstr("");
-    femu_slice_t upk = urec.phone_number.len > 0U ? auth_phone_key(arena, urec.phone_number) : femu_slice_from_cstr("");
     if ((urec.email.len > 0U && (uek.ptr == NULL || femu_btree_upsert(&staged, uek, uid, NULL) != FEMU_STORE_OK)) ||
-        (urec.phone_number.len > 0U && (upk.ptr == NULL || femu_btree_upsert(&staged, upk, uid, NULL) != FEMU_STORE_OK)) ||
+        (urec.phone_number.len > 0U && !auth_phone_add_owner(&staged, arena, urec.phone_number, uid)) ||
         femu_btree_upsert(&staged, uk, nujson, NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

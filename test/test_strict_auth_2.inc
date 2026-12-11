@@ -961,8 +961,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
       CHECK(strict ? (st == 400U && sac_has(&e, "\"MISSING_ID_TOKEN\"")) : st == 200U);
     }
     CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"nobody\"],\"email\":[\"none@example.com\"]}") == 200U);
-    CHECK(strict ? sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}")
-                 : sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[]}"));
+    CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}"));
     /* An identifier is enough even when it matches nothing. */
     CHECK(sac_owner_post(&e, kLookup, "{\"initialEmail\":[\"x@example.com\"]}") == 200U);
     /* Strict stores an address in its canonical lowercase form (`canonicalize_email`); the emulator profile keeps
