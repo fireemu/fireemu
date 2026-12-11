@@ -4675,6 +4675,10 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
                                        auth_user_rec_t *rec) {
   memset(rec, 0, sizeof(*rec));
   if (row->kind != FEMU_JSON_OBJECT) return "localId is missing";
+  const femu_json_val_t *mfa = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
+  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && mfa->kind != FEMU_JSON_ARRAY) {
+    return "INVALID_ARGUMENT : mfaInfo must be an array";
+  }
   femu_slice_t claims_text;
   if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
       !auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
