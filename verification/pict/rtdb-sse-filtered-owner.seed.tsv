@@ -1,0 +1,5 @@
+method	effect	keys
+PUT	stable	object
+DELETE	shift	array
+POST	shift	object
+PATCH	stable	object

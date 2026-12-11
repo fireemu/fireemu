@@ -11,7 +11,8 @@
   X(test_rtdb_7_stream_notify_fifo) \
   X(test_rtdb_7_stream_timer_resume) \
   X(test_rtdb_7_stream_post) \
-  X(test_rtdb_7_stream_patch)
+  X(test_rtdb_7_stream_patch) \
+  X(test_rtdb_7_stream_filtered_owner)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -620,11 +621,15 @@ static void rt7_notify_case(const char *listener, const char *location, const ch
                               : "{\"stream\":{\"next\":8}}";
   /* The listener's owner access is independent of the writer's permission from the loaded rules. */
   rt7_notify_write(&srv, remove ? "DELETE" : "PUT", write_target, "", remove ? NULL : value, 200U);
-  if (owner_listener && !equal && (child || same || ancestor)) {
+  if ((owner_listener || ranged) && !equal && (child || same || ancestor)) {
     const char *event_value = child ? (remove ? "null" : "2")
                             : remove ? "null"
                             : ancestor ? "{\"next\":8}" : "{\"next\":7}";
-    rt7_expect_update(&srv, fd, child ? "/kid" : "/", event_value);
+    if (ranged && child && remove) {
+      rt7_expect_update(&srv, fd, "/", "{\"other\":3}");
+    } else {
+      rt7_expect_update(&srv, fd, child ? "/kid" : "/", event_value);
+    }
   }
   bool closed = false;
   CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
@@ -1050,4 +1055,169 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_patch(void) {
   CHECK(fclose(rows) == 0 && count >= 24U);
   rt7_patch_edges();
   rt7_patch_response_limit();
+}
+
+
+static void rt7_filtered_rank(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char target[] = "/window.json?ns=demo-test";
+  static const char stream[] = "/window.json?ns=demo-test&orderBy=%22rank%22&limitToFirst=2";
+  const char *initial = "{\"a\":{\"rank\":1},\"b\":{\"rank\":2},\"c\":{\"rank\":3}}";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner,
+                   "{\"rules\":{\"window\":{\".indexOn\":\"rank\"}}}", 200U);
+  rt7_notify_write(&srv, "PUT", target, owner, initial, 200U);
+  int fd = rt7_open_listener(&srv, stream, owner, "{\"a\":{\"rank\":1},\"b\":{\"rank\":2}}");
+  rt7_notify_write(&srv, "PUT", "/window/a/label.json?ns=demo-test", owner, "\"visible\"", 200U);
+  rt7_expect_update(&srv, fd, "/a/label", "\"visible\"");
+  rt7_notify_write(&srv, "PUT", target, owner,
+                   "{\"a\":{\"label\":\"visible\",\"rank\":1.0},\"b\":{\"rank\":2},\"c\":{\"rank\":4}}", 200U);
+  rt7_expect_update(&srv, fd, "/", "{\"a\":{\"label\":\"visible\",\"rank\":1.0},\"b\":{\"rank\":2}}");
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_filtered_window_case(const char *method, const char *effect, bool array) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char initial[] = "{\"a\":{\"rank\":1,\"x\":1},\"b\":{\"rank\":2,\"x\":1},\"c\":{\"rank\":3,\"x\":1}}";
+  static const char numbers[] = "[{\"rank\":1,\"x\":1},{\"rank\":2,\"x\":1},{\"rank\":3,\"x\":1}]";
+  bool quiet = strcmp(effect, "hidden") == 0, shift = strcmp(effect, "shift") == 0;
+  bool patch = strcmp(method, "PATCH") == 0, post = strcmp(method, "POST") == 0;
+  bool remove = strcmp(method, "DELETE") == 0;
+  CHECK(quiet || shift || strcmp(effect, "stable") == 0);
+  CHECK(patch || post || remove || strcmp(method, "PUT") == 0);
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner,
+                   "{\"rules\":{\"window\":{\".indexOn\":\"rank\"}}}", 200U);
+  rt7_notify_write(&srv, "PUT", "/window.json?ns=demo-test", owner, array ? numbers : initial, 200U);
+  int fd = rt7_open_listener(&srv, "/window.json?ns=demo-test&orderBy=%22rank%22&limitToFirst=2", owner,
+                             array ? "[{\"rank\":1,\"x\":1},{\"rank\":2,\"x\":1}]"
+                                   : "{\"a\":{\"rank\":1,\"x\":1},\"b\":{\"rank\":2,\"x\":1}}");
+  char first = array ? '0' : 'a', outside = array ? '2' : 'c';
+  char key = quiet || (shift && !remove) ? outside : first;
+  char patch_body[48], target[96], expected[256], relative[40], id[FEMU_RTDB_PUSH_ID_LEN + 1U];
+  const char *child = shift ? (remove ? "" : "/rank") : "/x";
+  const char *event_path = "/";
+  const char *value = expected;
+  int n;
+  if (patch || (post && shift)) {
+    n = snprintf(target, sizeof(target), "/window.json?ns=demo-test");
+  } else {
+    n = snprintf(target, sizeof(target), "/window/%c%s.json?ns=demo-test", key, post ? "/children" : child);
+  }
+  CHECK(n > 0 && (size_t)n < sizeof(target));
+  if (patch) {
+    n = snprintf(patch_body, sizeof(patch_body), "{\"%c%s\":%d}", key, child, shift ? 0 : 9);
+    CHECK(n > 0 && (size_t)n < sizeof(patch_body));
+    rt7_notify_write(&srv, "PATCH", target, owner, patch_body, 200U);
+  } else if (post) {
+    rt7_post(&srv, target, owner, shift ? "{\"rank\":0}" : "9", 200U, id);
+  } else {
+    rt7_notify_write(&srv, method, target, owner, remove ? NULL : shift ? "0" : "9", 200U);
+  }
+  if (!quiet) {
+    if (shift && remove) {
+      value = array ? "[null,{\"rank\":2,\"x\":1},{\"rank\":3,\"x\":1}]"
+                    : "{\"b\":{\"rank\":2,\"x\":1},\"c\":{\"rank\":3,\"x\":1}}";
+    } else if (shift && post) {
+      CHECK(!array);
+      n = snprintf(expected, sizeof(expected), "{\"%s\":{\"rank\":0},\"a\":{\"rank\":1,\"x\":1}}", id);
+      CHECK(n > 0 && (size_t)n < sizeof(expected));
+    } else if (shift) {
+      value = array ? "[{\"rank\":1,\"x\":1},null,{\"rank\":0,\"x\":1}]"
+                    : "{\"a\":{\"rank\":1,\"x\":1},\"c\":{\"rank\":0,\"x\":1}}";
+    } else if (!array && !patch) {
+      n = post ? snprintf(relative, sizeof(relative), "/a/children/%s", id)
+               : snprintf(relative, sizeof(relative), "/a/x");
+      CHECK(n > 0 && (size_t)n < sizeof(relative));
+      event_path = relative;
+      value = remove ? "null" : "9";
+    } else if (post) {
+      n = snprintf(expected, sizeof(expected),
+                   "[{\"children\":{\"%s\":9},\"rank\":1,\"x\":1},{\"rank\":2,\"x\":1}]", id);
+      CHECK(n > 0 && (size_t)n < sizeof(expected));
+    } else if (array) {
+      value = remove ? "[{\"rank\":1},{\"rank\":2,\"x\":1}]"
+                     : "[{\"rank\":1,\"x\":9},{\"rank\":2,\"x\":1}]";
+    } else {
+      value = "{\"a\":{\"rank\":1,\"x\":9},\"b\":{\"rank\":2,\"x\":1}}";
+    }
+    rt7_expect_update(&srv, fd, event_path, value);
+  }
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static void rt7_filtered_lifetime(void) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char stream[] =
+      "/window.json?ns=demo-test&orderBy=%22%24key%22&startAt=%22b%22&endAt=%22d%22&format=export";
+  static const char target[] = "/window.json?ns=demo-test";
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+  rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner,
+                   "{\"rules\":{\".read\":true,\".write\":false}}", 200U);
+  rt7_notify_write(&srv, "PUT", target, owner, "{\"a\":1,\"c\":{\".priority\":1,\"v\":1}}", 200U);
+  int public_fd = rt7_open_listener(&srv, stream, "", "{\"c\":{\".priority\":1.0,\"v\":1}}");
+  int fd = rt7_open_listener(&srv, stream, owner, "{\"c\":{\".priority\":1.0,\"v\":1}}");
+  rt7_notify_write(&srv, "PUT", "/window/b.json?ns=demo-other", owner, "2", 200U);
+  rt7_notify_write(&srv, "PUT", "/window/e.json?ns=demo-test", owner, "2", 200U);
+  rt7_notify_write(&srv, "PUT", "/window/b.json?ns=demo-test", "", "2", 401U);
+  rt7_notify_write(&srv, "PATCH", "/.json?ns=demo-test", owner, "{\"elsewhere\":2}", 200U);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{}", 200U);
+  bool closed = false;
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_notify_write(&srv, "PUT", "/window/c/.priority.json?ns=demo-test", owner, "2", 200U);
+  rt7_expect_update(&srv, fd, "/c/.priority", "2");
+  rt7_notify_write(&srv, "PUT", "/window/c/v.json?ns=demo-test", owner, "1.0", 200U);
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+  rt7_notify_write(&srv, "PATCH", target, owner, "{\"c/v\":3}", 200U);
+  rt7_expect_update(&srv, fd, "/", "{\"c\":{\".priority\":2,\"v\":3}}");
+  rt7_notify_write(&srv, "PUT", "/.json?ns=demo-test", owner, "{\"window\":{\"a\":4,\"b\":2,\"d\":3,\"e\":5}}", 200U);
+  rt7_expect_update(&srv, fd, "/", "{\"b\":2,\"d\":3}");
+  CHECK(si_quiet(&srv, public_fd, 2, &closed) == 0U && !closed);
+  close(fd);
+  int plain = rt7_open_listener(&srv, target, owner, "{\"a\":4,\"b\":2,\"d\":3,\"e\":5}");
+  fd = rt7_open_listener(&srv, stream, owner, "{\"b\":2,\"d\":3}");
+  femu_rtdb_query_debug_fail_at(1U);
+  rt7_notify_write(&srv, "PUT", "/window/b.json?ns=demo-test", owner, "6", 200U);
+  femu_rtdb_query_debug_fail_at(0U);
+  rt7_expect_update(&srv, plain, "/b", "6");
+  uint8_t terminal[5];
+  rt7_drain_snapshot(&srv, fd, terminal, 0U, sizeof(terminal));
+  CHECK(memcmp(terminal, "0\r\n\r\n", sizeof(terminal)) == 0);
+  CHECK(si_quiet(&srv, fd, 20, &closed) == 0U && closed);
+  close(fd);
+  fd = rt7_open_listener(&srv, stream, owner, "{\"b\":6,\"d\":3}");
+  rt7_notify_write(&srv, "PUT", "/window/d.json?ns=demo-test", owner, "7", 200U);
+  rt7_expect_update(&srv, fd, "/d", "7");
+  close(public_fd);
+  close(plain);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_filtered_owner(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-filtered-owner.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char method[16], effect[16], keys[16];
+    CHECK(sscanf(line, "%15s %15s %15s", method, effect, keys) == 3);
+    CHECK(strcmp(keys, "array") == 0 || strcmp(keys, "object") == 0);
+    rt7_filtered_window_case(method, effect, strcmp(keys, "array") == 0);
+    count++;
+  }
+  CHECK(fclose(rows) == 0 && count == 12U);
+  rt7_filtered_rank();
+  rt7_filtered_lifetime();
 }
