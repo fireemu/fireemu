@@ -6,6 +6,7 @@
 #endif
 
 #include "femu_functions_runtime.h"
+#include "femu_functions_worker_logs.h"
 
 #ifndef C2PULSE
 
@@ -212,7 +213,9 @@ struct femu_fn_runtime {
   size_t frame_body_off;
   size_t frame_body_cap;
 
-  /* Worker `stderr_fd` line buffer */
+  femu_worker_logs_t worker_logs;
+
+  /* Worker `stderr_fd` diagnostic line buffer */
   char stderr_line[4096];
   size_t stderr_len;
 
@@ -967,6 +970,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
 
+  femu_worker_logs_start(&rt->worker_logs);
   rt->worker_pid = pid;
   rt->worker_pgid = pid;
   rt->stdin_fd = p_in[1];
@@ -1368,6 +1372,19 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const char *mptr = (jmsg && jmsg->kind == FEMU_JSON_STRING) ? (const char *)jmsg->u.str_val.ptr : "";
     size_t mlen = (jmsg && jmsg->kind == FEMU_JSON_STRING) ? jmsg->u.str_val.len : 0U;
     femu_fn_outbox_append_log(&rt->outbox, rt_now_virtual_ms(rt), sev, fn_name, inv_id, mptr, mlen);
+    const femu_json_val_t *level = femu_json_object_get(&root, femu_slice_from_cstr("displayLevel"));
+    const femu_json_val_t *fields = femu_json_object_get(&root, femu_slice_from_cstr("fields"));
+    femu_slice_t fields_json = femu_slice_from_cstr("{}");
+    if (fields != NULL && fields->kind == FEMU_JSON_OBJECT) {
+      (void)femu_json_write(fields, &arena, &fields_json);
+    }
+    femu_worker_logs_structured(&rt->worker_logs,
+        level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
+        jlev != NULL && jlev->kind == FEMU_JSON_STRING ? jlev->u.str_val : femu_slice_from_cstr("info"),
+        femu_slice_from_bytes((const uint8_t *)mptr, mlen),
+        jfn != NULL && jfn->kind == FEMU_JSON_STRING ? jfn->u.str_val : (femu_slice_t){0},
+        jinv != NULL && jinv->kind == FEMU_JSON_STRING ? jinv->u.str_val : (femu_slice_t){0},
+        fields_json.len);
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("result"))) {
     const femu_json_val_t *jinv = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
     const femu_json_val_t *jok = femu_json_object_get(&root, femu_slice_from_cstr("ok"));
@@ -1536,6 +1553,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       return;
     }
     if (r == 0) {
+      femu_worker_logs_stderr_eof(&rt->worker_logs);
       if (rt->stderr_len > 0U) {
         if (rt->startup_err[0] == '\0') {
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
@@ -1548,6 +1566,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
+    femu_worker_logs_stderr(&rt->worker_logs, buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];
       if (c == '\n') {
@@ -4676,6 +4695,46 @@ static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) 
   fn_db_puts(out, "}");
 }
 
+static void rt_worker_log_text(fn_dynbuf_t *out, femu_slice_t value) {
+  if (value.ptr == NULL) fn_db_puts(out, "null");
+  else fn_db_put_json_str(out, (const char *)value.ptr, value.len);
+}
+
+static void rt_ui_worker_logs(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+  const femu_worker_logs_t *logs = &rt->worker_logs;
+  uint64_t first_cursor = logs->next_cursor - logs->count;
+  fn_db_puts(out, ",\"logs\":[");
+  if (first_cursor != 0U) {
+    fn_db_puts(out, "\"[fireemu] earlier function logs were truncated\"");
+  }
+  for (size_t i = 0U; i < logs->count; i++) {
+    if (i != 0U || first_cursor != 0U) fn_db_puts(out, ",");
+    rt_worker_log_text(out, femu_worker_logs_at(logs, i)->display);
+  }
+  fn_db_puts(out, "],\"logRecords\":[");
+  for (size_t i = 0U; i < logs->count; i++) {
+    const femu_worker_log_record_t *record = femu_worker_logs_at(logs, i);
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_printf(out, "{\"codebase\":\"default\",\"runner\":\"%" PRIu64 "\",\"cursor\":\"%" PRIu64
+                      "\",\"truncated\":%s", logs->runner, first_cursor + i, record->truncated ? "true" : "false");
+    rt_ui_string(out, "project", rt->srv->project_id);
+    fn_db_puts(out, ",\"line\":");
+    rt_worker_log_text(out, record->display);
+    fn_db_puts(out, ",\"invocationId\":");
+    rt_worker_log_text(out, record->invocation);
+    fn_db_puts(out, ",\"function\":");
+    rt_worker_log_text(out, record->function);
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "],\"logScopes\":[");
+  if (logs->runner != 0U) {
+    fn_db_printf(out, "{\"codebase\":\"default\",\"runner\":\"%" PRIu64 "\",\"nextCursor\":\"%" PRIu64
+                      "\",\"truncated\":%s,\"replaced\":false}",
+                 logs->runner, logs->next_cursor, first_cursor != 0U ? "true" : "false");
+  }
+  fn_db_puts(out, "]");
+}
+
 char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 1024U);
@@ -4704,6 +4763,7 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   }
   fn_db_puts(&out, "],\"status\":");
   rt_ui_runtime_status(rt, &out);
+  rt_ui_worker_logs(rt, &out);
   fn_db_puts(&out, "}");
   if (out.oom) fn_db_free(&out);
   return out.buf;
@@ -6544,6 +6604,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   }
   free(rt->functions_source);
   fn_db_free(&rt->configured_manifest);
+  femu_worker_logs_destroy(&rt->worker_logs);
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);
   femu_fn_registry_destroy(&rt->registry);

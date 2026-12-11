@@ -172,6 +172,8 @@ done
 schedule_tlc_violation FunctionsDiscovery early SameGeneration
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsWorkerLogs stale CurrentScope
 schedule_tlc_violation FunctionsUiStatus count-task TaskIsNotPendingEvent
 schedule_tlc FunctionsUiCausality "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsUiCausality preserve-stale SameEpoch

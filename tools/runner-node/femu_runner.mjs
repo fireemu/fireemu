@@ -70,31 +70,34 @@ function boundUtf8(text, maxBytes) {
 
 const invocationAls = new AsyncLocalStorage();
 
-function emitLog(level, message, user = true, explicitFn = undefined, explicitInv = undefined) {
+function emitLog(level, message, user = true, explicitFn = undefined, explicitInv = undefined, displayLevel = undefined) {
   const ctx = invocationAls.getStore();
   sendFrame({
     type: "log",
     level,
     message: boundUtf8(message, MAX_LOG_MESSAGE_BYTES),
-    invocationId: explicitInv ?? ctx?.invocationId ?? "",
-    functionName: explicitFn ?? ctx?.functionName ?? "",
+    invocationId: explicitInv ?? (ctx?.invocationId || undefined),
+    functionName: explicitFn ?? ctx?.functionName,
+    displayLevel,
     user,
   });
 }
 
 // Intercept `console.*` so user logs travel as structured `log` IPC frames with invocation context.
-for (const [method, level] of [
-  ["log", "INFO"],
-  ["info", "INFO"],
-  ["debug", "DEBUG"],
-  ["warn", "WARNING"],
-  ["error", "ERROR"],
+for (const [method, level, displayLevel] of [
+  ["log", "INFO", "info"],
+  ["info", "INFO", "info"],
+  ["debug", "DEBUG", "debug"],
+  ["warn", "WARNING", "error"],
+  ["error", "ERROR", "error"],
 ]) {
   const orig = console[method].bind(console);
   console[method] = (...args) => {
-    const formatted = utilFormat(...args);
-    emitLog(level, formatted, true);
-    orig(...args);
+    if (!invocationAls.getStore()?.functionName) {
+      orig(...args);
+      return;
+    }
+    emitLog(level, utilFormat(...args), true, undefined, undefined, displayLevel);
   };
 }
 
