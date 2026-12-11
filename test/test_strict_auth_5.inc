@@ -597,6 +597,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get(void) {
     CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
     CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=2&nextPageToken=a")));
     CHECK(sac_has(&e, "\"localId\":\"g1\""));
+    CHECK(sa5_ok(&e, sa5_batch_get(&e, "nextPageToken=h")));
+    CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#DownloadAccountResponse\"}"));
     st = sa5_batch_get(&e, "maxResults=two");
     CHECK(sa2_refused_with(&e, st, "INVALID_ARGUMENT : maxResults must be a number"));
     CHECK(sa2_refused_with(&e, sa5_batch_get(&e, "maxResults=-1"), "INVALID_ARGUMENT : maxResults must be a number"));
