@@ -288,7 +288,7 @@ static femu_i128_t rt_mono_ns(void) {
 }
 
 static int64_t rt_i128_to_epoch_ms(femu_i128_t inst) {
-  __int128 v = ((__int128)inst.hi << 64) | (__uint128_t)inst.lo;
+  __int128 v = femu_i128_to_native(inst);
   __int128 q = v / 1000000;
   __int128 r = v % 1000000;
   if (r < 0) q -= 1;
@@ -302,7 +302,7 @@ static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
 }
 
 static void rt_format_i128_decimal(femu_i128_t v, char out[48]) {
-  __int128 x = ((__int128)v.hi << 64) | (__uint128_t)v.lo;
+  __int128 x = femu_i128_to_native(v);
   if (x == 0) {
     strcpy(out, "0");
     return;
