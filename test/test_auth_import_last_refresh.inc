@@ -124,9 +124,12 @@ static FEMU_TEST_NOINLINE void test_auth_last_refresh_display_precision(void) {
       bool found;
       femu_slice_t stored;
       CHECK(load_user_by_uid(&svc.auth_store, femu_slice_from_cstr(uid), &arena, &found, &account, &stored));
+      CHECK(found && account.has_last_refresh_at);
       char stored_refresh[48];
-      CHECK(found && fsc_json_str(stored, "lastRefreshAt", stored_refresh, sizeof(stored_refresh)));
-      CHECK(strcmp(stored_refresh, fraction ? "2025-03-04T05:06:07.125Z" : "2025-03-04T05:06:07.000Z") == 0);
+      CHECK(fsc_json_str(stored, "lastRefreshAt", stored_refresh, sizeof(stored_refresh)));
+      CHECK(strcmp(stored_refresh, fraction ? "2025-03-04T05:06:07.125678901Z" : "2025-03-04T05:06:07.000Z") == 0);
+      CHECK(account.last_refresh_at_ms == 1741064767000LL + (fraction ? 125LL : 0LL));
+      CHECK(account.last_refresh_sub_ms_ns == (fraction ? 678901U : 0U));
       (void)snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
       const char *expected = fraction ? "2025-03-04T05:06:07.125Z"
                                      : strict ? "2025-03-04T05:06:07Z" : "2025-03-04T05:06:07.000Z";
