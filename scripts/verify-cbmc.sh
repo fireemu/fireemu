@@ -241,6 +241,12 @@ harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomi
 harness verification/cbmc/verify_auth_oidc_attributes.c proof_auth_oidc_sign_in_attributes 0 "" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 6 --unwindset oidc_is_standard_claim.0:35,strlen.0:7"
 
+# Pending OIDC MFA serialization and per-key restoration with abstract codec and arena contracts.
+harness verification/cbmc/verify_oidc_mfa_pending.c proof_oidc_mfa_pending_encode 0 "-Inative/rtdb -Inative/pubsub" \
+  "--slice-formula --object-bits 12 --unwind 4 --unwindset strlen.0:30,memcmp.0:30,memcpy.0:96,__builtin___vsnprintf_chk.1:64"
+harness verification/cbmc/verify_oidc_mfa_pending.c proof_oidc_mfa_pending_restore 0 "-Inative/rtdb -Inative/pubsub" \
+  "--slice-formula --object-bits 12 --unwind 4 --unwindset strlen.0:20,memcmp.0:20"
+
 # A stale OIDC reservation ticket leaves a newer entry for the same credential intact.
 harness verification/cbmc/verify_auth_oidc_reservation.c proof_auth_oidc_release_exact_reservation 0 "" \
   "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset memcmp.0:33"
