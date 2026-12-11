@@ -12614,6 +12614,12 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "export async function concurrencyOrdinaryFast(){concurrentTasks.push('ordinary-fast')}\n"
       "concurrencyOrdinaryFast.__endpoint={platform:'gcfv2',eventTrigger:{"
       "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-concurrency-fast'}}};\n"
+      "export async function cpuResetOrdinary(event){"
+      "const tag=Buffer.from(event.data.message.data,'base64').toString();concurrentTasks.push('reset-'+tag);"
+      "if(tag==='a')while(!taskMarkerExists(concurrencyGate)) await Atomics.waitAsync(asyncGate,0,0,10).value;}\n"
+      "cpuResetOrdinary.__endpoint={platform:'gcfv2',timeoutSeconds:1,"
+      "cpu:{[Symbol.for('firebase-functions:ResetValue:Tag')]:true},eventTrigger:{"
+      "eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'task-cpu-reset'}}};\n"
       "export function taskConcurrencyReadback(_req,res){res.json(concurrentTasks)}\n"
       "taskConcurrencyReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n", source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
@@ -13744,6 +13750,38 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                               sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"other-1\",\"work-1\",\"other-2\",\"work-2\"") != NULL);
 
+
+
+  static const char *const reset_messages[] = {
+      "{\"messages\":[{\"data\":\"YQ==\"}]}",
+      "{\"messages\":[{\"data\":\"Yg==\"}]}",
+  };
+  for (unsigned i = 0U; i < 2U; i++) {
+    n = snprintf(req, sizeof(req),
+        "POST /v1/sessions/default/pubsub/topics/task-cpu-reset:publish HTTP/1.1\r\n"
+        "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        strlen(reset_messages[i]), reset_messages[i]);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  }
+  bool reset_overlap = false;
+  for (unsigned p = 0U; p < 300U; p++) {
+    rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)concurrent_readback,
+                                sizeof(concurrent_readback) - 1U, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (strstr((const char *)resp, "\"reset-a\"") && strstr((const char *)resp, "\"reset-b\"")) {
+      reset_overlap = true;
+      break;
+    }
+    (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
+  }
+  release = fopen(release_path, "w");
+  CHECK(release != NULL && fclose(release) == 0);
+  CHECK(reset_overlap);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(unlink(release_path) == 0);
 
 
   femu_server_destroy(&srv);

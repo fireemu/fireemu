@@ -795,13 +795,21 @@ function callableAppCheck(fn, ep) {
   };
 }
 
+function isEndpointResetValue(value) {
+  if (value == null || typeof value !== "object") return false;
+  if (value[Symbol.for("firebase-functions:ResetValue:Tag")] === true) return true;
+  return value.constructor?.name === "ResetValue" &&
+    typeof value.toJSON === "function" && value.toJSON() === null;
+}
+
 // Ordinary events use effective per-instance concurrency. The HTTP instance limit is a separate policy.
 function functionEventConcurrency(options, generation) {
   const concurrency = resolveVal(options.concurrency);
   if (!observeAsyncTaskOption(concurrency) &&
       Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 1000) return concurrency;
   if (generation === 1) return 1;
-  const cpu = resolveVal(options.cpu);
+  const rawCpu = options.cpu;
+  const cpu = isEndpointResetValue(rawCpu) ? undefined : resolveVal(rawCpu);
   const memory = resolveVal(options.availableMemoryMb) ?? 256;
   const asyncCpu = observeAsyncTaskOption(cpu);
   const asyncMemory = observeAsyncTaskOption(memory);
