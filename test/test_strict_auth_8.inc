@@ -1580,6 +1580,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_mfa_attributes(void) {
   CHECK(sa5_ok(&x.e, sa2_token(&x.e, sa2_refresh_body(&x.e, deep_rt))));
   deep_claims = sa2_jwt(&x.e.arena, sa2_member(&x.e, "id_token")).claims;
   CHECK(strstr(deep_claims, sa5_fmt(&x.e, "\"deep\":%s", nested)) != NULL);
+  /* Completing sequential sign-ins must not consume the pending-session quota. */
+  for (unsigned i = 0U; i < 33U; i++) {
+    const char *extra = sa5_fmt(&x.e, ",\"sequence\":%u", i);
+    CHECK(sac_client(&x.e, "signInWithIdp", a8_body(&x, A8_PROVIDER, a8_token(&x, a8_claims(&x, extra)), "", "")) == 200U);
+    const char *next = sa2_member(&x.e, "mfaPendingCredential");
+    CHECK(next[0] != '\0');
+    CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInStart, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneSignInInfo\":{}}", next, phone_factor))));
+    const char *next_session = sa5_field(&x.e, "sessionInfo");
+    CHECK(sa5_ok(&x.e, sa5_v2(&x.e, kSa5MfaSignInFinalize, sa5_fmt(&x.e, "{\"mfaPendingCredential\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\",\"code\":\"123456\"}}", next, next_session))));
+  }
   sac_close(&x.e);
 }
 
