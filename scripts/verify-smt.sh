@@ -10,12 +10,58 @@ if [ ! -x "$z3_bin" ]; then
 fi
 
 femu_verify_init smt build/smt-cache "$@"
-Z3_VER=$("$z3_bin" --version 2>/dev/null | head -n 1)
+# Identify the private executable that actually runs the proofs. Launchers may
+# depend on their original location or on other commands, so run them uncached.
+Z3_BINARY_SHA=""
+mkdir "$FEMU_SCRATCH/tool"
+z3_snapshot="$FEMU_SCRATCH/tool/${z3_bin##*/}"
+if cp "$z3_bin" "$z3_snapshot" && chmod 500 "$z3_snapshot"; then
+  case $(od -An -tx1 -N4 "$z3_snapshot" | tr -d '[:space:]') in
+    7f454c46|feedface|cefaedfe|feedfacf|cffaedfe|cafebabe|bebafeca|cafebabf|bfbafeca)
+      if Z3_VER=$("$z3_snapshot" --version); then
+        z3_bin=$z3_snapshot
+        Z3_BINARY_SHA=$(femu_sha256_stdin <"$z3_bin")
+        Z3_PLATFORM=$(uname -srm)
+      fi
+      ;;
+  esac
+fi
+if [ -z "$Z3_BINARY_SHA" ]; then
+  echo '[smt] Running Z3 without cache because its native executable could not be pinned' >&2
+fi
+
+SMT_SEED_DIR=""
+if [ "$FEMU_NO_CACHE" = "0" ] && [ -n "${FEMU_SMT_SEED_FROM:-}" ]; then
+  seed_build="${FEMU_SMT_SEED_FROM%/}/build"
+  if [ ! -L "$seed_build" ] && [ ! -L "$seed_build/smt-cache" ] && [ -d "$seed_build/smt-cache" ]; then
+    SMT_SEED_DIR="$seed_build/smt-cache"
+  fi
+fi
+
+# The seed directory is a trusted local input. A seed must match the receiving proof's
+# exact key and report. Materialize the checked report locally without replacing a marker.
+seed_smt() (
+  label=$1
+  proof_digest=$2
+  expected=$3
+  if [ -z "$SMT_SEED_DIR" ]; then return; fi
+  key=$(printf '%s\n%s\n' "$proof_digest" "$FEMU_SCRIPT_ID" | femu_sha256_stdin)
+  name="$label@$key.ok"
+  source="$SMT_SEED_DIR/$name"
+  target="$FEMU_CACHE_DIR/$name"
+  if [ ! -f "$source" ] || [ -L "$source" ] || [ -e "$target" ] || [ -L "$target" ]; then return; fi
+
+  report="$FEMU_SCRATCH/seed-$label"
+  printf 'smt-summary: %s/%s unsat\n' "$expected" "$expected" >"$report"
+  if cmp -s "$report" "$source"; then
+    ln "$report" "$target" 2>/dev/null || true
+  fi
+)
 
 check_smt() {
   file=$1
   expected=$2
-  out=$("$z3_bin" "$file")
+  out=$("$z3_bin" "$3")
   unsat_count=$(printf '%s\n' "$out" | grep -c '^unsat$' || true)
   other_count=$(printf '%s\n' "$out" | grep -v '^unsat$' | grep -c '.' || true)
   if [ "$unsat_count" -ne "$expected" ] || [ "$other_count" -ne 0 ]; then
@@ -29,8 +75,18 @@ check_smt() {
 schedule_smt() {
   file=$1
   expected=$2
-  digest=$({ printf 'z3=%s\nexpected=%s\n' "$Z3_VER" "$expected"; cat "$file"; } | femu_sha256_stdin)
-  femu_schedule "$(basename "$file" .smt2)" "$digest" check_smt "$file" "$expected"
+  label=$(basename "$file" .smt2)
+  snapshot="$FEMU_SCRATCH/$label.smt2"
+  cp "$file" "$snapshot"
+  digest=-
+  if [ -n "$Z3_BINARY_SHA" ]; then
+    digest=$({
+      printf 'z3=%s\nbinary=%s\nplatform=%s\nexpected=%s\n' "$Z3_VER" "$Z3_BINARY_SHA" "$Z3_PLATFORM" "$expected"
+      cat "$snapshot"
+    } | femu_sha256_stdin)
+    seed_smt "$label" "$digest" "$expected"
+  fi
+  femu_schedule "$label" "$digest" check_smt "$file" "$expected" "$snapshot"
 }
 
 FEMU_SUMMARY_RE='^smt-summary:'
