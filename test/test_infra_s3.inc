@@ -862,14 +862,19 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
   cfg.product_ports[FEMU_PRODUCT_DATABASE].ready_env = "bad name";
   CHECK(femu_server_init(&srv, &cfg));
   femu_server_destroy(&srv);
-  /* Four ports with the longest names that fit are written; one more byte does not fit and stops the start. */
+  /* Four ports can fill their formatting budget even when App Check publishes its discovery entries. */
+  static const struct {
+    bool appcheck;
+    size_t extra;
+  } cases[] = {{false, 0U}, {false, 1U}, {true, 0U}, {true, 1U}};
   char long_name[4][96];
-  for (int extra = 0; extra < 2; extra++) {
+  for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
     s3_config(&cfg, false, false);
     cfg.ready_file = path;
+    if (cases[c].appcheck) cfg.appcheck_config_json = "{\"appCheck\":{\"debugTokens\":\"any\"}}";
     for (size_t i = 0U; i < 4U; i++) {
       /* `,"NAME":"127.0.0.1:NNNNN"` is 21 bytes around the name; 4 * 96 bytes hold the text and its NUL. */
-      size_t len = 96U - 21U - (i == 3U ? 1U : 0U) + (i == 3U ? (size_t)extra : 0U);
+      size_t len = 96U - 21U - (i == 3U ? 1U - cases[c].extra : 0U);
       memset(long_name[i], 'A' + (int)i, len);
       long_name[i][len] = '\0';
       cfg.product_ports[i].enabled = true;
@@ -881,13 +886,25 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
       bool five = true;
       for (size_t i = 0U; i < 4U; i++) five = five && srv.bound_product_port[i] >= 10000U;
       /* The arithmetic above assumes 5-digit ports, which the OS gives in practice. */
-      if (five) CHECK(extra == 0);
+      if (five) CHECK(cases[c].extra == 0U);
       n = s3_read_file(path, text, sizeof(text));
-      CHECK(text[n - 1U] == '}' && strstr(text, long_name[3]) != NULL);
+      CHECK(n > 0U && text[n - 1U] == '}' && strstr(text, long_name[3]) != NULL);
+      if (cases[c].appcheck) {
+        char discovery[160];
+        unsigned port = (unsigned)srv.bound_http_port;
+        int dn = snprintf(discovery, sizeof(discovery),
+                          "\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"127.0.0.1:%u\","
+                          "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", port, port);
+        CHECK(dn > 0 && (size_t)dn < sizeof(discovery) && strstr(text, discovery) != NULL);
+      } else {
+        CHECK(strstr(text, "FIREEMU_APP_CHECK_EMULATOR_HOST") == NULL);
+        CHECK(strstr(text, "FIREEMU_APP_CHECK_JWKS_URL") == NULL);
+      }
       femu_server_destroy(&srv);
     } else {
-      CHECK(extra == 1);
+      CHECK(cases[c].extra == 1U);
     }
+    CHECK(access(path, F_OK) != 0);
   }
 }
 

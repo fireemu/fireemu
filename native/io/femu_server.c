@@ -3929,13 +3929,6 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
     if (n <= 0 || (size_t)n >= cap - len) return false;
     len += (size_t)n;
   }
-  if (femu_appcheck_is_served(srv->services.appcheck)) {
-    int n = snprintf(out + len, cap - len,
-                     ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"127.0.0.1:%u\","
-                     "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"",
-                     (unsigned)srv->bound_http_port, (unsigned)srv->bound_http_port);
-    if (n <= 0 || (size_t)n >= cap - len) return false;
-  }
   return true;
 }
 
@@ -4124,10 +4117,21 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
   }
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
     char desc[1536];
-    char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U + 160U];
+    char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
       femu_server_destroy(srv);
       return false;
+    }
+    char appcheck_env[160] = "";
+    if (femu_appcheck_is_served(srv->services.appcheck)) {
+      unsigned port = (unsigned)srv->bound_http_port;
+      int n = snprintf(appcheck_env, sizeof(appcheck_env),
+                       ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"127.0.0.1:%u\","
+                       "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", port, port);
+      if (n <= 0 || (size_t)n >= sizeof(appcheck_env)) {
+        femu_server_destroy(srv);
+        return false;
+      }
     }
     unsigned st_port =
         (unsigned)(srv->bound_storage_port != 0U ? srv->bound_storage_port : srv->bound_firestore_port);
@@ -4149,7 +4153,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\","
-          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s}}",
+          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_functions_port,
@@ -4161,7 +4165,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           st_userinfo,
           st_port,
           (unsigned)srv->bound_functions_port,
-          product_env);
+          product_env,
+          appcheck_env);
     } else {
       dn = snprintf(
           desc,
@@ -4171,7 +4176,7 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
           "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"%s}}",
+          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"%s%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_http_port,
@@ -4181,7 +4186,8 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
           st_port,
           st_userinfo,
           st_port,
-          product_env);
+          product_env,
+          appcheck_env);
     }
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
     bool published = dn > 0 && (size_t)dn < sizeof(desc) &&
