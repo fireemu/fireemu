@@ -319,6 +319,10 @@ harness verification/cbmc/verify_auth_batchget_empty.c proof_auth_batchget_empty
 harness verification/cbmc/verify_auth_import_factor_ids.c proof_auth_import_factor_ids 0 "-Inative/rtdb -Inative/pubsub" \
   "--drop-unused-functions --slice-formula --object-bits 12 --unwind 7"
 
+# The imported TOTP Base32 profile accepts either ASCII case up to the first padding byte.
+harness verification/cbmc/verify_auth_import_totp.c proof_auth_import_totp_secret 0 "-Inative/rtdb -Inative/pubsub" \
+  "--drop-unused-functions --slice-formula --object-bits 12 --unwind 8"
+
 # MFA display ordering over five factors with bounded symbolic timestamps and kinds.
 harness verification/cbmc/verify_auth_mfa_display.c proof_auth_mfa_display_order 0 "-Inative/rtdb -Inative/pubsub" \
   "--slice-formula --object-bits 12 --unwind 7"

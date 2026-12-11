@@ -332,6 +332,8 @@ The `proof_auth_batchget_empty_number` CBMC harness calls the production page-si
 
 The `proof_auth_import_factor_ids` CBMC harness calls the production duplicate-ID comparison with zero through five one-byte symbolic IDs, covering every equality pattern. JSON parsing, ID generation, row validation and allocation are outside this bounded harness.
 
+Emulator-profile Auth batch import accepts the Rust artifact representation for TOTP factors on verified accounts. CBMC checks the production Base32 adapter for every input up to five bytes, including ASCII case and the first padding byte, with allocation-failure checking enabled. The existing MfaImportLimit model covers staged batch publication and preserves rejected replacements. The public Rust comparison checks profile-specific admission, enrollment metadata and ordering, and the lookup and download projection. Public downloads redact TOTP material, so reimporting those entries yields a row error. JSON parsing, credential use and the complete HTTP handlers are outside the bounded Base32 harness.
+
 
 The control API seeds a named session's Auth sign-in configuration before publishing its registry row. Later configuration GET and PATCH requests use the selected registry row's store. The AuthSessionConfig model checks that updates to the default project cannot alter the named project's copied flags. The negative control subscribes the named configuration to later default changes. The public Auth project configuration comparison exercises creation, both settings switches, and independent readback in each profile. Registry staging and JSON parsing remain trusted C code.
 
