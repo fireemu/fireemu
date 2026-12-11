@@ -849,10 +849,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_edges(void) {
                 {"pageSize=0", 20},
                 {"pageSize=-1", 20},
                 {"pageSize=5x", 20},
-                {"pageSize=18446744073709551615", 1000},
+                {"pageSize=%2B5", 5},
+                {"pageSize=+5", 20},
+                {"pageSize=5%20", 20},
+                {"pageSize=9223372036854775807", 1000},
+                {"pageSize=9223372036854775808", 20},
+                {"pageSize=18446744073709551615", 20},
                 {"pageSize=18446744073709551616", 20},
                 {"pageSize=00000000000000000005", 5},
-                {"pageSize=000000000000000000005", 20},
+                {"pageSize=000000000000000000005", 5},
                 {"", 20}};
   for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
     int n = sat_list(&e, kSizes[i].query, NULL);
@@ -890,9 +895,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_edges(void) {
     CHECK(n == kTokens[i].count);
   }
   /* Two pages of one: the second starts after the first's last ID exactly. */
-  CHECK(sat_list(&e, "pageSize=1", &token) == 1 && token != NULL && sac_has(&e, "tenants/Atb-Tok-"));
+  CHECK(sat_list(&e, "pageSize=%2B1", &token) == 1 && token != NULL && sac_has(&e, "tenants/Atb-Tok-"));
   char query[160];
-  snprintf(query, sizeof(query), "pageSize=1&pageToken=%s", token);
+  snprintf(query, sizeof(query), "pageSize=000000000000000000001&pageToken=%s", token);
   CHECK(sat_list(&e, query, &token) == 1 && sac_has(&e, "tenants/atb-tok-") && token == NULL);
   sac_close(&e);
 }
