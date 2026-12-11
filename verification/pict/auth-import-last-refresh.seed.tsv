@@ -17,3 +17,15 @@ Strict	Utc	Duplicate
 Emulator	Utc	Duplicate
 Strict	Precise	Overwrite
 Emulator	Precise	Overwrite
+Strict	BelowDisplay	New
+Strict	BelowDisplay	Overwrite
+Strict	AboveDisplay	New
+Strict	AboveDisplay	Overwrite
+Strict	LowestDisplay	New
+Strict	HighestDisplay	New
+Emulator	BelowDisplay	New
+Emulator	BelowDisplay	Overwrite
+Emulator	AboveDisplay	New
+Emulator	AboveDisplay	Overwrite
+Emulator	LowestDisplay	New
+Emulator	HighestDisplay	New

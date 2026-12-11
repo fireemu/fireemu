@@ -22,6 +22,10 @@ TIMESTAMPS = {
     "Whole": "2025-03-04T05:06:07Z",
     "Precise": "2025-03-04T05:06:07.890123Z",
     "PreEpoch": "1969-12-31T23:59:59.999999999Z",
+    "BelowDisplay": "0000-01-01T00:00:00+00:01",
+    "AboveDisplay": "9999-12-31T23:59:00-00:01",
+    "LowestDisplay": "0000-01-01T00:01:00+00:01",
+    "HighestDisplay": "9999-12-31T23:58:59.999-00:01",
 }
 
 
@@ -61,11 +65,34 @@ def regular_display(address):
                                 base="/identitytoolkit.googleapis.com/v1/accounts", owner=False)
     assert status == 200, status
     uid = signed_up["localId"]
+    return refresh_views(address, uid)
+
+
+def refresh_views(address, uid):
     lookup_status, lookup = request(address, "POST", ":lookup", {"localId": [uid]})
     list_status, listed = request(address, "GET", ":batchGet")
     assert lookup_status == list_status == 200, (lookup_status, list_status)
     return {"lookup": lookup["users"][0].get("lastRefreshAt"),
             "batchGet": next(u.get("lastRefreshAt") for u in listed["users"] if u["localId"] == uid)}
+
+
+def boundary_issuance(address, label):
+    uid = f"refresh-{label}"
+    email = f"{uid.lower()}@example.com"
+    password = "local-import-fixture"
+    status, batch = request(address, "POST", ":batchCreate", {
+        "users": [{"localId": uid, "email": email, "lastRefreshAt": TIMESTAMPS[label]}],
+    })
+    assert status == 200 and not batch.get("error"), status
+    before = refresh_views(address, uid)
+    update_status, _ = request(address, "POST", ":update", {"localId": uid, "displayName": "Reserialized", "password": password})
+    assert update_status == 200, update_status
+    after_update = refresh_views(address, uid)
+    signin_status, _ = request(address, "POST", ":signInWithPassword?key=k",
+                               {"email": email, "password": password, "returnSecureToken": True},
+                               base="/identitytoolkit.googleapis.com/v1/accounts", owner=False)
+    assert signin_status == 200, signin_status
+    return {"imported": before, "updated": after_update, "issued": refresh_views(address, uid)}
 
 
 def run(binary, profile, cases, rust, portctl, regular_clock=None):
@@ -121,6 +148,8 @@ def run(binary, profile, cases, rust, portctl, regular_clock=None):
                 for number, outcome in outcomes.items():
                     user = by_id.get(f"row-{number}")
                     outcome["batchGet"] = [] if user is None else [user]
+                for label in ("BelowDisplay", "AboveDisplay"):
+                    outcomes[f"issued-{profile}-{label}"] = boundary_issuance(address, label)
                 return outcomes
             finally:
                 proc.stdin.close()
@@ -163,11 +192,15 @@ def main():
             actual = run(args.native.resolve(), profile, [], False, portctl, regular_clock=instant)
             results.append({"row": f"ordinary-{profile}-{label}", "rust": expected, "native": actual,
                             "matches": expected == actual})
+    for profile in ("Strict", "Emulator"):
+        for label in ("BelowDisplay", "AboveDisplay"):
+            key = f"issued-{profile}-{label}"
+            results.append({"row": key, "rust": rust[key], "native": native[key], "matches": rust[key] == native[key]})
     for result in results:
         if not result["matches"]:
             print(json.dumps(result))
     mismatches = sum(not row["matches"] for row in results)
-    print(f"{mismatches} mismatches across {len(cases)} PICT rows and four ordinary account cases.")
+    print(f"{mismatches} mismatches across {len(cases)} PICT rows and eight account lifecycle cases.")
     if args.output:
         args.output.write_text(json.dumps(results, indent=2) + "\n")
     return int(mismatches > 0)

@@ -1,3 +1,5 @@
+#include "femu_auth_internal.h"
+
 static void auth_last_refresh_pict_values(const char *kind, bool strict, const char **input, const char **expected) {
   static const struct {
     const char *kind;
@@ -13,12 +15,18 @@ static void auth_last_refresh_pict_values(const char *kind, bool strict, const c
       {"Whole", ",\"lastRefreshAt\":\"2025-03-04T05:06:07Z\"", "2025-03-04T05:06:07.000Z"},
       {"Precise", ",\"lastRefreshAt\":\"2025-03-04T05:06:07.890123Z\"", "2025-03-04T05:06:07.890Z"},
       {"PreEpoch", ",\"lastRefreshAt\":\"1969-12-31T23:59:59.999999999Z\"", "1969-12-31T23:59:59.999Z"},
+      {"BelowDisplay", ",\"lastRefreshAt\":\"0000-01-01T00:00:00+00:01\"", ""},
+      {"AboveDisplay", ",\"lastRefreshAt\":\"9999-12-31T23:59:00-00:01\"", ""},
+      {"LowestDisplay", ",\"lastRefreshAt\":\"0000-01-01T00:01:00+00:01\"", "0000-01-01T00:00:00.000Z"},
+      {"HighestDisplay", ",\"lastRefreshAt\":\"9999-12-31T23:58:59.999-00:01\"", "9999-12-31T23:59:59.999Z"},
   };
   size_t i = 0U;
   while (i < sizeof(values) / sizeof(values[0]) && strcmp(kind, values[i].kind) != 0) i++;
   CHECK(i < sizeof(values) / sizeof(values[0]));
   *input = values[i].input;
-  *expected = strict && strcmp(kind, "Whole") == 0 ? "2025-03-04T05:06:07Z" : values[i].expected;
+  *expected = values[i].expected;
+  if (strict && strcmp(kind, "Whole") == 0) *expected = "2025-03-04T05:06:07Z";
+  if (strict && strcmp(kind, "LowestDisplay") == 0) *expected = "0000-01-01T00:00:00Z";
 }
 
 static void auth_last_refresh_pict_row(const char *profile, const char *kind, const char *operation) {
@@ -90,7 +98,7 @@ static FEMU_TEST_NOINLINE void test_auth_import_last_refresh_pict(void) {
     auth_last_refresh_pict_row(profile, kind, operation);
     rows++;
   }
-  CHECK(feof(table) && rows >= 36U && fclose(table) == 0);
+  CHECK(feof(table) && rows >= 54U && fclose(table) == 0);
 }
 
 static FEMU_TEST_NOINLINE void test_auth_last_refresh_display_precision(void) {
@@ -112,6 +120,13 @@ static FEMU_TEST_NOINLINE void test_auth_last_refresh_display_precision(void) {
                             femu_slice_from_cstr("{\"returnSecureToken\":true}"), headers, &count, &response) == 200U);
       char uid[128], body[160];
       CHECK(fsc_json_str(response, "localId", uid, sizeof(uid)));
+      auth_user_rec_t account;
+      bool found;
+      femu_slice_t stored;
+      CHECK(load_user_by_uid(&svc.auth_store, femu_slice_from_cstr(uid), &arena, &found, &account, &stored));
+      char stored_refresh[48];
+      CHECK(found && fsc_json_str(stored, "lastRefreshAt", stored_refresh, sizeof(stored_refresh)));
+      CHECK(strcmp(stored_refresh, fraction ? "2025-03-04T05:06:07.125Z" : "2025-03-04T05:06:07.000Z") == 0);
       (void)snprintf(body, sizeof(body), "{\"localId\":[\"%s\"]}", uid);
       const char *expected = fraction ? "2025-03-04T05:06:07.125Z"
                                      : strict ? "2025-03-04T05:06:07Z" : "2025-03-04T05:06:07.000Z";
@@ -123,6 +138,53 @@ static FEMU_TEST_NOINLINE void test_auth_last_refresh_display_precision(void) {
         char refresh[48];
         CHECK(fsc_json_str(response, "lastRefreshAt", refresh, sizeof(refresh)));
         CHECK(strcmp(expected, refresh) == 0);
+      }
+      femu_services_destroy(&svc);
+      femu_btree_destroy(&store);
+      femu_arena_destroy(&arena);
+    }
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_auth_import_last_refresh_utc_roundtrip(void) {
+  static const struct {
+    const char *text;
+    int64_t millis;
+  } boundaries[] = {
+      {"0000-01-01T00:00:00+00:01", -INT64_C(62167219260000)},
+      {"9999-12-31T23:59:00-00:01", INT64_C(253402300800000)},
+  };
+  static const char upload[] = "/v1/projects/p1/accounts:batchCreate";
+  static const char update[] = "/v1/projects/p1/accounts:update";
+  femu_i128_t now = femu_i128_from_sec_nanos(1770000000LL, 0U);
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    for (size_t i = 0U; i < sizeof(boundaries) / sizeof(boundaries[0]); i++) {
+      femu_arena_t arena;
+      femu_cow_btree_t store;
+      femu_services_t svc;
+      CHECK(femu_arena_init(&arena, 32768U));
+      femu_btree_init(&store);
+      CHECK(femu_services_init(&svc, &store));
+      femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      femu_http_header_t owner = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+      femu_http_header_t headers[12];
+      size_t count;
+      femu_slice_t response;
+      char body[192];
+      (void)snprintf(body, sizeof(body), "{\"users\":[{\"localId\":\"boundary\",\"lastRefreshAt\":\"%s\"}]}", boundaries[i].text);
+      CHECK(m6_dispatch_req(&svc, &arena, now, "POST", upload, "", &owner, 1U, femu_slice_from_cstr(body),
+                            headers, &count, &response) == 200U);
+      CHECK(!fsc_has(response, "\"error\""));
+      for (unsigned updated = 0U; updated < 2U; updated++) {
+        if (updated != 0U) {
+          CHECK(m6_dispatch_req(&svc, &arena, now, "POST", update, "", &owner, 1U,
+                                femu_slice_from_cstr("{\"localId\":\"boundary\",\"displayName\":\"Saved again\"}"),
+                                headers, &count, &response) == 200U);
+        }
+        auth_user_rec_t account;
+        bool found;
+        CHECK(load_user_by_uid(&svc.auth_store, femu_slice_from_cstr("boundary"), &arena, &found, &account, NULL));
+        CHECK(found && account.has_last_refresh_at && account.last_refresh_at_ms == boundaries[i].millis);
       }
       femu_services_destroy(&svc);
       femu_btree_destroy(&store);

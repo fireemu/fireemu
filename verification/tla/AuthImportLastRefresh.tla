@@ -1,16 +1,24 @@
 --------------------------- MODULE AuthImportLastRefresh ---------------------------
 EXTENDS TLC
 
-CONSTANT KeepRejected, ReplaceMetadata, ShareView
+CONSTANT KeepRejected, ReplaceMetadata, ShareView, KeepOutsideDisplay
 
 VARIABLES account, prior, candidate, phase, refused, lookup, listed
 vars == <<account, prior, candidate, phase, refused, lookup, listed>>
 
-Times == {"unset", "one", "two"}
-Inputs == {"omitted", "null", "invalid", "one", "two"}
+OutsideDisplay == {"below", "above"}
+Times == {"unset", "one", "two"} \cup OutsideDisplay
+Inputs == {"omitted", "null", "invalid", "one", "two"} \cup OutsideDisplay
 Accounts == [exists : BOOLEAN, refresh : Times]
+PublicAccounts == [exists : BOOLEAN, refresh : Times \cup {"empty"}]
 Absent == [exists |-> FALSE, refresh |-> "unset"]
 Decode(input) == IF input \in Times THEN input ELSE "unset"
+Display(record) ==
+  IF record.refresh \in OutsideDisplay THEN [record EXCEPT !.refresh = "empty"] ELSE record
+Render(record) ==
+  IF ~KeepOutsideDisplay /\ record.refresh \in OutsideDisplay
+  THEN [record EXCEPT !.refresh = "unset"]
+  ELSE Display(record)
 
 Init ==
   /\ account = Absent
@@ -39,8 +47,8 @@ Publish ==
 
 Read ==
   /\ phase = "published"
-  /\ lookup' = account
-  /\ listed' = IF ShareView THEN account ELSE [account EXCEPT !.refresh = "unset"]
+  /\ lookup' = Render(account)
+  /\ listed' = IF ShareView THEN Render(account) ELSE [account EXCEPT !.refresh = "unset"]
   /\ phase' = "checked"
   /\ UNCHANGED <<account, prior, candidate, refused>>
 
@@ -56,8 +64,8 @@ Types ==
   /\ account \in Accounts
   /\ prior \in Accounts
   /\ candidate \in Accounts
-  /\ lookup \in Accounts
-  /\ listed \in Accounts
+  /\ lookup \in PublicAccounts
+  /\ listed \in PublicAccounts
 
 RejectedRowKept ==
   (phase \in {"published", "checked"} /\ refused) => account = prior
@@ -66,6 +74,10 @@ AcceptedMetadata ==
   (phase \in {"published", "checked"} /\ ~refused) => account = candidate
 
 ViewsAgree ==
-  phase = "checked" => lookup = listed /\ lookup = account
+  phase = "checked" => lookup = listed /\ lookup = Display(account)
+
+OutsideValuePresent ==
+  (phase = "checked" /\ account.refresh \in OutsideDisplay) =>
+    lookup.refresh = "empty" /\ listed.refresh = "empty"
 
 =============================================================================

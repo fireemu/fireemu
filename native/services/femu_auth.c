@@ -193,8 +193,7 @@ static int64_t auth_instant_millis(femu_i128_t at) {
   return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000);
 }
 
-static void auth_decode_last_refresh_at(const femu_json_val_t *row, auth_user_rec_t *u) {
-  femu_slice_t text = auth_json_str_member(row, "lastRefreshAt");
+static void auth_decode_last_refresh_at(femu_slice_t text, auth_user_rec_t *u) {
   femu_i128_t at;
   if (femu_parse_rfc3339(text, &at, NULL) == FEMU_CLOCK_OK) {
     u->has_last_refresh_at = true;
@@ -335,7 +334,16 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
     out->has_last_login_at = auth_parse_millis(v->u.str_val, &out->last_login_at_ms);
   }
-  auth_decode_last_refresh_at(ju, out);
+  v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
+  if (v != NULL) {
+    if (v->kind == FEMU_JSON_INT64) {
+      /* An offset can place the instant outside the UTC formatting range. Preserve its milliseconds. */
+      out->has_last_refresh_at = true;
+      out->last_refresh_at_ms = v->u.int64_val;
+    } else if (v->kind == FEMU_JSON_STRING) {
+      auth_decode_last_refresh_at(v->u.str_val, out);
+    }
+  }
   v = femu_json_object_get(ju, femu_slice_from_cstr("passwordUpdatedAt"));
   if (v != NULL && v->kind == FEMU_JSON_INT64) {
     out->has_password_updated_at = true;
@@ -439,6 +447,10 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
       (void)femu_sbuf_puts(&b, ",\"lastRefreshAt\":\"");
       (void)femu_sbuf_put(&b, rfc, rl);
       (void)femu_sbuf_put_byte(&b, '"');
+    } else {
+      char millis[48];
+      int n = snprintf(millis, sizeof(millis), ",\"lastRefreshAt\":%" PRId64, u->last_refresh_at_ms);
+      (void)femu_sbuf_put(&b, millis, (size_t)n);
     }
   }
   if (u->has_password_updated_at) {
@@ -682,11 +694,9 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, fem
   if (u->has_last_refresh_at) {
     char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
     size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, profile == FEMU_PROFILE_STRICT, rfc);
-    if (rl > 0U) {
-      (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
-      (void)femu_sbuf_put(b, rfc, rl);
-      (void)femu_sbuf_put_byte(b, '"');
-    }
+    (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
+    (void)femu_sbuf_put(b, rfc, rl);
+    (void)femu_sbuf_put_byte(b, '"');
   }
   /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
    * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`). */
@@ -4745,7 +4755,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
-  auth_decode_last_refresh_at(row, rec);
+  auth_decode_last_refresh_at(auth_json_str_member(row, "lastRefreshAt"), rec);
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
   refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
   if (refusal != NULL) return refusal;
