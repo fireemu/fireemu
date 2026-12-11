@@ -20,6 +20,22 @@ static inline uint64_t femu_storage_replay_prefix(uint64_t received, uint64_t of
   return overlap < length ? overlap : length;
 }
 
+/* Storage's file offsets are signed, including the logical end after an append. */
+static inline bool femu_storage_spill_range_ok(uint64_t held, uint64_t extra)
+  _ensures(return == (held <= 9223372036854775807ULL && extra <= 9223372036854775807ULL - held))
+  _ensures(return ==> held + extra <= 9223372036854775807ULL)
+{
+  return held <= 9223372036854775807ULL && extra <= 9223372036854775807ULL - held;
+}
+
+/* Spilled active sessions share a single retained-file byte budget. */
+static inline bool femu_storage_spill_budget_admits(uint64_t held, uint64_t extra)
+  _ensures(return == (held <= 1073741824ULL && extra <= 1073741824ULL - held))
+  _ensures(return ==> held + extra <= 1073741824ULL)
+{
+  return held <= 1073741824ULL && extra <= 1073741824ULL - held;
+}
+
 /* RFC 2046 §5.1.1 MIME multipart boundary length check (`1..=70`, `storage.rs:60`) */
 static inline bool femu_storage_boundary_len_valid(uint64_t blen)
   _ensures(return == (blen >= 1ULL && blen <= 70ULL))

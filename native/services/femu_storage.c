@@ -19,9 +19,14 @@
 #include <unistd.h>
 #include <stdarg.h>
 
+typedef femu_storage_blob_t se_blob_t;
+
+static void se_session_release_spill(femu_services_t *svc, femu_storage_upload_t *u);
+
 /* --- Storage Session Cleanup --- */
 
 static void storage_release_upload_buf(femu_services_t *svc, femu_storage_upload_t *u) {
+  se_session_release_spill(svc, u);
   size_t rel = u->cap + u->meta_json_len;
   if (rel > 0U) {
     if (svc->retained_upload_bytes >= rel) {
@@ -51,6 +56,7 @@ void femu_storage_clear_uploads(femu_services_t *svc) {
     storage_free_upload_slot(svc, &svc->uploads[i]);
   }
   svc->retained_upload_bytes = 0U;
+  svc->retained_upload_spill_bytes = 0U;
 }
 
 /* --- Error Envelope Helpers (Firebase `/v0` vs GCS JSON API) --- */
@@ -1721,26 +1727,29 @@ static femu_storage_upload_t *find_upload_slot(femu_services_t *svc, bool is_gcs
   return NULL;
 }
 
-typedef enum { UPLOAD_APPENDED, UPLOAD_TOO_LARGE, UPLOAD_BUDGET_EXHAUSTED, UPLOAD_ALLOCATION_FAILED } upload_append_result_t;
+typedef enum { UPLOAD_APPENDED, UPLOAD_TOO_LARGE, UPLOAD_BUDGET_EXHAUSTED,
+               UPLOAD_ALLOCATION_FAILED, UPLOAD_SPILL_FAILED } upload_append_result_t;
 
-static upload_append_result_t upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, femu_slice_t chunk) {
+static upload_append_result_t upload_append_bytes(femu_services_t *svc, femu_storage_upload_t *u, femu_slice_t chunk,
+                                                   uint64_t object_limit) {
   if (chunk.len == 0U) return UPLOAD_APPENDED;
   uint64_t next_received = 0U;
   if (FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)u->received, (uint64_t)u->received, (uint64_t)chunk.len,
-                                                 storage_upload_object_limit(svc), &next_received) != 0U) {
+                                                 object_limit, &next_received) != 0U) {
     return UPLOAD_TOO_LARGE;
   }
+  const size_t max_capacity = (size_t)FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES;
+  if (next_received > max_capacity) return UPLOAD_BUDGET_EXHAUSTED;
   size_t need = (size_t)next_received;
   if (need > u->cap) {
     size_t ncap = u->cap == 0U ? 4096U : u->cap;
     while (ncap < need) {
-      if (ncap > (size_t)FEMU_MAX_STORAGE_OBJ_BYTES / 2U) {
-        ncap = (size_t)FEMU_MAX_STORAGE_OBJ_BYTES;
+      if (ncap > max_capacity / 2U) {
+        ncap = max_capacity;
         break;
       }
       ncap *= 2U;
     }
-    if (ncap < need) return UPLOAD_TOO_LARGE;
     size_t delta = ncap - u->cap;
     if (delta > (size_t)FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - svc->retained_upload_bytes) {
       return UPLOAD_BUDGET_EXHAUSTED;
@@ -2139,7 +2148,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
 
     femu_storage_upload_t *u = find_upload_slot(svc, false, upload_id, bucket);
-    if (u == NULL) {
+    /* The compatibility dispatcher holds in-memory sessions. File sessions use the Storage listener. */
+    if (u == NULL || u->spill != NULL) {
       return reply_storage_err(false, arena, 404U, "Not Found", "notFound",
                                "Upload session not found",
                                out_status, out_reason, out_content_type, out_body);
@@ -2242,7 +2252,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!c_final) {
-        upload_append_result_t appended = upload_append_bytes(svc, u, req->body);
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, storage_upload_object_limit(svc));
         if (appended != UPLOAD_APPENDED) {
           return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(false, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)
@@ -2472,7 +2482,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
 
     femu_storage_upload_t *u = find_upload_slot(svc, true, upload_id, bucket);
-    if (u == NULL) {
+    /* The compatibility dispatcher holds in-memory sessions. File sessions use the Storage listener. */
+    if (u == NULL || u->spill != NULL) {
       return reply_storage_err(true, arena, 404U, "Not Found", "notFound",
                                "Upload session not found",
                                out_status, out_reason, out_content_type, out_body);
@@ -2612,7 +2623,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       if (!is_fin) {
-        upload_append_result_t appended = upload_append_bytes(svc, u, req->body);
+        upload_append_result_t appended = upload_append_bytes(svc, u, req->body, storage_upload_object_limit(svc));
         if (appended != UPLOAD_APPENDED) {
           return appended != UPLOAD_ALLOCATION_FAILED ? reply_storage_err(true, arena, 413U, "Payload Too Large", "uploadTooLarge",
                                             "Upload capacity exceeded", out_status, out_reason, out_content_type, out_body)
@@ -3549,13 +3560,13 @@ static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t nam
   return false;
 }
 
-typedef struct {
+struct femu_storage_blob {
   femu_btree_attachment_t attachment;
   size_t references;
   int fd;
   size_t len;
   char path[];
-} se_blob_t;
+};
 
 static void se_blob_retain(femu_btree_attachment_t *a) {
   ((se_blob_t *)a)->references++;
@@ -3569,7 +3580,14 @@ static void se_blob_release(femu_btree_attachment_t *a) {
   free(blob);
 }
 
-static se_blob_t *se_blob_write(femu_slice_t bytes) {
+static void se_session_release_spill(femu_services_t *svc, femu_storage_upload_t *u) {
+  if (u->spill == NULL) return;
+  svc->retained_upload_spill_bytes -= (uint64_t)u->spill->len;
+  se_blob_release(&u->spill->attachment);
+  u->spill = NULL;
+}
+
+static se_blob_t *se_blob_open(void) {
   const char *root = getenv("TMPDIR");
   if (root == NULL || root[0] == '\0') root = "/tmp";
   const char suffix[] = "/femu-storage-blob.XXXXXX";
@@ -3585,15 +3603,33 @@ static se_blob_t *se_blob_write(femu_slice_t bytes) {
     return NULL;
   }
   blob->references = 1U;
-  blob->len = bytes.len;
-  blob->attachment = (femu_btree_attachment_t){se_blob_retain, se_blob_release, (uint64_t)bytes.len};
-  bool ok = fcntl(blob->fd, F_SETFD, FD_CLOEXEC) == 0;
-  for (size_t done = 0U; ok && done < bytes.len;) {
-    ssize_t n = write(blob->fd, bytes.ptr + done, bytes.len - done);
-    if (n > 0) done += (size_t)n;
-    else if (n == 0 || errno != EINTR) ok = false;
+  blob->len = 0U;
+  blob->attachment = (femu_btree_attachment_t){se_blob_retain, se_blob_release, 0U};
+  if (fcntl(blob->fd, F_SETFD, FD_CLOEXEC) == 0) return blob;
+  se_blob_release(&blob->attachment);
+  return NULL;
+}
+
+/* A short failed write may leave uncommitted bytes past len. The next append overwrites them. */
+static bool se_blob_append(se_blob_t *blob, femu_slice_t bytes) {
+  _Static_assert(sizeof(off_t) >= sizeof(int64_t), "Storage uses signed 64-bit file offsets");
+  if (!femu_storage_spill_range_ok((uint64_t)blob->len, (uint64_t)bytes.len) || bytes.len > SIZE_MAX - blob->len) {
+    return false;
   }
-  if (ok) return blob;
+  for (size_t done = 0U; done < bytes.len;) {
+    ssize_t n = pwrite(blob->fd, bytes.ptr + done, bytes.len - done, (off_t)(blob->len + done));
+    if (n > 0) done += (size_t)n;
+    else if (n == 0 || errno != EINTR) return false;
+  }
+  blob->len += bytes.len;
+  blob->attachment.retained_bytes = (uint64_t)blob->len;
+  return true;
+}
+
+static se_blob_t *se_blob_write(femu_slice_t bytes) {
+  se_blob_t *blob = se_blob_open();
+  if (blob == NULL) return NULL;
+  if (se_blob_append(blob, bytes)) return blob;
   se_blob_release(&blob->attachment);
   return NULL;
 }
@@ -4273,28 +4309,45 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
  * the 500 is written. */
 static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf_t *conf);
 
+static bool se_spill_refusal(se_ctx_t *c) {
+  const femu_slice_t message = femu_slice_from_cstr("spill storage unavailable");
+  se_hdr_out(c, "retry-after", femu_slice_from_cstr("1"));
+  return c->fb_dialect ? se_fb_err(c, 503U, message) : se_gcs_err(c, 503U, message, "backendError");
+}
+
 /* What a receiving session holds before a chunk is appended (`upload_checkpoint`). */
 typedef struct {
   size_t received;
   uint32_t run_md5[4];
+  uint8_t run_md5_tail[64];
   size_t run_md5_len;
   uint32_t run_crc32c;
   size_t run_crc_len;
 } se_session_mark_t;
 
 static se_session_mark_t se_session_mark(const femu_storage_upload_t *u) {
-  se_session_mark_t mark = {u->received, {u->run_md5[0], u->run_md5[1], u->run_md5[2], u->run_md5[3]},
-                            u->run_md5_len, u->run_crc32c, u->run_crc_len};
+  se_session_mark_t mark = {.received = u->received, .run_md5_len = u->run_md5_len,
+                            .run_crc32c = u->run_crc32c, .run_crc_len = u->run_crc_len};
+  memcpy(mark.run_md5, u->run_md5, sizeof(mark.run_md5));
+  memcpy(mark.run_md5_tail, u->run_md5_tail, sizeof(mark.run_md5_tail));
   return mark;
 }
 
-/* A finalizing chunk the bound refused (402) is taken back with its running digests, so the offset does not advance
- * and the same chunk finishes the upload once there is room (`upload_chunk` / `rollback_upload`). Any other outcome
- * keeps what the session holds. */
-static void se_session_rollback(const se_ctx_t *c, femu_storage_upload_t *u, const se_session_mark_t *mark) {
-  if (*c->status != 402U || u->state != FEMU_ST_UPLOAD_ACTIVE) return;
+/* A quota refusal rolls back the finalizing chunk and its digests. */
+static void se_session_rollback(se_ctx_t *c, femu_storage_upload_t *u, const se_session_mark_t *mark) {
+  if (*c->status != 402U || u->state != FEMU_ST_UPLOAD_ACTIVE || mark->received == u->received) return;
+  if (u->spill != NULL) {
+    if (ftruncate(u->spill->fd, (off_t)mark->received) != 0) {
+      (void)se_spill_refusal(c);
+      return;
+    }
+    c->svc->retained_upload_spill_bytes -= (uint64_t)(u->received - mark->received);
+    u->spill->len = mark->received;
+    u->spill->attachment.retained_bytes = (uint64_t)mark->received;
+  }
   u->received = mark->received;
   memcpy(u->run_md5, mark->run_md5, sizeof(u->run_md5));
+  memcpy(u->run_md5_tail, mark->run_md5_tail, sizeof(u->run_md5_tail));
   u->run_md5_len = mark->run_md5_len;
   u->run_crc32c = mark->run_crc32c;
   u->run_crc_len = mark->run_crc_len;
@@ -4555,8 +4608,9 @@ static bool se_bucket_has_versions(se_ctx_t *c, femu_slice_t bucket) {
 }
 
 /* Fills the server-assigned fields of a new generation holding `bytes`. */
-static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  m->size = (uint64_t)bytes.len;
+static bool se_finish_digested(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, se_blob_t *blob,
+                               const uint8_t digest[16], const uint8_t crc_be[4]) {
+  m->size = (uint64_t)(blob != NULL ? blob->len : bytes.len);
   m->generation = c->svc->next_storage_gen;
   if (c->strict) {
     /* Production draws a microsecond timestamp that never repeats or runs backwards (reference
@@ -4567,20 +4621,41 @@ static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
     }
   }
   m->metageneration = 1ULL;
-  uint32_t crc = femu_crc32c(bytes);
-  uint8_t crc_be[4] = {(uint8_t)(crc >> 24U), (uint8_t)(crc >> 16U), (uint8_t)(crc >> 8U), (uint8_t)crc};
-  uint8_t digest[16];
-  st_md5_digest(bytes.ptr, bytes.len, digest);
   m->time_created = se_now_rfc3339(c);
   m->updated = m->time_created;
   m->data_b64 = femu_slice_from_cstr("");
   m->spill_bytes = c->svc->profile.storage_spill_object_bytes != 0U &&
                    bytes.len >= c->svc->profile.storage_spill_object_bytes ? bytes : (femu_slice_t){0};
-  m->blob = NULL;
+  m->blob = blob;
   return m->time_created.ptr != NULL &&
          femu_base64_std_encode(femu_slice_from_bytes(crc_be, 4U), c->arena, &m->crc32c_b64) == FEMU_CRYPTO_OK &&
          femu_base64_std_encode(femu_slice_from_bytes(digest, 16U), c->arena, &m->md5_b64) == FEMU_CRYPTO_OK &&
          (bytes.len == 0U || m->spill_bytes.len != 0U || femu_base64_std_encode(bytes, c->arena, &m->data_b64) == FEMU_CRYPTO_OK);
+}
+
+static bool se_finish_new(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
+  uint32_t crc = femu_crc32c(bytes);
+  uint8_t crc_be[4] = {(uint8_t)(crc >> 24U), (uint8_t)(crc >> 16U), (uint8_t)(crc >> 8U), (uint8_t)crc};
+  uint8_t digest[16];
+  st_md5_digest(bytes.ptr, bytes.len, digest);
+  return se_finish_digested(c, m, bytes, NULL, digest, crc_be);
+}
+
+static void se_session_digests(femu_storage_upload_t *u, uint8_t md5[16], uint8_t crc[4]);
+
+static bool se_finish_session(se_ctx_t *c, se_obj_meta_t *m, femu_storage_upload_t *u) {
+  if (u->spill == NULL) return se_finish_new(c, m, femu_slice_from_bytes(u->buf, u->received));
+  if (u->received < c->svc->profile.storage_spill_object_bytes) {
+    femu_slice_t bytes;
+    if (!se_blob_read(u->spill, 0U, u->received, c->arena, &bytes)) {
+      (void)se_spill_refusal(c);
+      return false;
+    }
+    return se_finish_new(c, m, bytes);
+  }
+  uint8_t md5[16], crc[4];
+  se_session_digests(u, md5, crc);
+  return se_finish_digested(c, m, femu_slice_from_bytes(NULL, 0U), u->spill, md5, crc);
 }
 
 static bool se_object_bytes(se_ctx_t *c, const se_obj_meta_t *m, femu_slice_t *out) {
@@ -6192,13 +6267,15 @@ typedef enum { SE_COMMIT_OK, SE_COMMIT_DENIED, SE_COMMIT_FAILED } se_commit_t;
 
 /* Publishes an uploaded object through the Firebase dialect: mints the download token, asks the
  * rules with the incoming object as `request.resource`, then stores it. */
-static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
-  if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
+static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes,
+                                femu_storage_upload_t *u) {
+  if ((uint64_t)(u == NULL ? bytes.len : u->received) > femu_storage_object_limit(&c->svc->profile)) {
     (void)se_fb_err(c, 413U, femu_slice_from_cstr("object too large"));
     return SE_COMMIT_FAILED;
   }
-  if (!se_finish_new(c, m, bytes) || (m->download_tokens.len == 0U && !se_mint_token(c, m))) {
-    (void)se_oom(c);
+  if (!(u == NULL ? se_finish_new(c, m, bytes) : se_finish_session(c, m, u)) ||
+      (m->download_tokens.len == 0U && !se_mint_token(c, m))) {
+    if (*c->status != 503U) (void)se_oom(c);
     return SE_COMMIT_FAILED;
   }
   se_obj_meta_t existing;
@@ -6358,8 +6435,70 @@ static void se_close_session(se_ctx_t *c, femu_storage_upload_t *u, femu_st_uplo
   u->state = state;
 }
 
+static void se_session_digest_append(femu_storage_upload_t *u, size_t previous, femu_slice_t chunk) {
+  if (previous == 0U) st_md5_init(u->run_md5);
+  u->run_crc32c = femu_crc32c_update(u->run_crc32c, chunk.ptr, chunk.len);
+  size_t tail = previous % 64U;
+  size_t offset = 0U;
+  if (tail != 0U) {
+    size_t fill = (size_t)femu_storage_replay_prefix(64U, (uint64_t)tail, (uint64_t)chunk.len);
+    memcpy(u->run_md5_tail + tail, chunk.ptr, fill);
+    if (fill != 64U - tail) return;
+    st_md5_block(u->run_md5, u->run_md5_tail);
+    offset = fill;
+  }
+  while (chunk.len - offset >= 64U) {
+    st_md5_block(u->run_md5, chunk.ptr + offset);
+    offset += 64U;
+  }
+  if (offset < chunk.len) memcpy(u->run_md5_tail, chunk.ptr + offset, chunk.len - offset);
+}
+
+static upload_append_result_t se_session_append(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t chunk,
+                                                se_session_mark_t *mark) {
+  if (chunk.len == 0U) return UPLOAD_APPENDED;
+  femu_services_t *svc = c->svc;
+  size_t previous = u->received;
+  uint64_t next;
+  if (FemuStorageAuthSpec_st_resumable_chunk_step((uint64_t)previous, (uint64_t)previous, (uint64_t)chunk.len,
+                                                 femu_storage_object_limit(&svc->profile), &next) != 0U) {
+    return UPLOAD_TOO_LARGE;
+  }
+  uint64_t threshold = svc->profile.storage_spill_object_bytes;
+  if (u->spill == NULL && (threshold == 0U || next < threshold)) {
+    return upload_append_bytes(svc, u, chunk, femu_storage_object_limit(&svc->profile));
+  }
+  uint64_t additional = u->spill != NULL ? (uint64_t)chunk.len : next;
+  if (!femu_storage_spill_budget_admits(svc->retained_upload_spill_bytes, additional)) return UPLOAD_BUDGET_EXHAUSTED;
+  if (u->spill != NULL) {
+    if (!se_blob_append(u->spill, chunk)) return UPLOAD_SPILL_FAILED;
+  } else {
+    se_blob_t *blob = se_blob_open();
+    if (blob == NULL) return UPLOAD_SPILL_FAILED;
+    if (!se_blob_append(blob, femu_slice_from_bytes(u->buf, previous)) || !se_blob_append(blob, chunk)) {
+      se_blob_release(&blob->attachment);
+      return UPLOAD_SPILL_FAILED;
+    }
+    u->spill = blob;
+    u->run_crc32c = 0U;
+    if (previous > 0U) se_session_digest_append(u, 0U, femu_slice_from_bytes(u->buf, previous));
+    else st_md5_init(u->run_md5);
+    /* A quota rollback keeps the file and the checkpoint needs its streaming digests. */
+    *mark = se_session_mark(u);
+    svc->retained_upload_bytes -= u->cap;
+    free(u->buf);
+    u->buf = NULL;
+    u->cap = 0U;
+  }
+  svc->retained_upload_spill_bytes += additional;
+  u->received = (size_t)next;
+  se_session_digest_append(u, previous, chunk);
+  return UPLOAD_APPENDED;
+}
+
 static bool se_append_refusal(se_ctx_t *c, femu_storage_upload_t *u, upload_append_result_t result) {
   if (result == UPLOAD_ALLOCATION_FAILED) return se_oom(c);
+  if (result == UPLOAD_SPILL_FAILED) return se_spill_refusal(c);
   if (result == UPLOAD_BUDGET_EXHAUSTED) {
     femu_slice_t message = femu_slice_from_cstr("resumable upload byte budget exhausted");
     return c->fb_dialect ? se_fb_err(c, 429U, message) : se_gcs_err(c, 429U, message, "rateLimitExceeded");
@@ -6508,7 +6647,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       }
       return se_fb_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received));
     }
-    upload_append_result_t appended = upload_append_bytes(c->svc, u, c->req->body);
+    upload_append_result_t appended = se_session_append(c, u, c->req->body, &mark);
     if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   } else if (u->state == FEMU_ST_UPLOAD_DENIED) {
     /* A repeated finalize answers with the outcome of the first one. */
@@ -6535,7 +6674,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
   }
   if (!se_session_meta(c, u, &m)) return se_oom(c);
   if (!se_session_hashes_hold(c, u, false)) return true;
-  se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
+  se_commit_t outcome = se_fb_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
   if (outcome == SE_COMMIT_FAILED) {
     se_session_rollback(c, u, &mark);
     return true;
@@ -6596,15 +6735,18 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
     m.content_type = content_type;
   }
-  (void)se_fb_commit(c, &m, bytes);
+  (void)se_fb_commit(c, &m, bytes, NULL);
   return true;
 }
 
 /* --- JSON API Dialect --- */
 
-static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes) {
+static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, femu_storage_upload_t *u) {
   femu_slice_t reply;
-  if (!se_finish_new(c, m, bytes) || !se_gcs_json(m, c->host, c->arena, &reply)) return se_oom(c);
+  if (!(u == NULL ? se_finish_new(c, m, bytes) : se_finish_session(c, m, u))) {
+    return *c->status == 503U || se_oom(c);
+  }
+  if (!se_gcs_json(m, c->host, c->arena, &reply)) return se_oom(c);
   c->gcs_upload_event = true;
   if (!se_put(c, m, SE_EV_FINALIZE, NULL)) return true;
   return se_reply_json(c, 200U, reply);
@@ -7101,17 +7243,20 @@ static void se_digests(femu_slice_t bytes, uint8_t md5[16], uint8_t crc[4]) {
  * A session's bytes only grow while it lives, and a reused slot starts zeroed, so the folded lengths never exceed
  * `received`. */
 static void se_session_digests(femu_storage_upload_t *u, uint8_t md5[16], uint8_t crc[4]) {
-  if (u->run_md5_len == 0U) st_md5_init(u->run_md5);
-  if (u->run_crc_len == 0U) u->run_crc32c = 0U;
-  while (u->received - u->run_md5_len >= 64U) {
-    st_md5_block(u->run_md5, u->buf + u->run_md5_len);
-    u->run_md5_len += 64U;
-  }
-  size_t tail = u->received - u->run_md5_len;
-  st_md5_finish(u->run_md5, tail > 0U ? u->buf + u->run_md5_len : NULL, tail, (uint64_t)u->received, md5);
-  if (u->received > u->run_crc_len) {
-    u->run_crc32c = femu_crc32c_update(u->run_crc32c, u->buf + u->run_crc_len, u->received - u->run_crc_len);
-    u->run_crc_len = u->received;
+  if (u->spill == NULL) {
+    if (u->run_md5_len == 0U) st_md5_init(u->run_md5);
+    while (u->received - u->run_md5_len >= 64U) {
+      st_md5_block(u->run_md5, u->buf + u->run_md5_len);
+      u->run_md5_len += 64U;
+    }
+    size_t tail = u->received - u->run_md5_len;
+    st_md5_finish(u->run_md5, tail > 0U ? u->buf + u->run_md5_len : NULL, tail, (uint64_t)u->received, md5);
+    if (u->received > u->run_crc_len) {
+      u->run_crc32c = femu_crc32c_update(u->run_crc32c, u->buf + u->run_crc_len, u->received - u->run_crc_len);
+      u->run_crc_len = u->received;
+    }
+  } else {
+    st_md5_finish(u->run_md5, u->run_md5_tail, u->received % 64U, (uint64_t)u->received, md5);
   }
   crc[0] = (uint8_t)(u->run_crc32c >> 24U);
   crc[1] = (uint8_t)(u->run_crc32c >> 16U);
@@ -7826,7 +7971,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   femu_slice_t size_mismatch = femu_slice_from_cstr("upload size mismatch");
   if (has_total) {
-    if (total > storage_upload_object_limit(c->svc)) {
+    if (total > femu_storage_object_limit(&c->svc->profile)) {
       return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
     }
     if (u->has_declared_total && total != u->declared_total) {
@@ -7854,7 +7999,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     return se_gcs_err(c, 400U, size_mismatch, "invalid");
   }
   se_session_mark_t mark = se_session_mark(u);
-  upload_append_result_t appended = upload_append_bytes(c->svc, u, chunk);
+  upload_append_result_t appended = se_session_append(c, u, chunk, &mark);
   if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   if (!finalize) return se_gcs_incomplete(c, u);
   if (u->has_declared_total && (uint64_t)u->received != u->declared_total) {
@@ -7869,7 +8014,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, NULL);
   if (!se_session_hashes_hold(c, u, true)) return true;
-  (void)se_gcs_commit(c, &m, femu_slice_from_bytes(u->buf, u->received));
+  (void)se_gcs_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
   if (*c->status == 200U) se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
   se_session_rollback(c, u, &mark);
   return true;
@@ -7991,7 +8136,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   if (!se_upload_guard(c, bucket, name, &pre)) return true;
-  return se_gcs_commit(c, &m, bytes);
+  return se_gcs_commit(c, &m, bytes, NULL);
 }
 
 /* --- XML API: signed URLs and the anonymous read (strict) ---
