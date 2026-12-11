@@ -38,40 +38,48 @@ def await_value(check, timeout=20):
 
 def sample(binary, reference, root, modules, profile, action):
     root.mkdir()
-    (root / "node_modules").symlink_to(modules, target_is_directory=True)
-    (root / "package.json").write_text('{"name":"auth-backlog","main":"index.cjs"}')
+    source = root / "codebase"
+    state = (root / "state").resolve()
+    source.mkdir()
+    state.mkdir()
+    (source / "node_modules").symlink_to(modules, target_is_directory=True)
+    (source / "package.json").write_text('{"name":"auth-backlog","main":"index.cjs"}')
     (root / "settings.json").write_text(json.dumps({
         "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
         "daemon": {"clockStart": "2026-02-01T08:00:00Z", "clock": "frozen"},
         "scheduler": {"catchUp": "all", "maxCatchUpRuns": 4096, "overlap": "allow"},
-        "functions": {"source": ".", "maxGlobalConcurrency": 1},
+        "functions": {"source": "codebase", "maxGlobalConcurrency": 1},
     }))
-    (root / "index.cjs").write_text("""
+    # Control files stay outside the watched codebase and remain shared across runner generations.
+    (source / "index.cjs").write_text("const state = " + json.dumps(str(state)) + ";\n" + """
 const fs = require("node:fs");
+const path = require("node:path");
+const marker = (name) => path.join(state, name);
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { auth } = require("firebase-functions/v1");
-if (fs.existsSync(__dirname + "/crashed")) {
-    fs.writeFileSync(__dirname + "/replacement", "");
+if (fs.existsSync(marker("crashed"))) {
+    fs.writeFileSync(marker("replacement"), "");
     const wait = new Int32Array(new SharedArrayBuffer(4));
-    while (!fs.existsSync(__dirname + "/resume")) Atomics.wait(wait, 0, 0, 25);
+    while (!fs.existsSync(marker("resume"))) Atomics.wait(wait, 0, 0, 25);
 }
 exports.fill = onSchedule({schedule: "* * * * *", timeZone: "UTC"}, async () => {
-    while (!fs.existsSync(__dirname + "/release")) {
-        if (fs.existsSync(__dirname + "/crash") && !fs.existsSync(__dirname + "/crashed")) {
-            fs.writeFileSync(__dirname + "/crashed", String(process.pid));
+    if (!fs.existsSync(marker("filler-started"))) fs.writeFileSync(marker("filler-started"), "");
+    while (!fs.existsSync(marker("release"))) {
+        if (fs.existsSync(marker("crash")) && !fs.existsSync(marker("crashed"))) {
+            fs.writeFileSync(marker("crashed"), String(process.pid));
             process.exit(21);
         }
         await new Promise(setImmediate);
     }
 });
-exports.first = auth.user().onCreate(user => fs.appendFileSync(__dirname + "/delivered", "first:" + user.uid + "\\n"));
-exports.second = auth.user().onCreate(user => fs.appendFileSync(__dirname + "/delivered", "second:" + user.uid + "\\n"));
-exports.deleteFirst = auth.user().onDelete(user => fs.appendFileSync(__dirname + "/delivered", "deleteFirst:" + user.uid + "\\n"));
-exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname + "/delivered", "deleteSecond:" + user.uid + "\\n"));
+exports.first = auth.user().onCreate(user => fs.appendFileSync(marker("delivered"), "first:" + user.uid + "\\n"));
+exports.second = auth.user().onCreate(user => fs.appendFileSync(marker("delivered"), "second:" + user.uid + "\\n"));
+exports.deleteFirst = auth.user().onDelete(user => fs.appendFileSync(marker("delivered"), "deleteFirst:" + user.uid + "\\n"));
+exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(marker("delivered"), "deleteSecond:" + user.uid + "\\n"));
 """)
     ready = root / "ready.json"
     cmd = [str(binary), "up", "--config", "settings.json", "--only", "auth,functions", "--project", "demo-app",
-           "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto",
+           "--http-port", "0", "--firestore-port", "0", "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto",
            "--owner-stdin", "--ready-file", str(ready)]
     if reference:
         cmd += ["--auth-port", "0", "--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
@@ -120,8 +128,12 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
                         if refusal["reason"].startswith("admission.auth_event_")}
             initial = status().get("authEventsPending")
             post("/clock:advance", {"seconds": 4096 * 60})
-            filled = await_value(lambda: (s if s["pending"] + s["running"] == 4096 else None) if (s := status()) else None)
-            assert filled["running"] == 1, filled
+            def filler_is_running():
+                current = status()
+                return ((state / "filler-started").is_file() and current["running"] == 1
+                        and current["pending"] + current["running"] == 4096)
+
+            await_value(filler_is_running)
             if action == "overflow":
                 initial_refusals = refusals()
                 try:
@@ -155,18 +167,18 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(__dirname 
             waiting = status().get("authEventsPending")
             down = None
             if action == "crash":
-                (root / "crash").touch()
-                await_value(lambda: (root / "replacement").is_file())
+                (state / "crash").touch()
+                await_value(lambda: (state / "replacement").is_file())
                 down = status()
                 assert not down["runnerAlive"], down
-                (root / "resume").touch()
+                (state / "resume").touch()
             if action == "reset":
                 post("/reset", {"waitForFunctions": True})
             else:
-                (root / "release").touch()
+                (state / "release").touch()
                 assert post(":awaitIdle", {"timeoutMs": 60000})["idle"]
             end = status().get("authEventsPending")
-            delivered = (root / "delivered").read_text().splitlines() if (root / "delivered").exists() else []
+            delivered = (state / "delivered").read_text().splitlines() if (state / "delivered").exists() else []
             # Normalize backend-specific account IDs by their creation order.
             mapped = [[name, users.index(uid)] for name, uid in (line.split(":") for line in delivered)]
             result = {"initial": initial, "held": {"count": waiting, "codes": codes},
