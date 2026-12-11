@@ -310,6 +310,51 @@ def publication_failures(root, native, portctl):
 
 
 
+
+def existing_account_and_cleanup(root, native, portctl):
+    config = root / "existing-account.json"
+    write_config(config, "emulator")
+    source = root / "emulator/rust"
+    invalid = root / "invalid-existing"
+    shutil.copytree(source, invalid)
+    accounts = invalid / "auth_export/accounts.json"
+    file = json.loads(accounts.read_text())
+    file["users"][0]["passwordHash"] = "synthetic-unsupported-field"
+    accounts.write_text(json.dumps(file))
+    original = artifact(invalid)
+    ready = root / "rejected-existing-ready.json"
+    command = launch(native, False, config, ready, ["--export-on-exit", str(invalid)], portctl)
+    result = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
+    assert result.returncode != 0 and not ready.exists()
+    assert str(invalid).encode() in result.stderr
+    assert artifact(invalid) == original
+
+    if os.geteuid() != 0:
+        new = root / "dispose-previous"
+        shutil.copytree(source, new)
+        old = new / "auth_export"
+        old.chmod(0o500)
+        try:
+            with running(native, False, config, ["--import", str(new), "--export-on-exit"], portctl,
+                         exit_codes=(1,)) as address:
+                status, body = request(address, ":batchCreate", {
+                    "allowOverwrite": True, "users": [ACCOUNT | {"displayName": "New complete account"}],
+                })
+                assert status == 200 and "error" not in body
+            diagnostic = (root / "daemon.log").read_text()
+            assert str(new) in diagnostic and "cannot remove the displaced Auth artifact" in diagnostic
+            assert os.strerror(errno.EACCES) in diagnostic
+            assert artifact(new)["auth_export/accounts.json"]["users"][0]["displayName"] == "New complete account"
+            displaced, = root.glob(".femu-auth-artifact-*")
+            assert artifact(displaced) == artifact(source)
+        finally:
+            for path in [old, *(stage / "auth_export" for stage in root.glob(".femu-auth-artifact-*"))]:
+                if path.exists():
+                    path.chmod(0o700)
+            for stage in root.glob(".femu-auth-artifact-*"):
+                shutil.rmtree(stage)
+
+
 def partial_write_failure(root, native, portctl):
     # Set a per-file limit in the daemon only. Its HTTP response and diagnostics use sockets and pipes.
     config = root / "limited.json"
@@ -416,6 +461,7 @@ def main():
             privacy_roundtrip(root, reference, native, args.portctl)
         publication_failures(root, native, args.portctl)
         partial_write_failure(root, native, args.portctl)
+        existing_account_and_cleanup(root, native, args.portctl)
     if args.native_only:
         print(f"Native Auth publication passed in both profiles, {len(replacements)} replacement rows and failure checks")
     else:

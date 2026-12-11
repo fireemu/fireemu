@@ -58,23 +58,34 @@ Write ==
 Publish ==
   /\ phase = "writing" /\ occupancy = target
   /\ EarlyManifest \/ written = {"accounts", "config"}
-  /\ phase' = "done"
+  /\ phase' = IF target = "owned" THEN "cleanup" ELSE "done"
   /\ manifest' = TRUE
+  /\ UNCHANGED <<input, target, occupancy, imported, ready, written, original>>
+
+CleanUp ==
+  /\ phase = "cleanup"
+  /\ phase' = "done"
   /\ original' = FALSE
-  /\ UNCHANGED <<input, target, occupancy, imported, ready, written>>
+  /\ UNCHANGED <<input, target, occupancy, imported, ready, written, manifest>>
+
+FailCleanup ==
+  /\ phase = "cleanup"
+  /\ phase' = "cleanupFailed"
+  /\ UNCHANGED <<input, target, occupancy, imported, ready, written, manifest, original>>
 
 FailWrite ==
   /\ phase = "writing"
   /\ phase' = "failed"
   /\ UNCHANGED <<input, target, occupancy, imported, ready, written, manifest, original>>
 
-Step == Reject \/ Start \/ Exit \/ ChangeTarget \/ Terminate \/ Write \/ Publish \/ FailWrite
-Next == Step \/ ((phase = "failed" \/ phase = "done") /\ UNCHANGED vars)
+Step == Reject \/ Start \/ Exit \/ ChangeTarget \/ Terminate \/ Write \/ Publish \/ FailWrite \/ CleanUp \/ FailCleanup
+Next == Step \/ ((phase \in {"failed", "done", "cleanupFailed"}) /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
 
 ReadyRequiresImport == ready => phase = "serving" /\ (input = "valid" => imported)
 OnlyCompleteArtifacts == manifest => occupancy = target /\ target \in {"new", "owned"} /\ written = {"accounts", "config"}
 KeepOccupied == occupancy = "foreign" => original /\ ~manifest
 KeepPriorUntilPublish == target = "owned" /\ ~manifest => original
-Finished == <> (phase = "failed" \/ phase = "done")
+FailedCleanupKeepsDisplaced == phase = "cleanupFailed" => manifest /\ original
+Finished == <> (phase \in {"failed", "done", "cleanupFailed"})
 =============================================================================
