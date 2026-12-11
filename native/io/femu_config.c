@@ -732,20 +732,21 @@ static bool read_functions_runner(cfg_ctx_t *c, const femu_json_val_t *runner) {
   char **command = calloc(count + 1U, sizeof(*command));
   if (command == NULL) return cfg_fail(c, "out of memory reading functions.runner");
   c->cfg->functions_runner = command;
-  size_t used = 0U;
   for (size_t i = 0U; i < count; i++) {
     const femu_json_val_t *part = &runner->u.array_val.items[i];
-    if (part->kind != FEMU_JSON_STRING) continue;
+    if (part->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c, "functions.runner[%zu] must be a string, found %s", i, kind_phrase(part));
+    }
     femu_slice_t arg = part->u.str_val;
     if (arg.len != 0U && memchr(arg.ptr, 0, arg.len) != NULL) {
       return cfg_fail(c, "functions.runner cannot contain NUL bytes");
     }
-    command[used] = malloc(arg.len + 1U);
-    if (command[used] == NULL) return cfg_fail(c, "out of memory reading functions.runner");
-    if (arg.len != 0U) memcpy(command[used], arg.ptr, arg.len);
-    command[used++][arg.len] = '\0';
+    command[i] = malloc(arg.len + 1U);
+    if (command[i] == NULL) return cfg_fail(c, "out of memory reading functions.runner");
+    if (arg.len != 0U) memcpy(command[i], arg.ptr, arg.len);
+    command[i][arg.len] = '\0';
   }
-  return used != 0U || cfg_fail(c, "%s", error);
+  return true;
 }
 
 static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
@@ -772,6 +773,15 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   const femu_json_val_t *source = member(f, "source");
   if (source != NULL && !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
+  const femu_json_val_t *manifest = member(f, "manifest");
+  if (manifest != NULL) {
+    if (manifest->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c, "functions.manifest must be a string, found %s", kind_phrase(manifest));
+    }
+    if (manifest->u.str_val.len != 0U &&
+        !read_path(c, "functions.manifest", manifest, c->cfg->functions_manifest)) return false;
+    c->cfg->has_functions_manifest = true;
+  }
   const femu_json_val_t *runner = member(f, "runner");
   if (runner != NULL && !read_functions_runner(c, runner)) return false;
   const femu_json_val_t *isolation = member(f, "isolation");
@@ -834,7 +844,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (maximum != NULL && maximum->kind == FEMU_JSON_INT64 && maximum->u.int64_val >= 0) {
     c->cfg->functions_max_running = maximum->u.int64_val == 0 ? 1U : (uint64_t)maximum->u.int64_val;
   }
-  static const char *const k_read[] = {"source", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds",
+  static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds",
                                       "maxGlobalConcurrency"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;

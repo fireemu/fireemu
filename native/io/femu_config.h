@@ -80,6 +80,8 @@ typedef struct {
   char rules_source[FEMU_CONFIG_MAX_PATH];
   char storage_rules[FEMU_CONFIG_MAX_PATH];
   char functions_source[FEMU_CONFIG_MAX_PATH];
+  char functions_manifest[FEMU_CONFIG_MAX_PATH];
+  bool has_functions_manifest;
   char **functions_runner; /* Owned, NULL-terminated command; NULL when absent. */
   /* `firestore.indexFile`: the default database's index file (`firebase.json`'s default entry wins). */
   char firestore_index_file[FEMU_CONFIG_MAX_PATH];

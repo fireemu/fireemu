@@ -170,6 +170,8 @@ for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
 schedule_tlc_violation FunctionsDiscovery early SameGeneration
+schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsConfiguredManifest unchecked PublishOnlyOnMatch
 schedule_tlc_violation FunctionsTasksPort direct AuthorizedDelivery
 schedule_tlc_violation FunctionsTasksPort schedule NotEarly
 schedule_tlc_violation FunctionsTaskDeadline restart TaskDeadlinePreservesWorker
