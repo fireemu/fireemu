@@ -1,0 +1,4 @@
+Profile: Emulator, Strict
+File: Base, Project, Local
+Padding: Ascii, NoBreak, EmSpace, Ideographic, AllMultibyte, ZeroWidth
+Form: Plain, Comment, Internal, Quoted, LeadingQuote, Blank

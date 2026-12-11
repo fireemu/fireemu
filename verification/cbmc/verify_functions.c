@@ -23,6 +23,31 @@ uint32_t nondet_u32(void);
 uint8_t nondet_u8(void);
 bool nondet_bool(void);
 
+/* Decode the shortest UTF-8 spelling and classify its scalar by Unicode White_Space. */
+void proof_functions_dotenv_space_width(void) {
+  uint8_t a = nondet_u8(), b = nondet_u8(), c = nondet_u8();
+  uint32_t scalar = a;
+  uint8_t width = 1U;
+  if (a >= 128U) {
+    scalar = 0U;
+    if (b >= 128U && b <= 191U) {
+      if (a >= 194U && a <= 223U) {
+        scalar = ((uint32_t)(a & 31U) << 6U) | (b & 63U);
+        width = 2U;
+      } else if (a >= 224U && a <= 239U && c >= 128U && c <= 191U &&
+                 (a != 224U || b >= 160U)) {
+        scalar = ((uint32_t)(a & 15U) << 12U) | ((uint32_t)(b & 63U) << 6U) | (c & 63U);
+        width = 3U;
+      }
+    }
+  }
+  bool space = (scalar >= 9U && scalar <= 13U) || scalar == 32U || scalar == 0x85U ||
+               scalar == 0xa0U || scalar == 0x1680U || (scalar >= 0x2000U && scalar <= 0x200aU) ||
+               scalar == 0x2028U || scalar == 0x2029U || scalar == 0x202fU ||
+               scalar == 0x205fU || scalar == 0x3000U;
+  assert(femu_fn_dotenv_space_width(a, b, c) == (space ? width : 0U));
+}
+
 void proof_functions_outbox_and_pal_kernels(void) {
   /* 1. `INV-EVENT-001` Event State Machine: terminal states (`4..=7`) never regress under any action */
   uint8_t st0 = nondet_u8();
