@@ -12,3 +12,4 @@ emulator	disjoint	opaque
 strict	settings	override
 strict	settings	filtered
 strict	overlap	owner
+strict	ownerempty	anonymous

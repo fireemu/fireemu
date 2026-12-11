@@ -1321,12 +1321,13 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
     rt7_notify_write(&srv, "PUT", settings, owner, "{", 400U);
     cancelled = false;
   } else {
-    bool empty = strcmp(trigger, "empty") == 0;
+    bool owner_empty = strcmp(trigger, "ownerempty") == 0;
+    bool empty = owner_empty || strcmp(trigger, "empty") == 0;
     CHECK(empty || strcmp(trigger, "same") == 0);
     CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(2LL, 0U), femu_i128_zero()) == FEMU_CLOCK_OK);
     bool closed = false;
     CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
-    if (empty) rt7_notify_write(&srv, "PATCH", location, "", "{}", 200U);
+    if (empty) rt7_notify_write(&srv, "PATCH", location, owner_empty ? owner : "", "{}", 200U);
     else rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
   }
   if (cancelled && (anonymous || opaque)) {
