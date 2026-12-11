@@ -1,0 +1,13 @@
+View	Name	Queue
+Basic	Pending	Local
+Full	Pending	Local
+Encoded	Pending	Local
+Invalid	Missing	Local
+Basic	Deleted	Local
+Invalid	Pending	Foreign
+Invalid	Deleted	Foreign
+Full	Missing	Foreign
+Full	Deleted	Foreign
+Encoded	Missing	Foreign
+Basic	Missing	Foreign
+Encoded	Deleted	Foreign

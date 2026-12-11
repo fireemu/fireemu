@@ -32,6 +32,7 @@
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
+#include "femu_services_internal.h"
 
 typedef struct {
   bool active;
@@ -4229,13 +4230,13 @@ static void rt_task_strict_headers(fn_dynbuf_t *out, const femu_json_val_t *head
   fn_db_puts(out, "\n    }");
 }
 
-static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, const char *url, const femu_json_val_t *http,
-                                  femu_slice_t encoded, const char *schedule, const char *creation, const char *deadline,
-                                  bool full, femu_arena_t *arena) {
+static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice_t url, const femu_json_val_t *http,
+                                  femu_slice_t encoded, femu_slice_t schedule, femu_slice_t creation, femu_slice_t deadline,
+                                  bool full, bool readback, femu_arena_t *arena) {
   fn_db_puts(out, "{\n  \"name\": ");
   fn_db_put_json_str(out, name, strlen(name));
   fn_db_puts(out, ",\n  \"httpRequest\": {\n    \"url\": ");
-  fn_db_put_json_str(out, url, strlen(url));
+  fn_db_put_json_str(out, (const char *)url.ptr, url.len);
   fn_db_puts(out, ",\n    \"httpMethod\": \"POST\",\n    \"headers\": ");
   rt_task_strict_headers(out, rt_task_field(http, "headers"), arena);
   if (full) {
@@ -4245,6 +4246,7 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, const char
   static const char *const token_keys[] = {"oauthToken", "oidcToken"};
   for (size_t i = 0U; i < sizeof(token_keys) / sizeof(token_keys[0]); i++) {
     const femu_json_val_t *token = rt_task_field(http, token_keys[i]);
+    if (readback && token == NULL && i == 1U) token = rt_task_field(http, "oidc");
     if (token != NULL) {
       femu_slice_t serialized;
       if (femu_json_write(token, arena, &serialized) != FEMU_JSON_OK) {
@@ -4256,11 +4258,11 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, const char
     }
   }
   fn_db_puts(out, "\n  },\n  \"scheduleTime\": ");
-  fn_db_put_json_str(out, schedule, strlen(schedule));
+  fn_db_put_json_str(out, (const char *)schedule.ptr, schedule.len);
   fn_db_puts(out, ",\n  \"createTime\": ");
-  fn_db_put_json_str(out, creation, strlen(creation));
+  fn_db_put_json_str(out, (const char *)creation.ptr, creation.len);
   fn_db_puts(out, ",\n  \"dispatchDeadline\": ");
-  fn_db_put_json_str(out, deadline, strlen(deadline));
+  fn_db_put_json_str(out, (const char *)deadline.ptr, deadline.len);
   fn_db_printf(out, ",\n  \"view\": \"%s\"\n}\n", full ? "FULL" : "BASIC");
 }
 
@@ -4488,6 +4490,21 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     fn_db_puts(&metadata, "null");
   }
   if (strict) {
+    fn_db_puts(&metadata, ",\"url\":");
+    fn_db_put_json_str(&metadata, uri, strlen(uri));
+    fn_db_puts(&metadata, ",\"createTime\":");
+    fn_db_put_json_str(&metadata, creation, strlen(creation));
+    fn_db_puts(&metadata, ",\"dispatchDeadline\":");
+    fn_db_put_json_str(&metadata, deadline_text, strlen(deadline_text));
+    const femu_json_val_t *oauth = rt_task_field(http, "oauthToken");
+    if (oauth != NULL) {
+      femu_slice_t raw_oauth;
+      if (femu_json_write(oauth, arena, &raw_oauth) != FEMU_JSON_OK) metadata.oom = true;
+      else {
+        fn_db_puts(&metadata, ",\"oauthToken\":");
+        fn_db_append(&metadata, (const char *)raw_oauth.ptr, raw_oauth.len);
+      }
+    }
     const femu_json_val_t *oidc = rt_task_field(http, "oidcToken");
     const femu_json_val_t *email = rt_task_field(oidc, "serviceAccountEmail");
     if (email != NULL && email->kind == FEMU_JSON_STRING) {
@@ -4506,7 +4523,8 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   if (strict) {
     const femu_json_val_t *view = rt_task_field(request, "responseView");
     bool full = view != NULL && view->kind == FEMU_JSON_STRING && rt_slice_eq_cstr(view->u.str_val, "FULL");
-    rt_task_strict_answer(answer, name, uri, http, encoded->u.str_val, clock_text, creation, deadline_text, full, arena);
+    rt_task_strict_answer(answer, name, femu_slice_from_cstr(uri), http, encoded->u.str_val,
+        femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, false, arena);
   } else {
     fn_db_puts(answer, "{\"task\":{\"name\":");
     fn_db_put_json_str(answer, name, strlen(name));
@@ -4637,6 +4655,79 @@ static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, co
                            &changed) == FEMU_STORE_OK && changed;
 }
 
+static bool rt_task_response_view(femu_slice_t query, femu_arena_t *arena, bool *full) {
+  *full = false;
+  while (query.len > 0U) {
+    const uint8_t *next = memchr(query.ptr, '&', query.len);
+    size_t length = next ? (size_t)(next - query.ptr) : query.len;
+    const uint8_t *equal = memchr(query.ptr, '=', length);
+    if (equal != NULL) {
+      femu_slice_t key;
+      size_t key_length = (size_t)(equal - query.ptr);
+      if (!femu_svc_percent_decode_ex(femu_slice_from_bytes(query.ptr, key_length), false, arena, &key)) return false;
+      if (rt_slice_eq_cstr(key, "responseView")) {
+        femu_slice_t value;
+        if (!femu_svc_percent_decode_ex(femu_slice_from_bytes(equal + 1U, length - key_length - 1U), false, arena, &value)) return false;
+        *full = rt_slice_eq_cstr(value, "FULL");
+        return *full || rt_slice_eq_cstr(value, "BASIC") || rt_slice_eq_cstr(value, "VIEW_UNSPECIFIED");
+      }
+    }
+    if (!next) break;
+    query = femu_slice_from_bytes(next + 1U, query.len - length - 1U);
+  }
+  return true;
+}
+
+static uint16_t rt_task_pending_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t target,
+    femu_slice_t query, femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
+  bool full;
+  if (!rt_task_response_view(query, arena, &full)) {
+    *error = "Invalid value for responseView.";
+    return 400U;
+  }
+  *error = "Requested entity was not found.";
+  char id[501];
+  if (!queue || target.len == 0U || target.len >= sizeof(id) || memchr(target.ptr, '\0', target.len)) return 404U;
+  memcpy(id, target.ptr, target.len);
+  id[target.len] = '\0';
+  char name[1024];
+  int count = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
+      rt->srv->project_id, queue->region, queue->name, id);
+  if (count <= 0 || (size_t)count >= sizeof(name)) return 404U;
+
+  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (!rt_task_record_named(record, queue, id)) continue;
+    if (record->attempt != 0U) {
+      *error = "Method Not Allowed";
+      return 405U;
+    }
+    femu_json_val_t task;
+    if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)record->event_json, record->event_json_len),
+        arena, &task) != FEMU_JSON_OK) break;
+    const femu_json_val_t *url = rt_task_field(&task, "url");
+    const femu_json_val_t *creation = rt_task_field(&task, "createTime");
+    const femu_json_val_t *schedule = rt_task_field(&task, "scheduleTime");
+    const femu_json_val_t *deadline = rt_task_field(&task, "dispatchDeadline");
+    const femu_json_val_t *body = rt_task_field(&task, "body");
+    if (!url || url->kind != FEMU_JSON_STRING || !creation || creation->kind != FEMU_JSON_STRING ||
+        !schedule || schedule->kind != FEMU_JSON_STRING || !deadline || deadline->kind != FEMU_JSON_STRING ||
+        !body || body->kind != FEMU_JSON_STRING) break;
+    rt_task_strict_answer(answer, name, url->u.str_val, &task, body->u.str_val, schedule->u.str_val,
+        creation->u.str_val, deadline->u.str_val, full, true, arena);
+    return 200U;
+  }
+  rt_task_name_state_t held = rt_task_name_state(rt, queue, id, name);
+  if (held == RT_TASK_NAME_RETAINED) {
+    *error = "The task no longer exists, though a task with this name existed recently. "
+             "The task either successfully completed or was deleted.";
+  } else if (held == RT_TASK_NAME_ACTIVE || held == RT_TASK_NAME_UNAVAILABLE) {
+    *error = "Task status unavailable.";
+    return 503U;
+  }
+  return 404U;
+}
+
 static void rt_task_unserved_method(fn_dynbuf_t *out, const femu_http1_req_t *req) {
   fn_db_puts(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
                   "<title>Error</title>\n</head>\n<body>\n<pre>Cannot ");
@@ -4713,7 +4804,12 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
       }
     }
     femu_json_val_t parsed;
-    if (item && rt_slice_eq_cstr(req->method, "DELETE")) {
+    if (item && strict && rt_slice_eq_cstr(req->method, "GET")) {
+      status = rt_task_pending_get(rt, queue, path.segments[7], req->query_raw, &arena, &answer, &error);
+      production_response = status != 405U;
+      reason = status == 400U ? "Bad Request" : status == 503U ? "Service Unavailable" :
+               status == 405U ? "Method Not Allowed" : "Not Found";
+    } else if (item && rt_slice_eq_cstr(req->method, "DELETE")) {
       production_response = strict;
       if (queue == NULL) {
         error = strict ? "Queue does not exist. If you just created the queue, wait at least a minute for the queue to initialize."

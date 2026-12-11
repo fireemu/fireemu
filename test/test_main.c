@@ -12092,6 +12092,76 @@ static void check_task_rate_boundaries(void) {
   CHECK(bucket.tokens == 0.0);
 }
 
+static void check_task_pending_get(femu_server_t *srv, uint16_t port) {
+  uint64_t saved_hold = srv->functions_task_name_hold_ms;
+  bool saved_configured = srv->functions_task_name_hold_configured;
+  srv->functions_task_name_hold_configured = true;
+  srv->functions_task_name_hold_ms = 3600000U;
+  static const char collection[] = "/projects/demo-m7/locations/us-central1/queues/taskManage/tasks";
+  static const char path_base[] = "/projects/demo-m7/locations";
+  femu_i128_t due;
+  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv->clock, femu_i128_zero()),
+      femu_i128_from_sec_nanos(10, 0U), &due));
+  char when[FEMU_RFC3339_MAX_BYTES], body[512], req[1024];
+  uint8_t response[16384];
+  CHECK(femu_format_rfc3339(due, true, when, NULL) == FEMU_CLOCK_OK);
+  for (unsigned i = 0U; i < 2U; i++) {
+    int size = snprintf(body, sizeof(body),
+        "{\"task\":{\"name\":\"%s/%s\",\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"eyJkYXRhIjp7fX0=\"}}}",
+        collection + 1, i == 0U ? "pending-probe" : "deleted-probe", when);
+    CHECK(size > 0 && (size_t)size < sizeof(body));
+    int n = snprintf(req, sizeof(req), "POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n"
+        "Connection: close\r\n\r\n%s", collection, size, body);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    CHECK(loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, response, sizeof(response)) > 0U);
+    CHECK(strstr((const char *)response, "200 OK") != NULL);
+  }
+  int n = snprintf(req, sizeof(req), "DELETE %s/deleted-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", collection);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  CHECK(loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, response, sizeof(response)) > 0U);
+  CHECK(strstr((const char *)response, "200 OK") != NULL);
+
+  FILE *matrix = fopen("verification/pict/functions-tasks-pending-get.tsv", "r");
+  char row[96];
+  CHECK(matrix != NULL && fgets(row, sizeof(row), matrix) != NULL);
+  unsigned checked = 0U;
+  while (fgets(row, sizeof(row), matrix) != NULL) {
+    char view[16], name[16], queue[16];
+    CHECK(sscanf(row, "%15s %15s %15s", view, name, queue) == 3);
+    bool invalid = strcmp(view, "Invalid") == 0;
+    bool full = strcmp(view, "Full") == 0 || strcmp(view, "Encoded") == 0;
+    bool local = strcmp(queue, "Local") == 0;
+    bool pending = strcmp(name, "Pending") == 0;
+    bool deleted = strcmp(name, "Deleted") == 0;
+    const char *query = invalid ? "?responseView=INVALID" : strcmp(view, "Encoded") == 0 ?
+        "?response%56iew=%46ULL" : full ? "?responseView=FULL" : "";
+    n = snprintf(req, sizeof(req),
+        "GET %s/%s/queues/taskManage/%s/%s%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        path_base, local ? "us-central1" : "europe-west1", "tasks",
+        pending ? "pending-probe" : deleted ? "deleted-probe" : "missing-probe", query);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    CHECK(loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, response, sizeof(response)) > 0U);
+    if (invalid) {
+      CHECK(strstr((const char *)response, "400 Bad Request") && strstr((const char *)response, "Invalid value for responseView."));
+    } else if (pending && local) {
+      CHECK(strstr((const char *)response, "200 OK") && strstr((const char *)response, when));
+      CHECK(strstr((const char *)response, full ? "\"view\": \"FULL\"" : "\"view\": \"BASIC\""));
+      CHECK((strstr((const char *)response, "eyJkYXRhIjp7fX0=") != NULL) == full);
+    } else {
+      CHECK(strstr((const char *)response, "404 Not Found"));
+      CHECK(strstr((const char *)response, deleted && local ? "existed recently" : "Requested entity was not found."));
+    }
+    checked++;
+  }
+  CHECK(checked == 12U && fclose(matrix) == 0);
+  n = snprintf(req, sizeof(req), "DELETE %s/pending-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", collection);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  CHECK(loopback_exchange_eof(srv, port, (const uint8_t *)req, (size_t)n, response, sizeof(response)) > 0U);
+  CHECK(strstr((const char *)response, "200 OK") != NULL);
+  srv->functions_task_name_hold_ms = saved_hold;
+  srv->functions_task_name_hold_configured = saved_configured;
+}
+
 static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16_t control_port, bool strict) {
   char req[1024], body[512];
   uint8_t response[16384];
@@ -13658,6 +13728,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   }
 
   check_task_management(&srv, task_port, cport, true);
+  check_task_pending_get(&srv, task_port);
 
   static const char *const task_ids[] = {"one", "two", "three", "four"};
   for (size_t i = 0U; i < sizeof(task_ids) / sizeof(task_ids[0]); i++) {
