@@ -12224,6 +12224,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       .enabled = true, .port = 0U, .ops = femu_product_ops(FEMU_PRODUCT_TASKS),
       .ready_env = "CLOUD_TASKS_EMULATOR_HOST",
   };
+  cfg.functions_tasks_virtual = true;
   cfg.functions_dir = fn_dir;
   cfg.ready_file = ready_path;
   cfg.pinned_clock = true;
@@ -12732,6 +12733,50 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+
+  /* A future task stays pending across a worker tick and does not make the current instant busy. */
+  femu_i128_t due;
+  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
+                              femu_i128_from_sec_nanos(2, 0U), &due));
+  char schedule[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(due, false, schedule, NULL) == FEMU_CLOCK_OK);
+  /* The earlier accepted and refused local POSTs already reserved IDs 1 and 2. */
+  char task_body[512];
+  for (unsigned named = 0U; named < 2U; named++) {
+    const char *name = named == 0U ? "\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/3\"," : "";
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"task\":{%s\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}",
+                        name, schedule);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    CHECK(strstr((const char *)resp, named == 0U ? "/taskDelivery/tasks/3" : "/taskDelivery/tasks/4") != NULL);
+  }
+
+  static const char task_get[] =
+      "GET /demo-m7/us-central1/taskReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  static const char task_await[] =
+      "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+      "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"calls\":[]") != NULL);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advance HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":2}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
+  const char *first = strstr((const char *)resp, "\"id\":\"3\"");
+  const char *second = strstr((const char *)resp, "\"id\":\"4\"");
+  CHECK(rlen > 0U && first != NULL && second != NULL && first < second);
 
   femu_server_destroy(&srv);
 

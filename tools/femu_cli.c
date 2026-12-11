@@ -1124,6 +1124,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     if (o->storage_rules == NULL) return false;
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
   }
+  cfg->functions_tasks_virtual = c->functions_tasks_virtual;
   if (c->functions_source[0] != '\0') cfg->functions_dir = c->functions_source;
   if (c->appcheck_json != NULL) cfg->appcheck_config_json = c->appcheck_json;
   if (c->storage_settings != NULL) {

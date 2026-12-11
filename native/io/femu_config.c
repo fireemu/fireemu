@@ -640,7 +640,22 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   const femu_json_val_t *source = member(f, "source");
   if (source != NULL && !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
-  static const char *const k_read[] = {"source", "taskNameReuse"};
+  const femu_json_val_t *clock = member(f, "clock");
+  if (clock != NULL) {
+    if (clock->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions.clock must be an object");
+    const femu_json_val_t *tasks = member(clock, "tasks");
+    if (tasks != NULL) {
+      if (tasks->kind != FEMU_JSON_STRING ||
+          (!femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("real")) &&
+           !femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual")))) {
+        return cfg_fail(c, "functions.clock.tasks must be \"real\" or \"virtual\"");
+      }
+      c->cfg->functions_tasks_virtual = femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual"));
+    }
+    static const char *const k_clock_read[] = {"tasks"};
+    note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
+  }
+  static const char *const k_read[] = {"source", "taskNameReuse", "clock"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

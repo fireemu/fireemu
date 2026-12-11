@@ -2967,6 +2967,7 @@ const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox
   for (uint32_t i = 0U; i < ob->active_count; i++) {
     femu_fn_event_record_t *rec = &ob->active[i];
     if (rec->state != FEMU_FN_EV_PENDING) continue;
+    if (rec->next_due_ms > now_ms && strcmp(rec->trigger_type, "tasks") == 0) continue;
 
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
