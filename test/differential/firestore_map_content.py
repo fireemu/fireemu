@@ -132,6 +132,12 @@ def collect(binary, profile, reference, rows, records, directory):
     with server(binary, profile, reference) as host:
         recorded_differences = r10(host, records)
     with server(binary, profile, reference) as host:
+        for label, entries in (("invalid child", [("__bad__", integer("bad"))]),
+                               ("invalid sibling", [("__type__", integer(1)), ("zzz", integer("bad"))])):
+            value = mapping(entries)
+            name = RESOURCE + "/precedence/sample"
+            observations[("REST", label, "write")] = request(host, "POST", DOCS + ":commit", write(name, value))
+            observations[("REST", label, "query")] = request(host, "POST", DOCS + ":runQuery", query("precedence", value))
         for i, row in enumerate(rows):
             collection = f"mapContent{i}"
             relative = "/" + collection + "/sample"
