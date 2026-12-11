@@ -301,6 +301,14 @@ static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
   return ms >= 0 ? (uint64_t)ms : 0ULL;
 }
 
+static uint64_t rt_task_now_ms(const femu_fn_runtime_t *rt) {
+  if (!rt->srv->functions_tasks_virtual) return rt_mono_ms();
+  femu_u128_t elapsed = femu_vclock_elapsed_nanos(&rt->srv->clock, rt_mono_ns());
+  unsigned __int128 nanos = ((unsigned __int128)elapsed.hi << 64) | elapsed.lo;
+  unsigned __int128 millis = nanos / 1000000U;
+  return millis <= UINT64_MAX ? (uint64_t)millis : UINT64_MAX;
+}
+
 static void rt_format_i128_decimal(femu_i128_t v, char out[48]) {
   __int128 x = femu_i128_to_native(v);
   if (x == 0) {
@@ -983,7 +991,10 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
       }
       uint64_t seq = rt->inflight_bg_seq_id;
       rt->has_inflight_bg = false;
-      (void)femu_fn_outbox_complete(&rt->outbox, seq, ok, err_cstr, rt_now_virtual_ms(rt));
+      const femu_json_val_t *status = femu_json_object_get(&root, femu_slice_from_cstr("taskStatus"));
+      uint16_t code = status && status->kind == FEMU_JSON_INT64 && status->u.int64_val >= 100 && status->u.int64_val <= 999
+                          ? (uint16_t)status->u.int64_val : 0U;
+      (void)femu_fn_outbox_complete_at(&rt->outbox, seq, ok, err_cstr, rt_now_virtual_ms(rt), rt_task_now_ms(rt), code);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
     const femu_json_val_t *jran = femu_json_object_get(&root, femu_slice_from_cstr("ran"));
@@ -1005,7 +1016,7 @@ static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
-  femu_fn_outbox_on_worker_crash(&rt->outbox, reason, now_v_ms);
+  femu_fn_outbox_on_worker_crash_at(&rt->outbox, reason, now_v_ms, rt_task_now_ms(rt));
   rt_stop_worker(rt);
   if (rt_is_stopping(rt)) {
     return;
@@ -3451,14 +3462,14 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 1. Fire due Cron/Groc schedules when following real time & promote due retries */
   rt_advance_due_schedules(rt, now_ms_i64, now_v_ms, true);
-  (void)femu_fn_outbox_promote_due_retries(&rt->outbox, now_v_ms);
+  (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_v_ms, rt_task_now_ms(rt));
 
   /* 2. Check active background invocation deadline */
   if (rt->has_inflight_bg && now_m_ms >= rt->inflight_bg_deadline_mono_ms) {
     if (rt->inflight_bg_task) {
       rt->has_inflight_bg = false;
-      (void)femu_fn_outbox_complete(&rt->outbox, rt->inflight_bg_seq_id, false,
-                                    "task dispatch deadline exceeded", now_v_ms);
+      (void)femu_fn_outbox_complete_at(&rt->outbox, rt->inflight_bg_seq_id, false,
+                                       "task dispatch deadline exceeded", now_v_ms, rt_task_now_ms(rt), 0U);
     } else {
       rt_recover_after_worker_death(rt, "background function execution timed out");
     }
@@ -3478,7 +3489,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 4. Dispatch next `Pending` background event if worker is ready and idle */
   if (rt->hello_received && !rt->has_inflight_bg && rt->outbox.pending_count > 0U) {
-    const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&rt->outbox, now_v_ms, now_inst);
+    const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next_at(&rt->outbox, now_v_ms, now_inst, rt_task_now_ms(rt));
     if (rec) {
       fn_dynbuf_t inv;
       fn_db_init(&inv, rec->event_json_len + rec->params_json_len + 256U);
@@ -3490,9 +3501,13 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       fn_db_put_json_str(&inv, rec->entry_point, strlen(rec->entry_point));
       fn_db_puts(&inv, ",\"trigger\":");
       fn_db_put_json_str(&inv, rec->trigger_type, strlen(rec->trigger_type));
-      bool task = strcmp(rec->trigger_type, "tasks") == 0;
+      bool task = rec->task_dispatch;
       fn_db_printf(&inv, ",\"attempt\":%u", rec->attempt);
-      if (task) fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\"", rec->task_deadline_seconds);
+      if (task) {
+        fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\",\"taskExecutionCount\":%u",
+                     rec->task_deadline_seconds, rec->task_execution_count);
+        if (rec->task_previous_response != 0U) fn_db_printf(&inv, ",\"taskPreviousResponse\":%u", (unsigned)rec->task_previous_response);
+      }
       fn_db_puts(&inv, ",\"event\":");
       fn_db_append(&inv, rec->event_json, rec->event_json_len);
       if (rec->params_json && rec->params_json_len > 0U) {
@@ -3509,7 +3524,8 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rt->inflight_bg_deadline_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
                                                : now_m_ms + (uint64_t)rec->timeout_ms;
       } else {
-        (void)femu_fn_outbox_complete(&rt->outbox, rec->seq_id, false, "IPC write failed", now_v_ms);
+        (void)femu_fn_outbox_complete_at(&rt->outbox, rec->seq_id, false, "IPC write failed",
+                                          now_v_ms, rt_task_now_ms(rt), 0U);
       }
       fn_db_free(&inv);
     }
@@ -3584,7 +3600,7 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
   }
 
   /* 2. Promote any `RetryWaiting` events whose `next_due_ms <= now_ms` */
-  (void)femu_fn_outbox_promote_due_retries(&rt->outbox, now_ms);
+  (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_ms, rt_task_now_ms(rt));
 
   /* 3. Enqueue due `Schedule` catch-up runs (`MAX_CATCH_UP_RUNS = 1000`, preserving cursor on capacity failure) */
   rt_advance_due_schedules(rt, now_ms_i64, now_ms, forward_progress);
@@ -3848,8 +3864,10 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   const femu_json_val_t *deadline = rt_task_field(task, "dispatchDeadline");
   uint64_t deadline_seconds = femu_fn_task_emulator_deadline_seconds(
       deadline != NULL && deadline->kind == FEMU_JSON_STRING ? deadline->u.str_val : (femu_slice_t){0});
+  uint64_t retry_budget = queue->task_queue.has_max_retry_ms ? queue->task_queue.max_retry_ms : 0U;
+  uint32_t attempts = queue->task_queue.max_attempts == 0U ? 1U : queue->task_queue.max_attempts;
   delivery.retry_policy = (femu_fn_retry_policy_t){
-      .max_attempts = queue->task_queue.max_attempts == 0U ? 1U : queue->task_queue.max_attempts,
+      .max_attempts = retry_budget > 0U ? UINT32_MAX : attempts,
       .min_backoff_ms = queue->task_queue.min_backoff_ms,
       .max_backoff_ms = queue->task_queue.max_backoff_ms,
       .max_doublings = queue->task_queue.max_doublings,
@@ -3860,7 +3878,10 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
                              now, &seq_id) && seq_id != 0U;
   if (accepted) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
+    record->task_dispatch = true;
     record->task_deadline_seconds = deadline_seconds;
+    record->task_attempt_limit = attempts;
+    record->task_retry_budget_ms = retry_budget;
     if (rt->srv->functions_tasks_virtual) {
       record->task_has_schedule = true;
       record->task_schedule = due;
@@ -4072,7 +4093,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     uint32_t worker_ran = 0U;
     uint32_t worker_pending = 0U;
     if (rt) {
-      promoted = femu_fn_outbox_promote_due_retries(&rt->outbox, rt_now_virtual_ms(rt));
+      promoted = femu_fn_outbox_promote_due_retries_at(&rt->outbox, rt_now_virtual_ms(rt), rt_task_now_ms(rt));
       if (rt->hello_received && rt->stdin_fd >= 0) {
         const char *cmd = "{\"type\":\"clock:runDue\",\"invocationId\":\"rundue\",\"budget\":1000}";
         rt->waiting_clock_ran = true;

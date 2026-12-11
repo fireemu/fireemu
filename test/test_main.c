@@ -11841,6 +11841,59 @@ static void m7_write_text_file(const char *dir, const char *rel_name, const char
   fclose(fp);
 }
 
+static void check_functions_task_retry(void) {
+  FILE *table = fopen("verification/pict/functions-tasks-retry.tsv", "r");
+  char row[96];
+  CHECK(table != NULL && fgets(row, sizeof(row), table) != NULL);
+  unsigned rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    char outcome[20], attempt[20], entry[20];
+    CHECK(sscanf(row, "%19s %19s %19s", outcome, attempt, entry) == 3);
+    bool task = strcmp(entry, "Task") == 0;
+    bool success = strcmp(outcome, "Success") == 0;
+    bool expired = strcmp(attempt, "Expired") == 0;
+    bool extended = strcmp(attempt, "Extended") == 0;
+    uint16_t status = strcmp(outcome, "ClientResponse") == 0 ? 404U :
+                      strcmp(outcome, "ServerResponse") == 0 ? 503U : 0U;
+
+    femu_fn_outbox_t ob;
+    femu_fn_outbox_init(&ob);
+    femu_fn_def_t def = {.retry_policy = {.max_attempts = 3U, .min_backoff_ms = 1000U,
+                                         .max_backoff_ms = 10000U, .max_doublings = 1U}};
+    uint64_t seq = 0U;
+    CHECK(femu_fn_outbox_enqueue(&ob, &def, task ? "tasks" : "firestore", "one", "{}", 2U,
+                                  NULL, 0U, 10000U, &seq) && seq != 0U);
+    femu_fn_event_record_t *rec = &ob.active[0];
+    rec->task_dispatch = task;
+    rec->task_attempt_limit = extended || expired ? 1U : 3U;
+    rec->task_retry_budget_ms = extended || expired ? 4500U : 0U;
+    rec->task_execution_count = 2U;
+    rec->task_previous_response = 409U;
+    CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10000U, femu_i128_zero(), 0U) != NULL);
+    uint64_t completed_at = expired ? 4501U : extended ? 3000U : 0U;
+    CHECK(femu_fn_outbox_complete_at(&ob, seq, success, "fixture", 10000U, completed_at, status));
+    bool terminal = success || (task && expired);
+    CHECK(ob.active_count == (terminal ? 0U : 1U));
+    const femu_fn_event_record_t *out = terminal ? &ob.history[0] : &ob.active[0];
+    CHECK(out->task_previous_response == (task && status != 0U ? status : 409U));
+    CHECK(out->task_execution_count == (task && status == 404U ? 3U : 2U));
+    if (!terminal) {
+      uint64_t due = task ? (extended ? 4500U : 2000U) : 11000U;
+      CHECK(out->next_due_ms == due);
+      CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10000U, due - 1U) == 0U);
+      if (task && extended && status == 0U) {
+        CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10000U, due + 1U) == 0U);
+        CHECK(ob.active_count == 0U && ob.retry_waiting_count == 0U);
+      } else {
+        CHECK(femu_fn_outbox_promote_due_retries_at(&ob, task ? 10000U : due, due) == 1U);
+      }
+    }
+    femu_fn_outbox_destroy(&ob);
+    rows++;
+  }
+  CHECK(fclose(table) == 0 && rows >= 6U);
+}
+
 static void check_functions_task_manifest(void) {
   const char manifest[] =
       "{\"functions\":["
@@ -11887,6 +11940,7 @@ static void check_functions_task_manifest(void) {
 
 static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void) {
   check_functions_task_manifest();
+  check_functions_task_retry();
   /* --- Part A: Ring buffer wraparound & loop-rate warning unit checks --- */
   {
     femu_fn_def_t def;

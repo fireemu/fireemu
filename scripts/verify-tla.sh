@@ -83,7 +83,7 @@ FEMU_SUMMARY_RE='^tla-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 schedule_tlc ResumableUploadOob "$TLC_WORKERS_HEAVY"
 for name in ArenaCheckpointWorld CowSnapshotStore VirtualClockTimers H2StreamMux CelRulesLifecycle \
-            FirestoreTxListen FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline BlockingAuthRevalidation RunnerSecretEnvQueue \
+            FirestoreTxListen FunctionsOutboxLifecycle FunctionsDiscovery FunctionsTasksPort FunctionsTaskDeadline FunctionsTaskRetry BlockingAuthRevalidation RunnerSecretEnvQueue \
             BlockingAuthNewAccount FirestoreTxLocks; do
   schedule_tlc "$name" "$TLC_WORKERS_LIGHT"
 done
@@ -92,6 +92,9 @@ schedule_tlc_violation FunctionsTasksPort direct AuthorizedDelivery
 schedule_tlc_violation FunctionsTasksPort schedule NotEarly
 schedule_tlc_violation FunctionsTaskDeadline restart TaskDeadlinePreservesWorker
 schedule_tlc_violation FunctionsTaskDeadline short NeverPremature
+schedule_tlc_violation FunctionsTaskRetry previous LastActualResponse
+schedule_tlc_violation FunctionsTaskRetry early NoEarlyRetry
+schedule_tlc_violation FunctionsTaskRetry budget WithinBudget
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
 schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle

@@ -1,0 +1,3 @@
+Outcome: Success, ClientResponse, ServerResponse, Transport
+Attempt: BelowLimit, Extended, Expired
+Entry: Task, Background

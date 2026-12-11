@@ -481,3 +481,21 @@ void proof_functions_task_deadline_ms(void) {
   assert(femu_fn_task_watchdog_deadline_ms(UINT64_MAX - 1000U, 0U) == UINT64_MAX);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_task_backoff(void) {
+  uint32_t min_ms = nondet_u32(), max_ms = nondet_u32();
+  uint32_t doubling = nondet_u32(), failed = nondet_u32();
+  __CPROVER_assume(min_ms < 128U && max_ms < 1024U && doubling <= 6U && failed <= 6U);
+  femu_fn_retry_policy_t policy = {.min_backoff_ms = min_ms, .max_backoff_ms = max_ms, .max_doublings = doubling};
+  uint64_t unit = min_ms;
+  for (uint32_t i = 0U; i < doubling && i < failed; i++) unit *= 2U;
+  uint64_t expected = unit;
+  for (uint32_t i = doubling; i < failed; i++) expected += unit;
+  if (expected > max_ms) expected = max_ms;
+  assert(fn_task_backoff_ms(&policy, failed) == expected);
+  policy = (femu_fn_retry_policy_t){.min_backoff_ms = UINT64_MAX - 1U, .max_backoff_ms = UINT64_MAX,
+                                   .max_doublings = UINT32_MAX};
+  assert(fn_task_backoff_ms(&policy, UINT32_MAX) == UINT64_MAX);
+}
+#endif
