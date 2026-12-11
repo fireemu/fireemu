@@ -782,10 +782,58 @@ static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bo
   (void)femu_sbuf_put_byte(b, ']');
 }
 
+/* The CLI backup contains phone factors first and uses millisecond timestamps in both profiles. */
+static bool auth_put_artifact_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, femu_arena_t *arena) {
+  (void)femu_sbuf_put_byte(b, '[');
+  bool comma = false;
+  for (unsigned pass = 0U; pass < 2U; pass++) {
+    for (size_t i = 0U; i < factors->u.array_val.count; i++) {
+      const femu_json_val_t *factor = &factors->u.array_val.items[i];
+      femu_slice_t phone = auth_json_str_member(factor, "phoneInfo");
+      if ((phone.ptr == NULL) != (pass == 1U)) continue;
+      femu_i128_t when;
+      char text[FEMU_RFC3339_MAX_BYTES + 8U];
+      if (femu_parse_rfc3339(auth_json_str_member(factor, "enrolledAt"), &when, NULL) != FEMU_CLOCK_OK) return false;
+      size_t len = auth_format_millis_rfc3339(auth_instant_millis(when), false, text);
+      if (len == 0U) return false;
+      if (comma) (void)femu_sbuf_put_byte(b, ',');
+      comma = true;
+      (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
+      (void)femu_sbuf_put_json_str(b, auth_json_str_member(factor, "mfaEnrollmentId"));
+      femu_slice_t name = auth_json_str_member(factor, "displayName");
+      if (name.ptr != NULL) {
+        (void)femu_sbuf_puts(b, ",\"displayName\":");
+        (void)femu_sbuf_put_json_str(b, name);
+      }
+      (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
+      (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes((const uint8_t *)text, len));
+      if (phone.ptr != NULL) {
+        (void)femu_sbuf_puts(b, ",\"phoneInfo\":");
+        (void)femu_sbuf_put_json_str(b, phone);
+        (void)femu_sbuf_puts(b, ",\"unobfuscatedPhoneInfo\":");
+        (void)femu_sbuf_put_json_str(b, phone);
+      } else {
+        femu_slice_t key = auth_json_str_member(factor, "totpSecret");
+        size_t cap = key.len / 8U * 5U + key.len % 8U * 5U / 8U;
+        uint8_t *bytes = cap == 0U ? NULL : (uint8_t *)femu_arena_alloc_aligned(arena, cap, 1U);
+        size_t byte_count;
+        if (key.ptr == NULL || (cap > 0U && bytes == NULL) || !femu_base32_decode(key, bytes, cap, &byte_count) ||
+            femu_base32_encode(femu_slice_from_bytes(bytes, byte_count), arena, &key) != FEMU_CRYPTO_OK) return false;
+        (void)femu_sbuf_puts(b, ",\"totpInfo\":{\"sharedSecretKey\":");
+        (void)femu_sbuf_put_json_str(b, key);
+        (void)femu_sbuf_put_byte(b, '}');
+      }
+      (void)femu_sbuf_put_byte(b, '}');
+    }
+  }
+  return femu_sbuf_put_byte(b, ']');
+}
+
 /* One `users[]` element of a lookup, a download or a query. A member without a value is absent, the password
  * hash is the redacted marker, and the stored session epoch and parsed claims are not part of it. Returns
  * `false` only when out of memory. */
-static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu_arena_t *arena, femu_profile_kind_t profile) {
+static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu_arena_t *arena,
+                                  femu_profile_kind_t profile, bool cli_artifact) {
   (void)femu_sbuf_puts(b, "{\"localId\":");
   (void)femu_sbuf_put_json_str(b, u->uid);
   auth_put_optional_str(b, ",\"email\":", u->email);
@@ -818,7 +866,11 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   if (u->custom_auth) (void)femu_sbuf_puts(b, ",\"customAuth\":true");
   if (u->mfa_factors != NULL) {
     (void)femu_sbuf_puts(b, ",\"mfaInfo\":");
-    auth_put_mfa_info(b, u->mfa_factors, false);
+    if (cli_artifact) {
+      if (!auth_put_artifact_mfa_info(b, u->mfa_factors, arena)) return false;
+    } else {
+      auth_put_mfa_info(b, u->mfa_factors, false);
+    }
   }
   (void)femu_sbuf_put_byte(b, '}');
   return true;
@@ -840,7 +892,7 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
   if (comma_before) (void)femu_sbuf_put_byte(b, ',');
-  if (!auth_put_account_info(b, &rec, arena, profile)) return false;
+  if (!auth_put_account_info(b, &rec, arena, profile, false)) return false;
   *out_written = true;
   return true;
 }
@@ -4850,8 +4902,114 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   return NULL;
 }
 
-/* The first artifact slice admits only ordinary, credential-free accounts. Errors never include their values. */
-static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena,
+static bool auth_artifact_fields_known(const femu_json_val_t *object, const char *const *keys, size_t count) {
+  if (object->kind != FEMU_JSON_OBJECT) return false;
+  for (size_t i = 0U; i < object->u.object_val.count; i++) {
+    femu_slice_t key = object->u.object_val.members[i].key;
+    size_t j = 0U;
+    while (j < count && !femu_slice_eq(key, femu_slice_from_cstr(keys[j]))) j++;
+    if (j == count) return false;
+  }
+  return true;
+}
+
+static bool auth_artifact_optional_text(const femu_json_val_t *object, const char *key, femu_slice_t *out) {
+  const femu_json_val_t *value = femu_json_object_get(object, femu_slice_from_cstr(key));
+  *out = auth_json_str_member(object, key);
+  return value == NULL || out->ptr != NULL;
+}
+
+/* File input ignores Base32 padding anywhere and re-encodes the decoded bytes in canonical form. */
+static bool auth_artifact_totp_key(femu_slice_t in, femu_arena_t *arena, femu_slice_t *out) {
+  uint8_t encoded[103];
+  size_t len = 0U;
+  for (size_t i = 0U; i < in.len; i++) {
+    uint8_t ch = in.ptr[i];
+    if (ch == (uint8_t)'=') continue;
+    if (len == sizeof(encoded)) return false;
+    encoded[len++] = ch >= (uint8_t)'a' && ch <= (uint8_t)'z' ? (uint8_t)(ch - 'a' + 'A') : ch;
+  }
+  uint8_t bytes[64];
+  size_t byte_count;
+  return femu_base32_decode(femu_slice_from_bytes(encoded, len), bytes, sizeof(bytes), &byte_count) &&
+         byte_count >= 16U && femu_base32_encode(femu_slice_from_bytes(bytes, byte_count), arena, out) == FEMU_CRYPTO_OK;
+}
+
+static bool auth_artifact_read_factor(const femu_json_val_t *factor, const auth_user_rec_t *rec,
+                                      bool production, size_t index, femu_sbuf_t *buffer, femu_arena_t *arena,
+                                      femu_slice_t *id) {
+  static const char *const keys[] = {"mfaEnrollmentId", "displayName", "phoneInfo", "unobfuscatedPhoneInfo",
+                                     "enrolledAt", "totpInfo"};
+  femu_slice_t name, phone, clear_phone, time;
+  if (!auth_artifact_fields_known(factor, keys, sizeof(keys) / sizeof(keys[0])) ||
+      !auth_artifact_optional_text(factor, "mfaEnrollmentId", id) ||
+      !auth_artifact_optional_text(factor, "displayName", &name) || auth_has_control_character(name) ||
+      !auth_artifact_optional_text(factor, "phoneInfo", &phone) ||
+      !auth_artifact_optional_text(factor, "unobfuscatedPhoneInfo", &clear_phone) ||
+      !auth_artifact_optional_text(factor, "enrolledAt", &time)) return false;
+  if (id->len == 0U) {
+    char suffix[32];
+    int n = snprintf(suffix, sizeof(suffix), "-factor-%zu", index);
+    if (n <= 0 || (size_t)n >= sizeof(suffix)) return false;
+    femu_sbuf_t generated;
+    femu_sbuf_init(&generated, arena, 128U);
+    (void)femu_sbuf_put(&generated, rec->uid.ptr, rec->uid.len);
+    (void)femu_sbuf_put(&generated, (const uint8_t *)suffix, (size_t)n);
+    if (!femu_sbuf_finish_arena(&generated, id)) return false;
+  }
+  int64_t millis = rec->created_at_ms % 1000LL;
+  if (millis < 0LL) millis += 1000LL;
+  femu_i128_t when = femu_i128_from_sec_nanos(auth_millis_whole_second(rec->created_at_ms), (uint32_t)millis * 1000000U);
+  if (time.ptr != NULL && femu_parse_rfc3339(time, &when, NULL) != FEMU_CLOCK_OK) return false;
+  const femu_json_val_t *totp = femu_json_object_get(factor, femu_slice_from_cstr("totpInfo"));
+  femu_slice_t secret = {0};
+  if (totp != NULL) {
+    static const char *const totp_fields[] = {"sharedSecretKey"};
+    if (!auth_artifact_fields_known(totp, totp_fields, 1U) ||
+        !auth_artifact_optional_text(totp, "sharedSecretKey", &secret)) return false;
+  }
+  if (secret.ptr == NULL) {
+    if (clear_phone.ptr != NULL) phone = clear_phone;
+    if (phone.ptr == NULL) return false;
+    auth_put_stored_phone_factor(buffer, *id, name, when, production, phone);
+  } else {
+    char when_text[FEMU_RFC3339_MAX_BYTES];
+    size_t len;
+    if (!auth_artifact_totp_key(secret, arena, &secret) ||
+        femu_format_rfc3339(when, production, when_text, &len) != FEMU_CLOCK_OK) return false;
+    auth_put_stored_totp_factor(buffer, *id, name, femu_slice_from_bytes((const uint8_t *)when_text, len), secret, NULL);
+  }
+  return true;
+}
+
+static bool auth_artifact_read_factors(const femu_json_val_t *row, auth_user_rec_t *rec,
+                                       bool production, femu_arena_t *arena) {
+  const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
+  if (items == NULL) return true;
+  if (items->kind != FEMU_JSON_ARRAY || items->u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) return false;
+  size_t count = items->u.array_val.count;
+  if (count == 0U) return true;
+  femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  femu_sbuf_t buffer;
+  femu_sbuf_init(&buffer, arena, 256U);
+  (void)femu_sbuf_put_byte(&buffer, '[');
+  for (size_t i = 0U; i < count; i++) {
+    if (i > 0U) (void)femu_sbuf_put_byte(&buffer, ',');
+    if (!auth_artifact_read_factor(&items->u.array_val.items[i], rec, production, i, &buffer, arena, &ids[i])) {
+      femu_sbuf_free(&buffer);
+      return false;
+    }
+  }
+  if (auth_import_duplicate_factor_ids(ids, count)) {
+    femu_sbuf_free(&buffer);
+    return false;
+  }
+  (void)femu_sbuf_put_byte(&buffer, ']');
+  return femu_sbuf_finish_arena(&buffer, &rec->mfa_factors_json);
+}
+
+/* An ordinary backup can include enrolled factors without other credential or session data. */
+static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena, bool production,
                                                auth_user_rec_t *rec, bool *has_account) {
   femu_json_val_t parsed;
   const char *invalid = "invalid ordinary Auth account artifact";
@@ -4868,14 +5026,9 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
   const femu_json_val_t *row = &users->u.array_val.items[0];
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
-      "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince",
+      "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
   };
-  for (size_t i = 0U; i < row->u.object_val.count; i++) {
-    femu_slice_t key = row->u.object_val.members[i].key;
-    size_t known = 0U;
-    while (known < sizeof(keys) / sizeof(keys[0]) && !femu_slice_eq(key, femu_slice_from_cstr(keys[known]))) known++;
-    if (known == sizeof(keys) / sizeof(keys[0])) return "unsupported Auth account fields";
-  }
+  if (!auth_artifact_fields_known(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   memset(rec, 0, sizeof(*rec));
   femu_slice_t unused_claims;
   if (auth_read_import_profile(row, rec, &unused_claims) != NULL ||
@@ -4883,6 +5036,7 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
       !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
     return invalid;
   }
+  if (!auth_artifact_read_factors(row, rec, production, arena)) return "invalid Auth MFA artifact";
   rec->has_created_at = true;
   rec->has_valid_since = true;
   rec->admin_created = true;
@@ -4898,13 +5052,13 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena) {
   auth_user_rec_t rec;
   bool has_account;
-  return auth_read_artifact_accounts(document, arena, &rec, &has_account);
+  return auth_read_artifact_accounts(document, arena, false, &rec, &has_account);
 }
 
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena) {
   auth_user_rec_t rec;
   bool has_account = false;
-  const char *refusal = auth_read_artifact_accounts(document, arena, &rec, &has_account);
+  const char *refusal = auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), &rec, &has_account);
   if (refusal != NULL || !has_account) return refusal;
   rec.token_version = svc->next_token_version;
   femu_cow_btree_t staged;
@@ -4945,15 +5099,15 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
   if (auth_has_password(&rec) || rec.phone_number.len != 0U || rec.provider_count != 0U ||
-      rec.mfa_factors != NULL || rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
+      rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
       rec.has_last_login_at || rec.has_last_refresh_at || !rec.has_created_at || !rec.has_valid_since) {
     export->error = "unsupported Auth account fields";
     return false;
   }
   rec.admin_created = true;
   rec.email_verified_recorded = true;
-  export->written = auth_put_account_info(export->output, &rec, export->arena, FEMU_PROFILE_EMULATOR);
-  if (!export->written) export->error = "out of memory";
+  export->written = auth_put_account_info(export->output, &rec, export->arena, FEMU_PROFILE_EMULATOR, true);
+  if (!export->written) export->error = "could not serialize the Auth account or its MFA factors";
   return export->written;
 }
 
@@ -5516,7 +5670,7 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
   (void)femu_sbuf_put(&rb, count_text, (size_t)cn);
   for (size_t i = 0U; i < page; i++) {
     (void)femu_sbuf_puts(&rb, i == 0U ? ",\"userInfo\":[" : ",");
-    if (!auth_put_account_info(&rb, &rows[first + i].rec, arena, svc->profile.kind)) {
+    if (!auth_put_account_info(&rb, &rows[first + i].rec, arena, svc->profile.kind, false)) {
       femu_sbuf_free(&rb);
       return auth_reply_oom(arena, AUTH_OUT);
     }
@@ -8545,7 +8699,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         auth_user_rec_t rec;
         parse_stored_user(&stored_user, &rec);
         if (listed > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-        if (!auth_download_hash_material(svc, &rec, arena) || !auth_put_account_info(&rb, &rec, arena, svc->profile.kind)) {
+        if (!auth_download_hash_material(svc, &rec, arena) || !auth_put_account_info(&rb, &rec, arena, svc->profile.kind, false)) {
           femu_sbuf_free(&rb);
           return auth_reply_oom(arena, AUTH_OUT);
         }
@@ -8749,7 +8903,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, ",\"userInfo\":[");
       for (uint64_t i = 0ULL; i < win_cnt; i++) {
         if (i > 0ULL) (void)femu_sbuf_put_byte(&rb, ',');
-        if (!auth_put_account_info(&rb, &rows[(size_t)win_st + (size_t)i].rec, arena, svc->profile.kind)) {
+        if (!auth_put_account_info(&rb, &rows[(size_t)win_st + (size_t)i].rec, arena, svc->profile.kind, false)) {
           femu_sbuf_free(&rb);
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }

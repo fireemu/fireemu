@@ -357,6 +357,8 @@ CliAuthDynamicProject models preservation of supported project values, omitted-m
 
 CliAuthEffectiveSettings checks that explicit startup settings take precedence at import, the current ordinary project configuration survives default reset, and a named project keeps the ordinary settings it received at creation. The Rust comparison projects only the public settings and covers the recognized tenant sidecar, cross-profile startup, reset and named project inheritance. The drop-at-reset and drop-at-create variants violate the corresponding invariants.
 
+CliAuthMfaArtifact models staged restoration and file publication of enrolled factors. Its negative controls reject partial restore and exposure of private factor data through a public view. The CLI Rust comparison covers file-only TOTP material, factor order and millisecond formatting, phone aliases, cross-implementation replacement, private file modes, and preservation on refusals. The existing strict HTTP batch import still refuses TOTP enrollments. CBMC checks that the production file adapter rejects every input of up to five bytes and leaves its destination empty. The differential fixture exercises the 16- and 64-byte decoded limits.
+
 CliAuthTenantSidecar checks that the published sidecar records the effective enabled tenant setting and that reloading under the same profile preserves it. The historical strict-profile rule violates the export invariant. The public Rust comparison covers fresh and replacement artifacts across emulator, strict, and productionExact profiles.
 
 
