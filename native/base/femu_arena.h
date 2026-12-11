@@ -19,6 +19,30 @@
 #define FEMU_ARENA_MAX_TOTAL_BYTES 1099511627776ULL /* 1 TiB logical cap (2^40) */
 #endif
 
+/* ASan builds back every allocation with its own heap block (see `femu_arena.c`), so ASan's redzones catch a read or
+   write just outside an allocation, which inside one shared chunk it cannot see, and a rewind frees what it discards.
+   The offsets, chunks, budget and checkpoints stay exactly as in other builds. Normal, CBMC and PAL (`C2PULSE`) builds
+   compile none of it; define FEMU_ARENA_NO_ASAN_BLOCKS to turn it off in an ASan build. */
+#if !defined(C2PULSE) && !defined(FEMU_ARENA_NO_ASAN_BLOCKS) && !defined(FEMU_ARENA_ASAN)
+#if defined(__SANITIZE_ADDRESS__)
+#define FEMU_ARENA_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FEMU_ARENA_ASAN 1
+#endif
+#endif
+#endif
+#ifndef FEMU_ARENA_ASAN
+#define FEMU_ARENA_ASAN 0
+#endif
+
+#if FEMU_ARENA_ASAN
+typedef struct {
+  void *ptr;
+  size_t off; /* Logical start offset (`base_total + aligned_used`) */
+} femu_arena_asan_block_t;
+#endif
+
 typedef struct femu_arena_chunk {
   struct femu_arena_chunk *next;
   void *raw_alloc;
@@ -44,6 +68,11 @@ typedef struct {
   size_t baseline_off;
   uint64_t epoch;
   femu_arena_ckpt_t checkpoints[FEMU_ARENA_MAX_CHECKPOINTS];
+#if FEMU_ARENA_ASAN
+  femu_arena_asan_block_t *asan_blocks; /* Live blocks in allocation (= offset) order */
+  size_t asan_count;
+  size_t asan_cap;
+#endif
 } femu_arena_t;
 
 /* --- C-with-PAL verified arithmetic & state-transition kernels --- */
@@ -95,6 +124,22 @@ static inline bool femu_ckpt_keep_on_rebaseline(bool was_valid, uint64_t ckpt_of
   _ensures(return == (was_valid && ckpt_off >= new_base_off))
 {
   return was_valid && ckpt_off >= new_base_off;
+}
+
+/* The next capacity of the ASan block list once `cap` entries are full: at least 16, doubling, never past `limit`
+   (the most entries whose bytes fit in `size_t`). */
+static inline uint64_t femu_arena_blocks_next_cap(uint64_t cap, uint64_t limit)
+  _requires(cap < limit)
+  _ensures(return > cap && return <= limit)
+{
+  uint64_t next = 16ULL;
+  if (cap >= 16ULL) {
+    next = cap <= limit / 2ULL ? cap * 2ULL : limit;
+  }
+  if (next > limit) {
+    next = limit;
+  }
+  return next;
 }
 
 /* --- Public Arena Lifecycle & TestWorld Snapshot API --- */

@@ -28,6 +28,15 @@ Caching: every layer stores a success stamp keyed by the SHA-256 of the tool ver
 
 CBMC 6.11 miscompiles one shape: a pointer to a member array of a struct-array element chosen by a symbolic index, read through at a symbolic index (`const uint8_t *a = e[k].id; a[j]`), is rewritten to `e[0].id[k * sizeof(entry) + j]` and reads an unconstrained byte. It yields both spurious counterexamples and missed bugs, and no CBMC flag avoids it (found 2026-12-10 in the Pub/Sub ack-index harness, which now stores its entries in a flat byte array and catches four planted mutants). `bash verification/cbmc/tools/run_prog.sh [out-dir]` runs every registered harness with `--program-only` (no SAT, about 80 s with 4 jobs) and scans the result for the shape; it exits 1 and prints the places if any harness has it. Run it after adding or changing a harness. On 2026-12-10 all 59 harnesses scanned clean; the 15-line reproduction and the pre-fix ack-index harness are detected.
 
+## Arena allocation lifetime under AddressSanitizer
+
+ASan builds back each logical arena allocation with its own heap block. ASan checks accesses at allocation boundaries and detects accesses to blocks discarded by a rewind while they remain quarantined. Logical offsets, checkpoints, and budget accounting use the same chunk calculations as the ordinary allocator.
+
+- C with PAL verifies the arithmetic of `femu_arena_blocks_next_cap` under the portable pointer-width model. Its contract bounds the next capacity and ensures that the element count can increase without overflowing the table's byte size.
+- TLC checks the bounded `ArenaAsanBlocks` model across allocation, checkpoint, rebaseline, restore, reset, and destroy. In the model, successful allocations occupy an unpadded logical prefix. TLC checks that rewind frees only discarded blocks and preserves that prefix. The model abstracts away chunk placement, alignment padding, and allocator failure. The negative control that retains a block starting at the rewind target violates `LiveIsPrefix`.
+- `verification/pict/arena-asan.tsv` drives 38 tests across alignment, allocation size, access location, and lifetime. The ASan subprocesses check boundary and lifetime failures, and the ordinary test build executes the defined in-bounds cases. The gRPC test checks the complete error message after a scratch-arena reset.
+- The correspondence between the C allocator and the TLA+ model is by review and testing. The ASan runtime, allocator, and compiler instrumentation are trusted for the dynamic diagnostics. The production arena's existing CBMC harness exercises the ordinary allocator.
+
 ## Realtime Database unit 1 (`native/rtdb/`: keys, paths, numbers, push ids, server values, limits)
 
 | Layer | Scope | What is and is not shown |

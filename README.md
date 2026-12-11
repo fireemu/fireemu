@@ -98,6 +98,20 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
+### Reusing verified PAL results across worktrees
+
+Copy completed PAL success markers from a trusted, already verified worktree before running verification in a fresh one. The PAL verifier recomputes the key from the generated Pulse modules and the tool and script inputs. Missing or changed keys still run the proof.
+
+```sh
+verified_worktree=/path/to/verified/worktree
+mkdir -p build/pal-proof
+find "$verified_worktree/build/pal-proof" -maxdepth 1 -type f -name '*.ok' \
+  -exec cp -n {} build/pal-proof/ \;
+make verify-pal
+```
+
+For the same arena changes and three PAL jobs on macOS, a cold run took 925 seconds and a fresh worktree seeded with its 37 success markers took 43 seconds. Both runs reported 145 verified kernels and zero assumptions. Use `sh scripts/verify-pal.sh --no-cache` for an independent run.
+
 ### Mutation testing
 
 `sh scripts/run-mutation.sh [tmtc analyze options]` (what `make verify-mutation` runs) prepares the tree and runs `tmtc`. The test suites are grouped in `test/suites/*.suite` (each suite in exactly one group, checked by `scripts/check-test-suites.sh`); `tmtc` runs each group once to record which mutation sites it reaches, then replays a mutant against only those groups and stops at the first that kills it. Builds are incremental (objects under `build/obj/<compiler>/`), so a mutant that needs a rebuild recompiles one file, and `tmt.toml` runs 16 jobs, since the suites mostly wait on sockets and the Node worker. On the first 781 mutants of the compatibility work this took 5 min 45 s instead of 34 min 54 s, with identical verdicts. Do not rebuild `build/` in the same tree while `tmtc` runs: the probes run the instrumented binaries there.

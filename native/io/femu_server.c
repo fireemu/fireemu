@@ -2201,15 +2201,29 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
     try_flush_h2_stream_response(srv, c, st);
     return;
   }
+  /* `msg` may live in the scratch arena (a service's text such as `Document "<name>" not found.`): the reset below
+     discards it, and the percent-encoding would then overwrite the bytes it is still reading. Keep a copy. */
+  char *msg_copy = NULL;
+  size_t msg_len = msg != NULL ? strlen(msg) : 0U;
+  if (msg_len > 0U) {
+    msg_copy = (char *)malloc(msg_len);
+    if (msg_copy == NULL) {
+      conn_close(srv, c);
+      return;
+    }
+    memcpy(msg_copy, msg, msg_len);
+  }
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
-  if (!femu_grpc_encode_unary_response(&srv->scratch_arena,
-                                       st->sid,
-                                       grpc_status,
-                                       msg != NULL ? femu_slice_from_cstr(msg) : femu_slice_from_bytes(NULL, 0U),
-                                       NULL,
-                                       &frames) ||
-      !conn_queue_write(srv, c, frames.ptr, frames.len)) {
+  bool sent = femu_grpc_encode_unary_response(&srv->scratch_arena,
+                                              st->sid,
+                                              grpc_status,
+                                              femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len),
+                                              NULL,
+                                              &frames) &&
+              conn_queue_write(srv, c, frames.ptr, frames.len);
+  free(msg_copy);
+  if (!sent) {
     conn_close(srv, c);
     return;
   }
