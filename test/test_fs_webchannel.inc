@@ -24,6 +24,7 @@
   X(test_fs_webchannel_outbound_bounds) \
   X(test_fs_webchannel_batch_and_wait) \
   X(test_fs_webchannel_map_edges) \
+  X(test_fs_webchannel_input_bounds) \
   X(test_fs_webchannel_sid_collision) \
   X(test_fs_webchannel_server_live) \
   X(test_fs_webchannel_pict_rows) \
@@ -1110,6 +1111,117 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_map_edges(void) {
   }
 }
 
+/* The input bounds: the strict SID's base64 tail, `ofs` at u64's end and one past it, a one-byte map, the buffered
+ * map bytes at the bound and one over (on admission and on the rollback), and the head prefilter's partial lines. */
+static FEMU_TEST_NOINLINE void test_fs_webchannel_input_bounds(void) {
+  char sid[40];
+  /* Strict `Listen` SIDs are the 16 bytes in unpadded base64url: the 16th byte makes the last two characters (the
+   * fixture's bytes are 0x10..0x1d then the draw number). */
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    fswc_handshake(&t, FEMU_WC_LISTEN, "count=0", NULL, sid);
+    CHECK(strcmp(sid, "EBESExQVFhcYGRobHB0AAA") == 0);
+    fswc_handshake(&t, FEMU_WC_LISTEN, "count=0", NULL, sid);
+    CHECK(strcmp(sid, "EBESExQVFhcYGRobHB0AAQ") == 0);
+    fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+    CHECK(strcmp(sid, "101112131415161718191a1b1c1d0002") == 0);
+    fswc_close(&t);
+  }
+  /* `ofs` is a u64: its largest value names a map too far ahead; one more does not parse and counts as 0 (2456
+   * `unwrap_or(0)`); `ofs + n` past the end saturates (2468 `saturating_add`). */
+  {
+    fswc_t t;
+    fswc_open(&t, false, true);
+    t.stream.quiet = true;
+    fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=18446744073709551615&req0___data__=%7B%7D", NULL);
+    CHECK(t.reply.status == 400U && fswc_body_has(&t, "forward channel map id too far ahead"));
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=2&ofs=18446744073709551614&req1___data__=%7B%7D", NULL);
+    CHECK(t.reply.status == 400U && fswc_body_has(&t, "forward channel map id too far ahead"));
+    CHECK(t.stream.count == 0U);
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=18446744073709551616&req0___data__=1", NULL);
+    CHECK(t.reply.status == 200U && t.stream.count == 1U && strcmp(t.stream.maps[0], "1") == 0);
+    fswc_close(&t);
+  }
+  /* On admission, the maps at or after the first missing id count against the bound: 64 bytes buffered is kept, 65
+   * is refused before anything is stored. */
+  for (int over = 0; over < 2; over++) {
+    fswc_t t;
+    fswc_open(&t, false, true);
+    femu_wc_hub_set_map_byte_limit(t.hub, 64U);
+    t.stream.quiet = true;
+    fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL,
+                 "count=1&ofs=5&req0___data__=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", NULL);
+    CHECK(t.reply.status == 200U); /* 60 bytes held for id 5 */
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, over != 0 ? "count=1&ofs=2&req0___data__=yyyyy" : "count=1&ofs=2&req0___data__=yyyy",
+                 NULL);
+    if (over == 0) {
+      CHECK(t.reply.status == 200U);
+    } else {
+      CHECK(t.reply.status == 400U && fswc_body_has(&t, "forward channel buffers too many out-of-order map bytes"));
+    }
+    /* What drains does not count: maps 0 and 1 (valid) drain at once whatever their size. */
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL,
+                 "count=2&ofs=0&req0___data__=%5B%22aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%22%5D"
+                 "&req1___data__=%7B%7D",
+                 NULL);
+    CHECK(t.stream.count == 2U); /* (when kept, the malformed map 2 then stops the drain) */
+    CHECK(t.reply.status == (over != 0 ? 200U : 400U));
+    fswc_close(&t);
+  }
+  /* A malformed map stops the drain: what stays buffered at exactly the bound keeps this request's maps (the JSON
+   * error); one byte more takes them back (the bytes error). */
+  for (int over = 0; over < 2; over++) {
+    fswc_t t;
+    fswc_open(&t, false, true);
+    femu_wc_hub_set_map_byte_limit(t.hub, 64U);
+    t.stream.quiet = true;
+    fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL,
+                 "count=1&ofs=1&req0___data__=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", NULL); /* 40 bytes, id 1 */
+    CHECK(t.reply.status == 200U);
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL,
+                 over != 0 ? "count=1&ofs=0&req0___data__=yyyyyyyyyyyyyyyyyyyyyyyyy" /* 25 */
+                           : "count=1&ofs=0&req0___data__=yyyyyyyyyyyyyyyyyyyyyyyy", /* 24 */
+                 NULL);
+    CHECK(t.reply.status == 400U);
+    CHECK(fswc_body_has(&t, over != 0 ? "forward channel buffers too many out-of-order map bytes" : "invalid message JSON"));
+    /* Taken back, map 0 can be sent again; kept, a resend is a duplicate and map 0 still blocks. */
+    fswc_forward(&t, FEMU_WC_WRITE, sid, NULL, "count=1&ofs=0&req0___data__=%5B%5D", NULL);
+    if (over != 0) {
+      CHECK(t.stream.count == 1U && strcmp(t.stream.maps[0], "[]") == 0);
+    } else {
+      CHECK(t.stream.count == 0U);
+    }
+    fswc_close(&t);
+  }
+  /* The head prefilter: a channel path only once its request line reaches `?`, a space or a line end; a method of
+   * at most 16 bytes. */
+  static const struct {
+    const char *head;
+    bool channel;
+  } k_heads[] = {
+      {"POST /google.firestore.v1.Firestore/Write/channel?VER=8", true},
+      {"POST /google.firestore.v1.Firestore/Listen/channel HTTP/1.1", true},
+      {"POST /google.firestore.v1.Firestore/Write/channel\r\n", true},
+      {"POST /google.firestore.v1.Firestore/Write/channel", false}, /* not complete yet */
+      {"POST /google.firestore.v1.Firestore/Write/chann", false},
+      {"POST", false},
+      {"POST ", false},
+      {"", false},
+      {"ABCDEFGHIJKLMNOP /google.firestore.v1.Firestore/Write/channel?", true},  /* a 16-byte method */
+      {"ABCDEFGHIJKLMNOPQ /google.firestore.v1.Firestore/Write/channel?", false}, /* 17 bytes */
+      {"POST\r\n/google.firestore.v1.Firestore/Write/channel?", false},
+      {"POST /v1/projects/p/databases/(default)/documents:commit?", false},
+  };
+  for (size_t i = 0U; i < sizeof(k_heads) / sizeof(k_heads[0]); i++) {
+    const char *h = k_heads[i].head;
+    CHECK(femu_fs_webchannel_is_head((const uint8_t *)h, strlen(h)) == k_heads[i].channel);
+  }
+}
+
 /* A session id the entropy source repeats is refused rather than shared; the next draw opens a session. */
 static FEMU_TEST_NOINLINE void test_fs_webchannel_sid_collision(void) {
   for (int strict = 0; strict < 2; strict++) {
@@ -1569,6 +1681,47 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
     }
     close(fd);
     (void)femu_server_step(&srv, 1);
+  }
+  /* The drain counts the body bytes that came with the head, and only those: a body one byte over the bound is
+   * answered after its last byte, not 10 bytes before it. */
+  {
+    const size_t declared = FEMU_WC_MAX_FORM_BYTES_STRICT + 1U;
+    snprintf(req, sizeof(req),
+             "POST %s&RID=1&SID=nosuch&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+             "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %zu\r\n\r\n",
+             FSWC_PATH, declared);
+    fd = m7_connect_loopback(srv.bound_firestore_port);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, (socklen_t)sizeof(one)) == 0);
+#endif
+    size_t head_len = strlen(req);
+    char *all = malloc(head_len + declared);
+    CHECK(all != NULL);
+    memcpy(all, req, head_len);
+    memset(all + head_len, 'a', declared);
+    size_t total = head_len + declared;
+    size_t sent = 0U;
+    got = 0U;
+    resp[0] = '\0';
+    for (int spin = 0; spin < 400000 && sent < total - 10U; spin++) {
+      (void)femu_server_step(&srv, 0);
+      ssize_t w = send(fd, all + sent, total - 10U - sent, FSWC_SEND_FLAGS);
+      if (w > 0) sent += (size_t)w;
+      ssize_t r = read(fd, resp + got, sizeof(resp) - 1U - got);
+      if (r > 0) {
+        got += (size_t)r;
+        resp[got] = '\0';
+      }
+    }
+    CHECK(sent == total - 10U);
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 200, false);
+    CHECK(got == 0U);
+    m7_send_all(&srv, fd, all + sent, 10U);
+    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true);
+    CHECK(fswc_live_status(resp) == 400U && strcmp(fswc_live_body(resp), femu_wc_strict_unknown_session_body) == 0);
+    free(all);
+    close(fd);
   }
   femu_server_destroy(&srv);
 }

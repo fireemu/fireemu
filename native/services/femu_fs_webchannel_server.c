@@ -224,16 +224,10 @@ void femu_fs_webchannel_oversized(femu_server_t *srv, femu_conn_t *c, const femu
   } else {
     c->cors_origin_len = 0U;
   }
+  /* The wire parser admitted this `Content-Length` as strict decimal within u64 (a chunked body has none: 0). */
   uint64_t declared = 0U;
   femu_slice_t cl = request_header(req, "content-length");
-  for (size_t i = 0U; i < cl.len; i++) {
-    uint8_t d = cl.ptr[i];
-    if (d < (uint8_t)'0' || d > (uint8_t)'9' || declared > (UINT64_MAX - 9U) / 10U) {
-      declared = UINT64_MAX;
-      break;
-    }
-    declared = declared * 10U + (uint64_t)(d - (uint8_t)'0');
-  }
+  if (cl.len > 0U && !femu_wc_parse_u64(cl, &declared)) declared = UINT64_MAX;
   size_t head = 0U;
   for (size_t i = 0U; i + 3U < c->rlen; i++) {
     if (memcmp(c->rbuf + i, "\r\n\r\n", 4U) == 0) {

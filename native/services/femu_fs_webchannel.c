@@ -920,16 +920,17 @@ static bool draw_sid(femu_wc_hub_t *hub, bool base64, char out[33], size_t *len)
     }
     *len = 32U;
   } else {
+    /* Five whole groups of three bytes make 20 characters; the 16th byte makes the last two. */
     size_t n = 0U;
-    for (size_t i = 0U; i < 16U; i += 3U) {
-      uint32_t w = (uint32_t)raw[i] << 16;
-      if (i + 1U < 16U) w |= (uint32_t)raw[i + 1U] << 8;
-      if (i + 2U < 16U) w |= (uint32_t)raw[i + 2U];
+    for (size_t i = 0U; i < 15U; i += 3U) {
+      uint32_t w = ((uint32_t)raw[i] << 16) | ((uint32_t)raw[i + 1U] << 8) | (uint32_t)raw[i + 2U];
       out[n++] = k_b64[(w >> 18) & 63U];
       out[n++] = k_b64[(w >> 12) & 63U];
-      if (i + 1U < 16U) out[n++] = k_b64[(w >> 6) & 63U];
-      if (i + 2U < 16U) out[n++] = k_b64[w & 63U];
+      out[n++] = k_b64[(w >> 6) & 63U];
+      out[n++] = k_b64[w & 63U];
     }
+    out[n++] = k_b64[raw[15] >> 2];
+    out[n++] = k_b64[(raw[15] & 3U) << 4];
     *len = n;
   }
   out[*len] = '\0';
