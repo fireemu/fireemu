@@ -433,6 +433,10 @@ typedef struct {
 
 /* Picks the tenant a request is for (`strict_named_tenant`, `select_store`) and enters it. `true` when the request
  * was answered (a refusal); otherwise `scope->active` says whether it runs in a tenant. */
+/* Strict SAML reports malformed selectors before testing the declared key. */
+bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_arena_t *arena,
+                                      uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                                      femu_slice_t *out_body);
 bool auth_tenant_enter(femu_services_t *svc,
                        const femu_http1_req_t *req,
                        const femu_rest_path_t *rp,

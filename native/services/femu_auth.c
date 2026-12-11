@@ -7317,6 +7317,7 @@ static bool auth_refuse_caller(const femu_services_t *svc,
                                const femu_http1_req_t *req,
                                const femu_rest_path_t *rp,
                                const femu_qparams_t *qp,
+                               bool admin_bypass,
                                femu_arena_t *arena,
                                uint16_t *out_status,
                                const char **out_reason,
@@ -7359,6 +7360,8 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   /* A key a session declared selects that session's project (`api_key_project` 3477-3501); any other key is
    * refused, never taken for the default project's. */
   if (auth_project_api_key_registered(svc, key)) return false;
+  if (admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT &&
+      auth_tenant_saml_selector_refusal(req, rp, arena, AUTH_OUT)) return true;
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
 }
 
@@ -7425,7 +7428,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
     return true;
   }
-  if (auth_refuse_caller(svc, req, rp, qp, arena, AUTH_OUT)) return true;
+  if (auth_refuse_caller(svc, req, rp, qp, admin_bypass, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);
   }

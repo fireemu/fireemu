@@ -357,6 +357,43 @@ static void samlc_selector_row(const char *path, const char *selector, const cha
   sac_close(&e);
 }
 
+static void samlc_key_row(const char *selector, const char *value, const char *operation) {
+  sac_env_t e;
+  sat_open(&e, SAC_EXACT);
+  const char *name = strcmp(selector, "key") == 0 ? "key" :
+                     strcmp(selector, "api_key") == 0 ? "apiKey" : "k%65y";
+  bool valid = strcmp(value, "valid") == 0;
+  const char *query;
+  if (strcmp(value, "bare") == 0) {
+    query = name;
+  } else if (strcmp(value, "duplicate") == 0) {
+    query = sa5_fmt(&e, "%s=one&%s=one", name, name);
+  } else if (strcmp(value, "mixed_duplicate") == 0) {
+    const char *other = strcmp(selector, "api_key") == 0 ? "key" : "apiKey";
+    query = sa5_fmt(&e, "%s=one&%s=one", name, other);
+  } else {
+    query = sa5_fmt(&e, "%s=%s", name, valid ? "one" : strcmp(value, "empty") == 0 ? "" : "%");
+  }
+  uint16_t expected = valid ? 200U : 400U;
+  if (strcmp(operation, "project_get") == 0) {
+    CHECK(sac_owner(&e, "GET", SAMLC_PATH, query, "") == expected);
+    CHECK(sac_has(&e, "INVALID_ARGUMENT") == !valid);
+  } else if (strcmp(operation, "project_create") == 0) {
+    CHECK(sac_owner(&e, "POST", SAMLC_PATH, sa5_fmt(&e, "%s&inboundSamlConfigId=saml.key", query), kSamlcValid) == expected);
+    CHECK(sac_has(&e, "INVALID_ARGUMENT") == !valid);
+    CHECK(sac_owner(&e, "GET", SAMLC_PATH "/saml.key", "", "") == (valid ? 200U : 404U));
+  } else {
+    const char *tenant = sat_create(&e, "{\"displayName\":\"First\"}");
+    const char *collection = sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant, "inboundSamlConfigs");
+    CHECK(samlc_create(&e, collection, "saml.key", kSamlcValid) == 200U);
+    const char *item = sa5_fmt(&e, "%s/saml.key", collection);
+    CHECK(sac_owner(&e, "PATCH", item, sa5_fmt(&e, "%s&updateMask=enabled", query), "{\"enabled\":false}") == expected);
+    CHECK(sac_has(&e, "INVALID_ARGUMENT") == !valid);
+    CHECK(sac_owner(&e, "GET", item, "", "") == 200U && sac_has(&e, "\"enabled\":true") == !valid);
+  }
+  sac_close(&e);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
   FILE *table = fopen("verification/pict/auth-saml-tenant-selector.tsv", "r");
   CHECK(table != NULL);
@@ -376,6 +413,23 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
   sat_open(&e, SAC_EXACT);
   CHECK(sac_owner(&e, "PUT", SAMLC_PATH "/saml.unknown", "", "{}") == 405U);
   CHECK(sac_has(&e, "METHOD_NOT_ALLOWED") && sac_has(&e, "\"errors\""));
+  FILE *keys = fopen("verification/pict/auth-saml-key-selector.tsv", "r");
+  CHECK(keys != NULL);
+  CHECK(fgets(line, sizeof(line), keys) != NULL && strcmp(line, "Selector\tValue\tOperation\n") == 0);
+  size_t key_rows = 0U;
+  while (fgets(line, sizeof(line), keys) != NULL) {
+    char selector[24], value[24], operation[24];
+    CHECK(sscanf(line, "%23s %23s %23s", selector, value, operation) == 3);
+    samlc_key_row(selector, value, operation);
+    key_rows++;
+  }
+  CHECK(feof(keys) && key_rows >= 7U);
+  CHECK(fclose(keys) == 0);
+  femu_slice_t declared = femu_slice_from_cstr("declared");
+  e.svc.profile.auth_api_keys = &declared;
+  e.svc.profile.auth_api_key_count = 1U;
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "key=%", "") == 400U && sac_has(&e, "INVALID_ARGUMENT"));
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "key=declared", "") == 200U);
   const char *absent = "/identitytoolkit.googleapis.com/v2/projects/p1/tenants/unregistered/inboundSamlConfigs/saml.unknown";
   CHECK(sac_owner(&e, "PUT", absent, "", "{}") == 404U);
   CHECK(sac_has(&e, "TENANT_NOT_FOUND") && sac_has(&e, "\"errors\""));

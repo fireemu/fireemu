@@ -986,8 +986,9 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
 
 /* Read the raw query because the general parser accepts an empty or malformed value and keeps only its first 32 pairs. */
 static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_slice_t *out) {
-  const femu_slice_t key = femu_slice_from_cstr("tenantId");
+  const size_t max_encoded_name = 3U * (sizeof("tenantId") - 1U);
   *out = femu_slice_from_bytes(NULL, 0U);
+  bool has_key = false;
   for (size_t at = 0U; at < query.len;) {
     size_t start = at;
     while (at < query.len && query.ptr[at] != '&' && query.ptr[at] != '=') at++;
@@ -998,12 +999,17 @@ static bool tn_saml_query_tenant(femu_slice_t query, femu_arena_t *arena, femu_s
     while (at < query.len && query.ptr[at] != '&') at++;
     femu_slice_t value = femu_slice_from_bytes(query.ptr + start, at - start);
     if (at < query.len) at++;
-    if (name.len > key.len && name.len <= 3U * key.len && memchr(name.ptr, '%', name.len) != NULL) {
+    if (name.len <= max_encoded_name && memchr(name.ptr, '%', name.len) != NULL) {
       (void)femu_svc_percent_decode_ex(name, true, arena, &name);
     }
-    if (!femu_slice_eq(name, key)) continue;
-    if (out->ptr != NULL || !has_value || value.len == 0U || !femu_rtdb_escapes_well_formed(value.ptr, value.len) ||
-        !femu_rtdb_percent_decode(value.ptr, value.len, true, arena, out)) {
+    bool is_key = tn_is(name, "key") || tn_is(name, "apiKey");
+    bool is_tenant = tn_is(name, "tenantId");
+    if (!is_key && !is_tenant) continue;
+    if (!has_value || value.len == 0U || !femu_rtdb_escapes_well_formed(value.ptr, value.len)) return false;
+    if (is_key) {
+      if (has_key) return false;
+      has_key = true;
+    } else if (out->ptr != NULL || !femu_rtdb_percent_decode(value.ptr, value.len, true, arena, out)) {
       return false;
     }
   }
@@ -1016,15 +1022,34 @@ static bool tn_saml_selector_error(femu_arena_t *arena, bool matched, const char
   return auth_reply_identity_error(arena, 400U, "Bad Request", message, AUTH_OUT);
 }
 
+static size_t tn_saml_route_base(const femu_rest_path_t *rp) {
+  size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+  return tn_is(rp->segments[v], "admin") ? v + 1U : v;
+}
+
+static bool tn_saml_method_matches(const femu_rest_path_t *normalized, femu_slice_t method) {
+  bool has_id = normalized->segment_count == tn_saml_route_base(normalized) + 5U;
+  return tn_is(method, "GET") ||
+         (has_id ? tn_is(method, "PATCH") || tn_is(method, "DELETE") : tn_is(method, "POST"));
+}
+
+bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_arena_t *arena,
+                                      uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                                      femu_slice_t *out_body) {
+  femu_rest_path_t normalized;
+  femu_slice_t unused_tenant;
+  if (tn_classify(rp, &unused_tenant, &normalized) != TN_ROUTE_SAML) return false;
+  if (tn_saml_query_tenant(req->query_raw, arena, &unused_tenant)) return false;
+  if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+  return tn_saml_selector_error(arena, tn_saml_method_matches(&normalized, req->method), "INVALID_ARGUMENT", AUTH_OUT);
+}
+
 static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
                            femu_slice_t current_project, femu_slice_t path_tenant, femu_arena_t *arena,
                            auth_tenant_scope_t *scope, uint16_t *out_status, const char **out_reason,
                            const char **out_content_type, femu_slice_t *out_body) {
-  size_t v = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
-  if (tn_is(rp->segments[v], "admin")) v++;
-  bool has_id = scope->rp.segment_count == v + 5U;
-  bool matched = tn_is(req->method, "GET") ||
-                 (has_id ? tn_is(req->method, "PATCH") || tn_is(req->method, "DELETE") : tn_is(req->method, "POST"));
+  size_t v = tn_saml_route_base(rp);
+  bool matched = tn_saml_method_matches(&scope->rp, req->method);
   femu_slice_t requested;
   if (!tn_saml_query_tenant(req->query_raw, arena, &requested)) {
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
