@@ -17,6 +17,7 @@
 #include "femu_appcheck.h"
 #include "femu_crypto.h"
 #include "femu_event_loop.h"
+#include "femu_functions_runtime.h"
 #include "femu_json.h"
 #include "femu_profile.h"
 #include "femu_rtdb_rest.h"
@@ -1275,7 +1276,11 @@ static femu_product_verdict_t front_functions(femu_server_t *srv, femu_conn_ref_
       return answered_json(srv, conn, req, 200U,
                            "{\"configured\":false,\"deadLetters\":[],\"functions\":[],\"history\":[]}", false);
     }
-    return answered_error(srv, conn, req, 501U, k_unimplemented);
+    char *body = femu_fn_runtime_ui_inventory(srv->fn_rt);
+    if (body == NULL) return answered_error(srv, conn, req, 500U, "INTERNAL : Functions inventory unavailable");
+    femu_product_verdict_t verdict = answered_json(srv, conn, req, 200U, body, false);
+    free(body);
+    return verdict;
   }
   if (femu_slice_eq(rest, femu_slice_from_cstr("functions/logs"))) {
     if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");

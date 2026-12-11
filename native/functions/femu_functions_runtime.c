@@ -34,6 +34,7 @@
 #include "femu_json.h"
 #include "femu_product_registry.h"
 #include "femu_services_internal.h"
+#include "femu_tzdb_bundle.h"
 
 typedef struct {
   char *buf;
@@ -131,6 +132,7 @@ struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
   char runner_script[1024];
+  char *functions_source;
   char **runner_argv;
   size_t runner_argc;
   fn_dynbuf_t configured_manifest;
@@ -1015,8 +1017,9 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   femu_fn_registry_init(&discovered);
   bool ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
                                                 default_bucket, now, err, err_cap) &&
-            femu_fn_registry_load_manifest_json(next, rt->configured_manifest.buf, rt->configured_manifest.len,
-                                                default_bucket, now, err, err_cap) &&
+            femu_fn_registry_load_configured_manifest_json(next, rt->configured_manifest.buf,
+                                                           rt->configured_manifest.len, default_bucket, now,
+                                                           err, err_cap) &&
             rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap);
   femu_fn_registry_destroy(&discovered);
   return ok;
@@ -3663,7 +3666,10 @@ static bool rt_schedule_rejects_overlap(femu_fn_runtime_t *rt, const femu_fn_def
                                         femu_scheduler_overlap_t overlap) {
   bool refuses = (overlap == FEMU_SCHED_OVERLAP_SKIP || overlap == FEMU_SCHED_OVERLAP_REJECT) &&
                  rt_schedule_handler_busy(rt, def, false);
-  if (refuses && overlap == FEMU_SCHED_OVERLAP_REJECT) rt->schedule_overlap_rejected++;
+  if (refuses && overlap == FEMU_SCHED_OVERLAP_REJECT) {
+    rt->schedule_overlap_rejected++;
+    rt->outbox.dead_lettered_events_total += rt->outbox.dead_lettered_events_total != UINT64_MAX;
+  }
   return refuses;
 }
 
@@ -4170,13 +4176,18 @@ static void rt_task_stats_clear(femu_fn_runtime_t *rt) {
 static void rt_task_tombstones_clear(femu_fn_runtime_t *rt);
 
 bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
-                                             bool clear_history_and_logs,
+                                             bool session_reset,
                                              bool wait_for_hello) {
   if (!rt) return true;
   uint64_t now_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
   rt_stop_worker(rt);
-  femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, clear_history_and_logs, now_ms);
+  femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
+  /* The console retains lifetime counts across a session reset. Snapshot restore starts a new count. */
+  if (!session_reset) {
+    rt->outbox.succeeded_events_total = 0U;
+    rt->outbox.dead_lettered_events_total = 0U;
+  }
   rt_task_tombstones_clear(rt);
   rt_task_stats_clear(rt);
   rt_task_rates_reset(rt);
@@ -4241,6 +4252,204 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
     case FEMU_FN_TRIG_TASKS: return "tasks";
   }
   return "unknown";
+}
+
+static void rt_ui_string(fn_dynbuf_t *out, const char *key, const char *value) {
+  fn_db_printf(out, ",\"%s\":", key);
+  fn_db_put_json_str(out, value, strlen(value));
+}
+
+static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
+  bool callable = def->kind == FEMU_FN_TRIG_CALLABLE;
+  bool http = callable || def->kind == FEMU_FN_TRIG_HTTPS;
+  fn_db_printf(out, ",\"trigger\":{\"kind\":\"%s\"", http ? "http" : rt_trigger_kind_name(def->kind));
+  switch (def->kind) {
+    case FEMU_FN_TRIG_HTTPS:
+    case FEMU_FN_TRIG_CALLABLE:
+      fn_db_printf(out, ",\"callable\":%s", callable ? "true" : "false");
+      break;
+    case FEMU_FN_TRIG_TASKS:
+      fn_db_printf(out, ",\"maxAttempts\":%u,\"maxConcurrentDispatches\":%u",
+                   def->task_queue.max_attempts, def->task_queue.max_concurrent_dispatches);
+      break;
+    case FEMU_FN_TRIG_PUBSUB:
+      rt_ui_string(out, "topic", def->pubsub_topic);
+      break;
+    case FEMU_FN_TRIG_FIRESTORE: {
+      static const char *const events[] = {
+          "google.cloud.firestore.document.v1.created", "google.cloud.firestore.document.v1.updated",
+          "google.cloud.firestore.document.v1.deleted", "google.cloud.firestore.document.v1.written"};
+      rt_ui_string(out, "event", events[def->fs_event]);
+      rt_ui_string(out, "database", def->fs_database);
+      rt_ui_string(out, "document", def->fs_document_raw);
+      fn_db_printf(out, ",\"withAuthContext\":%s", def->fs_with_auth_context ? "true" : "false");
+      break;
+    }
+    case FEMU_FN_TRIG_STORAGE: {
+      static const char *const events[] = {
+          "google.cloud.storage.object.v1.finalized", "google.cloud.storage.object.v1.deleted",
+          "google.cloud.storage.object.v1.metadataUpdated", "google.cloud.storage.object.v1.archived"};
+      rt_ui_string(out, "event", events[def->st_event]);
+      rt_ui_string(out, "bucket", def->st_bucket);
+      break;
+    }
+    case FEMU_FN_TRIG_AUTH:
+      rt_ui_string(out, "event", def->auth_event == FEMU_FN_AUTH_CREATE
+                                      ? "providers/firebase.auth/eventTypes/user.create"
+                                      : "providers/firebase.auth/eventTypes/user.delete");
+      break;
+    case FEMU_FN_TRIG_AUTH_BLOCKING: {
+      static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
+      rt_ui_string(out, "event", events[def->blocking_event]);
+      fn_db_printf(out, ",\"tokenPolicy\":{\"accessToken\":%s,\"idToken\":%s,\"refreshToken\":%s}",
+                   def->blocking_access_token ? "true" : "false", def->blocking_id_token ? "true" : "false",
+                   def->blocking_refresh_token ? "true" : "false");
+      break;
+    }
+    case FEMU_FN_TRIG_SCHEDULE:
+      rt_ui_string(out, "schedule", def->schedule_expr);
+      rt_ui_string(out, "timeZone", def->schedule_tz);
+      break;
+  }
+  fn_db_puts(out, "}");
+}
+
+static void rt_ui_task_schedule(fn_dynbuf_t *out, const femu_fn_event_record_t *record) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 1024U)) {
+    out->oom = true;
+    return;
+  }
+  femu_json_val_t metadata;
+  femu_slice_t json = femu_slice_from_bytes((const uint8_t *)record->event_json, record->event_json_len);
+  if (femu_json_parse(json, &arena, &metadata) != FEMU_JSON_OK) {
+    out->oom = true;
+  } else {
+    const femu_json_val_t *schedule = femu_json_object_get(&metadata, femu_slice_from_cstr("scheduleTime"));
+    if (schedule != NULL && schedule->kind == FEMU_JSON_STRING) {
+      fn_db_put_json_str(out, (const char *)schedule->u.str_val.ptr, schedule->u.str_val.len);
+    } else {
+      fn_db_puts(out, "null");
+    }
+  }
+  femu_arena_destroy(&arena);
+}
+
+static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, const femu_fn_def_t *def) {
+  const femu_fn_event_record_t *waiting[50];
+  size_t listed = 0U;
+  unsigned count = 0U;
+  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+    if (rec->state != FEMU_FN_EV_PENDING || !rec->task_dispatch || rec->attempt != 0U ||
+        strcmp(rec->function_name, def->name) != 0 || strcmp(rec->task_region, def->region) != 0) continue;
+    count++;
+    size_t pos = listed;
+    while (pos > 0U && rec->seq_id < waiting[pos - 1U]->seq_id) pos--;
+    if (pos == sizeof(waiting) / sizeof(waiting[0])) continue;
+    if (listed < sizeof(waiting) / sizeof(waiting[0])) listed++;
+    memmove(waiting + pos + 1U, waiting + pos, (listed - pos - 1U) * sizeof(waiting[0]));
+    waiting[pos] = rec;
+  }
+  fn_db_printf(out, ",\"pendingTaskCount\":%u,\"pendingTasks\":[", count);
+  for (size_t i = 0U; i < listed; i++) {
+    const femu_fn_event_record_t *rec = waiting[i];
+    const char *id = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_puts(out, "{\"id\":");
+    fn_db_put_json_str(out, id, strlen(id));
+    fn_dynbuf_t name;
+    fn_db_init(&name, 256U);
+    fn_db_printf(&name, "projects/%s/locations/%s/queues/%s/tasks/%s",
+                 rt->srv->project_id, rec->task_region, rec->function_name, id);
+    if (name.oom) out->oom = true;
+    else rt_ui_string(out, "name", name.buf);
+    fn_db_free(&name);
+    fn_db_puts(out, ",\"scheduleTime\":");
+    rt_ui_task_schedule(out, rec);
+    fn_db_puts(out, ",\"runNow\":false}");
+  }
+  fn_db_puts(out, "]");
+}
+
+static void rt_ui_status_function_names(const femu_fn_registry_t *registry, fn_dynbuf_t *out) {
+  fn_db_puts(out, "[");
+  for (uint32_t i = 0U; i < registry->count; i++) {
+    if (i != 0U) fn_db_puts(out, ",");
+    const char *name = registry->defs[i].name;
+    fn_db_put_json_str(out, name, strlen(name));
+  }
+  fn_db_puts(out, "]");
+}
+
+static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+  const femu_fn_outbox_t *box = &rt->outbox;
+  uint32_t pending = 0U, retry_waiting = 0U, tasks = 0U;
+  for (uint32_t i = 0U; i < box->active_count; i++) {
+    const femu_fn_event_record_t *event = &box->active[i];
+    if (event->task_dispatch) {
+      tasks++;
+    } else {
+      pending += event->state == FEMU_FN_EV_PENDING || event->state == FEMU_FN_EV_LEASED;
+      retry_waiting += event->state == FEMU_FN_EV_RETRY_WAITING;
+    }
+  }
+
+  bool runner_alive = rt->worker_pid > 0 && rt->hello_received;
+  bool catch_up = rt->catch_up_backlog_pending || rt_has_due_unscheduled_runs(rt);
+  unsigned running = box->running_count + rt->active_http_count + rt->active_blocking_count;
+  uint64_t rejected = rt->schedule_overlap_rejected;
+
+  fn_db_printf(out, "{\"pending\":%u,\"running\":%u,\"retryWaiting\":%u,\"succeeded\":%" PRIu64
+                   ",\"deadLettered\":%" PRIu64 ",\"catchUpPending\":%s,\"tasksInFlight\":%u"
+                   ",\"tasks\":{\"failedTotal\":%" PRIu64 "},\"overlapRejected\":%" PRIu64
+                   ",\"runnerAlive\":%s,\"epoch\":%" PRIu64,
+               pending, running, retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
+               catch_up ? "true" : "false",
+               tasks, box->failed_tasks_total, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
+  rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);
+  fn_db_puts(out, ",\"functions\":");
+  rt_ui_status_function_names(&rt->registry, out);
+  /* A worker restart does not change the deployed source revision. */
+  fn_db_printf(out, ",\"codebases\":[{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"functions\":",
+               runner_alive ? "true" : "false");
+  rt_ui_status_function_names(&rt->registry, out);
+  fn_db_puts(out, "}],\"ignored\":");
+  fn_db_puts(out, rt->registry.ignored_json != NULL ? rt->registry.ignored_json : "[]");
+  fn_db_puts(out, "}");
+}
+
+char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
+  fn_dynbuf_t out;
+  fn_db_init(&out, 1024U);
+  fn_db_puts(&out, "{\"configured\":true,\"session\":\"default\"");
+  rt_ui_string(&out, "project", rt->srv->project_id);
+  rt_ui_string(&out, "source", rt->functions_source);
+  char clock[FEMU_RFC3339_MAX_BYTES];
+  femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  if (femu_format_rfc3339(now, false, clock, NULL) == FEMU_CLOCK_OK) rt_ui_string(&out, "clock", clock);
+  fn_db_printf(&out, ",\"functionsAddr\":\"127.0.0.1:%u\"", (unsigned)rt->srv->bound_functions_port);
+  fn_db_puts(&out, ",\"codebases\":[{\"codebase\":\"default\",\"declared\":null,\"language\":\"node\"}],\"functions\":[");
+  for (uint32_t i = 0U; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (i != 0U) fn_db_puts(&out, ",");
+    fn_db_puts(&out, "{\"codebase\":\"default\",\"runtime\":{\"declared\":null,\"language\":\"node\"}");
+    rt_ui_string(&out, "name", def->name);
+    rt_ui_string(&out, "entryPoint", def->entry_point);
+    rt_ui_string(&out, "region", def->region);
+    fn_db_printf(&out, ",\"timeoutSeconds\":%u,\"retry\":%s,\"concurrency\":%u,\"configuredConcurrency\":",
+                 def->timeout_ms / 1000U, def->retry_enabled ? "true" : "false", def->event_concurrency);
+    if (def->configured_concurrency != 0U) fn_db_printf(&out, "%u", def->configured_concurrency);
+    else fn_db_puts(&out, "null");
+    rt_ui_trigger(&out, def);
+    if (def->kind == FEMU_FN_TRIG_TASKS) rt_ui_pending_tasks(rt, &out, def);
+    fn_db_puts(&out, "}");
+  }
+  fn_db_puts(&out, "],\"status\":");
+  rt_ui_runtime_status(rt, &out);
+  fn_db_puts(&out, "}");
+  if (out.oom) fn_db_free(&out);
+  return out.buf;
 }
 
 static femu_product_verdict_t rt_tasks_reply(femu_server_t *srv, femu_conn_ref_t conn, const femu_http1_req_t *req,
@@ -5962,6 +6171,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     return NULL;
   }
 
+  rt->functions_source = strdup(functions_dir);
+  if (rt->functions_source == NULL) {
+    free(rt);
+    return NULL;
+  }
   femu_fn_env_init(&rt->user_env);
   femu_fn_registry_init(&rt->registry);
   femu_fn_outbox_init(&rt->outbox);
@@ -6069,6 +6283,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     for (size_t i = 0U; i < rt->runner_argc; i++) free(rt->runner_argv[i]);
     free(rt->runner_argv);
   }
+  free(rt->functions_source);
   fn_db_free(&rt->configured_manifest);
   free(rt->ipc_wbuf);
   free(rt->frame_body_buf);
