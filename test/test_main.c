@@ -11762,7 +11762,7 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
     CHECK(seq == 1ULL && !femu_fn_outbox_is_quiescent(&ob, true, 0U));
 
     if (strcmp(out_s, "StaleEpochDiscarded") == 0 || strcmp(gate_s, "RestoreEpochReset") == 0) {
-      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL, femu_i128_zero());
       CHECK(leased != NULL && leased->attempt == 1U);
       femu_fn_outbox_bump_epoch_and_clear(&ob, false, 1500ULL);
       CHECK(ob.active_count == 0U && ob.epoch == 2ULL && femu_fn_outbox_is_quiescent(&ob, true, 0U));
@@ -11770,7 +11770,7 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
       /* Late completion on retired seq_id must fail closed (`INV-EVENT-001`) */
       CHECK(!femu_fn_outbox_complete(&ob, seq, true, NULL, 1600ULL));
     } else if (strcmp(out_s, "FailRetryTrue") == 0) {
-      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL, femu_i128_zero());
       CHECK(leased != NULL && leased->attempt == 1U);
       CHECK(femu_fn_outbox_complete(&ob, seq, false, "transient", 1000ULL));
       CHECK(ob.retry_waiting_count == 1U);
@@ -11779,19 +11779,19 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
       CHECK(!femu_fn_outbox_is_quiescent(&ob, true, 0U));
       CHECK(femu_fn_outbox_is_quiescent(&ob, false, 0U));
       CHECK(femu_fn_outbox_promote_due_retries(&ob, 11000ULL) == 1U);
-      leased = femu_fn_outbox_lease_and_start_next(&ob, 11000ULL);
+      leased = femu_fn_outbox_lease_and_start_next(&ob, 11000ULL, femu_i128_zero());
       CHECK(leased != NULL && leased->attempt == 2U);
       CHECK(femu_fn_outbox_complete(&ob, seq, true, NULL, 11050ULL));
       CHECK(femu_fn_outbox_is_quiescent(&ob, true, 0U));
     } else if (strcmp(out_s, "FailRetryFalse") == 0) {
-      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL, femu_i128_zero());
       CHECK(leased != NULL && leased->attempt == 1U);
       CHECK(femu_fn_outbox_complete(&ob, seq, false, "boom", 1000ULL));
       CHECK(ob.active_count == 0U && ob.dead_count == 1U &&
             ob.dead_letters[0].state == FEMU_FN_EV_DEAD_LETTERED);
       CHECK(femu_fn_outbox_is_quiescent(&ob, true, 0U));
     } else {
-      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL);
+      const femu_fn_event_record_t *leased = femu_fn_outbox_lease_and_start_next(&ob, 1000ULL, femu_i128_zero());
       CHECK(leased != NULL && leased->attempt == 1U);
       CHECK(femu_fn_outbox_complete(&ob, seq, true, NULL, 1010ULL));
       CHECK(ob.active_count == 0U && ob.history_count == 1U &&
@@ -11903,7 +11903,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     for (uint32_t i = 0U; i < 1050U; i++) {
       uint64_t seq = 0ULL;
       CHECK(femu_fn_outbox_enqueue(&ob, &def, "pubsub", "e", "{}", 2U, NULL, 0U, 1000ULL + i, &seq));
-      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL + i) != NULL);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL + i, femu_i128_zero()) != NULL);
       CHECK(femu_fn_outbox_complete(&ob, seq, false, "err", 1000ULL + i));
     }
     CHECK(ob.history_count == FEMU_FN_MAX_HISTORY_RECORDS);
@@ -12735,11 +12735,13 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
 
   /* A future task stays pending across a worker tick and does not make the current instant busy. */
-  femu_i128_t due;
-  CHECK(femu_i128_checked_add(femu_vclock_sample(&srv.clock, femu_i128_zero()),
-                              femu_i128_from_sec_nanos(2, 0U), &due));
-  char schedule[FEMU_RFC3339_MAX_BYTES];
-  CHECK(femu_format_rfc3339(due, false, schedule, NULL) == FEMU_CLOCK_OK);
+  static const char set_clock[] = "{\"instant\":\"1969-12-31T23:59:57Z\",\"allowBackwards\":true}";
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:set HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s", sizeof(set_clock) - 1U, set_clock);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  static const char schedule[] = "1969-12-31T23:59:59.000000001Z";
   /* The earlier accepted and refused local POSTs already reserved IDs 1 and 2. */
   char task_body[512];
   for (unsigned named = 0U; named < 2U; named++) {
@@ -12771,12 +12773,70 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "Content-Length: 13\r\nConnection: close\r\n\r\n{\"seconds\":2}");
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"calls\":[]") != NULL);
+  char exact[96];
+  int exact_size = snprintf(exact, sizeof(exact), "{\"instant\":\"%s\"}", schedule);
+  CHECK(exact_size > 0 && (size_t)exact_size < sizeof(exact));
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default/clock:advanceTo HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: %d\r\nConnection: close\r\n\r\n%s", exact_size, exact);
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
   const char *first = strstr((const char *)resp, "\"id\":\"3\"");
   const char *second = strstr((const char *)resp, "\"id\":\"4\"");
   CHECK(rlen > 0U && first != NULL && second != NULL && first < second);
+
+
+  rows = fopen("verification/pict/functions-tasks-clock.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned clock_rows = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char policy[16], origin[16], relative[16];
+    CHECK(sscanf(task_row, "%15s %15s %15s", policy, origin, relative) == 3);
+    srv.task_clock_only_caller_times = strcmp(policy, "Clock") == 0;
+    bool wall = strcmp(origin, "Wall") == 0;
+    bool future = strcmp(relative, "Future") == 0;
+    femu_i128_t logical = femu_vclock_sample(&srv.clock, femu_i128_zero());
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+    femu_i128_t base = wall ? femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec) : logical;
+    femu_i128_t sent;
+    CHECK(femu_i128_checked_add(base, femu_i128_from_sec_nanos(future ? 5 : -5, 0U), &sent));
+    char caller_schedule[FEMU_RFC3339_MAX_BYTES];
+    CHECK(femu_format_rfc3339(sent, false, caller_schedule, NULL) == FEMU_CLOCK_OK);
+    int size = snprintf(task_body, sizeof(task_body),
+                        "{\"task\":{\"scheduleTime\":\"%s\",\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\"}}}",
+                        caller_schedule);
+    CHECK(size > 0 && (size_t)size < sizeof(task_body));
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+                 size, task_body);
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+    if (wall && !srv.task_clock_only_caller_times) {
+      static const char prefix[] = "\"scheduleTime\":\"";
+      const char *text = strstr((const char *)resp, prefix);
+      CHECK(text != NULL);
+      text += sizeof(prefix) - 1U;
+      const char *end = strchr(text, '"');
+      CHECK(end != NULL);
+      femu_i128_t rebased;
+      CHECK(femu_parse_rfc3339(femu_slice_from_bytes((const uint8_t *)text, (size_t)(end - text)), &rebased, NULL) == FEMU_CLOCK_OK);
+      femu_i128_t offset;
+      CHECK(femu_i128_checked_sub(rebased, logical, &offset));
+      CHECK(femu_i128_cmp(offset, femu_i128_from_sec_nanos(future ? 4 : -6, 0U)) >= 0);
+      CHECK(femu_i128_cmp(offset, femu_i128_from_sec_nanos(future ? 6 : -4, 0U)) < 0);
+    } else {
+      CHECK(strstr((const char *)resp, caller_schedule) != NULL);
+    }
+    clock_rows++;
+  }
+  CHECK(fclose(rows) == 0 && clock_rows >= 4U);
 
   femu_server_destroy(&srv);
 
@@ -13046,7 +13106,7 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     for (uint32_t i = 0U; i < 99U; i++) {
       uint64_t s = 0ULL;
       CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 1000ULL, &s));
-      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL) != NULL);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 1000ULL, femu_i128_zero()) != NULL);
       CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 1000ULL));
     }
     CHECK(ob.loop_warnings_emitted == 0U);
@@ -13055,7 +13115,7 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
       uint64_t s = 0ULL;
       CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 6000ULL, &s));
       CHECK(ob.loop_warnings_emitted == 1U);
-      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 6000ULL) != NULL);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 6000ULL, femu_i128_zero()) != NULL);
       CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 6000ULL));
     }
     /* At `11001 ms` (`11001 - 6000 == 5001 > 5000`), all older entries evict -> no new warning! */
@@ -13063,7 +13123,7 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
       uint64_t s = 0ULL;
       CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e", "{}", 2U, NULL, 0U, 11001ULL, &s));
       CHECK(ob.loop_warnings_emitted == 1U);
-      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 11001ULL) != NULL);
+      CHECK(femu_fn_outbox_lease_and_start_next(&ob, 11001ULL, femu_i128_zero()) != NULL);
       CHECK(femu_fn_outbox_complete(&ob, s, true, NULL, 11001ULL));
     }
 
@@ -13072,8 +13132,8 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(femu_fn_outbox_enqueue(&ob, &d_noretry, "pubsub", "e1", "{\"a\":1}", 7U, "{\"k\":\"v\"}", 9U, 12000ULL, &s1));
     CHECK(femu_fn_outbox_enqueue(&ob, &d_retry, "pubsub", "e2", "{\"b\":2}", 7U, NULL, 0U, 12000ULL, &s2));
     CHECK(ob.active_count == 2U && ob.active_bytes == 23ULL);
-    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL)->seq_id == s1);
-    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL)->seq_id == s2);
+    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL, femu_i128_zero())->seq_id == s1);
+    CHECK(femu_fn_outbox_lease_and_start_next(&ob, 12000ULL, femu_i128_zero())->seq_id == s2);
     /* Complete `s1` (`idx == 0` while `active_count == 2`, shifting `s2` to `idx 0`), then crash worker on `s2` */
     CHECK(femu_fn_outbox_complete(&ob, s1, true, NULL, 12010ULL));
     CHECK(ob.active_count == 1U && ob.active_bytes == 7ULL);

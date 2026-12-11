@@ -420,6 +420,7 @@ static bool read_auth_project_numbers(cfg_ctx_t *c, const femu_json_val_t *v) {
 
 static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_config_t *cfg = c->cfg;
+  cfg->task_clock_only_caller_times = cfg->profile.production_exact;
   const femu_json_val_t *d = member(root, "daemon");
   if (d == NULL) return true;
   if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
@@ -433,6 +434,15 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
       !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
       !read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port)) {
     return false;
+  }
+  const femu_json_val_t *caller_times = member(d, "callerTimes");
+  if (caller_times != NULL) {
+    if (caller_times->kind != FEMU_JSON_STRING ||
+        (!femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clock")) &&
+         !femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clockOrWall")))) {
+      return cfg_fail(c, "daemon.callerTimes must be \"clock\" or \"clockOrWall\"");
+    }
+    cfg->task_clock_only_caller_times = femu_slice_eq(caller_times->u.str_val, femu_slice_from_cstr("clock"));
   }
   const femu_json_val_t *start = member(d, "clockStart");
   if (start != NULL) {
@@ -458,7 +468,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "pubsubPort",
-                                       "databasePort", "clockStart", "clock", "authProjectNumbers"};
+                                       "databasePort", "clockStart", "clock", "callerTimes", "authProjectNumbers", "tasksPort"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }

@@ -41,6 +41,7 @@ typedef struct {
    * 5450-5457). */
   bool has_database_port, has_pubsub_port, has_tasks_port;
   bool functions_tasks_virtual;
+  bool task_clock_only_caller_times;
   uint16_t database_port, pubsub_port, tasks_port;
 
   /* `projects.requireDemoPrefix` (reference default: true): a session's project must start with `demo-`. */

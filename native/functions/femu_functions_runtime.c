@@ -3376,10 +3376,10 @@ bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all) {
   if (!rt) return true;
   femu_fn_outbox_t ready = {.pending_count = rt->outbox.pending_count, .leased_count = rt->outbox.leased_count,
                             .running_count = rt->outbox.running_count, .retry_waiting_count = rt->outbox.retry_waiting_count};
-  uint64_t now = rt_now_virtual_ms(rt);
+  femu_i128_t instant = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *rec = &rt->outbox.active[i];
-    if (rec->state == FEMU_FN_EV_PENDING && rec->next_due_ms > now && strcmp(rec->trigger_type, "tasks") == 0) {
+    if (rec->state == FEMU_FN_EV_PENDING && femu_fn_event_waiting_for_schedule(rec, instant)) {
       ready.pending_count--;
     }
   }
@@ -3471,7 +3471,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 4. Dispatch next `Pending` background event if worker is ready and idle */
   if (rt->hello_received && !rt->has_inflight_bg && rt->outbox.pending_count > 0U) {
-    const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&rt->outbox, now_v_ms);
+    const femu_fn_event_record_t *rec = femu_fn_outbox_lease_and_start_next(&rt->outbox, now_v_ms, now_inst);
     if (rec) {
       fn_dynbuf_t inv;
       fn_db_init(&inv, rec->event_json_len + rec->params_json_len + 256U);
@@ -3764,7 +3764,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   femu_i128_t instant = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
   int64_t signed_now = rt_i128_to_epoch_ms(instant);
   uint64_t now = signed_now < 0 ? 0U : (uint64_t)signed_now;
-  uint64_t due = now;
+  femu_i128_t due = instant;
   char clock_text[FEMU_RFC3339_MAX_BYTES];
   femu_slice_t schedule = when != NULL && when->kind == FEMU_JSON_STRING ? when->u.str_val : (femu_slice_t){0};
   if (rt->srv->functions_tasks_virtual) {
@@ -3775,15 +3775,29 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       }
       schedule = femu_slice_from_cstr(clock_text);
     } else {
-      femu_i128_t at;
-      if (femu_parse_rfc3339(schedule, &at, NULL) != FEMU_CLOCK_OK) {
+      if (femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK) {
         *error = "scheduleTime must be RFC 3339";
         return 400U;
       }
-      __int128 ns = femu_i128_to_native(at);
-      if (ns > 0) {
-        uint64_t at_ms = (uint64_t)((ns + 999999) / 1000000);
-        if (at_ms > due) due = at_ms;
+      if (!rt->srv->task_clock_only_caller_times) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+          femu_i128_t wall = femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+          /* RFC 3339 clock and task instants fit well within signed 128-bit arithmetic. */
+          __int128 clock_delta = femu_i128_to_native(due) - femu_i128_to_native(instant);
+          femu_i128_t delta;
+          if (!femu_i128_checked_sub(due, wall, &delta)) delta = femu_i128_zero();
+          __int128 wall_delta = femu_i128_to_native(delta);
+          __int128 clock_distance = clock_delta < 0 ? -clock_delta : clock_delta;
+          __int128 wall_distance = wall_delta < 0 ? -wall_delta : wall_delta;
+          femu_i128_t rebased;
+          if (wall_distance < clock_distance &&
+              femu_i128_checked_add(instant, delta, &rebased) &&
+              femu_format_rfc3339(rebased, false, clock_text, NULL) == FEMU_CLOCK_OK) {
+            schedule = femu_slice_from_cstr(clock_text);
+            due = rebased;
+          }
+        }
       }
     }
   }
@@ -3830,7 +3844,11 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   bool accepted = !metadata.oom && !answer->oom &&
       femu_fn_outbox_enqueue(&rt->outbox, &delivery, "tasks", id, metadata.buf, metadata.len, NULL, 0U,
                              now, &seq_id) && seq_id != 0U;
-  if (accepted) rt->outbox.active[rt->outbox.active_count - 1U].next_due_ms = due;
+  if (accepted && rt->srv->functions_tasks_virtual) {
+    femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
+    record->task_has_schedule = true;
+    record->task_schedule = due;
+  }
   fn_db_free(&metadata);
   if (!accepted) {
     *error = "the local task queue capacity is exhausted";
