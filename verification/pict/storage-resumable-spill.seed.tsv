@@ -1,0 +1,14 @@
+Profile	Dialect	Case
+strict	gcs	exact
+strict	gcs	above
+strict	gcs	fault
+strict	firebase	exact
+strict	firebase	cancel
+emulator	gcs	cancel
+emulator	firebase	fault
+emulator	firebase	below
+strict	gcs	promote_fault
+emulator	firebase	promote_fault
+strict	gcs	quota
+emulator	firebase	quota
+strict	gcs	large
