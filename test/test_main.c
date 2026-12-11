@@ -19776,7 +19776,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch_geopoint(void) {
-  for (size_t size = 524100U; size <= 524250U; size += 150U) {
+  for (size_t size = 524172U; size <= 524173U; size++) {
     const char *prefix = "{\"fields\":{\"v\":{\"stringValue\":\"";
     const char *suffix = "\"},\"geo\":{\"geoPointValue\":{\"latitude\":0,\"longitude\":0}}}}";
     size_t pre = strlen(prefix), post = strlen(suffix);
@@ -19793,9 +19793,44 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch_geopoint(void) 
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", query, &body) == 200U);
     size_t batches = 0U; const char *cursor = (const char *)body.ptr;
     while ((cursor = strstr(cursor, "\"executionTime\"")) != NULL) { batches++; cursor++; }
-    CHECK(batches == (size == 524100U ? 1U : 2U));
+    CHECK(batches == (size == 524172U ? 1U : 2U));
     femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); free(input);
   }
+}
+
+static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_width(void) {
+  FILE *matrix = fopen("verification/pict/enterprise-pipeline-width.tsv", "r"); CHECK(matrix != NULL);
+  char line[96]; CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), matrix) != NULL) {
+    char profile[16], width[16], collection[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, width, collection) == 3);
+    size_t n = strcmp(width, "Below") == 0 ? 1U : strcmp(width, "At") == 0 ? 64U : 65U;
+    char request[8192];
+    int written = snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{");
+    CHECK(written > 0); size_t used = (size_t)written;
+    for (size_t i = 0U; i < n; i++) {
+      written = snprintf(request + used, sizeof(request) - used, "%s\"alias%zu\":{\"fieldReferenceValue\":\"v\"}", i ? "," : "", i);
+      CHECK(written > 0 && (size_t)written < sizeof(request) - used); used += (size_t)written;
+    }
+    written = snprintf(request + used, sizeof(request) - used, "}}}]}]}}}");
+    CHECK(written > 0 && (size_t)written < sizeof(request) - used);
+    femu_cow_btree_t tree; femu_btree_init(&tree);
+    femu_services_t svc; CHECK(femu_services_init(&svc, &tree));
+    femu_profile_set(&svc.profile, strcmp(profile, "Strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena; CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+    if (strcmp(collection, "One") == 0)
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
+    uint16_t status = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+    CHECK(status == (n > 64U ? 400U : 200U));
+    if (n > 64U) CHECK(fsc_has(body, "The 'select(...)' stage is limited to 64 fields but this stage has 65."));
+    else if (strcmp(collection, "One") == 0) CHECK(fsc_has(body, "\"alias0\""));
+    femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 8U);
 }
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
@@ -27584,6 +27619,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
   X(test_fs_enterprise_pipeline_select) \
   X(test_fs_enterprise_pipeline_sort) \
   X(test_fs_enterprise_pipeline_stage_order) \
+  X(test_fs_enterprise_pipeline_width) \
   X(test_fs_enterprise_pipeline_batch) \
   X(test_fs_enterprise_pipeline_batch_geopoint) \
   X(test_fs_conformance_rest_routes) \

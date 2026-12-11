@@ -12,11 +12,11 @@ def request(host, method, path, body):
         with urllib.request.urlopen(req, timeout=15) as r: return r.status, json.load(r)
     except urllib.error.HTTPError as e: return e.code, json.load(e)
 
-def case(binary):
+def case(binary, profile):
     with tempfile.TemporaryDirectory() as d:
         ready = pathlib.Path(d)/'ready'
         config = pathlib.Path(d)/'config.json'
-        config.write_text(json.dumps({'schemaVersion':1,'profile':'emulator','daemon':{'clockStart':'2026-08-29T12:01:00Z'},'firestore':{'edition':'enterprise','apiMode':'native'}}))
+        config.write_text(json.dumps({'schemaVersion':1,'profile':profile,'daemon':{'clockStart':'2026-08-29T12:01:00Z'},'firestore':{'edition':'enterprise','apiMode':'native'}}))
         cmd = [binary,'up','--only','firestore','--project','demo-pipeline','--ready-file',str(ready),'--owner-stdin','--http-port','0','--firestore-port','0','--config',str(config)]
         if binary == BINARIES[0]: cmd += ['--ui-port','0','--hub-port','0','--logging-port','0']
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -34,11 +34,18 @@ def case(binary):
             def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
             sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
             badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
+            limit={'name':'limit','args':[{'integerValue':'1'}]}
             select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
             overlap={'name':'select','args':[{'mapValue':{'fields':{'m':{'fieldReferenceValue':'v'},'m.r':{'fieldReferenceValue':'v'}}}}]}
             result={}
-            for label, stage in [('sort',sort),('old-sort',badsort),('nested',select),('empty',empty),('overlap',overlap)]:
+            for n in (64, 65):
+                args = {'mapValue': {'fields': {'alias' + str(i): {'fieldReferenceValue': 'v'} for i in range(n)}}}
+                status, body = run([{'name': 'select', 'args': [args]}])
+                if isinstance(body, list):
+                    for item in body: item.pop('executionTime', None)
+                result['select' + str(n)] = [status, body]
+            for label, stage in [('limit',limit),('sort',sort),('old-sort',badsort),('nested',select),('empty',empty),('overlap',overlap)]:
                 status, body = run([stage])
                 if isinstance(body,list):
                     for item in body:
@@ -79,9 +86,11 @@ def case(binary):
                 try: child.wait(5)
                 except subprocess.TimeoutExpired: child.kill(); child.wait(5)
 
-reference, native=map(case,BINARIES)
-for k in reference:
-    print(k, 'match' if reference[k]==native[k] else 'DIFF')
-    if reference[k]!=native[k]: print('RUST',json.dumps(reference[k],ensure_ascii=False)); print('C   ',json.dumps(native[k],ensure_ascii=False))
-
-assert reference == native, "Enterprise REST pipeline results differ"
+for profile in ('emulator', 'strict'):
+    reference, native = (case(binary, profile) for binary in BINARIES)
+    for k in reference:
+        print(profile, k, 'match' if reference[k] == native[k] else 'DIFF')
+        if reference[k] != native[k]:
+            print('RUST', json.dumps(reference[k], ensure_ascii=False))
+            print('C   ', json.dumps(native[k], ensure_ascii=False))
+    assert reference == native, "Enterprise REST pipeline results differ"
