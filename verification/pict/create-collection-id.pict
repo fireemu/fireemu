@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Path: Recorded, Lowercase, Subcollection, EarlierSlash, DocumentPath, CustomAction
+Inputs: Document, BadField, BoundQuery
