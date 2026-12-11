@@ -1520,6 +1520,16 @@ static void check_grpc_appcheck_resource(void) {
   n += m5_pb_bytes(message + n, 1U, nested, inner);
   CHECK(femu_slice_eq(femu_firestore_grpc_appcheck_project("UpdateDocument", femu_slice_from_bytes(message, n)),
                       femu_slice_from_cstr("second")));
+  /* Document.fields follows Document.name in a normal update. The map entry cannot replace the resource name. */
+  uint8_t entry[32];
+  static const uint8_t kTrue[] = {0x08U, 0x01U};
+  size_t entry_len = m5_pb_cstr(entry, 1U, "active");
+  entry_len += m5_pb_bytes(entry + entry_len, 2U, kTrue, sizeof(kTrue));
+  inner = m5_pb_cstr(nested, 1U, "projects/second/databases/(default)/documents/items/one");
+  inner += m5_pb_bytes(nested + inner, 2U, entry, entry_len);
+  n = m5_pb_bytes(message, 1U, nested, inner);
+  CHECK(femu_slice_eq(femu_firestore_grpc_appcheck_project("UpdateDocument", femu_slice_from_bytes(message, n)),
+                      femu_slice_from_cstr("second")));
   n = m5_pb_cstr(message, 1U, "relative");
   CHECK(femu_firestore_grpc_appcheck_project("GetDocument", femu_slice_from_bytes(message, n)).len == 0U);
 }

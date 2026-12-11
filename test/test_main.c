@@ -23333,6 +23333,32 @@ static size_t fsw_held_count(const femu_server_t *srv) {
   return n;
 }
 
+/* Only section 4 sends a gRPC request. REST calls release the two locks between these reads. */
+static size_t fsw_grpc_delete_observations(femu_server_t *srv) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_slice_t body;
+  CHECK(femu_appcheck_observations_json(srv->services.appcheck, femu_slice_from_cstr("default"),
+                                        femu_slice_from_cstr("demo-txw"), &arena, &body));
+  femu_json_val_t root;
+  CHECK(femu_json_parse(body, &arena, &root) == FEMU_JSON_OK);
+  const femu_json_val_t *rows = femu_json_object_get(&root, femu_slice_from_cstr("observations"));
+  CHECK(rows && rows->kind == FEMU_JSON_ARRAY);
+  size_t count = 0U;
+  for (size_t i = 0U; i < rows->u.array_val.count; i++) {
+    const femu_json_val_t *row = &rows->u.array_val.items[i];
+    const femu_json_val_t *transport = femu_json_object_get(row, femu_slice_from_cstr("transport"));
+    CHECK(transport && transport->kind == FEMU_JSON_STRING);
+    if (!femu_slice_eq(transport->u.str_val, femu_slice_from_cstr("grpc"))) continue;
+    const femu_json_val_t *operation = femu_json_object_get(row, femu_slice_from_cstr("operation"));
+    CHECK(operation && operation->kind == FEMU_JSON_STRING &&
+          femu_slice_eq(operation->u.str_val, femu_slice_from_cstr("DeleteDocument")));
+    count++;
+  }
+  femu_arena_destroy(&arena);
+  return count;
+}
+
 /* A write held by another transaction's locks waits in the server without blocking it (reference
  * `local.rs` retry_on_contention, DEFAULT_CONTENTION_WAIT): it goes through after the holder ends,
  * or is answered ABORTED once its wait passes; a held request whose client goes away, whose stream
@@ -23341,6 +23367,8 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-txw";
+  cfg.appcheck_config_json = "{\"appCheck\":{\"enabled\":true,\"services\":{\"firestore\":\"unenforced\"},"
+                             "\"apps\":[{\"projectId\":\"demo-txw\",\"projectNumber\":\"123\",\"appId\":\"1:123:web:abc\"}]}}";
   cfg.pinned_clock = true;
   cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
   femu_server_t srv;
@@ -23447,16 +23475,19 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
     h2[hp++] = (uint8_t)(sizeof(kDoc) - 1U);
     memcpy(h2 + hp, kDoc, sizeof(kDoc) - 1U);
     hp += sizeof(kDoc) - 1U;
+    CHECK(fsw_grpc_delete_observations(&srv) == 0U);
     int gfd = m7_connect_loopback(fport);
     m7_send_all(&srv, gfd, (const char *)h2, hp);
     size_t got = fsw_poll(&srv, gfd, resp, sizeof(resp), 150);
     CHECK(fsw_held_count(&srv) == 1U);
+    CHECK(fsw_grpc_delete_observations(&srv) == 1U);
     CHECK(memmem(resp, got, "grpc-status", 11U) == NULL);
     /* Both holders end: `tok` by rollback, `tok2` by its own commit (which `tok` no longer blocks). */
     snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
     fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
     CHECK(strstr((const char *)resp, "200 OK") != NULL);
     CHECK(fsw_held_count(&srv) == 1U);
+    CHECK(fsw_grpc_delete_observations(&srv) == 1U);
     snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"writes\":[]}", tok2);
     fsw_http(&srv, fport, "POST", FSW_DOCS ":commit", body, resp, sizeof(resp));
     CHECK(strstr((const char *)resp, "200 OK") != NULL);
@@ -23467,6 +23498,7 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
       if (memcmp(resp + k, "grpc-status", 11U) == 0 && resp[k + 12U] == '0') ok = true;
     }
     CHECK(ok);
+    CHECK(fsw_grpc_delete_observations(&srv) == 1U);
     close(gfd);
     for (int i = 0; i < 5; i++) (void)femu_server_step(&srv, 1);
     fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
