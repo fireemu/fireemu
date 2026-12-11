@@ -4564,9 +4564,58 @@ static void auth_put_stored_phone_factor(femu_sbuf_t *b,
   (void)femu_sbuf_put_byte(b, '}');
 }
 
-/* The phone factors of an imported row (`batch_row_factors`): they need a verified address, default to the
- * id `<uid>-mfa-<index>` and to the import's instant; under production's rules to a version-4 UUID and the instant
- * in milliseconds (`imported_factor_defaults` 5815-5821). A TOTP factor is not imported here. */
+/* One stored TOTP factor: `{"mfaEnrollmentId","displayName"?,"enrolledAt","totpSecret","lastStep"?}`. The secret
+ * is base32; it is written nowhere else but the account's record. */
+static void auth_put_stored_totp_factor(femu_sbuf_t *b,
+                                        femu_slice_t enrollment_id,
+                                        femu_slice_t display_name,
+                                        femu_slice_t enrolled_at,
+                                        femu_slice_t secret,
+                                        const uint64_t *last_step) {
+  (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
+  (void)femu_sbuf_put_json_str(b, enrollment_id);
+  if (display_name.ptr != NULL) {
+    (void)femu_sbuf_puts(b, ",\"displayName\":");
+    (void)femu_sbuf_put_json_str(b, display_name);
+  }
+  (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
+  (void)femu_sbuf_put_json_str(b, enrolled_at);
+  (void)femu_sbuf_puts(b, ",\"totpSecret\":");
+  (void)femu_sbuf_put_json_str(b, secret);
+  if (last_step != NULL) {
+    char n[48];
+    int len = snprintf(n, sizeof(n), ",\"lastStep\":%" PRIu64, *last_step);
+    (void)femu_sbuf_put(b, n, (size_t)len);
+  }
+  (void)femu_sbuf_put_byte(b, '}');
+}
+
+/* The reference accepts ASCII lowercase and stops decoding at the first padding character. Use the existing
+ * base32 codec for the alphabet and decode, then store the normalized text privately in the account. */
+static const char *auth_import_totp_secret(femu_slice_t secret, femu_arena_t *arena, femu_slice_t *out) {
+  size_t len = 0U;
+  while (len < secret.len && secret.ptr[len] != '=') len++;
+  if (len == 0U) {
+    *out = femu_slice_from_cstr("");
+    return NULL;
+  }
+  uint8_t *normalized = (uint8_t *)femu_arena_alloc_aligned(arena, len, 1U);
+  if (normalized == NULL) return "";
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t c = secret.ptr[i];
+    normalized[i] = c >= 'a' && c <= 'z' ? (uint8_t)(c - 'a' + 'A') : c;
+  }
+  *out = femu_slice_from_bytes(normalized, len);
+  size_t bytes = len / 8U * 5U + len % 8U * 5U / 8U;
+  uint8_t *decoded = bytes == 0U ? NULL : (uint8_t *)femu_arena_alloc_aligned(arena, bytes, 1U);
+  if (bytes > 0U && decoded == NULL) return "";
+  size_t decoded_len;
+  if (!femu_base32_decode(*out, decoded, bytes, &decoded_len)) return "totpInfo.sharedSecretKey is not base32";
+  return NULL;
+}
+
+/* Imported factors require verified email. The emulator also accepts the Rust artifact's private TOTP shape.
+ * Missing IDs and times default to the input position and import instant, or strict's UUID and milliseconds. */
 static const char *auth_batch_row_factors(const femu_services_t *svc,
                                           const femu_json_val_t *row,
                                           femu_i128_t now,
@@ -4580,17 +4629,22 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 256U);
   (void)femu_sbuf_put_byte(&b, '[');
+  bool production = auth_mfa_production(svc);
   for (size_t i = 0U; i < items->u.array_val.count; i++) {
     const femu_json_val_t *item = &items->u.array_val.items[i];
+    const femu_json_val_t *totp = femu_json_object_get(item, femu_slice_from_cstr("totpInfo"));
+    if (production && totp != NULL && totp->kind != FEMU_JSON_NULL) {
+      femu_sbuf_free(&b);
+      return "Importing TOTP MFA is not supported.";
+    }
     femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
     femu_slice_t enrollment_id = auth_json_str_member(item, "mfaEnrollmentId");
     femu_slice_t enrolled_text = auth_json_str_member(item, "enrolledAt");
-    bool production = auth_mfa_production(svc);
     uint64_t enrollment_seq = production ? (*next_enrollment_seq)++ : 0U;
     femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
-    if (phone.ptr == NULL || !auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id)) {
+    if (phone.ptr != NULL && (!auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id))) {
       femu_sbuf_free(&b);
-      return phone.ptr == NULL ? "Importing TOTP MFA is not supported." : "Phone number format is invalid";
+      return "Phone number format is invalid";
     }
     if (enrollment_id.len == 0U && production) {
       enrollment_id = auth_new_enrollment_id(svc, enrollment_seq, arena);
@@ -4615,7 +4669,22 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
       enrolled_at = auth_factor_time(svc, now, true);
     }
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
-    auth_put_stored_phone_factor(&b, enrollment_id, auth_json_str_member(item, "displayName"), enrolled_at, production, phone);
+    femu_slice_t name = auth_json_str_member(item, "displayName");
+    if (phone.ptr != NULL) {
+      auth_put_stored_phone_factor(&b, enrollment_id, name, enrolled_at, production, phone);
+    } else {
+      femu_slice_t secret = auth_json_str_member(totp, "sharedSecretKey");
+      const char *refusal = secret.ptr == NULL ? "Second factor not supported." : auth_import_totp_secret(secret, arena, &secret);
+      if (refusal != NULL) {
+        femu_sbuf_free(&b);
+        return refusal;
+      }
+      char when[FEMU_RFC3339_MAX_BYTES];
+      size_t when_len = 0U;
+      if (femu_format_rfc3339(enrolled_at, false, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
+      auth_put_stored_totp_factor(&b, enrollment_id, name,
+                                  femu_slice_from_bytes((const uint8_t *)when, when_len), secret, NULL);
+    }
   }
   (void)femu_sbuf_put_byte(&b, ']');
   return femu_sbuf_finish_arena(&b, &rec->mfa_factors_json) ? NULL : "";
@@ -6018,29 +6087,6 @@ typedef struct {
   bool proto_time; /* its time is written as a protobuf Timestamp (production's rules) */
 } auth_new_factor_t;
 
-/* One stored TOTP factor: `{"mfaEnrollmentId","displayName"?,"enrolledAt","totpSecret","lastStep"}`. The secret
- * is base32; it is written nowhere else but the account's record. */
-static void auth_put_stored_totp_factor(femu_sbuf_t *b,
-                                        femu_slice_t enrollment_id,
-                                        femu_slice_t display_name,
-                                        femu_slice_t enrolled_at,
-                                        femu_slice_t secret,
-                                        uint64_t last_step) {
-  (void)femu_sbuf_puts(b, "{\"mfaEnrollmentId\":");
-  (void)femu_sbuf_put_json_str(b, enrollment_id);
-  if (display_name.ptr != NULL) {
-    (void)femu_sbuf_puts(b, ",\"displayName\":");
-    (void)femu_sbuf_put_json_str(b, display_name);
-  }
-  (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
-  (void)femu_sbuf_put_json_str(b, enrolled_at);
-  (void)femu_sbuf_puts(b, ",\"totpSecret\":");
-  (void)femu_sbuf_put_json_str(b, secret);
-  char n[48];
-  int len = snprintf(n, sizeof(n), ",\"lastStep\":%" PRIu64 "}", last_step);
-  (void)femu_sbuf_put(b, n, (size_t)len);
-}
-
 /* Rewrites the account's factors: every one but `drop_id` (`*out_dropped` says whether it was there), then
  * `add` when given, enrolled now. */
 static bool auth_factors_rebuild(auth_user_rec_t *u,
@@ -6078,7 +6124,7 @@ static bool auth_factors_rebuild(auth_user_rec_t *u,
       size_t when_len = 0U;
       if (femu_format_rfc3339(now, add->proto_time, when, &when_len) != FEMU_CLOCK_OK) when_len = 0U;
       auth_put_stored_totp_factor(&b, add->enrollment_id, add->display_name,
-                                  femu_slice_from_bytes((const uint8_t *)when, when_len), add->totp_secret, add->last_step);
+                                  femu_slice_from_bytes((const uint8_t *)when, when_len), add->totp_secret, &add->last_step);
     }
   }
   (void)femu_sbuf_put_byte(&b, ']');
@@ -6246,7 +6292,7 @@ static bool auth_factors_with_last_step(auth_user_rec_t *u, femu_slice_t enrollm
     femu_slice_t id = auth_json_str_member(f, "mfaEnrollmentId");
     if (id.ptr != NULL && femu_slice_eq(id, enrollment_id) && auth_json_str_member(f, "phoneInfo").ptr == NULL) {
       auth_put_stored_totp_factor(&b, id, auth_json_str_member(f, "displayName"), auth_json_str_member(f, "enrolledAt"),
-                                  auth_json_str_member(f, "totpSecret"), step);
+                                  auth_json_str_member(f, "totpSecret"), &step);
       continue;
     }
     femu_slice_t text;

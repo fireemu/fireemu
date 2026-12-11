@@ -29,6 +29,7 @@
   X(test_strict_auth_5_mfa_import_shape_pict) \
   X(test_strict_auth_5_mfa_import_generated_id_pict) \
   X(test_strict_auth_5_mfa_import_long_id_pict) \
+  X(test_strict_auth_5_mfa_import_totp) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
   X(test_strict_auth_5_reset_password_policy) \
@@ -3213,6 +3214,52 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_long_id_pict(void) 
     CHECK(strcmp(absent, sa5_field(&e, "enrolledAt")) == 0);
     CHECK(sa5_lookup_has(&e, "valid", "\"enrolledAt\""));
     CHECK(strcmp(sa5_field(&e, "enrolledAt"), "2020-01-02T03:04:05Z") == 0);
+    sac_close(&e);
+  }
+}
+
+
+/* Public TOTP imports keep mixed-factor metadata and reject a redacted export as input. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_totp(void) {
+  const char *batch = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+  const char *lookup = "{\"localId\":[\"target\"]}";
+  for (int profile = 0; profile < 2; profile++) {
+    bool strict = profile == 0;
+    sac_env_t e;
+    sac_open(&e, strict ? SAC_STRICT : SAC_EMULATOR);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"target\",\"email\":\"old@example.test\"}")));
+    const char *input =
+        "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"target\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+        "{\"mfaEnrollmentId\":\"phone\",\"phoneInfo\":\"+16505550101\",\"enrolledAt\":\"2020-01-02T03:04:05.123456789Z\"},"
+        "{\"displayName\":\"\",\"enrolledAt\":\"2020-01-02T12:04:05.123456789+09:00\",\"totpInfo\":{\"sharedSecretKey\":\"my======\"}}]},"
+        "{\"localId\":\"neighbor\"}]}";
+    CHECK(sa5_ok(&e, sac_owner_post(&e, batch, input)));
+    CHECK(sac_has(&e, "Importing TOTP MFA is not supported.") == strict);
+    CHECK(sac_has(&e, "\"error\"") == strict);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, lookup)));
+    CHECK(sac_has(&e, "old@example.test") == strict);
+    if (!strict) {
+      CHECK(sac_has(&e, "new@example.test"));
+      CHECK(sac_has(&e, "\"mfaInfo\":[{\"mfaEnrollmentId\":\"target-mfa-1\",\"displayName\":\"\","
+                        "\"enrolledAt\":\"2020-01-02T03:04:05.123456789Z\",\"totpInfo\":{}},{\"mfaEnrollmentId\":\"phone\""));
+      CHECK(!sac_has(&e, "sharedSecretKey") && !sac_has(&e, "totpSecret") && !sac_has(&e, "lastStep"));
+      femu_slice_t stored;
+      CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/target"), &stored));
+      const char *record = sa5_fmt(&e, "%.*s", (int)stored.len, (const char *)stored.ptr);
+      CHECK(strstr(record, "\"totpSecret\":\"MY\"") != NULL);
+      CHECK(strstr(record, "\"lastStep\"") == NULL);
+    }
+    const char *secrets[] = {"{}", "{\"sharedSecretKey\":\"0!\"}"};
+    for (size_t i = 0U; i < sizeof(secrets) / sizeof(secrets[0]); i++) {
+      const char *invalid = sa5_fmt(&e, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"target\","
+          "\"email\":\"replacement@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"totpInfo\":%s}]}]}", secrets[i]);
+      CHECK(sa5_ok(&e, sac_owner_post(&e, batch, invalid)));
+      CHECK(sac_has(&e, strict ? "Importing TOTP MFA is not supported." :
+                        i == 0U ? "Second factor not supported." : "totpInfo.sharedSecretKey is not base32"));
+      CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, lookup)));
+      CHECK(sac_has(&e, strict ? "old@example.test" : "new@example.test"));
+      CHECK(!sac_has(&e, "replacement@example.test"));
+    }
     sac_close(&e);
   }
 }
