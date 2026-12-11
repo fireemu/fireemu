@@ -1,0 +1,13 @@
+Location	Queue	Request
+Local	Task	Valid
+Local	Task	Discovery
+Local	Task	InvalidBase64
+Local	Http	Valid
+ForeignProject	Task	Valid
+ForeignRegion	Task	Valid
+ForeignRegion	Http	Discovery
+Local	Missing	Discovery
+ForeignProject	Http	InvalidBase64
+ForeignProject	Missing	Discovery
+ForeignRegion	Missing	InvalidBase64
+Local	Missing	Valid

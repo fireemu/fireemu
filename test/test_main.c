@@ -31,6 +31,7 @@
 #include "femu_order_key.h"
 #include "femu_re2.h"
 #include "femu_cel.h"
+#include "femu_product_registry.h"
 #include "femu_functions.h"
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
@@ -12200,6 +12201,16 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
               "export function regionalIgnored() {}\n"
               "regionalIgnored.__trigger={regions:['europe-west1'],eventTrigger:{eventType:'fixture.unknown.event'}};\n",
               source) >= 0);
+  CHECK(fputs(
+      "\nlet taskCalls = [];\n"
+      "export function taskDelivery(req,res) { "
+      "taskCalls.push({body:req.body,raw:req.rawBody.toString(),queue:req.headers['x-cloudtasks-queuename'],"
+      "id:req.headers['x-cloudtasks-taskname'],attempt:req.headers['x-cloudtasks-taskretrycount'],"
+      "extra:req.headers['x-extra'],secret:req.headers['x-fireemu-runner-secret']});res.status(204).end(); }\n"
+      "taskDelivery.run=()=>{throw Error('use the SDK HTTP wrapper')};\n"
+      "taskDelivery.__endpoint={platform:'gcfv2',taskQueueTrigger:{}};\n"
+      "export function taskReadback(_req,res){res.json({calls:taskCalls,host:process.env.CLOUD_TASKS_EMULATOR_HOST})}\n"
+      "taskReadback.__endpoint={platform:'gcfv2',httpsTrigger:{}};\n",source) >= 0);
   CHECK(fclose(rows) == 0 && fclose(source) == 0 && task_count == 9U);
 
 
@@ -12209,6 +12220,10 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   cfg.http_port = 0U;
   cfg.firestore_port = 0U;
   cfg.functions_port = 0U;
+  cfg.product_ports[FEMU_PRODUCT_TASKS] = (femu_server_product_port_t){
+      .enabled = true, .port = 0U, .ops = femu_product_ops(FEMU_PRODUCT_TASKS),
+      .ready_env = "CLOUD_TASKS_EMULATOR_HOST",
+  };
   cfg.functions_dir = fn_dir;
   cfg.ready_file = ready_path;
   cfg.pinned_clock = true;
@@ -12298,6 +12313,64 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     CHECK(strstr((const char *)resp, "us-central1-helloHttp,") != NULL);
     CHECK(strstr((const char *)resp, "us-central1-api-echoCall,") != NULL);
   }
+
+  uint16_t task_port = srv.bound_product_port[FEMU_PRODUCT_TASKS];
+  CHECK(task_port != 0U && task_port != fnport);
+  rows = fopen("verification/pict/functions-tasks-port.tsv", "r");
+  CHECK(rows != NULL && fgets(task_row, sizeof(task_row), rows) != NULL);
+  unsigned task_route_rows = 0U;
+  while (fgets(task_row, sizeof(task_row), rows) != NULL) {
+    char location[20], kind[20], request_kind[20];
+    CHECK(sscanf(task_row, "%19s %19s %19s", location, kind, request_kind) == 3);
+    const char *project = strcmp(location, "ForeignProject") == 0 ? "demo-other" : "demo-m7";
+    const char *region = strcmp(location, "ForeignRegion") == 0 ? "europe-west1" : "us-central1";
+    const char *queue = strcmp(kind, "Task") == 0 ? "taskDelivery" : strcmp(kind, "Http") == 0 ? "helloHttp" : "unknown";
+    bool discovery = strcmp(request_kind, "Discovery") == 0;
+    bool bad_base64 = strcmp(request_kind, "InvalidBase64") == 0;
+    const char *body = discovery ? "{}" : bad_base64 ? "{\"task\":{\"httpRequest\":{\"body\":\"*\"}}}" :
+        "{\"task\":{\"httpRequest\":{\"body\":\"eyJkYXRhIjp7IngiOjd9fQ==\",\"headers\":{\"x-extra\":\"kept\"}}}}";
+    n = snprintf(req, sizeof(req),
+                 "POST /projects/%s/locations/%s/queues/%s%s HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 project, region, queue, discovery ? "" : "/tasks", strlen(body), body);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U);
+    if (strcmp(location, "Local") != 0 || strcmp(kind, "Task") != 0) {
+      CHECK(strstr((const char *)resp, "404 Not Found") != NULL);
+    } else if (bad_base64) {
+      CHECK(strstr((const char *)resp, "400 Bad Request") != NULL &&
+            strstr((const char *)resp, "the task's httpRequest body is not base64") != NULL);
+    } else {
+      CHECK(strstr((const char *)resp, "200 OK") != NULL);
+      CHECK(strstr((const char *)resp, discovery ? "{\"taskQueueConfig\":{\"queue\":\"taskDelivery\"}}" :
+                   "\"body\":{\"data\":{\"x\":7}}") != NULL);
+    }
+    task_route_rows++;
+  }
+  CHECK(fclose(rows) == 0 && task_route_rows == 12U);
+  n = snprintf(req, sizeof(req),
+               "POST /demo-m7/us-central1/taskDelivery HTTP/1.1\r\nHost: localhost\r\n"
+               "X-Fireemu-Task-Dispatch: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
+  n = snprintf(req, sizeof(req),
+               "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
+               "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
+  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /demo-m7/us-central1/taskReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"body\":{\"data\":{\"x\":7}}") != NULL);
+  CHECK(strstr((const char *)resp, "\"raw\":\"{\\\"data\\\":{\\\"x\\\":7}}\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"queue\":\"queue:demo-m7-us-central1-taskDelivery\"") != NULL);
+  CHECK(strstr((const char *)resp, "\"attempt\":\"0\",\"extra\":\"kept\"") != NULL &&
+        strstr((const char *)resp, "\"secret\"") == NULL);
+  char expected_task_host[64];
+  CHECK(snprintf(expected_task_host, sizeof(expected_task_host), "\"host\":\"127.0.0.1:%u\"", (unsigned)task_port) > 0);
+  CHECK(strstr((const char *)resp, expected_task_host) != NULL);
 
   /* 3. `onRequest`: subpath rewrite, dotenv precedence (`.env.local > .env.<project> > .env`),
    *    secret isolation (`leakedSecret: null` on `helloHttp`, `top-secret-42` on `secretHttp`),

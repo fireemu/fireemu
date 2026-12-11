@@ -8,7 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, request as localHttpRequest } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import timers from "node:timers";
@@ -1722,6 +1722,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
       res.writeContinue();
     }
     stripInternalHeader(req, "x-fireemu-runner-secret");
+    const taskDispatch = req.headers["x-fireemu-task-dispatch"] === "1";
+    stripInternalHeader(req, "x-fireemu-task-dispatch");
 
     // Extract daemon-verified callable identity & App Check headers and strip them before user handler runs.
     let verifiedAuth = null;
@@ -1762,7 +1764,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     const spec = manifest.functions.find(
       (f) =>
         f.name === nameSeg &&
-        (f.trigger?.type === "http" || f.trigger?.type === "blockingAuth"),
+        (taskDispatch ? f.trigger?.type === "tasks" :
+          f.trigger?.type === "http" || f.trigger?.type === "blockingAuth"),
     );
     const fnEntry = spec ? functionsMap.get(spec.name) : undefined;
     const specRegion = spec?.region || "us-central1";
@@ -1872,10 +1875,55 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
   });
 }
 
+// The supervisor names a declared queue over IPC. The only delivery address is this worker's
+// own loopback server; user-supplied request headers cannot supply the internal admission token.
+function invokeTask(spec, msg, server) {
+  const project = process.env.GCLOUD_PROJECT || "";
+  const body = Buffer.from(msg.event.body, "base64");
+  const headers = Object.assign(Object.create(null), {
+    "content-type": "application/json",
+    "x-cloudtasks-queuename": `queue:${project}-${spec.region}-${spec.name}`,
+    "x-cloudtasks-taskname": msg.event.id,
+    "x-cloudtasks-taskretrycount": String(Math.max(0, (msg.attempt ?? 1) - 1)),
+    "x-cloudtasks-taskexecutioncount": "0",
+    "x-cloudtasks-tasketa": msg.event.scheduleTime ?? String(Date.now()),
+  });
+  const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
+    "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
+  for (const [name, value] of Object.entries(msg.event.headers || {})) {
+    const lower = name.toLowerCase();
+    if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) headers[lower] = value;
+  }
+  headers["x-fireemu-invocation-id"] = msg.invocationId;
+  headers["x-fireemu-runner-secret"] = process.env.FIREEMU_RUNNER_SECRET || "";
+  headers["x-fireemu-task-dispatch"] = "1";
+  headers["content-length"] = String(body.length);
+  return new Promise((resolveDelivery, rejectDelivery) => {
+    const target = "/" + [project, spec.region, spec.name].map(encodeURIComponent).join("/");
+    const req = localHttpRequest({ host: "127.0.0.1", port: server.address().port, method: "POST",
+      path: target, headers, agent: false }, (response) => {
+      response.resume();
+      response.once("error", rejectDelivery);
+      response.once("end", () => {
+        if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery();
+        else rejectDelivery(new Error(`task dispatch returned HTTP ${response.statusCode}`));
+      });
+    });
+    req.once("error", rejectDelivery);
+    req.end(body);
+  });
+}
+
 // --- Background Event Invocation (`invoke` -> `result`) ---
-async function invokeBackground(functionsMap, manifest, msg) {
+async function invokeBackground(functionsMap, manifest, msg, httpServer) {
   const spec = manifest.functions.find((f) => f.name === msg.function);
   if (!spec) throw new Error(`unknown function ${msg.function}`);
+  if (msg.trigger === "tasks" || spec.trigger?.type === "tasks") {
+    if (msg.trigger !== "tasks" || spec.trigger?.type !== "tasks" || !httpServer) {
+      throw new Error("task dispatch needs a registered queue");
+    }
+    return invokeTask(spec, msg, httpServer);
+  }
   const fnEntry = functionsMap.get(spec.name);
   if (!fnEntry || typeof fnEntry.fn !== "function") {
     throw new Error(`missing function entry point for ${msg.function}`);
@@ -2112,7 +2160,7 @@ async function main() {
         writeSync(2, "[femu_runner] invocation received before runner hello\n");
         process.exit(2);
       }
-      void invokeBackground(functionsMap, manifest, msg)
+      void invokeBackground(functionsMap, manifest, msg, httpServer)
         .then(() => {
           sendFrame({ type: "result", invocationId: msg.invocationId, ok: true });
         })
@@ -2206,7 +2254,7 @@ async function main() {
   };
 
   let httpPort = 0;
-  if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth")) {
+  if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth" || s.trigger?.type === "tasks")) {
     httpServer = await startLoopbackHttpServer(collected.functions, builtManifest, httpsErrorCtors);
     const addr = httpServer.address();
     httpPort = typeof addr === "object" && addr ? addr.port : 0;

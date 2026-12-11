@@ -229,8 +229,6 @@ static const ci_refusal_t k_ci_refusals[] = {
      "daemon.clockStart: invalid RFC 3339 timestamp at byte 0"},
     {"{\"schemaVersion\":1,\"daemon\":{\"eventarcPort\":0}}",
      "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)"},
-    {"{\"schemaVersion\":1,\"daemon\":{\"tasksPort\":9}}",
-     "daemon.tasksPort: femu_cli has no Cloud Tasks emulator (unsupported)"},
     {"{\"schemaVersion\":1,\"firestore\":\"x\"}", "firestore must be an object, found a string"},
     {"{\"schemaVersion\":1,\"firestore\":{\"bogus\":1}}", "unknown config key firestore.bogus"},
     {"{\"schemaVersion\":1,\"firestore\":{\"rules\":5}}", "firestore.rules must be a string, found an integer"},
@@ -1086,8 +1084,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const k_eventarc[] = {"femu_cli", "up", "--eventarc-port", "0", NULL};
   CHECK(ci_run_cli(k_eventarc, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(strcmp(errout, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n") == 0);
-  const char *const k_tasks[] = {"femu_cli", "up", "--tasks-port", "0", NULL};
+  const char *const k_tasks[] = {"femu_cli", "up", "--tasks-port", "65536", NULL};
   CHECK(ci_run_cli(k_tasks, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --tasks-port: femu_cli has no Cloud Tasks emulator (unsupported)\n") == 0);
+  CHECK(strcmp(errout, "femu_cli up: --tasks-port must be a port from 0 to 65535\n") == 0);
   CHECK(unlink(bad) == 0 && unlink(strict_cfg) == 0 && unlink(rules) == 0 && rmdir(dir) == 0);
 }

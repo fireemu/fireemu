@@ -503,6 +503,9 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
 static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
   CHECK(strcmp(femu_product_name(FEMU_PRODUCT_DATABASE), "database") == 0);
   CHECK(strcmp(femu_product_name(FEMU_PRODUCT_PUBSUB), "pubsub") == 0);
+  CHECK(strcmp(femu_product_name(FEMU_PRODUCT_TASKS), "tasks") == 0);
+  CHECK(femu_product_default_port(FEMU_PRODUCT_TASKS) == 9499U);
+  CHECK(strcmp(femu_product_env_name(FEMU_PRODUCT_TASKS), "CLOUD_TASKS_EMULATOR_HOST") == 0);
   CHECK(femu_product_name(FEMU_PRODUCT_COUNT) == NULL && femu_product_name((femu_product_id_t)-1) == NULL);
   CHECK(femu_product_default_port(FEMU_PRODUCT_DATABASE) == 9000U && femu_product_default_port(FEMU_PRODUCT_PUBSUB) == 8085U);
   CHECK(femu_product_default_port(FEMU_PRODUCT_COUNT) == 0U);
@@ -605,6 +608,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
   femu_product_port_request_t requests[FEMU_PRODUCT_COUNT];
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
   femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 4321U);
   femu_product_ports_apply(&cfg, &none, requests);
   CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled && cfg.product_ports[FEMU_PRODUCT_DATABASE].port == 4321U);
@@ -634,6 +638,7 @@ static void s3_config(femu_server_config_t *cfg, bool database, bool pubsub) {
   femu_product_port_request_t requests[FEMU_PRODUCT_COUNT];
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
   if (database) femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 0U);
   if (pubsub) femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, 0U);
   femu_product_ports_apply(cfg, &sel, requests);
@@ -1965,14 +1970,14 @@ static FEMU_TEST_NOINLINE void test_infra_s3_edges(void) {
   /* Applying touches only the products' own slots. */
   femu_server_config_t pc;
   memset(&pc, 0, sizeof(pc));
-  pc.product_ports[2].enabled = true;
-  pc.product_ports[2].port = 7U;
-  pc.product_ports[2].ready_env = "KEPT";
+  pc.product_ports[FEMU_PRODUCT_COUNT].enabled = true;
+  pc.product_ports[FEMU_PRODUCT_COUNT].port = 7U;
+  pc.product_ports[FEMU_PRODUCT_COUNT].ready_env = "KEPT";
   femu_product_port_request_t requests[FEMU_PRODUCT_COUNT + 1U];
   memset(requests, 0, sizeof(requests));
   CHECK(femu_product_selection_parse(NULL, &sel, NULL, 0U));
   femu_product_ports_apply(&pc, &sel, requests);
-  CHECK(pc.product_ports[2].enabled && pc.product_ports[2].port == 7U && strcmp(pc.product_ports[2].ready_env, "KEPT") == 0);
+  CHECK(pc.product_ports[FEMU_PRODUCT_COUNT].enabled && pc.product_ports[FEMU_PRODUCT_COUNT].port == 7U && strcmp(pc.product_ports[FEMU_PRODUCT_COUNT].ready_env, "KEPT") == 0);
 
   /* A long unknown `emulators` entry is named by its first 200 bytes. */
   static femu_firebase_json_t fb;

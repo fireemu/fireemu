@@ -50,7 +50,8 @@ typedef struct {
   /* `emulators.database` / `emulators.pubsub`: the entry is present, and whether it carries a `port`. */
   bool has_database, has_database_port;
   bool has_pubsub, has_pubsub_port;
-  uint16_t database_port, pubsub_port;
+  bool has_tasks, has_tasks_port;
+  uint16_t database_port, pubsub_port, tasks_port;
 } femu_firebase_json_t;
 
 /* Receives one note, without a prefix. */

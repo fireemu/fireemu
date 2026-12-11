@@ -14,7 +14,7 @@
   ディレクトリ、その親の順に探して絶対パスに直した写しを渡す。
 - プロファイルの行（`  profile: strict (...)`）はC版が実際に起動したプロファイルを出す。アダプタは
   書かない（要求と違うプロファイルで起動したことを隠さない）。
-- C版に製品が無いオプション（`--eventarc-port`、`--tasks-port`）は「未対応」として止める。C版が
+- C版に製品が無いオプション（`--eventarc-port`）は「未対応」として止める。C版が
   解釈しない値付きオプションは捨て、何を捨てたかを標準エラーに出す（黙って捨てると「掛かっている
   つもりで掛かっていない」検査ができるため）。
 
@@ -37,14 +37,14 @@ FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
 PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only",
-                "--storage-port", "--database-port", "--pubsub-port"}
+                "--storage-port", "--database-port", "--pubsub-port", "--tasks-port"}
 # 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
 DROPPED_WITH_VALUE = {"--ui-port", "--hub-port", "--logging-port",
                       "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
 # 製品が自分のポートを持つもの。C版が開いたときだけready fileの`environment`に入る。
 PRODUCT_HOST_VARIABLES = ("FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST")
 # C版に製品が無いので、受け取ったら止めるオプション。
-UNSUPPORTED = {"--eventarc-port": "Eventarc", "--tasks-port": "Cloud Tasks"}
+UNSUPPORTED = {"--eventarc-port": "Eventarc"}
 
 
 def note(message: str) -> None:

@@ -231,6 +231,10 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
       if (!fbj_emulator_port(c, entry, "pubsub", &c->out->has_pubsub, &c->out->has_pubsub_port, &c->out->pubsub_port)) {
         return false;
       }
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("tasks"))) {
+      if (!fbj_emulator_port(c, entry, "tasks", &c->out->has_tasks, &c->out->has_tasks_port, &c->out->tasks_port)) {
+        return false;
+      }
     } else {
       fbj_note(c, "emulators.%.*s in firebase.json is not read by femu_cli and is ignored",
                (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);

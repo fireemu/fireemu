@@ -425,11 +425,11 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
   if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
   if (member(d, "eventarcPort") != NULL) return cfg_fail(c, "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)");
-  if (member(d, "tasksPort") != NULL) return cfg_fail(c, "daemon.tasksPort: femu_cli has no Cloud Tasks emulator (unsupported)");
   if (!read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
       !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
       !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
       !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
+      !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port) ||
       !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
       !read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port)) {
     return false;
