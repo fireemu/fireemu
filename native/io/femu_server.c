@@ -2183,15 +2183,15 @@ static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint
   return true;
 }
 
-/* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
- * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
- * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
 static size_t grpc_appcheck_denial_header(const femu_h2_stream_t *st, uint32_t status, femu_http_header_t *header) {
   if (status != FEMU_GRPC_PERMISSION_DENIED || !st->appcheck.denial_reason) return 0U;
   *header = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr(st->appcheck.denial_reason)};
   return 1U;
 }
 
+/* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
+ * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
+ * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
 static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   if (!c->active || !st->active || !st->resp_waiting_window) {
     return;

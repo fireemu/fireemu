@@ -344,6 +344,7 @@ schedule_tlc FirestoreGrpcAppCheck "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreGrpcAppCheck early Once
 schedule_tlc_violation FirestoreGrpcAppCheck default Context
 schedule_tlc_violation FirestoreGrpcAppCheck repeat Once
+schedule_tlc_violation FirestoreGrpcAppCheck omit DenialMetadata
 schedule_tlc AppCheckNamedObservations "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckNamedObservations early AtomicPublication
 schedule_tlc_violation AppCheckNamedObservations foreign OnlyNamedChanges

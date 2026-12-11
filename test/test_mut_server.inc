@@ -1534,12 +1534,32 @@ static void check_grpc_appcheck_resource(void) {
   CHECK(femu_firestore_grpc_appcheck_project("GetDocument", femu_slice_from_bytes(message, n)).len == 0U);
 }
 
+/* Bidi streams already sent their initial headers. Append the reason to their existing terminal block. */
+static void check_grpc_appcheck_trailer_encoding(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 1024U));
+  femu_slice_t plain, with_code;
+  femu_slice_t message = femu_slice_from_cstr("App Check token is invalid.");
+  femu_http_header_t code = {femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr("APP_CHECK_INVALID")};
+  CHECK(femu_grpc_encode_response_trailers(&arena, 3U, 7U, message, &plain));
+  CHECK(femu_grpc_encode_response_trailers_with_metadata(&arena, 3U, 7U, message, &code, 1U, &with_code));
+  CHECK(plain.len > 9U && with_code.len >= plain.len && plain.ptr[9] != 0x88U);
+  CHECK(memcmp(plain.ptr + 3U, with_code.ptr + 3U, plain.len - 3U) == 0);
+  uint8_t literal[64];
+  size_t bytes = ace_hpack_literal(literal, "fireemu-code", "APP_CHECK_INVALID");
+  CHECK(with_code.len == plain.len + bytes && memcmp(with_code.ptr + plain.len, literal, bytes) == 0);
+  CHECK(!femu_grpc_encode_response_trailers_with_metadata(&arena, 3U, 7U, message, NULL, 1U, &with_code));
+  CHECK(!femu_grpc_encode_response_trailers_with_metadata(&arena, 3U, 7U, message, &code, 3U, &with_code));
+  femu_arena_destroy(&arena);
+}
+
 /* --- `admit_grpc_appcheck`: repeated App Check metadata --- */
 
 /* Firestore gRPC under enforced App Check: one valid `x-firebase-appcheck` value is admitted, and the same valid value
  * sent two, four or five times is refused with PERMISSION_DENIED (more values than the gate keeps are still several),
  * as is the valid value after an invalid one. */
 static FEMU_TEST_NOINLINE void test_mut_server_grpc_appcheck_repeated(void) {
+  check_grpc_appcheck_trailer_encoding();
   check_grpc_appcheck_resource();
   static const char kConfig[] =
       "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"tokenTtlSeconds\":3600,"

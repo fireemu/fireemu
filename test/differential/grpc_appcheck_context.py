@@ -47,6 +47,8 @@ def call(host, route, project, credential, token):
     headers = {"content-type": "application/grpc", "te": "trailers"}
     if credential == "Minted":
         headers["x-firebase-appcheck"] = token
+    elif credential == "Invalid":
+        headers["x-firebase-appcheck"] = "invalid-fixture-token"
     elif credential == "Owner":
         headers["authorization"] = "Bearer owner"
     args = ["curl", "--http2-prior-knowledge", "--silent", "--show-error", "--max-time", "10",
@@ -55,8 +57,10 @@ def call(host, route, project, credential, token):
         args.extend(["--header", name + ": " + value])
     result = subprocess.run([*args, f"http://{host}/{service}/{method}"], input=body, capture_output=True)
     assert result.returncode == 0, (route, result.stderr)
-    return [line.split(b":", 1)[1].strip() for line in result.stdout.splitlines()
-            if line.lower().startswith(b"grpc-status:")]
+    def received(name):
+        return [line.split(b":", 1)[1].strip() for line in result.stdout.splitlines()
+                if line.lower().startswith(name + b":")]
+    return received(b"grpc-status"), received(b"fireemu-code")
 
 
 def exercise(binary, reference, rows, mode):
@@ -84,9 +88,16 @@ def exercise(binary, reference, rows, mode):
         answers = []
         for route, target, credential in rows:
             project = PROJECT if target == "Default" else SECONDARY
-            statuses = call(host, route, project, credential, tokens[project])
+            statuses, codes = call(host, route, project, credential, tokens[project])
             current = rings()
             context = (mode, route, target, credential)
+            denied = route not in NO_OBSERVATION and mode == "enforced" and credential in {"Missing", "Invalid"}
+            appcheck_codes = [code for code in codes if code.startswith(b"APP_CHECK_")]
+            if denied:
+                expected_code = b"APP_CHECK_REQUIRED" if credential == "Missing" else b"APP_CHECK_INVALID"
+                assert codes == [expected_code], (context, statuses, codes)
+            else:
+                assert not appcheck_codes, (context, statuses, codes)
             delta = {}
             for owner in current:
                 before, after = previous[owner]["observations"], current[owner]["observations"]
@@ -98,7 +109,7 @@ def exercise(binary, reference, rows, mode):
                 assert len(delta[owner]) == 1, (context, owner, delta[owner])
                 record = delta[owner][0]
                 assert (record["service"], record["transport"], record["operation"]) == ("firestore", "grpc", route), (context, record)
-                assert record["admitted"] == (credential != "Missing" or mode == "unenforced"), (context, record)
+                assert record["admitted"] == (not denied), (context, record)
                 if credential == "Minted":
                     assert record["appId"] == (APP if owner == PROJECT else SECONDARY_APP), (context, record)
                 if not record["admitted"]:
