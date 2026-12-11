@@ -6877,9 +6877,16 @@ static bool fs_json_query_count(const femu_json_val_t *v, bool *present, int64_t
   return v->kind == FEMU_JSON_STRING && fs_rust_parse_int(v->u.str_val, INT32_MIN, INT32_MAX, out);
 }
 
+typedef struct {
+  int64_t offset;
+  int64_t limit;
+  bool has_limit;
+} fs_rest_query_counts_t;
+
 static bool parse_json_structured_query(const femu_json_val_t *jsq,
                                         femu_slice_t parent_rel,
                                         femu_arena_t *arena,
+                                        const fs_rest_query_counts_t *strict_counts,
                                         femu_structured_query_t *out) {
   if (jsq == NULL || jsq->kind != FEMU_JSON_OBJECT) return false;
   memset(out, 0, sizeof(*out));
@@ -6941,13 +6948,18 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
 
   bool count_present = false;
   int64_t count = 0LL;
-  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count)) {
+  if (strict_counts != NULL) {
+    count = strict_counts->offset;
+  } else if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("offset")), &count_present, &count)) {
     return false;
   }
   if (count < 0LL) return fs_decode_refuse(kFsNegativeOffset);
   out->offset = (uint32_t)count;
 
-  if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count)) {
+  if (strict_counts != NULL) {
+    count = strict_counts->limit;
+    count_present = strict_counts->has_limit;
+  } else if (!fs_json_query_count(femu_json_object_get(jsq, femu_slice_from_cstr("limit")), &count_present, &count)) {
     return false;
   }
   if (count < 0LL) return fs_decode_refuse(kFsNegativeLimit);
@@ -7069,7 +7081,7 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
 
   const femu_json_val_t *jsq = femu_json_object_get(jsaq, femu_slice_from_cstr("structuredQuery"));
   if (jsq != NULL) {
-    if (!parse_json_structured_query(jsq, parent_rel, arena, out_sq)) return false;
+    if (!parse_json_structured_query(jsq, parent_rel, arena, NULL, out_sq)) return false;
   }
   const femu_json_val_t *jaggs = femu_json_object_get(jsaq, femu_slice_from_cstr("aggregations"));
   if (jaggs == NULL || jaggs->kind != FEMU_JSON_ARRAY ||
@@ -10732,7 +10744,7 @@ static bool rest_partition_query(femu_services_t *svc,
   const femu_json_val_t *jsq = femu_json_object_get(&jbody, femu_slice_from_cstr("structuredQuery"));
   if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
   femu_structured_query_t sq;
-  if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, &sq)) {
+  if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, NULL, &sq)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   fs_partition_req_t req;
@@ -11455,7 +11467,7 @@ static const char *fs_rq_find_nearest(const femu_json_val_t *v, femu_arena_t *ar
   return NULL;
 }
 
-static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena) {
+static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena, bool counts_checked) {
   if (v->kind != FEMU_JSON_OBJECT) return "structuredQuery must be an object";
   const femu_json_val_t *from = fs_jget(v, "from");
   if (!fs_jnull(from)) {
@@ -11497,6 +11509,7 @@ static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t
   if (!fs_jnull(where) && (refusal = fs_rq_filter(where, arena)) != NULL) return refusal;
   if ((refusal = fs_rq_cursor(fs_jget(v, "startAt"), arena)) != NULL) return refusal;
   if ((refusal = fs_rq_cursor(fs_jget(v, "endAt"), arena)) != NULL) return refusal;
+  if (counts_checked) return NULL;
   if ((refusal = fs_rq_int32(fs_jget(v, "offset"), "offset must be an int32")) != NULL) return refusal;
   return fs_rq_int32(fs_jget(v, "limit"), "limit must be an int32");
 }
@@ -11529,12 +11542,12 @@ static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_
     }
   }
   const femu_json_val_t *query = fs_jget(v, "structuredQuery");
-  return query != NULL ? fs_rq_structured_query(query, arena) : NULL;
+  return query != NULL ? fs_rq_structured_query(query, arena, false) : NULL;
 }
 
 /* The reference's first refusal of a `:runQuery` (or `:runAggregationQuery`) body, or NULL when
  * its parser reads the body (`rest/mod.rs` run_query, run_aggregation_query). */
-static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, femu_arena_t *arena) {
+static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, bool counts_checked, femu_arena_t *arena) {
   static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction",
                                            "readTime", "explainOptions", "requestOptions"};
   static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction",
@@ -11545,7 +11558,7 @@ static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, fem
   if (query == NULL) {
     return aggregation ? "Only structured aggregation queries are supported." : "only structured queries are supported";
   }
-  return aggregation ? fs_rq_aggregation_query(query, arena) : fs_rq_structured_query(query, arena);
+  return aggregation ? fs_rq_aggregation_query(query, arena) : fs_rq_structured_query(query, arena, counts_checked);
 }
 
 /* --- Production's JSON transcoder (`rest/transcode.rs` check_body), for the two query methods --- */
@@ -12006,7 +12019,7 @@ static bool fs_tc_push(fs_tc_checker_t *c, const char *field, size_t index, bool
 }
 
 /* An integer from a JSON number (a double with no fraction counts) or a decimal string. */
-static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max) {
+static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, int64_t *out) {
   int64_t n = 0;
   if (v->kind == FEMU_JSON_INT64) {
     n = v->u.int64_val;
@@ -12019,7 +12032,9 @@ static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max) {
   } else {
     return false;
   }
-  return n >= min && n <= max;
+  if (n < min || n > max) return false;
+  if (out != NULL) *out = n;
+  return true;
 }
 
 /* Whether the transcoder takes `v` for a scalar or enum member (`transcode.rs` check_scalar). */
@@ -12042,8 +12057,8 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
         if (same) return true;
       }
       return false;
-    case FS_TC_INT32: return fs_tc_integer(v, INT32_MIN, INT32_MAX);
-    case FS_TC_INT64: return fs_tc_integer(v, INT64_MIN, INT64_MAX);
+    case FS_TC_INT32: return fs_tc_integer(v, INT32_MIN, INT32_MAX, NULL);
+    case FS_TC_INT64: return fs_tc_integer(v, INT64_MIN, INT64_MAX, NULL);
     case FS_TC_BOOL:
       return v->kind == FEMU_JSON_BOOL ||
              (v->kind == FEMU_JSON_STRING &&
@@ -12217,9 +12232,7 @@ static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, cons
   }
 }
 
-/* The 400 a query body gets when its first refusal is an unknown field filter operator and the
- * transcoder finds violations in it: production's `BadRequest`, every violation listed. Returns
- * false when the transcoder takes the body. */
+/* Production's `BadRequest` with all reported transcoder violations. Returns false when the body passes. */
 static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
                                         bool aggregation,
                                         femu_arena_t *arena,
@@ -12278,6 +12291,7 @@ static bool fs_reply_transcoder_refusal(const femu_json_val_t *body,
  * words (`rest/mod.rs` query_parse_status); false when the parser reads it. */
 static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
                                          bool aggregation,
+                                         bool counts_checked,
                                          femu_arena_t *arena,
                                          uint16_t *out_status,
                                          const char **out_reason,
@@ -12289,7 +12303,7 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
       fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) {
     return true;
   }
-  const char *refusal = fs_rq_body(body, aggregation, arena);
+  const char *refusal = fs_rq_body(body, aggregation, counts_checked, arena);
   if (refusal == NULL) return false;
   if (refusal == kFsQueryOom) {
     return reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
@@ -12312,6 +12326,21 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
     return reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
   return true;
+}
+
+/* The strict ProtoJSON offset is scalar. Limit permits unwrapping a single value field at every level. */
+static bool fs_rest_query_counts(const femu_json_val_t *query, fs_rest_query_counts_t *out) {
+  const femu_json_val_t *offset = fs_jget(query, "offset");
+  const femu_json_val_t *limit = fs_jget(query, "limit");
+  *out = (fs_rest_query_counts_t){0};
+  if (!fs_jnull(offset) && !fs_tc_integer(offset, INT32_MIN, INT32_MAX, &out->offset)) return false;
+  out->has_limit = !fs_jnull(limit);
+  if (!out->has_limit) return true;
+  while (limit->kind == FEMU_JSON_OBJECT && limit->u.object_val.count == 1U &&
+         femu_slice_eq(limit->u.object_val.members[0].key, femu_slice_from_cstr("value"))) {
+    limit = limit->u.object_val.members[0].value;
+  }
+  return fs_tc_integer(limit, INT32_MIN, INT32_MAX, &out->limit);
 }
 
 /* Decode a REST RunQuery request without looking up snapshots or transactions.
@@ -12345,13 +12374,25 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     return false;
   }
-  if (err == FEMU_JSON_OK && fs_reply_query_parse_refusal(out_json, false, arena, out_status, out_reason, out_ct, out_body)) {
-    return false;
-  }
   const femu_json_val_t *query = err == FEMU_JSON_OK && out_json->kind == FEMU_JSON_OBJECT
                                     ? fs_jget(out_json, "structuredQuery")
                                     : NULL;
-  if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, out_query)) {
+  fs_rest_query_counts_t counts;
+  const fs_rest_query_counts_t *strict_counts = NULL;
+  if (query != NULL && query->kind == FEMU_JSON_OBJECT && svc->profile.kind == FEMU_PROFILE_STRICT) {
+    if (!fs_rest_query_counts(query, &counts)) {
+      if (!fs_reply_transcoder_refusal(out_json, false, arena, out_status, out_reason, out_ct, out_body)) {
+        (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_ct, out_body);
+      }
+      return false;
+    }
+    strict_counts = &counts;
+  }
+  if (err == FEMU_JSON_OK &&
+      fs_reply_query_parse_refusal(out_json, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
+    return false;
+  }
+  if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, strict_counts, out_query)) {
     /* The REST adapter exposes these signed-count refusals in both profiles. */
     if (s_fs_decode_detail == kFsNegativeOffset || s_fs_decode_detail == kFsNegativeLimit) {
       (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
@@ -12945,7 +12986,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       if (jerr == FEMU_JSON_OK &&
-          fs_reply_query_parse_refusal(&jbody, true, arena, out_status, out_reason, out_content_type, out_body)) {
+          fs_reply_query_parse_refusal(&jbody, true, false, arena, out_status, out_reason, out_content_type, out_body)) {
         return true;
       }
       if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {

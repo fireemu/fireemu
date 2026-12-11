@@ -242,3 +242,5 @@ The `AppCheckStartup` TLC model checks readiness, the absence of partial-key pub
 ## Firestore REST query bounds
 
 RunQuery exposes cursor arity and negative offset or limit refusals as HTTP 400 INVALID_ARGUMENT in both profiles. The strict arity is the explicit order length. The emulator arity includes implied inequality fields and the document-name tiebreaker. REST tests check the boundary values, offset precedence, and both cursor endpoints. Rust loopback comparisons run the cursor and count pairwise tables against matching profiles. The error forwarding reuses the existing decoders and response serialization, with the same adapter TCB boundary.
+
+The strict REST RunQuery adapter validates offset as a ProtoJSON int32 and limit as an int32 wrapper. It passes the decoded signed values into the existing query decoder. A type refusal uses the existing BadRequest renderer, which keeps the field paths and order of multiple violations. The emulator profile keeps its JSON count reader. The pairwise table and Rust loopback checks exercise both profiles, including whole JSON doubles, numeric boundaries, nested wrappers, and refusal precedence.
