@@ -17,3 +17,5 @@ test_m8_token_shapes
 test_m8_token_audience_per_project
 test_auth_admin_config_guard
 test_auth_import_account_display
+test_auth_import_last_refresh_pict
+test_auth_last_refresh_display_precision

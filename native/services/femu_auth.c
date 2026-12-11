@@ -193,9 +193,17 @@ static int64_t auth_instant_millis(femu_i128_t at) {
   return ts.seconds * 1000LL + (int64_t)(ts.nanos / 1000000);
 }
 
-/* `lastRefreshAt` as the official emulator writes it (`new Date().toISOString()`): RFC 3339 with exactly
- * three fraction digits. Returns the length written, 0 when the instant cannot be formatted. */
-static size_t auth_format_millis_rfc3339(int64_t ms, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
+static void auth_decode_last_refresh_at(const femu_json_val_t *row, auth_user_rec_t *u) {
+  femu_slice_t text = auth_json_str_member(row, "lastRefreshAt");
+  femu_i128_t at;
+  if (femu_parse_rfc3339(text, &at, NULL) == FEMU_CLOCK_OK) {
+    u->has_last_refresh_at = true;
+    u->last_refresh_at_ms = auth_instant_millis(at);
+  }
+}
+
+/* Millisecond RFC 3339. The protobuf timestamp form omits the fractional part at exact seconds. */
+static size_t auth_format_millis_rfc3339(int64_t ms, bool omit_zero_fraction, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
   int64_t sec = ms / 1000LL;
   int64_t frac = ms % 1000LL;
   if (frac < 0) {
@@ -207,6 +215,10 @@ static size_t auth_format_millis_rfc3339(int64_t ms, char out[FEMU_RFC3339_MAX_B
   if (femu_format_rfc3339(femu_i128_from_sec_nanos(sec, 0U), false, whole, &wl) != FEMU_CLOCK_OK ||
       wl < 2U || whole[wl - 1U] != 'Z') {
     return 0U;
+  }
+  if (omit_zero_fraction && frac == 0) {
+    memcpy(out, whole, wl + 1U);
+    return wl;
   }
   int n = snprintf(out, FEMU_RFC3339_MAX_BYTES + 8U, "%.*s.%03dZ", (int)(wl - 1U), whole, (int)frac);
   return n > 0 ? (size_t)n : 0U;
@@ -323,14 +335,7 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
     out->has_last_login_at = auth_parse_millis(v->u.str_val, &out->last_login_at_ms);
   }
-  v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    femu_i128_t at;
-    if (femu_parse_rfc3339(v->u.str_val, &at, NULL) == FEMU_CLOCK_OK) {
-      out->has_last_refresh_at = true;
-      out->last_refresh_at_ms = auth_instant_millis(at);
-    }
-  }
+  auth_decode_last_refresh_at(ju, out);
   v = femu_json_object_get(ju, femu_slice_from_cstr("passwordUpdatedAt"));
   if (v != NULL && v->kind == FEMU_JSON_INT64) {
     out->has_password_updated_at = true;
@@ -429,7 +434,7 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
   }
   if (u->has_last_refresh_at) {
     char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
-    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, rfc);
+    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, false, rfc);
     if (rl > 0U) {
       (void)femu_sbuf_puts(&b, ",\"lastRefreshAt\":\"");
       (void)femu_sbuf_put(&b, rfc, rl);
@@ -660,7 +665,7 @@ static void auth_put_email_verified(femu_sbuf_t *b, const auth_user_rec_t *u) {
   (void)femu_sbuf_puts(b, u->email_verified ? ",\"emailVerified\":true" : ",\"emailVerified\":false");
 }
 
-static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
+static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, femu_profile_kind_t profile) {
   char tb[64];
   if (u->has_password_updated_at) {
     int tn = snprintf(tb, sizeof(tb), ",\"passwordUpdatedAt\":%" PRId64, u->password_updated_at_ms);
@@ -676,7 +681,7 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u) {
   }
   if (u->has_last_refresh_at) {
     char rfc[FEMU_RFC3339_MAX_BYTES + 8U];
-    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, rfc);
+    size_t rl = auth_format_millis_rfc3339(u->last_refresh_at_ms, profile == FEMU_PROFILE_STRICT, rfc);
     if (rl > 0U) {
       (void)femu_sbuf_puts(b, ",\"lastRefreshAt\":\"");
       (void)femu_sbuf_put(b, rfc, rl);
@@ -770,7 +775,7 @@ static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bo
 /* One `users[]` element of a lookup, a download or a query. A member without a value is absent, the password
  * hash is the redacted marker, and the stored session epoch and parsed claims are not part of it. Returns
  * `false` only when out of memory. */
-static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu_arena_t *arena) {
+static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu_arena_t *arena, femu_profile_kind_t profile) {
   (void)femu_sbuf_puts(b, "{\"localId\":");
   (void)femu_sbuf_put_json_str(b, u->uid);
   auth_put_optional_str(b, ",\"email\":", u->email);
@@ -793,7 +798,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   }
   auth_put_provider_user_info(b, u);
   auth_put_password_hash(b, u);
-  auth_put_account_times(b, u);
+  auth_put_account_times(b, u, profile);
   /* A tenant's account names its tenant (`user_json`: `tenantId`). */
   femu_slice_t tenant = auth_tenant_current();
   if (tenant.len > 0U) {
@@ -814,7 +819,8 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
                                          femu_slice_t stored_json,
                                          bool comma_before,
                                          femu_arena_t *arena,
-                                         bool *out_written) {
+                                         bool *out_written,
+                                         femu_profile_kind_t profile) {
   *out_written = false;
   femu_slice_t copy = femu_svc_arena_dup(arena, stored_json);
   // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] copy.ptr is NULL only when the allocation fails (empty text gets a one-byte buffer)
@@ -824,7 +830,7 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
   if (comma_before) (void)femu_sbuf_put_byte(b, ',');
-  if (!auth_put_account_info(b, &rec, arena)) return false;
+  if (!auth_put_account_info(b, &rec, arena, profile)) return false;
   *out_written = true;
   return true;
 }
@@ -4739,6 +4745,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
+  auth_decode_last_refresh_at(row, rec);
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
   refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
   if (refusal != NULL) return refusal;
@@ -5301,7 +5308,7 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
   (void)femu_sbuf_put(&rb, count_text, (size_t)cn);
   for (size_t i = 0U; i < page; i++) {
     (void)femu_sbuf_puts(&rb, i == 0U ? ",\"userInfo\":[" : ",");
-    if (!auth_put_account_info(&rb, &rows[first + i].rec, arena)) {
+    if (!auth_put_account_info(&rb, &rows[first + i].rec, arena, svc->profile.kind)) {
       femu_sbuf_free(&rb);
       return auth_reply_oom(arena, AUTH_OUT);
     }
@@ -8353,7 +8360,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         auth_user_rec_t rec;
         parse_stored_user(&stored_user, &rec);
         if (listed > 0U) (void)femu_sbuf_put_byte(&rb, ',');
-        if (!auth_download_hash_material(svc, &rec, arena) || !auth_put_account_info(&rb, &rec, arena)) {
+        if (!auth_download_hash_material(svc, &rec, arena) || !auth_put_account_info(&rb, &rec, arena, svc->profile.kind)) {
           femu_sbuf_free(&rb);
           return auth_reply_oom(arena, AUTH_OUT);
         }
@@ -8361,7 +8368,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         continue;
       }
       if (strict_download) continue;
-      if (!auth_put_stored_account_info(&rb, sc.vals[st + i], listed > 0U, arena, &written)) {
+      if (!auth_put_stored_account_info(&rb, sc.vals[st + i], listed > 0U, arena, &written, svc->profile.kind)) {
         femu_sbuf_free(&rb);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -8557,7 +8564,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_puts(&rb, ",\"userInfo\":[");
       for (uint64_t i = 0ULL; i < win_cnt; i++) {
         if (i > 0ULL) (void)femu_sbuf_put_byte(&rb, ',');
-        if (!auth_put_account_info(&rb, &rows[(size_t)win_st + (size_t)i].rec, arena)) {
+        if (!auth_put_account_info(&rb, &rows[(size_t)win_st + (size_t)i].rec, arena, svc->profile.kind)) {
           femu_sbuf_free(&rb);
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -9094,7 +9101,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_sbuf_init(&rb, arena, 256U + ujson.len);
       (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
       bool written = false;
-      if (!auth_put_stored_account_info(&rb, ujson, false, arena, &written)) {
+      if (!auth_put_stored_account_info(&rb, ujson, false, arena, &written, svc->profile.kind)) {
         femu_sbuf_free(&rb);
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -9149,7 +9156,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (femu_btree_get(&svc->auth_store, auth_uid_key(arena, jlids->u.array_val.items[i].u.str_val), &uj)) {
           if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
-          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
             femu_sbuf_free(&rb);
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
@@ -9186,7 +9193,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
             if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, owners[k].uid), &uj)) continue;
             if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
             bool written = false;
-            if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+            if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
               femu_sbuf_free(&rb);
               return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
             }
@@ -9198,7 +9205,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
           if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
-          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
             femu_sbuf_free(&rb);
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
@@ -9216,7 +9223,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
             femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
           if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
-          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+          if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
             femu_sbuf_free(&rb);
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
@@ -9236,7 +9243,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
         if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
         bool written = false;
-        if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written)) {
+        if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
           femu_sbuf_free(&rb);
           return auth_reply_oom(arena, AUTH_OUT);
         }

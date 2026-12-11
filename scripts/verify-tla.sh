@@ -344,6 +344,10 @@ schedule_tlc_violation OidcGeneration stale-publish CurrentPublication
 schedule_tlc_violation OidcGeneration key-release ExactRelease
 schedule_tlc OidcMfaAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc MfaImportGeneratedId "$TLC_WORKERS_LIGHT"
+schedule_tlc AuthImportLastRefresh "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthImportLastRefresh rejected RejectedRowKept
+schedule_tlc_violation AuthImportLastRefresh replacement AcceptedMetadata
+schedule_tlc_violation AuthImportLastRefresh views ViewsAgree
 schedule_tlc MfaImportLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MfaImportLimit partial RejectedOverwritePreserved
 schedule_tlc OidcPendingPrune "$TLC_WORKERS_LIGHT"
