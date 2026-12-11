@@ -1045,30 +1045,39 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
-  if (!is_health) {
-    /* Resolve resource diagnostics before any method or session is exposed to a browser caller. */
+  static const char k_session_prefix[] = "/v1/sessions/";
+  static const char k_resources_suffix[] = "/resources";
+  const size_t prefix_len = sizeof(k_session_prefix) - 1U;
+  const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
+  if (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
+      memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0) {
+    static const femu_http_header_t k_no_store[] = {
+        {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+    if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_no_store, 1U)) return;
+
+    /* Session names are matched as written, as on the other session control routes. */
+    const uint8_t *rest = p.ptr + prefix_len;
+    const uint8_t *slash = memchr(rest, '/', p.len - prefix_len);
+    femu_slice_t session = femu_slice_from_bytes(rest, (size_t)(slash - rest));
+    bool get_report = slash == p.ptr + p.len - suffix_len && femu_slice_eq(m, femu_slice_from_cstr("GET"));
+    femu_server_route_reply_t report = {0};
+    femu_control_resources(srv, &report, session, get_report);
+    send_http1_slice(srv, c, report.status, report.reason, report.content_type, k_no_store, 1U, report.body, ka);
+    return;
+  }
+
+  if (!is_privileged && !is_health) {
+    /* Functions history and logs require a control token for browser callers. */
     femu_rest_path_t adm_rp;
     memset(&adm_rp, 0, sizeof(adm_rp));
     if (femu_rest_split_and_decode_path(p, &srv->scratch_arena, &adm_rp) == FEMU_WIRE_OK &&
-        adm_rp.segment_count >= 4U &&
+        adm_rp.segment_count == 5U &&
         femu_slice_eq(adm_rp.segments[0], femu_slice_from_cstr("v1")) &&
-        femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions"))) {
-      if (adm_rp.segment_count == 4U && adm_rp.custom_method.len == 0U &&
-          femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("resources"))) {
-        static const femu_http_header_t k_no_store[] = {
-            {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
-        if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_no_store, 1U)) return;
-        femu_server_route_reply_t report = {0};
-        femu_control_resources(srv, &report, adm_rp.segments[2], femu_slice_eq(m, femu_slice_from_cstr("GET")));
-        send_http1_slice(srv, c, report.status, report.reason, report.content_type, k_no_store, 1U, report.body, ka);
-        return;
-      }
-      is_privileged = is_privileged ||
-                      (adm_rp.segment_count == 5U &&
-                       femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default")) &&
-                       femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
-                       (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
-                        femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs"))));
+        femu_slice_eq(adm_rp.segments[1], femu_slice_from_cstr("sessions")) &&
+        femu_slice_eq(adm_rp.segments[2], femu_slice_from_cstr("default"))) {
+      is_privileged = femu_slice_eq(adm_rp.segments[3], femu_slice_from_cstr("functions")) &&
+                      (femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("history")) ||
+                       femu_slice_eq(adm_rp.segments[4], femu_slice_from_cstr("logs")));
     }
   }
 

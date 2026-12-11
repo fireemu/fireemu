@@ -6,3 +6,4 @@ disabled	unknown	control
 disabled	named	browserWithoutToken
 enabled	deleted	control
 enabled	recreated	control
+enabled	encoded	control

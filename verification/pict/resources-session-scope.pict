@@ -1,4 +1,4 @@
 # pict-order: 3
 Functions: enabled, disabled
-Session: default, named, unknown, deleted, recreated
+Session: default, named, unknown, encoded, deleted, recreated
 Caller: control, browserWithoutToken

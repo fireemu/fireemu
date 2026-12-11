@@ -16,7 +16,7 @@ PROJECT = "demo-resources"
 NAMED_PROJECT = "demo-resources-named"
 SESSIONS = "/v1/sessions"
 SESSION_NAME = {"default": "default", "named": "held", "unknown": "missing",
-                "deleted": "held", "recreated": "held"}
+                "encoded": "%68eld", "deleted": "held", "recreated": "held"}
 EXPECTED_ROOTS = {"default": ["a-default", "z-default"], "named": ["only-named"], "recreated": []}
 
 
@@ -54,9 +54,9 @@ def sample(binary, reference, modules, enabled, rows):
         args = [binary, "up", "--only", services, "--project", PROJECT, "--http-port", "0",
                 "--firestore-port", "0", "--ready-file", ready, "--owner-stdin", "--config", config]
         if enabled:
-            args.extend(["--functions-port", "0"])
+            args.extend(["--functions-port", "0", "--tasks-port", "0"])
         if reference:
-            args.extend(["--auth-port", "0", "--ui-port", "0", "--eventarc-port", "0"])
+            args.extend(["--auth-port", "0", "--ui-port", "0", "--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"])
         elif enabled:
             args.extend(["--runner-script", Path(__file__).resolve().parents[2] / "tools/runner-node/femu_runner.mjs"])
         with (root / "daemon.log").open("w+") as log:
@@ -112,7 +112,7 @@ def project_resources(result, enabled, session, caller, reference):
     if caller == "browserWithoutToken":
         assert status == 403, result
         return status, cache
-    if session in {"unknown", "deleted"}:
+    if session in {"unknown", "encoded", "deleted"}:
         assert status == 404, result
         return status, cache, document
     assert status == 200 and document["complete"] == reference, result
