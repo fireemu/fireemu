@@ -3,6 +3,7 @@
 #endif
 #include "femu_server.h"
 #include "femu_grpc_appcheck_context.h"
+#include "femu_storage_http_budget.h"
 
 #ifndef C2PULSE
 
@@ -357,8 +358,8 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->h2_streams);
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
-  storage_body_release(srv, c);
   free(c->rbuf);
+  storage_body_release(srv, c);
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
   c->fd = -1;
@@ -3618,13 +3619,38 @@ static bool storage_reserve_body(femu_server_t *srv, femu_conn_t *c, const femu_
   if (wanted <= c->storage_body_reservation) return true;
   uint64_t configured = srv->services.profile.storage_buffered_body_budget_bytes;
   size_t limit = configured == 0U ? 1024U * 1024U * 1024U : (size_t)configured;
-  size_t add = wanted - c->storage_body_reservation;
+  if (wanted > limit) return false;
+  size_t target = (size_t)femu_storage_http_budget_target((uint64_t)wanted, (uint64_t)limit);
+  size_t add = target - c->storage_body_reservation;
   if (add > limit - srv->storage_buffered_body_bytes) return false;
   srv->storage_buffered_body_bytes += add;
-  c->storage_body_reservation = wanted;
+  c->storage_body_reservation = target;
   return true;
 }
 
+
+/* Compact the pipeline before reclaiming storage that belonged to the consumed request. */
+static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage) {
+  size_t rest = c->rlen - consumed;
+  if (rest > 0U) memmove(c->rbuf, c->rbuf + consumed, rest);
+  c->rlen = rest;
+  const size_t retained_cap = 65536U;
+  if (!storage || c->rcap <= retained_cap || rest > retained_cap) return;
+  if (rest == 0U) {
+    free(c->rbuf);
+    c->rbuf = NULL;
+    c->rcap = 0U;
+    return;
+  }
+  uint8_t *smaller = (uint8_t *)realloc(c->rbuf, retained_cap);
+  if (smaller == NULL) {
+    /* The current response remains queued. Close after it rather than holding an uncharged large buffer. */
+    c->close_after_write = true;
+    return;
+  }
+  c->rbuf = smaller;
+  c->rcap = retained_cap;
+}
 
 static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
   size_t sp = 0U;
@@ -3695,9 +3721,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       c->sent_100_continue = false;
       if (!c->active) return;
       if (!whole) break; /* Closing: nothing more is read from this connection. */
-      size_t rest = c->rlen - req.consumed_bytes;
-      if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
-      c->rlen = rest;
+      consume_http1_request(c, req.consumed_bytes, is_st_head);
+      storage_body_release(srv, c);
       continue;
     }
     if (is_st_head && !is_st_set_rules && req.headers_complete &&
@@ -3709,10 +3734,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
                        femu_slice_from_cstr("storage upload memory budget exhausted"), whole && req.keep_alive);
       c->sent_100_continue = false;
       if (!c->active || !whole) break;
-      storage_body_release(srv, c);
-      size_t rest = c->rlen - req.consumed_bytes;
-      if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
-      c->rlen = rest;
+      consume_http1_request(c, req.consumed_bytes, is_st_head);
+      if (!c->close_after_write) storage_body_release(srv, c);
       continue;
     }
     if (we == FEMU_WIRE_OK && req.body_chunked) {
@@ -3790,18 +3813,14 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       handle_firestore_http1(srv, c, &req);
     }
     if (!c->active || c->gen != generation) return;
-    storage_body_release(srv, c);
     if (c->paused_tx_lock) {
       /* Held whole: nothing of the request is consumed, so the next dispatch parses it again. */
       femu_server_sync_conn_events(srv, c);
       break;
     }
 
-    size_t rem = c->rlen - consumed;
-    if (rem > 0U) {
-      memmove(c->rbuf, c->rbuf + consumed, rem);
-    }
-    c->rlen = rem;
+    consume_http1_request(c, consumed, is_st_head);
+    if (!c->close_after_write) storage_body_release(srv, c);
     if (c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
       break;
@@ -3815,8 +3834,19 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   /* A request dispatched below borrows rbuf until the handler returns and its bytes are consumed. */
   uint64_t generation = c->gen;
   c->paused_reentrant = true;
+  bool storage = c->is_storage_port || c->storage_body_reservation > 0U ||
+                 (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
   drain_http1_requests(srv, c, generation);
-  if (c->active && c->gen == generation) c->paused_reentrant = false;
+  if (c->active && c->gen == generation) {
+    c->paused_reentrant = false;
+    if (storage && c->close_after_write) {
+      free(c->rbuf);
+      c->rbuf = NULL;
+      c->rlen = 0U;
+      c->rcap = 0U;
+      storage_body_release(srv, c);
+    }
+  }
 }
 
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {

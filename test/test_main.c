@@ -25240,6 +25240,40 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "application/json; charset=utf-8") != NULL);
+  /* A completed upload releases its large receive allocation while the HTTP connection stays reusable. */
+  int keep = m7_connect_loopback(srv.bound_storage_port);
+  static char payload[131072];
+  memset(payload, 'a', sizeof(payload));
+  n = snprintf(req, sizeof(req),
+               "POST /v0/b/demo-bucket/o?name=keep.txt HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer owner\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\n\r\n",
+               sizeof(payload));
+  m7_send_all(&srv, keep, req, (size_t)n);
+  m7_send_all(&srv, keep, payload, sizeof(payload) - 1U);
+  for (int i = 0; i < 20; i++) (void)femu_server_step(&srv, 1);
+  femu_conn_t *storage_conn = NULL;
+  for (size_t i = 0U; i < srv.max_conns; i++) {
+    if (srv.conns[i].active && srv.conns[i].is_storage_port && srv.conns[i].rlen >= sizeof(payload)) {
+      storage_conn = &srv.conns[i];
+      break;
+    }
+  }
+  CHECK(storage_conn != NULL && storage_conn->rcap > sizeof(payload));
+  CHECK(srv.storage_buffered_body_bytes == 1048576U);
+  m7_send_all(&srv, keep, payload, 1U);
+  rlen = m7_keepalive_read_one_http_resp(&srv, keep, resp, sizeof(resp) - 1U);
+  resp[rlen] = '\0';
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(storage_conn->active && storage_conn->rcap == 0U && storage_conn->rbuf == NULL);
+  CHECK(srv.storage_buffered_body_bytes == 0U);
+  static const char kKeepGet[] =
+      "GET /v0/b/demo-bucket/o/keep.txt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n";
+  m7_send_all(&srv, keep, kKeepGet, sizeof(kKeepGet) - 1U);
+  rlen = m7_keepalive_read_one_http_resp(&srv, keep, resp, sizeof(resp) - 1U);
+  resp[rlen] = '\0';
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  close(keep);
+
   /* A 204 carries neither a body nor a content type; a rebinding Host is refused. */
   n = snprintf(req, sizeof(req),
                "DELETE /v0/b/demo-bucket/o/a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAuthorization: Bearer owner\r\n"
@@ -27167,6 +27201,14 @@ static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
   CHECK(tn > 0 && chunked_parse(two, 1U << 20U, &req) == FEMU_WIRE_OK && req.consumed_bytes == full);
 
 #define CH_HEAD "PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  CHECK(chunked_parse(CH_HEAD "8\r\nab", 16U, &req) == FEMU_WIRE_NEED_MORE);
+  CHECK(req.body_chunked && req.chunked_decoded_len == 2U && req.consumed_bytes == 0U);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\n", 16U, &req) == FEMU_WIRE_NEED_MORE);
+  CHECK(req.body_chunked && req.chunked_decoded_len == 3U);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\n8\r\nde", 16U, &req) == FEMU_WIRE_NEED_MORE);
+  CHECK(req.chunked_decoded_len == 5U);
+  CHECK(chunked_parse(CH_HEAD "3\r\nabc\r\n0\r\nX-Trailer: 1\r\n", 16U, &req) == FEMU_WIRE_NEED_MORE);
+  CHECK(req.chunked_decoded_len == 3U);
   /* Chunk extensions and trailer fields are read and dropped; an empty body is a body. */
   CHECK(chunked_parse(CH_HEAD "3;name=value\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n", 16U, &req) == FEMU_WIRE_OK);
   CHECK(req.chunked_decoded_len == 3U && femu_http1_dechunk(req.body, decoded) == 3U && memcmp(decoded, "abc", 3U) == 0);

@@ -1,0 +1,9 @@
+Profile	Framing	Release
+strict	chunk_boundary	finish
+strict	chunk_partial	disconnect
+strict	headers_only	finish
+emulator	chunk_boundary	disconnect
+emulator	chunk_partial	finish
+emulator	headers_only	disconnect
+strict	chunk_partial	refuse
+emulator	chunk_partial	refuse

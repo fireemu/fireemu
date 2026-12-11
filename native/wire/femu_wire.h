@@ -110,8 +110,8 @@ typedef struct {
   femu_http_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_slice_t body;
   size_t consumed_bytes;    /* Total bytes consumed from connection buffer */
-  bool body_chunked;        /* `body` is still `Transfer-Encoding: chunked` framing (see `femu_http1_dechunk`) */
-  size_t chunked_decoded_len; /* Decoded body length when `body_chunked` */
+  bool body_chunked;        /* Chunked framing was declared. Decode `body` only after a successful parse. */
+  size_t chunked_decoded_len; /* Received payload bytes, including partial chunks on NEED_MORE. */
 } femu_http1_req_t;
 
 typedef struct {

@@ -2,6 +2,19 @@
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
+/* Count only payload already present when the current chunk is incomplete. */
+static inline uint64_t femu_http1_chunked_payload_progress(uint64_t decoded, uint64_t chunk,
+                                                            uint64_t available, uint64_t cap)
+  _requires(decoded <= cap && chunk <= cap - decoded)
+  _ensures(decoded <= return && return <= cap)
+  _ensures(available < chunk ==> return == decoded + available)
+  _ensures(available >= chunk ==> return == decoded + chunk)
+{
+  (void)cap;
+  uint64_t received = available < chunk ? available : chunk;
+  return decoded + received;
+}
+
 bool femu_wire_has_strict_ctl(_array const uint8_t *buf, size_t len)
   _requires(buf._length == len)
   _ensures(len == 0 ==> !return)
@@ -664,11 +677,14 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     if (avail < n || avail - n < 2U) {
       /* Data and its CRLF are not all here yet; refuse already what can be seen to be wrong. */
       if (avail > n && p[pos + n] != (uint8_t)'\r') return FEMU_WIRE_ERR_BAD_REQUEST;
+      *out_decoded = (size_t)femu_http1_chunked_payload_progress((uint64_t)decoded, size, (uint64_t)avail,
+                                                                (uint64_t)max_body);
       return FEMU_WIRE_NEED_MORE;
     }
     if (p[pos + n] != (uint8_t)'\r' || p[pos + n + 1U] != (uint8_t)'\n') return FEMU_WIRE_ERR_BAD_REQUEST;
     if (dst != NULL) memmove(dst + decoded, p + pos, n);
     decoded += n;
+    *out_decoded = decoded;
     pos += n + 2U;
   }
   /* Trailer section: field lines up to an empty line, bounded like a header block and then dropped. */
@@ -898,10 +914,10 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
     size_t chunked_consumed = 0U, chunked_decoded = 0U;
     femu_wire_err_t ce = chunked_walk(buf.ptr + chunked_offset, buf.len - chunked_offset, max_body_bytes, NULL,
                                       &chunked_consumed, &chunked_decoded);
+    out_req->chunked_decoded_len = chunked_decoded;
+    out_req->body_chunked = true;
     if (ce != FEMU_WIRE_OK) return ce;
     out_req->body = femu_slice_from_bytes(buf.ptr + chunked_offset, chunked_consumed);
-    out_req->body_chunked = true;
-    out_req->chunked_decoded_len = chunked_decoded;
     out_req->consumed_bytes = chunked_offset + chunked_consumed;
     return FEMU_WIRE_OK;
   }
