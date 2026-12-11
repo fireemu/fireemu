@@ -1,0 +1,3 @@
+Profile: Strict, Emulator
+Value: Zero, NegativeZero, NegativeFixed, NegativeExponent, NegativeUpperExp, PositiveFixed, PositiveExponent, NegativeOne, QuotedNegativeZero
+Shape: Scalar, Array, Object, Duplicate
