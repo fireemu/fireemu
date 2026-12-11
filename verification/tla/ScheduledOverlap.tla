@@ -1,6 +1,6 @@
 ------------------------- MODULE ScheduledOverlap -------------------------
 EXTENDS Naturals, FiniteSets
-CONSTANTS Jobs, Times
+CONSTANTS Jobs, Times, Cap
 VARIABLES strict, running, pending, manual, skipped, cursor, sampled, target, phase
 vars == <<strict, running, pending, manual, skipped, cursor, sampled, target, phase>>
 Occurrences == Jobs \X Times
@@ -34,7 +34,10 @@ Start(t) ==
   /\ UNCHANGED <<strict, running, pending, manual, skipped, cursor>>
 
 Due == {occ \in Occurrences : cursor < occ[2] /\ occ[2] <= target}
-Drop == {occ \in Due : strict /\ occ[1] \in sampled}
+EarlierInJob(occ) == {candidate \in Due : candidate[1] = occ[1] /\ candidate[2] < occ[2]}
+Overlaps(occ) == occ[1] \in sampled
+BeyondCap(occ) == Cardinality(EarlierInJob(occ)) >= Cap
+Drop == {occ \in Due : strict /\ (Overlaps(occ) \/ BeyondCap(occ))}
 
 Sweep ==
   /\ phase = "sweeping"
@@ -58,6 +61,9 @@ NoEmulatorSkip == ~strict => skipped = {}
 SweepRule ==
   [][(phase = "sweeping" /\ cursor' > cursor) =>
         (skipped' \ skipped = Drop /\ pending' \ pending = Due \ Drop)]_vars
+StrictBatchCap ==
+  [][(strict /\ cursor' > cursor) =>
+       \A job \in Jobs : Cardinality({occ \in pending' \ pending : occ[1] = job}) <= Cap]_vars
 ManualAdmission == [][(manual' # manual) => UNCHANGED <<pending, skipped, cursor>>]_vars
 SweepsFinish == (phase = "sweeping") ~> (phase = "ready")
 =============================================================================
