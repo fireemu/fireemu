@@ -1181,6 +1181,16 @@ static void s3_numbered_delete_row(bool strict, bool enabled, const char *target
   } else if (strcmp(target, "Missing") == 0) {
     s3_gq(query, sizeof(query), UINT64_MAX);
     CHECK(s3_object(&s, "DELETE", "history.txt", query, "") == 404U);
+    CHECK(s3_object(&s, "GET", "history.txt", query, "") == 404U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "notFound"));
+    char media_query[96];
+    snprintf(media_query, sizeof(media_query), "%s&alt=media", query);
+    CHECK(s3_object(&s, "GET", "history.txt", media_query, "") == 404U);
+    CHECK(femu_slice_eq(g_s2.body, femu_slice_from_cstr("No such object: " S3_BUCKET "/history.txt")));
+    CHECK(s3_object(&s, "DELETE", "history.txt", media_query, "") == 404U);
+    CHECK(s3_str_is(&s, "error.errors.0.reason", "notFound"));
+    CHECK(s3_object(&s, "PATCH", "history.txt", "", "{\"metadata\":{\"tag\":\"kept\"}}") == 200U);
+    CHECK(s3_str_is(&s, "metadata.tag", "kept"));
   } else {
     uint64_t selected = delete_archive ? middle : live;
     s3_gq(query, sizeof(query), selected);
