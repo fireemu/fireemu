@@ -1,0 +1,3 @@
+Profile: Strict, Emulator
+Body: Empty, Space, LastNewline, Multiline, PaddedObject, Below, Exact, Above
+Guard: Omit, Current, Stale

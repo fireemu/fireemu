@@ -10,6 +10,31 @@ uint32_t nondet_u32(void);
 uint8_t nondet_u8(void);
 bool nondet_bool(void);
 
+void proof_storage_patch_blank_position(void) {
+  uint8_t bytes[4];
+  uint32_t len = nondet_u32();
+  __CPROVER_assume(len <= sizeof(bytes));
+  for (uint32_t i = 0U; i < len; i++) bytes[i] = nondet_u8();
+
+  bool expected = len > 0U;
+  uint32_t lines = 1U;
+  for (uint32_t i = 0U; i < len; i++) {
+    uint8_t ch = bytes[i];
+    expected = expected && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+    if (ch == '\n') lines++;
+  }
+  uint32_t trailing = 0U;
+  while (trailing < len && bytes[len - trailing - 1U] != '\n') trailing++;
+
+  uint32_t line, column;
+  bool blank = femu_storage_patch_blank_position(bytes, len, &line, &column);
+  assert(blank == expected);
+  if (blank) {
+    assert(line == lines);
+    assert(column == trailing);
+  }
+}
+
 void proof_storage_auth_and_pal_kernels(void) {
   /* 1. Storage Precondition (`412` vs `304` vs `OK`) across all nondet inputs */
   bool ex = nondet_bool();

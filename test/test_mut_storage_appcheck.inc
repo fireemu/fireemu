@@ -17,6 +17,7 @@
   X(test_mut_storage_upload_bounds)              \
   X(test_mut_storage_metadata)                   \
   X(test_mut_storage_gcs_metadata_pict)          \
+  X(test_mut_storage_gcs_patch_admission_pict)   \
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
   X(test_mut_storage_events)                     \
@@ -1690,6 +1691,99 @@ static FEMU_TEST_NOINLINE void test_mut_storage_gcs_metadata_pict(void) {
     rows++;
   }
   CHECK(feof(table) && rows >= 36U);
+  CHECK(fclose(table) == 0);
+}
+
+static void mst_gcs_patch_admission_row(const char *profile, const char *body, const char *guard) {
+  femu_arena_t arena;
+  femu_cow_btree_t store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &store);
+  bool strict = strcmp(profile, "Strict") == 0;
+  femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+  svc.project_id = femu_slice_from_cstr(w.project);
+  const char *path = "/storage/v1/b/demo-p1.appspot.com/o/admission";
+  const char *json = "application/json";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/demo-p1.appspot.com/o", "uploadType=media&name=admission",
+                "Bearer owner", "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", json,
+                "{\"contentType\":\"text/plain\",\"cacheControl\":\"no-cache\",\"metadata\":{\"old\":\"saved\"}}") == 200U);
+
+  const char *request = "", *parse_error = NULL;
+  char value[8193], payload[8290];
+  size_t budget = 0U, added = 0U;
+  if (strcmp(body, "Space") == 0) {
+    request = " \t ";
+    parse_error = "metadata JSON: EOF while parsing a value at line 1 column 3";
+  } else if (strcmp(body, "LastNewline") == 0) {
+    request = " \t\r\n";
+    parse_error = "metadata JSON: EOF while parsing a value at line 2 column 0";
+  } else if (strcmp(body, "Multiline") == 0) {
+    request = " \r\n\t ";
+    parse_error = "metadata JSON: EOF while parsing a value at line 2 column 2";
+  } else if (strcmp(body, "PaddedObject") == 0) {
+    request = " \t { } \r\n";
+  } else if (strcmp(body, "Empty") != 0) {
+    budget = strcmp(body, "Below") == 0 ? 8191U : strcmp(body, "Exact") == 0 ? 8192U : 8193U;
+    added = budget - (strlen("old") + strlen("saved") + strlen("k"));
+    memset(value, 'x', added);
+    value[added] = '\0';
+    int n = snprintf(payload, sizeof(payload), "{\"cacheControl\":\"max-age=17\",\"metadata\":{\"k\":\"%s\"}}", value);
+    CHECK(n > 0 && (size_t)n < sizeof(payload));
+    request = payload;
+  }
+  bool stale = strcmp(guard, "Stale") == 0;
+  const char *query = stale ? "ifMetagenerationMatch=1"
+                            : strcmp(guard, "Current") == 0 ? "ifMetagenerationMatch=2" : "";
+  uint16_t expected = parse_error != NULL ? 400U : strict && stale ? 412U : budget > 8192U ? 400U : 200U;
+  uint16_t status = sp_text(&w, "PATCH", path, query, "Bearer owner", json, request);
+  if (status != expected) {
+    fprintf(stderr, "GCS metadata PATCH admission %s %s %s returned %u, expected %u\n",
+            profile, body, guard, status, expected);
+  }
+  CHECK(status == expected);
+  if (status >= 400U) {
+    femu_json_val_t reply;
+    CHECK(femu_json_parse(w.body, &arena, &reply) == FEMU_JSON_OK);
+    const femu_json_val_t *error = femu_json_object_get(&reply, femu_slice_from_cstr("error"));
+    const char *message = parse_error != NULL ? parse_error : status == 412U
+        ? "At least one of the pre-conditions you specified did not hold." : "custom metadata too large";
+    CHECK(error != NULL && mst_gcs_field_is(error, "message", message));
+    const femu_json_val_t *details = femu_json_object_get(error, femu_slice_from_cstr("errors"));
+    CHECK(details != NULL && details->kind == FEMU_JSON_ARRAY && details->u.array_val.count == 1U);
+    CHECK(mst_gcs_field_is(&details->u.array_val.items[0], "reason", status == 412U ? "conditionNotMet" : "invalid"));
+  }
+
+  CHECK(sp_text(&w, "GET", path, "", "Bearer owner", NULL, NULL) == 200U);
+  femu_json_val_t available;
+  CHECK(femu_json_parse(w.body, &arena, &available) == FEMU_JSON_OK);
+  bool extended = status == 200U && added > 0U;
+  CHECK(mst_gcs_field_is(&available, "metageneration", status == 200U ? "3" : "2"));
+  CHECK(mst_gcs_field_is(&available, "contentType", "text/plain") && mst_gcs_field_is(&available, "size", "1"));
+  CHECK(mst_gcs_field_is(&available, "cacheControl", extended ? "max-age=17" : "no-cache"));
+  const femu_json_val_t *custom = femu_json_object_get(&available, femu_slice_from_cstr("metadata"));
+  CHECK(custom != NULL && custom->kind == FEMU_JSON_OBJECT && custom->u.object_val.count == (extended ? 2U : 1U));
+  CHECK(mst_gcs_field_is(custom, "old", "saved") && mst_gcs_field_is(custom, "k", extended ? value : NULL));
+
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_storage_gcs_patch_admission_pict(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-patch-admission.tsv", "r");
+  CHECK(table != NULL);
+  char line[96];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tBody\tGuard\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], body[16], guard[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, body, guard) == 3);
+    mst_gcs_patch_admission_row(profile, body, guard);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 26U);
   CHECK(fclose(table) == 0);
 }
 
