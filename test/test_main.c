@@ -27948,6 +27948,47 @@ static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(v
   femu_btree_destroy(&tree);
 }
 
+/* REST readTime uses the server's database creation time, with service-only fallback. */
+static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(1769932802LL, 0U);
+  svc.has_grpc_fs_created_ns = true;
+  svc.grpc_fs_created_ns = femu_i128_from_sec_nanos(1769932799LL, 0U);
+  femu_http1_req_t req = {0};
+  req.method = femu_slice_from_cstr("POST");
+  req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:batchGet");
+  uint16_t status = 0U;
+  const char *reason = NULL, *type = NULL;
+  femu_http_header_t headers[4];
+  size_t count = 0U;
+  femu_slice_t body;
+  static const char *const times[] = {"2026-02-01T07:59:58Z", "2026-02-01T07:59:59Z", "2026-02-01T08:00:00Z"};
+  for (size_t i = 0U; i < 3U; i++) {
+    char json[256];
+    int len = snprintf(json, sizeof(json), "{\"documents\":[],\"readTime\":\"%s\"}", times[i]);
+    CHECK(len > 0 && (size_t)len < sizeof(json));
+    req.body = femu_slice_from_bytes((const uint8_t *)json, (size_t)len);
+    CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                       &status, &reason, &type, headers, &count, &body));
+    CHECK(status == (i == 0U ? 400U : 200U));
+  }
+  svc.has_grpc_fs_created_ns = false;
+  svc.has_fs_created_ns = true;
+  svc.fs_created_ns = femu_i128_from_sec_nanos(1769932800LL, 0U);
+  req.body = femu_slice_from_cstr("{\"documents\":[],\"readTime\":\"2026-02-01T07:59:59Z\"}");
+  CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                     &status, &reason, &type, headers, &count, &body));
+  CHECK(status == 400U);
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
@@ -27989,6 +28030,7 @@ static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(v
   X(test_m4_r3_review_regressions) \
   X(test_m4_r4_review_regressions) \
   X(test_firestore_batchget_does_not_advance_commit) \
+  X(test_firestore_rest_creation_time) \
   X(run_pict_firestore_tx_agg_vector) \
   X(test_m5_e2e_tx_agg_vector_grpc_streaming) \
   X(test_m5_r1_review_regressions) \

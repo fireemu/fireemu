@@ -8046,8 +8046,9 @@ static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t 
                                              const femu_cow_btree_t **out_tree) {
   femu_i128_t upper = eff_firestore_now(svc, proj, db, now);
   if (femu_i128_cmp(req_read_ns, upper) > 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  if (svc->has_fs_created_ns && femu_i128_cmp(req_read_ns, svc->fs_created_ns) < 0) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (svc->has_grpc_fs_created_ns || svc->has_fs_created_ns) {
+    femu_i128_t created = svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns;
+    if (femu_i128_cmp(req_read_ns, created) < 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   return lookup_read_time_tree(svc, proj, db, req_read_ns, out_tree);
 }
