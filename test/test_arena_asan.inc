@@ -32,51 +32,39 @@ typedef struct {
   aa_life_t life;
 } aa_case_t;
 
-/* Alignment x size x access x lifecycle from PICT (2-way, 38 rows, with the required rows first). */
-static const aa_case_t kAaCases[] = {
-  /* Required rows: the merge-sort spare write one past, a one-byte read one past, the last byte of a spill, the last
-     byte kept across a restore to its own end, a read after reset_state. */
-  {8U, 16U, AA_PAST_WRITE, AA_FRESH},
-  {1U, 1U, AA_PAST_READ, AA_FRESH},
-  {16U, 5000U, AA_LAST_WRITE, AA_FRESH},
-  {8U, 8U, AA_LAST_READ, AA_RESTORE_SAME},
-  {1U, 13U, AA_LAST_READ, AA_RESET},
-  {1U, 0U, AA_PAST_WRITE, AA_RESTORE_EARLIER},
-  {8U, 7U, AA_BEFORE_READ, AA_RESTORE_EARLIER},
-  {8U, 13U, AA_LAST_WRITE, AA_RESTORE_SAME},
-  {4U, 7U, AA_PAST_READ, AA_RESET},
-  {4U, 16U, AA_LAST_WRITE, AA_RESTORE_EARLIER},
-  {2U, 7U, AA_PAST_WRITE, AA_RESTORE_SAME},
-  {8U, 1U, AA_PAST_WRITE, AA_RESET},
-  {2U, 5000U, AA_BEFORE_READ, AA_RESET},
-  {16U, 0U, AA_PAST_READ, AA_RESTORE_SAME},
-  {1U, 16U, AA_BEFORE_READ, AA_RESTORE_SAME},
-  {16U, 13U, AA_BEFORE_READ, AA_RESTORE_EARLIER},
-  {1U, 5000U, AA_PAST_READ, AA_RESTORE_EARLIER},
-  {4U, 8U, AA_BEFORE_READ, AA_FRESH},
-  {8U, 0U, AA_PAST_READ, AA_RESET},
-  {4U, 0U, AA_BEFORE_READ, AA_FRESH},
-  {2U, 8U, AA_PAST_READ, AA_RESTORE_EARLIER},
-  {2U, 0U, AA_PAST_WRITE, AA_FRESH},
-  {2U, 1U, AA_LAST_READ, AA_RESTORE_EARLIER},
-  {4U, 5000U, AA_PAST_WRITE, AA_RESTORE_SAME},
-  {16U, 16U, AA_PAST_READ, AA_RESET},
-  {2U, 13U, AA_PAST_READ, AA_FRESH},
-  {1U, 1U, AA_LAST_WRITE, AA_RESTORE_SAME},
-  {8U, 5000U, AA_LAST_READ, AA_FRESH},
-  {16U, 1U, AA_PAST_WRITE, AA_RESET},
-  {4U, 1U, AA_BEFORE_READ, AA_RESTORE_SAME},
-  {1U, 7U, AA_LAST_READ, AA_FRESH},
-  {16U, 8U, AA_LAST_WRITE, AA_RESET},
-  {2U, 16U, AA_LAST_READ, AA_RESTORE_EARLIER},
-  {4U, 13U, AA_PAST_WRITE, AA_RESET},
-  {4U, 8U, AA_LAST_READ, AA_RESTORE_SAME},
-  {1U, 8U, AA_PAST_WRITE, AA_FRESH},
-  {16U, 7U, AA_LAST_READ, AA_FRESH},
-  {2U, 7U, AA_LAST_WRITE, AA_RESTORE_SAME},
-};
+static FILE *aa_open_cases(void) {
+  FILE *cases = fopen("verification/pict/arena-asan.tsv", "r");
+  CHECK(cases != NULL);
+  char header[64];
+  CHECK(fgets(header, sizeof(header), cases) != NULL);
+  CHECK(strcmp(header, "Align\tSize\tAccess\tLife\n") == 0);
+  return cases;
+}
 
-#define AA_CASE_COUNT (sizeof(kAaCases) / sizeof(kAaCases[0]))
+static size_t aa_case_option(const char *value, const char *const *options, size_t count) {
+  for (size_t i = 0U; i < count; i++) {
+    if (strcmp(value, options[i]) == 0) {
+      return i;
+    }
+  }
+  CHECK(false);
+  return 0U;
+}
+
+static bool aa_read_case(FILE *cases, aa_case_t *c) {
+  static const char *const accesses[] = {"last_read", "last_write", "past_read", "past_write", "before_read"};
+  static const char *const lifetimes[] = {"fresh", "restore_same", "reset", "restore_earlier"};
+  char line[128];
+  if (fgets(line, sizeof(line), cases) == NULL) {
+    CHECK(feof(cases));
+    return false;
+  }
+  char access[32], life[32];
+  CHECK(sscanf(line, "%zu\t%zu\t%31s\t%31s", &c->align, &c->size, access, life) == 4);
+  c->access = (aa_access_t)aa_case_option(access, accesses, sizeof(accesses) / sizeof(accesses[0]));
+  c->life = (aa_life_t)aa_case_option(life, lifetimes, sizeof(lifetimes) / sizeof(lifetimes[0]));
+  return true;
+}
 
 /* Gets an allocation of `c->size` bytes aligned to `c->align` and puts it in the state `c->life` names. */
 static uint8_t *aa_prepare(femu_arena_t *arena, const aa_case_t *c) {
@@ -144,11 +132,16 @@ static FEMU_TEST_NOINLINE void test_arena_asan_child(void) {
   if (row == NULL) {
     return;
   }
-  size_t i = (size_t)strtoul(row, NULL, 10);
-  CHECK(i < AA_CASE_COUNT);
+  size_t target = (size_t)strtoul(row, NULL, 10);
+  FILE *cases = aa_open_cases();
+  aa_case_t c;
+  for (size_t i = 0U; i <= target; i++) {
+    CHECK(aa_read_case(cases, &c));
+  }
+  CHECK(fclose(cases) == 0);
   femu_arena_t arena;
-  uint8_t *p = aa_prepare(&arena, &kAaCases[i]);
-  aa_touch(p, &kAaCases[i]);
+  uint8_t *p = aa_prepare(&arena, &c);
+  aa_touch(p, &c);
   femu_arena_destroy(&arena);
 }
 
@@ -231,8 +224,10 @@ static FEMU_TEST_NOINLINE void test_arena_asan_pict(void) {
   close(fd);
 #endif
   size_t detected = 0U, clean = 0U;
-  for (size_t i = 0U; i < AA_CASE_COUNT; i++) {
-    const aa_case_t *c = &kAaCases[i];
+  FILE *cases = aa_open_cases();
+  aa_case_t current;
+  while (aa_read_case(cases, &current)) {
+    const aa_case_t *c = &current;
     bool expect = aa_expect_detected(c);
 #if FEMU_ARENA_ASAN
     {
@@ -241,6 +236,7 @@ static FEMU_TEST_NOINLINE void test_arena_asan_pict(void) {
       (void)aa_prepare(&arena, c);
       femu_arena_destroy(&arena);
     }
+    size_t i = detected + clean;
     bool stopped = aa_child_stopped(self, suite_file, i);
     if (stopped != expect) {
       fprintf(stderr, "arena-asan case %zu (align %zu size %zu access %d life %d): stopped %d, expected %d\n", i,
@@ -265,7 +261,8 @@ static FEMU_TEST_NOINLINE void test_arena_asan_pict(void) {
 #if FEMU_ARENA_ASAN
   (void)unlink(suite_file);
 #endif
-  CHECK(detected == 29U && clean == 9U);
+  CHECK(fclose(cases) == 0);
+  CHECK(detected > 0U && clean > 0U);
 }
 
 /* Blocks kept across rewinds stay usable, and the ones a rewind discards are freed exactly once (in the ASan build a

@@ -1,0 +1,6 @@
+Align	Size	Access	Life
+8	16	past_write	fresh
+1	1	past_read	fresh
+16	5000	last_write	fresh
+8	8	last_read	restore_same
+1	13	last_read	reset
