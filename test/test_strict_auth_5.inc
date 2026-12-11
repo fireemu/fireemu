@@ -3110,8 +3110,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
   sac_close(&e);
 
   /* Vary request-arena capacity across parsing, ID allocation and publication. */
-  for (int profile = 0; profile < 2; profile++) {
-    bool strict = profile == 0;
+  for (int run = 0; run < 4; run++) {
+    bool strict = run < 2, long_uid = (run % 2) != 0;
     size_t failures = 0U, successes = 0U;
     for (size_t cap = 256U; cap <= 65536U; cap *= 2U) {
       sac_env_t x; sac_open(&x, strict ? SAC_STRICT : SAC_EMULATOR);
@@ -3121,13 +3121,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
       CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &old_record));
       femu_slice_t old_copy = femu_svc_arena_dup(&x.arena, old_record);
       CHECK(old_copy.ptr != NULL);
+      char long_name[257]; memset(long_name, 'u', sizeof(long_name) - 1U); long_name[256] = '\0';
+      const char *later_uid = long_uid ? long_name : "later";
+      const char *later_key = sa5_fmt(&x, "uid/%s", later_uid);
+      const char *request_body = sa5_fmt(&x, "{\"allowOverwrite\":true,\"users\":[{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"%s\",\"email\":\"later@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}", later_uid);
       femu_arena_t tight; CHECK(femu_arena_init_bounded(&tight, cap, cap));
       femu_http1_req_t req; memset(&req, 0, sizeof(req));
       req.method = femu_slice_from_cstr("POST");
       req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate");
       req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
       req.header_count = 1U;
-      req.body = femu_slice_from_cstr("{\"allowOverwrite\":true,\"users\":[{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550101\"}]},{\"localId\":\"later\",\"email\":\"later@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+16505550102\"}]}]}");
+      req.body = femu_slice_from_cstr(request_body);
       uint16_t status = 500U; const char *reason = NULL, *ct = NULL;
       femu_http_header_t headers[16]; size_t header_count = 0U; femu_slice_t response;
       bool handled = femu_services_dispatch_http1(&x.svc, &req, femu_slice_from_cstr("p1"), x.c.now, &tight, &status, &reason, &ct, headers, &header_count, &response);
@@ -3135,9 +3139,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
         femu_slice_t current, later;
         CHECK(x.svc.next_oob_seq == before_seq);
         CHECK(femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/old"), &current) && femu_slice_eq(current, old_copy));
-        CHECK(!femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr("uid/later"), &later));
+        CHECK(!femu_btree_get(&x.svc.auth_store, femu_slice_from_cstr(later_key), &later));
         failures++;
       } else if (handled && status == 200U) {
+        CHECK(!tight.allocation_failed);
         CHECK(x.svc.next_oob_seq == before_seq + (strict ? 2U : 0U));
         successes++;
       }
@@ -3158,17 +3163,19 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_long_id_pict(void) 
     char profile[16], uid_part[16], factor[16], round[16];
     CHECK(sscanf(line, "%15s %15s %15s %15s", profile, uid_part, factor, round) == 4);
     bool strict = strcmp(profile, "strict") == 0, unicode = strcmp(uid_part, "utf256") == 0;
+    bool astral = strcmp(uid_part, "astral256") == 0;
     bool invalid_uid = strcmp(uid_part, "n257") == 0, automatic = strcmp(factor, "auto") == 0;
     bool repeat = strcmp(round, "repeat") == 0;
     CHECK(strict || strcmp(profile, "emulator") == 0);
     CHECK(repeat || strcmp(round, "initial") == 0);
     size_t units = strcmp(uid_part, "n128") == 0 ? 128U : strcmp(uid_part, "n129") == 0 ? 129U : invalid_uid ? 257U : 256U;
-    CHECK(unicode || invalid_uid || strcmp(uid_part, "n128") == 0 || strcmp(uid_part, "n129") == 0 || strcmp(uid_part, "n256") == 0);
+    CHECK(unicode || astral || invalid_uid || strcmp(uid_part, "n128") == 0 || strcmp(uid_part, "n129") == 0 || strcmp(uid_part, "n256") == 0);
     size_t factor_len = strcmp(factor, "n128") == 0 ? 128U : strcmp(factor, "n129") == 0 ? 129U : 512U;
     CHECK(automatic || strcmp(factor, "n128") == 0 || strcmp(factor, "n129") == 0 || strcmp(factor, "n512") == 0);
     char uid[800], fid[513]; size_t pos = 0U;
-    for (size_t i = 0U; i < units; i++) {
+    for (size_t i = 0U; i < (astral ? units / 2U : units); i++) {
       if (unicode) { uid[pos++] = (char)0xe7; uid[pos++] = (char)0x95; uid[pos++] = (char)0x8c; }
+      else if (astral) { uid[pos++] = (char)0xf0; uid[pos++] = (char)0x9f; uid[pos++] = (char)0x98; uid[pos++] = (char)0x80; }
       else uid[pos++] = 'a';
     }
     uid[pos] = '\0'; memset(fid, 'x', factor_len); fid[factor_len] = '\0';
@@ -3194,7 +3201,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_long_id_pict(void) 
     }
     sac_close(&e); rows++;
   }
-  CHECK(fclose(table) == 0 && rows == 20U);
+  CHECK(fclose(table) == 0 && rows == 24U);
   for (int profile = 0; profile < 2; profile++) {
     sac_env_t e; sac_open(&e, profile == 0 ? SAC_STRICT : SAC_EMULATOR);
     const char *path = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
