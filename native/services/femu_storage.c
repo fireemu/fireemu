@@ -3524,7 +3524,7 @@ typedef struct {
   femu_slice_t val;
 } se_kv_t;
 
-/* The four header-like fields treat the empty string as "not set". */
+/* Outside GCS metadata JSON, an empty optional header is unset and an empty content type uses the default. */
 typedef struct {
   femu_slice_t bucket;
   femu_slice_t name;
@@ -3542,6 +3542,8 @@ typedef struct {
   femu_slice_t updated;
   femu_slice_t download_tokens; /* Comma-separated */
   bool custom_defined;
+  bool gcs_empty_content_type;
+  bool gcs_empty_cache_control;
   se_kv_t *custom;
   size_t custom_count;
   femu_slice_t data_b64;
@@ -3652,6 +3654,11 @@ static void se_load_str(const femu_json_val_t *jobj, const char *key, femu_slice
   if (v != NULL && v->kind == FEMU_JSON_STRING) *out = v->u.str_val;
 }
 
+static bool se_load_flag(const femu_json_val_t *jobj, const char *key) {
+  const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
+  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
+}
+
 static bool se_extract_stored_meta(femu_slice_t bucket,
                                    femu_slice_t name,
                                    const femu_json_val_t *jobj,
@@ -3682,6 +3689,8 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   se_load_str(jobj, "contentEncoding", &out->content_encoding);
   se_load_str(jobj, "contentLanguage", &out->content_language);
   se_load_str(jobj, "cacheControl", &out->cache_control);
+  out->gcs_empty_content_type = se_load_flag(jobj, "gcsEmptyContentType");
+  out->gcs_empty_cache_control = se_load_flag(jobj, "gcsEmptyCacheControl");
   se_load_str(jobj, "crc32c", &out->crc32c_b64);
   se_load_str(jobj, "md5Hash", &out->md5_b64);
   se_load_str(jobj, "timeCreated", &out->time_created);
@@ -3689,8 +3698,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   se_load_str(jobj, "downloadTokens", &out->download_tokens);
   se_load_str(jobj, "dataB64", &out->data_b64);
   se_load_str(jobj, "timeDeleted", &out->time_deleted);
-  const femu_json_val_t *pub = femu_json_object_get(jobj, femu_slice_from_cstr("publicRead"));
-  out->public_read = pub != NULL && pub->kind == FEMU_JSON_BOOL && pub->u.bool_val;
+  out->public_read = se_load_flag(jobj, "publicRead");
 
   const femu_json_val_t *jm = femu_json_object_get(jobj, femu_slice_from_cstr("metadata"));
   if (jm != NULL && jm->kind == FEMU_JSON_OBJECT) {
@@ -3785,6 +3793,9 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_opt_field(&b, "contentEncoding", m->content_encoding);
   se_put_opt_field(&b, "contentLanguage", m->content_language);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
+  /* Older records use an empty string as unset. These markers are only written for explicit GCS values. */
+  if (m->gcs_empty_content_type) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
+  if (m->gcs_empty_cache_control) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
   se_put_field(&b, "timeCreated", m->time_created);
   se_put_field(&b, "updated", m->updated);
   se_put_field(&b, "crc32c", m->crc32c_b64);
@@ -3898,7 +3909,7 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_field(&b, "bucket", m->bucket);
   se_put_u64_field(&b, "generation", m->generation);
   se_put_u64_field(&b, "metageneration", m->metageneration);
-  se_put_field(&b, "contentType", m->content_type);
+  se_put_field(&b, "contentType", m->gcs_empty_content_type ? femu_slice_from_cstr("") : m->content_type);
   se_put_field(&b, "storageClass", femu_slice_from_cstr("STANDARD"));
   se_put_u64_field(&b, "size", m->size);
   se_put_field(&b, "md5Hash", m->md5_b64);
@@ -3911,7 +3922,7 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   /* `gcs_json_version`: a noncurrent generation carries its archive time. */
   if (m->time_deleted.len > 0U) se_put_time_field(&b, "timeDeleted", m->time_deleted);
   se_put_custom(&b, m, true);
-  se_put_opt_field(&b, "cacheControl", m->cache_control);
+  if (m->gcs_empty_cache_control || m->cache_control.len > 0U) se_put_field(&b, "cacheControl", m->cache_control);
   se_put_opt_field(&b, "contentDisposition", m->content_disposition);
   se_put_opt_field(&b, "contentEncoding", m->content_encoding);
   se_put_opt_field(&b, "contentLanguage", m->content_language);
@@ -5063,25 +5074,30 @@ static bool se_stringify_json_scalar(se_ctx_t *c, const femu_json_val_t *v, femu
   }
 }
 
-static void se_patch_text(const femu_json_val_t *obj, const char *key, bool replace, femu_slice_t *field) {
+static const femu_json_val_t *se_patch_text(const femu_json_val_t *obj, const char *key, bool replace,
+                                            femu_slice_t *field) {
   const femu_json_val_t *v = femu_json_object_get(obj, femu_slice_from_cstr(key));
   if (v == NULL) {
     if (replace) *field = femu_slice_from_cstr("");
-    return;
+  } else {
+    *field = v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_cstr("");
   }
-  *field = v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_cstr("");
+  return v;
 }
 
-/* Applies a metadata document to `m`: a PATCH merges, a PUT (`replace`) clears what it omits, and a
- * copy (`replace_custom`) swaps the custom map whole when it names one. `NULL` on success, else the refusal. */
+typedef enum { SE_PATCH_MERGE, SE_PATCH_REPLACE, SE_PATCH_COPY, SE_PATCH_GCS } se_patch_kind_t;
+
+/* Applies metadata to `m`. A PUT clears omitted optional headers, and a copy swaps the custom map when it names one. */
 static const char *se_apply_patch(se_ctx_t *c,
                                   se_obj_meta_t *m,
                                   const femu_json_val_t *doc,
-                                  bool replace,
-                                  bool replace_custom) {
+                                  se_patch_kind_t kind) {
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
+  bool replace = kind == SE_PATCH_REPLACE;
+  bool gcs_patch = kind == SE_PATCH_GCS;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
+    m->gcs_empty_content_type = gcs_patch && ct->kind == FEMU_JSON_STRING && ct->u.str_val.len == 0U;
     m->content_type = (ct->kind == FEMU_JSON_STRING && ct->u.str_val.len > 0U)
                           ? ct->u.str_val
                           : femu_slice_from_cstr("application/octet-stream");
@@ -5089,15 +5105,20 @@ static const char *se_apply_patch(se_ctx_t *c,
   se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   se_patch_text(doc, "contentLanguage", replace, &m->content_language);
-  se_patch_text(doc, "cacheControl", replace, &m->cache_control);
-  if (m->content_type.len > 255U || !se_header_safe(m->content_type) || !se_header_safe(m->content_disposition) ||
-      !se_header_safe(m->content_encoding) || !se_header_safe(m->content_language) ||
+  const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
+  if (cache != NULL || replace) {
+    m->gcs_empty_cache_control = gcs_patch && cache != NULL && cache->kind == FEMU_JSON_STRING && m->cache_control.len == 0U;
+  }
+  if ((!gcs_patch && ct != NULL && m->content_type.len > 255U) || !se_header_safe(m->content_type) ||
+      !se_header_safe(m->content_disposition) || !se_header_safe(m->content_encoding) || !se_header_safe(m->content_language) ||
       !se_header_safe(m->cache_control)) {
     return "invalid metadata: a header field holds a control character or is too long";
   }
   const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr("metadata"));
-  if (custom != NULL && (replace || replace_custom || custom->kind != FEMU_JSON_OBJECT)) {
+  if (custom != NULL && (replace || kind == SE_PATCH_COPY || custom->kind == FEMU_JSON_NULL ||
+                         (!gcs_patch && custom->kind != FEMU_JSON_OBJECT))) {
     m->custom_count = 0U;
+    if (gcs_patch) m->custom_defined = false;
     if (replace) m->download_tokens = femu_slice_from_cstr("");
   }
   if (custom != NULL && custom->kind == FEMU_JSON_OBJECT) {
@@ -5940,7 +5961,7 @@ static bool se_fb_patch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     memcpy(patched.custom, existing.custom, existing.custom_count * sizeof(se_kv_t));
     patched.custom_count = existing.custom_count;
   }
-  const char *refusal = se_apply_patch(c, &patched, doc, false, false);
+  const char *refusal = se_apply_patch(c, &patched, doc, SE_PATCH_MERGE);
   if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
   patched.metageneration = existing.metageneration + 1ULL;
   patched.updated = se_now_rfc3339(c);
@@ -6124,7 +6145,7 @@ static bool se_session_meta(se_ctx_t *c, const femu_storage_upload_t *u, se_obj_
   const femu_json_val_t *doc = NULL;
   if (u->meta_json_len > 0U &&
       (!se_parse_body_json(c, femu_slice_from_bytes((const uint8_t *)u->meta_json, u->meta_json_len), &doc) ||
-       se_apply_patch(c, m, doc, false, false) != NULL)) {
+       se_apply_patch(c, m, doc, SE_PATCH_MERGE) != NULL)) {
     return false;
   }
   if (ct.len > 0U) m->content_type = ct;
@@ -6352,7 +6373,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
       }
       return se_html_text(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
-    const char *refusal = se_apply_patch(c, &m, doc, false, false);
+    const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_MERGE);
     if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
     /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
@@ -6994,7 +7015,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
-  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
+  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT") ? SE_PATCH_REPLACE : SE_PATCH_GCS);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
   m.metageneration++;
@@ -7048,7 +7069,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
   const femu_json_val_t *doc = NULL;
   if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT"), false);
+  const char *refusal = se_apply_patch(c, &m, doc, se_is(method, "PUT") ? SE_PATCH_REPLACE : SE_PATCH_GCS);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
@@ -7119,7 +7140,7 @@ static bool se_gcs_copy(se_ctx_t *c,
     dst.custom_count = 0U;
     dst.download_tokens = femu_slice_from_cstr("");
   }
-  const char *refusal = se_apply_patch(c, &dst, doc, false, true);
+  const char *refusal = se_apply_patch(c, &dst, doc, SE_PATCH_COPY);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   dst.public_read = false;
   se_acl_request(c, &dst, "destinationPredefinedAcl", true, doc);
@@ -7668,7 +7689,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     return se_plain_text(c, 200U, "");
   }
   se_new_meta(&m, bucket, name);
-  const char *refusal = se_apply_patch(c, &m, doc, false, false);
+  const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_MERGE);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (content_type.len > 0U) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;

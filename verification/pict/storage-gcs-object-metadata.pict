@@ -1,0 +1,4 @@
+Profile: Strict, Emulator
+ContentType: Absent, Null, Empty, One, Bytes255, Bytes256, Bytes257
+CacheControl: Absent, Null, Empty, Text
+Metadata: Absent, Null, Object, Array, False

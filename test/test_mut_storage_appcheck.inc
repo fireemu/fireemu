@@ -16,6 +16,7 @@
   X(test_mut_storage_fb_list)                    \
   X(test_mut_storage_upload_bounds)              \
   X(test_mut_storage_metadata)                   \
+  X(test_mut_storage_gcs_metadata_pict)          \
   X(test_mut_storage_resumable)                  \
   X(test_mut_storage_records_and_paging)         \
   X(test_mut_storage_events)                     \
@@ -1566,16 +1567,17 @@ static FEMU_TEST_NOINLINE void test_mut_storage_upload_bounds(void) {
   CHECK(sp_text(&w, "POST", "/v0/b/b1/o", "name=", "Bearer owner", "text/plain", "m") == 400U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
 
-  /* A metadata patch: an empty contentType is the default, one byte is kept, 256 bytes are refused. */
+  /* GCS metadata PATCH and GET preserve empty, one-byte and long content types. */
   CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json", "{\"contentType\":\"y\"}") == 200U);
   CHECK(sp_body_has(&w, "\"contentType\":\"y\""));
   CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json", "{\"contentType\":\"\"}") == 200U);
-  CHECK(sp_body_has(&w, "\"contentType\":\"application/octet-stream\""));
+  CHECK(sp_body_has(&w, "\"contentType\":\"\""));
   CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json",
                 mf_fmt("{\"contentType\":\"%.255s\"}", ct)) == 200U);
   CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/a", "", NULL, "application/json",
-                mf_fmt("{\"contentType\":\"%s\"}", ct)) == 400U);
-  CHECK(sp_body_has(&w, "a header field holds a control character or is too long"));
+                mf_fmt("{\"contentType\":\"%s\"}", ct)) == 200U);
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/a", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, mf_fmt("\"contentType\":\"%s\"", ct)));
 
   /* Reads of names no object can have are absent objects before the rules are asked. */
   CHECK(femu_services_set_storage_rules(&svc, femu_slice_from_cstr(kStDenyAllRules), NULL, NULL) == FEMU_CEL_OK);
@@ -1593,6 +1595,102 @@ static FEMU_TEST_NOINLINE void test_mut_storage_upload_bounds(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&fs_store);
   femu_arena_destroy(&arena);
+}
+
+static bool mst_gcs_field_is(const femu_json_val_t *obj, const char *name, const char *want) {
+  const femu_json_val_t *field = femu_json_object_get(obj, femu_slice_from_cstr(name));
+  if (want == NULL) return field == NULL;
+  return field != NULL && field->kind == FEMU_JSON_STRING && femu_slice_eq(field->u.str_val, femu_slice_from_cstr(want));
+}
+
+static void mst_gcs_metadata_row(const char *profile, const char *content, const char *cache, const char *metadata) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  femu_profile_set(&svc.profile, strcmp(profile, "Strict") == 0 ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+  svc.project_id = femu_slice_from_cstr(w.project);
+  const char *path = "/storage/v1/b/demo-p1.appspot.com/o/meta";
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/demo-p1.appspot.com/o", "uploadType=media&name=meta",
+                "Bearer owner", "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "PATCH", path, "", "Bearer owner", "application/json",
+                "{\"contentType\":\"text/plain\",\"cacheControl\":\"no-cache\",\"metadata\":{\"old\":\"saved\"}}") == 200U);
+
+  char long_type[258] = "text/";
+  size_t bytes = (size_t)strtoul(strncmp(content, "Bytes", 5U) == 0 ? content + 5 : "0", NULL, 10);
+  CHECK(bytes == 0U || (bytes >= 255U && bytes <= 257U));
+  if (bytes != 0U) memset(long_type + 5U, 'a', bytes - 5U);
+  const char *ct = "text/plain", *cc = "no-cache";
+  char doc[512] = "{";
+  size_t used = 1U;
+  if (strcmp(content, "Absent") != 0) {
+    if (strcmp(content, "Null") == 0) {
+      ct = "application/octet-stream";
+      used += (size_t)snprintf(doc + used, sizeof(doc) - used, "\"contentType\":null,");
+    } else {
+      ct = bytes != 0U ? long_type : strcmp(content, "One") == 0 ? "x" : "";
+      used += (size_t)snprintf(doc + used, sizeof(doc) - used, "\"contentType\":\"%s\",", ct);
+    }
+  }
+  if (strcmp(cache, "Absent") != 0) {
+    cc = strcmp(cache, "Null") == 0 ? NULL : strcmp(cache, "Text") == 0 ? "max-age=17" : "";
+    used += (size_t)snprintf(doc + used, sizeof(doc) - used, "\"cacheControl\":%s,",
+                             cc != NULL ? mf_fmt("\"%s\"", cc) : "null");
+  }
+  bool clear = strcmp(metadata, "Null") == 0, merge = strcmp(metadata, "Object") == 0;
+  if (strcmp(metadata, "Absent") != 0) {
+    const char *value = clear ? "null" : merge ? "{\"new\":\"added\"}" : strcmp(metadata, "Array") == 0 ? "[\"ignored\"]" : "false";
+    used += (size_t)snprintf(doc + used, sizeof(doc) - used, "\"metadata\":%s,", value);
+  }
+  CHECK(used < sizeof(doc) - 1U);
+  if (used > 1U) used--;
+  doc[used++] = '}';
+  doc[used] = '\0';
+
+  static const char reset[] = "{\"contentType\":null,\"cacheControl\":null,\"metadata\":null}";
+  for (size_t i = 0U; i < 6U; i++) {
+    bool write = i % 2U == 0U;
+    bool resetting = i >= 4U;
+    uint16_t status = sp_text(&w, write ? "PATCH" : "GET", path, "", "Bearer owner", "application/json",
+                             !write ? NULL : i == 0U ? doc : resetting ? reset : "{}");
+    femu_json_val_t reply;
+    bool parsed = femu_json_parse(w.body, &arena, &reply) == FEMU_JSON_OK && reply.kind == FEMU_JSON_OBJECT;
+    bool type_matches = parsed && mst_gcs_field_is(&reply, "contentType", resetting ? "application/octet-stream" : ct);
+    bool cache_matches = parsed && mst_gcs_field_is(&reply, "cacheControl", resetting ? NULL : cc);
+    if (status != 200U || !type_matches || !cache_matches) {
+      fprintf(stderr, "GCS metadata %s %s %s %s turn %zu returned %u: %.*s\n",
+              profile, content, cache, metadata, i, status, (int)w.body.len, (const char *)w.body.ptr);
+    }
+    CHECK(status == 200U && type_matches && cache_matches);
+    const femu_json_val_t *custom = femu_json_object_get(&reply, femu_slice_from_cstr("metadata"));
+    if (clear || resetting) {
+      CHECK(custom == NULL);
+    } else {
+      CHECK(custom != NULL && custom->kind == FEMU_JSON_OBJECT && custom->u.object_val.count == (merge ? 2U : 1U));
+      CHECK(mst_gcs_field_is(custom, "old", "saved") && mst_gcs_field_is(custom, "new", merge ? "added" : NULL));
+    }
+    CHECK(mst_gcs_field_is(&reply, "metageneration", mf_fmt("%zu", 3U + i / 2U)));
+  }
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_mut_storage_gcs_metadata_pict(void) {
+  FILE *table = fopen("verification/pict/storage-gcs-object-metadata.tsv", "r");
+  CHECK(table != NULL);
+  char line[160];
+  CHECK(fgets(line, sizeof(line), table) != NULL && strcmp(line, "Profile\tContentType\tCacheControl\tMetadata\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char profile[16], content[16], cache[16], metadata[16];
+    CHECK(sscanf(line, "%15s %15s %15s %15s", profile, content, cache, metadata) == 4);
+    mst_gcs_metadata_row(profile, content, cache, metadata);
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 36U);
+  CHECK(fclose(table) == 0);
 }
 
 /* The token list a metadata document leaves on an object, as the JSON API shows it. */

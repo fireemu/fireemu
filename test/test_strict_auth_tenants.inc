@@ -887,7 +887,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_edges(void) {
   static const struct {
     const char *token;
     int count;
-  } kTokens[] = {{"t4a", 1}, {"t0a", 2}, {"t30", 2}, {"t40", 2}, {"t39", 2}, {"t3f", 2}, {"t4f", 1}, {"t4g", 0}, {"t4/", 0}, {"t4:", 0}, {"t4`", 0}, {"t", 2}};
+  } kTokens[] = {{"t4a", 1}, {"t00", 2}, {"t0a", 2}, {"t417G", 0}, {"t30", 2}, {"t40", 2}, {"t39", 2}, {"t3f", 2}, {"t4f", 1}, {"t4g", 0}, {"t4/", 0}, {"t4:", 0}, {"t4`", 0}, {"t", 2}};
   for (size_t i = 0U; i < sizeof(kTokens) / sizeof(kTokens[0]); i++) {
     char query[64];
     snprintf(query, sizeof(query), "pageToken=%s", kTokens[i].token);
@@ -939,6 +939,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_list_duplicates(void) {
     CHECK(sat_list(&e, query, NULL) == 0);
     snprintf(query, sizeof(query), "pageSize=1&pageToken=%%74%s", first + 1U);
     CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
+    char uppercase[128], mixed[128];
+    size_t first_len = strlen(first);
+    CHECK(first_len < sizeof(uppercase));
+    memcpy(uppercase, first, first_len + 1U);
+    memcpy(mixed, first, first_len + 1U);
+    size_t letters = 0U;
+    for (size_t i = 1U; i < first_len; i++) {
+      if (first[i] < 'a' || first[i] > 'f') continue;
+      uppercase[i] = (char)(first[i] - ('a' - 'A'));
+      if (letters++ == 0U) mixed[i] = uppercase[i];
+    }
+    CHECK(letters >= 2U);
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s", uppercase);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s&pageToken=%s", second, mixed);
+    CHECK(sat_list(&e, query, NULL) == 1 && sac_has(&e, "tenants/Ccc-tenant-"));
+    uppercase[0] = 'T';
+    snprintf(query, sizeof(query), "pageSize=1&pageToken=%s", uppercase);
+    CHECK(sat_list(&e, query, NULL) == 0);
 
 #define SAT_DUP_FILL "&x=1&x=1&x=1&x=1&x=1&x=1&x=1&x=1"
     snprintf(query, sizeof(query), "pageSize=1&pageToken=%s"

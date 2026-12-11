@@ -39,3 +39,19 @@ void proof_auth_tenant_page_token_decode(void) {
     assert(arena.allocation_failed);
   }
 }
+
+extern uint8_t nondet_u8(void);
+
+static int hex_spec(uint8_t c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  c = (uint8_t)(c | 0x20U);
+  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+void proof_auth_tenant_page_token_hex_pair(void) {
+  uint8_t hi = nondet_u8();
+  uint8_t lo = nondet_u8();
+  int h = hex_spec(hi);
+  int l = hex_spec(lo);
+  assert(femu_rtdb_percent_value(hi, lo) == (h < 0 || l < 0 ? -1 : 16 * h + l));
+}
