@@ -10053,7 +10053,9 @@ static bool fs_parse_list_order_by(femu_slice_t text, femu_query_order_t *orders
         return false;
       }
     }
-    orders[*out_count].field_path = words[0];
+    /* The query engine denotes the document key by its canonical field path. */
+    orders[*out_count].field_path = femu_slice_eq(words[0], femu_slice_from_cstr("`__name__`"))
+        ? femu_slice_from_cstr("__name__") : words[0];
     orders[*out_count].descending = desc;
     (*out_count)++;
     if (end >= text.len) return true;
@@ -10114,6 +10116,10 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   }
   bool show_missing = req->show_missing;
   femu_slice_t order_text = req->order_by;
+  /* Show-missing listings refuse any nonempty order text before parsing it. */
+  if (show_missing && order_text.len != 0U) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "cannot specify an order when show_missing is true");
+  }
   /* As many clauses as the text has commas plus one, with no other bound (`local.rs` list_order_by). */
   size_t order_cap = 1U;
   for (size_t i = 0U; i < order_text.len; i++) order_cap += order_text.ptr[i] == ',' ? 1U : 0U;
@@ -10123,9 +10129,6 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if (!fs_parse_list_order_by(order_text, orders, order_cap, &order_cnt)) {
     return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                    fs_fmt(arena, "Invalid order by clause \"%.*s\".", (int)order_text.len, (const char *)order_text.ptr));
-  }
-  if (show_missing && order_cnt > 0U) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "cannot specify an order when show_missing is true");
   }
   /* Production refuses a field ordered twice (`order-and-mask#order-by-duplicate`); the emulator profile orders by
    * the first. */
@@ -10232,6 +10235,13 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   } else if (req->has_read_time) {
     femu_svc_err_t rte = resolve_read_time_tree(svc, proj, db, req->read_time, now, &rtree);
     if (rte != FEMU_SVC_OK) return rte;
+  }
+
+  if (order_cnt == 1U && orders[0].descending &&
+      femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__"))) {
+    femu_svc_err_t index_err =
+        fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+    if (index_err != FEMU_SVC_OK) return index_err;
   }
 
   /* The rules judge the page (`request.query.limit` = page size); the scan itself is unlimited so
