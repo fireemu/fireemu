@@ -25642,6 +25642,18 @@ static void storage_media_type_row(const char *profile_name, const char *record,
   char value[64];
   CHECK(og_header(reply, "Content-Type", value, sizeof(value)));
   CHECK(strcmp(value, normal ? "text/x-fixture" : empty && !legacy ? "" : "application/octet-stream") == 0);
+  if (legacy && empty) {
+    /* The previous writer retained a fallback value next to the explicit empty marker. */
+    const char *marked = "{\"name\":\"media.txt\",\"bucket\":\"demo-app.appspot.com\",\"generation\":\"1\","
+                         "\"size\":\"3\",\"dataB64\":\"b2xk\",\"contentType\":\"application/octet-stream\",\"gcsEmptyContentType\":true}";
+    CHECK(femu_btree_upsert(&srv.services.storage_store, femu_slice_from_cstr("obj/demo-app.appspot.com/media.txt"),
+                            femu_slice_from_cstr(marked), NULL) == FEMU_STORE_OK);
+    reply = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
+    CHECK(strncmp(reply, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && value[0] == '\0');
+    body = strstr(reply, "\r\n\r\n");
+    CHECK(body != NULL && strcmp(body + 4, "old") == 0);
+  }
   if (empty && strcmp(record, "Current") == 0) {
     const char *alias = "/download/storage/v1/b/demo-app.appspot.com/o/media.txt";
     reply = ao_send(&srv, port, "GET", k_object, k_owner, "", resp, sizeof(resp));

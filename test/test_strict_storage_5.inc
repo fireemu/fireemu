@@ -1588,7 +1588,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void)
   } k_cases[] = {
       {"{}", "text/plain", "text/plain"},
       {"{\"contentType\":\"image/png\"}", "text/plain", "image/png"},
-      {"{}", NULL, "application/octet-stream"},
+      {"{}", NULL, NULL},
+      {"{}", "", ""},
       {"{}", "x", "x"},
       {"{}", type255, type255},
       {"{}", type256, "application/octet-stream"},
@@ -1604,6 +1605,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void)
                              S5_HDRS({"x-goog-upload-protocol", "multipart"},
                                      {"content-type", "multipart/related; boundary=b"}),
                              body);
+    if (k_cases[i].part_type == NULL) {
+      CHECK(status == 400U);
+      CHECK(s2_body_is("Failed to parse multipart request body part. Missing content type."));
+      continue;
+    }
     if (status != 200U || !s3_str_is(&s, "contentType", k_cases[i].want)) {
       fprintf(stderr, "s5: data-type case %zu answered %u\n", i, status);
       CHECK(false);
