@@ -63,6 +63,22 @@ def sample(label):
         "bad-null-number": lambda: {"nullValue": 1},
         "null-name": lambda: {"nullValue": "NULL_VALUE"},
         "null-number": lambda: {"nullValue": 0},
+        "array-extra": lambda: {"arrayValue": {"values": [INTEGER], "extra": True}},
+        "map-extra": lambda: {"mapValue": {"fields": {"x": INTEGER}, "extra": True}},
+        "array-extra-only": lambda: {"arrayValue": {"other": None}},
+        "map-extra-only": lambda: {"mapValue": {"other": None}},
+        "vector-extra": lambda: nested_map(20, {"mapValue": {"fields": {
+            "__type__": {"stringValue": "__vector__"},
+            "value": {"arrayValue": {"values": [{"doubleValue": 1.5}], "extra": True}},
+        }}}),
+        "timestamp-then-unknown": lambda: {"timestampValue": "0000-01-01T00:00:00Z"},
+        "zone-then-unknown": lambda: {"timestampValue": "invalid"},
+        "map-none": lambda: {"mapValue": {}},
+        "map-null": lambda: {"mapValue": {"fields": None}},
+        "map-empty": lambda: {"mapValue": {"fields": {}}},
+        "array-none": lambda: {"arrayValue": {}},
+        "array-null": lambda: {"arrayValue": {"values": None}},
+        "array-empty": lambda: {"arrayValue": {"values": []}},
         "oversized": lambda: {"stringValue": "x" * 1048600},
     }[label]()
 
@@ -86,11 +102,21 @@ def collect(binary, reference, profile, cases):
             if label.endswith("-then-unknown"):
                 fields["b"] = {"bogusValue": 1}
             body = {"writes": [{"update": {"name": RESOURCE + suffix, "fields": fields}}]}
+            if label == "vector-extra":
+                first = f"/items/first{i}"
+                assert request(host, "PATCH", DOCS + first, KEEP)[0] == 200
+                body["writes"].insert(0, {"update": {"name": RESOURCE + first, "fields": {"x": INTEGER}}})
             result = request(host, "POST", DOCS + ":commit", body)
+            if label == "vector-extra":
+                code, before = request(host, "GET", DOCS + first)
+                assert code == 200 and before["fields"] == KEEP["fields"], (row, result, before)
             code, stored = request(host, "GET", DOCS + suffix)
             assert code == 200, (row, stored)
             accepted = label in ("integer", "array-through-map", "depth-19", "depth-20", "foreign-reference", "geo-boundary")
             accepted |= label in ("vector-19", "vector-20", "null-name", "null-number")
+            if label in ("array-none", "array-null", "array-empty", "map-none", "map-null", "map-empty"):
+                accepted = True
+                fields = {"a": {label.split("-")[0] + "Value": {}}}
             if label in ("null-name", "null-number"):
                 fields = {"a": {"nullValue": None}}
             assert stored["fields"] == (fields if accepted else KEEP["fields"]), (row, stored)

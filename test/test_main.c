@@ -20381,6 +20381,10 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col/doc/sub\"}", "Document parent name"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents//\"}", "Document parent name"},
     {"{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}", "Nested arrays are not allowed"},
+    {"{\"arrayValue\":{\"other\":null}}", "Payload isn't valid for request."},
+    {"{\"arrayValue\":{\"values\":[],\"other\":true}}", "Payload isn't valid for request."},
+    {"{\"mapValue\":{\"other\":null}}", "Payload isn't valid for request."},
+    {"{\"mapValue\":{\"fields\":{},\"other\":true}}", "Payload isn't valid for request."},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     char request[512];
@@ -20397,10 +20401,26 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/items/value", "", "owner",
                 "{\"fields\":{\"coord\":{\"geoPointValue\":{\"latitude\":-90,\"longitude\":-180}}}}", &response) == 200U);
   CHECK(fsc_has(response, "\"latitude\":-90") && fsc_has(response, "\"longitude\":-180"));
+  femu_arena_reset_state(&arena);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\",\"fields\":{\"a\":{\"timestampValue\":\"0000-01-01T00:00:00Z\"},\"b\":{\"bogusValue\":1}}}}]}", &response) == 400U);
+  CHECK(fsc_has(response, "fields[1].value"));
+  femu_arena_reset_state(&arena);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\",\"fields\":{\"a\":{\"timestampValue\":\"invalid\"},\"b\":{\"bogusValue\":1}}}}]}", &response) == 400U);
+  CHECK(fsc_has(response, "Illegal timestamp format"));
+  femu_arena_reset_state(&arena);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\",\"fields\":{\"a\":{\"arrayValue\":{\"values\":null}},\"b\":{\"mapValue\":{\"fields\":null}}}}}]}", &response) == 200U);
+  CHECK(fsc_has(response, "writeResults"));
+  femu_arena_reset_state(&arena);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/value", "", "owner", NULL, &response) == 200U);
+  CHECK(fsc_has(response, "\"arrayValue\":{}") && fsc_has(response, "\"mapValue\":{}"));
   /* A valid document may have more JSON wrappers than the generic parser permits. */
   static const char *const leaves[] = {
     "{\"integerValue\":\"20\"}",
-    "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.5}]}}}}}"
+    "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.5}]}}}}}",
+    "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1.5}],\"extra\":true}}}}}"
   };
   for (size_t which = 0U; which < sizeof(leaves) / sizeof(leaves[0]); ++which) {
     for (unsigned levels = 19U; levels <= 21U; ++levels) {
@@ -20419,6 +20439,12 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
       CHECK(bytes > 0 && (size_t)bytes < sizeof(request));
       femu_arena_reset_state(&arena);
       uint16_t code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &response);
+      if (which == 2U && levels <= 20U) {
+        CHECK(code == 400U && fsc_has(response, "Payload isn't valid for request."));
+        CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/first", "", "owner", NULL, &response) == 200U);
+        CHECK(fsc_has(response, "\"integerValue\":\"20\""));
+        continue;
+      }
       CHECK(code == (levels <= 20U ? 200U : 400U));
       if (levels == 21U) CHECK(fsc_has(response, "maximum 20, got 21"));
       CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/first", "", "owner", NULL, &response) == 200U);
