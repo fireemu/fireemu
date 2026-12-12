@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_mfa_batch.h"
 #include "femu_auth_mfa_import_display.h"
 #include "femu_oidc_refresh_budget.h"
 #include "femu_pwhash.h"
@@ -4953,6 +4954,22 @@ static bool auth_import_duplicate_factor_ids(const femu_slice_t *ids, size_t cou
   return false;
 }
 
+/* Only called on parsed factors within the account limit, after applying ID defaults. */
+static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items, size_t count) {
+  static const char *const errors[] = {
+      NULL,
+      "an imported second factor has an empty enrollment id, or two share one",
+      "an imported second factor has a display name with a control character",
+  };
+  femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool control_name = false;
+  for (size_t i = 0U; i < count; i++) {
+    ids[i] = auth_json_str_member(&items[i], "mfaEnrollmentId");
+    control_name = control_name || auth_has_control_character(auth_json_str_member(&items[i], "displayName"));
+  }
+  return errors[femu_auth_mfa_batch_error(auth_import_duplicate_factor_ids(ids, count), control_name)];
+}
+
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
                                             femu_slice_t *claims_text) {
   if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
@@ -5467,13 +5484,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
       } else if (factors.u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) {
         refusal = "an imported account has more than 5 second factors";
       } else {
-        femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
-        for (size_t j = 0U; j < factors.u.array_val.count; j++) {
-          ids[j] = auth_json_str_member(&factors.u.array_val.items[j], "mfaEnrollmentId");
-        }
-        if (auth_import_duplicate_factor_ids(ids, factors.u.array_val.count)) {
-          refusal = "an imported second factor has an empty enrollment id, or two share one";
-        }
+        refusal = auth_batch_stored_factor_refusal(factors.u.array_val.items, factors.u.array_val.count);
       }
     }
     if (refusal != NULL) {

@@ -1,0 +1,6 @@
+Profile: Strict, Emulator, Exact
+Factor: Phone, Totp
+Context: Valid, Second, First, Fifth, Sixth, Duplicate, Unverified, MissingEmail, BadPhone
+Name: Tab, NullChar, LastC0, Space, Tilde, Delete, FirstC1, NextLine, LastC1, NoBreak, Multi
+Account: Fresh, Overwrite
+IF [Context] = "BadPhone" THEN [Factor] = "Phone";

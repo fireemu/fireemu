@@ -18,7 +18,22 @@ VALUES = {"Null": None, "Empty": "", "Number": 7, "Bool": False, "Array": [], "O
 
 
 def cases():
-    yield "Strict", "Valid", "Overwrite", TEXT | {"displayName": "desk\tA"}
+    names = {"Tab": "desk\tA", "NullChar": "a\x00z", "LastC0": "z\x1f", "Space": " ",
+             "Tilde": "~", "Delete": "\x7f", "FirstC1": "\x80", "NextLine": "a\x85b",
+             "LastC1": "x\x9f", "NoBreak": "\xa0", "Multi": "é☀📞"}
+    with (ROOT / "verification/pict/auth-mfa-batch-controls.tsv").open() as table:
+        for row in csv.DictReader(table, delimiter="\t"):
+            factor = TEXT | {"displayName": names[row["Name"]]}
+            if row["Factor"] == "Totp":
+                del factor["phoneInfo"]
+                factor["totpInfo"] = {"sharedSecretKey": "A" * 16}
+            elif row["Context"] == "BadPhone":
+                factor["phoneInfo"] = "bad"
+            yield row["Profile"], row["Context"], row["Account"], factor
+
+    for value in (*range(0x21), *range(0x7e, 0xa1)):
+        yield "Emulator", "Valid", "Fresh", TEXT | {"displayName": chr(value)}
+
     with (ROOT / "verification/pict/auth-mfa-import-display.tsv").open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
     for row in rows:
@@ -48,10 +63,16 @@ def exercise(engine, reference, config, mode, rows, portctl):
     for index, (_, context, account, factor) in enumerate(rows, 1):
         uid = f"row-{index}"
         if account == "Overwrite":
-            old.append({"localId": uid, "email": f"old-{uid}@example.test"})
+            old.append({"localId": uid, "email": f"old-{uid}@example.test", "emailVerified": True,
+                        "mfaInfo": [TEXT | {"mfaEnrollmentId": "previous"}]})
         factors = [factor]
         if context == "Second":
             factors.insert(0, {"phoneInfo": "+16505550102", "mfaEnrollmentId": "first"})
+        elif context in ("First", "Duplicate"):
+            factors.append(TEXT | {"mfaEnrollmentId": "factor" if context == "Duplicate" else "second"})
+        elif context in ("Fifth", "Sixth"):
+            length = 5 if context == "Fifth" else 6
+            factors = [TEXT | {"mfaEnrollmentId": f"other-{n}"} for n in range(length - 1)] + factors
         if not factor.get("mfaEnrollmentId"):
             generated.add(uid)
         user = {"localId": uid, "emailVerified": context != "Unverified", "mfaInfo": factors}
@@ -70,10 +91,16 @@ def exercise(engine, reference, config, mode, rows, portctl):
         factors = factor_views(result)
         emails = {u["localId"]: u.get("email") for u in result["users"]}
         assert {"before", "after"} <= emails.keys()
+        for error in response.get("error", []):
+            uid = users[error["index"]]["localId"]
+            if rows[error["index"] - 1][2] == "Overwrite":
+                assert emails[uid] == f"old-{uid}@example.test" and factors[uid][0]["mfaEnrollmentId"] == "previous"
+            else:
+                assert uid not in emails
         if mode != "Emulator":
             for uid in generated:
                 for item in factors.get(uid, []):
-                    if item["mfaEnrollmentId"] != "first":
+                    if item["mfaEnrollmentId"] not in ("first", "previous"):
                         assert uuid.UUID(item["mfaEnrollmentId"]).version == 4
                         item["mfaEnrollmentId"] = "<generated>"
         return response.get("error", []), emails, factors
