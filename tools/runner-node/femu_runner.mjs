@@ -461,17 +461,44 @@ function createVirtualClock() {
   let anchorHr = process.hrtime.bigint();
   let nextTimerId = 1;
   const timersMap = new Map();
+  let elapsedFloor = elapsedNanos;
+  let lastMillis = -Infinity;
+  let wakeup;
+  let draining = false;
+
+  // Keep virtual timers in one queue across freeze and resume. Only its wakeup uses real time.
+  function scheduleWakeup() {
+    if (wakeup !== undefined) {
+      nativeClearTimeout(wakeup);
+      wakeup = undefined;
+    }
+    if (!following || draining || !timersMap.size) return;
+    let earliest;
+    for (const { dueNanos } of timersMap.values()) {
+      if (earliest === undefined || dueNanos < earliest) earliest = dueNanos;
+    }
+    const remaining = earliest - currentElapsedNanos();
+    const delay = remaining <= 0n ? 0 : Number((remaining + 999_999n) / 1_000_000n);
+    wakeup = nativeSetTimeout(() => {
+      wakeup = undefined;
+      void runDue().catch(() => {});
+    }, Math.min(delay, 2147483647));
+    wakeup.unref();
+  }
 
   function currentMillis() {
     const live = following ? process.hrtime.bigint() - anchorHr : 0n;
     const nanos = instantNanos + live;
     // BigInt truncates toward zero. A negative partial millisecond belongs to the preceding millisecond.
-    return Number((nanos < 0n ? nanos - 999_999n : nanos) / 1_000_000n);
+    const millis = Number((nanos < 0n ? nanos - 999_999n : nanos) / 1_000_000n);
+    if (following) lastMillis = Math.max(lastMillis, millis);
+    return Math.max(lastMillis, millis);
   }
 
   function currentElapsedNanos() {
     const live = following ? process.hrtime.bigint() - anchorHr : 0n;
-    return elapsedNanos + live;
+    const elapsed = elapsedNanos + live;
+    return elapsed > elapsedFloor ? elapsed : elapsedFloor;
   }
 
   function isTransportStack() {
@@ -510,6 +537,7 @@ function createVirtualClock() {
         this.dueNanos = currentElapsedNanos() + this.durNanos;
         this.order = nextTimerId++;
         timersMap.set(this.id, this);
+        scheduleWakeup();
       }
       return this;
     }
@@ -517,6 +545,7 @@ function createVirtualClock() {
     close() {
       this.cancelled = true;
       timersMap.delete(this.id);
+      scheduleWakeup();
       return this;
     }
 
@@ -547,7 +576,7 @@ function createVirtualClock() {
   }
 
   function waitForTimeout(ms, value, options = {}) {
-    if (following || isTransportStack()) return nativePromiseTimeout(ms, value, options);
+    if (isTransportStack()) return nativePromiseTimeout(ms, value, options);
     return new Promise((resolve, reject) => {
       validateTimerOptions(options);
       const { signal } = options;
@@ -565,7 +594,7 @@ function createVirtualClock() {
   }
 
   function waitForInterval(ms, value, options = {}) {
-    if (following || isTransportStack()) return nativePromiseInterval(ms, value, options);
+    if (isTransportStack()) return nativePromiseInterval(ms, value, options);
     return ticks(ms, value, options);
   }
 
@@ -616,7 +645,7 @@ function createVirtualClock() {
 
     if (process.env.FIREEMU_TIMERS_MODE === "real") return;
     globalThis.setTimeout = (cb, ms = 1, ...args) => {
-      if (following || isTransportStack()) {
+      if (isTransportStack()) {
         return nativeSetTimeout(cb, ms, ...args);
       }
       return new VirtualTimer(cb, ms, args, false);
@@ -624,7 +653,7 @@ function createVirtualClock() {
     globalThis.clearTimeout = (handle) => clearTimer(handle, nativeClearTimeout);
 
     globalThis.setInterval = (cb, ms = 1, ...args) => {
-      if (following || isTransportStack()) {
+      if (isTransportStack()) {
         return nativeSetInterval(cb, ms, ...args);
       }
       return new VirtualTimer(cb, ms, args, true);
@@ -638,15 +667,29 @@ function createVirtualClock() {
   }
 
   function setClock(msg) {
+    elapsedFloor = currentElapsedNanos();
+    if (BigInt(msg.instantNanos) - instantNanos < BigInt(msg.elapsedNanos) - elapsedNanos) lastMillis = -Infinity;
     instantNanos = BigInt(msg.instantNanos);
     elapsedNanos = BigInt(msg.elapsedNanos);
     if (typeof msg.following === "boolean") {
       following = msg.following;
     }
     anchorHr = process.hrtime.bigint();
+    scheduleWakeup();
   }
 
   async function runDue(budget = 1000) {
+    if (draining) throw new Error("timer drain is already running");
+    draining = true;
+    try {
+      return await executeDue(budget);
+    } finally {
+      draining = false;
+      scheduleWakeup();
+    }
+  }
+
+  async function executeDue(budget) {
     let ran = 0;
     const cap = Math.min(Math.max(1, budget), 10_000);
     while (ran < cap) {
@@ -674,7 +717,7 @@ function createVirtualClock() {
     let due = 0;
     for (const entry of timersMap.values()) if (entry.dueNanos <= elapsed) due++;
     return { executed: ran, pending: timersMap.size, due, elapsedNanos: String(elapsed),
-      instantNanos: String(instantNanos + (elapsed - elapsedNanos)) };
+      instantNanos: String(instantNanos + (following ? process.hrtime.bigint() - anchorHr : 0n)) };
   }
 
   return { install, setClock, runDue };

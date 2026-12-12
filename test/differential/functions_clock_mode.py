@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.request import urlopen
 
 from functions_retry_idle import ROOT, SESSION, call, sample
@@ -15,6 +16,15 @@ const {onRequest} = require("firebase-functions/v2/https");
 const seen = [];
 let handle;
 exports.probe = onRequest(async (req, res) => {
+  if (req.query.cross) {
+    const tag = req.query.cross;
+    const delay = tag === "auto" ? 20 : 60000;
+    const interval = setInterval(() => {
+      clearInterval(interval);
+      seen.push(tag + " interval");
+    }, delay);
+    setTimeout(() => seen.push(tag + " timeout"), delay);
+  }
   if (req.query.date) {
     class DerivedDate extends Date {}
     const current = new DerivedDate();
@@ -190,6 +200,26 @@ def observe(info, root, virtual):
                         "1969-12-31T23:59:59.999000000Z"):
             post("set", {"instant": instant, "allowBackwards": True})
             invoke("?date=1")
+        invoke("?cross=auto")
+        post("resume", {"syncToRealTime": False})
+        deadline = time.monotonic() + 3
+        while True:
+            invoke()
+            if results[-1][-2:] == ["auto interval", "auto timeout"]:
+                break
+            results.pop()
+            assert time.monotonic() < deadline, "timers queued before resume did not run"
+            time.sleep(0.02)
+        invoke("?cross=manual")
+        post("freeze", {})
+        post("advance", {"seconds": 61})
+        post("runDue", {})
+        status, response = results.pop()
+        assert status == 200, response
+        timers = response["codebases"][0]["timers"]
+        results.append([timers[key] for key in ("executed", "pending", "due")])
+        invoke()
+        assert results[-1][-2:] == ["manual interval", "manual timeout"]
     else:
         invoke("?real=1")
     return results
