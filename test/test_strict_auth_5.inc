@@ -26,6 +26,7 @@
   X(test_strict_auth_5_mfa_display_six_import) \
   X(test_strict_auth_5_mfa_import_limit_pict) \
   X(test_strict_auth_5_mfa_import_duplicate_pict) \
+  X(test_strict_auth_5_mfa_import_display) \
   X(test_strict_auth_5_mfa_import_shape_pict) \
   X(test_strict_auth_5_mfa_import_generated_id_pict) \
   X(test_strict_auth_5_mfa_import_long_id_pict) \
@@ -3434,6 +3435,43 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_totp(void) {
       CHECK(sac_has(&e, strict ? "old@example.test" : "new@example.test"));
       CHECK(!sac_has(&e, "replacement@example.test"));
     }
+    sac_close(&e);
+  }
+}
+
+/* All four optional strings are checked in reference order, even after staging a valid factor. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_display(void) {
+  static const char *const batch = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate";
+  static const char *const input =
+      "{\"allowOverwrite\":true,\"users\":["
+      "{\"localId\":\"before\",\"email\":\"before@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+      "{\"mfaEnrollmentId\":\"first\",\"displayName\":null,\"phoneInfo\":\"+16505550101\"}]},"
+      "{\"localId\":\"id\",\"email\":\"id@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+      "{\"mfaEnrollmentId\":[],\"displayName\":false,\"enrolledAt\":{},\"phoneInfo\":7}]},"
+      "{\"localId\":\"old\",\"email\":\"new@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+      "{\"phoneInfo\":\"+16505550102\"},{\"displayName\":7,\"enrolledAt\":true,\"phoneInfo\":false}]},"
+      "{\"localId\":\"time\",\"email\":\"time@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+      "{\"enrolledAt\":{},\"phoneInfo\":7}]},"
+      "{\"localId\":\"phone\",\"email\":\"phone@example.test\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":false}]},"
+      "{\"localId\":\"after\",\"email\":\"after@example.test\",\"emailVerified\":true,\"mfaInfo\":["
+      "{\"mfaEnrollmentId\":\"last\",\"displayName\":\"\",\"enrolledAt\":null,\"phoneInfo\":\"+16505550103\"}]}]}";
+  for (int mode = 0; mode < 2; mode++) {
+    sac_env_t e;
+    sac_open(&e, mode == 0 ? SAC_STRICT : SAC_EMULATOR);
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"old\",\"email\":\"old@example.test\"}")));
+    uint64_t seq = e.svc.next_oob_seq;
+    CHECK(sa5_ok(&e, sac_owner_post(&e, batch, input)));
+    CHECK(sac_has(&e, "\"error\":["
+                      "{\"index\":1,\"message\":\"INVALID_ARGUMENT : mfaEnrollmentId must be a string\"},"
+                      "{\"index\":2,\"message\":\"INVALID_ARGUMENT : displayName must be a string\"},"
+                      "{\"index\":3,\"message\":\"INVALID_ARGUMENT : enrolledAt must be a string\"},"
+                      "{\"index\":4,\"message\":\"INVALID_ARGUMENT : phoneInfo must be a string\"}]"));
+    CHECK(e.svc.next_oob_seq == seq + (mode == 0 ? 7U : 0U));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Lookup, "{\"localId\":[\"before\",\"id\",\"old\",\"time\",\"phone\",\"after\"]}")));
+    CHECK(sac_has(&e, "\"mfaEnrollmentId\":\"first\",\"enrolledAt\":"));
+    CHECK(sac_has(&e, "\"mfaEnrollmentId\":\"last\",\"displayName\":\"\""));
+    CHECK(sac_has(&e, "old@example.test") && !sac_has(&e, "new@example.test") && !sac_has(&e, "+16505550102"));
+    CHECK(!sac_has(&e, "\"localId\":\"id\"") && !sac_has(&e, "\"localId\":\"time\"") && !sac_has(&e, "\"localId\":\"phone\""));
     sac_close(&e);
   }
 }
