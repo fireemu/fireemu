@@ -11,6 +11,7 @@
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_appcheck.h"
+#include "femu_cli_port_parser.h"
 #include "femu_config_port_source.h"
 #include "femu_config.h"
 #include "femu_config_show.h"
@@ -1327,20 +1328,6 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   return true;
 }
 
-/* A product port given on the command line: decimal digits only, 0 to 65535 (0 asks the OS for a port). */
-static bool parse_product_port_flag(const char *text, uint16_t *out) {
-  size_t n = strlen(text);
-  if (n < 1U || n > 5U) return false;
-  unsigned long value = 0UL;
-  for (size_t i = 0U; i < n; i++) {
-    if (text[i] < '0' || text[i] > '9') return false;
-    value = value * 10UL + (unsigned long)(text[i] - '0');
-  }
-  if (value > 65535UL) return false;
-  *out = (uint16_t)value;
-  return true;
-}
-
 #include "femu_cli_auth_artifact.inc"
 
 static int cmd_up(int argc, char **argv) {
@@ -1434,11 +1421,8 @@ static int cmd_up(int argc, char **argv) {
                strcmp(argv[i], "--storage-port") == 0) {
       const char *option = argv[i];
       const char *digits = i + 1 < argc ? argv[++i] : "";
-      /* Rust accepts a single plus and any number of leading zeroes. */
-      if (*digits == '+') digits++;
-      while (digits[0] == '0' && digits[1] != '\0') digits++;
       uint16_t port;
-      if (!parse_product_port_flag(digits, &port)) {
+      if (!femu_cli_parse_port(digits, &port)) {
         fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", option);
         free(appcheck_config);
         up_owned_free(&owned);
@@ -1451,7 +1435,7 @@ static int cmd_up(int argc, char **argv) {
       else if (strcmp(option, "--functions-port") == 0) cfg.functions_port = port;
       else cfg.http_port = port;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
-      if (!parse_product_port_flag(argv[i + 1], &product_flag_port[product_id])) {
+      if (!femu_cli_parse_port(argv[i + 1], &product_flag_port[product_id])) {
         fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
         free(appcheck_config);
         up_owned_free(&owned);
@@ -1496,7 +1480,7 @@ static int cmd_up(int argc, char **argv) {
       uint16_t ui_port = 0U;
       if (strcmp(argv[i + 1], "auto") == 0) {
         femu_ui_enable(&cfg, 0U);
-      } else if (!parse_product_port_flag(argv[i + 1], &ui_port)) {
+      } else if (!femu_cli_parse_port(argv[i + 1], &ui_port)) {
         fprintf(stderr, "femu_cli up: --ui-port must be a port from 0 to 65535 or auto\n");
         free(appcheck_config);
         up_owned_free(&owned);
