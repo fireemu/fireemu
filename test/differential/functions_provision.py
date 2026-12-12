@@ -16,16 +16,20 @@ TABLE = Path(__file__).resolve().parents[2] / "verification/pict/functions-provi
 
 
 def run(binary, rust, row, topics):
+    functions = [http_function("unrelated")] if topics else []
+    for index, topic in enumerate(topics):
+        functions.append({"name": f"readMessages{index}", "generation": int(row["Generation"]),
+                          "region": "europe-west1", "trigger": {"type": "pubsub", "topic": topic}})
+    return run_manifest(binary, rust, row, functions)
+
+
+def run_manifest(binary, rust, row, functions):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         source = root / "codebase"
         source.mkdir()
         (source / "runner.py").write_text(RUNNER)
         (source / "package.json").write_text('{"name":"fixture"}')
-        functions = [http_function("unrelated")] if topics else []
-        for index, topic in enumerate(topics):
-            functions.append({"name": f"readMessages{index}", "generation": int(row["Generation"]),
-                              "region": "europe-west1", "trigger": {"type": "pubsub", "topic": topic}})
         (source / "discovery.json").write_text(json.dumps({"functions": functions}))
         settings = {"schemaVersion": 1, "profile": row["Profile"], "appCheck": {"enabled": False},
                     "functions": {"source": "codebase", "runner": [sys.executable, "runner.py"]}}
