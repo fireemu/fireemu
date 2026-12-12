@@ -3,7 +3,9 @@
 # 1. test/suites/*.suiteが全スイートを1回ずつ含むことを確かめる（tmtcはこの単位で到達したものだけを流す）。
 # 2. Prebuild objects with the same compiler that tmtc uses for source replay. The replay copies reuse unchanged objects.
 # For direct source replay with sanitizer checks, also prebuild build/test_main_asan before tmtc copies the tree.
-# On the 95-mutant RTDB sample this reduced total time from 599 to 216 seconds including preparation.
+# On the 95-mutant RTDB sample with tmtc 0.5.0 this reduced total time from 599 to 216 seconds including preparation.
+# With tmtc 0.8.0, --source-only also builds objects under build/obj/tmt-source-cc. Keep them for repeat runs
+# with the same flags and pass --parse-arg for any required parser flags the incremental build skips.
 # 3. 使うtmtcが--sanitizer-build-cmdを持っていれば、生き残った変異をASan+UBSanのビルドでもう一度流す。
 #    配列の1つ先を読むだけの変異は通常のビルドでは観測できず、ASanでだけ検出できる。
 #    femu_config.cの全行で比べたとき（2026-12-09、522変異）、通常の判定は旧版と全件一致し、
