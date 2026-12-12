@@ -10305,11 +10305,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool used_auto_uid = false;
 
     /* Keep the provider and account spellings identical to the email index, even when the UTF-8 length changes. */
-    femu_slice_t provider_email_key = {0};
+    femu_slice_t owner_key = {0};
     if (a_email.len != 0U) {
-      provider_email_key = auth_email_key(arena, a_email);
-      if (provider_email_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
-      a_email = auth_stored_email(provider_email_key);
+      owner_key = auth_email_key(arena, a_email);
+      if (owner_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      a_email = auth_stored_email(owner_key);
     }
 
     if (has_session_tok) {
@@ -10359,7 +10359,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (oidc_verified) {
         femu_slice_t owner_ref;
         const char *refusal = NULL;
-        if (a_email.len > 0U && femu_btree_get(&svc->auth_store, provider_email_key, &owner_ref) && !femu_slice_eq(owner_ref, target_u.uid)) {
+        if (a_email.len > 0U && femu_btree_get(&svc->auth_store, owner_key, &owner_ref) && !femu_slice_eq(owner_ref, target_u.uid)) {
           refusal = "EMAIL_EXISTS";
         }
         for (size_t i = 0U; refusal == NULL && i < target_u.provider_count; i++) {
@@ -10383,7 +10383,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool match_email = !oidc_verified || !auth_load_project_config(svc).allow_duplicate_emails;
     if (!has_session_tok && !has_existing_idp) {
       femu_slice_t em_uid_ref;
-      if (match_email && a_email.len > 0U && femu_btree_get(&svc->auth_store, provider_email_key, &em_uid_ref)) {
+      if (match_email && owner_key.ptr != NULL && femu_btree_get(&svc->auth_store, owner_key, &em_uid_ref)) {
         if (!a_ev && oidc_verified) {
           /* The owner must confirm before linking: its ID and the providers it links (an empty list left out). */
           bool owner_found = false;

@@ -12,3 +12,5 @@ Strict	Marks	Signup	LowerRaw
 Exact	Distinct	New	RawRaw
 Emulator	Mixed	Provider	RawLower
 Strict	Supplementary	New	LowerLower
+Emulator	Grow	Confirm	RawLower
+Strict	Shrink	Confirm	LowerRaw
