@@ -1977,6 +1977,7 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
 /* --- TOML subset --- */
 
 #include "femu_toml_number.h"
+#include "femu_toml_text.h"
 
 #define TOML_MAX_DEPTH 32U
 
@@ -2143,30 +2144,59 @@ static void put_utf8(toml_buf_t *b, uint32_t cp) {
   tb_put(b, u, n);
 }
 
-/* A basic (`"`) or literal (`'`) string on one line, decoded into `out` (arena). */
-static bool toml_string(toml_t *t, femu_slice_t *out) {
+static bool toml_line_break(toml_t *t) {
+  if (toml_peek(t, 0U) == '\r' && toml_peek(t, 1U) == '\n') t->pos++;
+  if (toml_peek(t, 0U) != '\n') return false;
+  t->pos++;
+  return true;
+}
+
+/* Only values allow triple delimiters. Literal strings preserve backslashes. */
+static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
   size_t start = t->pos;
   uint8_t quote = t->s[t->pos];
-  if (toml_peek(t, 1U) == quote && toml_peek(t, 2U) == quote) {
-    return toml_fail_at(t, start, "multi-line strings are not supported");
-  }
-  t->pos++;
+  bool multi = value && toml_peek(t, 1U) == quote && toml_peek(t, 2U) == quote;
+  t->pos += multi ? 3U : 1U;
+  if (multi) (void)toml_line_break(t);
   toml_buf_t b = {NULL, 0U, 0U, false};
   for (;;) {
+    size_t line_start = t->pos;
+    if (multi && toml_line_break(t)) {
+      tb_put(&b, t->s + line_start, t->pos - line_start);
+      continue;
+    }
     if (t->pos >= t->len || t->s[t->pos] == '\n') {
       free(b.buf);
       return toml_fail_at(t, start, "unterminated string");
     }
     uint8_t ch = t->s[t->pos];
     if (ch == quote) {
-      t->pos++;
-      break;
+      if (!multi) {
+        t->pos++;
+        break;
+      }
+      size_t run = femu_toml_quotes(t->s + t->pos, t->len - t->pos, quote);
+      tb_put(&b, t->s + t->pos, femu_toml_quote_content(run));
+      t->pos += run;
+      if (run >= 3U) break;
+      continue;
     }
     if ((ch < 0x20U && ch != '\t') || ch == 0x7FU) {
       free(b.buf);
       return toml_fail_at(t, start, "control character in a string");
     }
     if (ch == '\\' && quote == '"') {
+      if (multi) {
+        size_t slash = t->pos++;
+        toml_skip_spaces(t);
+        if (toml_line_break(t)) {
+          do {
+            toml_skip_spaces(t);
+          } while (toml_line_break(t));
+          continue;
+        }
+        t->pos = slash;
+      }
       int e = toml_peek(t, 1U);
       static const char k_simple[] = "btnfr\"\\";
       static const char k_value[] = "\b\t\n\f\r\"\\";
@@ -2225,7 +2255,7 @@ static bool toml_key(toml_t *t, femu_slice_t *parts, size_t *count) {
     int ch = toml_peek(t, 0U);
     femu_slice_t part;
     if (ch == '"' || ch == '\'') {
-      if (!toml_string(t, &part)) return false;
+      if (!toml_string(t, &part, false)) return false;
     } else {
       size_t s = t->pos;
       while (is_bare_key_char(toml_peek(t, 0U))) t->pos++;
@@ -2528,7 +2558,7 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
   int ch = toml_peek(t, 0U);
   if (ch == '"' || ch == '\'') {
     femu_slice_t s;
-    if (!toml_string(t, &s)) return false;
+    if (!toml_string(t, &s, true)) return false;
     tb_put_json_string(out, s);
     return true;
   }
