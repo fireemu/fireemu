@@ -1103,10 +1103,10 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(body_addr >= frame_addr && body_addr - frame_addr < sizeof(owned));
   CHECK(owned.body.len <= sizeof(owned) - (body_addr - frame_addr));
   /* A custom verb belongs to the session it names. */
-  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : femu_cli serves this route for the default session only\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 200U,
+              "{\"idle\":true,\"scope\":\"all\",\"note\":\"no functions runtime is configured\"}"));
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/nope:awaitIdle", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session \\\"nope\\\" (POST /v1/sessions creates one)\"}}"));
+              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : unknown session \\\"nope\\\"\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/:x", NULL, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   s3_ctl(&srv, "POST", "/v1/sessions/default:awaitIdle", auth, "{}", resp, sizeof(resp));

@@ -194,7 +194,7 @@ def exercise_broker(info, idle, advance, observations, connection, receive, head
             observations["completed push"] = receive(waiting)
 
 
-def sample(binary, reference, sdk, root, profile, rows, enabled):
+def sample(binary, reference, sdk, root, profile, rows, enabled, scenario=exercise):
     root.mkdir()
     (root / "node_modules").symlink_to(sdk, target_is_directory=True)
     (root / "package.json").write_text('{"name":"await-fixture","main":"index.cjs"}')
@@ -226,7 +226,7 @@ def sample(binary, reference, sdk, root, profile, rows, enabled):
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
             assert ready.is_file(), (root / "daemon.log").read_text()
-            return exercise(json.loads(ready.read_text()), rows, broker, enabled, root)
+            return scenario(json.loads(ready.read_text()), rows, broker, enabled, root)
         finally:
             (root / "release").touch()
             child.stdin.close()
