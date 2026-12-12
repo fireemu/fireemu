@@ -1,0 +1,6 @@
+Profile: Strict, Emulator, Exact
+Mfa: Omitted, Null, Empty, Object, Scalar, Valid, NullEntry, StringEntry, First, Last
+Provider: Omitted, Null, Empty, Object, Scalar, Valid, NullEntry, StringEntry, First, Last
+Account: Fresh, Overwrite
+Context: Valid, MissingEmail, InvalidEmail, MissingId
+IF [Context] = "MissingId" THEN [Account] = "Fresh";

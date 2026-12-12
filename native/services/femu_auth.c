@@ -4993,6 +4993,32 @@ static const char *auth_read_import_profile(const femu_json_val_t *row, auth_use
   return NULL;
 }
 
+static const char *auth_batch_shape_refusal(bool provider, femu_json_kind_t kind,
+                                            const femu_json_val_t *items, size_t count) {
+  static const char *const errors[] = {
+      NULL,
+      "INVALID_ARGUMENT : mfaInfo must be an array",
+      "INVALID_ARGUMENT : mfaInfo entries must be objects",
+      "INVALID_ARGUMENT : providerUserInfo must be an array",
+      "INVALID_ARGUMENT : providerUserInfo entries must be objects",
+  };
+  if (kind == FEMU_JSON_NULL) return NULL;
+  bool objects = true;
+  for (size_t i = 0U; i < count; i++) {
+    if (items[i].kind != FEMU_JSON_OBJECT) {
+      objects = false;
+      break;
+    }
+  }
+  return errors[femu_auth_batch_shape_error(provider, kind == FEMU_JSON_ARRAY, objects)];
+}
+
+static const char *auth_batch_array_refusal(const femu_json_val_t *field, bool provider) {
+  if (field == NULL) return NULL;
+  if (field->kind != FEMU_JSON_ARRAY) return auth_batch_shape_refusal(provider, field->kind, NULL, 0U);
+  return auth_batch_shape_refusal(provider, field->kind, field->u.array_val.items, field->u.array_val.count);
+}
+
 /* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
  * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
  * credential and its `createdAt` and `lastLoginAt`. */
@@ -5005,10 +5031,10 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
                                        auth_user_rec_t *rec) {
   memset(rec, 0, sizeof(*rec));
   if (row->kind != FEMU_JSON_OBJECT) return "localId is missing";
-  const femu_json_val_t *mfa = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
-  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && mfa->kind != FEMU_JSON_ARRAY) {
-    return "INVALID_ARGUMENT : mfaInfo must be an array";
-  }
+  const char *shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("mfaInfo")), false);
+  if (shape != NULL) return shape;
+  shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo")), true);
+  if (shape != NULL) return shape;
   femu_slice_t claims_text;
   const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
   if (profile_refusal != NULL) return profile_refusal;

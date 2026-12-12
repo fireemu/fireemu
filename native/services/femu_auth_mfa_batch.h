@@ -15,4 +15,18 @@ static inline uint32_t femu_auth_mfa_batch_error(bool duplicate_id, bool control
   return 0U;
 }
 
+/* Shape errors are field-specific and precede validation of the account itself. */
+static inline uint32_t femu_auth_batch_shape_error(bool provider, bool array, bool objects)
+  _ensures(return <= 4)
+  _ensures((return == 0) == (array && objects))
+  _ensures((return == 1) == (!provider && !array))
+  _ensures((return == 2) == (!provider && array && !objects))
+  _ensures((return == 3) == (provider && !array))
+  _ensures((return == 4) == (provider && array && !objects))
+{
+  if (!array) return provider ? 3U : 1U;
+  if (!objects) return provider ? 4U : 2U;
+  return 0U;
+}
+
 #endif
