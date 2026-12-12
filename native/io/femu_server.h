@@ -188,6 +188,7 @@ typedef struct {
   bool paused_fn_proxy;
   bool paused_await_idle;
   bool paused_reentrant;
+  bool deferred_control; /* The outer event loop owns the unconsumed control request. */
   /* The HTTP/1.1 request at the head of `rbuf` writes documents another transaction holds locks on:
    * it is not consumed, and is dispatched again after a release or a poll until its wait ends at
    * `tx_wait_deadline_ms` (monotonic). `tx_wait_owner` names its wait record in the services. */
@@ -282,6 +283,7 @@ typedef struct {
    * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait
    * in the kernel backlog and are accepted once startup has finished. */
   bool admission_closed_for_startup;
+  bool nested_pump; /* Saved and restored across nested worker waits. */
   bool fatal_error;
   char project_id[64];
   char control_token[65];

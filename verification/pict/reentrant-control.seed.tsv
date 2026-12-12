@@ -2,3 +2,5 @@ Route	Phase	Socket	Finish
 auth	running	fresh	normal
 control	running	accepted	half
 auth	startup	fresh	half
+emulator	running	fresh	half
+token	running	accepted	normal

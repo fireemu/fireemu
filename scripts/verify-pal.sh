@@ -111,7 +111,7 @@ verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
-  femu_http_drain_take
+  femu_http_drain_take femu_defer_control_request
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
 verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon
@@ -296,6 +296,10 @@ verify_kernel "femu_auth_saml_config" "native/services/femu_auth_saml_config.c" 
 
 # Bounded space accounting for stored OIDC refresh sessions.
 verify_kernel "femu_auth_mfa_import_display" "native/services/femu_auth_mfa_import_display.h" femu_auth_mfa_import_error
+verify_kernel "femu_ui_selection" "native/ui/femu_ui_selection.h" femu_ui_service_port femu_ui_auth_uses_control
+verify_kernel "femu_wc_target_order" "native/services/femu_wc_target_order.h" femu_wc_insert_target femu_wc_refresh_boundary
+verify_kernel "femu_functions_task_run_now" "native/functions/femu_functions_pal.h" femu_fn_task_can_release femu_fn_task_waits_for_schedule
+verify_kernel "femu_fn_selected_hosts" "native/functions/femu_functions_runtime.c" femu_fn_worker_keep_dotenv_host
 verify_kernel "femu_config_port_source" "native/io/femu_config_port_source.h" femu_config_port_source femu_config_overlay_port femu_storage_configured_port femu_selected_port
 verify_kernel "femu_appcheck_metadata" "native/services/femu_appcheck_metadata_pal.h" femu_appcheck_metadata_size
 verify_kernel "femu_oidc_refresh_budget" "native/services/femu_oidc_refresh_budget.h" femu_oidc_refresh_budget_fits

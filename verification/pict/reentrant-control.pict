@@ -1,5 +1,5 @@
 # pict-order: 4
-Route: auth, control
+Route: auth, control, emulator, token
 Phase: startup, running
 Socket: fresh, accepted
 Finish: normal, half

@@ -373,7 +373,7 @@ static bool webchannel_input_paused(const femu_conn_t *c) {
 
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
-  bool paused = (c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
+  bool paused = (c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
   bool want_write = (c->wpos < c->wlen);
   bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
   uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
@@ -458,7 +458,7 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     }
     c->wpos = 0U;
     c->wlen = 0U;
-    if (c->close_after_write || (c->peer_eof && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    if (c->close_after_write || (c->peer_eof && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -795,14 +795,20 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
 /* The reference serves Identity Toolkit, Secure Token and the Auth emulator routes on the same socket as
  * the control plane (`--http-port`), which is where `FIREBASE_AUTH_EMULATOR_HOST` clients of its
  * conformance suite connect. The data port keeps serving them too. */
-static bool control_port_serves_auth(femu_slice_t path) {
-  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/",
-                                          "/emulator/v1/projects/"};
+static bool public_auth_route(femu_slice_t path) {
+  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/"};
   for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
     size_t n = strlen(kPrefixes[i]);
     if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
   }
   return false;
+}
+
+/* Management paths also include Firestore operations. Keep them on the outer event loop. */
+static bool project_management_route(femu_slice_t path) {
+  static const char management[] = "/emulator/v1/projects/";
+  return path.len >= sizeof(management) - 1U &&
+         memcmp(path.ptr, management, sizeof(management) - 1U) == 0;
 }
 
 static const femu_http_header_t k_no_store[1] = {
@@ -3817,7 +3823,7 @@ static bool fs_http_commit_route(femu_server_t *srv, const femu_http1_req_t *req
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
-         !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
+         !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf, c->rlen));
@@ -3920,7 +3926,14 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     size_t consumed = req.consumed_bytes;
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
      * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
-    bool control_route = c->is_control && !control_port_serves_auth(req.path_raw);
+    bool auth_route = c->is_control && public_auth_route(req.path_raw);
+    if (c->is_control && femu_defer_control_request(srv->nested_pump, srv->admission_closed_for_startup,
+                                                    !srv->auth_disabled && auth_route)) {
+      c->deferred_control = true;
+      femu_server_sync_conn_events(srv, c);
+      break;
+    }
+    bool control_route = c->is_control && !auth_route && !project_management_route(req.path_raw);
     if (control_route && gate_origin.len <= sizeof(c->cors_origin)) {
       if (gate_origin.len > 0U) memcpy(c->cors_origin, gate_origin.ptr, gate_origin.len);
       c->cors_origin_len = gate_origin.len;
@@ -3936,7 +3949,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       send_cors_preflight(srv, c, &req, false);
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
-    } else if (c->is_control && !control_port_serves_auth(req.path_raw)) {
+    } else if (control_route) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
                memcmp(req.path_raw.ptr, "/emulator/", 10U) == 0 &&
@@ -4014,7 +4027,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
   for (size_t chunks = 0U;
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
-       !((c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
+       !((c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
        chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
@@ -4125,7 +4138,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
 
-  if (c->paused_fn_proxy || c->paused_await_idle) {
+  if (c->deferred_control || c->paused_fn_proxy || c->paused_await_idle) {
     femu_server_sync_conn_events(srv, c);
     if (c->wpos < c->wlen) {
       conn_flush_writes(srv, c);
@@ -4651,6 +4664,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     srv->scratch_arena = saved_arena;
     return;
   }
+  bool nested = srv->nested_pump;
+  srv->nested_pump = true;
   bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
   int n = srv->stop_requested ? 0
@@ -4685,7 +4700,9 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
       size_t pi = (size_t)((uintptr_t)ud - TAG_LISTEN_PRODUCT_BASE);
       accept_all(srv, srv->product_listen_fd[pi], false, false, false, (uint8_t)(pi + 1U));
     } else if (ud == TAG_LISTEN_CONTROL) {
-      continue;
+      if (!srv->admission_closed_for_startup && !srv->auth_disabled) {
+        accept_all(srv, srv->control_listen_fd, true, false, false, 0U);
+      }
     } else if (srv->fn_rt != NULL &&
                femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
       continue;
@@ -4699,17 +4716,25 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
+  srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
   srv->scratch_arena = saved_arena;
 }
 
-/* Dispatches every held request again: each either goes through, waits on, or (past its wait) is
+/* Resume deferred control operations and retry lock waiters. A lock waiter either succeeds, waits or is
  * answered with its refusal. Runs once per reactor turn, which the run loop bounds at 100 ms, so a
  * release (a commit, a rollback, an expiry, a reset) is seen within one turn. */
-static void retry_tx_lock_waiters(femu_server_t *srv) {
+static void resume_deferred_requests(femu_server_t *srv) {
   for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
     if (!c->active || c->paused_reentrant) continue;
+    if (c->deferred_control) {
+      if (!srv->nested_pump && !srv->admission_closed_for_startup) {
+        c->deferred_control = false;
+        femu_server_resume_conn(srv, c);
+      }
+      continue;
+    }
     if (c->paused_tx_lock) {
       c->paused_tx_lock = false;
       femu_server_resume_conn(srv, c);
@@ -4823,7 +4848,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
   srv->next_write_token_deadline_ms = 0U;
-  retry_tx_lock_waiters(srv);
+  resume_deferred_requests(srv);
   femu_product_port_tick(srv);
   femu_fs_webchannel_tick(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());

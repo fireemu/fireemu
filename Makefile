@@ -164,6 +164,16 @@ $(OBJ_ROOT)/cli/%.o: %.c
 
 -include $(wildcard $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d))
 
+# For short local iterations, keep production objects identical and compile only the test driver at -O0.
+ITER_DRIVER := $(OBJ_ROOT)/iterate/test_main.o
+-include $(ITER_DRIVER:.o=.d)
+$(ITER_DRIVER): test/test_main.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -O0 -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+build/test_main_iter: $(filter-out $(OBJ_ROOT)/test/test/test_main.o,$(TEST_OBJS)) $(ITER_DRIVER)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
 build/test_main: $(TEST_OBJS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) -o build/test_main
@@ -265,7 +275,7 @@ diff-test-firestore-pipeline: build/femu_cli
 diff-test-public-rest: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
-	for name in control_browser_refusal config_show_daemon appcheck_config_metadata auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port listener_selection pubsub_rest_unsigned pubsub_named_control; do \
+	for name in control_browser_refusal ui_service_selection exec_selected_hosts config_show_daemon appcheck_config_metadata auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port listener_selection pubsub_rest_unsigned pubsub_named_control; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
@@ -283,6 +293,8 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_selected_hosts.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 

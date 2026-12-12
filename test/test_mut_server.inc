@@ -1051,6 +1051,8 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
   while (fgets(row, sizeof(row), table) != NULL) {
     CHECK(sscanf(row, "%19s %19s %19s %19s", route, phase, connection, finish) == 4);
     bool auth = strcmp(route, "auth") == 0, startup = strcmp(phase, "startup") == 0;
+    bool token = strcmp(route, "token") == 0;
+    bool emulator = strcmp(route, "emulator") == 0;
     bool accepted = strcmp(connection, "accepted") == 0;
     femu_server_config_t cfg = {0};
     cfg.project_id = "demo-test";
@@ -1069,9 +1071,11 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
     }
     srv.admission_closed_for_startup = startup;
     const char *path = auth ? "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:batchGet"
-                            : "/v1/sessions/default";
+                     : token ? "/securetoken.googleapis.com/v1/token"
+                     : emulator ? "/emulator/v1/projects/demo-test/databases/(default)/documents"
+                     : "/v1/sessions/default";
     char request[384];
-    int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+    int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\n\r\n", path);
     CHECK(n > 0 && (size_t)n < sizeof(request));
     CHECK(write(fd, request, (size_t)n) == n);
     if (strcmp(finish, "half") == 0) CHECK(shutdown(fd, SHUT_WR) == 0);
@@ -1082,7 +1086,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
       got = recv(fd, response, sizeof(response) - 1U, MSG_PEEK);
       CHECK(got >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
     }
-    CHECK((auth && !startup) ? got > 0 : got < 0);
+    CHECK(((auth || token) && !startup) ? got > 0 : got < 0);
     srv.admission_closed_for_startup = false;
     for (int i = 0; i < 100 && got < 0; i++) {
       CHECK(femu_server_step(&srv, 1));
@@ -1096,7 +1100,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
     femu_server_destroy(&srv);
     rows++;
   }
-  CHECK(fclose(table) == 0 && rows == 16U);
+  CHECK(fclose(table) == 0 && rows == 32U);
 }
 
 /* --- `femu_server_pump_reentrant_once`: admission while the worker starts --- */
