@@ -1222,15 +1222,15 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e0\",\"email\":\"\""), "email is invalid") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e1\",\"email\":\"a\""), "email is invalid") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e2\",\"email\":\"not-an-address\""), "email is invalid") == 0);
-  /* displayName and photoUrl: at most 4096 bytes. */
+  /* displayName and photoUrl: both sides of the former 4096-byte boundary. */
   mauth_fill(a, 'n', 4096U);
   snprintf(b, sizeof(b), "\"localId\":\"d0\",\"displayName\":\"%s\",\"photoUrl\":\"%s\"", a, a);
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'n', 4097U);
   snprintf(b, sizeof(b), "\"localId\":\"d1\",\"displayName\":\"%s\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "") != 0);
+  CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   snprintf(b, sizeof(b), "\"localId\":\"d2\",\"photoUrl\":\"%s\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "") != 0);
+  CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   /* customAttributes: a JSON object of at most 1000 bytes, without reserved names. */
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c0\",\"customAttributes\":\"1\""), "INVALID_CLAIMS") == 0);
   mauth_fill(a, 'v', 992U); /* {\"k\":\"...\"} is 8 bytes more */

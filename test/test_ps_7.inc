@@ -2151,6 +2151,17 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
     ps7_grpc_data(&srv, fd, 19U, NULL, 0U, true);
     fws_pump(&srv, fd, &rx, 19U, 0U, 2000);
     CHECK(ps7_grpc_ended(&rx, 19U, &status, &count, NULL) && status == 3);
+
+    /* Reset must notify a waiting stream immediately, with the next periodic poll still 25 ms away. */
+    ps7_grpc_open(&srv, fd, 21U, path, auth);
+    ps7_grpc_data(&srv, fd, 21U, opener, opener_len, false);
+    g_ps7_now += 25U;
+    ps7_spin(&srv, fd, &rx);
+    CHECK(!ps7_grpc_ended(&rx, 21U, &status, &count, NULL) && count == 0U);
+    femu_slice_t owner = femu_slice_from_cstr("demo-app");
+    femu_ps_port_reset_scope(&srv, &owner);
+    fws_pump(&srv, fd, &rx, 21U, 0U, 2000);
+    CHECK(ps7_grpc_ended(&rx, 21U, &status, &count, NULL) && status == 5 && count == 0U);
     close(fd);
     femu_server_destroy(&srv);
     femu_product_port_set_clock(NULL);

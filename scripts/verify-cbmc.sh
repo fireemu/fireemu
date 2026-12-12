@@ -273,6 +273,8 @@ harness verification/cbmc/verify_rtdb_query.c proof_rtdb_query_bounds_split 0 ""
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_shape 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_guard 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_chain 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_rtdb_finite.c proof_rtdb_finite_shape 0 "-Inative/rtdb" "--object-bits 12 --unwind 6 --unsigned-overflow-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_rtdb_finite.c proof_rtdb_finite_guard 0 "-Inative/rtdb" "--object-bits 12 --unwind 6 --unsigned-overflow-check --drop-unused-functions --slice-formula --z3"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-Inative/rtdb" "--unwind 2"
 # The bounded Java range and remap lookups solve much faster with an external SAT solver.
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 1 "-Inative/rtdb" "--unwind 6"

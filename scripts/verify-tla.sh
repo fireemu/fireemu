@@ -311,6 +311,9 @@ schedule_tlc_violation StorageUploadType late RuleInput
 schedule_tlc_violation StorageUploadType stale FinalizedType
 schedule_tlc_violation StorageUploadType lost StoredType
 schedule_tlc_violation StorageUploadType untagged Admission
+schedule_tlc StorageMetadataTypeSize "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageMetadataTypeSize limit Admission
+schedule_tlc_violation StorageMetadataTypeSize crop Readback
 schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlPortPick admit Fresh
 schedule_tlc_violation ControlPortPick drop Retained
@@ -326,6 +329,9 @@ schedule_tlc_violation AuthBatchSanity early Retained
 schedule_tlc AuthBatchSanityOwners "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchSanityOwners forget Ownership
 schedule_tlc_violation AuthBatchSanityOwners last Smallest
+schedule_tlc AuthBatchSanityEmail "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchSanityEmail active Visible
+schedule_tlc_violation AuthBatchSanityEmail old Ordered
 schedule_tlc StorageMetadataBlank "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageMetadataBlank accept ParseFirst
 schedule_tlc_violation StorageMetadataBlank publish NoPublication

@@ -2820,7 +2820,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_copy_content_type(void) {
   CHECK(s3_object(&s, "GET", "source", "", "") == 200U);
   CHECK(s3_str_is(&s, "contentType", "application/json"));
 
-  /* Long stored types survive a legacy PUT that omits the field. A new PUT override keeps its old boundary. */
+  /* PUT preserves an omitted long type and accepts new types on both sides of the upload header boundary. */
   char long_type[257], request[300];
   memset(long_type, 'x', sizeof(long_type) - 1U);
   long_type[sizeof(long_type) - 1U] = '\0';
@@ -2829,7 +2829,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_copy_content_type(void) {
   CHECK(s3_object(&s, "PUT", "long", "", "{}") == 200U);
   CHECK(s3_object(&s, "GET", "long", "", "") == 200U);
   CHECK(s3_str_is(&s, "contentType", long_type));
-  CHECK(s3_object(&s, "PUT", "long", "", request) == 400U);
+  long_type[0] = 'y';
+  snprintf(request, sizeof(request), "{\"contentType\":\"%s\"}", long_type);
+  CHECK(s3_object(&s, "PUT", "long", "", request) == 200U);
+  CHECK(s3_str_is(&s, "contentType", long_type));
+  CHECK(s3_object(&s, "GET", "long", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", long_type));
   long_type[255] = '\0';
   snprintf(request, sizeof(request), "{\"contentType\":\"%s\"}", long_type);
   CHECK(s3_object(&s, "PUT", "long", "", request) == 200U);

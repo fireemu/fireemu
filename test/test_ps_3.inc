@@ -1946,6 +1946,12 @@ static FEMU_TEST_NOINLINE void test_ps_3_project_isolation(void) {
                      FEMU_PS_DELETED_TOPIC));
   CHECK(femu_ps_registry_topic_count(reg) == 2U && femu_ps_registry_subscription_count(reg) == 2U);
   CHECK(femu_ps_registry_snapshot_count(reg) == 2U);
+  /* The public lookup also substitutes the sentinel for missing topics. Verify the underlying attachment itself. */
+  femu_ps_sub_ref_t cross, retained;
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s("projects/q/subscriptions/cross"), &cross));
+  CHECK(!cross.attached && ps2_slice_is(cross.config->topic, FEMU_PS_DELETED_TOPIC));
+  CHECK(femu_ps_registry_sub_ref(reg, ps2_s("projects/pp/subscriptions/s-0"), &retained));
+  CHECK(retained.attached && ps2_slice_is(retained.config->topic, "projects/pp/topics/t-0"));
   /* Clearing a project that owns nothing, or the empty project, changes nothing. */
   femu_ps_registry_clear_project(reg, ps2_s("absent"));
   femu_ps_registry_clear_project(reg, ps2_s(""));
