@@ -2360,7 +2360,7 @@ int main(int argc, char **argv) {
     return cmd_bench(iters);
   }
   fprintf(stderr,
-          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|config show --config FILE --json|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
+          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|config show --config FILE [--json]|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
           argv[0]);
   return 1;
 }

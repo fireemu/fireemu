@@ -13,4 +13,10 @@ static inline bool femu_config_show_keep(bool explicit_only, bool explicit_origi
   if (explicit_only) return explicit_origin;
   return !default_origin;
 }
+
+static inline bool femu_config_show_origin(bool same_key, bool same_file, bool shadow)
+  _ensures(return == (!same_key || !same_file || shadow))
+{
+  return shadow || !same_key || !same_file;
+}
 #endif

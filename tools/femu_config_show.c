@@ -609,8 +609,61 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
   return !view.out->oom;
 }
 
+static bool show_raw(femu_sbuf_t *out, const femu_json_val_t *text) {
+  return text != NULL && text->kind == FEMU_JSON_STRING &&
+         femu_sbuf_put(out, text->u.str_val.ptr, text->u.str_val.len);
+}
+
+static bool show_text_row(femu_sbuf_t *out, const femu_json_val_t *row, const char *only, const char *path) {
+  const femu_json_val_t *key = show_member(row, "key"), *src = show_member(row, "source");
+  const femu_json_val_t *value = show_member(row, "value");
+  if (!show_raw(out, key) || !femu_sbuf_puts(out, " = ") || !src || src->kind != FEMU_JSON_STRING || !value) return false;
+  if (femu_slice_eq(src->u.str_val, femu_slice_from_cstr("unset"))) return femu_sbuf_puts(out, "(unset)\n");
+  show_document_t view = {out, path, NULL};
+  if (value->kind == FEMU_JSON_NULL && femu_slice_eq(src->u.str_val, femu_slice_from_cstr("accepted, no effect")))
+    (void)femu_sbuf_puts(out, "(unset)");
+  else show_value(view, *value);
+  if (!femu_sbuf_puts(out, " (") || !show_raw(out, src)) return false;
+
+  const femu_json_val_t *file = show_member(row, "file"), *origin = show_member(row, "originKey");
+  const femu_json_val_t *shadow = show_member(row, "shadowed");
+  if (file && origin && file->kind == FEMU_JSON_STRING && origin->kind == FEMU_JSON_STRING &&
+      femu_config_show_origin(femu_slice_eq(key->u.str_val, origin->u.str_val),
+                              femu_slice_eq(file->u.str_val, femu_slice_from_cstr(path)), shadow != NULL)) {
+    if (!femu_sbuf_puts(out, ", ") || !show_raw(out, file) || !femu_sbuf_put_byte(out, ' ') || !show_raw(out, origin)) return false;
+  }
+  if (shadow && shadow->kind == FEMU_JSON_ARRAY) {
+    for (size_t i = 0U; i < shadow->u.array_val.count; i++) {
+      const femu_json_val_t *prev = &shadow->u.array_val.items[i];
+      const femu_json_val_t *old = show_member(prev, "value");
+      if (!old || !femu_sbuf_puts(out, "; shadows ") || !show_raw(out, show_member(prev, "file")) ||
+          !femu_sbuf_put_byte(out, ' ') || !show_raw(out, show_member(prev, "key")) || !femu_sbuf_puts(out, " = ")) return false;
+      show_value(view, *old);
+    }
+  }
+  if (!femu_sbuf_puts(out, ")\n")) return false;
+  const femu_json_val_t *effective = show_member(row, "effective");
+  if (effective && effective->kind == FEMU_JSON_OBJECT) {
+    (void)femu_sbuf_puts(out, "  in effect (");
+    if (only) (void)femu_sbuf_puts(out, "--only ");
+    (void)femu_sbuf_puts(out, only ? only : "every product selected");
+    (void)femu_sbuf_puts(out, "): ");
+    for (size_t i = 0U; i < effective->u.object_val.count; i++) {
+      const femu_json_member_t *surface = &effective->u.object_val.members[i];
+      if (i > 0U) (void)femu_sbuf_puts(out, "; ");
+      if (!femu_sbuf_put(out, surface->key.ptr, surface->key.len) || !femu_sbuf_puts(out, " = ") ||
+          !show_raw(out, surface->value)) return false;
+    }
+    (void)femu_sbuf_put_byte(out, '\n');
+    const femu_json_val_t *note = show_member(row, "note");
+    if (note && (!femu_sbuf_puts(out, "  note: ") || !show_raw(out, note) || !femu_sbuf_put_byte(out, '\n'))) return false;
+  }
+  return !out->oom;
+}
+
 /* Apply the filter after deriving origins, including overrides from firebase.json. */
-static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_only) {
+static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_only, bool changed,
+                          bool json, const char *only, const char *path) {
   femu_json_val_t rows;
   if (femu_json_parse_preserve_number_kinds(femu_slice_from_bytes(out->buf, out->len), arena, &rows) != FEMU_JSON_OK ||
       rows.kind != FEMU_JSON_ARRAY) return false;
@@ -625,12 +678,16 @@ static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_o
     bool standard = femu_slice_eq(src, femu_slice_from_cstr("default")) || femu_slice_eq(src, femu_slice_from_cstr("unset")) ||
                     femu_slice_eq(src, femu_slice_from_cstr("default (schema)"));
     bool ignored = femu_slice_eq(src, femu_slice_from_cstr("accepted, no effect"));
-    if (!femu_config_show_keep(explicit_only, written, standard, ignored, value != NULL && value->kind != FEMU_JSON_NULL)) continue;
+    if ((explicit_only || changed) && !femu_config_show_keep(explicit_only, written, standard, ignored, value != NULL && value->kind != FEMU_JSON_NULL)) continue;
+    if (!json) {
+      if (!show_text_row(&filtered, row, only, path)) return false;
+      continue;
+    }
     femu_slice_t text;
     if (femu_json_write(row, arena, &text) != FEMU_JSON_OK) return false;
     if (!femu_sbuf_put_byte(&filtered, filtered.len == 0U ? '[' : ',') || !femu_sbuf_put(&filtered, text.ptr, text.len)) return false;
   }
-  if (!femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) return false;
+  if (json && !femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) return false;
   return fwrite(filtered.buf, 1U, filtered.len, stdout) == filtered.len;
 }
 
@@ -649,14 +706,14 @@ int femu_cli_config_show(int argc, char **argv) {
     else if (strcmp(argv[i], "--explicit") == 0) explicit_only = true;
     else if (strcmp(argv[i], "--changed") == 0) changed = true;
     else {
-      fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] --json\n");
+      fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] [--json]\n");
       return 2;
     }
   }
   femu_product_selection_t selection;
   if (!femu_product_selection_cli(only, &selection, "error: --only: ")) return 2;
-  if (argc < 3 || strcmp(argv[2], "show") != 0 || path == NULL || !json) {
-    fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] --json\n");
+  if (argc < 3 || strcmp(argv[2], "show") != 0 || path == NULL) {
+    fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] [--json]\n");
     return 2;
   }
   char err[512] = {0};
@@ -677,15 +734,15 @@ int femu_cli_config_show(int argc, char **argv) {
   appcheck_view_t appcheck = {&output, display_path, &cfg, show_member(&document, "appCheck"), selection.appcheck_targets};
   const bool implicit = cfg.profile.kind == FEMU_PROFILE_STRICT && !cfg.profile.production_exact;
   bool ok = display_path != NULL && femu_appcheck_inspect_config(appcheck.section, appcheck.targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
-  free(display_path);
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
     show_ignored_settings(view);
     ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") &&
-         (explicit_only || changed ? show_filtered(&output, &arena, explicit_only)
+         (!json || explicit_only || changed ? show_filtered(&output, &arena, explicit_only, changed, json, only, display_path)
                                    : fwrite(output.buf, 1U, output.len, stdout) == output.len) && fflush(stdout) == 0;
   }
+  free(display_path);
   femu_sbuf_free(&output);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);

@@ -3,4 +3,5 @@
 void proof_config_show_filter(bool only, bool written, bool standard, bool unused, bool set) {
   bool keep = femu_config_show_keep(only, written, standard, unused, set);
   assert(keep == ((unused && set) || (!unused && ((only && written) || (!only && !standard)))));
+  assert(!femu_config_show_origin(only, written, standard) == (only && written && !standard));
 }
