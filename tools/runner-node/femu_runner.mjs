@@ -572,16 +572,12 @@ function createVirtualClock() {
       }
       if (!nextEntry) break;
       if (nextEntry.repeat) {
-        nextEntry.dueNanos = nowEl + nextEntry.durNanos;
+        nextEntry.dueNanos += nextEntry.durNanos;
       } else {
         timersMap.delete(nextEntry.id);
       }
       ran++;
-      try {
-        nextEntry.cb(...nextEntry.args);
-      } catch (err) {
-        emitLog("ERROR", formatDiagnostic(err), true);
-      }
+      Reflect.apply(nextEntry.cb, nextEntry, nextEntry.args);
       await new Promise((r) => setImmediate(r));
     }
     const elapsed = currentElapsedNanos();
@@ -2376,6 +2372,10 @@ async function main() {
     if (msg.type === "clock:runDue") {
       void vclock.runDue(msg.budget ?? 1000).then((timers) => {
         sendFrame({ type: "clock:ran", invocationId: msg.invocationId, timers });
+      }, (error) => {
+        const detail = typeof error?.message === "string" ? error.message : String(error);
+        const message = `runner timer batch failed: Failed(${JSON.stringify(detail)})`;
+        sendFrame({ type: "clock:ran", invocationId: msg.invocationId, error: message });
       });
       return;
     }

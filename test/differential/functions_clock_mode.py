@@ -25,6 +25,18 @@ exports.probe = onRequest((req, res) => {
     setTimeout(() => seen.push("second"), 1000);
     setTimeout(() => seen.push("last"), 2000);
   }
+  if (req.query.repeat) {
+    let calls = 0;
+    const interval = setInterval(() => {
+      seen.push("interval");
+      if (++calls === 4) clearInterval(interval);
+    }, 1);
+    setTimeout(() => seen.push("single"), 2);
+  }
+  if (req.query.fail) {
+    setTimeout(() => { throw new Error('fixture failed'); }, 1);
+    setTimeout(() => seen.push("after"), 1);
+  }
   res.json(seen);
 });
 """
@@ -56,6 +68,18 @@ def observe(info, root, virtual):
         post("runDue", {"budget": 10000})
         invoke()
         post("advance", {"seconds": 1})
+        post("runDue", {})
+        invoke()
+        invoke("?repeat=1")
+        post("advance", {"millis": 100})
+        post("runDue", {"budget": 3})
+        invoke()
+        post("runDue", {})
+        invoke()
+        invoke("?fail=1")
+        post("advance", {"seconds": 1})
+        post("runDue", {})
+        invoke()
         post("runDue", {})
         invoke()
     else:

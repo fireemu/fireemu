@@ -310,7 +310,8 @@ struct femu_fn_runtime {
   bool waiting_clock_ran;
   uint64_t clock_request;
   char clock_invocation[48];
-  char clock_report[256];
+  fn_dynbuf_t *clock_report; /* Borrowed for the duration of a synchronous drain. */
+  bool clock_failed;
 
   /* Restart storm limiter (`<= 5` auto-restarts in `30s`) */
   uint64_t restart_window_start_ms;
@@ -1664,11 +1665,19 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const femu_json_val_t *timers = femu_json_object_get(&root, femu_slice_from_cstr("timers"));
     if (rt->waiting_clock_ran && id && id->kind == FEMU_JSON_STRING &&
         femu_slice_eq(id->u.str_val, femu_slice_from_cstr(rt->clock_invocation))) {
+      const femu_json_val_t *error = femu_json_object_get(&root, femu_slice_from_cstr("error"));
+      fn_dynbuf_t *reply = rt->clock_report;
       femu_slice_t text;
-      if (timers && timers->kind == FEMU_JSON_OBJECT && femu_json_write(timers, &arena, &text) == FEMU_JSON_OK &&
-          text.len < sizeof(rt->clock_report)) {
-        memcpy(rt->clock_report, text.ptr, text.len);
-        rt->clock_report[text.len] = '\0';
+      if (reply && error && error->kind == FEMU_JSON_STRING) {
+        rt->clock_failed = true;
+        fn_db_puts(reply, "{\"error\":{\"code\":503,\"message\":");
+        fn_db_put_json_str(reply, (const char *)error->u.str_val.ptr, error->u.str_val.len);
+        fn_db_puts(reply, "}}");
+      } else if (reply && timers && timers->kind == FEMU_JSON_OBJECT &&
+                 femu_json_write(timers, &arena, &text) == FEMU_JSON_OK) {
+        fn_db_puts(reply, "{\"codebases\":[{\"codebase\":\"default\",\"timers\":");
+        fn_db_append(reply, (const char *)text.ptr, text.len);
+        fn_db_puts(reply, "}]}");
       }
       rt->waiting_clock_ran = false;
     }
@@ -6790,7 +6799,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
           "{\"error\":{\"code\":503,\"message\":\"virtual application timers are disabled\"}}", ka);
       return true;
     }
-    if (rt->waiting_clock_ran || !rt->hello_received || rt->stdin_fd < 0) {
+    if (rt->clock_report || !rt->hello_received || rt->stdin_fd < 0) {
       femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
           "{\"error\":{\"code\":503,\"message\":\"application timer drain unavailable\"}}", ka);
       return true;
@@ -6799,8 +6808,11 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     snprintf(rt->clock_invocation, sizeof(rt->clock_invocation), "rundue-%" PRIu64, ++rt->clock_request);
     snprintf(command, sizeof(command), "{\"type\":\"clock:runDue\",\"invocationId\":\"%s\",\"budget\":%" PRId64 "}",
              rt->clock_invocation, budget);
+    fn_dynbuf_t report;
+    fn_db_init(&report, 0U);
+    rt->clock_report = &report;
+    rt->clock_failed = false;
     rt->waiting_clock_ran = true;
-    rt->clock_report[0] = '\0';
     if (rt_send_ipc_json(rt, command, strlen(command))) {
       uint64_t deadline = rt_mono_ms() + 5000ULL;
       while (!rt_is_stopping(rt) && rt->waiting_clock_ran && rt_mono_ms() < deadline) {
@@ -6810,14 +6822,16 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       }
     }
     rt->waiting_clock_ran = false;
-    if (!rt->clock_report[0]) {
+    rt->clock_report = NULL;
+    if (report.oom || report.len == 0U) {
       femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
           "{\"error\":{\"code\":503,\"message\":\"application timer drain failed\"}}", ka);
-      return true;
+    } else if (rt->clock_failed) {
+      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable", report.buf, ka);
+    } else {
+      femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", report.buf, ka);
     }
-    char report[384];
-    snprintf(report, sizeof(report), "{\"codebases\":[{\"codebase\":\"default\",\"timers\":%s}]}", rt->clock_report);
-    femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", report, ka);
+    fn_db_free(&report);
     return true;
   }
 
