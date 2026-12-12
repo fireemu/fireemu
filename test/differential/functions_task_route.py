@@ -77,6 +77,8 @@ exports.plain = onRequest((req, res) => res.send("ok"));
         assert pending() == initial
         assert not any((root / name).exists() for name in ("scheduled", "runs", "peer"))
 
+        # Refill the emulator's dispatch bucket while both schedule times remain in the future.
+        assert post("/clock:advance", b'{"seconds":1}')[0] == 200
         assert post("/functions/scheduled:run?x=1", BODIES["invalidTask"]) == (
             200, {"enqueued": True, "function": "scheduled"})
         assert post("/functions/mQueue:run?x=1", BODIES["present"]) == (
