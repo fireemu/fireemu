@@ -57,6 +57,7 @@ def trial(address, index, route, spelling, pair):
     different = {"i\u0307": "i", "ß": "ss", "ος": "οσ"}.get(pair[1], "other")
     status, refused = redeem(f"{different}@row{index}.example.test")
     assert status == 400 and refused["error"]["message"].startswith("INVALID_EMAIL"), (index, status)
+    history.append(refused["error"]["message"])
     status, result = redeem(entered)
     assert status == 200, (index, route, spelling, history, result.get("error"))
     assert result["isNewUser"] == (uid is None), index
