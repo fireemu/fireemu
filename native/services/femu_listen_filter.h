@@ -49,4 +49,13 @@ static inline uint32_t femu_rest_unary_member(bool strict, bool present, bool is
   return 1U;
 }
 
+/* Enum names in the schema are uppercase ASCII. */
+static inline uint8_t femu_rest_enum_upper(uint8_t ch)
+  _ensures((ch >= 97 && ch <= 122) ==> return + 32 == ch)
+  _ensures((ch < 97 || ch > 122) ==> return == ch)
+{
+  if (ch >= 97U && ch <= 122U) return (uint8_t)(ch - 32U);
+  return ch;
+}
+
 #endif
