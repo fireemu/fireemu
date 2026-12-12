@@ -591,7 +591,27 @@ const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_
   return reg != NULL ? femu_sessions_snapshots((femu_session_registry_t *)(uintptr_t)reg, session) : NULL;
 }
 
-/* --- The daemon's reset and restore --- */
+/* --- The daemon's checkpoints, reset and restore --- */
+
+bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_cow_btree_t *out) {
+  const femu_cow_btree_t *live = &svc->storage_store;
+  const femu_session_registry_t *reg = scope_registry(svc);
+  femu_btree_fork_view(live, out);
+  if (reg == NULL || femu_sessions_count(reg) < 2U) return true;
+
+  femu_arena_t arena;
+  if (femu_arena_init(&arena, 4096U)) {
+    scope_sel_t sel = {FEMU_SESSION_TREE_STORAGE, reg, femu_slice_from_bytes(NULL, 0U)};
+    bool ok = scope_replace(NULL, out, &sel, &arena);
+    femu_arena_destroy(&arena);
+    if (ok) {
+      out->commit_version = live->commit_version;
+      return true;
+    }
+  }
+  femu_btree_destroy(out);
+  return false;
+}
 
 bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *next) {
   const femu_session_registry_t *reg = scope_registry(svc);
