@@ -557,6 +557,7 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
                               size_t params_json_len,
                               uint64_t now_ms);
 void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx);
+void femu_fn_outbox_stage_truncate(femu_fn_outbox_tx_t *tx, uint32_t keep);
 void femu_fn_outbox_stage_abort(femu_fn_outbox_tx_t *tx);
 
 bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,

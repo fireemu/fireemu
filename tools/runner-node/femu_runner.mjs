@@ -1383,6 +1383,19 @@ function buildV1Context(msg) {
       };
     }
     case "schedule": {
+      if (event.data?.messageId) {
+        return {
+          eventId: event.data.messageId,
+          timestamp: event.time,
+          eventType: "google.pubsub.topic.publish",
+          resource: {
+            name: event.data.jobName.replace(/\/locations\/[^/]+\/jobs\//, "/topics/"),
+            service: "pubsub.googleapis.com",
+            type: "type.googleapis.com/google.pubsub.v1.PubsubMessage",
+          },
+          params: {},
+        };
+      }
       return {
         eventId: event.id,
         timestamp: event.time,
