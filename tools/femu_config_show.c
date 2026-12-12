@@ -68,6 +68,8 @@ static const struct { const char *key; const char *description; } kPriorityMetad
     {"functions.manifest", "Path of a canonical manifest JSON file (read from the working directory) that replaces what discovery reports as the served functions. One codebase only. The codebase is still loaded and must agree with it: Blocking Auth functions must match, and while App Check is active a callable cannot be listed as another trigger type, a callable and an onRequest function cannot be swapped, App Check options must equal the code's, and an HTTP function the code does not export is refused."},
     {"functions.runner", "Runner command; default: node tools/runner-node/index.mjs"},
     {"functions.source", "Functions codebase directory loaded by the runner (discovery)."},
+    {"functions.taskDispatchDeadlineSeconds",
+     "The dispatch deadline of a task that names none or sets it to 0s, in seconds (strict profile only; the emulator profile keeps the official emulator's deadline and refuses this key). The development default is 60; productionExact selects 600, which Cloud Tasks gave a task that named none in both recordings. An explicit value wins over productionExact."},
     {"functions.taskNameReuse",
      "How long a Cloud Tasks queue refuses a new task whose name belongs to a task that finished, was dropped or was deleted. The strict profile's development default is immediate (the name is free at once, so a test can enqueue the same id again); the emulator profile's default is retained. productionExact selects production, which requires the strict profile: the name is refused for up to 3600 seconds with 'existed too recently' (documented as about one hour; the refusal inside the window is recorded, the expiry was not observed). Both retained and production use completed-name history bounded across queues to 65536 names and 8 MiB of queue and task name text; oldest names are evicted when either limit is exceeded. An explicit value wins over productionExact."},
     {"productionExact",
@@ -505,6 +507,9 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_text(view, "functions.clock.date", NULL, cfg->functions_date_virtual ? "virtual" : "real");
   show_priority_number(view, "functions.maxGlobalConcurrency", NULL,
                        cfg->functions_max_running != 0U ? cfg->functions_max_running : FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY);
+  show_priority_number(view, "functions.taskDispatchDeadlineSeconds",
+                       femu_profile_development_default_source(p, FEMU_DEVDEF_FUNCTIONS_TASK_DISPATCH_DEADLINE_SECONDS),
+                       p->functions_task_dispatch_deadline_seconds);
   show_priority_default(view, p, "functions.taskNameReuse", FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE);
   show_priority_default(view, p, "database.defaultAccess", FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS);
   show_priority_number(view, "pubsub.pushMinimumRedeliveryIntervalMillis", NULL,

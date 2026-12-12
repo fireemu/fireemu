@@ -30,6 +30,7 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #ifndef C2PULSE
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
+#include "femu_config_number.h"
 #include "femu_crypto.h"
 #include "femu_services.h"
 #include "femu_json.h"
@@ -497,15 +499,45 @@ static bool read_projects(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
+static bool read_schema_number(cfg_ctx_t *c, const femu_json_val_t *v, const char *section, const char *name,
+                               uint64_t minimum, uint64_t maximum, uint64_t *out) {
+  uint32_t issue = femu_config_unsigned_number(v, minimum, maximum, out);
+  if (issue == FEMU_CONFIG_NUMBER_OK) return true;
+  if (issue == FEMU_CONFIG_NUMBER_LOW) return cfg_fail(c, "%s.%s must be at least %" PRIu64, section, name, minimum);
+  if (issue == FEMU_CONFIG_NUMBER_HIGH) return cfg_fail(c, "%s.%s must be at most %" PRIu64, section, name, maximum);
+  if (issue == FEMU_CONFIG_NUMBER_HINT) {
+    char number[FEMU_JSON_F64_MAX_BYTES];
+    if (!femu_json_format_f64(v->u.double_val, number)) return cfg_fail(c, "cannot format number");
+    return cfg_fail(c, "%s.%s must be an integer, found %s (write %.0f)", section, name, number, v->u.double_val);
+  }
+  return cfg_fail(c, "%s.%s must be an integer, found %s", section, name, kind_phrase(v));
+}
+
 static bool read_port(cfg_ctx_t *c, const femu_json_val_t *d, const char *name, bool *has, uint16_t *port) {
   const femu_json_val_t *v = member(d, name);
   if (v == NULL) return true;
-  if (v->kind != FEMU_JSON_INT64) return cfg_fail(c, "daemon.%s must be an integer, found %s", name, kind_phrase(v));
-  if (v->u.int64_val < 0) return cfg_fail(c, "daemon.%s must be at least 0", name);
-  if (v->u.int64_val > 65535) return cfg_fail(c, "daemon.%s must be at most 65535", name);
+  uint64_t number;
+  if (!read_schema_number(c, v, "daemon", name, 0U, UINT16_MAX, &number)) return false;
   *has = true;
-  *port = (uint16_t)v->u.int64_val;
+  *port = (uint16_t)number;
   return true;
+}
+
+/* The reference checks schema constraints in key order after all field-specific diagnostics. */
+static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
+  femu_config_t *cfg = c->cfg;
+  const femu_json_val_t *d = member(root, "daemon");
+  if (d != NULL &&
+      (!read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port) ||
+       !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
+       !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
+       !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
+       !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
+       !read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
+       !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port))) return false;
+  const femu_json_val_t *maximum = member(member(root, "functions"), "maxGlobalConcurrency");
+  return maximum == NULL || read_schema_number(c, maximum, "functions", "maxGlobalConcurrency", 1U, UINT64_MAX,
+                                                &cfg->functions_max_running);
 }
 
 /* The arena that keeps the Auth settings the profile points at, made on first use. */
@@ -575,15 +607,6 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
   if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
   if (member(d, "eventarcPort") != NULL) return cfg_fail(c, "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)");
-  if (!read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
-      !read_port(c, d, "firestorePort", &cfg->has_firestore_port, &cfg->firestore_port) ||
-      !read_port(c, d, "httpPort", &cfg->has_http_port, &cfg->http_port) ||
-      !read_port(c, d, "functionsPort", &cfg->has_functions_port, &cfg->functions_port) ||
-      !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port) ||
-      !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
-      !read_port(c, d, "databasePort", &cfg->has_database_port, &cfg->database_port)) {
-    return false;
-  }
   const femu_json_val_t *caller_times = member(d, "callerTimes");
   if (caller_times != NULL) {
     if (caller_times->kind != FEMU_JSON_STRING ||
@@ -781,24 +804,13 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     p->storage_buffered_body_budget_bytes = (uint64_t)body_budget->u.int64_val;
   }
-  const femu_json_val_t *spill = member(s, "spillObjectBytes");
-  if (spill != NULL) {
-    if (spill->kind == FEMU_JSON_INT64 && spill->u.int64_val >= 1) {
-      p->storage_spill_object_bytes = (uint64_t)spill->u.int64_val;
-    } else if (spill->kind == FEMU_JSON_UINT64) {
-      p->storage_spill_object_bytes = spill->u.uint64_val;
-    } else {
-      return cfg_fail(c, "storage.spillObjectBytes must be a whole number of bytes, at least 1");
-    }
-  }
-  /* `storage.maxStoredBytes` (config.rs 6709-6716): a whole number of bytes, at least 1, in either profile. A value
-   * past INT64_MAX reads as a JSON double here and is refused (the reference takes up to UINT64_MAX). */
   const femu_json_val_t *max_stored = member(s, "maxStoredBytes");
-  if (max_stored != NULL) {
-    if (max_stored->kind != FEMU_JSON_INT64 || max_stored->u.int64_val < 1) {
-      return cfg_fail(c, "storage.maxStoredBytes must be a whole number of bytes, at least 1");
-    }
-    p->storage_max_stored_bytes = (uint64_t)max_stored->u.int64_val;
+  if (max_stored != NULL && femu_config_unsigned_number(max_stored, 1U, UINT64_MAX, &p->storage_max_stored_bytes) != FEMU_CONFIG_NUMBER_OK) {
+    return cfg_fail(c, "storage.maxStoredBytes must be a whole number of bytes, at least 1");
+  }
+  const femu_json_val_t *spill = member(s, "spillObjectBytes");
+  if (spill != NULL && femu_config_unsigned_number(spill, 1U, UINT64_MAX, &p->storage_spill_object_bytes) != FEMU_CONFIG_NUMBER_OK) {
+    return cfg_fail(c, "storage.spillObjectBytes must be a whole number of bytes, at least 1");
   }
   static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
                                        "cors", "signedUrlKeys", "maxObjectBytes", "maxStoredBytes",
@@ -921,10 +933,8 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "functions.taskDispatchDeadlineSeconds requires the strict profile (the emulator profile keeps the official emulator's deadline)");
     }
     c->cfg->functions_task_deadline_seconds = (uint32_t)deadline->u.int64_val;
-  }
-  const femu_json_val_t *maximum = member(f, "maxGlobalConcurrency");
-  if (maximum != NULL && maximum->kind == FEMU_JSON_INT64 && maximum->u.int64_val >= 0) {
-    c->cfg->functions_max_running = maximum->u.int64_val == 0 ? 1U : (uint64_t)maximum->u.int64_val;
+    p->functions_task_dispatch_deadline_seconds = c->cfg->functions_task_deadline_seconds;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_DISPATCH_DEADLINE_SECONDS;
   }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds",
                                       "maxGlobalConcurrency"};
@@ -1326,7 +1336,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   return true;
 }
 
-static bool read_appcheck_tokens(cfg_ctx_t *c, const femu_json_val_t *ac, femu_arena_t *arena, femu_slice_t json) {
+static bool read_appcheck_tokens(cfg_ctx_t *c, const femu_json_val_t *ac) {
   const femu_json_val_t *signing = member(ac, "tokenSigning");
   if (signing != NULL) {
     if (signing->kind != FEMU_JSON_STRING) return cfg_fail(c, "appCheck.tokenSigning must be a string");
@@ -1340,16 +1350,7 @@ static bool read_appcheck_tokens(cfg_ctx_t *c, const femu_json_val_t *ac, femu_a
   }
   const femu_json_val_t *ttl = member(ac, "tokenTtlSeconds");
   if (ttl == NULL) return true;
-  /* Only a rejected zero TTL needs to distinguish the JSON integer 0 from the floating-point -0. */
-  if (ttl->kind == FEMU_JSON_INT64 && ttl->u.int64_val == 0 && json.len != 0U) {
-    femu_json_val_t exact;
-    const femu_json_parse_opts_t opts = {32U, false};
-    if (femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &exact) != FEMU_JSON_OK) {
-      return cfg_fail(c, "out of memory");
-    }
-    ttl = member(member(&exact, "appCheck"), "tokenTtlSeconds");
-  }
-  if (ttl == NULL || ttl->kind != FEMU_JSON_INT64) return cfg_fail(c, "appCheck.tokenTtlSeconds must be an integer");
+  if (ttl->kind != FEMU_JSON_INT64) return cfg_fail(c, "appCheck.tokenTtlSeconds must be an integer");
   if (!femu_appcheck_ttl_valid(ttl->u.int64_val)) {
     return cfg_fail(c, "appCheck.tokenTtlSeconds must be between 1800 and 604800 seconds inclusive");
   }
@@ -1480,7 +1481,7 @@ static bool read_appcheck_bindings(cfg_ctx_t *c, const femu_json_val_t *apps, fe
   return true;
 }
 
-static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena, femu_slice_t json) {
+static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *ac = member(root, "appCheck");
   if (ac == NULL) return true;
@@ -1502,7 +1503,7 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   if (!appcheck_storage_requests_valid(member(ac, "storageServerRequests"))) {
     return cfg_fail(c, "appCheck.storageServerRequests must be \"loopback\" or \"capability\"");
   }
-  if (!read_appcheck_tokens(c, ac, arena, json)) return false;
+  if (!read_appcheck_tokens(c, ac)) return false;
   const femu_json_val_t *apps = member(ac, "apps");
   if (!read_appcheck_apps(c, apps)) return false;
   if (!read_appcheck_services(c, member(ac, "services"), enabled != NULL && enabled->u.bool_val)) return false;
@@ -1707,7 +1708,7 @@ static bool config_accepts_schema(femu_slice_t url) {
   return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
 }
 
-static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena, femu_slice_t json) {
+static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
@@ -1739,7 +1740,8 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
-  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena, json)) return false;
+  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
+  if (!read_schema_numbers(c, root)) return false;
   static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
@@ -1804,8 +1806,11 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
-  if (ok && femu_json_parse_unsigned(json, arena, opts, &root) != FEMU_JSON_OK) ok = cfg_fail(c, "config does not parse");
-  if (ok) ok = read_document(c, &root, arena, is_toml ? femu_slice_from_cstr("") : json);
+  /* TOML integer tokens are already normalized to decimal. JSON -0 retains its floating-point kind. */
+  if (ok && femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &root) != FEMU_JSON_OK) {
+    ok = cfg_fail(c, "config does not parse");
+  }
+  if (ok) ok = read_document(c, &root, arena);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok) femu_config_destroy(out);
