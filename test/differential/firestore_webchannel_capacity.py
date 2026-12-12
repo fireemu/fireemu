@@ -1,6 +1,8 @@
 """Compare Firestore Listen capacity and terminal delivery on gRPC and CI=1 WebChannel."""
 import argparse
+from contextlib import closing
 import csv
+import http.client
 import json
 import random
 import struct
@@ -170,7 +172,8 @@ def exercise(binary, reference, row):
     with daemon(binary, row["Profile"], reference) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
         if row["Transport"] == "webchannel":
-            actual = webchannel(host, requests, size, row["Sequence"] == "full")
+            with closing(http.client.HTTPConnection(host, timeout=5)) as connection:
+                actual = webchannel(connection, requests, size, row["Sequence"] == "full")
         else:
             actual = grpc(host, requests)
     events, status = expected(requests)

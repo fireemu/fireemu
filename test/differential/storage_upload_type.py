@@ -1,5 +1,6 @@
 """Compare Firebase one-shot media type inference with other upload paths."""
 
+from contextlib import closing
 import http.client
 import json
 import random
@@ -48,13 +49,9 @@ def upload(host, case, name):
                    f"\r\n--TypeBoundary\r\nContent-Type: {declared}\r\n\r\nhello\r\n--TypeBoundary--\r\n").encode()
     if declared is None:
         # The shared helper always sends a default content type.
-        connection = http.client.HTTPConnection(host, timeout=5)
-        try:
-            connection.request("POST", path, payload, {"Authorization": "Bearer owner"})
-            response = connection.getresponse()
+        host.request("POST", path, payload, {"Authorization": "Bearer owner"})
+        with host.getresponse() as response:
             status, data = response.status, response.read()
-        finally:
-            connection.close()
     else:
         status, _, data = request(host, "POST", path, payload, headers)
     if name.endswith("/") and route != "gcs":
@@ -109,6 +106,11 @@ def check_rules(host, profile):
 def exercise(host, index, case):
     if index == 0:
         check_rules(host, case["Profile"])
+    with closing(http.client.HTTPConnection(host, timeout=5)) as connection:
+        return run_uploads(connection, index, case)
+
+
+def run_uploads(host, index, case):
     if case["Name"] == "near":
         return [upload(host, case, name) for name in ("a.zxt", "a.tzt", "a.txz", "s.txt..", "a.txt/x", "a", "ab")]
     if case["Name"] != "random":

@@ -13,7 +13,8 @@ from storage_max_object_bytes import BUCKET, launch_command
 
 
 def request(host, method, path, data=None, headers=None):
-    conn = http.client.HTTPConnection(host, timeout=5)
+    owned = not isinstance(host, http.client.HTTPConnection)
+    conn = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
         conn.request(method, path, data, {
             "Authorization": "Bearer owner", "Content-Type": "application/octet-stream", **(headers or {}),
@@ -21,7 +22,8 @@ def request(host, method, path, data=None, headers=None):
         response = conn.getresponse()
         return response.status, response.headers, response.read()
     finally:
-        conn.close()
+        if owned:
+            conn.close()
 
 
 def exercise(binary, reference, directory, case):
