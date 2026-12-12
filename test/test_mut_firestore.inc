@@ -1845,24 +1845,11 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_rest_routes(void) {
   if (st != 200U) fprintf(stderr, "  commit: %u %.*s\n", (unsigned)st, (int)e.rb.len, (const char *)e.rb.ptr);
   CHECK(st == 200U);
 
-  /* DELETE of the documents root is not routed here at all (the server answers it), unlike a
-   * DELETE of a collection, which is a malformed document name. */
-  {
-    femu_http1_req_t req;
-    memset(&req, 0, sizeof(req));
-    req.method = femu_slice_from_cstr("DELETE");
-    req.path_raw = femu_slice_from_cstr(FSC_DOCS);
-    req.headers[0].name = femu_slice_from_cstr("authorization");
-    req.headers[0].value = femu_slice_from_cstr("Bearer owner");
-    req.header_count = 1U;
-    femu_http_header_t xh[12];
-    size_t xhc = 0U;
-    uint16_t rst = 0U;
-    const char *rsn = NULL, *ct = NULL;
-    CHECK(!femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.now, &e.arena, &rst, &rsn, &ct, xh,
-                                        &xhc, &e.rb));
-  }
+  /* DELETE distinguishes a documents root from an incomplete collection path. */
+  CHECK(mf_req(&e, "DELETE", FSC_DOCS, "", "") == 400U);
+  CHECK(mf_message_is(&e, "invalid parent: " FSC_NAME " is not a document name"));
   CHECK(mf_req(&e, "DELETE", FSC_DOCS "/c", "", "") == 400U);
+  CHECK(mf_message_is(&e, "Document name \\\"" FSC_NAME "/c\\\" lacks \\\"/\\\" at index 43."));
   mf_env_destroy(&e);
 }
 
