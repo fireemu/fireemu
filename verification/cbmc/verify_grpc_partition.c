@@ -21,4 +21,6 @@ void proof_grpc_partition(void) {
   assert((order == FEMU_PARTITION_EMPTY_FIELD) == (valid && !field));
   assert((order == FEMU_PARTITION_ASC) == ((direction == 0 || direction == 1) && field));
   assert((order == FEMU_PARTITION_DESC) == (direction == 2 && field));
+  bool unary = nondet_bool(), key = nondet_bool();
+  assert(!femu_partition_unary_key(unary, key) == (!unary || !key));
 }

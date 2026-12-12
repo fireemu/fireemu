@@ -11796,6 +11796,21 @@ femu_svc_err_t femu_fs_partition_cursors(const femu_slice_t *names,
   return FEMU_SVC_OK;
 }
 
+static bool fs_partition_key(femu_slice_t field) {
+  return femu_slice_eq(field, femu_slice_from_cstr("__name__")) ||
+         femu_slice_eq(field, femu_slice_from_cstr("`__name__`"));
+}
+
+static bool fs_partition_has_unary_key(const femu_query_filter_t *filter) {
+  if (filter == NULL) return false;
+  if (fs_filter_is_leaf(filter))
+    return femu_partition_unary_key(filter->kind == FEMU_FILTER_UNARY, fs_partition_key(filter->field_path));
+  for (size_t i = 0U; i < filter->sub_count; i++) {
+    if (fs_partition_has_unary_key(&filter->subfilters[i])) return true;
+  }
+  return false;
+}
+
 const char *femu_fs_partition_check_query(const femu_structured_query_t *sq,
                                           bool production_refusals,
                                           bool *out_split) {
@@ -11810,7 +11825,7 @@ const char *femu_fs_partition_check_query(const femu_structured_query_t *sq,
   if (sq->end_at.present) return "Query end cursors are not supported.";
   if (sq->order_count == 0U) return NULL;
   for (size_t i = 0U; i < sq->order_count; i++) {
-    if (!femu_slice_eq(sq->order_by[i].field_path, femu_slice_from_cstr("__name__")) || sq->order_by[i].descending) {
+    if (!fs_partition_key(sq->order_by[i].field_path) || sq->order_by[i].descending) {
       return FS_PARTITION_SHAPE_REFUSAL;
     }
   }
@@ -11909,7 +11924,7 @@ static const char *fs_partition_precheck(const fs_partition_req_t *req) {
 static const femu_query_filter_t *fs_partition_non_key_filter(const femu_query_filter_t *filter) {
   if (filter == NULL) return NULL;
   if (fs_filter_is_leaf(filter))
-    return femu_slice_eq(filter->field_path, femu_slice_from_cstr("__name__")) ? NULL : filter;
+    return fs_partition_key(filter->field_path) ? NULL : filter;
 
   const femu_query_filter_t *first = NULL;
   for (size_t i = 0U; i < filter->sub_count; i++) {
@@ -11943,11 +11958,13 @@ static femu_svc_err_t fs_partition_field_error(femu_services_t *svc, femu_arena_
 }
 
 static femu_svc_err_t fs_partition_strict_order(femu_services_t *svc, femu_arena_t *arena, const femu_structured_query_t *sq) {
+  if (fs_partition_has_unary_key(sq->where))
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "__key__ filter value must be a Key");
   if (sq->collection_id.len == 0U) {
     const femu_query_filter_t *filter = fs_partition_non_key_filter(sq->where);
     if (filter != NULL) return fs_partition_field_error(svc, arena, "kind is required for filter: ", filter->field_path);
     for (size_t i = 0U; i < sq->order_count; i++) {
-      if (sq->order_by[i].descending || !femu_slice_eq(sq->order_by[i].field_path, femu_slice_from_cstr("__name__")))
+      if (sq->order_by[i].descending || !fs_partition_key(sq->order_by[i].field_path))
         return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "kind is required for all orders except __key__ ascending");
     }
   }
@@ -16825,6 +16842,9 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
         if (order == FEMU_PARTITION_BAD_DIRECTION)
           return fs_decode_refuse(fs_fmt(arena, "invalid query: unknown order direction %d", (int)value));
         if (order == FEMU_PARTITION_EMPTY_FIELD) return fs_decode_refuse(FS_DECODE_EMPTY_PATH);
+        /* Finish this clause before decoding the direction of the next one. */
+        if (!fs_field_path_is_valid(ords[ord_idx].field_path))
+          return fs_decode_refuse(fs_field_path_refusal(arena, ords[ord_idx].field_path));
         ords[ord_idx].descending = order == FEMU_PARTITION_DESC;
       } else {
         if (ords[ord_idx].field_path.len == 0U) return false;
