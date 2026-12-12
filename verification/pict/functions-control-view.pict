@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator
+Phase: waiting, http, long, overflow, failed, reset
+Route: status, history, logs
