@@ -87,6 +87,8 @@ def exercise(root, info, ui, rows):
                 "empty": ""}[shape]
         sibling = row["Sibling"]
         other = {"alias": "legacy/b/" + leaf, "normal": canonical, "peer": name}[sibling]
+        if shape == "zero" and sibling == "alias":
+            other = "legacy/\x00different/" + key
         selector = {"id": name.rsplit("/", 1)[-1], "full": name, "canonical": canonical, "other": "other/" + leaf}
         result = {"created": tasks("work", name, "first"), "duplicate": tasks("work", name, "duplicate"),
                   "second": tasks("peer" if sibling == "peer" else "work", other, "second"), "pending": pending()}
@@ -100,11 +102,22 @@ def exercise(root, info, ui, rows):
         idle()
         result["complete"] = callbacks()
         result["retained"] = tasks("work", name, "retained")
+        result["peerAfter"] = tasks("peer", name, "peerAfter")
+        result["reused"] = [run("work"), run("peer")]
+        idle()
+        result["reusedCallbacks"] = callbacks()
         outcomes.append(result)
+    # Non-string names use the queue's generated ID even after duplicate reservations.
+    for supplied in (None, 42):
+        generated = tasks("work", supplied, "auto")
+        assert generated[0] == 200 and generated[1].startswith(prefix) and generated[1][len(prefix):].isdigit()
+        assert run("work", generated[1]) == (200, {"released": 1, "function": "work"})
+        idle()
+        outcomes.append({"generated": generated})
     return outcomes
 
 
-def sample(binary, reference, sdk, root, rows):
+def sample(binary, reference, sdk, root, reuse, rows):
     source = root / "functions"
     source.mkdir(parents=True)
     (source / "node_modules").symlink_to(sdk, target_is_directory=True)
@@ -114,7 +127,7 @@ def sample(binary, reference, sdk, root, rows):
     config.write_text(json.dumps({
         "schemaVersion": 1, "profile": "emulator", "appCheck": {"enabled": False},
         "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"},
-        "functions": {"source": "functions", "maxGlobalConcurrency": 1, "clock": {"tasks": "virtual"}},
+        "functions": {"source": "functions", "maxGlobalConcurrency": 1, "taskNameReuse": reuse, "clock": {"tasks": "virtual"}},
     }))
     args = [binary, "up", "--only", "functions", "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
@@ -146,18 +159,27 @@ def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
-    with tempfile.TemporaryDirectory(prefix="femu-task-lookup-") as directory:
-        root = Path(directory)
-        rust = sample(reference, True, sdk, root / "rust", rows)
-        c = sample(native, False, sdk, root / "native", rows)
     failures = []
-    for row, expected, actual in zip(rows, rust, c):
-        diff = {key: [expected[key], actual[key]] for key in expected if expected[key] != actual[key]}
-        if diff:
-            print(json.dumps({**row, "difference": diff}), flush=True)
-            failures.append(row)
+    for reuse in ("retained", "immediate"):
+        cases = [row for row in rows if row["Reuse"] == reuse]
+        assert cases
+        with tempfile.TemporaryDirectory(prefix="femu-task-lookup-") as directory:
+            root = Path(directory)
+            rust = sample(reference, True, sdk, root / "rust", reuse, cases)
+            c = sample(native, False, sdk, root / "native", reuse, cases)
+        cases.extend({"Reuse": reuse, "Generated": v} for v in ("null", "number"))
+        assert len(cases) == len(rust) == len(c)
+        for row, expected, actual in zip(cases, rust, c):
+            if row.get("Name") == "legacy" and row["Selector"] == "id" and row["Sibling"] == "alias":
+                assert expected["run"] == (200, {"released": 2, "function": "work"})
+                assert len(expected["selected"]) == 2 and expected["duplicate"] == 409
+                assert expected["retained"] == (409 if reuse == "retained" else expected["created"])
+            diff = {key: [expected[key], actual[key]] for key in expected if expected[key] != actual[key]}
+            if diff:
+                print(json.dumps({**row, "difference": diff}), flush=True)
+                failures.append(row)
     assert not failures, failures
-    print(len(rows), "task name and lookup cases match")
+    print(len(rows), "task name and lookup cases plus four generated names match")
 
 
 if __name__ == "__main__":

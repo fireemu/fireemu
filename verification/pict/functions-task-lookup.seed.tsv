@@ -1,10 +1,13 @@
-Name	Selector	Sibling
-legacy	id	alias
-legacy	full	alias
-legacy	canonical	normal
-legacy	id	peer
-canonical	full	alias
-extended	id	alias
-zero	full	peer
-trailing	full	alias
-empty	other	alias
+Name	Selector	Sibling	Reuse
+legacy	id	alias	retained
+legacy	full	alias	retained
+legacy	canonical	normal	retained
+legacy	id	peer	retained
+canonical	full	alias	retained
+extended	id	alias	retained
+zero	full	peer	retained
+trailing	full	alias	retained
+empty	other	alias	retained
+legacy	id	alias	immediate
+legacy	full	peer	immediate
+canonical	full	normal	immediate
