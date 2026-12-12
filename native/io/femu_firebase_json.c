@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "femu_json.h"
+#include "femu_config_port_source.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `FIRESTORE_ENTRY_KEYS` (3227), `apply_firebase_json` (3956),
  * `apply_firestore` (4172), `apply_functions` (4543); `main.rs` `firebase_json_document` (2340) and `project_dir`
@@ -341,7 +342,7 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
     *has_port = true;
     *port = (uint16_t)p->u.int64_val;
   }
-  *has = true;
+  if (has != NULL) *has = true;
   return true;
 }
 
@@ -351,7 +352,13 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
-    if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
+    if (femu_slice_eq(key, femu_slice_from_cstr("auth"))) {
+      if (!fbj_emulator_port(c, entry, "auth", NULL, &c->out->has_http_port, &c->out->http_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
+      if (!fbj_emulator_port(c, entry, "firestore", NULL, &c->out->has_firestore_port, &c->out->firestore_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
+      if (!fbj_emulator_port(c, entry, "functions", NULL, &c->out->has_functions_port, &c->out->functions_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
       if (!fbj_emulator_port(c, entry, "database", &c->out->has_database, &c->out->has_database_port,
                              &c->out->database_port)) {
         return false;
@@ -379,10 +386,8 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
 
 void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,
                                      bool *dedicated, uint16_t *port) {
-  if (has_flag || fb->has_storage_port) {
-    *dedicated = true;
-    *port = has_flag ? flag : fb->storage_port;
-  }
+  *port = femu_storage_configured_port(*dedicated, *port, fb->has_storage_port, fb->storage_port, has_flag, flag);
+  *dedicated = true;
 }
 
 bool femu_firebase_json_parse(femu_slice_t text,

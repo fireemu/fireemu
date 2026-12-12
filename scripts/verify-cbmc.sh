@@ -189,6 +189,7 @@ harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--obje
 harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_storage_endpoint 0 "" "--unwind 3 --unsigned-overflow-check"
+harness verification/cbmc/verify_listener_selection.c proof_listener_selection 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
 # One two-key leaf per Storage family. Keep the full key comparison and unwind checks on every path.
 STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"

@@ -96,8 +96,7 @@ def observe(binary, reference, root, modules, functions_port, row):
             firebase = root / "firebase.json"
             firebase.write_text(json.dumps({"emulators": {"storage": {"port": firebase_port}}}))
             args += ["--firebase-json", firebase]
-        # The reference uses a dedicated listener for its default too. Let the kernel pick its port.
-        if port_source in {"cli_auto", "cli_override"} or (reference and selected and port_source == "default"):
+        if port_source in {"cli_auto", "cli_override"}:
             args += ["--storage-port", "0"]
 
         log = root / "daemon.log"
@@ -121,9 +120,9 @@ def observe(binary, reference, root, modules, functions_port, row):
                 assert local_port(ports.get(GOOGLE), "http://") == storage
                 assert (storage is not None) == selected, (row, storage)
                 if selected:
-                    assert (storage == firestore) == (not reference and port_source == "default"), (
-                        row, storage, firestore
-                    )
+                    assert storage != firestore, (row, storage, firestore)
+                    if port_source == "default":
+                        assert storage == 9199, (row, storage)
                     request = Request(f"http://127.0.0.1:{storage}/storage/v1/b/{PROJECT}.appspot.com/o",
                                       headers={"Authorization": "Bearer owner"})
                     with LOOPBACK_HTTP.open(request, timeout=10) as response:

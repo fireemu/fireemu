@@ -2064,7 +2064,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   sf2_write(dir, "emulator.json", "{\"schemaVersion\":1,\"profile\":\"emulator\"}", cfg_emulator, sizeof(cfg_emulator));
   snprintf(ready, sizeof(ready), "%s/ready.json", dir);
 #define SF2_UP(...) \
-  { "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", __VA_ARGS__, NULL }
+  { "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", __VA_ARGS__, NULL }
   /* The (default) database's rules are compiled: a broken file stops the start; a good one starts. */
   {
     const char *const a[] = SF2_UP("--firebase-json", fb_bad_rules);

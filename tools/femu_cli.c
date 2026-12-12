@@ -11,6 +11,7 @@
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_appcheck.h"
+#include "femu_config_port_source.h"
 #include "femu_config.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
@@ -1185,6 +1186,10 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     return false;
   }
   o->has_firebase_json = true;
+  const femu_firebase_json_t *fb = &o->firebase_json;
+  cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);
+  cfg->firestore_port = femu_config_overlay_port(cfg->firestore_port, fb->has_firestore_port, fb->firestore_port);
+  cfg->functions_port = femu_config_overlay_port(cfg->functions_port, fb->has_functions_port, fb->functions_port);
   femu_profile_kind_t kind = cfg->profile != NULL ? cfg->profile->kind : FEMU_PROFILE_EMULATOR;
   if (!femu_firebase_json_check_profile(&o->firebase_json, kind, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
@@ -1426,24 +1431,27 @@ static int cmd_up(int argc, char **argv) {
       up_owned_free(&owned);
       free(appcheck_config);
       return 2;
-    } else if (strcmp(argv[i], "--firestore-port") == 0 && i + 1 < argc) {
-      cfg.firestore_port = (uint16_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(argv[i], "--http-port") == 0 && i + 1 < argc) {
-      cfg.http_port = (uint16_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(argv[i], "--functions-port") == 0 && i + 1 < argc) {
-      cfg.functions_port = (uint16_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(argv[i], "--storage-port") == 0 && i + 1 < argc) {
-      /* Rust's u16 parser accepts a single plus and any number of leading zeroes. */
-      const char *digits = argv[++i];
+    } else if (strcmp(argv[i], "--firestore-port") == 0 || strcmp(argv[i], "--http-port") == 0 ||
+               strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 ||
+               strcmp(argv[i], "--storage-port") == 0) {
+      const char *option = argv[i];
+      const char *digits = i + 1 < argc ? argv[++i] : "";
+      /* Rust accepts a single plus and any number of leading zeroes. */
       if (*digits == '+') digits++;
       while (digits[0] == '0' && digits[1] != '\0') digits++;
-      if (!parse_product_port_flag(digits, &storage_flag_port)) {
-        fprintf(stderr, "femu_cli up: --storage-port must be a port from 0 to 65535\n");
+      uint16_t port;
+      if (!parse_product_port_flag(digits, &port)) {
+        fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", option);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
       }
-      storage_flag_given = true;
+      if (strcmp(option, "--storage-port") == 0) {
+        storage_flag_given = true;
+        storage_flag_port = port;
+      } else if (strcmp(option, "--firestore-port") == 0) cfg.firestore_port = port;
+      else if (strcmp(option, "--functions-port") == 0) cfg.functions_port = port;
+      else cfg.http_port = port;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
       if (!parse_product_port_flag(argv[i + 1], &product_flag_port[product_id])) {
         fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
@@ -1521,6 +1529,8 @@ static int cmd_up(int argc, char **argv) {
   }
   femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
                                   &cfg.storage_port_enabled, &cfg.storage_port);
+  cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
+  cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
     free(appcheck_config);

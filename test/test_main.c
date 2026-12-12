@@ -3705,7 +3705,7 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
       close(pstdin[1]);
       (void)dup2(pstdin[0], STDIN_FILENO);
       close(pstdin[0]);
-      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0",
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
             "--ready-file", cli_ready, "--require-control-token", "--owner-stdin", (char *)NULL);
       _exit(127);
     }
@@ -4113,7 +4113,7 @@ static FEMU_TEST_NOINLINE void test_m3_r4_review_regressions(void) {
       pid_t pid = fork();
       CHECK(pid >= 0);
       if (pid == 0) {
-        execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0",
+        execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
               "--ready-file", sig_ready, (char *)NULL);
         _exit(127);
       }

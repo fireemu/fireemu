@@ -1,9 +1,10 @@
-"""Compare explicit Storage ports, CLI precedence, selection and readiness against the Rust CLI."""
+"""Compare default and explicit Storage ports, CLI precedence, selection and readiness against the Rust CLI."""
 
 from contextlib import ExitStack
 import csv
 import json
 from pathlib import Path
+import random
 import socket
 import subprocess
 import sys
@@ -115,6 +116,8 @@ def observe(binary, reference, row):
         value = run(binary, reference, root, config, firebase, row["Selection"], flags, row["Source"] != "reference")
         if not isinstance(value, int):
             return value
+        if winner is None:
+            return value
         return next((source for source, port in ports.items() if port == value), "auto")
 
 
@@ -180,7 +183,7 @@ def main():
     failures = []
     for row in rows:
         winner = next((k for k in ("CLI", "Firebase", "Daemon") if row[k] in ("auto", "fixed")), None)
-        expected = "off" if row["Selection"] == "auth" else "auto" if row[winner] == "auto" else winner
+        expected = "off" if row["Selection"] == "auth" else 9199 if winner is None else "auto" if row[winner] == "auto" else winner
         if rust:
             assert observe(rust, True, row) == expected, row
         actual = observe(native, False, row)
@@ -191,16 +194,41 @@ def main():
         for actual, expected in boundaries(rust, True):
             assert actual == expected, (actual, expected)
     failures += [(i, actual, expected) for i, (actual, expected) in enumerate(edges) if actual != expected]
-    for entry in ({}, {"storage": {}}, {"storage": {"host": "127.0.0.1"}}):
-        with tempfile.TemporaryDirectory() as directory:
-            assert run(native, False, Path(directory), {}, entry, "storage", []) == "shared"
+    binaries = [(native, False)] + ([(rust, True)] if rust else [])
+    for binary, reference in binaries:
+        for entry in ({}, {"storage": {}}, {"storage": {"host": "127.0.0.1"}}):
+            with tempfile.TemporaryDirectory() as directory:
+                actual = run(binary, reference, Path(directory), {}, entry, "storage", [])
+                if actual != 9199:
+                    failures.append((binary.name, entry, actual, 9199))
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 9199))
+            busy.listen()
+            for selection, flags, expected in (("storage", [], "bind failed"), ("default", [], "bind failed"),
+                                               ("auth", [], "off"), ("storage", [0], "auto")):
+                with tempfile.TemporaryDirectory() as directory:
+                    actual = run(binary, reference, Path(directory), {}, {}, selection, flags)
+                    if expected == "auto" and type(actual) is int and actual != 9199:
+                        actual = "auto"
+                    if actual != expected:
+                        failures.append((binary.name, selection, flags, actual, expected))
+    rng = random.Random(9199)
+    for _ in range(12):
+        case = {name: rng.choice(values) for name, values in (
+            ("Source", ("flag", "override", "reference")), ("Daemon", ("absent", "fixed", "auto")),
+            ("Firebase", ("empty", "fixed", "auto", "absent")), ("CLI", ("absent", "auto", "fixed")),
+            ("Selection", tuple(ONLY)))}
+        if rust:
+            observed, wanted = observe(native, False, case), observe(rust, True, case)
+            if observed != wanted:
+                failures.append((case, observed, wanted))
     # The native loader caps document depth at 32 even when number kinds are preserved.
     for levels, expected in ((31, "off"), (32, "invalid document")):
         raw = '{"other":' + '[' * levels + '0' + ']' * levels + ',"emulators":{"storage":{"port":0}}}'
         with tempfile.TemporaryDirectory() as directory:
             assert run(native, False, Path(directory), {}, raw, "auth", []) == expected
     assert not failures, (len(failures), failures[:5])
-    print(f"{len(rows)} Storage port cases, {len(edges)} boundaries, 3 native shared defaults and 2 depth checks passed")
+    print(f"{len(rows)} Storage port cases, {len(edges)} boundaries, 3 defaults, 4 busy-port cases and 2 depth checks passed")
 
 
 if __name__ == "__main__":
