@@ -175,11 +175,9 @@ def invalid_cases():
     yield TARGETS, dict(MAPPING, assets=[f"b{i}" for i in range(1024)]), "more than 1024 Storage buckets"
 
 
-def observations(binary, reference, rows, quick):
+def observations(binary, reference, rows):
     results = {}
     for profile, style in sorted({(r["Profile"], r["Config"]) for r in rows}):
-        if quick and style != "targets":
-            continue
         selected = [r for r in rows if (r["Profile"], r["Config"]) == (profile, style)]
         storage = {"rules": "allow.rules"} if style == "global" else TARGETS
         names = []
@@ -203,7 +201,7 @@ def observations(binary, reference, rows, quick):
                 bucket(host, "empty.bucket")[0] if host else None,
                 anonymous_upload(host, "denied.bucket") if host else None)
 
-    for only in (None, "storage", "auth,storage", "auth", "firestore"):
+    for only in (None, "storage", "storage:assets", "auth,storage", "auth", "firestore"):
         results["ports", only] = run(binary, reference, "emulator", "targets", TARGETS, MAPPING, ports, only)
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
@@ -215,16 +213,17 @@ def observations(binary, reference, rows, quick):
         results["unselected", i] = run(binary, reference, "strict", "targets", storage, mapping, only="auth")
         results["invalid", f"selected-{i}"] = run(binary, reference, "strict", "targets", storage, mapping)
     results["invalid", "unresolved"] = run(binary, reference, "strict", "targets", TARGETS, {}, only="auth")
-    if not quick:
-        rng = random.Random(46)
-        names = sorted({f"bucket-{x}" for x in rng.sample(range(10**8), 1022)} | {"a", "z" * 222})
-        targets = [{"target": f"t{i}", "rules": "allow.rules" if i % 2 else "deny.rules"} for i in range(64)]
-        mapping = {f"t{i}": names[i::64] for i in range(64)}
-        results["boundary", "full"] = run(binary, reference, "emulator", "targets", targets, mapping,
-            lambda desc, host: [(bucket(host, names[i])[0], anonymous_upload(host, names[i]))
-                          for i in (0, 1, 63, 64, 1022, 1023)])
-        results["invalid", "targets"] = run(binary, reference, "emulator", "targets",
-            targets + [{"target": "extra", "rules": "allow.rules"}], dict(mapping, extra=["extra"]))
+    rng = random.Random(46)
+    names = sorted({f"bucket-{x}" for x in rng.sample(range(10**8), 1022)} | {"a", "z" * 222})
+    targets = [{"target": f"t{i}", "rules": "allow.rules" if i % 2 else "deny.rules"} for i in range(64)]
+    mapping = {f"t{i}": names[i::64] for i in range(64)}
+
+    def boundary(desc, host):
+        return [(bucket(host, names[i])[0], anonymous_upload(host, names[i])) for i in (0, 1, 63, 64, 1022, 1023)]
+
+    results["boundary", "full"] = run(binary, reference, "emulator", "targets", targets, mapping, boundary)
+    results["invalid", "targets"] = run(binary, reference, "emulator", "targets",
+        targets + [{"target": "extra", "rules": "allow.rules"}], dict(mapping, extra=["extra"]))
     for i, (storage, mapping, diagnostic) in enumerate(invalid_cases()):
         result = run(binary, reference, "strict", "targets", storage, mapping)
         assert diagnostic in result, (i, diagnostic, result)
@@ -236,18 +235,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("reference", type=Path, nargs="?")
-    parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
-    expected = observations(args.reference.resolve(), True, rows, args.quick) if args.reference else None
-    actual = observations(args.native.resolve(), False, rows, args.quick)
+    expected = observations(args.reference.resolve(), True, rows) if args.reference else None
+    actual = observations(args.native.resolve(), False, rows)
     if expected is not None:
         differences = [(k, expected[k], value) for k, value in actual.items() if expected[k] != value]
         assert not differences, (len(differences), differences[:2])
     for (profile, style), result in actual.items():
         if profile == "ports":
-            enabled = style in (None, "storage", "auth,storage")
+            enabled = style in (None, "storage", "storage:assets", "auth,storage")
             assert result == ((True, True, 200, 403) if enabled else (False, False, None, None)), (style, result)
             continue
         if profile == "unselected":
@@ -280,8 +278,9 @@ def main():
             upload = 403 if style == "absent" or (mapped and key == "denied") else (
                 400 if profile == "strict" and targeted and not mapped else 200)
             assert value[4] == upload, (case, value)
-    print(f"{sum(len(v[0]) for k, v in actual.items() if k[0] in ('strict', 'emulator'))} bucket cases and "
-          f"{sum(k[0] == 'invalid' for k in actual)} startup refusals passed")
+    print(f"{sum(len(v[0]) for k, v in actual.items() if k[0] in ('strict', 'emulator'))} bucket cases, "
+          f"{sum(k[0] == 'invalid' for k in actual)} startup refusals and "
+          f"{sum(k[0] == 'ports' for k in actual)} service selections passed")
 
 
 if __name__ == "__main__":

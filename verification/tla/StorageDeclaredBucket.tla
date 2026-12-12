@@ -1,40 +1,44 @@
 -------------------------- MODULE StorageDeclaredBucket --------------------------
 EXTENDS TLC
 CONSTANT KeepStaleTargets
-VARIABLES targeted, declared, versions, rules, lastRead
+VARIABLES mode, declared, versions, rules, consistent
 
 Buckets == {"allow", "deny", "other"}
 Targets == {"allow", "deny"}
 Loaded == [b \in Buckets |-> CASE b = "allow" -> "grant" [] b = "deny" -> "refuse" [] OTHER -> "missing"]
-Global == [b \in Buckets |-> "refuse"]
-vars == <<targeted, declared, versions, rules, lastRead>>
+Global(value) == [b \in Buckets |-> value]
+vars == <<mode, declared, versions, rules, consistent>>
 Init ==
-  /\ targeted = TRUE
+  /\ mode = "targeted"
   /\ declared = Targets
   /\ rules = Loaded
   /\ versions = [b \in Buckets |-> "none"]
-  /\ lastRead = TRUE
+  /\ consistent = TRUE
 
 Exists(b) == b \in declared \/ versions[b] # "none"
-Expected(b) == (targeted /\ b \in Targets) \/ versions[b] # "none"
+Expected(b) == (mode = "targeted" /\ b \in Targets) \/ versions[b] # "none"
 
 Request(b, new) ==
-  /\ lastRead' = (Exists(b) = Expected(b))
   /\ versions' = IF Exists(b) /\ new # "read" THEN [versions EXCEPT ![b] = new] ELSE versions
-  /\ UNCHANGED <<targeted, declared, rules>>
+  /\ consistent' = /\ Exists(b) = Expected(b)
+                   /\ \A x \in Buckets :
+                       versions'[x] = IF x = b /\ Expected(x) /\ new # "read" THEN new ELSE versions[x]
+  /\ UNCHANGED <<mode, declared, rules>>
 
-Replace(ok) ==
-  IF ok THEN
-    /\ targeted' = FALSE
+Replace(action) ==
+  IF action = "invalid" THEN UNCHANGED vars
+  ELSE
+    /\ mode' = action
     /\ declared' = IF KeepStaleTargets THEN declared ELSE {}
-    /\ rules' = Global
-    /\ UNCHANGED <<versions, lastRead>>
-  ELSE UNCHANGED vars
+    /\ rules' = Global(IF action = "delete" THEN "missing" ELSE "refuse")
+    /\ UNCHANGED <<versions, consistent>>
 
 Next == (\E b \in Buckets, new \in {"read", "on", "off"} : Request(b, new))
-        \/ (\E ok \in BOOLEAN : Replace(ok))
-Selection == /\ declared = (IF targeted THEN Targets ELSE {})
-             /\ rules = (IF targeted THEN Loaded ELSE Global)
+        \/ (\E action \in {"invalid", "delete", "replace"} : Replace(action))
+Selection == /\ declared = (IF mode = "targeted" THEN Targets ELSE {})
+             /\ rules = (CASE mode = "targeted" -> Loaded
+                              [] mode = "delete" -> Global("missing")
+                              [] mode = "replace" -> Global("refuse"))
              /\ versions["other"] = "none"
-             /\ lastRead
+             /\ consistent
 ==============================================================================
