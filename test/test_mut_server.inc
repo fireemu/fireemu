@@ -21,6 +21,7 @@
   X(test_mut_server_fn_origin_join) \
   X(test_mut_server_fn_timeout_log) \
   X(test_mut_server_last_header_fields) \
+  X(test_mut_server_reentrant_control) \
   X(test_mut_server_fn_startup_admission) \
   X(test_mut_server_fn_callable_verified_headers) \
   X(test_mut_server_h2_held_all_slots) \
@@ -1039,6 +1040,63 @@ static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
     }
   }
   femu_server_destroy(&srv);
+}
+
+/* A blocking function can call Auth on the HTTP port. Control operations must wait for the outer turn. */
+static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
+  FILE *table = fopen("verification/pict/reentrant-control.tsv", "r");
+  char row[128], route[20], phase[20], connection[20], finish[20];
+  CHECK(table != NULL && fgets(row, sizeof(row), table) != NULL);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    CHECK(sscanf(row, "%19s %19s %19s %19s", route, phase, connection, finish) == 4);
+    bool auth = strcmp(route, "auth") == 0, startup = strcmp(phase, "startup") == 0;
+    bool accepted = strcmp(connection, "accepted") == 0;
+    femu_server_config_t cfg = {0};
+    cfg.project_id = "demo-test";
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv.bound_http_port);
+    CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    CHECK(femu_set_nonblocking_cloexec(fd));
+    if (accepted) {
+      for (int i = 0; i < 100 && ms_active_conns(&srv) == 0U; i++) CHECK(femu_server_step(&srv, 1));
+      CHECK(ms_active_conns(&srv) == 1U);
+    }
+    srv.admission_closed_for_startup = startup;
+    const char *path = auth ? "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:batchGet"
+                            : "/v1/sessions/default";
+    char request[384];
+    int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+    CHECK(n > 0 && (size_t)n < sizeof(request));
+    CHECK(write(fd, request, (size_t)n) == n);
+    if (strcmp(finish, "half") == 0) CHECK(shutdown(fd, SHUT_WR) == 0);
+    char response[2048];
+    ssize_t got = -1;
+    for (int i = 0; i < 30 && got < 0; i++) {
+      femu_server_pump_reentrant_once(&srv, 1);
+      got = recv(fd, response, sizeof(response) - 1U, MSG_PEEK);
+      CHECK(got >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+    CHECK((auth && !startup) ? got > 0 : got < 0);
+    srv.admission_closed_for_startup = false;
+    for (int i = 0; i < 100 && got < 0; i++) {
+      CHECK(femu_server_step(&srv, 1));
+      got = recv(fd, response, sizeof(response) - 1U, MSG_PEEK);
+    }
+    CHECK(got > 0);
+    response[got] = '\0';
+    CHECK(strncmp(response, "HTTP/1.1 ", 9U) == 0);
+    if (auth) CHECK(strstr(response, "200 OK") != NULL);
+    close(fd);
+    femu_server_destroy(&srv);
+    rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 16U);
 }
 
 /* --- `femu_server_pump_reentrant_once`: admission while the worker starts --- */

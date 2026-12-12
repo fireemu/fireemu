@@ -1,0 +1,5 @@
+# pict-order: 4
+Route: auth, control
+Phase: startup, running
+Socket: fresh, accepted
+Finish: normal, half
