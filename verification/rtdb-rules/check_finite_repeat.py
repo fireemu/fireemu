@@ -28,9 +28,21 @@ def pattern(row):
     return CHILD[row["Child"]], repeat, row["Fold"] == "on"
 
 
-def rules(child, repeat, fold):
+def run_pattern(row):
+    body = {
+        "literal": "a", "class": r"\w", "nullable": "(a?)",
+        "prefix": "(a|aa)", "wide": ".", "mixed": "(ab|bc)",
+    }[row["Body"]]
+    count = {"small": 7, "below": 2043, "above": 2048}[row["Length"]]
+    return body, count, row["Fold"] == "on", row["Search"]
+
+
+def rules(child, repeat, fold, search=None):
     flags = "i" if fold else ""
-    expr = f"'x'.matches(/^{child}{{{repeat}}}$/{flags})"
+    start = "" if search in ("leading", "both") else "^"
+    end = "" if search in ("trailing", "both") else "$"
+    suffix = "c" if search else ""
+    expr = f"'x'.matches(/{start}{child}{{{repeat}}}{suffix}{end}/{flags})"
     return json.dumps({"rules": {".read": expr}}, separators=(",", ":")).encode().hex()
 
 
@@ -50,6 +62,8 @@ def main():
     table = Path(__file__).resolve().parents[1] / "pict" / "rtdb-rules-finite.tsv"
     with table.open() as stream:
         cases = [pattern(row) for row in csv.DictReader(stream, delimiter="\t")]
+    with table.with_name("rtdb-rules-runs.tsv").open() as stream:
+        cases.extend(run_pattern(row) for row in csv.DictReader(stream, delimiter="\t"))
     fixed = len(cases)
     rng = random.Random(793)
     for _ in range(64):
@@ -60,6 +74,10 @@ def main():
         low, high = sorted(rng.sample(range(8), 2))
         child = rng.choice([".", "[ab]", "(ab)"]) + f"{{{low},{high}}}"
         cases.append((child, f"{rng.randrange(8)},", rng.choice([True, False])))
+    for _ in range(24):
+        body = rng.choice(["a", "[a-c]", "[ac]", ".", "(ab)"])
+        count = rng.randrange(2040, 2057)
+        cases.append((body, count, rng.choice([True, False]), rng.choice(["exact", "trailing"])))
     rust = ask([args.oracle, "rtdb-rules-answers"], cases, "")
     native = ask([args.cli, "diff-rtdb"], cases, "!")
     for case, expected, got in zip(cases, rust, native):
