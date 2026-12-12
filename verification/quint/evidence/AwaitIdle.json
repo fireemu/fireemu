@@ -393,7 +393,7 @@
     },
     "crates/fireemu-adapter-functions/src/runtime.rs": {
       "kind": "sha256",
-      "value": "f183e56a7f0691d59cb199e4a74f41d887242f93846a69fe1a6628b3dc494887"
+      "value": "c265479db2b8927c17feeb28531bbae7d5f7addad6f82460ce4f913b695b5934"
     },
     "crates/fireemu-adapter-functions/src/task_scheduler.rs": {
       "kind": "sha256",
@@ -781,7 +781,7 @@
     },
     "crates/fireemu-adapter-http/src/storage.rs": {
       "kind": "sha256",
-      "value": "dbf286261e8bfef776d30f1cf84009e1824789d1f3b02076a1287888ed55c35d"
+      "value": "a763d956bc3470e28738a775b074c6cb2eea294928a02cd213c64b41648b8590"
     },
     "crates/fireemu-adapter-http/src/storage_cors.rs": {
       "kind": "sha256",
@@ -1061,7 +1061,7 @@
     },
     "crates/fireemu-core-firestore/src/store.rs": {
       "kind": "sha256",
-      "value": "41b7d4c3468e5e010fe3ae651c61272465e04c53fd0f7fadd74fbd1d2565a3be"
+      "value": "75a3cf69864c8b0112f6178ede580b80024bf1797cf52a2c3c14f538cec45f86"
     },
     "crates/fireemu-core-firestore/src/store/path-indexes.generated.tsv": {
       "kind": "sha256",
