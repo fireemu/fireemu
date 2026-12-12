@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Route: fbMultipart, gcsMultipart, fbResumable, gcsResumable, fbPatch, gcsPatch, gcsPut, copy
+Length: empty, one, atLimit, aboveLimit, next, long, random, absent, null, control
+Read: gcs, firebase
+Range: whole, partial
+IF [Length] = "control" THEN [Route] IN {"fbMultipart", "gcsMultipart", "fbPatch", "gcsPatch", "gcsPut"};
