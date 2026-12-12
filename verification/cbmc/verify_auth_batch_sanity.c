@@ -14,6 +14,9 @@ void proof_auth_batch_sanity(void) {
   assert(femu_auth_batch_check_key(1U, strict, sanity, duplicates, overwrite) == (!strict && sanity));
   assert(femu_auth_batch_check_key(2U, strict, sanity, duplicates, overwrite) == (!strict && !overwrite));
 
+  bool encoded = nondet_bool();
+  assert(femu_auth_batch_byte_mode(strict, encoded) == (encoded ? 0U : (strict ? 2U : 1U)));
+
   bool canonical = nondet_bool();
   uint32_t mode = femu_auth_batch_email_mode(strict, canonical, sanity, duplicates);
   assert(mode == (strict || !canonical ? 1U : (sanity && !duplicates ? 2U : 0U)));

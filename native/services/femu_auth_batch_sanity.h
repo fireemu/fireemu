@@ -98,4 +98,14 @@ static inline uint32_t femu_auth_batch_profile_issue(bool invalid_uid, bool inva
   return invalid_text ? 1U : 0U;
 }
 
+/* Imported byte fields use their literal UTF-8 only for undecodable text in the emulator profile. */
+static inline uint32_t femu_auth_batch_byte_mode(bool strict, bool encoded)
+  _ensures((return == 0) == encoded)
+  _ensures((return == 1) == (!strict && !encoded))
+  _ensures((return == 2) == (strict && !encoded))
+{
+  if (encoded) return 0U;
+  return strict ? 2U : 1U;
+}
+
 #endif

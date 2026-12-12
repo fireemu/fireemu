@@ -5032,7 +5032,19 @@ static const char *auth_imported_password_refusal(femu_slice_t pw) {
   return NULL;
 }
 
-/* Strict: the password credential of an imported row (`batch_row_password`, `batch_row_imported_hash`), or the
+static const char *auth_batch_import_bytes(femu_slice_t text, bool strict, const char *error, femu_arena_t *arena,
+                                            const femu_pwhash_spec_t **spec, femu_slice_t *bytes) {
+  uint32_t mode = femu_auth_batch_byte_mode(strict, femu_pwhash_base64_valid(text));
+  if (mode == 2U) return error;
+  if (mode == 1U) {
+    *spec = NULL;
+    *bytes = text;
+    return NULL;
+  }
+  return femu_pwhash_base64_decode(text, arena, bytes) ? NULL : "";
+}
+
+/* The password credential of an imported row (`batch_row_password`, `batch_row_imported_hash`), or the
  * row's refusal ("" when out of memory). A `rawPassword`, or a hash in the emulator's reversible `fakeHash` form,
  * is stored as this emulator's own digest; any other hash is kept with the request's spec (`spec`, NULL when the
  * request names no algorithm: such a hash is a credential no password matches) and checked at sign-in. An empty
@@ -5045,17 +5057,17 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
                                            auth_user_rec_t *rec) {
   femu_slice_t raw, hash_text, salt_text;
   femu_slice_t plain = femu_slice_from_bytes(NULL, 0U);
-  static const char kWrongType[] = "INVALID_ARGUMENT : a member has the wrong type";
+  const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   /* Members are read as the reference reads them: the hash only without a raw password, the salt only with a raw
    * password or a hash to import. */
-  if (!auth_opt_str(row, "rawPassword", &raw)) return kWrongType;
-  if (raw.ptr == NULL && !auth_opt_str(row, "passwordHash", &hash_text)) return kWrongType;
+  if (!auth_opt_str(row, "rawPassword", &raw)) return "INVALID_ARGUMENT : rawPassword must be a string";
+  if (raw.ptr == NULL && !auth_opt_str(row, "passwordHash", &hash_text)) return "INVALID_ARGUMENT : passwordHash must be a string";
   static const char kFake[] = "fakeHash:salt=";
   static const char kFakePassword[] = ":password=";
   if (raw.ptr != NULL) {
     const char *refusal = auth_imported_password_refusal(raw);
     if (refusal != NULL) return refusal;
-    if (!auth_opt_str(row, "salt", &salt_text)) return kWrongType;
+    if (!auth_opt_str(row, "salt", &salt_text)) return "INVALID_ARGUMENT : salt must be a string";
     plain = raw;
   } else if (hash_text.ptr == NULL) {
     return NULL;
@@ -5077,13 +5089,13 @@ static const char *auth_batch_row_password(const femu_services_t *svc,
     rec->password_hash = femu_slice_from_bytes((const uint8_t *)hex, 64U);
   } else {
     femu_slice_t hash, salt = femu_slice_from_cstr("");
-    if (!femu_pwhash_base64_valid(hash_text)) return "INVALID_PASSWORD_HASH";
-    if (!femu_pwhash_base64_decode(hash_text, arena, &hash)) return "";
+    const char *refusal = auth_batch_import_bytes(hash_text, strict, "INVALID_PASSWORD_HASH", arena, &spec, &hash);
+    if (refusal != NULL) return refusal;
     if (hash.len == 0U) return NULL;
-    if (!auth_opt_str(row, "salt", &salt_text)) return kWrongType;
+    if (!auth_opt_str(row, "salt", &salt_text)) return "INVALID_ARGUMENT : salt must be a string";
     if (salt_text.ptr != NULL) {
-      if (!femu_pwhash_base64_valid(salt_text)) return "INVALID_SALT";
-      if (!femu_pwhash_base64_decode(salt_text, arena, &salt)) return "";
+      refusal = auth_batch_import_bytes(salt_text, strict, "INVALID_SALT", arena, &spec, &salt);
+      if (refusal != NULL) return refusal;
     }
     if (!auth_imported_hash_encode(spec, hash, salt, arena, &rec->password_hash)) return "";
   }
@@ -5217,13 +5229,13 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (!auth_opt_bool(row, "emailVerified", false, &rec->email_verified)) return "INVALID_ARGUMENT : emailVerified must be a boolean";
   refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
   if (refusal != NULL) return refusal;
+  refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
+  if (refusal != NULL) return refusal;
   refusal = auth_read_import_display(row, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   auth_decode_last_refresh_at(auth_json_str_member(row, "lastRefreshAt"), rec);
   if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
-  refusal = auth_batch_row_password(svc, row, spec, now, arena, rec);
-  if (refusal != NULL) return refusal;
   /* The row's own times (`millis_field`); `validSince` stays the import's second. A time the account cannot store
    * (beyond 18 digits, `auth_parse_millis`) is read but not taken. */
   bool present = false;
