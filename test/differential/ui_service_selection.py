@@ -56,6 +56,8 @@ def inspect_ui(state, port, row):
     config = json.loads(get("/ui/api/config", headers))
     page = get("/ui/", {})
     injected, _ = json.JSONDecoder().raw_decode(page.split("window.__FIREEMU__ = ", 1)[1])
+    for data in (config, injected):
+        assert data["appCheckEnabled"] is False and data["clockMode"] == "realtime" and data["clockPinned"] is False
     env = state["environment"]
     control = urlsplit(state["controlUrl"]).netloc
     seen = {f"127.0.0.1:{port}"}

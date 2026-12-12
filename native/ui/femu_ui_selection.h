@@ -14,4 +14,11 @@ static inline uint16_t femu_ui_service_port(bool selected, uint16_t dedicated, u
   return dedicated != 0U ? dedicated : shared;
 }
 
+/* The control plane also serves selected Auth routes when there is no shared data listener. */
+static inline bool femu_ui_auth_uses_control(bool auth_disabled, uint16_t data_port)
+  _ensures(return == (!auth_disabled && data_port == 0))
+{
+  return !auth_disabled && data_port == 0U;
+}
+
 #endif

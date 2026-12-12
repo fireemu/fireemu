@@ -18,4 +18,14 @@ void proof_ui_service_selection(void) {
   const bool registered = nondet_bool();
   const uint16_t product = femu_ui_service_port(registered, dedicated, 0U);
   assert(product == (registered ? dedicated : 0U));
+
+  /* Auth can use its control listener when the shared data listener is absent. */
+  const bool auth_disabled = nondet_bool();
+  const bool use_control = femu_ui_auth_uses_control(auth_disabled, shared);
+  assert(use_control == (shared == 0U && !auth_disabled));
+  const uint16_t control = nondet_u16();
+  const uint16_t auth_proxy = use_control ? control : shared;
+  if (shared != 0U) assert(auth_proxy == shared);
+  if (!auth_disabled && control != 0U) assert(auth_proxy != 0U);
+  if (auth_disabled && shared == 0U) assert(auth_proxy == 0U);
 }
