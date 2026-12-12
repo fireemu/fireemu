@@ -25,6 +25,14 @@ static inline size_t femu_storage_empty_cursor(size_t first, size_t candidate, b
 #include "femu_slice.h"
 #include "femu_storage_pal.h"
 
+/* Rust collects decoded query pairs into a map. The last occurrence wins, including an empty value. */
+static inline size_t femu_storage_list_last(const femu_slice_t *names, size_t count, femu_slice_t key) {
+  for (size_t i = count; i > 0U; i--) {
+    if (femu_slice_eq(names[i - 1U], key)) return i - 1U;
+  }
+  return count;
+}
+
 /* Entries are sorted and already filtered by the requested prefix and Firebase visibility rules. */
 static inline size_t femu_storage_empty_start(const femu_slice_t *entries, const bool *prefixes, size_t count,
                                               femu_slice_t token) {

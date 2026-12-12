@@ -15,9 +15,40 @@ from storage_max_object_bytes import BUCKET, launch_command
 BASE = f"/storage/v1/b/{BUCKET}"
 
 
-def firebase_pages(host, profile, cases):
+def list_query_cases(host, bucket, cases):
+    pages = []
+    for row in cases:
+        firebase = row["API"] == "firebase"
+        base = "/v0" if firebase else "/storage/v1"
+        token = "bC9h" if firebase else "l%2Fb"
+        query = {
+            "plus": "maxResults=%2B1&prefix=l/",
+            "size": "maxResults=x&maxResults=%2B1&prefix=l/",
+            "token": f"prefix=l/&pageToken=*&pageToken={token}",
+            "prefix": "prefix=dirs/&prefix=l/",
+            "delimiter": "prefix=l/&delimiter=b&delimiter=/",
+            "badUtf8": "prefix=%FF+/",
+            "malformed": "prefix=%ZZ+/",
+            "emptyToken": f"prefix=l/&pageToken={token}&pageToken=",
+            "zero": "prefix=l/&maxResults=1&maxResults=%2B0&delimiter=/",
+            "encodedKey": "prefix=l/&maxResults=3&%6DaxResults=1",
+            "versions": "prefix=l/&versions=true&versions=false&pageToken=l%2Fb",
+            "filters": "prefix=l/&startOffset=z&startOffset=l/b&endOffset=a&endOffset=l/d&matchGlob=none&matchGlob=l/*&includeTrailingDelimiter=true&includeTrailingDelimiter=false",
+        }[row["Query"]]
+        count = {"none": 0, "edge": 31, "beyond": 32}[row["Noise"]]
+        noise = "".join(f"q{i}=&" for i in range(count))
+        status, _, body = request(host, "GET", f"{base}/b/{bucket}/o?{noise}{query}")
+        assert status in (200, 400), (row, status, body)
+        result = json.loads(body)
+        if not firebase and "items" in result:
+            result["items"] = [item["name"] for item in result["items"]]
+        pages.append((row, status, result))
+    return pages
+
+
+def firebase_pages(host, profile, cases, queries):
     bucket = BUCKET if profile == "strict" else "b1"
-    for name in ("l/a", "l/b", "l/c", "l/d/x", "l/d/y", "dirs/d/x", "dirs/e/y"):
+    for name in ("l/a", "l/b", "l/c", "l/d/x", "l/d/y", "dirs/d/x", "dirs/e/y", "%FF /a", "%ZZ /b"):
         path = f"/upload/storage/v1/b/{bucket}/o?uploadType=media&name={quote(name, safe='')}"
         status, _, body = request(host, "POST", path, b"x")
         assert status == 200, body
@@ -39,10 +70,10 @@ def firebase_pages(host, profile, cases):
         status, _, body = request(host, "GET", f"/v0/b/{bucket}/o?{query}")
         assert status in (200, 400), (query, status, body)
         results.append((query, status, json.loads(body)))
-    return results
+    return results + list_query_cases(host, bucket, queries)
 
 
-def observe(binary, reference, profile, rows, cases):
+def observe(binary, reference, profile, rows, cases, queries):
     with tempfile.TemporaryDirectory() as directory:
         config, ready = Path(directory) / "config.json", Path(directory) / "ready.json"
         config.write_text(json.dumps({"schemaVersion": 1, "profile": profile}))
@@ -113,7 +144,7 @@ def observe(binary, reference, profile, rows, cases):
                             next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=" + trailing
                             second, _ = read_page(next_query, token)
                             results.append((first, second))
-                return results, firebase_pages(host, profile, cases)
+                return results, firebase_pages(host, profile, cases, queries)
             finally:
                 child.stdin.close()
                 try:
@@ -130,18 +161,21 @@ def main():
         rows = list(csv.DictReader(stream, delimiter="\t"))
     with table.with_name("storage-list-cursor.tsv").open(newline="") as stream:
         cursors = list(csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("storage-list-query.tsv").open(newline="") as stream:
+        queries = list(csv.DictReader(stream, delimiter="\t"))
     for profile in ("emulator", "strict"):
         selected = [row for row in rows if row["Profile"] == profile]
         cases = [row for row in cursors if row["Profile"] == profile]
-        expected, rust_pages = observe(rust, True, profile, selected, cases)
-        actual, native_pages = observe(native, False, profile, selected, cases)
-        assert len(rust_pages) == len(native_pages) == len(cases)
+        profile_queries = [row for row in queries if row["Profile"] == profile]
+        expected, rust_pages = observe(rust, True, profile, selected, cases, profile_queries)
+        actual, native_pages = observe(native, False, profile, selected, cases, profile_queries)
+        assert len(rust_pages) == len(native_pages) == len(cases) + len(profile_queries)
         for left, right in zip(rust_pages, native_pages):
             assert left == right, (profile, left, right)
         assert len(expected) == len(actual)
         for i, (left, right) in enumerate(zip(expected, actual)):
             assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
-    print(f"{len(rows)} GCS listing cases with 12 cursor changes and {len(cursors)} Firebase cases match")
+    print(f"{len(rows)} GCS listing cases with 12 cursor changes and {len(cursors)} Firebase cases and {len(queries)} list queries match")
 
 
 if __name__ == "__main__":
