@@ -3,7 +3,9 @@ import argparse
 import base64
 import csv
 import json
+import math
 import random
+import struct
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,8 +31,8 @@ def commit(host, updates):
     return json.loads(body)["commitTime"]
 
 
-def query(criterion, ascending=False):
-    result = {**SELECTOR, "where": {"fieldFilter": criterion}}
+def query(criterion, ascending=False, *, unary=False):
+    result = {**SELECTOR, "where": {"unaryFilter" if unary else "fieldFilter": criterion}}
     if ascending:
         result["orderBy"] = ORDER
     return query_target(ROOT, result)
@@ -44,13 +46,15 @@ def encode_value(value):
     return lf(17, value["stringValue"])
 
 
-def encode_target(criterion, ascending):
-    field = lf(1, lf(2, criterion["field"]["fieldPath"])) if "field" in criterion else b""
+def encode_target(criterion, ascending, *, unary=False):
+    field = b""
+    if "field" in criterion:
+        field = lf(2 if unary else 1, lf(2, criterion["field"]["fieldPath"]))
     if "op" in criterion:
-        field += vf(2, criterion["op"])
+        field += vf(1 if unary else 2, criterion["op"])
     if "value" in criterion:
         field += lf(3, encode_value(criterion["value"]))
-    structured = lf(2, lf(2, "items")) + lf(3, lf(2, field))
+    structured = lf(2, lf(2, "items")) + lf(3, lf(3 if unary else 2, field))
     if ascending:
         structured += lf(4, lf(1, lf(2, "__name__")) + vf(2, 1))
     return lf(1, DATABASE) + lf(2, lf(2, lf(1, ROOT) + lf(2, structured)) + vf(5, 2))
@@ -80,6 +84,12 @@ def decode_value(data):
     (kind, value), = fields(data)
     if kind == 2:
         return {"integerValue": str(value - (1 << 64) if value >= 1 << 63 else value)}
+    if kind == 3:
+        number, = struct.unpack("<d", value)
+        return {"doubleValue": "NaN" if math.isnan(number) else number}
+    if kind == 11:
+        assert value == 0
+        return {"nullValue": None}
     if kind == 6:
         return {"mapValue": {"fields": document_fields(value, 1)}}
     if kind == 9:
@@ -92,8 +102,8 @@ class Grpc:
     def __init__(self, process):
         self.process = process
 
-    def add(self, criterion, ascending=False):
-        self.process.stdin.write(base64.b64encode(encode_target(criterion, ascending)) + b"\n")
+    def add(self, criterion, ascending=False, *, unary=False):
+        self.process.stdin.write(base64.b64encode(encode_target(criterion, ascending, unary=unary)) + b"\n")
         self.process.stdin.flush()
 
     def remove(self):
@@ -133,8 +143,8 @@ class WebChannel:
         self.host = host
         self.channel = None
 
-    def add(self, criterion, ascending=False):
-        target = query(criterion, ascending)
+    def add(self, criterion, ascending=False, *, unary=False):
+        target = query(criterion, ascending, unary=unary)
         if self.channel is None:
             self.channel = Subscription(self.host, target)
         else:
