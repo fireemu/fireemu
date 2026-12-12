@@ -59,9 +59,12 @@ def observe(root, engine, case):
         ready = root / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=root, input=b"",
                                 capture_output=True, timeout=10)
-        assert result.returncode >= 0 and not ready.exists()
-        if result.returncode == 0:
-            return "unexpected acceptance"
+        assert result.returncode == 1 and not ready.exists(), (case, result.returncode)
+        # A later failure to publish the output must not pass as a rejected input.
+        if engine[1]:
+            assert b"--import" in result.stderr and b"accounts.json" in result.stderr, (case, result.stderr)
+        else:
+            assert b"cannot import Auth accounts:" in result.stderr, (case, result.stderr)
         assert snapshot(source) == before and snapshot(output) == prior
         return "refused"
     with running(*engine, config, flags, None) as address:
@@ -87,7 +90,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="auth-file-defaults-") as tmp:
         for n, case in enumerate(cases):
             rust = observe(Path(tmp) / f"rust-{n}", (args.reference.resolve(), True), case)
-            assert rust != "unexpected acceptance", case
             try:
                 native = observe(Path(tmp) / f"native-{n}", (args.native.resolve(), False), case)
             except RuntimeError as error:
