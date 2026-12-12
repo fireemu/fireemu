@@ -1,0 +1,7 @@
+Operand: literal, range, different, word, folded, any, equivalent
+Copies: short, previous-edge-limit, above-edge-limit, at-guard, past-guard
+Context: anchored, counted-child, trailing-search
+
+IF [Copies] <> "short" THEN [Context] = "anchored";
+IF [Copies] IN {"at-guard", "past-guard"} THEN [Operand] = "literal";
+IF [Operand] IN {"different", "word", "folded", "any", "equivalent"} THEN [Copies] = "short";

@@ -18,6 +18,17 @@
  *
  * Nothing here recurses: the nesting of a literal is bounded only by the size of the rules file. */
 
+#include "pal.h"
+#include <stdint.h>
+
+static uint64_t femu_rtdb_rules_regex_optional_subsets(uint32_t copies)
+  _ensures(return == copies + 2)
+{
+  return (uint64_t)copies + 2U;
+}
+
+#ifndef C2PULSE
+
 #include "femu_rtdb_rules.h"
 #include "femu_rtdb_rules_java_case.h"
 
@@ -1125,8 +1136,39 @@ static bool automaton_is_empty(ctx_t *ctx, const automaton_t *a, bool *empty) {
   return ok;
 }
 
+/* The minimized automaton of the empty word or one unit from an inclusive range. */
+static const edge_t *optional_range(const automaton_t *a) {
+  const graph_t *g = &a->graph;
+  if (a->singleton || !g->deterministic || g->count != 2U || g->initial >= 2U) return NULL;
+  uint32_t terminal = 1U - g->initial;
+  const state_t *first = &g->states[g->initial];
+  const state_t *last = &g->states[terminal];
+  if (!first->accept || !last->accept || first->count != 1U || last->count != 0U) return NULL;
+  const edge_t *edge = &first->edges[0];
+  return edge->to == terminal && edge->lo <= edge->hi ? edge : NULL;
+}
+
+/* The initial subset contains the first operand's initial state. After k matching units (1 <= k <= count),
+ * the subset contains the terminal states of operands k through count: each accepting state can skip any
+ * subsequent optional operand. A nonmatching unit or a unit beyond the last operand reaches the empty subset.
+ * The count + 2 reachable subsets therefore have the exact guard of the explicit concatenation. The accepting
+ * subsets form a chain, and the empty subset is represented by missing edges, as after graph_remove_dead. */
+static bool concat_optional_range(ctx_t *ctx, uint32_t count, const edge_t *range, graph_t *g) {
+  if (!guard(ctx, femu_rtdb_rules_regex_optional_subsets(count))) return false;
+  g->deterministic = true;
+  uint32_t from = graph_add_state(ctx, g, true);
+  if (from == UINT32_MAX) return false;
+  for (uint32_t i = 0U; i < count; i++) {
+    if (!spend(ctx, 2U)) return false;
+    uint32_t to = graph_add_state(ctx, g, true);
+    if (to == UINT32_MAX || !graph_add_edge(ctx, g, from, range->lo, range->hi, to)) return false;
+    from = to;
+  }
+  return true;
+}
+
 /* `Automaton::concat`: the words of the items one after another. Items that are all words stay a word. */
-static bool automaton_concat(ctx_t *ctx, const automaton_t *items, size_t count, automaton_t *out) {
+static bool automaton_concat(ctx_t *ctx, const automaton_t *items, uint32_t count, automaton_t *out) {
   memset(out, 0, sizeof(*out));
   bool words = true;
   size_t length = 0U;
@@ -1151,9 +1193,16 @@ static bool automaton_concat(ctx_t *ctx, const automaton_t *items, size_t count,
     if (!automaton_is_empty(ctx, &items[i], &empty)) return false;
     if (empty) return graph_init_empty(ctx, &out->graph);
   }
-  for (size_t i = 0U; i < count; i++) {
+  /* Check the shape alongside the existing guard pass. Mixed operands keep their original work accounting. */
+  const edge_t *range = optional_range(&items[0]);
+  for (uint32_t i = 0U; i < count; i++) {
     if (!word_passes_guard(ctx, &items[i])) return false;
+    if (range != NULL && i != 0U) {
+      const edge_t *edge = optional_range(&items[i]);
+      if (edge == NULL || edge->lo != range->lo || edge->hi != range->hi) range = NULL;
+    }
   }
+  if (range != NULL) return concat_optional_range(ctx, count, range, &out->graph);
   graph_t *result = &out->graph;
   u32s_t accepting = {NULL, 0U, 0U}, next = {NULL, 0U, 0U};
   bool ok = automaton_expand(ctx, &items[0], result) && graph_accepting(ctx, result, &accepting);
@@ -2250,3 +2299,5 @@ const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, boo
   if (failure == F_ALLOCATION) *oom = true;
   return failure_text(failure);
 }
+
+#endif
