@@ -1,0 +1,11 @@
+Attachment	Topic	Attempt
+none	original	commit
+incoming	original	commit
+incoming	recreated	commit
+outgoing	original	commit
+outgoing	removed	commit
+outgoing	recreated	abort
+none	removed	abort
+none	recreated	abort
+incoming	original	abort
+incoming	removed	abort

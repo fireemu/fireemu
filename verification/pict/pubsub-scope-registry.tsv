@@ -1,0 +1,10 @@
+Scope	Attachment	SourceChange
+one	local	publish
+one	external	drop
+all	external	publish
+none	detached	drop
+all	local	drop
+none	external	publish
+none	local	publish
+one	detached	publish
+all	detached	drop
