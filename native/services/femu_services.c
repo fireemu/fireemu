@@ -1296,6 +1296,25 @@ static const char *fs_stored_reference_problem(fs_stored_reference_diagnostic_t 
   return fs_finish_value_problem(&buf, out_oom);
 }
 
+static bool fs_json_null_payload(const femu_json_val_t *payload) {
+  if (payload->kind == FEMU_JSON_INT64) return payload->u.int64_val == 0;
+  if (payload->kind == FEMU_JSON_STRING)
+    return femu_slice_eq(payload->u.str_val, femu_slice_from_cstr("NULL_VALUE"));
+  return payload->kind == FEMU_JSON_NULL;
+}
+
+/* A vector is one scalar despite the map and array used to encode it. */
+static const femu_json_val_t *fs_vector_array_payload(const femu_json_val_t *fields) {
+  if (!fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 2U) return NULL;
+  const femu_json_val_t *kind = femu_json_object_get(fields, femu_slice_from_cstr("__type__"));
+  const femu_json_val_t *value = femu_json_object_get(fields, femu_slice_from_cstr("value"));
+  const femu_json_val_t *name = femu_json_object_get(kind, femu_slice_from_cstr("stringValue"));
+  if (!name || name->kind != FEMU_JSON_STRING || kind->u.object_val.count != 1U ||
+      !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("__vector__")) ||
+      !value || value->kind != FEMU_JSON_OBJECT || value->u.object_val.count != 1U) return NULL;
+  return femu_json_object_get(value, femu_slice_from_cstr("arrayValue"));
+}
+
 static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_json_value_path_t *path,
                                             femu_arena_t *arena, bool *out_oom, fs_stored_reference_diagnostic_t *bad_reference) {
   if (v->kind != FEMU_JSON_OBJECT) return "a value must be an object with exactly one *Value key";
@@ -1333,15 +1352,39 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
   if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue")))
     return fs_json_timestamp_value_problem(arena, path, payload, out_oom);
   if (femu_slice_eq(member->key, femu_slice_from_cstr("geoPointValue"))) return fs_json_geopoint_problem(payload, NULL);
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("nullValue")) ||
-      femu_slice_eq(member->key, femu_slice_from_cstr("doubleValue"))) return NULL;
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("nullValue")))
+    return fs_json_null_payload(payload) ? NULL : "nullValue must be null, a string, or an integer";
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("doubleValue"))) {
+    if (payload->kind == FEMU_JSON_INT64 || payload->kind == FEMU_JSON_DOUBLE) return NULL;
+    if (payload->kind != FEMU_JSON_STRING) return "doubleValue must be a number";
+    double parsed;
+    if (fs_parse_double_text(payload->u.str_val, &parsed)) return NULL;
+    svc_buf_t buf;
+    sbuf_init(&buf, arena, 128U);
+    (void)sbuf_puts(&buf, "doubleValue ");
+    fs_put_rust_debug_str(&buf, payload->u.str_val);
+    (void)sbuf_puts(&buf, " is not a number");
+    return fs_finish_value_problem(&buf, out_oom);
+  }
   bool map = femu_slice_eq(member->key, femu_slice_from_cstr("mapValue"));
   if (!map && !femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")))
     return fs_json_unknown_value_problem(arena, path, member->key, out_oom);
   if (payload->kind != FEMU_JSON_OBJECT) return map ? "mapValue must be an object" : "arrayValue must be an object";
   const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr(map ? "fields" : "values"));
   if (payload->u.object_val.count > (items ? 1U : 0U)) return "Payload isn't valid for request.";
-  if (path && path->property.ptr && path->depth >= FEMU_MAX_NESTING_DEPTH) {
+  const femu_json_val_t *vector = map ? fs_vector_array_payload(items) : NULL;
+  fs_json_value_path_t vector_field;
+  if (vector) {
+    if (vector->kind != FEMU_JSON_OBJECT) return "arrayValue must be an object";
+    items = femu_json_object_get(vector, femu_slice_from_cstr("values"));
+    if (vector->u.object_val.count > (items ? 1U : 0U)) return "Payload isn't valid for request.";
+    if (path) {
+      vector_field = (fs_json_value_path_t){path, ".map_value.fields", 1U, ".value", path->property, path->depth};
+      path = &vector_field;
+    }
+    map = false;
+  }
+  if (!vector && path && path->property.ptr && path->depth >= FEMU_MAX_NESTING_DEPTH) {
     const char *message = fs_fmt(arena, "FS-LIMIT-NESTED-MAP-ARRAY-DEPTH has maximum %u, got %u; property=%.*s",
                                  FEMU_MAX_NESTING_DEPTH, path->depth + 1U, (int)path->property.len,
                                  (const char *)path->property.ptr);
@@ -1355,7 +1398,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     fs_json_value_path_t nested;
     if (path) {
       nested = (fs_json_value_path_t){path, map ? ".map_value.fields" : ".array_value.values", i, map ? ".value" : "",
-                                      path->property, path->depth + 1U};
+                                      path->property, path->depth + (vector ? 0U : 1U)};
     }
     const femu_json_val_t *item = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
     const char *message = fs_json_value_problem_ex(item, path ? &nested : NULL, arena, out_oom, bad_reference);
@@ -1439,7 +1482,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
 
   if (femu_slice_eq(tag, femu_slice_from_cstr("nullValue"))) {
     out_val->kind = FEMU_VAL_NULL;
-    return pay->kind == FEMU_JSON_NULL || pay->kind == FEMU_JSON_STRING || pay->kind == FEMU_JSON_INT64;
+    return fs_json_null_payload(pay);
   }
   if (femu_slice_eq(tag, femu_slice_from_cstr("booleanValue"))) {
     if (pay->kind != FEMU_JSON_BOOL) return false;
@@ -8166,25 +8209,15 @@ static bool parse_json_array_value_payload(const femu_json_val_t *jav,
   return true;
 }
 
-static bool parse_doc_fields_body_ex(femu_slice_t body,
-                                     femu_arena_t *arena,
-                                     femu_value_t *out_fields_map,
-                                     bool *out_is_legacy_raw,
-                                     bool *out_oom,
-                                     const char **create_problem) {
-  if (out_oom != NULL) *out_oom = false;
+static bool parse_doc_fields_object(const femu_json_val_t *root,
+                                    femu_arena_t *arena,
+                                    femu_value_t *out_fields_map,
+                                    bool *out_is_legacy_raw,
+                                    bool *out_oom,
+                                    const char **create_problem) {
   memset(out_fields_map, 0, sizeof(*out_fields_map));
   out_fields_map->kind = FEMU_VAL_MAP;
-  if (out_is_legacy_raw != NULL) *out_is_legacy_raw = false;
-  if (body.len == 0U) return true;
-
-  femu_json_val_t jroot;
-  femu_json_err_t jerr = femu_json_parse(body, arena, &jroot);
-  if (jerr != FEMU_JSON_OK || jroot.kind != FEMU_JSON_OBJECT) {
-    if (jerr == FEMU_JSON_ERR_OOM && out_oom != NULL) *out_oom = true;
-    return false;
-  }
-  const femu_json_val_t *jf = femu_json_object_get(&jroot, femu_slice_from_cstr("fields"));
+  const femu_json_val_t *jf = femu_json_object_get(root, femu_slice_from_cstr("fields"));
   if (jf != NULL) {
     if (jf->kind != FEMU_JSON_OBJECT) return false;
     size_t cnt = jf->u.object_val.count;
@@ -8214,14 +8247,36 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
     out_fields_map->u.map_val.count = cnt;
     return true;
   }
-  if (jroot.u.object_val.count == 0U) return true;
+  if (root->u.object_val.count == 0U) return true;
   /* Support empty/name-only `Document` OR legacy M3 `PUT` flat JSON */
-  if (jroot.u.object_val.count == 1U &&
-      femu_json_object_get(&jroot, femu_slice_from_cstr("name")) != NULL) {
+  if (root->u.object_val.count == 1U &&
+      femu_json_object_get(root, femu_slice_from_cstr("name")) != NULL) {
     return true;
   }
   if (out_is_legacy_raw != NULL) *out_is_legacy_raw = true;
-  return plain_json_to_fs_value_ex(&jroot, arena, out_fields_map, out_oom);
+  return plain_json_to_fs_value_ex(root, arena, out_fields_map, out_oom);
+}
+
+static bool parse_doc_fields_body_ex(femu_slice_t body,
+                                     femu_arena_t *arena,
+                                     femu_value_t *out_fields_map,
+                                     bool *out_is_legacy_raw,
+                                     bool *out_oom,
+                                     const char **create_problem) {
+  if (out_oom != NULL) *out_oom = false;
+  if (out_is_legacy_raw != NULL) *out_is_legacy_raw = false;
+  if (body.len == 0U) {
+    *out_fields_map = (femu_value_t){.kind = FEMU_VAL_MAP};
+    return true;
+  }
+
+  femu_json_val_t jroot;
+  femu_json_err_t jerr = femu_json_parse(body, arena, &jroot);
+  if (jerr != FEMU_JSON_OK || jroot.kind != FEMU_JSON_OBJECT) {
+    if (jerr == FEMU_JSON_ERR_OOM && out_oom != NULL) *out_oom = true;
+    return false;
+  }
+  return parse_doc_fields_object(&jroot, arena, out_fields_map, out_is_legacy_raw, out_oom, create_problem);
 }
 
 static bool parse_doc_fields_body(femu_slice_t body,
@@ -10061,14 +10116,8 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
     if (jn == NULL || jn->kind != FEMU_JSON_STRING) return false;
     out_op->kind = FEMU_WOP_UPDATE;
     out_op->doc_name = jn->u.str_val;
-    femu_slice_t upd_json;
-    if (femu_json_write(jupd, arena, &upd_json) != FEMU_JSON_OK) {
-      if (out_oom != NULL) *out_oom = true;
-      return false;
-    }
-    if (!parse_doc_fields_body_ex(upd_json, arena, &out_op->update_fields, NULL, out_oom, NULL)) {
-      return false;
-    }
+    /* The enclosing request has already parsed the document with the correct JSON budget. */
+    if (!parse_doc_fields_object(jupd, arena, &out_op->update_fields, NULL, out_oom, NULL)) return false;
     if (jutr != NULL &&
         !parse_json_transforms_array(jutr, arena, &out_op->transforms, &out_op->transform_count, out_oom)) {
       return false;
@@ -14375,8 +14424,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("commit")) &&
         rp.segment_count == 6U) {
       femu_json_val_t jbody;
-      /* Commit adds six JSON levels around a scalar and three per nested map or array. Leave room for the first rejected value so the field decoder can report its path. */
-      enum { COMMIT_JSON_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U) };
+      /* Allow one refused level for diagnostics and two wrappers for the vector sentinel. */
+      enum { COMMIT_JSON_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U + 2U) };
       _Static_assert(COMMIT_JSON_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH, "Commit must stay within the JSON parser limit");
       const femu_json_parse_opts_t opts = {COMMIT_JSON_DEPTH, false};
       femu_json_err_t jerr = femu_json_parse_ex(req->body, arena, opts, &jbody, NULL);

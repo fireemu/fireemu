@@ -18,11 +18,15 @@ def mapping(item):
     return {"mapValue": {"fields": {"a": item}}}
 
 
-def nested_map(depth):
-    value = INTEGER
+def nested_map(depth, value=INTEGER):
     for _ in range(depth):
         value = mapping(value)
     return value
+
+
+VECTOR = {"mapValue": {"fields": {
+    "__type__": {"stringValue": "__vector__"}, "value": array({"doubleValue": 1.5}),
+}}}
 
 
 def sample(label):
@@ -48,6 +52,17 @@ def sample(label):
         "depth-19": lambda: nested_map(19),
         "depth-20": lambda: nested_map(20),
         "depth-21": lambda: nested_map(21),
+        "vector-19": lambda: nested_map(19, VECTOR),
+        "vector-20": lambda: nested_map(20, VECTOR),
+        "vector-21": lambda: nested_map(21, VECTOR),
+        "vector-then-unknown": lambda: nested_map(20, VECTOR),
+        "double-then-unknown": lambda: {"doubleValue": {}},
+        "bad-double-text": lambda: {"doubleValue": "bad\"number"},
+        "null-then-unknown": lambda: {"nullValue": {}},
+        "bad-null-text": lambda: {"nullValue": "null_value"},
+        "bad-null-number": lambda: {"nullValue": 1},
+        "null-name": lambda: {"nullValue": "NULL_VALUE"},
+        "null-number": lambda: {"nullValue": 0},
         "oversized": lambda: {"stringValue": "x" * 1048600},
     }[label]()
 
@@ -68,11 +83,16 @@ def collect(binary, reference, profile, cases):
             suffix = f"/items/doc{i}"
             assert request(host, "PATCH", DOCS + suffix, KEEP)[0] == 200
             fields = {"a": value}
+            if label.endswith("-then-unknown"):
+                fields["b"] = {"bogusValue": 1}
             body = {"writes": [{"update": {"name": RESOURCE + suffix, "fields": fields}}]}
             result = request(host, "POST", DOCS + ":commit", body)
             code, stored = request(host, "GET", DOCS + suffix)
             assert code == 200, (row, stored)
             accepted = label in ("integer", "array-through-map", "depth-19", "depth-20", "foreign-reference", "geo-boundary")
+            accepted |= label in ("vector-19", "vector-20", "null-name", "null-number")
+            if label in ("null-name", "null-number"):
+                fields = {"a": {"nullValue": None}}
             assert stored["fields"] == (fields if accepted else KEEP["fields"]), (row, stored)
             assert result[0] == (200 if accepted else 400), (row, result)
             results.append(result if not accepted else (200, stored["fields"]))
