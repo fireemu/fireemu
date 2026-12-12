@@ -112,12 +112,12 @@ def exercise(info, root, rows):
     return results
 
 
-def sample(binary, reference, sdk, root, profile, rows):
+def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise):
     source = root / "functions"
     source.mkdir(parents=True)
     (source / "node_modules").symlink_to(sdk, target_is_directory=True)
     (source / "package.json").write_text('{"name":"retry-idle","main":"index.cjs"}')
-    (source / "index.cjs").write_text(f"const state = {json.dumps(str(root))};\n" + FIXTURE)
+    (source / "index.cjs").write_text(f"const state = {json.dumps(str(root))};\n" + fixture)
     config, ready = root / "settings.json", root / "ready"
     config.write_text(json.dumps({
         "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
@@ -139,7 +139,7 @@ def sample(binary, reference, sdk, root, profile, rows):
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
             assert ready.is_file(), (root / "daemon.log").read_text()
-            return exercise(json.loads(ready.read_text()), root, rows)
+            return observe(json.loads(ready.read_text()), root, rows)
         finally:
             (root / "release").touch(exist_ok=True)
             child.stdin.close()

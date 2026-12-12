@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Data: absent, null, empty, string
+Json: object, array, missing, null, number, text, boolean
