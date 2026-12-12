@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Name: queue, schedule, http, unknown, empty, slash, nested, escapedQueue, escapedSchedule, escapedSlash, escapedColon, invalidEscape, long, extraColon, wrongVerb
+Payload: malformed, empty, object, invalidTask, missing, present
+Query: none, suffix
+IF [Name] = "queue" THEN [Payload] IN {"malformed", "invalidTask", "missing"};
+IF [Name] = "schedule" THEN [Payload] = "malformed";
