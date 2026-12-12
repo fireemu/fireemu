@@ -1117,10 +1117,7 @@ static void up_owned_free(up_owned_t *o) {
  * the error. */
 static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owned_t *o) {
   char err[512] = {0};
-  if (!femu_config_load(path, &o->config, print_config_note, (void *)(uintptr_t)path, err, sizeof(err))) {
-    fprintf(stderr, "error: %s: %s\n", path, err);
-    return false;
-  }
+  if (!femu_config_load_cli(path, &o->config, print_config_note, (void *)(uintptr_t)path, NULL, NULL)) return false;
   o->has_config = true;
   const femu_config_t *c = &o->config;
   if (c->has_http_port) cfg->http_port = c->http_port;

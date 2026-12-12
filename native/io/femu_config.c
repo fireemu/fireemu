@@ -37,6 +37,8 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
+#include "femu_appcheck_text.h"
+#include "femu_ps_error.h"
 #include "femu_crypto.h"
 #include "femu_services.h"
 #include "femu_json.h"
@@ -56,6 +58,7 @@ typedef struct {
   size_t err_cap;
   femu_config_note_fn_t note;
   void *note_ctx;
+  femu_ps_buf_t *detail;
 } cfg_ctx_t;
 
 static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
@@ -65,6 +68,44 @@ static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
     (void)vsnprintf(c->err, c->err_cap, fmt, ap);
     va_end(ap);
   }
+  return false;
+}
+
+/* Rust's CLI escapes controls and format characters but leaves quotes and backslashes alone. */
+static void cfg_diagnostic_text(femu_ps_buf_t *out, femu_slice_t text) {
+  size_t start = 0U;
+  for (size_t at = 0U; at < text.len;) {
+    size_t step;
+    uint32_t scalar = femu_ps_utf8_scalar_at(text.ptr, text.len, at, &step);
+    if (step == 0U) {
+      /* JSON strings are valid UTF-8. Preserve undecodable file name bytes. */
+      ++at;
+      continue;
+    }
+    if (femu_appcheck_escape_scalar(scalar)) {
+      femu_ps_buf_bytes(out, text.ptr + start, at - start);
+      if (scalar == 0U) femu_ps_buf_str(out, "\\0");
+      else if (scalar == '\n') femu_ps_buf_str(out, "\\n");
+      else if (scalar == '\r') femu_ps_buf_str(out, "\\r");
+      else if (scalar == '\t') femu_ps_buf_str(out, "\\t");
+      else {
+        char escape[16];
+        (void)snprintf(escape, sizeof(escape), "\\u{%x}", (unsigned)scalar);
+        femu_ps_buf_str(out, escape);
+      }
+      start = at + step;
+    }
+    at += step;
+  }
+  if (start < text.len) femu_ps_buf_bytes(out, text.ptr + start, text.len - start);
+}
+
+/* Keep the caller's bounded C-string API. CLI diagnostics have a separate, growable destination. */
+static bool cfg_fail_text(cfg_ctx_t *c, const char *prefix, femu_slice_t text, const char *suffix) {
+  if (c->detail == NULL) return cfg_fail(c, "%s%.*s%s", prefix, (int)text.len, (const char *)text.ptr, suffix);
+  femu_ps_buf_str(c->detail, prefix);
+  cfg_diagnostic_text(c->detail, text);
+  femu_ps_buf_str(c->detail, suffix);
   return false;
 }
 
@@ -233,6 +274,11 @@ static bool check_known(cfg_ctx_t *c, const char *section, const femu_json_val_t
   for (size_t i = 0U; i < obj->u.object_val.count; i++) {
     femu_slice_t key = obj->u.object_val.members[i].key;
     if (!key_in(key, keys, count)) {
+      if (c->detail != NULL) {
+        femu_ps_buf_str(c->detail, "unknown config key ");
+        femu_ps_buf_str(c->detail, section);
+        return cfg_fail_text(c, ".", key, "");
+      }
       return cfg_fail(c, "unknown config key %s.%.*s", section, (int)key.len, (const char *)key.ptr);
     }
   }
@@ -1318,7 +1364,7 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
     femu_appcheck_mode_t mode = FEMU_APPCHECK_MODE_OFF;
     bool valid = femu_appcheck_parse_mode(entry->value, &mode);
     uint32_t problem = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, disabled != NULL);
-    if (problem == 1U) return cfg_fail(c, "unknown config key appCheck.services.%.*s", (int)key.len, (const char *)key.ptr);
+    if (problem == 1U) return cfg_fail_text(c, "unknown config key appCheck.services.", key, "");
     if (problem == 2U) {
       return cfg_fail(c, "appCheck.services.%.*s must be one of off, unenforced, enforced", (int)key.len, (const char *)key.ptr);
     }
@@ -1336,12 +1382,7 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   const femu_json_val_t *ac = member(root, "appCheck");
   if (ac == NULL) return true;
   if (ac->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "appCheck must be an object");
-  for (size_t i = 0U; i < ac->u.object_val.count; i++) {
-    femu_slice_t key = ac->u.object_val.members[i].key;
-    if (!key_in(key, k_appcheck_keys, COUNT_OF(k_appcheck_keys))) {
-      return cfg_fail(c, "unknown config key appCheck.%.*s", (int)key.len, (const char *)key.ptr);
-    }
-  }
+  if (!check_known(c, "appCheck", ac, k_appcheck_keys, COUNT_OF(k_appcheck_keys))) return false;
   const femu_json_val_t *enabled = member(ac, "enabled");
   if (enabled != NULL && enabled->kind != FEMU_JSON_BOOL) return cfg_fail(c, "appCheck.enabled must be a boolean");
   /* A block asks for production's rule (registered tokens) unless it says otherwise. */
@@ -1625,32 +1666,24 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->pubsub_project_number_count = 0U;
 }
 
-static bool config_parse_document(femu_slice_t text,
-                       bool is_toml,
-                       const char *label,
-                       femu_config_t *out,
-                       femu_config_note_fn_t note,
-                       void *note_ctx,
-                       char *err,
-                       size_t err_cap,
-                       femu_arena_t *inspection_arena,
-                       femu_json_val_t *inspection_root) {
+static bool config_parse_document(femu_slice_t text, bool is_toml, const char *label, cfg_ctx_t *c,
+                                  femu_arena_t *inspection_arena, femu_json_val_t *inspection_root) {
+  femu_config_t *out = c->cfg;
   memset(out, 0, sizeof(*out));
   femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&out->profile, false);
   out->require_demo_prefix = true;
   out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
-  if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(&c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
-  if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(&c, "config holds a NUL byte");
+  if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
+  if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(c, "config holds a NUL byte");
   femu_arena_t scratch;
   femu_arena_t *arena = inspection_arena != NULL ? inspection_arena : &scratch;
-  if (inspection_arena == NULL && !femu_arena_init(arena, 65536U)) return cfg_fail(&c, "out of memory");
+  if (inspection_arena == NULL && !femu_arena_init(arena, 65536U)) return cfg_fail(c, "out of memory");
   femu_slice_t json = text;
   bool ok = true;
   if (inspection_arena != NULL && !is_toml && text.len > 0U) {
     uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, text.len);
-    if (copy == NULL) ok = cfg_fail(&c, "out of memory");
+    if (copy == NULL) ok = cfg_fail(c, "out of memory");
     else {
       memcpy(copy, text.ptr, text.len);
       json = femu_slice_from_bytes(copy, text.len);
@@ -1658,15 +1691,15 @@ static bool config_parse_document(femu_slice_t text,
   }
   if (is_toml) {
     if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
-      ok = cfg_fail(&c, "config is not UTF-8");
+      ok = cfg_fail(c, "config is not UTF-8");
     } else {
-      ok = femu_config_toml_to_json(text, label, arena, &json, err, err_cap);
+      ok = femu_config_toml_to_json(text, label, arena, &json, c->err, c->err_cap);
     }
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
-  if (ok && femu_json_parse_unsigned(json, arena, opts, &root) != FEMU_JSON_OK) ok = cfg_fail(&c, "config does not parse");
-  if (ok) ok = read_document(&c, &root, arena);
+  if (ok && femu_json_parse_unsigned(json, arena, opts, &root) != FEMU_JSON_OK) ok = cfg_fail(c, "config does not parse");
+  if (ok) ok = read_document(c, &root, arena);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok) femu_config_destroy(out);
@@ -1675,7 +1708,8 @@ static bool config_parse_document(femu_slice_t text,
 
 bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_config_t *out,
                        femu_config_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
-  return config_parse_document(text, is_toml, label, out, note, note_ctx, err, err_cap, NULL, NULL);
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL};
+  return config_parse_document(text, is_toml, label, &c, NULL, NULL);
 }
 
 static bool ends_with_toml(const char *path) {
@@ -1691,42 +1725,56 @@ static bool ends_with_toml(const char *path) {
   return true;
 }
 
-static bool config_load_document(const char *path,
-                      femu_config_t *out,
-                      femu_config_note_fn_t note,
-                      void *note_ctx,
-                      char *err,
-                      size_t err_cap,
-                      femu_arena_t *inspection_arena,
-                      femu_json_val_t *inspection_root) {
-  memset(out, 0, sizeof(*out));
-  femu_profile_init(&out->profile);
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx};
+static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *inspection_arena,
+                                 femu_json_val_t *inspection_root) {
+  memset(c->cfg, 0, sizeof(*c->cfg));
+  femu_profile_init(&c->cfg->profile);
   FILE *fp = fopen(path, "rb");
-  if (fp == NULL) return cfg_fail(&c, "cannot read: %s", strerror(errno));
+  if (fp == NULL) return cfg_fail(c, "cannot read: %s", strerror(errno));
   char *buf = (char *)malloc((size_t)FEMU_CONFIG_MAX_BYTES + 1U);
   if (buf == NULL) {
     fclose(fp);
-    return cfg_fail(&c, "out of memory");
+    return cfg_fail(c, "out of memory");
   }
   size_t n = fread(buf, 1U, (size_t)FEMU_CONFIG_MAX_BYTES + 1U, fp);
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
-  bool ok = read_failed ? cfg_fail(&c, "cannot read: I/O error")
+  bool ok = read_failed ? cfg_fail(c, "cannot read: I/O error")
                         : config_parse_document(femu_slice_from_bytes((const uint8_t *)buf, n), ends_with_toml(path), path,
-                                            out, note, note_ctx, err, err_cap, inspection_arena, inspection_root);
+                                            c, inspection_arena, inspection_root);
   free(buf);
   return ok;
 }
 
 bool femu_config_load(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                       char *err, size_t err_cap) {
-  return config_load_document(path, out, note, note_ctx, err, err_cap, NULL, NULL);
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL};
+  return config_load_document(path, &c, NULL, NULL);
 }
 
 bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
                                char *err, size_t err_cap) {
-  return config_load_document(path, out, NULL, NULL, err, err_cap, arena, document);
+  cfg_ctx_t c = {out, err, err_cap, NULL, NULL, NULL};
+  return config_load_document(path, &c, arena, document);
+}
+
+bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                          femu_arena_t *arena, femu_json_val_t *document) {
+  char err[512] = {0};
+  femu_ps_buf_t detail;
+  femu_ps_buf_init(&detail);
+  cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail};
+  bool ok = config_load_document(path, &c, arena, document);
+  if (!ok) {
+    femu_ps_buf_t label;
+    femu_ps_buf_init(&label);
+    cfg_diagnostic_text(&label, femu_slice_from_cstr(path));
+    const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
+    fprintf(stderr, "error: %s: %s\n", label.failed || label.ptr == NULL ? "" : label.ptr, message);
+    femu_ps_buf_free(&label);
+  }
+  femu_ps_buf_free(&detail);
+  return ok;
 }
 
 /* --- TOML subset --- */

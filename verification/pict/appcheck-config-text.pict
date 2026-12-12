@@ -1,0 +1,5 @@
+Section: block, services, firstApp, lastApp
+Text: plain, utf8, embeddedNul, leadingNul, trailingNul, control
+Message: short, fit, boundary, over, long
+Profile: default, strict, emulator
+Encoding: literal, escaped

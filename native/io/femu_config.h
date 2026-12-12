@@ -129,6 +129,10 @@ bool femu_config_load(const char *path,
                       char *err,
                       size_t err_cap);
 
+/* Loads a CLI configuration and emits one diagnostic on failure. Pass both inspection arguments for config show. */
+bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                          femu_arena_t *arena, femu_json_val_t *document);
+
 void femu_config_destroy(femu_config_t *cfg);
 
 /* Recognizes the plain major.minor.patch portion of a release schema URL. */

@@ -578,8 +578,7 @@ int femu_cli_config_show(int argc, char **argv) {
   }
   femu_config_t cfg;
   femu_json_val_t document;
-  if (!femu_config_load_for_show(path, &cfg, &arena, &document, err, sizeof(err))) {
-    fprintf(stderr, "error: %s: %s\n", path, err);
+  if (!femu_config_load_cli(path, &cfg, NULL, NULL, &arena, &document)) {
     femu_arena_destroy(&arena);
     return 1;
   }
