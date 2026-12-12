@@ -1,0 +1,6 @@
+Size	Other	Value	Layout
+maxStoredBytes	defaultBucket	zero	sizeFirst
+maxStoredBytes	defaultBucket	zero	sizeLast
+spillObjectBytes	undeclaredBuckets	negative	toml
+maxObjectBytes	buckets	zero	sizeFirst
+bufferedBodyBudgetBytes	publicBuckets	string	sizeLast
