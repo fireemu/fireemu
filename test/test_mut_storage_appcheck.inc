@@ -212,9 +212,12 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
   char err[256];
   femu_slice_t body;
 
-  /* Stored text: a space and a no-break space are text; U+001F and the C1 controls U+0080 and U+009F are not,
-   * also as the last character. */
+  /* Configured IDs preserve all nonzero UTF-8 bytes, including C0 and C1 controls. */
   static const char *const k_accepted[] = {
+      MAC_ONE_APP("p\\u001f", "1", "a"),
+      MAC_ONE_APP("p", "1", "a\\u0080"),
+      MAC_ONE_APP("p", "1", "a\\u009f"),
+      MAC_ONE_APP("p", "1", "a\\u0080b"),
       MAC_ONE_APP("p q", "1", "a"),
       MAC_ONE_APP("p", "1", "a\\u00a0"),
       MAC_ONE_APP("p", "12345678901234567890123456789012", "a"), /* 32 digits: the longest number */
@@ -235,10 +238,11 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
     CHECK(femu_appcheck_is_served(ac));
   }
   static const char *const k_refused[] = {
-      MAC_ONE_APP("p\\u001f", "1", "a"),
-      MAC_ONE_APP("p", "1", "a\\u0080"),
-      MAC_ONE_APP("p", "1", "a\\u009f"),
-      MAC_ONE_APP("p", "1", "a\\u0080b"),
+      MAC_ONE_APP("\\u0000p", "1", "a"),
+      MAC_ONE_APP("p\\u0000", "1", "a"),
+      MAC_ONE_APP("p", "1", "\\u0000a"),
+      MAC_ONE_APP("p", "1", "a\\u0000"),
+      MAC_ONE_APP("p", "1", "a\\u0000b"),
       MAC_ONE_APP("p", "123456789012345678901234567890123", "a"), /* 33 digits */
       MAC_ONE_APP("p", "1/", "a"),
       MAC_ONE_APP("p", "1:", "a"),
