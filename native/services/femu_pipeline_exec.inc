@@ -182,10 +182,8 @@ static bool fs_pipeline_remove_field(femu_fs_doc_t *doc, femu_slice_t path, femu
   }
 }
 
-enum { FS_PIPELINE_MAX_STAGES = 4 };
-
 typedef struct {
-  const femu_json_val_t *removals[FS_PIPELINE_MAX_STAGES];
+  const femu_json_val_t *stages;
   size_t sort;
   bool has_removals;
 } fs_pipeline_plan_t;
@@ -193,9 +191,13 @@ typedef struct {
 /* Deletion preserves cardinality, so each window can run first. Sorting must see exactly the earlier deletions. */
 static bool fs_pipeline_apply_removals(const fs_pipeline_plan_t *plan, bool before, femu_fs_doc_t *docs,
                                        size_t count, femu_arena_t *arena) {
-  for (size_t i = 1U; i < FS_PIPELINE_MAX_STAGES; i++) {
-    const femu_json_val_t *params = plan->removals[i];
-    if (!params || !femu_pipeline_remove_due(i, plan->sort, before)) continue;
+  /* Borrow the validated stages for both passes. No second index or fixed stage limit is needed. */
+  for (size_t i = 1U; i < plan->stages->u.array_val.count; i++) {
+    if (!femu_pipeline_remove_due(i, plan->sort, before)) continue;
+    const femu_json_val_t *step = &plan->stages->u.array_val.items[i];
+    const femu_json_val_t *op = femu_json_object_get(step, femu_slice_from_cstr("name"));
+    if (!femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"))) continue;
+    const femu_json_val_t *params = femu_json_object_get(step, femu_slice_from_cstr("args"));
     for (size_t j = 0U; j < params->u.array_val.count; j++) {
       const femu_json_val_t *arg = &params->u.array_val.items[j];
       const femu_json_val_t *field = femu_json_object_get(arg, femu_slice_from_cstr("fieldReferenceValue"));
@@ -227,7 +229,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (root.u.object_val.count != 1U || !fs_pipeline_empty_options(structured, 1U) ||
       !pipeline || pipeline->kind != FEMU_JSON_OBJECT || pipeline->u.object_val.count != 1U ||
-      !stages || stages->kind != FEMU_JSON_ARRAY || (stages->u.array_val.count < 1U || stages->u.array_val.count > FS_PIPELINE_MAX_STAGES))
+      !stages || stages->kind != FEMU_JSON_ARRAY || stages->u.array_val.count < 1U)
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   const femu_json_val_t *stage = &stages->u.array_val.items[0];
   const femu_json_val_t *name = femu_json_object_get(stage, femu_slice_from_cstr("name"));
@@ -242,7 +244,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       ref->u.str_val.len < 2U || ref->u.str_val.ptr[0] != '/' || memchr(ref->u.str_val.ptr + 1U, '/', ref->u.str_val.len - 1U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
-  fs_pipeline_plan_t plan = {0};
+  fs_pipeline_plan_t plan = {.stages = stages};
   bool descending = false, sort_name = false, missing_name = false;
   femu_slice_t sort_field = femu_slice_from_cstr("");
   const femu_json_val_t *selection = NULL;
@@ -256,7 +258,6 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"))) {
       if (selection || !fs_pipeline_remove_valid(params))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
-      plan.removals[i] = params;
       plan.has_removals = true;
       continue;
     }
