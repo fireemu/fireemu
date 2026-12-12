@@ -289,6 +289,9 @@ schedule_tlc_violation ListenRefresh Leak Retained
 schedule_tlc ListenIds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenIds highest FirstFree
 schedule_tlc_violation ListenIds forget Ownership
+schedule_tlc FunctionsTaskLookup "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsTaskLookup alias NameOwnership
+schedule_tlc_violation FunctionsTaskLookup selector Selection
 schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenCoalescing Forget FinalValue
 schedule_tlc_violation ListenCoalescing Mix Snapshot

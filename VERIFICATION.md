@@ -705,6 +705,8 @@ Blank Storage metadata is handled before looking up or changing the destination.
 
 Functions waits for ordinary event retries in both idle scopes. Only task retries strictly in the future may be skipped by runnable scope. The deadline predicate is proved in PAL, including equality. CBMC checks up to three active records. FunctionsRetryIdle models ordinary, deferred and due retries, with a negative check for each. The differential compares the public status, scope and error code where applicable. It does not establish equality of every diagnostic field.
 
+In the emulator profile, a task retains its full name within a queue. A manual run can match either that name or its last path segment. PAL verifies the two offsets and key size arithmetic. CBMC checks a name of zero to four arbitrary bytes, two names sharing a leaf, a third task in a different queue and the ownership of history copies. FunctionsTaskLookup models retention, reuse and release for four tasks. The public SDK comparison also exercises generated names and a completed task.
+
 ## Live Listen responses under flow control
 
 Both transports allocate the smallest free positive target ID. PAL checks the first gap and admission priority, including the strict restriction on mixing assigned and explicit IDs. It proves progress of each loop iteration and the result on return. CBMC checks completion for arrays of up to five entries. ListenIds checks ID ownership and reuse. The public comparison includes ProtoJSON integer diagnostics and expectedCount for document targets. Query resume counts remain outside this comparison.
