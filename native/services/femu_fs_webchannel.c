@@ -704,6 +704,7 @@ void femu_wc_session_fail(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t grp
 
 void femu_wc_session_refuse(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t code, const char *message,
                             uint64_t now_ms) {
+  if (s->terminated) return;
   clear_outbound(hub, s);
   s->next_aid = s->committed_aid;
   s->stream_ended = false;

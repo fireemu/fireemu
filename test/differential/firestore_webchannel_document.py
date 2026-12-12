@@ -226,6 +226,16 @@ def check_unsupported(binary):
         [(_, [message])] = frames(body)
         assert message["error"]["status"] == "UNIMPLEMENTED", message
 
+        status, _, body = request(host, "PATCH", "/v1/" + DOCUMENT,
+                                  json.dumps({"fields": {"n": {"integerValue": "17"}}}))
+        assert status == 200, (status, body)
+        subscription = Subscription(host, add_target())
+        subscription.forward({"database": DATABASE, "addTarget": {
+            "targetId": 3, "query": {"parent": DATABASE + "/documents", "structuredQuery": {}},
+        }})
+        messages = subscription.poll()
+        assert len(messages) == 1 and messages[0]["error"]["status"] == "UNIMPLEMENTED", messages
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

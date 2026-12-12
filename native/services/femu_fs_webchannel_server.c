@@ -311,7 +311,7 @@ static bool wc_send_listen_frames(femu_wc_hub_t *hub, femu_wc_session_t *s, cons
     size_t consumed = 0U;
     if (femu_grpc_parse_message(femu_slice_from_bytes(framed + pos, len - pos), &pb, &consumed) != FEMU_WIRE_OK ||
         consumed == 0U || !femu_services_wc_listen_response(pb, strict, arena, &payload)) return false;
-    if (!femu_wc_session_push(hub, s, payload, now_ms)) return true; /* The hub already closed the stream. */
+    if (!femu_wc_session_push(hub, s, payload, now_ms)) return false;
     pos += consumed;
   }
   return true;
@@ -360,19 +360,20 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
     message = "Could not encode Listen response";
   }
 done:
-  if (code != FEMU_GRPC_OK) femu_wc_session_fail(hub, s, code, message, now_ms);
+  if (code != FEMU_GRPC_OK) femu_wc_session_refuse(hub, s, code, message, now_ms);
   free(framed);
 }
 
 static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t json,
                               uint64_t now_ms, uint32_t *code, const char **message) {
+  (void)code;
+  (void)message;
   if (femu_wc_session_kind(s) != FEMU_WC_LISTEN) return false; /* Keep the transport's unsupported status for Write. */
   wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
-    *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
-    *message = "Out of memory";
-    return false;
+    femu_wc_session_refuse(hub, s, FEMU_GRPC_RESOURCE_EXHAUSTED, "Out of memory", now_ms);
+    return true;
   }
   wc_server_state_t *st = (wc_server_state_t *)ctx;
   wc_listen_apply(st, hub, s, listen, &json, wc_now(st), now_ms, &arena);
@@ -401,7 +402,7 @@ static void wc_sync_listen(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s) 
   if (!listen || !listen->stream) return;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
-    femu_wc_session_fail(hub, s, FEMU_GRPC_RESOURCE_EXHAUSTED, "Out of memory", sync->now_ms);
+    femu_wc_session_refuse(hub, s, FEMU_GRPC_RESOURCE_EXHAUSTED, "Out of memory", sync->now_ms);
     return;
   }
   wc_listen_apply(sync->state, hub, s, listen, NULL, sync->now, sync->now_ms, &arena);
