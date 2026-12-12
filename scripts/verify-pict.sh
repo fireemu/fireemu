@@ -14,16 +14,23 @@ if [ ! -x "$pict_check" ]; then
   exit 1
 fi
 
-update=${1:-}
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+mode=${1:-}
+case "$mode" in
+  ""|--update|--no-cache|--receipt-check) ;;
+  *) echo "Unknown option: $mode (supported: --update, --no-cache)" >&2; exit 1 ;;
+esac
 
-for model in verification/pict/*.pict; do
+if [ -z "$mode" ] && [ "${FEMU_PICT_CACHE:-0}" = 1 ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 scripts/pict-cache.py "$pict_bin" "$pict_check" verification/pict/*.pict
+fi
+
+check_model() {
+  model=$1
+  gen=$2
   base=${model%.pict}
-  name=$(basename "$base")
+  name=${base##*/}
   seed="${base}.seed.tsv"
   out="${base}.tsv"
-  gen="$tmp/${name}.tsv"
   # A model can declare its required global generation order. PICT ignores the comment.
   order=$(sed -n 's/^# pict-order: //p' "$model")
   set --
@@ -37,10 +44,22 @@ for model in verification/pict/*.pict; do
   else
     "$pict_bin" "$model" "$@" > "$gen"
   fi
-  if [ "$update" = "--update" ]; then
+  if [ "$mode" = "--update" ]; then
     cp "$gen" "$out"
   else
     diff -u "$out" "$gen"
   fi
   echo "[pict] $name ... OK"
+}
+
+if [ "$mode" = "--receipt-check" ]; then
+  check_model "$2" "$3"
+  exit
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+for model in verification/pict/*.pict; do
+  base=${model%.pict}
+  check_model "$model" "$tmp/${base##*/}.tsv"
 done

@@ -1,0 +1,9 @@
+Mode	Receipt	Inputs
+Default	Missing	Same
+Cached	Missing	Same
+Cached	Valid	Same
+Cached	Valid	Changed
+Cached	Valid	Invalid
+Cached	Damaged	Same
+Bypass	Valid	Same
+Update	Valid	Changed
