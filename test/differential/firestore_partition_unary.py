@@ -37,6 +37,9 @@ def payload(scope, kind, order, option):
 
 
 def cases(rows, profile):
+    for size in (-2147483649, -2147483648, 2147483647, 2147483648):
+        for value in (size, str(size)):
+            yield "group", {**payload("group", "none", "key", "default"), "partitionCount": "1", "pageSize": value}
     for row in rows:
         if row["Profile"] == profile:
             scope = row["Scope"]

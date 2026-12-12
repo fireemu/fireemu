@@ -2070,10 +2070,12 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_request_numbers(void) {
       {"2147483647", NULL},
       {"\"2147483647\"", NULL},
       {"\"3\"", NULL},
-      {"2147483648", "Invalid argument"},
-      {"\"2147483648\"", "Invalid argument"},
+      {"2147483648", "pageSize must be an int32"},
+      {"\"2147483648\"", "pageSize must be an int32"},
       {"-2147483648", "Page size must be nonnegative."},
-      {"-2147483649", "Invalid argument"},
+      {"-2147483649", "pageSize must be an int32"},
+      {"\"-2147483649\"", "pageSize must be an int32"},
+      {"\"-2147483648\"", "Page size must be nonnegative."},
   };
   for (size_t i = 0U; i < sizeof(kSizes) / sizeof(kSizes[0]); i++) {
     char body[512];
