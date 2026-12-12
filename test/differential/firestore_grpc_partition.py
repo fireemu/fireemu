@@ -45,6 +45,32 @@ def query(scope="group", predicate="none", order="implicit", cursor="none", opti
     return request
 
 
+def boundary_cases():
+    def order(field, *directions):
+        return lf(4, lf(1, lf(2, field)) + b"".join(vf(2, value) for value in directions))
+
+    def unary(field):
+        return lf(3, vf(1, 3) + lf(2, lf(2, field)))
+
+    def composite(*filters):
+        return lf(3, lf(1, vf(1, 1) + b"".join(lf(2, item) for item in filters)))
+
+    group = lf(2, lf(2, "items") + vf(3, 1))
+    for value in (-(1 << 31), (1 << 31) - 1):
+        yield str(value), group + order("__name__", value)
+    yield "last direction", group + order("__name__", 3, 0)
+    yield "bad last direction", group + order("__name__", 1, 3)
+    yield "direct kindless", lf(2, b"")
+    yield "two duplicate fields", group + order("x") + order("a") + order("x") + order("a")
+    yield "different long paths", group + order("f." * 32 + "x") + order("f." * 32 + "y")
+    yield "same quoted field", group + order("a") + order("`" + "a" + "`")
+    yield "empty field", group + order("")
+    yield "implicit direction", group + order("__name__")
+    yield "sorted non-key fields", composite(unary("z"), unary("a"))
+    yield "empty composite", composite()
+    yield "long field", lf(3, unary("f" * 1025))
+
+
 def observe(binary, profile, reference, inputs):
     with TemporaryDirectory() as folder, server(binary, profile, reference) as host:
         return [grpc(host, "PartitionQuery", request, Path(folder)) for request in inputs]
@@ -71,6 +97,9 @@ def main():
                               rng.choice(["none", "startNumber", "endTwo"]), rng.choice(["normal", "badToken"]),
                               "nested.n" + str(rng.randrange(10000))])
         inputs = [query(*case) for case in cases]
+        for label, body in boundary_cases():
+            cases.append([label])
+            inputs.append(lf(1, RESOURCE) + lf(2, body) + vf(3, 2))
         expected = observe(args.reference.resolve(), profile, True, inputs)
         actual = observe(args.native.resolve(), profile, False, inputs)
         first, token = (expected[inputs.index(query(predicate="isNull", option=opt))] for opt in ("normal", "badToken"))
