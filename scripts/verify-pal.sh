@@ -149,7 +149,7 @@ verify_kernel "femu_crypto" "native/crypto/femu_crypto.c" \
 
 # 7. femu_clock.{h,c} (5 kernels)
 verify_kernel "femu_clock" "native/io/femu_clock.c" \
-  femu_i128_cmp_limbs femu_u128_checked_add_limbs femu_is_leap_year_u32 femu_days_in_month_u32 femu_valid_rfc3339_fields
+  femu_i128_cmp_limbs femu_u128_checked_add_limbs femu_is_leap_year_u32 femu_days_in_month_u32 femu_valid_rfc3339_fields femu_clock_extended_target
 
 # 8. femu_event_loop.{h,c} (1 kernel)
 verify_kernel "femu_event_loop" "native/io/femu_event_loop.c" \
@@ -330,7 +330,7 @@ verify_kernel "femu_auth_artifact_defaults" "native/services/femu_auth_artifact_
 verify_kernel "femu_auth_artifact_providers" "native/services/femu_auth_artifact_providers.h" femu_auth_artifact_provider
 verify_kernel "femu_auth_settings" "native/services/femu_auth_settings_pal.h" femu_auth_settings_envelope femu_auth_settings_members
 verify_kernel "femu_fn_clock" "native/functions/femu_fn_clock.h" femu_fn_clock_outbox_ms
-verify_kernel "femu_calendar_duration" "native/io/femu_calendar_duration.h" femu_calendar_digit_fits femu_calendar_clamp_day femu_calendar_next_month femu_calendar_can_rewind
+verify_kernel "femu_calendar_duration" "native/io/femu_calendar_duration.h" femu_calendar_digit_fits femu_calendar_clamp_day femu_calendar_next_month femu_calendar_can_rewind femu_clock_delta_unit
 verify_kernel "femu_config_number" "native/io/femu_config_number.h" femu_config_number_issue
 verify_kernel "cli_toml_number" "native/io/femu_toml_number.h" femu_toml_digit femu_toml_digits_end femu_toml_append
 verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content

@@ -1525,6 +1525,11 @@ static int cmd_up(int argc, char **argv) {
     return discovered ? 1 : 2;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
+  cfg.extended_appcheck_clock = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK &&
+                                !selection.hosting && !selection.eventarc;
+  for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
+    if (selection.named[i]) cfg.extended_appcheck_clock = false;
+  }
   if (selection.hosting) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
     free(appcheck_config);

@@ -439,7 +439,7 @@ static femu_session_registry_t *registry_of(femu_server_t *srv) {
 static bool reply_session_clock(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session,
                                 const femu_session_registry_t *reg, femu_i128_t now) {
   char rfc[FEMU_RFC3339_MAX_BYTES];
-  if (femu_format_rfc3339(now, false, rfc, NULL) != FEMU_CLOCK_OK) memcpy(rfc, "out-of-range", 13U);
+  if (femu_format_control_instant(now, rfc) != FEMU_CLOCK_OK) memcpy(rfc, "out-of-range", 13U);
   out_t o;
   (void)out_init(&o, &srv->scratch_arena, 256U + FEMU_RFC3339_MAX_BYTES);
   char text[192 + FEMU_RFC3339_MAX_BYTES];
@@ -789,7 +789,7 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
     return route_error(srv, reply, 400U, kSnapshotNameRequired);
   }
   char clock[FEMU_RFC3339_MAX_BYTES];
-  if (femu_format_rfc3339(now, false, clock, NULL) != FEMU_CLOCK_OK) memcpy(clock, "out-of-range", 13U);
+  if (femu_format_rfc3339(now, false, clock, NULL) != FEMU_CLOCK_OK) clock[0] = 0;
   bool replaced = false;
   size_t retained = 0U;
   uint64_t projected = 0U;

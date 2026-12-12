@@ -215,6 +215,17 @@ femu_clock_err_t femu_format_rfc3339(femu_i128_t instant,
                                      char out_buf[FEMU_RFC3339_MAX_BYTES],
                                      size_t *out_len);
 
+/* Control responses may use "nanos=" beyond the RFC 3339 range, up to the final signed millisecond. */
+femu_clock_err_t femu_format_control_instant(femu_i128_t instant, char out[FEMU_RFC3339_MAX_BYTES]);
+
+static inline bool femu_clock_extended_target(uint64_t seconds, uint32_t nanos)
+  _ensures(return == (seconds > 253402300799ULL && (seconds < 9223372036854775ULL ||
+                       (seconds == 9223372036854775ULL && nanos <= 807999999U))))
+{
+  return seconds > 253402300799ULL && (seconds < 9223372036854775ULL ||
+         (seconds == 9223372036854775ULL && nanos <= 807999999U));
+}
+
 /* --- Deterministic `VirtualClock` Operations (`INV-TIME-001`) --- */
 
 void femu_vclock_init_frozen(femu_vclock_t *vc, femu_i128_t start, bool has_time_source);

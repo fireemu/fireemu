@@ -34,6 +34,15 @@ static inline bool femu_calendar_can_rewind(bool forward_only, bool requested)
   return !forward_only && requested;
 }
 
+static inline uint8_t femu_clock_delta_unit(bool seconds, bool millis)
+  _ensures((return == 1) == seconds)
+  _ensures((return == 2) == (!seconds && millis))
+  _ensures((return == 0) == (!seconds && !millis))
+{
+  if (seconds) return 1U;
+  return millis ? 2U : 0U;
+}
+
 #ifndef C2PULSE
 #include "femu_slice.h"
 
@@ -103,7 +112,7 @@ static bool femu_calendar_target(femu_i128_t start, const femu_calendar_duration
                                  const femu_fn_schedule_t *zone, femu_calendar_anchor_t anchor, femu_i128_t *target) {
   __int128 nanos = femu_i128_to_native(start);
   __int128 whole = nanos / 1000000000;
-  if (whole < -62167219200LL || whole > 253402300799LL) return false;
+  if (whole < -62167219200LL || whole > 9223372036854775LL) return false;
   int64_t utc = (int64_t)whole;
   int32_t fraction = (int32_t)(nanos % 1000000000);
   if (fraction < 0) {
@@ -115,6 +124,7 @@ static bool femu_calendar_target(femu_i128_t start, const femu_calendar_duration
   __int128 months = (__int128)v[CAL_YEARS] * 12 + v[CAL_MONTHS];
   __int128 days = (__int128)v[CAL_WEEKS] * 7 + v[CAL_DAYS];
   if (months || days) {
+    if (utc > 253433923199LL) return false;
     int64_t local = femu_calendar_local(zone, utc);
     int64_t seconds = local % 86400;
     if (seconds < 0) seconds += 86400;
@@ -165,6 +175,21 @@ static const femu_json_val_t *femu_calendar_field(const femu_json_val_t *body, c
 
 static bool femu_calendar_requested(const femu_json_val_t *body) {
   return femu_calendar_field(body, "duration") || femu_calendar_field(body, "timeZone") || femu_calendar_field(body, "to");
+}
+
+static const char *femu_calendar_apply(femu_vclock_t *trial, femu_i128_t reading, femu_i128_t start,
+                                       femu_i128_t target, bool rewind, char detail[768]) {
+  femu_clock_err_t result = femu_vclock_set(trial, target, rewind, reading);
+  if (result == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
+    char a[FEMU_RFC3339_MAX_BYTES], b[FEMU_RFC3339_MAX_BYTES];
+    if (femu_format_control_instant(start, a) || femu_format_control_instant(target, b)) {
+      return "clock instant overflow";
+    }
+    snprintf(detail, 768, "clock would move backwards from %s to %s", a, b);
+    return detail;
+  }
+  if (result == FEMU_CLOCK_ERR_FORMAT_RANGE) return "clock instant is outside the configured runtime range";
+  return result == FEMU_CLOCK_OK ? NULL : "clock instant overflow";
 }
 
 static const char *femu_calendar_move(const femu_json_val_t *body, const char *fallback, bool advance, bool forward_only,
@@ -223,16 +248,47 @@ static const char *femu_calendar_move(const femu_json_val_t *body, const char *f
   bool rewind = femu_calendar_can_rewind(forward_only, allow && allow->kind == FEMU_JSON_BOOL && allow->u.bool_val);
   femu_i128_t start = femu_vclock_sample(trial, reading), target;
   if (!femu_calendar_target(start, &parsed, &rules, anchor, &target)) return "the result is outside years 0001 through 9999";
-  femu_clock_err_t result = femu_vclock_set(trial, target, rewind, reading);
-  if (result == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
-    char a[FEMU_RFC3339_MAX_BYTES], b[FEMU_RFC3339_MAX_BYTES];
-    if (femu_format_rfc3339(start, false, a, NULL) || femu_format_rfc3339(target, false, b, NULL)) {
-      return "clock instant overflow";
-    }
-    snprintf(detail, 768, "clock would move backwards from %s to %s", a, b);
-    return detail;
+  return femu_calendar_apply(trial, reading, start, target, rewind, detail);
+}
+
+/* Both endpoints plan on a private copy. Only a real move publishes the result. */
+static const char *femu_clock_plan(femu_slice_t op, const femu_json_val_t *body, bool preview, const char *fallback,
+                                   femu_vclock_t *trial, femu_i128_t reading, char detail[768]) {
+  const femu_json_val_t *move = body;
+  if (preview) {
+    const femu_json_val_t *action = femu_calendar_field(body, "action");
+    op = action && action->kind == FEMU_JSON_STRING ? action->u.str_val : femu_slice_from_cstr("");
+    move = femu_calendar_field(body, "move");
   }
-  return result == FEMU_CLOCK_OK ? NULL : "clock instant overflow";
+  bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
+  bool forward_only = femu_slice_eq(op, femu_slice_from_cstr("advanceTo"));
+  if (!advance && !forward_only && !femu_slice_eq(op, femu_slice_from_cstr("set")))
+    return "action must be advance, set or advanceTo";
+  if (!move || move->kind != FEMU_JSON_OBJECT) return "move must be a JSON object";
+  if (femu_calendar_requested(move))
+    return femu_calendar_move(move, fallback, advance, forward_only, trial, reading, detail);
+  femu_i128_t start = femu_vclock_sample(trial, reading), target;
+  if (advance) {
+    const femu_json_val_t *seconds = femu_calendar_field(move, "seconds");
+    const femu_json_val_t *millis = femu_calendar_field(move, "millis");
+    uint8_t unit = femu_clock_delta_unit(seconds && seconds->kind == FEMU_JSON_INT64,
+                                        millis && millis->kind == FEMU_JSON_INT64);
+    if (!unit) return "seconds or millis required";
+    int64_t value = unit == 1U ? seconds->u.int64_val : millis->u.int64_val;
+    if (value < 0) return "clock cannot advance by a negative duration";
+    femu_i128_t delta;
+    if (unit == 1U) delta = femu_i128_from_sec_nanos(value, 0U);
+    else if (!femu_i128_from_millis_checked(value, &delta)) return "clock overflow";
+    if (!femu_i128_checked_add(start, delta, &target)) return "clock overflow";
+    return femu_calendar_apply(trial, reading, start, target, false, detail);
+  } else {
+    const femu_json_val_t *instant = femu_calendar_field(move, "instant");
+    if (!instant || instant->kind != FEMU_JSON_STRING) return "instant required";
+    if (femu_parse_rfc3339(instant->u.str_val, &target, NULL) != FEMU_CLOCK_OK) return "instant must be RFC 3339";
+  }
+  const femu_json_val_t *allow = femu_calendar_field(move, "allowBackwards");
+  bool rewind = femu_calendar_can_rewind(forward_only, allow && allow->kind == FEMU_JSON_BOOL && allow->u.bool_val);
+  return femu_calendar_apply(trial, reading, start, target, rewind, detail);
 }
 #endif
 #endif
