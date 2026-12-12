@@ -1,0 +1,5 @@
+Field: projectId, appId
+Text: plain, newline, c0, del, c1low, c1high, c1next, quote, unicode
+Position: first, middle, last
+Size: short, exact
+Profile: emulator, strict
