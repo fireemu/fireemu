@@ -12215,17 +12215,19 @@ static femu_svc_err_t fs_rest_parse_writes(femu_services_t *svc, const femu_json
   femu_svc_err_t error = FEMU_SVC_OK;
   for (size_t i = 0U; i < count; i++) {
     fs_write_op_t discarded;
-    fs_write_op_t *op = conversion_arena == arena ? &ops[i] : &discarded;
+    fs_write_op_t *op = i < decode_count ? &ops[i] : &discarded;
     error = fs_rest_convert_write(svc, writes, i, op, arena, conversion_arena, batch);
     if (error != FEMU_SVC_OK) break;
     if (conversion_arena != arena) {
       femu_arena_reset_state(&scratch);
-    } else if (op->kind == FEMU_WOP_NONE && i + 1U < count) {
+    } else if (op->kind == FEMU_WOP_NONE && i + 1U < decode_count) {
       /* Later JSON refusals still take precedence, so convert the remaining rows without retaining their ASTs. */
+      decode_count = i + 1U;
       const size_t remaining = arena->max_total_bytes - arena->total_used;
+      /* The original arena still permits allocation-free conversion at its limit. */
+      if (remaining == 0U) continue;
       if (!femu_arena_init_bounded(&scratch, 0U, remaining)) return FEMU_SVC_ERR_OOM;
       conversion_arena = &scratch;
-      decode_count = i + 1U;
     }
   }
   if (conversion_arena != arena) femu_arena_destroy(&scratch);
