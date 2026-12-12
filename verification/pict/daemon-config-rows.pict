@@ -1,0 +1,6 @@
+Service: storage, database, pubsub, tasks
+Base: absent, zero, fixed, max
+Overlay: none, empty, host, zero, fixed, same, max
+Format: json, toml
+Profile: emulator, strict, exact
+IF [Overlay] = "same" THEN [Base] <> "absent";

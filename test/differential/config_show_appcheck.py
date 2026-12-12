@@ -203,11 +203,11 @@ with tempfile.TemporaryDirectory() as directory:
     (config.parent / "firebase.json").write_text(json.dumps({"emulators": {"firestore": {"port": 8282}}}))
     reference = run(args.reference.resolve(), config, "all")
     native = run(args.native.resolve(), config, "all")
-    port_rows = {key for key in PRIORITY_KEYS if key.startswith("daemon.") and key.endswith("Port")}
+    port_rows = {"daemon.httpPort", "daemon.firestorePort", "daemon.functionsPort"}
     assert native.keys() == (APP_KEYS | PRIORITY_KEYS) - port_rows
     assert reference["daemon.firestorePort"]["value"] == 8282
     assert native == {key: reference[key] for key in native}
-    print("Firebase overlay: displayed rows match; six unresolved port rows stay omitted")
+    print("Firebase overlay: displayed rows match; three unresolved port rows stay omitted")
     verify_schema(args, config)
 
 print(f"{len(rows)} cases, {matches} matching rows, no differences")
