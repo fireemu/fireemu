@@ -36,13 +36,20 @@ def query(criterion, ascending=False):
     return query_target(ROOT, result)
 
 
+def encode_value(value):
+    if "integerValue" in value:
+        return vf(2, int(value["integerValue"]))
+    if "arrayValue" in value:
+        return lf(9, b"".join(lf(1, encode_value(item)) for item in value["arrayValue"]["values"]))
+    return lf(17, value["stringValue"])
+
+
 def encode_target(criterion, ascending):
     field = lf(1, lf(2, criterion["field"]["fieldPath"])) if "field" in criterion else b""
     if "op" in criterion:
         field += vf(2, criterion["op"])
     if "value" in criterion:
-        value = criterion["value"]
-        field += lf(3, (vf(2, int(value["integerValue"])) if "integerValue" in value else lf(17, value["stringValue"])))
+        field += lf(3, encode_value(criterion["value"]))
     structured = lf(2, lf(2, "items")) + lf(3, lf(2, field))
     if ascending:
         structured += lf(4, lf(1, lf(2, "__name__")) + vf(2, 1))
@@ -65,16 +72,20 @@ def document_fields(data, number):
         if tag != number:
             continue
         name = one(entry, 1).decode()
-        (kind, value), = fields(one(entry, 2))
-        if kind == 2:
-            item = {"integerValue": str(value - (1 << 64) if value >= 1 << 63 else value)}
-        elif kind == 6:
-            item = {"mapValue": {"fields": document_fields(value, 1)}}
-        else:
-            assert kind == 17, kind
-            item = {"stringValue": value.decode()}
-        result[name] = item
+        result[name] = decode_value(one(entry, 2))
     return result
+
+
+def decode_value(data):
+    (kind, value), = fields(data)
+    if kind == 2:
+        return {"integerValue": str(value - (1 << 64) if value >= 1 << 63 else value)}
+    if kind == 6:
+        return {"mapValue": {"fields": document_fields(value, 1)}}
+    if kind == 9:
+        return {"arrayValue": {"values": [decode_value(item) for tag, item in fields(value) if tag == 1]}}
+    assert kind == 17, kind
+    return {"stringValue": value.decode()}
 
 
 class Grpc:
@@ -85,14 +96,19 @@ class Grpc:
         self.process.stdin.write(base64.b64encode(encode_target(criterion, ascending)) + b"\n")
         self.process.stdin.flush()
 
+    def remove(self):
+        self.process.stdin.write(base64.b64encode(vf(3, 2)) + b"\n")
+        self.process.stdin.flush()
+        assert self.receive() == ("REMOVE", [2])
+
     def receive(self):
         line = self.process.stdout.readline()
         assert line, "Listen ended before the next snapshot"
         (tag, event), = fields(base64.b64decode(line.strip(), validate=True))
         if tag == 2:
             kind = ("NO_CHANGE", "ADD", "REMOVE", "CURRENT")[one(event, 1) or 0]
-            if kind == "REMOVE":
-                cause = one(event, 3)
+            cause = one(event, 3)
+            if cause:
                 return kind, ids(event, 2), one(cause, 1), one(cause, 2).decode()
             if kind in ("CURRENT", "NO_CHANGE"):
                 assert one(event, 6) and one(event, 4)
@@ -123,6 +139,10 @@ class WebChannel:
             self.channel = Subscription(self.host, target)
         else:
             self.channel.forward(target)
+
+    def remove(self):
+        self.channel.forward({"removeTarget": 2})
+        assert self.channel.until(bool) == [{"targetChange": {"targetChangeType": "REMOVE", "targetIds": [2]}}]
 
     def snapshot(self, timestamp):
         rows = self.channel.until(lambda batch: any(
@@ -218,6 +238,31 @@ def exercise(binary, reference, row, text):
             return transcript
 
 
+def check_operators(binary, reference, profile):
+    number = {"integerValue": "17"}
+    array = {"arrayValue": {"values": [number]}}
+    docs = {"a": {"n": number}, "b": {"n": {"integerValue": "18"}}, "c": {"n": {"integerValue": "16"}},
+            "d": {"n": array}, "e": {"other": number}}
+    cases = [
+        ("LESS_THAN", "c"), ("LESS_THAN_OR_EQUAL", "ca"), ("GREATER_THAN", "b"),
+        ("GREATER_THAN_OR_EQUAL", "ab"), ("EQUAL", "a"), ("NOT_EQUAL", "cbd"),
+        ("ARRAY_CONTAINS", "d"), ("IN", "a"), ("ARRAY_CONTAINS_ANY", "d"), ("NOT_IN", "cbd"),
+    ]
+    prefix = ROOT + "/items/"
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        at = commit(host, {prefix + key: value for key, value in docs.items()})
+        for transport in ("webchannel", "grpc"):
+            with listen(host, transport) as stream:
+                for index, (name, keys) in enumerate(cases, 1):
+                    for op in ((name, index) if transport == "webchannel" else (index,)):
+                        stream.add({"field": FIELD, "op": op, "value": array if index >= 8 else number})
+                        changes = [("change", prefix + key, docs[key], [2], []) for key in keys]
+                        events = stream.snapshot(at)
+                        assert events == [ADD, *changes, CURRENT, END], (transport, op, events)
+                        stream.remove()
+
+
 def check_errors(binary, reference, profile):
     empty = "Invalid empty property path string."
     unknown = "Unknown FieldFilter operator."
@@ -236,10 +281,21 @@ def check_errors(binary, reference, profile):
                     assert events == [("REMOVE", [2], 3, message)], (transport, criterion, events)
                 stream.add({**EQUAL, "op": 5})
                 assert stream.snapshot(at) == [ADD, change({"n": EQUAL["value"]}), CURRENT, END]
+        empty_filter = query_target(ROOT, {**SELECTOR, "where": {}})
+        rows = Subscription(host, empty_filter).until(bool)
+        assert rows == [{"targetChange": {"targetChangeType": "REMOVE", "targetIds": [2],
+                                         "cause": {"code": 3, "message": "Unknown Filter type."}}}], rows
+        channel = Subscription(host, query(EQUAL))
+        channel.until(lambda rows: any(boundary(row) for row in rows))
+        channel.forward(query({}))
+        rows = channel.until(bool)
+        assert rows == [{"targetChange": {"targetChangeType": "REMOVE", "targetIds": [2],
+                                         "cause": {"code": 6, "message": "Target ID already exists: 2"}}}], rows
         for invalid, message in [
                 ({"field": {}}, "field.fieldPath is required"),
                 ({"op": "BAD"}, "unknown field filter operator"),
                 ({"op": 2147483648}, "unknown field filter operator"),
+                ({"op": 5.5}, "unknown field filter operator"),
                 ({"op": True}, "fieldFilter.op must be a string or enum number"),
                 ({"value": {}}, "a value must have exactly one *Value key"),
                 ({"value": {"integerValue": "!"}}, 'integerValue "!" is not an int64')]:
@@ -265,8 +321,10 @@ def main():
     for profile in ("emulator", "strict"):
         if args.reference:
             check_errors(args.reference.resolve(), True, profile)
+            check_operators(args.reference.resolve(), True, profile)
         check_errors(args.native.resolve(), False, profile)
-    print(f"{len(rows)} filtered Listen histories and request and target refusals passed")
+        check_operators(args.native.resolve(), False, profile)
+    print(f"{len(rows)} filtered Listen histories, 10 field operators and request and target refusals passed")
 
 
 if __name__ == "__main__":
