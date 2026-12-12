@@ -1,9 +1,14 @@
 #include "femu_product_registry.h"
 #include "femu_appcheck.h"
+#include "femu_cli_only.h"
+#include "femu_services.h"
 
 #include "femu_ps_port.h"
 
+#include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* --- The placeholders --- */
@@ -96,59 +101,138 @@ bool femu_product_is_placeholder(femu_product_id_t id) {
 
 /* --- Which products start --- */
 
-static bool is_only_space(char ch) {
-  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+/* Bounded diagnostics for the registry API, or complete diagnostics for the two CLI callers. */
+typedef struct {
+  char *buffer;
+  size_t capacity;
+  const char *prefix;
+} only_diagnostic_t;
+
+static void only_report(only_diagnostic_t diagnostic, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  if (diagnostic.prefix != NULL) {
+    fputs(diagnostic.prefix, stderr);
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
+  } else if (diagnostic.buffer != NULL && diagnostic.capacity > 0U) {
+    (void)vsnprintf(diagnostic.buffer, diagnostic.capacity, format, args);
+  }
+  va_end(args);
 }
 
-bool femu_product_selection_parse(const char *only, femu_product_selection_t *out, char *err, size_t err_cap) {
-  static const struct {
-    const char *name;
-    unsigned target;
-  } targets[] = {{"auth", FEMU_APPCHECK_TARGET_AUTH},
-                  {"firestore", FEMU_APPCHECK_TARGET_FIRESTORE},
-                  {"storage", FEMU_APPCHECK_TARGET_STORAGE},
-                  {"functions", FEMU_APPCHECK_TARGET_FUNCTIONS},
-                  {"appcheck", FEMU_APPCHECK_TARGET_APPCHECK}};
+static femu_slice_t only_trim(const char *start, const char *end) {
+  const uint8_t *text = (const uint8_t *)start;
+  size_t len = (size_t)(end - start);
+  size_t first = len, last = len;
+  for (size_t i = 0U; i < len;) {
+    size_t remaining = len - i;
+    uint32_t space = femu_only_space_width(text[i], remaining > 1U ? text[i + 1U] : 0U, remaining > 2U ? text[i + 2U] : 0U);
+    if (space > 0U) {
+      i += space;
+    } else {
+      if (first == len) first = i;
+      last = ++i;
+    }
+  }
+  return femu_slice_from_bytes(text + first, last - first);
+}
+
+static bool only_is(femu_slice_t name, const char *expected) {
+  return femu_slice_eq(name, femu_slice_from_cstr(expected));
+}
+
+static void only_invalid(only_diagnostic_t diagnostic, femu_slice_t name, const uint8_t *colon, const uint8_t *end) {
+  static const char served[] = "auth, firestore, storage, functions, eventarc, tasks, pubsub, database, appcheck, hosting";
+  char *quoted = femu_services_debug_string(name);
+  if (quoted == NULL) {
+    only_report(diagnostic, "--only: out of memory");
+    return;
+  }
+  if (colon != NULL) {
+    size_t len = (size_t)(end - colon);
+    only_report(diagnostic, "--only: %s takes no `%.*s` qualifier; only `functions:<codebase>` and `storage:<target>` do",
+                quoted, len > INT_MAX ? INT_MAX : (int)len, (const char *)colon);
+  } else if (only_is(name, "remoteconfig") || only_is(name, "remote-config") || only_is(name, "remote_config")) {
+    only_report(diagnostic, "--only: %s is not a standalone service listener; fireemu always serves Remote Config on the control listener (/v1/projects/<project>/remoteConfig) alongside any selected service (%s)", quoted, served);
+  } else if (only_is(name, "hub") || only_is(name, "ui") || only_is(name, "logging")) {
+    only_report(diagnostic, "--only: %s is not a service emulator and cannot be selected; fireemu serves %s", quoted, served);
+  } else {
+    const char *reason = NULL;
+    if (only_is(name, "apphosting")) reason = "deferred: the App Hosting emulator is not in the active supported surface";
+    if (only_is(name, "dataconnect")) reason = "deferred: the Data Connect emulator is not in the active supported surface";
+    if (only_is(name, "extensions")) reason = "not planned: managed Firebase Extensions is deprecated and shuts down on 2027-03-31";
+    if (reason != NULL) {
+      only_report(diagnostic, "--only: %s is an official Local Emulator Suite service that fireemu does not serve (%s); fireemu serves %s", quoted, reason, served);
+    } else {
+      only_report(diagnostic, "--only: unknown service %s (%s)", quoted, served);
+    }
+  }
+  free(quoted);
+}
+
+static bool only_select(femu_slice_t item, femu_product_selection_t *selection, only_diagnostic_t diagnostic) {
+  if (item.len == 0U) return true;
+  const uint8_t *colon = memchr(item.ptr, ':', item.len);
+  const uint8_t *end = item.ptr + item.len;
+  femu_slice_t service = femu_slice_from_bytes(item.ptr, colon == NULL ? item.len : (size_t)(colon - item.ptr));
+  bool functions = only_is(service, "functions");
+  bool storage = only_is(service, "storage");
+  uint32_t qualifier = femu_only_qualifier(functions || storage, colon != NULL, colon != NULL && colon + 1U < end);
+  if (qualifier == FEMU_ONLY_MISSING) {
+    only_report(diagnostic, functions ? "--only functions:: needs a codebase name after the colon"
+                                      : "--only storage:: needs a target name after the colon");
+    return false;
+  }
+  if (qualifier == FEMU_ONLY_FORBIDDEN) {
+    only_invalid(diagnostic, service, colon, end);
+    return false;
+  }
+  if (functions) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FUNCTIONS;
+  else if (storage) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_STORAGE;
+  else if (only_is(service, "auth")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_AUTH;
+  else if (only_is(service, "firestore")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FIRESTORE;
+  else if (only_is(service, "appcheck")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_APPCHECK;
+  else if (only_is(service, "hosting")) selection->hosting = true;
+  else if (only_is(service, "eventarc")) selection->eventarc = true;
+  else {
+    for (size_t id = 0U; id < FEMU_PRODUCT_COUNT; id++) {
+      if (only_is(service, k_products[id].name)) {
+        selection->named[id] = true;
+        return true;
+      }
+    }
+    only_invalid(diagnostic, service, NULL, end);
+    return false;
+  }
+  return true;
+}
+
+static bool parse_selection(const char *only, femu_product_selection_t *out, only_diagnostic_t diagnostic) {
   memset(out, 0, sizeof(*out));
   if (only == NULL) {
     out->appcheck_targets = FEMU_APPCHECK_TARGET_ALL;
     return true;
   }
-  out->given = true;
+  femu_product_selection_t pending = {.given = true};
   const char *at = only;
   for (;;) {
     const char *end = strchr(at, ',');
     if (end == NULL) end = at + strlen(at);
-    const char *first = at, *last = end;
-    while (first < last && is_only_space(*first)) first++;
-    while (last > first && is_only_space(last[-1])) last--;
-    const char *colon = memchr(first, ':', (size_t)(last - first));
-    size_t service_len = (size_t)((colon != NULL ? colon : last) - first);
-    for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); i++) {
-      if (strlen(targets[i].name) == service_len && memcmp(first, targets[i].name, service_len) == 0) {
-        out->appcheck_targets |= targets[i].target;
-      }
-    }
-    for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
-      const char *name = k_products[id].name;
-      if (strlen(name) != service_len || memcmp(first, name, service_len) != 0) continue;
-      if (colon != NULL) {
-        /* Reference `Selection::parse`: only `functions:<codebase>` and `storage:<target>` take a qualifier. */
-        if (err != NULL && err_cap > 0U) {
-          (void)snprintf(err, err_cap,
-                         "--only: \"%s\" takes no `:%.*s` qualifier; only `functions:<codebase>` and "
-                         "`storage:<target>` do",
-                         name, (int)(last - colon - 1), colon + 1);
-        }
-        memset(out, 0, sizeof(*out));
-        return false;
-      }
-      out->named[id] = true;
-    }
+    if (!only_select(only_trim(at, end), &pending, diagnostic)) return false;
     if (*end == '\0') break;
     at = end + 1;
   }
+  *out = pending;
   return true;
+}
+
+bool femu_product_selection_parse(const char *only, femu_product_selection_t *out, char *err, size_t err_cap) {
+  return parse_selection(only, out, (only_diagnostic_t){.buffer = err, .capacity = err_cap});
+}
+
+bool femu_product_selection_cli(const char *only, femu_product_selection_t *out, const char *prefix) {
+  return parse_selection(only, out, (only_diagnostic_t){.prefix = prefix});
 }
 
 void femu_product_port_request_init(femu_product_port_request_t *r, femu_product_id_t id) {

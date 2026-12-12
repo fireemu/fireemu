@@ -32,6 +32,10 @@ def cases():
                       "auth,auth,firestore", f"{SPACE}storage{SPACE},\xa0functions:api ", 'foo"\\bar', "é\t中\nx",
                       "x\u200by", "a\x01b", "x" * 1200, "appcheck:" + "a" * 1000):
             yield command, ["--only", value]
+    yield "show", ["--only", "auth\xa0"]
+    yield "show", ["--only", "storage\u3000"]
+    yield "up", ["--config", "missing.json", "--only", "bogus"]
+    yield "up", ["--only", "tasks", "--tasks-port", "0"]
     rng = random.Random(793)
     for _ in range(32):
         tokens = [rng.choice(("", *SERVICES, *OTHER, "xyz")) + rng.choice(("", ":", ":a", ": b:c")) for _ in range(3)]
@@ -61,6 +65,9 @@ def start(binary, root, flags, reference):
             while not ready.is_file() and p.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             started = ready.is_file()
+            if started:
+                common = {"FIREBASE_CONFIG", "FIREEMU_CONTROL_TOKEN", "FIREEMU_CONTROL_URL", "GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"}
+                products = set(json.loads(ready.read_text())["environment"]) - common
             stdout, stderr = p.communicate(timeout=10)
         finally:
             if p.poll() is None:
@@ -68,7 +75,7 @@ def start(binary, root, flags, reference):
                 p.wait()
     if started:
         assert p.returncode == 0, (flags, p.returncode, stderr)
-        return 0, True
+        return 0, products
     assert p.returncode > 0, (flags, stdout, stderr)
     return p.returncode, stdout, stderr
 

@@ -44,16 +44,20 @@ extern const femu_product_ops_t femu_product_unimplemented_pubsub_ops;
 
 /* --- Which products start --- */
 
-/* What `--only` says about the products of this file. Other names are left to the caller. */
+/* Explicit product selections, including support emulators with no independent product port. */
 typedef struct {
   bool given; /* `--only` was passed */
   bool named[FEMU_PRODUCT_COUNT];
+  bool hosting, eventarc;
   unsigned appcheck_targets; /* Selected shared products, Functions, and App Check. */
 } femu_product_selection_t;
 
 /* Reads the `--only` list (`NULL`: not given). Names are separated by commas and trimmed; empty ones are skipped.
- * A product named with a `:qualifier` is refused with the reference's message in `err`. */
+ * Only functions and storage take a nonempty qualifier. On failure clear the entire selection and report the first invalid item. */
 bool femu_product_selection_parse(const char *only, femu_product_selection_t *out, char *err, size_t err_cap);
+
+/* Report the same parse errors on stderr without truncating the offending argument. */
+bool femu_product_selection_cli(const char *only, femu_product_selection_t *out, const char *prefix);
 
 /* One product's port as the sources set it, weakest first: `daemon.<name>Port`, `emulators.<name>.port`, then the
  * command line flag. */

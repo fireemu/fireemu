@@ -12,6 +12,7 @@
 #include "femu_clock.h"
 #include "femu_appcheck.h"
 #include "femu_cli_port_parser.h"
+#include "femu_cli_only.h"
 #include "femu_config_port_source.h"
 #include "femu_config.h"
 #include "femu_config_show.h"
@@ -1349,7 +1350,8 @@ static int cmd_up(int argc, char **argv) {
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   const char *requested_project = NULL;
-  const char *only_arg = NULL;
+  femu_product_selection_t selection;
+  (void)femu_product_selection_parse(NULL, &selection, NULL, 0U);
   const char *import_dir = NULL, *export_dir = NULL;
   bool export_to_import = false;
   char auto_fn_dir[512] = {0};
@@ -1361,28 +1363,31 @@ static int cmd_up(int argc, char **argv) {
    * `firebaseJson`), so the flags given beside them override what they say. */
   const char *firebase_json_flag = NULL;
   const char *config_path = NULL;
-  for (int i = 2; i + 1 < argc; i++) {
-    if (strcmp(argv[i], "--firebase-json") == 0) {
+  /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--only") == 0) {
+      if (i + 1 == argc) {
+        fprintf(stderr, "error: --only needs a list\n");
+        return 2;
+      }
+      if (!femu_product_selection_cli(argv[++i], &selection, "error: ")) return 2;
+    } else if (strcmp(argv[i], "--firebase-json") == 0 && i + 1 < argc) {
       if (firebase_json_flag != NULL) {
         fprintf(stderr, "femu_cli up: --firebase-json given twice\n");
-        up_owned_free(&owned);
         return 2;
       }
       firebase_json_flag = argv[++i];
-      continue;
+    } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+      if (config_path != NULL) {
+        fprintf(stderr, "femu_cli up: --config given twice\n");
+        return 2;
+      }
+      config_path = argv[++i];
     }
-    if (strcmp(argv[i], "--config") != 0) continue;
-    if (owned.has_config) {
-      fprintf(stderr, "femu_cli up: --config given twice\n");
-      up_owned_free(&owned);
-      return 2;
-    }
-    if (!apply_up_config(argv[i + 1], &cfg, &owned)) {
-      up_owned_free(&owned);
-      return 1;
-    }
-    config_path = argv[i + 1];
-    i++;
+  }
+  if (config_path != NULL && !apply_up_config(config_path, &cfg, &owned)) {
+    up_owned_free(&owned);
+    return 1;
   }
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
@@ -1461,7 +1466,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--control-token") == 0 && i + 1 < argc) {
       cfg.control_token_override = argv[++i];
     } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
-      only_arg = argv[++i];
+      ++i; /* validated above */
     } else if (strcmp(argv[i], "--app-check-config") == 0 && i + 1 < argc) {
       /* A JSON document with an `appCheck` section (the reference's configuration file shape) */
       free(appcheck_config);
@@ -1497,14 +1502,6 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
-  femu_product_selection_t selection;
-  char only_err[256] = {0};
-  if (!femu_product_selection_parse(only_arg, &selection, only_err, sizeof(only_err))) {
-    fprintf(stderr, "femu_cli up: %s\n", only_err);
-    free(appcheck_config);
-    up_owned_free(&owned);
-    return 2;
-  }
   femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
                                   &cfg.storage_port_enabled, &cfg.storage_port);
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
@@ -1516,6 +1513,12 @@ static int cmd_up(int argc, char **argv) {
     return 2;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
+  if (selection.hosting) {
+    fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
+  }
   if (export_to_import) {
     if (import_dir == NULL) {
       fprintf(stderr, "femu_cli up: --export-on-exit requires --import or a destination\n");
@@ -1585,6 +1588,13 @@ static int cmd_up(int argc, char **argv) {
     }
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
+    }
+    bool primary = selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
+    if (!femu_only_startable(primary, selection.named[FEMU_PRODUCT_TASKS], requests[FEMU_PRODUCT_TASKS].configured)) {
+      fprintf(stderr, "error: No emulators to start: Eventarc and Cloud Tasks are support emulators and a standalone --only selection must name a configured emulators.eventarc or emulators.tasks entry\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
     }
     /* The reference starts its Tasks listener with the selected Functions backend. */
     bool starts_tasks = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
