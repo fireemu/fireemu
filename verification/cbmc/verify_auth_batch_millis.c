@@ -5,6 +5,17 @@
 uint8_t nondet_byte(void);
 bool nondet_bool(void);
 
+/* As in the MFA display harness, model the lookup at the JSON union boundary.
+ * CBMC 6.11 loses pointer provenance when indexing the object's member array. */
+static femu_json_val_t row, number;
+static bool supplied, looked_up;
+
+const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key) {
+  assert(obj == &row && femu_slice_eq(key, femu_slice_from_cstr("t")));
+  looked_up = true;
+  return supplied ? &number : NULL;
+}
+
 void proof_auth_batch_millis(void) {
   bool strict = nondet_bool();
   assert(femu_auth_batch_byte_count(strict) == (strict ? 2U : 0U));
@@ -25,4 +36,22 @@ void proof_auth_batch_millis(void) {
   bool accepted = auth_text_i64(femu_slice_from_bytes(text, count), &result);
   assert(accepted == valid);
   assert(result == (valid ? expected : -1234));
+
+  /* The same field can be a JSON integer, decimal string, null or another JSON kind. */
+  uint8_t kind = nondet_byte();
+  __CPROVER_assume(kind <= FEMU_JSON_UINT64);
+  number.kind = (femu_json_kind_t)kind;
+  if (kind == FEMU_JSON_STRING) number.u.str_val = femu_slice_from_bytes(text, count);
+  if (kind == FEMU_JSON_INT64) number.u.int64_val = -123;
+  if (kind == FEMU_JSON_UINT64) number.u.uint64_val = UINT64_MAX;
+  if (kind == FEMU_JSON_DOUBLE) number.u.double_val = -0.0;
+  supplied = nondet_bool();
+  row.kind = FEMU_JSON_OBJECT;
+  bool present;
+  result = 42;
+  accepted = auth_batch_millis(&row, "t", &present, &result);
+  assert(looked_up);
+  assert(present == (supplied && kind != FEMU_JSON_NULL));
+  assert(accepted == (!present || kind == FEMU_JSON_INT64 || (kind == FEMU_JSON_STRING && valid)));
+  assert(result == (!accepted || !present ? 42 : (kind == FEMU_JSON_INT64 ? -123 : expected)));
 }

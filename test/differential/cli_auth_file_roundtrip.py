@@ -27,10 +27,14 @@ HEADERS = {"Content-Type": "application/json", "Authorization": "Bearer owner"}
 
 
 def request(address, operation, body):
+    return request_json_text(address, operation, json.dumps(body))
+
+
+def request_json_text(address, operation, text):
     assert address.startswith("127.0.0.1:"), "expected the loopback Auth endpoint"
     connection = http.client.HTTPConnection(address, timeout=5)
     try:
-        connection.request("POST", ROUTE + operation, json.dumps(body), HEADERS)
+        connection.request("POST", ROUTE + operation, text, HEADERS)
         response = connection.getresponse()
         return response.status, json.loads(response.read())
     finally:

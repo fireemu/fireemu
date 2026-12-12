@@ -1,5 +1,5 @@
 Profile: Emulator, Strict, Exact
 Time: createdAt, lastLoginAt, Both
-Value: Null, Zero, Min, Max, Overflow, Underflow, Bad, Float, Bool, List, Object, Signed
+Value: Null, Zero, Min, Max, Overflow, Underflow, Bad, Float, Bool, List, Object, Signed, NegativeZero, QuotedZero, LargeUnsigned, MaxUnsigned, RawMax, RawMin, Exponent, Nested
 Context: Plain, RowShape, InvalidBytes, InvalidOption
 Position: First, Middle, Last
