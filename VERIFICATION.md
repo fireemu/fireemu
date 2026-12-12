@@ -850,3 +850,5 @@ PAL and CBMC verify the classification of signed epoch seconds into the two UTC 
 ### Control publish and PartitionQuery diagnostics
 
 PAL and CBMC check whether a control message uses its JSON payload and whether a unary filter addresses the document key. FunctionsJsonBatch checks that conversion completes before a batch becomes visible for up to three messages. Its negative control exposes partial progress. The Functions SDK comparison checks the received Base64 payloads and the correspondence of response IDs with delivered IDs within each daemon. It does not compare the two ID generators. PartitionQuery probes compare gRPC status, diagnostics and frames across quoted keys, unary predicates and multiple invalid order clauses. Field parsing, serialization and SDK delivery remain dynamic checks.
+
+The control publish comparison also checks the exact rejection response or accepted count for missing and empty arrays, 1,001 messages, topic length, standard Base64 syntax, attributes and ordering keys. PAL and CBMC cover the length and padding condition and the byte limit on the ordering key. The integration test covers the validation order.
