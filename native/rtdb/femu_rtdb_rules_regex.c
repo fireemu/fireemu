@@ -27,6 +27,13 @@ static uint64_t femu_rtdb_rules_regex_optional_subsets(uint32_t copies)
   return (uint64_t)copies + 2U;
 }
 
+/* Every prefix of the longest word reaches a distinct subset. One more unit reaches a dead subset. */
+static uint64_t femu_rtdb_rules_regex_finite_subsets(uint32_t width, uint32_t copies)
+  _ensures(return == (uint64_t)width * (uint64_t)copies + 2)
+{
+  return (uint64_t)width * copies + 2U;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -1563,15 +1570,47 @@ static bool counted_next(ctx_t *ctx, counted_t *c, const uint32_t *key, size_t l
   return ok;
 }
 
+static bool graph_has_word(const graph_t *child, const u32s_t *reachable) {
+  for (size_t i = 0U; i < reachable->count; i++) {
+    if (child->states[reachable->items[i]].accept) return true;
+  }
+  return false;
+}
+
+/* The reachable list starts with the initial state. Require a chain ending at an accepting terminal, allowing shorter accepted prefixes.
+ * Zero indicates that this scan proved no positive length. The reachability pass already charged these rows. */
+static uint32_t graph_chain_width(const graph_t *child, const u32s_t *reachable) {
+  size_t last = reachable->count - 1U;
+  const state_t *end = &child->states[reachable->items[last]];
+  if (!end->accept || end->count != 0U) return 0U;
+  for (size_t i = 0U; i < last; i++) {
+    const state_t *row = &child->states[reachable->items[i]];
+    if (row->count == 0U) return 0U;
+    for (uint32_t e = 0U; e < row->count; e++) {
+      edge_t edge = row->edges[e];
+      if (edge.to != reachable->items[i + 1U] || edge.lo > edge.hi) return 0U;
+    }
+  }
+  return (uint32_t)last;
+}
+
+/* After the constructor shortcuts, every prefix of a shortest or longest word reaches a distinct subset. A repeated state would let us cut out a loop or repeat it.
+ * For a nonnullable child every required copy consumes at least one unit. A bounded chain has a longest word of exactly width * max units, even if nullable. */
+static bool counted_guard(ctx_t *ctx, bool no_word, bool nullable, uint32_t width, uint32_t min, uint32_t max) {
+  if (!no_word && !nullable && !guard(ctx, (uint64_t)min + 1U)) return false;
+  return width == 0U || guard(ctx, femu_rtdb_rules_regex_finite_subsets(width, max));
+}
+
 /* `item{min,max}` (or `item{min,}` when `unbounded`), minimized. `child` is the item's graph, taken over. */
 static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32_t min, uint32_t max,
                               automaton_t *out) {
   memset(out, 0, sizeof(*out));
   if (!child->deterministic) return fail(ctx, F_INCONCLUSIVE);
-  u32s_t accepting = {NULL, 0U, 0U};
-  if (!graph_accepting(ctx, child, &accepting)) return false;
-  bool no_word = accepting.count == 0U;
-  u32s_free(ctx, &accepting);
+  u32s_t reachable = {NULL, 0U, 0U};
+  if (!graph_reachable(ctx, child, &reachable)) return false;
+  bool no_word = !graph_has_word(child, &reachable);
+  uint32_t width = unbounded ? 0U : graph_chain_width(child, &reachable);
+  u32s_free(ctx, &reachable);
   if (unbounded) {
     if (min > 0U && no_word) return graph_init_empty(ctx, &out->graph);
   } else {
@@ -1584,6 +1623,7 @@ static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32
     }
     if (min > 1U && min == max && no_word) return graph_init_empty(ctx, &out->graph);
   }
+  if (!counted_guard(ctx, no_word, child->states[child->initial].accept, width, min, max)) return false;
   counted_t c;
   memset(&c, 0, sizeof(c));
   c.child = child;

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Compare counted regular expressions in whole Rules files against the Rust loader."""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+import random
+import subprocess
+
+
+CHILD = {
+    "literal": "a", "wide": ".", "word": "(ab)", "prefix": "(a|aa)", "optional": "(a?)",
+    "empty": "[b-a]", "branch": "(ab|acb)", "loop": "(a+)", "nullable-loop": "(a*)", "disjoint": "[ac]",
+}
+REPEAT = {
+    "zero": "0", "noop": "1", "reverse": "6,2", "few": "0,5", "positive": "3,7",
+    "open": "2,", "open-large": "5001,", "max": "2147483647",
+}
+
+
+def pattern(row):
+    count = 2499 if row["Child"] == "word" else 4999
+    repeat = {"at": str(count), "past": str(count + 1), **REPEAT}[row["Repeat"]]
+    return CHILD[row["Child"]], repeat, row["Fold"] == "on"
+
+
+def rules(child, repeat, fold):
+    flags = "i" if fold else ""
+    expr = f"'x'.matches(/^{child}{{{repeat}}}$/{flags})"
+    return json.dumps({"rules": {".read": expr}}, separators=(",", ":")).encode().hex()
+
+
+def ask(cmd, cases, prefix):
+    stdin = "".join(f"{prefix}{rules(*case)}\n" for case in cases)
+    output = subprocess.run(cmd, input=stdin, text=True, capture_output=True, check=True).stdout.splitlines()
+    if len(output) != len(cases):
+        raise RuntimeError(f"expected {len(cases)} Rules answers, got {len(output)}")
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli")
+    parser.add_argument("--oracle", required=True)
+    args = parser.parse_args()
+    table = Path(__file__).resolve().parents[1] / "pict" / "rtdb-rules-finite.tsv"
+    with table.open() as stream:
+        cases = [pattern(row) for row in csv.DictReader(stream, delimiter="\t")]
+    fixed = len(cases)
+    rng = random.Random(793)
+    for _ in range(64):
+        choices = ["".join(rng.choices("abc", k=rng.randrange(1, 6))) for _ in range(rng.randrange(1, 4))]
+        low, high = sorted(rng.sample(range(8), 2))
+        cases.append(("(" + "|".join(choices) + ")", f"{low},{high}", rng.choice([True, False])))
+    rust = ask([args.oracle, "rtdb-rules-answers"], cases, "")
+    native = ask([args.cli, "diff-rtdb"], cases, "!")
+    for case, expected, got in zip(cases, rust, native):
+        if expected != got:
+            raise SystemExit(f"{case}: expected {expected!r}, got {got!r}")
+    print(f"RTDB counted expressions: {fixed} table rows and {len(cases) - fixed} seeded cases matched")
+
+
+if __name__ == "__main__":
+    main()
