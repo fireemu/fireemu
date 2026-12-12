@@ -117,6 +117,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_port.h"
 #include "femu_ps_name.h"
 #include "femu_ps_provision.h"
+#include "femu_ps_schedule.h"
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
@@ -7306,37 +7307,56 @@ static bool rt_provision_pubsub(femu_fn_runtime_t *rt, char *err_buf, size_t err
   femu_ps_error_t err = {0};
   for (uint32_t i = 0U; i < rt->registry.count; ++i) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
-    if (def->kind != FEMU_FN_TRIG_PUBSUB) continue;
+    const char *topic_id = def->pubsub_topic;
+    char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
+    bool topic_only = false;
+    if (def->kind == FEMU_FN_TRIG_SCHEDULE) {
+      uint8_t plan = femu_ps_schedule_resources(rt_strict(rt), def->generation);
+      if (plan == FEMU_PS_SCHEDULE_NONE) continue;
+      topic_only = plan == FEMU_PS_SCHEDULE_REGIONAL;
+      _Static_assert(sizeof("firebase-schedule--") + sizeof(def->name) + sizeof(def->region) <= sizeof(scheduled),
+                     "A scheduled topic must fit without truncation");
+      snprintf(scheduled, sizeof(scheduled), "firebase-schedule-%s%s%s", def->name,
+               topic_only ? "-" : "", topic_only ? def->region : "");
+      topic_id = scheduled;
+    } else if (def->kind != FEMU_FN_TRIG_PUBSUB) {
+      continue;
+    }
+
+    femu_ps_name_t topic_name;
+    char topic[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//topics/")];
+    if (!femu_ps_topic_name_new(project, femu_slice_from_cstr(topic_id), &topic_name, &err) ||
+        !femu_ps_name_format(&topic_name, "topics", topic, sizeof(topic))) goto fail;
+    femu_ps_topic_t target = {.name = femu_slice_from_cstr(topic)};
+    bool exists = femu_ps_registry_topic_exists(svc->reg, target.name);
+    if (topic_only) {
+      if (!exists && !femu_ps_registry_create_topic(svc->reg, &target, &err)) goto fail;
+      continue;
+    }
 
     char id[FEMU_PS_MAX_ID_LEN + 1U];
     uint8_t naming = femu_fn_subscription_generation(rt_strict(rt), def->generation);
-    femu_fn_pubsub_subscription_id(rt->srv->project_id, def->region, def->name, naming, def->pubsub_topic, id, sizeof(id));
-    femu_ps_name_t topic_name, sub_name;
-    char topic[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//topics/")];
+    femu_fn_pubsub_subscription_id(rt->srv->project_id, def->region, def->name, naming, topic_id, id, sizeof(id));
+    femu_ps_name_t sub_name;
     char subscription[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//subscriptions/")];
-    if (!femu_ps_topic_name_new(project, femu_slice_from_cstr(def->pubsub_topic), &topic_name, &err) ||
-        !femu_ps_subscription_name_new(project, femu_slice_from_cstr(id), &sub_name, &err) ||
-        !femu_ps_name_format(&topic_name, "topics", topic, sizeof(topic)) ||
+    if (!femu_ps_subscription_name_new(project, femu_slice_from_cstr(id), &sub_name, &err) ||
         !femu_ps_name_format(&sub_name, "subscriptions", subscription, sizeof(subscription))) goto fail;
-
-    femu_ps_topic_t target = {.name = femu_slice_from_cstr(topic)};
     femu_ps_subscription_config_t config = {.name = femu_slice_from_cstr(subscription), .topic = target.name,
                                              .ack_deadline_seconds = FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS};
     femu_slice_t existing = femu_ps_registry_reported_topic(svc->reg, config.name);
-    uint8_t action = femu_ps_provision_action(femu_ps_registry_topic_exists(svc->reg, target.name),
-                                              existing.len != 0U, femu_slice_eq(existing, target.name));
-    if (action == FEMU_PS_PROVISION_REUSE) continue;
+    uint8_t action = femu_ps_provision_action(exists, existing.len != 0U, femu_slice_eq(existing, target.name));
     if (action == FEMU_PS_PROVISION_CONFLICT) {
       femu_ps_fail(&err, FEMU_PS_FAILED_PRECONDITION, "subscription already targets a different topic");
       goto fail;
     }
     if (action == FEMU_PS_PROVISION_BOTH && !femu_ps_registry_create_topic(svc->reg, &target, &err)) goto fail;
-    if (!femu_ps_registry_create_subscription(svc->reg, &config, &err)) goto fail;
+    if (action != FEMU_PS_PROVISION_REUSE && !femu_ps_registry_create_subscription(svc->reg, &config, &err)) goto fail;
+    if (!femu_ps_registry_mark_function_subscription(svc->reg, config.name, &err)) goto fail;
     continue;
 
   fail:
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "function %s cannot provision Pub/Sub topic %s: %s",
-                                    def->name, def->pubsub_topic, err.message ? err.message : "out of memory");
+                                    def->name, topic_id, err.message ? err.message : "out of memory");
     femu_ps_error_reset(&err);
     return false;
   }

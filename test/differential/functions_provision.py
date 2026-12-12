@@ -7,12 +7,32 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from config_show_functions import RUNNER, http_function
 
 PROJECT = "demo-provision"
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/functions-provision.tsv"
+
+
+def check_ownership(host, inventory):
+    def call(path, body, method="POST"):
+        request = Request(f"http://{host}/v1/{path}", method=method, data=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    def pull(subscription):
+        result = call(subscription + ":pull", {"maxMessages": 2, "returnImmediately": True})
+        return [entry["message"]["data"] for entry in result.get("receivedMessages", [])]
+
+    for index, topic in enumerate(inventory["topics"].get("topics", [])):
+        control = f"projects/{PROJECT}/subscriptions/control-{index}"
+        call(control, {"topic": topic["name"]}, "PUT")
+        reply = call(topic["name"] + ":publish", {"messages": [{"data": "YQ=="}]})
+        assert len(reply["messageIds"]) == 1 and pull(control) == ["YQ=="], reply
+    for sub in inventory["subscriptions"].get("subscriptions", []):
+        assert pull(sub["name"]) == [], sub
 
 
 def run(binary, rust, row, topics):
@@ -59,6 +79,7 @@ def run_manifest(binary, rust, row, functions):
                 for collection in ("topics", "subscriptions"):
                     with urlopen(f"http://{host}/v1/projects/{PROJECT}/{collection}", timeout=5) as response:
                         result[collection] = json.load(response)
+                check_ownership(host, result)
                 return result
             finally:
                 daemon.stdin.close()
