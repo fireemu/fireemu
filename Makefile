@@ -275,7 +275,7 @@ diff-test-firestore-pipeline: build/femu_cli
 diff-test-public-rest: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
-	for name in control_browser_refusal functions_control_headers cli_only ui_service_selection exec_selected_hosts firebase_project_alias cli_port_flags config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection pubsub_rest_unsigned pubsub_named_control pubsub_project_reset; do \
+	for name in control_browser_refusal functions_control_headers cli_only ui_service_selection exec_selected_hosts firebase_project_alias cli_port_flags config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection pubsub_rest_unsigned pubsub_named_control pubsub_project_reset; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
@@ -402,11 +402,16 @@ verify-mutation:
 	sh scripts/verify-mutation.sh
 
 # Every layer in parallel, with content-addressed caches (pass VERIFY_ARGS=--no-cache to re-verify everything).
-verify-all:
+.PHONY: test-cbmc-program
+test-cbmc-program:
+	python3 -B test/cbmc_program_scan.py
+	python3 -B test/cbmc_program_cache.py
+
+verify-all: test-cbmc-program
 	sh scripts/verify-all.sh $(VERIFY_ARGS)
 
 # The same gates one after another (plain make dependencies; useful when debugging a single failing layer).
-verify-all-serial: verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
+verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
 
 clean:
 	rm -rf build tools/diff-oracle/target

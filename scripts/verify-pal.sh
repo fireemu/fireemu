@@ -309,7 +309,7 @@ verify_kernel "femu_wc_target_capacity" "native/services/femu_wc_target_capacity
 verify_kernel "femu_listen_backlog" "native/io/femu_listen_backlog.h" femu_listen_block_full femu_listen_record_fits femu_listen_defer_refresh
 verify_kernel "femu_listen_ids" "native/services/femu_listen_ids.h" femu_listen_first_gap femu_listen_admission
 verify_kernel "femu_listen_query" "native/services/femu_listen_query.h" femu_listen_query_scope
-verify_kernel "femu_listen_filter" "native/services/femu_listen_filter.h" femu_listen_filter_operator
+verify_kernel "femu_listen_filter" "native/services/femu_listen_filter.h" femu_listen_filter_operator femu_listen_unary_operator
 verify_kernel "femu_auth_query" "native/services/femu_auth_query.h" femu_auth_query_mode
 verify_kernel "femu_auth_artifact_defaults" "native/services/femu_auth_artifact_defaults.h" femu_auth_artifact_since
 verify_kernel "femu_fn_clock" "native/functions/femu_fn_clock.h" femu_fn_clock_outbox_ms

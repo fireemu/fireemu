@@ -310,6 +310,13 @@ schedule_tlc StorageUploadMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadMetadata unchecked Admission
 schedule_tlc ListenFilter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenFilter widen Matching
+schedule_tlc ListenUnary "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenUnary missing Matching
+schedule_tlc CbmcProgramCache "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CbmcProgramCache partial CompleteResults
+schedule_tlc_violation CbmcProgramCache wrong_key CompleteResults
+schedule_tlc_violation CbmcProgramCache output_race CompleteResults
+schedule_tlc_violation CbmcProgramCache shared_program CompleteResults
 schedule_tlc AuthAdminQuery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthAdminQuery paging Complete
 schedule_tlc_violation AuthAdminQuery expression Rejected
