@@ -28,10 +28,10 @@ Init ==
 
 Read ==
   /\ phase = "start"
-  /\ LET param == CASE IgnoreSelector /\ profile = "emulator" -> "omitted"
-                    [] selector = "latestThenOld" -> "old"
-                    [] selector = "oldThenInvalid" -> "invalid"
-                    [] OTHER -> selector
+  /\ LET last == CASE selector = "latestThenOld" -> "old"
+                   [] selector = "oldThenInvalid" -> "invalid"
+                   [] OTHER -> selector
+         param == IF IgnoreSelector /\ profile = "emulator" THEN "omitted" ELSE last
          number == CASE param = "omitted" -> live.source
                      [] param = "old" -> 1
                      [] param = "latest" -> 2
