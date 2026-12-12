@@ -15,6 +15,7 @@ from contextlib import contextmanager
 PROJECT = "demo-pubsub-unsigned"
 ROOT = f"/v1/projects/{PROJECT}"
 TOPIC = ROOT + "/topics/messages"
+DEAD_LETTER_TOPIC = ROOT + "/topics/undelivered"
 CLOCK_START = "2026-02-01T08:00:00Z"
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/pubsub-rest-unsigned.tsv"
 NUMBERS = {
@@ -28,6 +29,10 @@ NUMBERS = {
     "One": "1",
     "MaximumStrictModify": "600",
     "AboveStrictModify": "601",
+    "MinimumAttempts": "5",
+    "NormalAttempts": "8",
+    "MaximumAttempts": "100",
+    "AboveAttempts": "101",
     "MaximumU32": "4294967295",
     "AboveU32": "4294967296",
     "MaximumI64": "9223372036854775807",
@@ -97,9 +102,12 @@ def with_number(body, field, number):
     return body
 
 
-def create(host, sub, number="30"):
-    body = with_number({"topic": TOPIC[4:]}, "ackDeadlineSeconds", number)
-    return request(host, "PUT", sub, body, number)
+def dead_letter_policy(number):
+    return with_number({"deadLetterTopic": DEAD_LETTER_TOPIC[4:]}, "maxDeliveryAttempts", number)
+
+
+def create(host, sub, options, number=None):
+    return request(host, "PUT", sub, {"topic": TOPIC[4:], **options}, number)
 
 
 def pull(host, sub, number="10"):
@@ -114,15 +122,20 @@ def publish(host):
 
 
 def exercise(host, sub, operation, number):
-    if operation == "Create":
-        response = create(host, sub, number)
-        readback = request(host, "GET", sub)
-        return response, readback
-    initial = create(host, sub)
+    dead_letter = operation.endswith("DeadLetter")
+    field = "deadLetterPolicy" if dead_letter else "ackDeadlineSeconds"
+    options = {field: dead_letter_policy(number)} if dead_letter else with_number({}, field, number)
+    if operation.startswith("Create"):
+        return create(host, sub, options, number), request(host, "GET", sub)
+    initial_options = {"ackDeadlineSeconds": 30}
+    if dead_letter:
+        initial_options[field] = {"deadLetterTopic": DEAD_LETTER_TOPIC[4:], "maxDeliveryAttempts": 6}
+    initial = create(host, sub, initial_options)
     assert initial[0] == 200 and initial[1]["ackDeadlineSeconds"] == 30, initial
-    if operation == "Patch":
-        patch = with_number({}, "ackDeadlineSeconds", number)
-        response = request(host, "PATCH", sub, {"subscription": patch, "updateMask": "ackDeadlineSeconds"}, number)
+    if dead_letter:
+        assert initial[1][field] == initial_options[field], initial
+    if operation.startswith("Patch"):
+        response = request(host, "PATCH", sub, {"subscription": options, "updateMask": field}, number)
         return response, request(host, "GET", sub)
     publish(host)
     if operation == "Pull":
@@ -142,8 +155,9 @@ def exercise(host, sub, operation, number):
 
 def observe(binary, profile, reference, cases):
     with server(binary, profile, reference) as host:
-        topic = request(host, "PUT", TOPIC, {})
-        assert topic[0] == 200, topic
+        for name in (TOPIC, DEAD_LETTER_TOPIC):
+            topic = request(host, "PUT", name, {})
+            assert topic[0] == 200, topic
         return [exercise(host, ROOT + f"/subscriptions/case-{i:03}", operation, number)
                 for i, (operation, number) in enumerate(cases)]
 
@@ -159,9 +173,9 @@ def main():
     differences = 0
     for profile in ("emulator", "strict"):
         cases = [(row["Operation"], NUMBERS[row["Number"]]) for row in rows if row["Profile"].lower() == profile]
-        for i in range(12):
+        for operation in ("Pull", "Create", "Patch", "Modify", "CreateDeadLetter", "PatchDeadLetter"):
             value = str(rng.randrange(2**63, 2**64))
-            cases.append((("Pull", "Create", "Patch", "Modify")[i % 4], value + ".0" if i // 4 % 2 else value))
+            cases.extend(((operation, value), (operation, value + ".0")))
         expected = observe(args.reference.resolve(), profile, True, cases)
         actual = observe(args.native.resolve(), profile, False, cases)
         failed = [(case, rust, native) for case, rust, native in zip(cases, expected, actual)
