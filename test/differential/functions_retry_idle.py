@@ -66,8 +66,18 @@ def exercise(info, root, rows):
         assert code == 200, body
         service = next(row for row in body["services"] if row["service"] == "functions")
         gauges = {g["id"]: g["current"] for g in service["gauges"]}
-        return (gauges["invocations.running"] == 0 and gauges["outbox.records"] == int("event" in active)
-                and gauges["tasks.in_flight"] == int("task" in active))
+        if (gauges["invocations.running"] != 0 or gauges["outbox.records"] != int("event" in active)
+                or gauges["tasks.in_flight"] != int("task" in active)):
+            return False
+        # A worker may finish before the scheduler publishes its retry deadline.
+        code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST",
+                             payload={"scope": "all", "timeoutSeconds": 0})
+        assert code == body["error"]["code"] == 504, body
+        if "diagnostics" in body:
+            return body["diagnostics"]["retryWaiting"] == len(active)
+        status = body["error"]["status"]
+        return (status["retryWaiting"] == int("event" in active)
+                and status["tasks"]["reasons"].get("retryBackoff", 0) == int("task" in active))
 
     def capture(phase):
         for i, row in enumerate(rows):
