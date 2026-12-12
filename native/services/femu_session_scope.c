@@ -7,8 +7,8 @@
 
 #include "femu_appcheck.h"
 #include "femu_auth_internal.h"
-#include "femu_control_sessions.h"
 #include "femu_crypto.h"
+#include "femu_session_registry.h"
 
 struct femu_session_snap {
   char name[FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U];
