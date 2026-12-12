@@ -1,4 +1,5 @@
 #include "femu_config_show.h"
+#include "femu_config_show_filter.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -553,9 +554,34 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
   return !view.out->oom;
 }
 
+/* Apply the filter after deriving origins, including overrides from firebase.json. */
+static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_only) {
+  femu_json_val_t rows;
+  if (femu_json_parse_preserve_number_kinds(femu_slice_from_bytes(out->buf, out->len), arena, &rows) != FEMU_JSON_OK ||
+      rows.kind != FEMU_JSON_ARRAY) return false;
+  femu_sbuf_t filtered;
+  femu_sbuf_init(&filtered, arena, 4096U);
+  for (size_t i = 0U; i < rows.u.array_val.count; i++) {
+    const femu_json_val_t *row = &rows.u.array_val.items[i];
+    const femu_json_val_t *source = show_member(row, "source"), *value = show_member(row, "value");
+    if (source == NULL || source->kind != FEMU_JSON_STRING) return false;
+    femu_slice_t src = source->u.str_val;
+    bool written = (src.len >= 8U && memcmp(src.ptr, "explicit", 8U) == 0) || femu_slice_eq(src, femu_slice_from_cstr(".firebaserc"));
+    bool standard = femu_slice_eq(src, femu_slice_from_cstr("default")) || femu_slice_eq(src, femu_slice_from_cstr("unset")) ||
+                    femu_slice_eq(src, femu_slice_from_cstr("default (schema)"));
+    bool ignored = femu_slice_eq(src, femu_slice_from_cstr("accepted, no effect"));
+    if (!femu_config_show_keep(explicit_only, written, standard, ignored, value != NULL && value->kind != FEMU_JSON_NULL)) continue;
+    femu_slice_t text;
+    if (femu_json_write(row, arena, &text) != FEMU_JSON_OK) return false;
+    if (!femu_sbuf_put_byte(&filtered, filtered.len == 0U ? '[' : ',') || !femu_sbuf_put(&filtered, text.ptr, text.len)) return false;
+  }
+  if (!femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) return false;
+  return fwrite(filtered.buf, 1U, filtered.len, stdout) == filtered.len;
+}
+
 int femu_cli_config_show(int argc, char **argv) {
   const char *path = NULL, *only = NULL;
-  bool json = false;
+  bool json = false, explicit_only = false, changed = false;
   for (int i = 3; i < argc; i++) {
     if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) path = argv[++i];
     else if (strcmp(argv[i], "--only") == 0) {
@@ -565,15 +591,17 @@ int femu_cli_config_show(int argc, char **argv) {
       }
       only = argv[++i];
     } else if (strcmp(argv[i], "--json") == 0) json = true;
+    else if (strcmp(argv[i], "--explicit") == 0) explicit_only = true;
+    else if (strcmp(argv[i], "--changed") == 0) changed = true;
     else {
-      fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] --json\n");
+      fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] --json\n");
       return 2;
     }
   }
   femu_product_selection_t selection;
   if (!femu_product_selection_cli(only, &selection, "error: --only: ")) return 2;
   if (argc < 3 || strcmp(argv[2], "show") != 0 || path == NULL || !json) {
-    fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] --json\n");
+    fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] --json\n");
     return 2;
   }
   char err[512] = {0};
@@ -598,7 +626,9 @@ int femu_cli_config_show(int argc, char **argv) {
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
-    ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
+    ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") &&
+         (explicit_only || changed ? show_filtered(&output, &arena, explicit_only)
+                                   : fwrite(output.buf, 1U, output.len, stdout) == output.len) && fflush(stdout) == 0;
   }
   femu_sbuf_free(&output);
   femu_config_destroy(&cfg);
