@@ -97,8 +97,10 @@ def run(binary, reference, profile, style, storage, mapping, action=None):
                 deadline = time.monotonic() + 15
                 while not ready.exists():
                     if child.poll() is not None:
-                        assert child.returncode != 0
+                        assert child.returncode > 0, (binary, child.stderr.read())
                         if action is None:
+                            errors = child.stderr.read()
+                            assert b"error:" in errors and b"Sanitizer" not in errors, errors
                             return "rejected"
                         raise AssertionError((style, profile, binary, child.stderr.read()))
                     assert time.monotonic() < deadline, binary

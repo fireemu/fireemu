@@ -153,6 +153,135 @@ static bool fbj_firestore(fbj_ctx_t *c, const femu_json_val_t *section) {
   return true;
 }
 
+static bool fbj_storage(fbj_ctx_t *c, const femu_json_val_t *section) {
+  if (section == NULL) return true;
+  bool array = section->kind == FEMU_JSON_ARRAY;
+  if (!array && section->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: storage must be an object or an array");
+  size_t count = array ? section->u.array_val.count : 1U;
+  if (count == 0U) return fbj_fail(c, "firebase.json: storage must contain at least one target");
+  if (count > FEMU_STORAGE_RULE_TARGETS) {
+    return fbj_fail(c, "firebase.json has %zu Storage rules targets, exceeding fireemu's local safety budget of %u",
+                    count, FEMU_STORAGE_RULE_TARGETS);
+  }
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *entry = array ? &section->u.array_val.items[i] : section;
+    if (entry->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: storage[%zu] must be an object", i);
+    char label[32] = "storage", field[48];
+    if (array) (void)snprintf(label, sizeof(label), "storage[%zu]", i);
+    for (size_t j = 0U; j < entry->u.object_val.count; j++) {
+      femu_slice_t key = entry->u.object_val.members[j].key;
+      if (!femu_slice_eq(key, femu_slice_from_cstr("rules")) && !femu_slice_eq(key, femu_slice_from_cstr("target")) &&
+          !femu_slice_eq(key, femu_slice_from_cstr("predeploy")) && !femu_slice_eq(key, femu_slice_from_cstr("postdeploy"))) {
+        return fbj_fail(c, "firebase.json: unknown key %s.%.*s", label, (int)key.len, (const char *)key.ptr);
+      }
+    }
+    femu_firebase_storage_entry_t *dest = &c->out->storage[i];
+    const femu_json_val_t *rules = fbj_member(entry, "rules");
+    if (rules == NULL) return fbj_fail(c, "firebase.json: %s.rules is required", label);
+    (void)snprintf(field, sizeof(field), "%s.rules", label);
+    if (!fbj_path(c, rules, field, dest->rules)) return false;
+    const femu_json_val_t *target = fbj_member(entry, "target");
+    if (!array) {
+      if (target != NULL) return fbj_fail(c, "firebase.json: storage.target is valid only when storage is an array");
+      continue;
+    }
+    if (target == NULL || target->kind != FEMU_JSON_STRING || target->u.str_val.len == 0U) {
+      return fbj_fail(c, "firebase.json: %s.target is required and must be a non-empty string", label);
+    }
+    femu_slice_t name = target->u.str_val;
+    if (name.len >= sizeof(dest->target) || fbj_has_control(name)) return fbj_fail(c, "firebase.json: invalid %s.target", label);
+    memcpy(dest->target, name.ptr, name.len);
+    dest->target[name.len] = '\0';
+    for (size_t prior = 0U; prior < i; prior++) {
+      if (strcmp(c->out->storage[prior].target, dest->target) == 0) {
+        return fbj_fail(c, "firebase.json: storage declares target \"%s\" twice", dest->target);
+      }
+    }
+  }
+  c->out->storage_count = count;
+  return true;
+}
+
+static int fbj_binding_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(femu_storage_binding_name(a), femu_storage_binding_name(b));
+}
+
+static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const femu_json_val_t *root,
+                             const char *requested, char *project, size_t cap, femu_storage_targets_t *out) {
+  const femu_json_val_t *projects = fbj_member(root, "projects");
+  if (projects != NULL && projects->kind != FEMU_JSON_OBJECT) return fbj_fail(c, ".firebaserc: projects must be an object");
+  const char *alias = requested == NULL ? "default" : requested;
+  const femu_json_val_t *resolved = fbj_member(projects, alias);
+  if (resolved != NULL && resolved->kind != FEMU_JSON_STRING) {
+    return fbj_fail(c, ".firebaserc: projects.%s must be a string", alias);
+  }
+  femu_slice_t id = resolved != NULL ? resolved->u.str_val : femu_slice_from_cstr(requested == NULL ? "demo-app" : requested);
+  if (id.len == 0U || id.len >= cap || fbj_has_control(id)) return fbj_fail(c, ".firebaserc: invalid project id");
+  memcpy(project, id.ptr, id.len);
+  project[id.len] = '\0';
+  const femu_json_val_t *targets = fbj_member(root, "targets");
+  if (targets == NULL || targets->kind != FEMU_JSON_OBJECT) return fbj_fail(c, ".firebaserc: targets must be an object");
+  const femu_json_val_t *scope = fbj_member(targets, project);
+  if (scope == NULL || scope->kind != FEMU_JSON_OBJECT) {
+    return fbj_fail(c, ".firebaserc: targets.%s.storage is required by firebase.json", project);
+  }
+  const femu_json_val_t *storage = fbj_member(scope, "storage");
+  if (storage == NULL || storage->kind != FEMU_JSON_OBJECT) {
+    return fbj_fail(c, ".firebaserc: targets.%s.storage must be an object", project);
+  }
+  for (size_t i = 0U; i < fb->storage_count; i++) {
+    const char *target = fb->storage[i].target;
+    const femu_json_val_t *names = fbj_member(storage, target);
+    if (names == NULL || names->kind != FEMU_JSON_ARRAY || names->u.array_val.count == 0U) {
+      return fbj_fail(c, ".firebaserc: targets.%s.storage.%s must be a non-empty array", project, target);
+    }
+    for (size_t j = 0U; j < names->u.array_val.count; j++) {
+      const femu_json_val_t *value = &names->u.array_val.items[j];
+      if (value->kind != FEMU_JSON_STRING || value->u.str_val.len == 0U) {
+        return fbj_fail(c, ".firebaserc: targets.%s.storage.%s[%zu] must be a non-empty string", project, target, j);
+      }
+      femu_slice_t bucket = value->u.str_val;
+      const char *why = femu_storage_bucket_violation(bucket);
+      if (why != NULL) {
+        return fbj_fail(c, ".firebaserc: targets.%s.storage.%s[%zu] is not a valid bucket name: %s", project, target, j, why);
+      }
+      if (out->count >= FEMU_STORAGE_RULE_BUCKETS) {
+        return fbj_fail(c, ".firebaserc has more than %u Storage buckets selected for project %s", FEMU_STORAGE_RULE_BUCKETS,
+                        project);
+      }
+      femu_storage_binding_t *binding = &out->bindings[out->count++];
+      memcpy(binding->name, bucket.ptr, bucket.len);
+      binding->len = bucket.len;
+      binding->target = i;
+    }
+  }
+  qsort(out->bindings, out->count, sizeof(out->bindings[0]), fbj_binding_cmp);
+  for (size_t i = 1U; i < out->count; i++) {
+    if (fbj_binding_cmp(&out->bindings[i - 1U], &out->bindings[i]) == 0) {
+      femu_slice_t name = femu_storage_binding_name(&out->bindings[i]);
+      return fbj_fail(c, ".firebaserc: Storage bucket \"%.*s\" belongs to more than one target", (int)name.len,
+                      (const char *)name.ptr);
+    }
+  }
+  return true;
+}
+
+bool femu_firebase_json_resolve_storage(const femu_firebase_json_t *fb, femu_slice_t rc, const char *requested,
+                                        char *project, size_t project_cap, femu_storage_targets_t *out,
+                                        char *err, size_t err_cap) {
+  fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return fbj_fail(&c, ".firebaserc: out of memory");
+  femu_json_val_t root;
+  out->count = 0U;
+  bool ok = femu_json_parse_ex(rc, &arena, (femu_json_parse_opts_t){32U, false}, &root, NULL) == FEMU_JSON_OK
+                ? fbj_bind_storage(&c, fb, &root, requested, project, project_cap, out)
+                : fbj_fail(&c, ".firebaserc does not parse");
+  femu_arena_destroy(&arena);
+  if (!ok) out->count = 0U;
+  return ok;
+}
+
 /* The default codebase's source (the entry without `codebase` or with `"default"`, else the first). Two entries of
  * the default codebase are refused (reference `config.rs` `apply_functions`, "declares the codebase ... twice"). The
  * rest of the section belongs to the Functions configuration, which this build reads elsewhere. */
@@ -272,12 +401,13 @@ bool femu_firebase_json_parse(femu_slice_t text,
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
-    ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
+    ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
+         fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"));
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
-          femu_slice_eq(key, femu_slice_from_cstr("emulators"))) {
+          femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage"))) {
         continue;
       }
       fbj_note(&c, "%.*s in firebase.json is not read by femu_cli and is ignored", (int)(key.len > 200U ? 200U : key.len),

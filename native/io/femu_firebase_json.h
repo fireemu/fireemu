@@ -18,6 +18,7 @@
  *   deploy hooks `predeploy` / `postdeploy`, accepted and ignored). Every entry's database is declared; the
  *   `(default)` entry's rules and index file stand for the daemon's; a named entry's rules and index file are kept
  *   for that database (`femu_cli up` loads them: `femu_services_declare_database_rules`).
+ * - `storage`, a global rules file or an array of targets resolved against the selected project in .firebaserc.
  * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
  *   `"default"`, else the first one).
  * - `emulators.database` and `emulators.pubsub` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
@@ -44,6 +45,13 @@ typedef struct {
 } femu_firebase_json_database_t;
 
 typedef struct {
+  char target[FEMU_FIREBASE_JSON_MAX_PATH]; /* Empty only in the single global rules object. */
+  char rules[FEMU_FIREBASE_JSON_MAX_PATH];
+} femu_firebase_storage_entry_t;
+
+typedef struct {
+  size_t storage_count;
+  femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
@@ -69,6 +77,12 @@ bool femu_firebase_json_parse(femu_slice_t text,
                               void *note_ctx,
                               char *err,
                               size_t err_cap);
+
+/* Resolves a target array against the project's .firebaserc document. On success the caller can compile the
+ * rules by entry index and publish the completed table. A null requested project uses the default alias. */
+bool femu_firebase_json_resolve_storage(const femu_firebase_json_t *fb, femu_slice_t rc, const char *requested,
+                                        char *project, size_t project_cap, femu_storage_targets_t *out,
+                                        char *err, size_t err_cap);
 
 /* Reads and parses the file at `path`, joining its paths to the file's directory. */
 bool femu_firebase_json_load(const char *path,

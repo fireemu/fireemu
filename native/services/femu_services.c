@@ -1096,6 +1096,7 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
   }
   if (svc->storage_rules != NULL) femu_cel_destroy(svc->storage_rules);
   free(svc->storage_rules_source);
+  svc->storage_targets = NULL;
   svc->storage_rules = compiled;
   svc->storage_rules_source = scopy;
   svc->storage_rules_source_len = scopy != NULL ? rules_source.len : 0U;
@@ -7887,9 +7888,11 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_val_t *req_res,
                                       femu_arena_t *arena,
                                       bool *out_allowed) {
-  const femu_cel_ruleset_t *st_rules = femu_services_storage_ruleset(svc);
+  /* Storage paths begin with b/<bucket>/o. The listener handles a missing release before evaluation. */
+  femu_slice_t bucket = path_seg_count > 1U ? path_segs[1] : femu_slice_from_cstr("");
+  const femu_cel_ruleset_t *st_rules = femu_services_storage_ruleset(svc, bucket);
   if (st_rules == NULL) {
-    *out_allowed = true;
+    *out_allowed = svc->storage_targets == NULL;
     return true;
   }
   svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};

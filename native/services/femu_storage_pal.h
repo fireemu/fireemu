@@ -9,6 +9,20 @@
 
 /* --- C-with-PAL Verified Storage & Auth Extended Kernels (Milestone 6) --- */
 
+/* Every successful lookup step narrows a nonempty half-open range of bindings. */
+static inline uint32_t femu_storage_target_midpoint(uint32_t lo, uint32_t hi)
+  _requires(lo < hi && hi <= 1024U)
+  _ensures(lo <= return && return < hi)
+{
+  return lo + (hi - lo) / 2U;
+}
+
+static inline bool femu_storage_bucket_char(uint8_t ch)
+  _ensures(return == ((ch >= 97U && ch <= 122U) || (ch >= 48U && ch <= 57U) || ch == 45U || ch == 95U || ch == 46U))
+{
+  return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
+}
+
 /* A primary Auth phone number contains a plus followed by seven to fifteen ASCII digits. */
 static inline bool femu_auth_phone_digits(_array const uint8_t *phone, uint32_t len)
   _requires(phone._length == len)

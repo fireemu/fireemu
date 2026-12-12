@@ -1054,7 +1054,7 @@ static void print_config_note(void *ctx, const char *text) {
 /* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
  * the reference's `error: <path>: <why>`. A source that does not compile is refused here, before anything
  * listens. */
-static char *read_config_rules(const char *path, size_t *out_len) {
+static char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
   char *text = read_appcheck_config(path);
   if (text == NULL) {
     fprintf(stderr, "error: %s: cannot read the rules file\n", path);
@@ -1063,13 +1063,19 @@ static char *read_config_rules(const char *path, size_t *out_len) {
   *out_len = strlen(text);
   femu_cel_ruleset_t *compiled = NULL;
   uint32_t line = 0U, col = 0U;
-  if (femu_cel_compile(femu_slice_from_bytes((const uint8_t *)text, *out_len), &compiled, &line, &col) != FEMU_CEL_OK) {
+  if (femu_cel_compile_lone(femu_slice_from_bytes((const uint8_t *)text, *out_len), production,
+                            &compiled, &line, &col) != FEMU_CEL_OK) {
     fprintf(stderr, "error: %s: does not compile (line %u, column %u)\n", path, (unsigned)line, (unsigned)col);
     free(text);
     return NULL;
   }
-  femu_cel_destroy(compiled);
+  if (keep != NULL) *keep = compiled;
+  else femu_cel_destroy(compiled);
   return text;
+}
+
+static char *read_config_rules(const char *path, size_t *out_len) {
+  return read_compiled_rules(path, out_len, false, NULL);
 }
 
 /* What `up` keeps alive for the server's lifetime. */
@@ -1078,6 +1084,8 @@ typedef struct {
   bool has_config;
   char *firestore_rules;
   char *storage_rules;
+  femu_storage_targets_t *storage_targets;
+  char storage_project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
   bool has_firebase_json;
@@ -1092,6 +1100,10 @@ static void up_owned_free(up_owned_t *o) {
   if (o->has_config) femu_config_destroy(&o->config);
   free(o->firestore_rules);
   free(o->storage_rules);
+  if (o->storage_targets != NULL) {
+    for (size_t i = 0U; i < o->firebase_json.storage_count; i++) femu_cel_destroy(o->storage_targets->rules[i]);
+    free(o->storage_targets);
+  }
   free(o->appcheck_config);
   free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
@@ -1128,12 +1140,6 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     o->firestore_rules = read_config_rules(c->rules_source, &n);
     if (o->firestore_rules == NULL) return false;
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
-  }
-  if (c->storage_rules[0] != '\0') {
-    size_t n = 0U;
-    o->storage_rules = read_config_rules(c->storage_rules, &n);
-    if (o->storage_rules == NULL) return false;
-    cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
   }
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
   cfg->scheduler = c->scheduler;
@@ -1193,6 +1199,49 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
   }
   if (o->firebase_json.functions_source[0] != '\0') cfg->functions_dir = o->firebase_json.functions_source;
+  return true;
+}
+
+/* Select a single source of Storage rules before starting the server. Target mode never installs a global fallback. */
+static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project) {
+  const femu_firebase_json_t *fb = &o->firebase_json;
+  if (fb->storage_count == 0U || fb->storage[0].target[0] == '\0') {
+    const char *path = fb->storage_count == 0U ? o->config.storage_rules : fb->storage[0].rules;
+    if (path[0] == '\0') return true;
+    size_t n = 0U;
+    o->storage_rules = read_config_rules(path, &n);
+    if (o->storage_rules == NULL) return false;
+    cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
+    return true;
+  }
+
+  char path[FEMU_FIREBASE_JSON_MAX_PATH], err[1400] = {0};
+  if (!femu_firebase_json_join(o->firebase_json_path, ".firebaserc", path, sizeof(path))) {
+    fprintf(stderr, "error: the .firebaserc path is too long\n");
+    return false;
+  }
+  char *rc = read_appcheck_config(path);
+  if (rc == NULL) {
+    fprintf(stderr, "error: firebase.json declares Storage targets but the project has no readable .firebaserc\n");
+    return false;
+  }
+  o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
+  bool ok = o->storage_targets != NULL &&
+            femu_firebase_json_resolve_storage(fb, femu_slice_from_cstr(rc), requested_project, o->storage_project,
+                                                sizeof(o->storage_project), o->storage_targets, err, sizeof(err));
+  free(rc);
+  if (!ok) {
+    fprintf(stderr, "error: %s\n", o->storage_targets == NULL ? "out of memory" : err);
+    return false;
+  }
+  cfg->project_id = o->storage_project;
+  for (size_t i = 0U; i < fb->storage_count; i++) {
+    size_t n = 0U;
+    char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
+                                     &o->storage_targets->rules[i]);
+    if (text == NULL) return false;
+    free(text);
+  }
   return true;
 }
 
@@ -1307,6 +1356,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   cfg.project_id = "demo-fireemu";
+  const char *requested_project = NULL;
   const char *only_arg = NULL;
   const char *import_dir = NULL, *export_dir = NULL;
   bool export_to_import = false;
@@ -1403,7 +1453,8 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
     } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
-      cfg.project_id = argv[++i];
+      requested_project = argv[++i];
+      cfg.project_id = requested_project;
     } else if (strcmp(argv[i], "--owner-stdin") == 0) {
       cfg.owner_stdin = true;
     } else if (strcmp(argv[i], "--require-control-token") == 0) {
@@ -1451,6 +1502,11 @@ static int cmd_up(int argc, char **argv) {
   char only_err[256] = {0};
   if (!femu_product_selection_parse(only_arg, &selection, only_err, sizeof(only_err))) {
     fprintf(stderr, "femu_cli up: %s\n", only_err);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
+  }
+  if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 2;
@@ -1624,6 +1680,7 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 1;
   }
+  srv.services.storage_targets = owned.storage_targets;
   if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
