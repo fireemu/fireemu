@@ -23,6 +23,11 @@ static inline uint32_t femu_control_function_action(bool is_default, bool has_ru
 }
 
 #ifndef C2PULSE
+static inline bool femu_control_clock_action(femu_slice_t action) {
+  static const char prefix[] = "/clock:";
+  return action.len >= sizeof(prefix) - 1U && memcmp(action.ptr, prefix, sizeof(prefix) - 1U) == 0;
+}
+
 static inline bool femu_control_diagnostic_ends_with(femu_slice_t path, const char *suffix, size_t len) {
   size_t offset = femu_control_suffix_offset(path.len, len);
   return offset < path.len && memcmp(path.ptr + offset, suffix, len) == 0;

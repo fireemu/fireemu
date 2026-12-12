@@ -874,6 +874,8 @@ static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req,
                                 femu_session_registry_t *reg, femu_slice_t session, const char *project, femu_slice_t action,
                                 femu_i128_t now) {
   femu_slice_t m = req->method;
+  if (femu_control_clock_action(action))
+    return route_error(srv, reply, 404U, "NOT_FOUND");
   if (slice_is(action, "/reset")) {
     if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
     return reply_session_reset(srv, reply, reg, session, project);
