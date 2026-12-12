@@ -1683,6 +1683,7 @@ static int cmd_up(int argc, char **argv) {
   artifact_auth_config_t artifact_config = {0};
   if (import_dir != NULL && !artifact_load_auth(import_dir, cfg.project_id, &destination,
                                                 &import_document, &import_accounts, &artifact_config)) {
+    femu_arena_destroy(&artifact_config.arena);
     fprintf(stderr, "femu_cli up: cannot read supported Auth accounts or settings in '%s'\n", import_dir);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
@@ -1693,6 +1694,7 @@ static int cmd_up(int argc, char **argv) {
   femu_server_t srv;
   bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document,
                                                  import_dir != NULL ? &artifact_config.project : NULL);
+  femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
@@ -1717,7 +1719,7 @@ static int cmd_up(int argc, char **argv) {
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    if (!artifact_export_auth(&srv, &destination, export_dir, artifact_config.has_settings)) rc = 1;
+    if (!artifact_export_auth(&srv, &destination, export_dir)) rc = 1;
   }
   if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);

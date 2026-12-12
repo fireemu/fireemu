@@ -1,4 +1,6 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_artifact_settings.h"
+#include "femu_auth_settings_pal.h"
 
 #include <math.h>
 
@@ -513,17 +515,23 @@ static const femu_json_val_t *cfg_write_permissions(femu_arena_t *arena, const f
   return permissions != NULL ? cj_setc(arena, doc, "permissions", permissions) : NULL;
 }
 
-/* The stored document; an empty object until a PATCH writes. Under a profile that seeds the multi-tenancy switch
- * (`effective_allow_tenants`), a project nothing wrote reads as if `multiTenant.allowTenants` had been written. */
-static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_arena_t *arena, bool restored_allow_tenants) {
-  const femu_json_val_t *doc = cj_obj(arena);
-  femu_tristate_t seed = restored_allow_tenants ? FEMU_TRISTATE_TRUE : femu_profile_effective_allow_tenants(&svc->profile);
-  if (doc != NULL && seed != FEMU_TRISTATE_UNSET) {
+/* The strict startup default applies only when no multiTenant member was written. An explicit false remains written. */
+static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_arena_t *arena,
+                                           const femu_json_val_t *members) {
+  const femu_json_val_t *tenant = cj_get(members, "multiTenant");
+  femu_tristate_t seed = femu_profile_effective_allow_tenants(&svc->profile);
+  if (seed != FEMU_TRISTATE_UNSET && (tenant == NULL || svc->profile.auth_allow_tenants_configured != FEMU_TRISTATE_UNSET)) {
     bool on = seed == FEMU_TRISTATE_TRUE;
-    const femu_json_val_t *members = cj_setc(arena, cj_obj(arena), "multiTenant", cj_setc(arena, cj_obj(arena), "allowTenants", cj_bool(arena, on)));
-    if (members != NULL && on) members = cj_setc(arena, members, kAllowTenants, cj_bool(arena, true));
-    doc = members != NULL ? cj_setc(arena, doc, "members", members) : NULL;
+    const femu_json_val_t *flag = cj_bool(arena, on);
+    if (flag == NULL) return NULL;
+    tenant = cj_setc(arena, tenant, "allowTenants", flag);
+    if (tenant == NULL) return NULL;
+    members = cj_setc(arena, members, "multiTenant", tenant);
+    if (members == NULL) return NULL;
+    members = cj_setc(arena, members, kAllowTenants, on ? flag : NULL);
+    if (members == NULL) return NULL;
   }
+  const femu_json_val_t *doc = members == NULL ? cj_obj(arena) : cj_setc(arena, NULL, "members", members);
   if (svc->profile.auth_client_permissions_explicit) {
     doc = cfg_write_permissions(arena, doc, svc->profile.auth_disable_user_signup, svc->profile.auth_disable_user_deletion);
   }
@@ -531,7 +539,7 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
 }
 
 static const femu_json_val_t *cfg_default_doc(const femu_services_t *svc, femu_arena_t *arena) {
-  return cfg_seed_doc(svc, arena, false);
+  return cfg_seed_doc(svc, arena, NULL);
 }
 
 static const femu_json_val_t *cfg_load_doc(const femu_services_t *svc, femu_arena_t *arena) {
@@ -598,45 +606,40 @@ static bool cfg_artifact_permissions(const femu_json_val_t *permissions, femu_au
   return true;
 }
 
-static bool cfg_artifact_default_members(const femu_services_t *svc, femu_arena_t *arena,
-                                          const femu_json_val_t *members, bool restored_allow_tenants) {
-  if (!cj_is_obj(members)) return false;
-  const femu_json_val_t *doc = cfg_seed_doc(svc, arena, restored_allow_tenants);
-  if (doc == NULL) return false;
-  const femu_json_val_t *initial = cfg_doc_members(doc);
-  if (initial == NULL) return members->u.object_val.count == 0U;
-  femu_slice_t current = cj_text(arena, members);
-  femu_slice_t baseline = cj_text(arena, initial);
-  return current.ptr != NULL && baseline.ptr != NULL && femu_slice_eq(current, baseline);
-}
+static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_val_t *members,
+                                        femu_arena_t *arena, femu_slice_t *out);
 
 const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_arena_t *arena,
-                                               bool restored_allow_tenants, femu_auth_artifact_project_t *out) {
+                                               femu_auth_artifact_project_t *out) {
   const char *unsupported = "unsupported Auth project settings edited during the run";
   auth_project_config_t flags = auth_load_project_config(svc);
   *out = (femu_auth_artifact_project_t){
-      {true, flags.allow_duplicate_emails}, {true, flags.improved_email_privacy},
-      {true, svc->profile.auth_disable_user_signup}, {true, svc->profile.auth_disable_user_deletion},
-      femu_profile_effective_allow_tenants(&svc->profile) == FEMU_TRISTATE_TRUE,
+      .duplicate_emails = {true, flags.allow_duplicate_emails}, .email_privacy = {true, flags.improved_email_privacy},
+      .disable_signup = {true, svc->profile.auth_disable_user_signup}, .disable_deletion = {true, svc->profile.auth_disable_user_deletion},
   };
   femu_slice_t stored;
   if (femu_btree_get(&svc->auth_store, CFG_S(kAuthConfigKey), &stored) &&
       (stored.len != 2U || (stored.ptr[0] != '0' && stored.ptr[0] != '1') ||
        (stored.ptr[1] != '0' && stored.ptr[1] != '1'))) return unsupported;
-  if (!femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) return NULL;
-  femu_json_val_t document;
-  if (femu_json_parse(stored, arena, &document) != FEMU_JSON_OK || !cj_is_obj(&document)) return unsupported;
-  for (size_t i = 0U; i < document.u.object_val.count; i++) {
-    const femu_json_member_t *member = &document.u.object_val.members[i];
+  femu_json_val_t parsed;
+  const femu_json_val_t *document;
+  if (femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) {
+    if (femu_json_parse(stored, arena, &parsed) != FEMU_JSON_OK) return unsupported;
+    document = &parsed;
+  } else {
+    document = cfg_default_doc(svc, arena);
+  }
+  if (!cj_is_obj(document) || arena->allocation_failed) return unsupported;
+  for (size_t i = 0U; i < document->u.object_val.count; i++) {
+    const femu_json_member_t *member = &document->u.object_val.members[i];
     if (femu_slice_eq(member->key, CFG_S("permissions"))) {
       if (!cfg_artifact_permissions(member->value, out)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("members"))) {
-      if (!cfg_artifact_default_members(svc, arena, member->value, restored_allow_tenants)) return unsupported;
+      if (!cfg_artifact_write_settings(svc->project_id, member->value, arena, &out->sidecar)) return unsupported;
     } else {
       return unsupported;
     }
   }
-  out->allow_tenants = cfg_doc_allows_tenants(&document);
   return NULL;
 }
 
@@ -655,15 +658,15 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
   bool ok = (!settings->duplicate_emails.present && !settings->email_privacy.present) || cfg_save_project_flags(&staged, flags);
   bool import_permissions = !svc->profile.auth_client_permissions_explicit &&
                             (settings->disable_signup.present || settings->disable_deletion.present);
-  if (ok && (settings->allow_tenants || import_permissions)) {
-    const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->allow_tenants);
+  if (ok && (settings->members != NULL || import_permissions)) {
+    const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->members);
     if (import_permissions) {
       bool signup = settings->disable_signup.present && settings->disable_signup.enabled;
       bool deletion = settings->disable_deletion.present && settings->disable_deletion.enabled;
       doc = cfg_write_permissions(arena, doc, signup, deletion);
     }
     femu_slice_t text = cj_text(arena, doc);
-    ok = text.ptr != NULL && femu_btree_upsert(&staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+    ok = !arena->allocation_failed && text.ptr != NULL && femu_btree_upsert(&staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
   }
   if (ok) femu_btree_adopt_fork(&svc->auth_store, &staged);
   else femu_btree_destroy(&staged);
@@ -2882,6 +2885,60 @@ static const femu_json_val_t *cfg_with_derived_members(femu_arena_t *arena, cons
     }
   }
   return members;
+}
+
+/* Reuse the emulator PATCH validation for both profiles. Only accept settings that survive a write without losing any member. */
+static const femu_json_val_t *cfg_artifact_restore_members(femu_slice_t project, const femu_json_val_t *raw,
+                                                           femu_arena_t *arena) {
+  if (!cj_is_obj(raw)) return NULL;
+  femu_slice_t fields[CFG_STORED_MEMBER_COUNT];
+  size_t count = 0U;
+  for (size_t i = 0U; i < CFG_STORED_MEMBER_COUNT; i++) {
+    if (!cj_is_null(cj_get(raw, kStoredMembers[i]))) fields[count++] = CFG_S(kStoredMembers[i]);
+  }
+  if (!femu_auth_settings_members(raw->u.object_val.count, count, CFG_STORED_MEMBER_COUNT)) return NULL;
+  cfg_err_t err = {0};
+  const femu_json_val_t *body = cfg_parse_config_body(raw, arena, &err);
+  if (body == NULL || !cfg_validate_values(body, fields, count, false, arena, &err)) return NULL;
+  const femu_json_val_t *members = cfg_apply_stored_members(arena, NULL, body, fields, count, project);
+  if (!femu_json_value_eq(members, raw)) return NULL;
+  members = cfg_with_derived_members(arena, members, body, fields, count, false, femu_i128_zero());
+  return arena->allocation_failed ? NULL : members;
+}
+
+bool femu_auth_artifact_read_settings(femu_slice_t project, femu_slice_t text, femu_arena_t *arena,
+                                      femu_auth_artifact_project_t *out) {
+  /* Unescaped strings in the parsed tree borrow input bytes. Keep them alive until the startup store is installed. */
+  const femu_json_val_t *doc = cfg_parse_text(arena, femu_svc_arena_dup(arena, text));
+  const femu_json_val_t *version = cj_get(doc, "version");
+  const femu_json_val_t *id = cj_get(doc, "projectId");
+  const femu_json_val_t *record = cj_get(doc, "project");
+  const femu_json_val_t *namespaces = cj_get(doc, "namespaces");
+  if (version == NULL || version->kind != FEMU_JSON_INT64 || id == NULL || id->kind != FEMU_JSON_STRING ||
+      !cj_is_obj(record) || namespaces == NULL || namespaces->kind != FEMU_JSON_ARRAY ||
+      !femu_auth_settings_envelope(version->u.int64_val, doc->u.object_val.count, record->u.object_val.count,
+                                   namespaces->u.array_val.count, femu_slice_eq(id->u.str_val, project))) return false;
+  out->members = cfg_artifact_restore_members(project, cj_get(record, "configMembers"), arena);
+  return out->members != NULL;
+}
+
+static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_val_t *members,
+                                        femu_arena_t *arena, femu_slice_t *out) {
+  if (!cj_is_obj(members)) return false;
+  if (members->u.object_val.count == 0U) return true;
+  /* The private tenant marker is derived on import. */
+  const femu_json_val_t *raw = cj_setc(arena, members, kAllowTenants, NULL);
+  const femu_json_val_t *record = cj_setc(arena, NULL, "configMembers", raw);
+  const femu_json_val_t *doc = cj_setc(arena, NULL, "namespaces", cj_arr(arena, NULL, 0U));
+  doc = cj_setc(arena, doc, "project", record);
+  doc = cj_setc(arena, doc, "projectId", cj_str(arena, project));
+  doc = cj_setc(arena, doc, "version", cj_int(arena, 2));
+  if (arena->allocation_failed) return false;
+  *out = cj_text(arena, doc);
+  /* The sidecar envelope adds a level of nesting. Check the actual bytes with the startup parser before replacing any file. */
+  femu_auth_artifact_project_t restored = {0};
+  return out->ptr != NULL && femu_auth_artifact_read_settings(project, *out, arena, &restored) &&
+         femu_json_value_eq(members, restored.members);
 }
 
 bool auth_config_reply_invalid_project(femu_arena_t *arena,

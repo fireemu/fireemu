@@ -326,10 +326,10 @@ def publication_failures(root, native, portctl):
     with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
         connection = http.client.HTTPConnection(address, timeout=5)
         try:
-            route = f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=multiTenant.allowTenants"
-            connection.request("PATCH", route, json.dumps({"multiTenant": {"allowTenants": True}}), HEADERS)
+            route = f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=authorizedDomains"
+            connection.request("PATCH", route, json.dumps({"authorizedDomains": ["example.test"]}), HEADERS)
             response = connection.getresponse()
-            assert response.status == 200 and json.loads(response.read())["multiTenant"]["allowTenants"] is True
+            assert response.status == 200 and json.loads(response.read())["authorizedDomains"] == ["example.test"]
         finally:
             connection.close()
     assert artifact(previous) == original

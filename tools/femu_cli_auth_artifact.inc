@@ -1,5 +1,7 @@
 /* The ordinary Auth slice of the local Emulator Suite artifact format. */
 
+#include "femu_auth_artifact_settings.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,11 +27,6 @@ static bool artifact_write_project_json(const femu_auth_artifact_project_t *proj
                    "\"emailPrivacyConfig\":{\"enableImprovedEmailPrivacy\":%s},\"signIn\":{\"allowDuplicateEmails\":%s}}",
                    literal[project->disable_deletion.enabled], literal[project->disable_signup.enabled],
                    literal[project->email_privacy.enabled], literal[project->duplicate_emails.enabled]);
-  return n > 0 && (size_t)n < cap;
-}
-
-static bool artifact_default_auth_settings(const char *project, char *out, size_t cap) {
-  int n = snprintf(out, cap, "{\"namespaces\":[],\"project\":{\"configMembers\":{\"multiTenant\":{\"allowTenants\":true}}},\"projectId\":\"%s\",\"version\":2}", project);
   return n > 0 && (size_t)n < cap;
 }
 
@@ -62,17 +59,17 @@ static char *artifact_read_at(int parent, const char *name, femu_slice_t *out) {
   return data;
 }
 
-static bool artifact_canonical_file_matches(int parent, const char *file, const char *expected,
-                                            femu_arena_t *arena) {
-  femu_slice_t text = {0}, canonical;
-  char *data = artifact_read_at(parent, file, &text);
+static bool artifact_load_settings_at(int auth, const char *project, femu_arena_t *arena,
+                                      femu_auth_artifact_project_t *out) {
+  struct stat st;
+  if (fstatat(auth, k_artifact_settings, &st, AT_SYMLINK_NOFOLLOW) < 0) return errno == ENOENT;
+  if (!S_ISREG(st.st_mode)) return false;
+  femu_slice_t text = {0};
+  char *data = artifact_read_at(auth, k_artifact_settings, &text);
   if (data == NULL) return false;
-  femu_json_val_t json;
-  bool matches = femu_json_parse(text, arena, &json) == FEMU_JSON_OK &&
-                 femu_json_write(&json, arena, &canonical) == FEMU_JSON_OK &&
-                 femu_slice_eq(canonical, femu_slice_from_cstr(expected));
+  bool valid = femu_auth_artifact_read_settings(femu_slice_from_cstr(project), text, arena, out);
   free(data);
-  return matches;
+  return valid;
 }
 
 static bool artifact_read_manifest(int root, femu_arena_t *arena) {
@@ -130,7 +127,7 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
 
 typedef struct {
   femu_auth_artifact_project_t project;
-  bool has_settings;
+  femu_arena_t arena;
 } artifact_auth_config_t;
 
 /* An optional config object may omit known members. Never drop an unfamiliar member. */
@@ -187,20 +184,13 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
                                   artifact_auth_config_t *config) {
   int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   char *data = NULL;
-  femu_arena_t arena;
-  if (auth >= 0 && femu_arena_init(&arena, 4096U)) {
-    struct stat settings;
-    config->has_settings = fstatat(auth, k_artifact_settings, &settings, AT_SYMLINK_NOFOLLOW) == 0;
-    char expected[512];
+  if (auth >= 0 && femu_arena_init(&config->arena, 4096U)) {
     if (artifact_entries_known(root, k_artifact_manifest, k_artifact_auth, NULL) &&
         artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
-        artifact_read_manifest(root, &arena) && artifact_load_config_at(auth, &arena, config) &&
-        (!config->has_settings || (artifact_default_auth_settings(project, expected, sizeof(expected)) &&
-                                   artifact_canonical_file_matches(auth, k_artifact_settings, expected, &arena)))) {
-      config->project.allow_tenants = config->has_settings;
+        artifact_read_manifest(root, &config->arena) && artifact_load_config_at(auth, &config->arena, config) &&
+        artifact_load_settings_at(auth, project, &config->arena, &config->project)) {
       data = artifact_read_at(auth, k_artifact_accounts, accounts);
     }
-    femu_arena_destroy(&arena);
   }
   if (auth >= 0) (void)close(auth);
   return data;
@@ -309,6 +299,7 @@ static bool artifact_target_allowed(int root, const char *project) {
     accepted = femu_auth_artifact_check_accounts(accounts, &arena) == NULL;
     femu_arena_destroy(&arena);
   }
+  femu_arena_destroy(&config.arena);
   free(data);
   return accepted;
 }
@@ -400,19 +391,17 @@ static bool artifact_atomic_publish(int parent, const char *stage, const char *n
 #endif
 }
 
-static bool artifact_fill_stage(int parent, const char *stage, const char *project,
+static bool artifact_fill_stage(int parent, const char *stage,
                                 const femu_auth_artifact_project_t *settings_values, femu_slice_t accounts) {
   int root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0) return false;
   int auth = mkdirat(root, k_artifact_auth, 0700) == 0
                  ? openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-  char settings[512], config_json[256];
+  char config_json[256];
   bool ok = auth >= 0 && artifact_write_project_json(settings_values, config_json, sizeof(config_json)) &&
             artifact_write_at(auth, k_artifact_accounts, accounts) &&
             artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(config_json)) &&
-            (!settings_values->allow_tenants ||
-             (artifact_default_auth_settings(project, settings, sizeof(settings)) &&
-              artifact_write_at(auth, k_artifact_settings, femu_slice_from_cstr(settings)))) &&
+            (settings_values->sidecar.len == 0U || artifact_write_at(auth, k_artifact_settings, settings_values->sidecar)) &&
             artifact_write_at(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json));
   int failure = errno;
   if (auth >= 0) (void)close(auth);
@@ -449,7 +438,7 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
   char stage[64];
   (void)snprintf(stage, sizeof(stage), ".femu-auth-artifact-%016" PRIx64, nonce);
   if (mkdirat(parent, stage, 0700) != 0) return false;
-  if (!artifact_fill_stage(parent, stage, project, settings_values, accounts) ||
+  if (!artifact_fill_stage(parent, stage, settings_values, accounts) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) {
     int failure = errno;
     artifact_discard_work_stage(parent, stage, path);
@@ -477,7 +466,7 @@ static bool artifact_publish_auth_at(const artifact_destination_t *target, int p
 }
 
 static bool artifact_export_auth(const femu_server_t *srv, const artifact_destination_t *target,
-                                 const char *path, bool restored_allow_tenants) {
+                                 const char *path) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
     fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': out of memory\n", path);
@@ -485,7 +474,10 @@ static bool artifact_export_auth(const femu_server_t *srv, const artifact_destin
   }
   femu_slice_t accounts;
   femu_auth_artifact_project_t settings_values;
-  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, restored_allow_tenants, &settings_values);
+  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, &settings_values);
+  if (refusal == NULL && settings_values.sidecar.len > AUTH_ARTIFACT_MAX_FILE) {
+    refusal = "Auth project settings exceed the supported file size";
+  }
   if (refusal == NULL) refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
   bool ok = false;
   const char *operation = NULL;
