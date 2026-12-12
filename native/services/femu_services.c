@@ -24,6 +24,7 @@
 #include "femu_fs_json_container.h"
 #include "femu_fs_rest_json_syntax.h"
 #include "femu_fs_query_cardinality.h"
+#include "femu_fs_partition_policy.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_document_name.h"
 #include "femu_fs_batch_write.h"
@@ -5567,34 +5568,13 @@ static bool apply_query_projection(const femu_structured_query_t *q,
   return apply_projection_mask(src_map, &q->select_mask, arena, out_map);
 }
 
-static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
-                                           femu_slice_t project_id,
-                                           femu_slice_t database_id,
-                                           const femu_structured_query_t *query,
-                                           const femu_cow_btree_t *read_tree_override,
-                                           bool apply_select,
-                                           bool rest_run_query,
-                                           const femu_cel_auth_t *auth,
-                                           bool bypass_rules,
-                                           femu_i128_t now,
-                                           femu_arena_t *arena,
-                                           femu_fs_doc_t **out_docs,
-                                           size_t *out_count,
-                                           size_t *out_skipped) {
-  if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  }
-  if (out_docs != NULL) *out_docs = NULL;
-  *out_count = 0U;
-  if (out_skipped != NULL) *out_skipped = 0U;
-
-  femu_svc_err_t shape_err = validate_structured_query(svc, arena, query, project_id, database_id);
-  if (shape_err != FEMU_SVC_OK) return shape_err;
-
-  double fn_query_norm = 0.0;
-  femu_svc_err_t fn_err = validate_find_nearest_clause(query, &fn_query_norm);
-  if (fn_err != FEMU_SVC_OK) return fn_err;
-
+/* PartitionQuery checks the same effective order and cursor arity before planning, even on an empty page. */
+static femu_svc_err_t fs_prepare_query_order(femu_services_t *svc,
+                                             const femu_structured_query_t *query,
+                                             bool rest_run_query,
+                                             femu_arena_t *arena,
+                                             femu_query_order_t **out_orders,
+                                             size_t *out_count) {
   /* Build effective `orderBy` (`query.rs:782`):
    * 1. Explicit `query->order_by` clauses.
    * 2. Implicit distinct inequality fields (`<, <=, >, >=, !=, NOT_IN, IS_NOT_NULL, IS_NOT_NAN`)
@@ -5678,6 +5658,44 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
       }
     }
   }
+
+  *out_orders = eff_orders;
+  *out_count = eff_cnt;
+  return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
+                                           femu_slice_t project_id,
+                                           femu_slice_t database_id,
+                                           const femu_structured_query_t *query,
+                                           const femu_cow_btree_t *read_tree_override,
+                                           bool apply_select,
+                                           bool rest_run_query,
+                                           const femu_cel_auth_t *auth,
+                                           bool bypass_rules,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           femu_fs_doc_t **out_docs,
+                                           size_t *out_count,
+                                           size_t *out_skipped) {
+  if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  if (out_docs != NULL) *out_docs = NULL;
+  *out_count = 0U;
+  if (out_skipped != NULL) *out_skipped = 0U;
+
+  femu_svc_err_t shape_err = validate_structured_query(svc, arena, query, project_id, database_id);
+  if (shape_err != FEMU_SVC_OK) return shape_err;
+
+  double fn_query_norm = 0.0;
+  femu_svc_err_t fn_err = validate_find_nearest_clause(query, &fn_query_norm);
+  if (fn_err != FEMU_SVC_OK) return fn_err;
+
+  femu_query_order_t *eff_orders = NULL;
+  size_t eff_cnt = 0U;
+  femu_svc_err_t order_err = fs_prepare_query_order(svc, query, rest_run_query, arena, &eff_orders, &eff_cnt);
+  if (order_err != FEMU_SVC_OK) return order_err;
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
   femu_svc_err_t qauth_err = authorize_query_from_constraints(
@@ -7451,7 +7469,7 @@ typedef struct {
   femu_value_t value;
 } fs_rq_simple_filter_t;
 
-static const femu_json_val_t *fs_unary_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict);
+static const femu_json_val_t *fs_rest_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict);
 static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict, fs_rq_simple_filter_t *out);
 
 static bool parse_json_filter(const femu_json_val_t *jf,
@@ -7497,7 +7515,7 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     return true;
   }
 
-  const femu_json_val_t *juf = fs_unary_member(jf, "unaryFilter", "unary_filter", strict);
+  const femu_json_val_t *juf = fs_rest_member(jf, "unaryFilter", "unary_filter", strict);
   if (juf != NULL) {
     fs_rq_simple_filter_t decoded;
     const char *refusal = fs_rq_unary_filter(juf, strict, &decoded);
@@ -11877,12 +11895,13 @@ typedef struct {
 /* `local.rs` partition_query's refusals that come before the query is read, in its order: an ancestor parent, no
  * query, a count that is not positive, a negative page size. Their texts are production's. */
 static const char *fs_partition_precheck(const fs_partition_req_t *req) {
-  // tmt:ignore[integer-threshold] an ancestor path is at least three bytes (a/b)
-  if (req->parent_rel.len > 0U) return "Ancestor queries are not supported.";
-  if (!req->has_query) return "Query is required.";
-  if (req->count <= 0) return "Partition count must be greater than zero.";
-  if (req->page_size < 0) return "Page size must be nonnegative.";
-  return NULL;
+  switch (femu_fs_partition_precheck(req->parent_rel.len != 0U, req->has_query, req->count, req->page_size)) {
+    case FEMU_PARTITION_ANCESTOR: return "Ancestor queries are not supported.";
+    case FEMU_PARTITION_NO_QUERY: return "Query is required.";
+    case FEMU_PARTITION_BAD_COUNT: return "Partition count must be greater than zero.";
+    case FEMU_PARTITION_BAD_SIZE: return "Page size must be nonnegative.";
+    default: return NULL;
+  }
 }
 
 /* The rest of `local.rs` partition_query, shared by REST and gRPC: the query's shape, the page token, the version the
@@ -11986,6 +12005,21 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
   return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", (msg), out_status, out_reason, \
                         out_content_type, out_body)
 
+static bool fs_partition_schema_refusal(const femu_json_val_t *body,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_ct,
+                                        femu_slice_t *out_body);
+static bool fs_partition_parse_refusal(const femu_json_val_t *body,
+                                       const femu_json_val_t *query,
+                                       fs_rest_query_counts_t *counts,
+                                       femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_ct,
+                                       femu_slice_t *out_body);
+
 /* REST `:partitionQuery` on `parent_rel` (`rest/mod.rs` partition_query: the body is read whole, then
  * `local.rs` partition_query runs). */
 static bool rest_partition_query(femu_services_t *svc,
@@ -12005,17 +12039,18 @@ static bool rest_partition_query(femu_services_t *svc,
   femu_json_val_t jbody;
   femu_json_err_t jerr = femu_json_parse(body.len > 0U ? body : femu_slice_from_cstr("{}"), arena, &jbody);
   if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT ||
-      !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (jerr != FEMU_JSON_OK || (!strict && jbody.kind != FEMU_JSON_OBJECT)) FS_PARTITION_REFUSE(kFsPayloadInvalid);
+  if (strict && fs_partition_schema_refusal(&jbody, arena, out_status, out_reason, out_content_type, out_body)) return true;
+  if (strict ? fs_rest_member(&jbody, "parent", NULL, true) != NULL
+             : !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
+    FS_PARTITION_REFUSE(kFsPayloadInvalid);
   }
   if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
-  const femu_json_val_t *jsq = femu_json_object_get(&jbody, femu_slice_from_cstr("structuredQuery"));
+  const femu_json_val_t *jsq = fs_rest_member(&jbody, "structuredQuery", "structured_query", strict);
   if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
-  femu_structured_query_t sq;
-  if (!parse_json_structured_query(jsq, false, femu_slice_from_cstr(""), arena, NULL, &sq)) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-  }
+  fs_rest_query_counts_t counts;
+  if (fs_partition_parse_refusal(&jbody, jsq, strict ? &counts : NULL, arena, out_status, out_reason, out_content_type, out_body)) return true;
   fs_partition_req_t req;
   memset(&req, 0, sizeof(req));
   req.parent_rel = parent_rel;
@@ -12023,26 +12058,21 @@ static bool rest_partition_query(femu_services_t *svc,
   req.page_token = femu_slice_from_cstr("");
   req.read_time = femu_i128_from_sec_nanos(0, 0U);
   /* `partitionCount`: an int64, as a string or a number; absent is 0. */
-  const femu_json_val_t *jcount = femu_json_object_get(&jbody, femu_slice_from_cstr("partitionCount"));
-  if (jcount != NULL) {
-    bool ok = false;
-    if (jcount->kind == FEMU_JSON_STRING) {
-      ok = parse_i64_decimal_slice(jcount->u.str_val, &req.count);
-    } else if (jcount->kind == FEMU_JSON_INT64) {
-      req.count = jcount->u.int64_val;
-      ok = true;
-    }
-    if (!ok) FS_PARTITION_REFUSE("partitionCount must be an integer");
+  const femu_json_val_t *jcount = fs_rest_member(&jbody, "partitionCount", "partition_count", strict);
+  if (jcount && ((!strict && jcount->kind == FEMU_JSON_DOUBLE) ||
+                 !fs_tc_integer(jcount, INT64_MIN, INT64_MAX, &req.count))) {
+    FS_PARTITION_REFUSE("partitionCount must be an integer");
   }
-  const femu_json_val_t *jtok = femu_json_object_get(&jbody, femu_slice_from_cstr("pageToken"));
-  if (jtok != NULL && jtok->kind != FEMU_JSON_NULL) {
-    if (jtok->kind != FEMU_JSON_STRING) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  const femu_json_val_t *jtok = fs_rest_member(&jbody, "pageToken", "page_token", strict);
+  if (jtok && jtok->kind != FEMU_JSON_NULL) {
+    if (jtok->kind != FEMU_JSON_STRING) FS_PARTITION_REFUSE("pageToken must be a string");
     req.page_token = jtok->u.str_val;
   }
-  if (!fs_json_int32(femu_json_object_get(&jbody, femu_slice_from_cstr("pageSize")), &req.page_size)) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  const femu_json_val_t *jsize = fs_rest_member(&jbody, "pageSize", "page_size", strict);
+  if (jsize && !(strict ? fs_tc_integer(jsize, INT32_MIN, INT32_MAX, &req.page_size) : fs_json_int32(jsize, &req.page_size))) {
+    FS_PARTITION_REFUSE("pageSize must be an int32");
   }
-  const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
+  const femu_json_val_t *jrt = fs_rest_member(&jbody, "readTime", "read_time", strict);
   if (jrt != NULL && jrt->kind != FEMU_JSON_NULL) {
     if (jrt->kind != FEMU_JSON_STRING ||
         femu_parse_rfc3339(jrt->u.str_val, &req.read_time, NULL) != FEMU_CLOCK_OK) {
@@ -12053,8 +12083,23 @@ static bool rest_partition_query(femu_services_t *svc,
 
   const char *refusal = fs_partition_precheck(&req);
   if (refusal != NULL) FS_PARTITION_REFUSE(refusal);
+  /* Semantic errors follow the request preconditions. Index errors precede the partition shape and page token. */
+  femu_structured_query_t sq;
+  if (!parse_json_structured_query(jsq, strict, femu_slice_from_cstr(""), arena, strict ? &counts : NULL, &sq)) {
+    if (s_fs_decode_detail) FS_PARTITION_REFUSE(s_fs_decode_detail);
+    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  femu_svc_err_t err = validate_structured_query(svc, arena, &sq, proj, db);
+  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
+  femu_query_order_t *orders;
+  size_t order_count;
+  err = fs_prepare_query_order(svc, &sq, true, arena, &orders, &order_count);
+  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
+  err = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
+
   fs_partition_page_t page;
-  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
   if (refusal != NULL && err == FEMU_SVC_ERR_UNIMPLEMENTED) {
     return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", refusal, out_status, out_reason,
                           out_content_type, out_body);
@@ -12624,7 +12669,7 @@ static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_
   return out->has_value ? fs_rq_decode_value(value, arena, &out->value) : NULL;
 }
 
-static const femu_json_val_t *fs_unary_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict) {
+static const femu_json_val_t *fs_rest_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict) {
   const femu_json_val_t *value = fs_jget(object, json);
   const femu_json_val_t *alias = proto ? fs_jget(object, proto) : NULL;
   uint32_t member = femu_rest_unary_member(strict, value != NULL, fs_jnull(value), !fs_jnull(alias));
@@ -12633,7 +12678,7 @@ static const femu_json_val_t *fs_unary_member(const femu_json_val_t *object, con
 }
 
 static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict, fs_rq_simple_filter_t *out) {
-  const femu_json_val_t *op = fs_unary_member(filter, "op", NULL, strict);
+  const femu_json_val_t *op = fs_rest_member(filter, "op", NULL, strict);
   if (strict && op && op->kind == FEMU_JSON_STRING) {
     const fs_tc_enum_value_t *entry = fs_tc_folded_name(&kFsUnaryOperator, op->u.str_val);
     if (!entry) return "unknown unary filter operator";
@@ -12643,8 +12688,8 @@ static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict
                                             "unaryFilter.op must be a string or enum number", &out->op);
     if (refusal) return refusal;
   }
-  const femu_json_val_t *field = fs_unary_member(filter, "field", NULL, strict);
-  out->path = fs_unary_member(field, "fieldPath", "field_path", strict);
+  const femu_json_val_t *field = fs_rest_member(filter, "field", NULL, strict);
+  out->path = fs_rest_member(field, "fieldPath", "field_path", strict);
   if (field && (!out->path || out->path->kind != FEMU_JSON_STRING)) return "field.fieldPath is required";
   out->has_value = false;
   return NULL;
@@ -12669,7 +12714,7 @@ static const char *fs_rq_filter(const femu_json_val_t *v, bool strict, femu_aren
   fs_rq_simple_filter_t decoded;
   const femu_json_val_t *field_filter = fs_jget(v, "fieldFilter");
   if (field_filter != NULL) return fs_rq_field_filter(field_filter, arena, &decoded);
-  const femu_json_val_t *unary = fs_unary_member(v, "unaryFilter", "unary_filter", strict);
+  const femu_json_val_t *unary = fs_rest_member(v, "unaryFilter", "unary_filter", strict);
   return unary ? fs_rq_unary_filter(unary, strict, &decoded) : NULL;
 }
 
@@ -13256,6 +13301,16 @@ static const fs_tc_field_t kTcRunAggregationQueryFields[] = {
 };
 FS_TC_SCHEMA(kTcRunAggregationQuery, "type.googleapis.com/google.firestore.v1.RunAggregationQueryRequest",
              kTcRunAggregationQueryFields);
+static const fs_tc_field_t kTcPartitionQueryFields[] = {
+    FS_TC_F("parent", "parent", FS_TC_STR),
+    FS_TC_OM("structuredQuery", "structured_query", kTcStructuredQuery, "query_type"),
+    FS_TC_F("partitionCount", "partition_count", FS_TC_INT64),
+    FS_TC_F("pageToken", "page_token", FS_TC_STR),
+    FS_TC_F("pageSize", "page_size", FS_TC_INT32),
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector"),
+    FS_TC_M("requestOptions", "request_options", kTcRequestOptions),
+};
+FS_TC_SCHEMA(kTcPartitionQuery, "type.googleapis.com/google.firestore.v1.PartitionQueryRequest", kTcPartitionQueryFields);
 static const fs_tc_field_t kTcListCollectionIdsFields[] = {
     FS_TC_F("parent", "parent", FS_TC_STR),
     FS_TC_F("pageSize", "page_size", FS_TC_INT32),
@@ -13742,7 +13797,12 @@ static bool fs_reply_schema_refusal(const femu_json_val_t *body,
   }
   memset(c, 0, sizeof(*c));
   c->arena = arena;
-  fs_tc_message(c, schema, body);
+  if (body->kind == FEMU_JSON_OBJECT) {
+    fs_tc_message(c, schema, body);
+  } else {
+    c->descriptions[0] = femu_slice_from_cstr("Invalid JSON payload received. Unknown name \"\": Root element must be a message.");
+    c->count = 1U;
+  }
   if (c->oom) {
     if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     else (void)reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
@@ -13884,6 +13944,38 @@ static bool fs_rest_query_counts(const femu_json_val_t *query, fs_rest_query_cou
   }
   return fs_tc_integer(limit, INT32_MIN, INT32_MAX, &out->limit);
 }
+
+static bool fs_partition_schema_refusal(const femu_json_val_t *body,
+                                        femu_arena_t *arena,
+                                        uint16_t *out_status,
+                                        const char **out_reason,
+                                        const char **out_content_type,
+                                        femu_slice_t *out_body) {
+  return fs_reply_schema_refusal(body, &kTcPartitionQuery, false, arena, out_status, out_reason, out_content_type, out_body);
+}
+
+/* Only the strict decoder normalizes counts. The emulator consults the schema for unknown field operators. */
+static bool fs_partition_parse_refusal(const femu_json_val_t *body,
+                                       const femu_json_val_t *query,
+                                       fs_rest_query_counts_t *counts,
+                                       femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
+  bool strict = counts != NULL;
+  if (strict && !fs_rest_query_counts(query, counts)) FS_PARTITION_REFUSE(kFsPayloadInvalid);
+  const char *refusal = fs_rq_structured_query(query, arena, strict, strict);
+  if (!refusal) return false;
+  if (refusal == kFsUnknownFieldOperator && !strict &&
+      fs_partition_schema_refusal(body, arena, out_status, out_reason, out_content_type, out_body)) return true;
+  if (refusal == kFsQueryOom)
+    return reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+  if (refusal == kFsQueryJsonRefused) refusal = s_fs_map_detail;
+  FS_PARTITION_REFUSE(refusal);
+}
+
+#undef FS_PARTITION_REFUSE
 
 /* The Rust frontend quotes a byte window as lossy UTF-8. Encode the resulting
  * message as a slice so JSON escaping also sees embedded NUL bytes. */
