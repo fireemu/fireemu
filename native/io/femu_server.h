@@ -88,6 +88,7 @@ typedef struct {
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
+  bool extended_appcheck_clock; /* Standalone App Check can display instants beyond year 9999. */
   bool auth_disabled; /* Keep the control listener on an available port without advertising Auth. */
   bool firestore_disabled; /* Never reserve a data port for an excluded Firestore service. */
   bool storage_disabled; /* An explicit --only selection excluded Storage on both listeners. */

@@ -48,6 +48,8 @@ bool femu_valid_rfc3339_fields(uint32_t year,
 #ifndef C2PULSE
 
 #include <string.h>
+#include <inttypes.h>
+#include <stdio.h>
 
 /* Portable unsigned -> two's-complement signed 64-bit bit-reinterpretation */
 static int64_t u64_to_i64_bits(uint64_t u) {
@@ -398,6 +400,19 @@ femu_clock_err_t femu_parse_rfc3339(femu_slice_t input,
   int64_t utc_secs = local_secs - offset_secs;
   *out_instant = femu_i128_from_sec_nanos(utc_secs, nanos);
   return FEMU_CLOCK_OK;
+}
+
+femu_clock_err_t femu_format_control_instant(femu_i128_t instant, char out[FEMU_RFC3339_MAX_BYTES]) {
+  femu_clock_err_t result = femu_format_rfc3339(instant, false, out, NULL);
+  if (result != FEMU_CLOCK_ERR_FORMAT_RANGE) return result;
+  __int128 value = femu_i128_to_native(instant);
+  if (value < 0 || value / 1000000000 > INT64_MAX) return result;
+  uint64_t seconds = (uint64_t)(value / 1000000000);
+  uint32_t nanos = (uint32_t)(value % 1000000000);
+  if (!femu_clock_extended_target(seconds, nanos)) return result;
+  /* At most 16 digits of seconds and exactly nine of fractional seconds. */
+  int n = snprintf(out, FEMU_RFC3339_MAX_BYTES, "nanos=%" PRIu64 "%09" PRIu32, seconds, nanos);
+  return n > 0 && (size_t)n < FEMU_RFC3339_MAX_BYTES ? FEMU_CLOCK_OK : result;
 }
 
 static void write_2digits(char *dst, uint32_t v) {

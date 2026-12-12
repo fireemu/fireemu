@@ -1,0 +1,5 @@
+Action: advance, set, advanceTo
+Form: legacy, calendar
+Direction: earlier, same, later
+Rewind: yes, no
+Date: January, Leap, Epoch
