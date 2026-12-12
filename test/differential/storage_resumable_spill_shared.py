@@ -21,7 +21,7 @@ def exercise(binary, reference, directory, case):
     config.write_text(json.dumps({"schemaVersion": 1, "profile": case["Profile"], "storage": {
         "maxObjectBytes": 8192, "spillObjectBytes": 64,
     }}))
-    child = subprocess.Popen(launch_command(binary, config, ready, reference), stdin=subprocess.PIPE,
+    child = subprocess.Popen(launch_command(binary, config, ready, reference, "storage,firestore"), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env={**os.environ, "TMPDIR": str(spool)})
     try:

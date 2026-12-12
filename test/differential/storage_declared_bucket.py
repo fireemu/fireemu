@@ -195,7 +195,8 @@ def observations(binary, reference, rows):
                     replace_rules(host) if style == "targets" else
                     control_transition(desc, host, reference, profile) if style == "alias" else None)
 
-        results[profile, style] = run(binary, reference, profile, style, storage, MAPPING, probe)
+        results[profile, style] = run(binary, reference, profile, style, storage, MAPPING, probe,
+                                      only="storage,firestore" if style == "alias" else "storage")
     def ports(desc, host):
         env = desc["environment"]
         if not host and "FIRESTORE_EMULATOR_HOST" in env:

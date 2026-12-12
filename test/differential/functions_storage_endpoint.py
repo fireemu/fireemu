@@ -74,7 +74,7 @@ def observe(binary, reference, root, modules, functions_port, row):
     selected = row["Selection"] == "selected"
     port_source = row["Port"]
     ready = root / "ready.json"
-    products = "firestore,functions,storage" if selected else "firestore,functions"
+    products = "auth,firestore,functions,storage" if selected else "auth,firestore,functions"
     if row["Environment"] == "maximum":
         products += ",appcheck"
     args = [binary, "up", "--only", products,

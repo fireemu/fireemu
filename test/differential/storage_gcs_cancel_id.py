@@ -29,7 +29,7 @@ def exercise(binary, reference, directory, case):
     config, ready = root / "config.json", root / "ready.json"
     storage = {"spillObjectBytes": 64} if case["Spill"] == "on" else {}
     config.write_text(json.dumps({"schemaVersion": 1, "profile": case["Profile"], "storage": storage}))
-    child = subprocess.Popen(launch_command(binary, config, ready, reference), stdin=subprocess.PIPE,
+    child = subprocess.Popen(launch_command(binary, config, ready, reference, "storage,firestore"), stdin=subprocess.PIPE,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 10

@@ -327,7 +327,7 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
 }
 
 /* One `emulators.<name>` entry of a product with its own port (`emulator_addr`). */
-static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const char *name, bool *has, bool *has_port,
+static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const char *name, bool *has_port,
                               uint16_t *port) {
   if (entry->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators.%s must be an object", name);
   const femu_json_val_t *host = fbj_member(entry, "host");
@@ -342,7 +342,6 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
     *has_port = true;
     *port = (uint16_t)p->u.int64_val;
   }
-  if (has != NULL) *has = true;
   return true;
 }
 
@@ -353,29 +352,33 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
     if (femu_slice_eq(key, femu_slice_from_cstr("auth"))) {
-      if (!fbj_emulator_port(c, entry, "auth", NULL, &c->out->has_http_port, &c->out->http_port)) return false;
+      if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
-      if (!fbj_emulator_port(c, entry, "firestore", NULL, &c->out->has_firestore_port, &c->out->firestore_port)) return false;
+      if (!fbj_emulator_port(c, entry, "firestore", &c->out->has_firestore_port, &c->out->firestore_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
-      if (!fbj_emulator_port(c, entry, "functions", NULL, &c->out->has_functions_port, &c->out->functions_port)) return false;
+      if (!fbj_emulator_port(c, entry, "functions", &c->out->has_functions_port, &c->out->functions_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
-      if (!fbj_emulator_port(c, entry, "database", &c->out->has_database, &c->out->has_database_port,
+      if (!fbj_emulator_port(c, entry, "database", &c->out->has_database_port,
                              &c->out->database_port)) {
         return false;
       }
+      c->out->has_database = true;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("pubsub"))) {
-      if (!fbj_emulator_port(c, entry, "pubsub", &c->out->has_pubsub, &c->out->has_pubsub_port, &c->out->pubsub_port)) {
+      if (!fbj_emulator_port(c, entry, "pubsub", &c->out->has_pubsub_port, &c->out->pubsub_port)) {
         return false;
       }
+      c->out->has_pubsub = true;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("storage"))) {
-      if (!fbj_emulator_port(c, entry, "storage", &c->out->has_storage, &c->out->has_storage_port,
+      if (!fbj_emulator_port(c, entry, "storage", &c->out->has_storage_port,
                              &c->out->storage_port)) {
         return false;
       }
+      c->out->has_storage = true;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("tasks"))) {
-      if (!fbj_emulator_port(c, entry, "tasks", &c->out->has_tasks, &c->out->has_tasks_port, &c->out->tasks_port)) {
+      if (!fbj_emulator_port(c, entry, "tasks", &c->out->has_tasks_port, &c->out->tasks_port)) {
         return false;
       }
+      c->out->has_tasks = true;
     } else {
       fbj_note(c, "emulators.%.*s in firebase.json is not read by femu_cli and is ignored",
                (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);

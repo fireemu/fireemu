@@ -266,6 +266,9 @@ schedule_tlc_violation StorageGcsPatchAdmission accept_blank ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission budget_first ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission publish_refusal RefusalPreserves
 
+schedule_tlc ListenerSelection "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenerSelection reserve Reservation
+schedule_tlc_violation ListenerSelection announce Publication
 schedule_tlc StorageConfigPort "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageConfigPort priority PortChoice
 schedule_tlc_violation StorageConfigPort shared PortChoice

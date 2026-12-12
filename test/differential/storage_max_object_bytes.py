@@ -29,8 +29,8 @@ def configuration(binary, config):
     return next((row for row in rows if row["key"] == LIMIT_KEY), None)
 
 
-def launch_command(binary, config, ready, reference):
-    command = [binary, "up", "--project", PROJECT, "--only", "storage", "--http-port", "0", "--storage-port", "0",
+def launch_command(binary, config, ready, reference, only="storage"):
+    command = [binary, "up", "--project", PROJECT, "--only", only, "--http-port", "0", "--storage-port", "0",
                "--firestore-port", "0", "--ui-port", "0", "--ready-file", ready, "--owner-stdin", "--config", config]
     if reference:
         command += ["--auth-port", "0", "--logging-port", "0", "--hub-port", "0", "--eventarc-port", "0"]

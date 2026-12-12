@@ -36,11 +36,23 @@ def observe(binary, reference, cases):
         group = [r for r in cases if (r["Profile"], r["Selection"], r["Spill"]) == (profile, selection, spill)]
 
         def probe(desc, dedicated):
-            listener = dedicated if reference and selection == "storage" else desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+            env = desc["environment"]
+            assert "FIREBASE_AUTH_EMULATOR_HOST" not in env
+            assert ("FIRESTORE_EMULATOR_HOST" in env) == (selection == "firestore")
+            listener = dedicated if selection == "storage" else env["FIRESTORE_EMULATOR_HOST"]
             return [exercise(listener, r["Operation"]) for r in group]
 
         results[profile, selection, spill] = run(binary, reference, profile, "targets", TARGETS, MAPPING,
                                                   probe, only=selection, spill=spill == "on")
+        if selection == "storage" and not reference:
+            def shared(desc, dedicated):
+                listener = desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+                assert listener != dedicated
+                return [exercise(listener, r["Operation"]) for r in group]
+
+            extra = run(binary, False, profile, "targets", TARGETS, MAPPING, shared,
+                        only="storage,firestore", spill=spill == "on")
+            assert extra == results[profile, selection, spill]
     return results
 
 
