@@ -9,6 +9,7 @@
 
 #include "femu_services.h"
 #include "femu_wc_target_capacity.h"
+#include "femu_listen_backlog.h"
 #include "femu_fs_sum_pal.h"
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
@@ -172,6 +173,7 @@ typedef struct {
   size_t len;
   size_t cap;
   bool oom;
+  const femu_listen_sink_t *listen_sink;
 } svc_buf_t;
 
 static void sbuf_init(svc_buf_t *b, femu_arena_t *arena, size_t init_cap) {
@@ -15398,6 +15400,13 @@ static bool sbuf_put_grpc_frame(svc_buf_t *wire, const uint8_t *pb_ptr, size_t p
     wire->oom = true;
     return false;
   }
+  if (wire->listen_sink) {
+    if (pb_len > FEMU_LISTEN_BLOCK_BYTES - 5U) return false;
+    if (femu_listen_block_full(wire->len, pb_len + 5U, FEMU_LISTEN_BLOCK_BYTES)) {
+      if (!wire->listen_sink->append(wire->listen_sink->ctx, wire->buf, wire->len)) return false;
+      wire->len = 0U;
+    }
+  }
   uint8_t hdr[5];
   femu_grpc_write_frame_header(hdr, 0U, (uint32_t)pb_len);
   if (!sbuf_put(wire, hdr, 5U)) return false;
@@ -19713,6 +19722,21 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
                                       const char **out_grpc_msg,
                                       uint8_t **out_framed_heap,
                                       size_t *out_framed_len) {
+  return femu_services_listen_stream_step_to(svc, ls, auth_header, pb_msg, now, arena, out_grpc_status,
+                                             out_grpc_msg, out_framed_heap, out_framed_len, NULL);
+}
+
+bool femu_services_listen_stream_step_to(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_slice_t auth_header,
+                                      femu_slice_t pb_msg,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len,
+                                      const femu_listen_sink_t *sink) {
   *out_framed_heap = NULL;
   *out_framed_len = 0U;
   if (svc == NULL || ls == NULL) return false;
@@ -19855,6 +19879,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
 
   svc_buf_t wire;
   sbuf_init(&wire, arena, 256U);
+  wire.listen_sink = sink;
 
   if (has_rem) {
     for (size_t i = 0U; i < ls->target_capacity; i++) {
@@ -20449,6 +20474,19 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
                                       const char **out_grpc_msg,
                                       uint8_t **out_framed_heap,
                                       size_t *out_framed_len) {
+  return femu_services_listen_stream_sync_to(svc, ls, now, arena, out_grpc_status, out_grpc_msg,
+                                             out_framed_heap, out_framed_len, NULL);
+}
+
+bool femu_services_listen_stream_sync_to(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len,
+                                      const femu_listen_sink_t *sink) {
   *out_framed_heap = NULL;
   *out_framed_len = 0U;
   if (svc == NULL || ls == NULL) return false;
@@ -20498,10 +20536,8 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   size_t count = 0U;
   for (uint32_t i = 0U; i < ls->target_capacity; i++) {
     if (!ls->targets[i].active) continue;
-    if (ls->webchannel) {
-      (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);
-    } else {
-      slots[count] = i;
+    (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);
+    if (!ls->webchannel) {
       for (size_t b = 0U; b < 8U; b++) rtok_buf[8U + b] ^= ls->targets[i].target_tag8[b];
     }
     count++;
@@ -20510,6 +20546,7 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
 
   svc_buf_t wire;
   sbuf_init(&wire, arena, 128U);
+  wire.listen_sink = sink;
   bool emitted_any = false;
   bool has_targets = false;
 

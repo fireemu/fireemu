@@ -1,0 +1,16 @@
+Profile	Order	Size	Window	Mode
+emulator	ascending	pair	normal	drain
+strict	descending	pair	normal	drain
+emulator	ascending	oldLimit	normal	drain
+emulator	ascending	overflow	normal	drain
+strict	descending	overflow	small	drain
+emulator	descending	full	small	drain
+emulator	ascending	overflow	small	slow
+strict	descending	overflow	small	overlap
+emulator	ascending	overflow	normal	cancel
+strict	descending	oldLimit	small	drain
+strict	ascending	full	normal	overlap
+strict	descending	overflow	small	cancel
+strict	descending	overflow	small	slow
+emulator	ascending	full	small	overlap
+strict	ascending	pair	small	drain

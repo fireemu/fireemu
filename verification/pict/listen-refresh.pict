@@ -1,0 +1,8 @@
+Profile: emulator, strict
+Order: ascending, descending
+Size: pair, oldLimit, overflow, full
+Window: normal, small
+Mode: drain, slow, overlap, cancel
+IF [Mode] = "slow" THEN [Size] = "overflow" AND [Window] = "small";
+IF [Mode] = "cancel" THEN [Size] = "overflow";
+IF [Mode] = "overlap" THEN [Size] = "overflow" OR [Size] = "full";

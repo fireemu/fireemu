@@ -5,6 +5,7 @@
 #include "femu_server.h"
 #include "femu_config_port_source.h"
 #include "femu_listener_policy.h"
+#include "femu_listen_backlog.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
 
@@ -296,6 +297,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
     }
   }
   h2_stream_release_resp_wire(srv, st);
+  femu_listen_backlog_drop(&st->listen_backlog, srv ? &srv->listen_backlog_bytes : NULL);
   femu_grpc_producer_free(st->response_producer);
   free(st->appcheck.value);
   femu_services_listen_stream_destroy(st->listen_state);
@@ -2302,6 +2304,21 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   }
 
   const size_t wbudget = 15U * 1024U * 1024U;
+  if (st->listen_backlog && !st->resp_wire) {
+    if (!femu_h2_can_pull(st->peer_window, c->h2_peer_conn_window, c->wlen - c->wpos, wbudget)) return;
+    uint8_t *block = NULL;
+    size_t len = 0U;
+    size_t available = FEMU_SERVER_MAX_H2_DATA_BYTES - srv->inflight_h2_data_bytes;
+    if (!femu_listen_backlog_take(&st->listen_backlog, &srv->listen_backlog_bytes, available, &block, &len) ||
+        (block && !h2_stream_adopt_frame(srv, st, block, len, len))) {
+      free(block);
+      uint32_t sid = st->sid;
+      h2_stream_free(srv, st);
+      send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
+      return;
+    }
+  }
+  if (st->listen_backlog && !st->resp_wire) return;
   uint32_t producer_status = FEMU_GRPC_OK;
   const char *producer_error = NULL;
   if (st->response_producer != NULL && st->resp_wire == NULL &&
@@ -2382,6 +2399,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   h2_stream_release_resp_wire(srv, st);
 
   /* A socket drain or WINDOW_UPDATE resumes this stream after other ready streams can run. */
+  if (st->listen_backlog) return;
   if (st->response_producer != NULL && producer_error == NULL &&
       !femu_grpc_producer_done(st->response_producer)) return;
 
@@ -2485,13 +2503,62 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   h2_stream_free(srv, st);
 }
 
+/* A different connection can return the shared credit while this stream has no socket events. */
+static void resume_budgeted_listeners(femu_server_t *srv) {
+  if (srv->listen_backlog_bytes == 0U) return;
+  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+    femu_conn_t *c = &srv->conns[ci];
+    if (!c->active || c->proto != FEMU_CONN_PROTO_H2C) continue;
+    for (size_t si = 0U; si < c->h2_stream_slots; si++) {
+      femu_h2_stream_t *st = &c->h2_streams[si];
+      if (st->active && st->listen_backlog && st->listen_backlog->waiting &&
+          femu_stream_initial_fits(srv->inflight_h2_data_bytes, st->listen_backlog->waiting, FEMU_SERVER_MAX_H2_DATA_BYTES)) {
+        conn_flush_writes(srv, c);
+        break;
+      }
+    }
+  }
+}
+
+static FILE *listen_temporary_file(void) {
+  FILE *file = tmpfile();
+  if (file && fcntl(fileno(file), F_SETFD, FD_CLOEXEC) < 0) {
+    fclose(file);
+    return NULL;
+  }
+  return file;
+}
+
+typedef struct {
+  femu_server_t *server;
+  femu_h2_stream_t *stream;
+} listen_output_t;
+
+static bool append_listen_output(void *ctx, const uint8_t *data, size_t len) {
+  listen_output_t *output = (listen_output_t *)ctx;
+  return femu_listen_backlog_put(&output->stream->listen_backlog, &output->server->listen_backlog_bytes,
+                                 data, len, listen_temporary_file);
+}
+
 static void queue_framed_grpc_or_wait_window(femu_server_t *srv,
                                              femu_conn_t *c,
                                              femu_h2_stream_t *st,
                                              uint8_t *framed_heap,
                                              size_t framed_len) {
-  const size_t kMaxStreamRespBytes = 16U * 1024U * 1024U;
-  if (st->resp_wire == NULL) {
+  const size_t kMaxStreamRespBytes = FEMU_LISTEN_BLOCK_BYTES;
+  if (st->listen_backlog || (st->listen_state &&
+      (femu_listen_block_full(st->resp_wire_len - st->resp_wire_pos, framed_len, kMaxStreamRespBytes) ||
+       !femu_stream_initial_fits(srv->inflight_h2_data_bytes, framed_len, FEMU_SERVER_MAX_H2_DATA_BYTES)))) {
+    listen_output_t output = {srv, st};
+    bool ok = framed_len == 0U || append_listen_output(&output, framed_heap, framed_len);
+    free(framed_heap);
+    if (!ok) {
+      uint32_t sid = st->sid;
+      h2_stream_free(srv, st);
+      send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
+      return;
+    }
+  } else if (st->resp_wire == NULL) {
     if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len)) {
       free(framed_heap);
       uint32_t sid = st->sid;
@@ -2582,6 +2649,7 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
             ost->resp_wire_len = ost->resp_wire_pos + ost->resp_frame_rem;
           }
         }
+        femu_listen_backlog_drop(&ost->listen_backlog, &srv->listen_backlog_bytes);
         close_bidi_stream_with_status(srv, oc, ost, FEMU_GRPC_ABORTED, "the session was reset");
         touched = true;
       }
@@ -2610,14 +2678,16 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
       const char *gmsg = "";
       uint8_t *framed = NULL;
       size_t framed_len = 0U;
-      if (femu_services_listen_stream_sync(&srv->services,
+      listen_output_t output = {srv, ost};
+      const femu_listen_sink_t sink = {&output, append_listen_output};
+      if (femu_services_listen_stream_sync_to(&srv->services,
                                            ost->listen_state,
                                            now,
                                            &srv->scratch_arena,
                                            &gstatus,
                                            &gmsg,
                                            &framed,
-                                           &framed_len)) {
+                                           &framed_len, &sink)) {
         if (gstatus != FEMU_GRPC_OK) {
           free(framed);
           close_bidi_stream_with_status(srv, oc, ost, gstatus, gmsg);
@@ -2774,7 +2844,9 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       if (!c->active || !st->active || st->sid != sid) return;
       gstatus = FEMU_GRPC_OK;
     } else if (st->bidi_is_listen) {
-      (void)femu_services_listen_stream_step(&srv->services,
+      listen_output_t output = {srv, st};
+      const femu_listen_sink_t sink = {&output, append_listen_output};
+      (void)femu_services_listen_stream_step_to(&srv->services,
                                              st->listen_state,
                                              auth_hdr,
                                              pb_msg,
@@ -2783,7 +2855,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                              &gstatus,
                                              &gmsg,
                                              &framed,
-                                             &framed_len);
+                                             &framed_len, &sink);
     } else {
       tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
       (void)femu_services_write_stream_step(&srv->services,
@@ -4783,6 +4855,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   (void)femu_timer_queue_run_due(
       &srv->timers, now_pre, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
 
+  resume_budgeted_listeners(srv);
   int eff_timeout = resumed_webchannel ? 0 : timeout_ms;
   femu_i128_t next_dl;
   if (eff_timeout != 0 && femu_timer_queue_peek_deadline(&srv->timers, &next_dl)) {
