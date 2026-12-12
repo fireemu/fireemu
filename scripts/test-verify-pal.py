@@ -19,19 +19,23 @@ body = os.environ["BODY"]
 warning = {"severity": 2, "message": "unused declaration"}
 error = {"severity": 1, "message": "its contract is weakened"}
 reports = {
-    "Clean": {},
+    "Clean": {}, "Sentinel": {}, "NoSentinel": {},
     "Warning": {"a.c": [warning]},
     "Error": {"a.c": [warning], "b.h": [warning, error]},
     "InvalidEntry": {"a.c": [{"severity": True, "message": "invalid severity"}]},
 }
+if diagnostics != "NoSentinel":
+    marker = "let _ = assert False" if diagnostics == "Sentinel" else ""
+    (out / "TranslationErrors.fst").write_text("module TranslationErrors\n" + marker)
 if diagnostics != "Missing":
     text = "{" if diagnostics == "Malformed" else json.dumps(reports[diagnostics])
     (out / "diagnostics.json").write_text(text)
 (out / "Func_external.fst").write_text("assume (pure False)")
 if body != "Missing":
-    snippet = {"Verified": "true", "Admit": "admit()", "Magic": "magic ()",
+    snippet = {"Verified": "true", "WrongFunction": "true", "Admit": "admit()", "Magic": "magic ()",
                "Assume": "assume (pure False)", "Dropped": "(* contract dropped: unsupported *) true"}[body]
-    (out / "FuncImpl_example.fst").write_text("fn func_example () { " + snippet + " }")
+    name = "func_other" if body == "WrongFunction" else "func_example"
+    (out / "FuncImpl_example.fst").write_text("fn " + name + " () { " + snippet + " }")
 '''
 FSTAR = """#!/bin/sh
 if [ "$1" = --version ]; then echo fixture; exit 0; fi

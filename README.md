@@ -178,6 +178,8 @@ find "$verified_worktree/build/pal-proof" -maxdepth 1 -type f -name '*.ok' \
 make verify-pal
 ```
 
+The PAL gate checks the translator diagnostics and the generated bodies before using a cached proof. A successful PAL exit can still accompany a dropped contract. Run `python3 scripts/test-verify-pal.py` to exercise these failures with and without a previous success.
+
 For the same arena changes and three PAL jobs on macOS, a cold run took 925 seconds and a fresh worktree seeded with its 37 success markers took 43 seconds. Both runs reported 145 verified kernels and zero assumptions. Use `sh scripts/verify-pal.sh --no-cache` for an independent run.
 
 ### Reusing TLC checks across worktrees

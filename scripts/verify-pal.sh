@@ -23,14 +23,14 @@ fi
 
 femu_verify_init pal build/pal-proof "$@"
 
-INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
+INC="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated -Inative/pubsub"
 PAL_CPP="-DC2PULSE -DFEMU_SCALAR_SCANS"
 FSTAR_FLAGS="--report_assumes error --z3rlimit 40 --warn_error -241-247-271-288"
 
 # ツール識別子: palバイナリ、PALのPulseサポートライブラリ、F*の版。
 TOOL_ID=$(
   {
-    cat "$pal"
+    cat "$pal" scripts/check-pal-diagnostics.py
     find "$pal_root/pulse" -type f \( -name '*.fst' -o -name '*.fsti' \) -print | LC_ALL=C sort | while IFS= read -r f; do
       echo "$f"
       cat "$f"
@@ -87,6 +87,8 @@ verify_kernel() {
   done
   # shellcheck disable=SC2086
   "$pal" -q --portable $INC $PAL_CPP $only_args "$src" -o "$out"
+  # PAL can exit successfully even when a contract was dropped or a body was replaced.
+  python3 -I scripts/check-pal-diagnostics.py "$out" "$@"
   digest=$(
     {
       printf 'tool=%s\nflags=%s\ncpp=%s\nlabel=%s\nfns=%s\n' "$TOOL_ID" "$FSTAR_FLAGS" "$PAL_CPP" "$label" "$*"

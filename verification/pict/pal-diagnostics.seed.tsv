@@ -1,4 +1,7 @@
 Diagnostics	Body	Cache
+Clean	WrongFunction	Warm
+Sentinel	Verified	Warm
+NoSentinel	Verified	Cold
 Clean	Verified	Cold
 Clean	Verified	Warm
 Warning	Verified	Warm
