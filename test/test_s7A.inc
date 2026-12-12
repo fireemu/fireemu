@@ -1105,10 +1105,9 @@ static FEMU_TEST_NOINLINE void test_s7a_default_disposition_event(void) {
         if (!s7a_is(&s, "contentDisposition", expected)) fprintf(stderr, "s7a: %s named %d\n", k_s7a_upload_names[kind], named);
         CHECK(s5_req(&s, "GET", S7A_B "/o/dir%2Fb%20c.txt", S5_NONE, "") == 200U);
         CHECK(s7a_is(&s, "contentDisposition", expected) && s7a_is(&s, "metageneration", "1"));
-        /* One Finalized event at metageneration 1. The default disposition itself is missing from the event payload in
-           this build: `test_s7a_gap_default_disposition_in_event`. */
         CHECK(g_s7a_event_count == 1U && g_s7a_events[0].kind == 0U && s7a_event_has(0U, "\"metageneration\":\"1\""));
-        if (named != 0) CHECK(s7a_event_has(0U, "\"contentDisposition\":\"attachment\""));
+        CHECK(s7a_event_has(0U, named != 0 ? "\"contentDisposition\":\"attachment\"" :
+                                            "\"contentDisposition\":\"inline; filename*=utf-8''b%20c.txt\""));
         s2_close(&s);
       }
     }
@@ -1132,9 +1131,10 @@ static FEMU_TEST_NOINLINE void test_s7a_overwrite_default_disposition(void) {
       S7A_STATUS(s7a_firebase_upload(&s, (s7a_upload_t)kind, "a.txt", NULL), 200U);
       CHECK(s5_req(&s, "GET", S7A_B "/o/a.txt", S5_NONE, "") == 200U);
       CHECK(s7a_is(&s, "contentDisposition", "inline; filename*=utf-8''a.txt") && s7a_is(&s, "metageneration", "1"));
-      /* The Finalized event of the new generation is the last one; the replaced generation's Deleted event before it is
-         missing in this build: `test_s7a_gap_overwrite_events`. */
-      CHECK(g_s7a_event_count >= 1U && g_s7a_events[g_s7a_event_count - 1U].kind == 0U);
+      CHECK(g_s7a_event_count == 2U && g_s7a_events[0].kind == 1U && g_s7a_events[1].kind == 0U);
+      CHECK(s7a_event_has(0U, "\"contentDisposition\":\"attachment\""));
+      CHECK(s7a_event_has(1U, "\"contentDisposition\":\"inline; filename*=utf-8''a.txt\""));
+      CHECK(s7a_event_has(1U, "\"metageneration\":\"1\""));
       s2_close(&s);
     }
   }
@@ -1256,37 +1256,6 @@ static FEMU_TEST_NOINLINE void test_s7a_routing_and_range_edges(void) {
     CHECK(s2_body_is("hello"));
     s2_close(&s);
   }
-}
-
-/* GAP, not registered. The reference's finalized event payload carries the default `contentDisposition`
-   (`inline; filename*=utf-8''b%20c.txt`) on every Firebase upload path (storage.rs:3232-3258). This build fills the
-   default in after the event payload is built (`se_fb_commit` sets it at femu_storage.c:5955, the payload comes from
-   `serialize_storage_event_obj_json`), so the event has no `contentDisposition` while the answer and the stored object do. */
-static FEMU_TEST_NOINLINE void test_s7a_gap_default_disposition_in_event(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_default_disposition_in_event(void) {
-  s2_env_t s;
-  s5_open(&s, true, SS_ALLOW_ALL);
-  s.e.svc.on_st_stage_event = s7a_on_event;
-  g_s7a_event_count = 0U;
-  S7A_STATUS(s7a_firebase_upload(&s, S7A_MEDIA, "dir%2Fb%20c.txt", NULL), 200U);
-  CHECK(g_s7a_event_count == 1U && s7a_event_has(0U, "\"contentDisposition\":\"inline; filename*=utf-8''b%20c.txt\""));
-  s2_close(&s);
-}
-
-/* GAP, not registered. An upload over a present object on an unversioned bucket announces the replaced generation's
-   Deleted event (still `attachment`) and then the new Finalized (storage.rs:3290-3330). This build announces only the
-   Finalized event for the new generation (`se_put` stages one event, femu_storage.c:4194). */
-static FEMU_TEST_NOINLINE void test_s7a_gap_overwrite_events(void) __attribute__((unused));
-static FEMU_TEST_NOINLINE void test_s7a_gap_overwrite_events(void) {
-  s2_env_t s;
-  s5_open(&s, true, SS_ALLOW_ALL);
-  S7A_STATUS(s7a_firebase_upload(&s, S7A_MULTIPART, "a.txt", "attachment"), 200U);
-  s.e.svc.on_st_stage_event = s7a_on_event;
-  g_s7a_event_count = 0U;
-  S7A_STATUS(s7a_firebase_upload(&s, S7A_MEDIA, "a.txt", NULL), 200U);
-  CHECK(g_s7a_event_count == 2U && g_s7a_events[0].kind == 1U && g_s7a_events[1].kind == 0U);
-  CHECK(s7a_event_has(0U, "\"contentDisposition\":\"attachment\""));
-  s2_close(&s);
 }
 
 #define S7A_JSON_CT {"content-type", "application/json"}

@@ -1,0 +1,209 @@
+"""Compare Firebase upload, replacement and deletion events delivered to both Storage SDK generations."""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import random
+import re
+import subprocess
+import tempfile
+from urllib.parse import quote, urlsplit
+
+from functions_outbox_records import ROOT, SESSION, wait_for
+from resources_session_scope import call
+from storage_gcs_cancel_id import request
+
+
+PROJECT = "demo-storage-events"
+BUCKET = PROJECT + ".appspot.com"
+OBJECTS = f"/v0/b/{BUCKET}/o"
+TABLE = ROOT / "verification/pict/storage-event-data.tsv"
+FIXTURE = r"""
+const {appendFileSync} = require("node:fs");
+const v1 = require("firebase-functions/v1").storage.bucket(bucket).object();
+const v2 = require("firebase-functions/v2/storage");
+const record = row => appendFileSync(events, JSON.stringify(row) + "\n");
+const legacy = (data, ctx) => record({api: 1, type: ctx.eventType, resource: ctx.resource, params: ctx.params,
+                                    id: ctx.eventId, time: ctx.timestamp, data});
+const current = ({specversion, id, source, subject, type, time, bucket, data, context, object}) =>
+  record({api: 2, specversion, id, source, subject, type, time, bucket, data, context, object});
+exports.createOne = v1.onFinalize(legacy);
+exports.createTwo = v2.onObjectFinalized({bucket}, current);
+exports.removeOne = v1.onDelete(legacy);
+exports.removeTwo = v2.onObjectDeleted({bucket}, current);
+exports.updateOne = v1.onMetadataUpdate(legacy);
+exports.updateTwo = v2.onObjectMetadataUpdated({bucket}, current);
+exports.archiveOne = v1.onArchive(legacy);
+exports.archiveTwo = v2.onObjectArchived({bucket}, current);
+"""
+
+
+def upload(host, name, route, disposition, payload):
+    path = OBJECTS + "?name=" + quote(name, safe="")
+    meta = {"contentType": "text/plain", "metadata": {"tag": payload.hex()}}
+    if disposition != "absent":
+        meta["contentDisposition"] = "" if disposition == "empty" else disposition
+    if route == "media":
+        headers = {"Content-Type": "text/plain"}
+    elif route == "multipart":
+        headers = {"Content-Type": "multipart/related; boundary=part", "x-goog-upload-protocol": "multipart"}
+        payload = (b"--part\r\nContent-Type: application/json\r\n\r\n" + json.dumps(meta).encode() +
+                   b"\r\n--part\r\nContent-Type: text/plain\r\n\r\n" + payload + b"\r\n--part--\r\n")
+    else:
+        headers = {"x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start",
+                   "Content-Type": "application/json"}
+        status, response, body = request(host, "POST", path, json.dumps(meta).encode(), headers)
+        assert status == 200, (route, status, body)
+        address = urlsplit(response["x-goog-upload-url"])
+        path = address.path + "?" + address.query
+        headers = {"x-goog-upload-protocol": "resumable", "x-goog-upload-command": "upload, finalize",
+                   "x-goog-upload-offset": "0"}
+        if route == "split":
+            status, _, body = request(host, "POST", path, payload, {**headers, "x-goog-upload-command": "upload"})
+            assert status == 200, (route, status, body)
+            headers.update({"x-goog-upload-command": "finalize", "x-goog-upload-offset": str(len(payload))})
+            payload = b""
+    status, _, body = request(host, "POST", path, payload, headers)
+    assert status == 200, (route, status, body)
+    return json.loads(body)
+
+
+def exercise(descriptor, events, rows):
+    control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
+    token = descriptor["controlToken"]
+    host = descriptor["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
+
+    def drain():
+        status, _, result = call(control, SESSION + ":awaitIdle", token, method="POST",
+                                 payload={"scope": "runnable", "timeoutSeconds": 10})
+        assert status == 200 and result["idle"], result
+        records = [json.loads(line) for line in events.read_text().splitlines()]
+        events.write_text("")
+        return records
+
+    def advance():
+        status, _, result = call(control, SESSION + "/clock:advance", token, method="POST", payload={"seconds": 1})
+        assert status == 200, result
+
+    outcomes = []
+    rng = random.Random(793)
+    for row in rows:
+        name = {"plain": "a.txt", "path": "dir/b c.txt", "unicode": "dir/é +.txt"}[row["Name"]]
+        old = upload(host, name, "multipart", "attachment", b"old")
+        created = drain()
+        advance()
+        new = upload(host, name, row["Upload"], row["Disposition"], rng.getrandbits(96).to_bytes(12, "big"))
+        replaced = drain()
+        path = OBJECTS + "/" + quote(name, safe="")
+        status, _, body = request(host, "GET", path)
+        assert status == 200, body
+        stored = json.loads(body)
+        assert stored["generation"] == new["generation"] and stored["contentDisposition"] == new["contentDisposition"]
+        advance()
+        status, _, body = request(host, "DELETE", path)
+        assert status == 204 and body == b"", (status, body)
+        removed = drain()
+        outcomes.append((old, new, created, replaced, removed))
+    return outcomes
+
+
+def checked(cases, outcomes):
+    # The session-specific starting offset changes, but the production ID stride and event order are observable.
+    previous_id = None
+    for row, (old, new, created, replaced, deleted) in zip(cases, outcomes):
+        assert int(old["generation"]) < int(new["generation"]), row
+        assert old["downloadTokens"] != new["downloadTokens"], row
+        for resource in (old, new):
+            assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                resource["downloadTokens"]), row
+        assert [len(created), len(replaced), len(deleted)] == [2, 4, 2], (row, len(created), len(replaced), len(deleted))
+        final = ("google.storage.object.finalize", "google.cloud.storage.object.v1.finalized")
+        remove = ("google.storage.object.delete", "google.cloud.storage.object.v1.deleted")
+        for pair, types, resource, label in ((created, final, old, "old"), (replaced[:2], remove, old, "old"),
+                                              (replaced[2:], final, new, "new"), (deleted, remove, new, "new")):
+            assert pair[0]["data"] == pair[1]["data"], row
+            for api, event in enumerate(pair, 1):
+                assert (event["api"], event["type"]) == (api, types[api - 1]), (row, event["type"])
+                event_id = event.pop("id")
+                assert re.fullmatch(r"[1-9][0-9]{16}", event_id), row
+                if previous_id is not None:
+                    assert (int(event_id) - previous_id) % 90000000000000000 == 61803398874989483, row
+                previous_id = int(event_id)
+                data = event["data"]
+                if api == 2:
+                    assert event.pop("object") == data and event["context"].pop("eventId") == event_id, row
+                assert data["generation"] == resource["generation"] and data["name"] == resource["name"], row
+                assert data["contentDisposition"] == resource["contentDisposition"], row
+                assert data["metadata"]["firebaseStorageDownloadTokens"] == resource["downloadTokens"], row
+                data["metadata"]["firebaseStorageDownloadTokens"] = label
+        old["downloadTokens"], new["downloadTokens"] = "old", "new"
+    return outcomes
+
+
+def sample(root, binary, reference, modules, port, profile, rows):
+    source = root / "functions"
+    source.mkdir(parents=True)
+    (root / "home").mkdir()
+    (source / "node_modules").symlink_to(modules, target_is_directory=True)
+    (source / "package.json").write_text('{"name":"storage-events","main":"index.cjs"}')
+    events = root / "events"
+    events.touch()
+    (source / "index.cjs").write_text(f"const bucket={json.dumps(BUCKET)}, events={json.dumps(str(events))};\n" + FIXTURE)
+    ready, config, log = root / "ready", root / "settings.json", root / "daemon.log"
+    config.write_text(json.dumps({
+        "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
+        "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00.123456789Z"},
+        "functions": {"source": "functions", "maxGlobalConcurrency": 1},
+    }))
+    args = [binary, "up", "--only", "functions,storage", "--project", PROJECT, "--config", config,
+            "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
+            "--functions-port", str(port), "--tasks-port", "0", "--storage-port", "0", "--ui-port", "auto"]
+    if reference:
+        args += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
+    else:
+        args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
+    env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "LANG": "C"}
+    if not reference:
+        env.update({key: os.environ[key] for key in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT") if key in os.environ})
+    with log.open("w") as output:
+        child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
+            assert ready.is_file(), log.read_text()
+            return exercise(json.loads(ready.read_text()), events, rows)
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("native", type=Path)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("node_modules", type=Path)
+    parser.add_argument("--functions-port", type=int, default=0)
+    args = parser.parse_args()
+    with TABLE.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    for profile in ("strict", "emulator"):
+        cases = [row for row in rows if row["Profile"] == profile]
+        with tempfile.TemporaryDirectory(prefix="storage-events-") as scratch:
+            root = Path(scratch)
+            rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
+                          args.functions_port, profile, cases)
+            native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
+                            args.functions_port, profile, cases)
+            assert len(cases) == len(rust) == len(native) > 0
+            for row, expected, actual in zip(cases, checked(cases, rust), checked(cases, native)):
+                assert expected == actual, (row, expected, actual)
+            print(f"{profile} matched {len(cases)} Firebase object lifecycles and {8 * len(cases)} SDK callbacks")
+
+
+if __name__ == "__main__":
+    main()
