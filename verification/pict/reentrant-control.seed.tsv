@@ -4,3 +4,6 @@ control	running	accepted	half
 auth	startup	fresh	half
 emulator	running	fresh	half
 token	running	accepted	normal
+off	running	fresh	normal
+off	running	accepted	half
+data	running	fresh	normal

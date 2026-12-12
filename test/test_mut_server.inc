@@ -1051,18 +1051,20 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
   while (fgets(row, sizeof(row), table) != NULL) {
     CHECK(sscanf(row, "%19s %19s %19s %19s", route, phase, connection, finish) == 4);
     bool auth = strcmp(route, "auth") == 0, startup = strcmp(phase, "startup") == 0;
+    bool off = strcmp(route, "off") == 0, data = strcmp(route, "data") == 0;
     bool token = strcmp(route, "token") == 0;
     bool emulator = strcmp(route, "emulator") == 0;
     bool accepted = strcmp(connection, "accepted") == 0;
     femu_server_config_t cfg = {0};
     cfg.project_id = "demo-test";
+    cfg.auth_disabled = off;
     femu_server_t srv;
     CHECK(femu_server_init(&srv, &cfg));
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(srv.bound_http_port);
+    addr.sin_port = htons(data ? srv.bound_firestore_port : srv.bound_http_port);
     CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
     CHECK(femu_set_nonblocking_cloexec(fd));
     if (accepted) {
@@ -1070,7 +1072,8 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
       CHECK(ms_active_conns(&srv) == 1U);
     }
     srv.admission_closed_for_startup = startup;
-    const char *path = auth ? "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:batchGet"
+    const char *path = data ? "/"
+                     : (auth || off) ? "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:batchGet"
                      : token ? "/securetoken.googleapis.com/v1/token"
                      : emulator ? "/emulator/v1/projects/demo-test/databases/(default)/documents"
                      : "/v1/sessions/default";
@@ -1086,7 +1089,16 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
       got = recv(fd, response, sizeof(response) - 1U, MSG_PEEK);
       CHECK(got >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
     }
-    CHECK(((auth || token) && !startup) ? got > 0 : got < 0);
+    bool delivered = (auth || token || data) && !startup;
+    CHECK(delivered ? got > 0 : got < 0);
+    if (!delivered) {
+      bool admitted = accepted || (!startup && !off);
+      CHECK(ms_active_conns(&srv) == (admitted ? 1U : 0U));
+      if (admitted) {
+        CHECK(srv.conns[0].deferred_control && srv.conns[0].rlen == (size_t)n);
+        CHECK(!srv.conns[0].in_event_loop);
+      }
+    }
     srv.admission_closed_for_startup = false;
     for (int i = 0; i < 100 && got < 0; i++) {
       CHECK(femu_server_step(&srv, 1));
@@ -1100,7 +1112,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_reentrant_control(void) {
     femu_server_destroy(&srv);
     rows++;
   }
-  CHECK(fclose(table) == 0 && rows == 32U);
+  CHECK(fclose(table) == 0 && rows == 44U);
 }
 
 /* --- `femu_server_pump_reentrant_once`: admission while the worker starts --- */
