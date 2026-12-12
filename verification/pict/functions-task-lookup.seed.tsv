@@ -1,0 +1,10 @@
+Name	Selector	Sibling
+legacy	id	alias
+legacy	full	alias
+legacy	canonical	normal
+legacy	id	peer
+canonical	full	alias
+extended	id	alias
+zero	full	peer
+trailing	full	alias
+empty	other	alias

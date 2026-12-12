@@ -1,0 +1,5 @@
+Name: legacy, canonical, bare, nested, extended, zero, trailing, empty
+Selector: id, full, canonical, other
+Sibling: alias, normal, peer
+
+IF [Name] = "empty" THEN [Selector] = "other" AND [Sibling] = "alias";
