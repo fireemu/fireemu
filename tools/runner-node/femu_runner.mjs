@@ -1017,7 +1017,10 @@ function describeV1Event(base, type, resource, schedule, retry) {
     };
   }
   if (type !== "google.firebase.remoteconfig.update") return unservedEvent(base, type, "v1");
-  return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `v1 event type ${type} is not recognised` } };
+  if (resolveVal(resource) !== "projects/" + process.env.GCLOUD_PROJECT) {
+    return { ...base, ignored: { triggerType: "remoteConfig", scope: "unsupported", reason: "Remote Config resource must name the runtime project" } };
+  }
+  return { ...base, generation: 1, retry: Boolean(retry), trigger: { type: "remoteConfig" } };
 }
 
 // The App Check options a callable declared, as observed by `instrumentCallables` while the user's code loaded.
@@ -1214,7 +1217,10 @@ function describeFunction(name, entryPoint, fn) {
           },
         };
       }
-      if (et.channel === undefined && evType !== "google.firebase.remoteconfig.remoteConfig.v1.updated" && !evType.includes("firebasealerts")) {
+      if (et.channel === undefined && evType === "google.firebase.remoteconfig.remoteConfig.v1.updated") {
+        return { ...base, trigger: { type: "remoteConfig" } };
+      }
+      if (et.channel === undefined && !evType.includes("firebasealerts")) {
         return unservedEvent(base, evType, "v2");
       }
     }
@@ -1309,6 +1315,7 @@ function storageObjectInRecordedOrder(data) {
 }
 
 function buildV1Context(msg) {
+  if (msg.trigger === "remoteConfig") return msg.event.context;
   const event = msg.event;
   switch (msg.trigger) {
     case "firestore": {
@@ -2333,6 +2340,7 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         await fn(ev);
         return;
       }
+      case "remoteConfig":
       case "pubsub": {
         await fn(msg.event);
         return;

@@ -2688,6 +2688,8 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->blocking_id_token = (idt && idt->kind == FEMU_JSON_BOOL && idt->u.bool_val);
       def->blocking_access_token = (act && act->kind == FEMU_JSON_BOOL && act->u.bool_val);
       def->blocking_refresh_token = (rft && rft->kind == FEMU_JSON_BOOL && rft->u.bool_val);
+    } else if (strcmp(ttype, "remoteConfig") == 0) {
+      def->kind = FEMU_FN_TRIG_REMOTE_CONFIG;
     } else if (strcmp(ttype, "pubsub") == 0) {
       def->kind = FEMU_FN_TRIG_PUBSUB;
       if (!fn_jcopy_str(trig, "topic", def->pubsub_topic, sizeof(def->pubsub_topic)) ||
