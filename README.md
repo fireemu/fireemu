@@ -130,6 +130,10 @@ On an 18-core macOS host without another whole verification running, all 30 runs
 
 The default remains all groups. Width 12 is an optional cap when other jobs need CPU time. In this measurement it reduced ASan+UBSan child CPU time from 245.51 to 228.67 seconds compared with width 80 and added 0.48 seconds of wall time. Whole verification under contention was outside this comparison.
 
+### Checking CBMC translation
+
+After changing a harness, run `CBMC_PROG_JOBS=6 bash verification/cbmc/tools/run_prog.sh` in a stable checkout. This generates the SSA program for each registered harness and checks for known translation problems. It is separate from solving the proofs. Leave the variable unset to use four workers. On an 18-core Mac the same 181 harnesses took 106.77 seconds with four workers and 67.08 with six. With the additional JSON key check, six workers took 89.64 seconds under concurrent load. The harness list and both result tables were byte-identical in all three runs. Run `python3 test/cbmc_program_scan.py` to exercise detection and scanner failure handling.
+
 ### CBMC solver selection
 
 By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.

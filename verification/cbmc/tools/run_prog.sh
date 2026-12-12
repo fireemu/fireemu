@@ -35,8 +35,14 @@ if [ "$done_ok" -ne "$want" ]; then
   exit 1
 fi
 # scan.py は疑わしい行に SUS を付ける（ok の行は無害な掛け算の添字）。scan2.py は出力の1行が1件の検出。
-python3 -I "$repo/verification/cbmc/tools/scan.py" "$out"/prog/*.ssa > "$out/scan.tsv"
-python3 -I "$repo/verification/cbmc/tools/scan2.py" "$out"/prog/*.ssa > "$out/scan2.tsv"
+if ! python3 -I "$repo/verification/cbmc/tools/scan.py" "$out"/prog/*.ssa > "$out/scan.tsv"; then
+  echo "run_prog: scan.py failed" >&2
+  exit 2
+fi
+if ! python3 -I "$repo/verification/cbmc/tools/scan2.py" "$out"/prog/*.ssa > "$out/scan2.tsv"; then
+  echo "run_prog: scan2.py failed" >&2
+  exit 2
+fi
 sus=$(grep -c "	SUS	" "$out/scan.tsv")
 direct=$(wc -l < "$out/scan2.tsv" | tr -d ' ')
 echo "scan.py SUS: $sus、scan2.py: $direct（詳細は $out/scan.tsv と $out/scan2.tsv）"
