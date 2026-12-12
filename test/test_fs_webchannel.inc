@@ -35,6 +35,8 @@
   X(test_fs_webchannel_resume_pict) \
   X(test_fs_webchannel_resume_public) \
   X(test_fs_webchannel_listen_document_public) \
+  X(test_fs_webchannel_listen_appcheck) \
+  X(test_fs_webchannel_listen_reset) \
   X(test_fs_webchannel_resume_reentrant) \
   X(test_fs_webchannel_reentrant_budget)
 
@@ -2338,7 +2340,12 @@ static const femu_json_val_t *fswc_json_get(const femu_json_val_t *v, const char
 }
 
 static void fswc_json_string_eq(const femu_json_val_t *v, const char *value) {
-  CHECK(v != NULL && v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(value)));
+  if (v == NULL || v->kind != FEMU_JSON_STRING || !femu_slice_eq(v->u.str_val, femu_slice_from_cstr(value))) {
+    fprintf(stderr, "Expected WebChannel string %s, got %.*s\n", value,
+            v != NULL && v->kind == FEMU_JSON_STRING ? (int)v->u.str_val.len : 0,
+            v != NULL && v->kind == FEMU_JSON_STRING ? (const char *)v->u.str_val.ptr : "");
+    CHECK(false);
+  }
 }
 
 static const femu_json_val_t *fswc_document_array(const char *response, femu_arena_t *arena, femu_json_val_t *root) {
@@ -2445,7 +2452,8 @@ static void fswc_listen_document_case(bool existing, bool deletion, bool held, b
   } else {
     const femu_json_val_t *updated = fswc_json_get(change, "documentChange");
     fswc_document_value(updated, "7");
-    fswc_json_string_eq(fswc_json_get(fswc_json_get(updated, "document"), "updateTime"), "2023-11-14T22:13:21.987654321Z");
+    /* Firestore stores document times at microsecond precision. */
+    fswc_json_string_eq(fswc_json_get(fswc_json_get(updated, "document"), "updateTime"), "2023-11-14T22:13:21.987654Z");
   }
   femu_arena_destroy(&arena);
   femu_server_destroy(&srv);
@@ -2468,4 +2476,105 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_document_public(void) {
   }
   fclose(table);
   CHECK(rows == 6U);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_appcheck(void) {
+  static const char body[] = "count=1&ofs=0&req0___data__={\"database\":\"projects/demo-wc/databases/(default)\",\"addTarget\":{\"documents\":{\"documents\":[\"projects/demo-wc/databases/(default)/documents/items/a\"]},\"targetId\":2}}";
+  static const char other_body[] = "count=1&ofs=0&req0___data__={\"database\":\"projects/demo-other/databases/(default)\",\"addTarget\":{\"documents\":{\"documents\":[\"projects/demo-other/databases/(default)/documents/items/a\"]},\"targetId\":2}}";
+  static const char config[] = "{\"enabled\":true,\"tokenSigning\":\"instance-rsa\",\"services\":{\"firestore\":\"enforced\"}}";
+  FILE *table = fopen("verification/pict/fs-webchannel-appcheck.tsv", "r"); CHECK(table != NULL);
+  char line[256], source[32], credential[32], replacement[32], database[32]; size_t rows = 0U;
+  CHECK(fgets(line, sizeof(line), table) != NULL);
+  while (fgets(line, sizeof(line), table) != NULL) {
+    CHECK(sscanf(line, "%31s %31s %31s %31s", source, credential, replacement, database) == 4);
+    bool valid = strcmp(credential, "valid") == 0;
+    bool cross_project = strcmp(database, "other") == 0;
+    CHECK(cross_project || strcmp(database, "same") == 0);
+    bool duplicate = strcmp(credential, "duplicate") == 0;
+    CHECK(valid || duplicate || strcmp(credential, "invalid") == 0 || strcmp(credential, "missing") == 0);
+    CHECK(strcmp(source, "none") == 0 || strcmp(source, "http") == 0 || strcmp(source, "form") == 0 || strcmp(source, "query") == 0);
+    femu_server_t srv; femu_profile_t profile; fswc_server_open(&srv, &profile, false);
+    char err[256]; CHECK(femu_appcheck_configure(srv.services.appcheck, femu_slice_from_cstr(config), err, sizeof(err)));
+    femu_arena_t arena; CHECK(femu_arena_init(&arena, 4096U)); femu_slice_t token;
+    CHECK(femu_appcheck_mint_test_token(srv.services.appcheck, femu_slice_from_cstr("demo-wc"), femu_slice_from_cstr("1:1234567890:web:test"), 1700000000LL, 1700010000LL, &arena, &token));
+    char req[8192], resp[16384], sid[40], payload[4096], query[4096]; size_t got = 0U;
+    const char *presented = (valid || duplicate) ? (const char *)token.ptr : "invalid";
+    int presented_len = (valid || duplicate) ? (int)token.len : 7;
+    const char *map_body = cross_project ? other_body : body;
+    if (strcmp(source, "form") == 0) snprintf(payload, sizeof(payload), "headers=X-Firebase-AppCheck%%3A%%20%.*s%%0D%%0A&%s", presented_len, presented, map_body);
+    else snprintf(payload, sizeof(payload), "%s", map_body);
+    if (strcmp(source, "query") == 0) snprintf(query, sizeof(query), "&$httpHeaders=X-Firebase-AppCheck%%3A%%20%.*s%%0D%%0A", presented_len, presented);
+    else query[0] = '\0';
+    bool http_header = strcmp(source, "http") == 0;
+    int n = snprintf(req, sizeof(req), "POST /google.firestore.v1.Firestore/Listen/channel?database=projects%%2Fdemo-wc%%2Fdatabases%%2F(default)&VER=8&RID=1%s HTTP/1.1\r\nHost: localhost\r\n%s%.*s%s%sContent-Length: %zu\r\n\r\n%s", query, http_header ? "X-Firebase-AppCheck: " : "", http_header ? presented_len : 0, http_header ? presented : "", http_header ? "\r\n" : "", duplicate ? "X-Firebase-AppCheck: invalid\r\nX-Firebase-AppCheck: invalid\r\n" : "", strlen(payload), payload);
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    int fd = fswc_live_send(&srv, req); fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true); close(fd);
+    CHECK(fswc_live_status(resp) == 200U);
+    const char *hdr = strcasestr(resp, "X-HTTP-Session-Id: "); CHECK(hdr && sscanf(hdr, "X-HTTP-Session-Id: %39s", sid) == 1);
+    snprintf(req, sizeof(req), "GET /google.firestore.v1.Firestore/Listen/channel?SID=%s&RID=rpc&AID=0&CI=1&TYPE=xmlhttp HTTP/1.1\r\nHost: localhost\r\n\r\n", sid);
+    fd = fswc_live_send(&srv, req); got = 0U; fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true); close(fd);
+    CHECK(fswc_live_status(resp) == 200U);
+    if (valid && !cross_project) {
+      CHECK(strstr(resp, "CURRENT") != NULL && strstr(resp, "UNIMPLEMENTED") == NULL);
+      if (strcmp(replacement, "none") != 0) {
+        bool same = strcmp(replacement, "same") == 0;
+        bool other = strcmp(replacement, "different") == 0;
+        bool rotated = strcmp(replacement, "rotated") == 0;
+        CHECK(same || other || rotated || strcmp(replacement, "invalid") == 0);
+        femu_slice_t replacement_token = token;
+        if (rotated) femu_appcheck_rotate_epochs(srv.services.appcheck);
+        if (other || rotated) CHECK(femu_appcheck_mint_test_token(srv.services.appcheck, femu_slice_from_cstr("demo-wc"), femu_slice_from_cstr(other ? "1:1234567890:web:other" : "1:1234567890:web:test"), 1700000000LL, 1700010000LL, &arena, &replacement_token));
+        snprintf(req, sizeof(req), "GET /google.firestore.v1.Firestore/Listen/channel?SID=%s&RID=rpc&AID=%s&CI=1&TYPE=xmlhttp HTTP/1.1\r\nHost: localhost\r\nX-Firebase-AppCheck: %.*s\r\n\r\n",
+                 sid, same ? "0" : "999999", (same || other || rotated) ? (int)replacement_token.len : 7,
+                 (same || other || rotated) ? (const char *)replacement_token.ptr : "invalid");
+        fd = fswc_live_send(&srv, req); got = 0U; fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 2000, true); close(fd);
+        CHECK(fswc_live_status(resp) == 200U);
+        if (same) CHECK(strstr(resp, "CURRENT") != NULL && strstr(resp, "PERMISSION_DENIED") == NULL);
+        else { CHECK(strstr(resp, "PERMISSION_DENIED") != NULL); CHECK(strstr(resp, "targetChange") == NULL && strstr(resp, "documentChange") == NULL); }
+      }
+    } else {
+      CHECK(strstr(resp, "PERMISSION_DENIED") != NULL && strstr(resp, "documentChange") == NULL);
+      CHECK(strstr(resp, strcmp(credential, "missing") == 0 ? "App Check token is required" : "App Check token is invalid") != NULL);
+    }
+    femu_arena_destroy(&arena); femu_server_destroy(&srv); rows++;
+  }
+  fclose(table); CHECK(rows == 20U);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_webchannel_listen_reset(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  fswc_server_open(&srv, &profile, false);
+  fswc_document_http(&srv, "PATCH", "/v1/" FSWC_LISTEN_DOC, "{\"fields\":{\"n\":{\"integerValue\":\"991991\"}}}");
+  static const char listen[] = "count=1&ofs=0&req0___data__={\"database\":\"" FSWC_LISTEN_DB "\",\"addTarget\":{\"documents\":{\"documents\":[\"" FSWC_LISTEN_DOC "\"]},\"targetId\":2}}";
+  char active[40], idle[40];
+  fswc_document_open(&srv, listen, active);
+  fswc_document_open(&srv, "count=0", idle);
+
+  char req[4096], response[4096];
+  int n = snprintf(req, sizeof(req), "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\n\r\n{}", srv.control_token);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  size_t length = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n,
+                                   (uint8_t *)response, sizeof(response) - 1U);
+  CHECK(length < sizeof(response));
+  response[length] = '\0';
+  CHECK(fswc_live_status(response) == 200U);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  const char *const sessions[] = {active, idle};
+  for (size_t i = 0U; i < sizeof(sessions) / sizeof(sessions[0]); i++) {
+    int fd = fswc_document_poll(&srv, sessions[i], 0U);
+    size_t got = 0U;
+    fswc_live_read(&srv, fd, response, sizeof(response), &got, 2000, true);
+    close(fd);
+    femu_json_val_t root;
+    const femu_json_val_t *items = fswc_document_array(response, &arena, &root);
+    CHECK(root.u.array_val.count == 1U);
+    const femu_json_val_t *error = fswc_json_get(fswc_document_message(items, 1U), "error");
+    fswc_json_string_eq(fswc_json_get(error, "status"), "ABORTED");
+    femu_arena_reset_state(&arena);
+  }
+  femu_arena_destroy(&arena);
+  femu_server_destroy(&srv);
 }

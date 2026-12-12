@@ -516,6 +516,8 @@ int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms);
 /* Resume at most one batch from a previous reactor boundary; true makes the following poll nonblocking. */
 bool femu_fs_webchannel_resume_pending(femu_server_t *srv);
 void femu_fs_webchannel_tick(femu_server_t *srv);
+void femu_fs_webchannel_notify(femu_server_t *srv, femu_i128_t now);
+void femu_fs_webchannel_abort(femu_server_t *srv);
 void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c);
 void femu_fs_webchannel_destroy(femu_server_t *srv);
 /* femu_rules_report.c */

@@ -913,4 +913,8 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
                                       uint8_t **out_framed_heap,
                                       size_t *out_framed_len);
 
+/* Proto3 JSON adapters for single-document Listen. The project borrows from the request arena. */
+uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project);
+bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t *arena, femu_slice_t *out);
+
 #endif
