@@ -635,6 +635,7 @@ bool femu_services_handle_put_database_rules(femu_services_t *svc,
 
 /* --- Firestore JSON & Protobuf Value / Document Codecs --- */
 
+bool femu_fs_stored_equal(const femu_value_t *a, const femu_value_t *b);
 bool femu_fs_json_to_value(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out_val);
 bool femu_fs_value_to_json(const femu_value_t *fv, femu_arena_t *arena, femu_slice_t *out_json);
 bool femu_fs_doc_to_json(const femu_fs_doc_t *doc,

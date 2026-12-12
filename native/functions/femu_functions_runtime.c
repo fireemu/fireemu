@@ -3578,15 +3578,10 @@ static bool rt_collect_update_mask_paths(const femu_fs_doc_t *before, const femu
   while (bi < bcnt || ai < acnt) {
     int cmp = bi >= bcnt ? 1 : ai >= acnt ? -1 : femu_slice_cmp(bm[bi].key, am[ai].key);
     femu_slice_t key = cmp < 0 ? bm[bi].key : am[ai].key;
-    if (cmp == 0 && bm[bi].value->kind == am[ai].value->kind) {
-      femu_slice_t old_value, new_value;
-      if (!femu_fs_value_to_json(bm[bi].value, arena, &old_value) ||
-          !femu_fs_value_to_json(am[ai].value, arena, &new_value)) return false;
-      if (femu_slice_eq(old_value, new_value)) {
-        bi++;
-        ai++;
-        continue;
-      }
+    if (cmp == 0 && femu_fs_stored_equal(bm[bi].value, am[ai].value)) {
+      bi++;
+      ai++;
+      continue;
     }
     if (cmp <= 0) bi++;
     if (cmp >= 0) ai++;

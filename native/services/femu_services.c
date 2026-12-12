@@ -3744,8 +3744,6 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b);
-
 static femu_svc_err_t fs_update_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_value_t *fields_map,
@@ -3862,7 +3860,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
   }
   /* A write that leaves the stored fields identical is not a change: the document keeps its update time,
    * no commit is recorded and no trigger event is staged (`store.rs` commit staging, `stored_fields_eq`). */
-  if (exists && stored_values_exact_eq(&cur.fields_map, &merged)) {
+  if (exists && femu_fs_stored_equal(&cur.fields_map, &merged)) {
     femu_btree_destroy(&staged_tree);
     if (out_doc != NULL) *out_doc = cur;
     return FEMU_SVC_OK;
@@ -4921,8 +4919,6 @@ static femu_svc_err_t validate_find_nearest_clause(const femu_structured_query_t
 /* --- StructuredQuery validation (reference `decode.rs` decode_structured_query_in and
  * `query.rs` canonicalize_emulator). Every refusal here is INVALID_ARGUMENT. --- */
 
-static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b);
-
 #define FEMU_FS_MAX_DISJUNCTIONS 30U
 
 /* `__x__` (4 bytes or more): reserved everywhere except the exact `__name__` where a path allows it. */
@@ -5264,7 +5260,7 @@ static bool fs_filter_is_leaf(const femu_query_filter_t *f) {
 static bool fs_filter_leaf_eq(const femu_query_filter_t *a, const femu_query_filter_t *b) {
   if (a->kind != b->kind || !fs_filter_is_leaf(a) || !femu_slice_eq(a->field_path, b->field_path)) return false;
   if (a->kind == FEMU_FILTER_UNARY) return a->uop == b->uop;
-  return a->fop == b->fop && stored_values_exact_eq(&a->value, &b->value);
+  return a->fop == b->fop && femu_fs_stored_equal(&a->value, &b->value);
 }
 
 /* Canonicalization drops a leaf that repeats an earlier sibling. */
@@ -9684,7 +9680,7 @@ typedef struct {
 
 /* Exact stored-value equality (`store.rs:4860-4868`):
  * `Int(1)` NEVER equals `Double(1.0)`, `NaN == NaN`, and `+0.0` vs `-0.0` compare by exact bits. */
-static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b) {
+bool femu_fs_stored_equal(const femu_value_t *a, const femu_value_t *b) {
   if (a == NULL || b == NULL) return a == b;
   if (a->kind != b->kind) return false;
   switch (a->kind) {
@@ -9708,18 +9704,14 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
     case FEMU_VAL_BYTES:
     case FEMU_VAL_REFERENCE:
       return femu_slice_eq(a->u.slice_val, b->u.slice_val);
-    case FEMU_VAL_GEOPOINT: {
-      uint64_t la = 0ULL, lb = 0ULL, oa = 0ULL, ob = 0ULL;
-      memcpy(&la, &a->u.geopoint_val.latitude, 8U);
-      memcpy(&lb, &b->u.geopoint_val.latitude, 8U);
-      memcpy(&oa, &a->u.geopoint_val.longitude, 8U);
-      memcpy(&ob, &b->u.geopoint_val.longitude, 8U);
-      return la == lb && oa == ob;
-    }
+    case FEMU_VAL_GEOPOINT:
+      /* Stored coordinates use numerical equality, including both signs of zero. */
+      return a->u.geopoint_val.latitude == b->u.geopoint_val.latitude &&
+             a->u.geopoint_val.longitude == b->u.geopoint_val.longitude;
     case FEMU_VAL_ARRAY:
       if (a->u.array_val.count != b->u.array_val.count) return false;
       for (size_t i = 0U; i < a->u.array_val.count; i++) {
-        if (!stored_values_exact_eq(&a->u.array_val.items[i], &b->u.array_val.items[i])) {
+        if (!femu_fs_stored_equal(&a->u.array_val.items[i], &b->u.array_val.items[i])) {
           return false;
         }
       }
@@ -9745,7 +9737,7 @@ static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b)
             break;
           }
         }
-        if (bv == NULL || !stored_values_exact_eq(a->u.map_val.entries[i].value, bv)) {
+        if (bv == NULL || !femu_fs_stored_equal(a->u.map_val.entries[i].value, bv)) {
           return false;
         }
       }
@@ -10073,7 +10065,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       staged[i].after_doc.fields_map = merged;
       staged[i].after_doc.create_time = staged[i].had_existing ? staged[i].before_doc.create_time : commit_ts;
       bool unchanged = staged[i].had_existing &&
-                       stored_values_exact_eq(&staged[i].before_doc.fields_map, &merged);
+                       femu_fs_stored_equal(&staged[i].before_doc.fields_map, &merged);
       if (unchanged) {
         staged[i].after_doc.update_time = staged[i].before_doc.update_time;
         staged[i].update_time = staged[i].before_doc.update_time;

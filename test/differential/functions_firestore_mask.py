@@ -70,6 +70,17 @@ def observe(info, root, rows):
                 if row["Change"] != ("remove" if version else "add"):
                     data[KEYS[row["Key"]]] = version
             body = {"fields": {key: {"integerValue": str(value)} for key, value in data.items()}}
+            if row.get("Key") == "simple":
+                stamp = {"timestampValue": "2026-01-02T03:04:05.123456Z"}
+                body["fields"]["types"] = {"mapValue": {"fields": {
+                    "list": {"arrayValue": {"values": [{"nullValue": None}, stamp]}}}}}
+            if "Point" in row:
+                zero = -0.0 if version else 0.0
+                coords = {"latitude": 1.0, "longitude": 2.0, row["Point"]: zero}
+                point = {"geoPointValue": coords}
+                body["fields"] = {"m": {"integerValue": str(version)}, "coordinate": point,
+                                  "nested": {"mapValue": {"fields": {"p": point}}},
+                                  "array": {"arrayValue": {"values": [point]}}, "signed": {"doubleValue": zero}}
             code, response = request(host, "PATCH", url, body)
             assert code == 200, (row, response)
         code, _, idle = call(control, SESSION + ":awaitIdle", info["controlToken"], method="POST",
@@ -87,7 +98,15 @@ def observe(info, root, rows):
             expected_type = "application/protobuf" if binary else "application/json"
             assert (content_type, isinstance(item, str)) == (expected_type, binary), (row, wire, content_type)
             if isinstance(item, str):
-                item = [v.decode() for n, v in fields(one(base64.b64decode(item), 3)) if n == 1]
+                encoded = base64.b64decode(item)
+                if row.get("Key") == "simple":
+                    for side in (1, 2):
+                        entries = [v for n, v in fields(one(encoded, side)) if n == 2]
+                        typed = next(one(v, 2) for v in entries if one(v, 1) == b"types")
+                        array = one(one(one(one(typed, 6), 1), 2), 9)
+                        null, timestamp = [v for n, v in fields(array) if n == 1]
+                        assert one(null, 11) == 0 and one(one(timestamp, 10), 2) == 123456000
+                item = [v.decode() for n, v in fields(one(encoded, 3)) if n == 1]
             pair.append(item)
         assert pair[0] == pair[1] == pair[2], (row, pair)
         results.append(pair[0])
@@ -101,6 +120,7 @@ def main(native, reference, sdk):
     for profile in ("emulator", "strict"):
         rows = [row for row in table if row["Profile"] == profile] + [{"Width": n, "Profile": profile} for n in (255, 256, 257)]
         rows.append({"Profile": profile, "Small": True})
+        rows.extend({"Profile": profile, "Point": axis, "Small": True} for axis in ("latitude", "longitude"))
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             sample(native, False, sdk, root / "custom", profile, [], STANDALONE, standalone, products="functions,firestore")
@@ -113,7 +133,7 @@ def main(native, reference, sdk):
             if left != right:
                 errors.append((row, left[:3], right[:3], len(left), len(right)))
     assert not errors, (len(errors), errors[:2], errors[-1])
-    print(f"{len(table) + 8} Firestore update masks match in JSON and protobuf")
+    print(f"{len(table) + 12} Firestore update masks match in JSON and protobuf")
 
 
 if __name__ == "__main__":
