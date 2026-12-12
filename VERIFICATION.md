@@ -910,3 +910,5 @@ PAL and CBMC check the provisioning decision for Functions triggers. TLC models 
 The RTDB parameter counter has a PAL proof for one nonempty-pair counting step. CBMC compares the required capacity with the production iterator on inputs through six bytes. Allocation and request decoding are covered by tests.
 
 For TOML MFA provider arrays, PAL and CBMC check the condition for descending into the latest row. TLC models up to three rows and checks that writing a child table updates the latest row. A model that always selects the first row violates LatestRow. Parsing of key text and validation of settings are covered by CLI comparisons.
+
+For scheduled functions, PAL and CBMC check the selection of startup resources. TLC models resource creation and reuse. Public comparisons also check that messages remain available to ordinary subscriptions while Functions subscriptions do not accumulate a separate pull backlog. These checks do not establish that publishing invokes the handler.
