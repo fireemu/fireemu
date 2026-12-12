@@ -1,6 +1,12 @@
-Selection	Storage	Database	PubSub
-implicit	on	off	off
-only	off	off	off
-only	off	on	off
-only	off	off	on
-only	on	on	on
+Selection	Auth	Firestore	Storage	Database	PubSub
+implicit	on	on	on	off	off
+only	on	off	off	off	off
+only	off	off	on	off	off
+only	off	on	off	off	off
+only	off	off	off	on	off
+only	off	off	off	off	on
+only	on	off	on	off	off
+only	off	on	on	off	off
+only	off	on	off	on	off
+only	off	on	off	off	on
+only	on	on	on	on	on

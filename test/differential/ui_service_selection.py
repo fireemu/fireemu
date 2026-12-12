@@ -12,13 +12,22 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/ui-service-selection.tsv"
 HOSTS = {
+    "Auth": "FIREBASE_AUTH_EMULATOR_HOST",
+    "Firestore": "FIRESTORE_EMULATOR_HOST",
     "Storage": "FIREBASE_STORAGE_EMULATOR_HOST",
     "Database": "FIREBASE_DATABASE_EMULATOR_HOST",
     "PubSub": "PUBSUB_EMULATOR_HOST",
+}
+ROUTES = {
+    "Auth": ("auth/emulator/v1/projects/demo-ui-selection/oobCodes",
+             "auth/identitytoolkit.googleapis.com/v1/projects/demo-ui-selection/accounts:batchGet"),
+    "Firestore": ("firestore/v1/projects/demo-ui-selection/databases/(default)/documents/events",),
+    "Storage": ("storage/buckets", "storage/storage/v1/b/demo-ui-selection.appspot.com/o"),
 }
 
 
@@ -43,32 +52,40 @@ def inspect_ui(state, port, row):
             assert response.status == 200, (path, response.status)
             return response.read().decode()
 
-    config = json.loads(get("/ui/api/config", {"Authorization": "Bearer " + state["controlToken"]}))
+    headers = {"Authorization": "Bearer " + state["controlToken"]}
+    config = json.loads(get("/ui/api/config", headers))
     page = get("/ui/", {})
     injected, _ = json.JSONDecoder().raw_decode(page.split("window.__FIREEMU__ = ", 1)[1])
     env = state["environment"]
-    seen = {env["FIRESTORE_EMULATOR_HOST"], f"127.0.0.1:{port}"}
+    control = urlsplit(state["controlUrl"]).netloc
+    seen = {f"127.0.0.1:{port}"}
     observed = {}
     for service, key in HOSTS.items():
         name = service.lower()
         expected = row[service] == "on"
         assert (key in env) == expected, (row, key)
-        addr = env.get(key)
-        if expected:
+        # The control listener remains live even when Auth is excluded.
+        addr = control if service == "Auth" else env.get(key)
+        if service == "Auth" and expected:
+            assert env[key] == control, row
+        if addr is not None:
             assert re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", addr) and addr not in seen, (row, key, addr)
             seen.add(addr)
             with socket.create_connection(("127.0.0.1", int(addr.split(":")[1])), timeout=5):
                 pass
         for surface, data in (("config", config), ("page", injected)):
-            actual = data[name + "Addr"]
+            actual = data["httpAddr" if service == "Auth" else name + "Addr"]
             enabled = data[name + "Enabled"]
             assert actual == addr and enabled is expected, (row, surface, name, actual, enabled, addr)
         # Each CLI gets independent ephemeral ports. Compare only after checking their exact local values.
-        observed[name] = (enabled, actual.split(":")[0] if enabled else None)
+        observed[name] = (enabled, actual.split(":")[0] if actual else None)
+        if expected:
+            for path in ROUTES.get(service, ()):
+                observed[path] = json.loads(get("/ui/api/" + path, headers))
     return observed
 
 
-def sample(binary, reference, row):
+def sample(binary, reference, row, require_control=False):
     with tempfile.TemporaryDirectory(prefix="femu-ui-selection-") as scratch:
         root = Path(scratch)
         ready, config, log = root / "ready.json", root / "config.json", root / "daemon.log"
@@ -78,11 +95,13 @@ def sample(binary, reference, row):
                 "--storage-port", "0"]
         if reference:
             args += ["--auth-port", "0", "--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
+        if require_control:
+            args += ["--require-control-token"]
         # Explicit selection must override a port request for an excluded product.
         explicit = row["Selection"] == "only"
         if explicit:
             selected = [service.lower() for service in HOSTS if row[service] == "on"]
-            args += ["--only", ",".join(["firestore", *selected])]
+            args += ["--only", ",".join(selected)]
         for service in ("Database", "PubSub"):
             if explicit or row[service] == "on":
                 args += [f"--{service.lower()}-port", "0"]
@@ -105,12 +124,14 @@ def main():
     native, reference = (Path(arg).resolve() for arg in sys.argv[1:])
     with TABLE.open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
-    assert len(rows) == 12
+    assert len(rows) == 35
     for row in rows:
         rust = sample(reference, True, row)
         c = sample(native, False, row)
         assert rust == c, (row, rust, c)
-    print(f"UI service selection matched across {len(rows)} configurations and both UI surfaces")
+        if row["Auth"] == "on" and all(row[name] == "off" for name in HOSTS if name != "Auth"):
+            assert sample(native, False, row, require_control=True) == rust
+    print(f"UI service selection matched across {len(rows)} configurations, both UI surfaces and selected fronts")
 
 
 if __name__ == "__main__":
