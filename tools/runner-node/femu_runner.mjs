@@ -486,6 +486,49 @@ function createVirtualClock() {
     return false;
   }
 
+  class VirtualTimer {
+    constructor(cb, ms, args, repeat) {
+      if (typeof cb !== "function") throw new TypeError("timer callback must be a function");
+      this.id = nextTimerId++;
+      const delay = Number(ms ?? 1);
+      const millis = delay >= 1 && delay <= 2147483647 ? Math.trunc(delay) : 1;
+      this.durNanos = BigInt(millis) * 1_000_000n;
+      this.cb = cb;
+      this.args = args;
+      this.repeat = repeat;
+      this.cancelled = false;
+      this.referenced = true;
+      this.refresh();
+    }
+
+    refresh() {
+      if (!this.cancelled) {
+        this.dueNanos = currentElapsedNanos() + this.durNanos;
+        this.order = nextTimerId++;
+        timersMap.set(this.id, this);
+      }
+      return this;
+    }
+
+    close() {
+      this.cancelled = true;
+      timersMap.delete(this.id);
+      return this;
+    }
+
+    ref() { this.referenced = true; return this; }
+    unref() { this.referenced = false; return this; }
+    hasRef() { return this.referenced; }
+    [Symbol.toPrimitive]() { return this.id; }
+    [Symbol.dispose]() { this.close(); }
+  }
+
+  function clearTimer(value, nativeClear) {
+    const handle = typeof value === "object" && value !== null ? value : timersMap.get(Number(value));
+    if (handle instanceof VirtualTimer) handle.close();
+    else nativeClear(value);
+  }
+
   function install() {
     if (mode !== "virtual") return;
     function VirtualDate(...args) {
@@ -509,65 +552,17 @@ function createVirtualClock() {
       if (following || isTransportStack()) {
         return nativeSetTimeout(cb, ms, ...args);
       }
-      const id = nextTimerId++;
-      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
-      const entry = {
-        id,
-        cb,
-        args,
-        repeat: false,
-        durNanos: BigInt(durMs) * 1_000_000n,
-        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
-        cancelled: false,
-        ref() { return this; },
-        unref() { return this; },
-        [Symbol.toPrimitive]() { return id; },
-      };
-      timersMap.set(id, entry);
-      return entry;
+      return new VirtualTimer(cb, ms, args, false);
     };
-
-    globalThis.clearTimeout = (handle) => {
-      const id = typeof handle === "number" ? handle : handle?.id;
-      if (id && timersMap.has(id)) {
-        timersMap.get(id).cancelled = true;
-        timersMap.delete(id);
-        return;
-      }
-      nativeClearTimeout(handle);
-    };
+    globalThis.clearTimeout = (handle) => clearTimer(handle, nativeClearTimeout);
 
     globalThis.setInterval = (cb, ms = 1, ...args) => {
       if (following || isTransportStack()) {
         return nativeSetInterval(cb, ms, ...args);
       }
-      const id = nextTimerId++;
-      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
-      const entry = {
-        id,
-        cb,
-        args,
-        repeat: true,
-        durNanos: BigInt(durMs) * 1_000_000n,
-        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
-        cancelled: false,
-        ref() { return this; },
-        unref() { return this; },
-        [Symbol.toPrimitive]() { return id; },
-      };
-      timersMap.set(id, entry);
-      return entry;
+      return new VirtualTimer(cb, ms, args, true);
     };
-
-    globalThis.clearInterval = (handle) => {
-      const id = typeof handle === "number" ? handle : handle?.id;
-      if (id && timersMap.has(id)) {
-        timersMap.get(id).cancelled = true;
-        timersMap.delete(id);
-        return;
-      }
-      nativeClearInterval(handle);
-    };
+    globalThis.clearInterval = (handle) => clearTimer(handle, nativeClearInterval);
   }
 
   function setClock(msg) {
@@ -588,7 +583,7 @@ function createVirtualClock() {
       for (const entry of timersMap.values()) {
         if (entry.cancelled) continue;
         if (entry.dueNanos <= nowEl) {
-          if (!nextEntry || entry.dueNanos < nextEntry.dueNanos || (entry.dueNanos === nextEntry.dueNanos && entry.id < nextEntry.id)) {
+          if (!nextEntry || entry.dueNanos < nextEntry.dueNanos || (entry.dueNanos === nextEntry.dueNanos && entry.order < nextEntry.order)) {
             nextEntry = entry;
           }
         }
