@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { auditStorageProbe, allowance } from "./storage-probe-audit.mjs";
 
@@ -58,6 +62,26 @@ for (const line of table.trim().split("\n").slice(1)) {
 }
 
 const remaining = {
+  "changed schema version": (e) => { e.matrix.version++; },
+  "changed tools version": (e) => { e.matrix.recordedAgainst.firebaseTools = "different"; },
+  "changed matrix project": (e) => { e.matrix.project += "-other"; },
+  "changed observed project": (e) => { e.observed.project += "-other"; },
+  "faulted recording": (e) => { e.matrix.programs[0].faults.push("fault"); },
+  "duplicate summary line": (e) => { e.log += "5 storage-probe failure(s):\n"; },
+  "misclassified parity row": (e) => { e.matrix.programs[0].steps[0].status = "debt"; },
+  "debt row retaining its recorded payload": (e) => { e.matrix.programs.at(-1).steps.at(-1).status = "debt"; },
+  "incomplete corpus with matching step inventory": (e) => {
+    const { id } = e.matrix.programs.at(-1).steps.pop();
+    e.observed.programs.other.order.pop();
+    delete e.observed.programs.other.steps[id];
+  },
+  "renamed reviewed row at the same coverage count": (e) => {
+    const step = e.matrix.programs[0].steps[0];
+    const actual = e.observed.programs[e.matrix.programs[0].id];
+    delete actual.steps[step.id];
+    step.id = actual.order[0] = "renamed";
+    actual.steps[step.id] = step.value;
+  },
   "different reviewed ACL result": (e) => {
     const { program, step } = allowance.differences.find((row) => row.step === "acl-insert");
     e.observed.programs[program].steps[step].status = 501;
@@ -137,3 +161,54 @@ for (const [name, mutate] of Object.entries(invalidEvidence)) {
     assert.throws(() => auditStorageProbe(e));
   });
 }
+
+test("checking the step inventory preserves the recorded order", () => {
+  const e = evidence();
+  const before = structuredClone(e.observed);
+  auditStorageProbe(e);
+  assert.deepEqual(e.observed, before);
+});
+
+test("import without a script argument has no side effects", () => {
+  const url = new URL("./storage-probe-audit.mjs", import.meta.url);
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `import "${url}"`], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+});
+
+test("the audit CLI pins the matrix and emulator profile and records its evidence", (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "storage-audit-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const save = (file, data) => writeFileSync(join(folder, file), JSON.stringify(data));
+  const { matrix, observed, log } = evidence();
+  const matrixSha256 = createHash("sha256").update(JSON.stringify(matrix)).digest("hex");
+  const fixture = { ...allowance, matrixSha256 };
+  const config = { schemaVersion: 1, profile: "emulator" };
+  const script = "storage-probe-audit.mjs";
+  copyFileSync(new URL(script, import.meta.url), join(folder, script));
+  save("storage-probe-reviewed-differences.json", fixture);
+  save("storage-matrix.json", matrix);
+  save("observed.json", observed);
+  writeFileSync(join(folder, "stock.log"), log);
+  function run(profile) {
+    save("storage-probe.fireemu.json", profile);
+    return spawnSync(process.execPath, [script, folder, "1"], { cwd: folder, encoding: "utf8" });
+  }
+  const result = run(config);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /219 checks, 214 unchanged expectations, 5 reviewed Rust matches/);
+  assert.match(result.stdout, /finalize-on-overwrite: Rust 4 events, recorded fireemu 2, official recording 2/);
+  assert.match(result.stdout, /metageneration Rust 2, official 1/);
+  assert.doesNotMatch(result.stdout, /undefined/);
+  assert.deepEqual(JSON.parse(readFileSync(join(folder, "result.json"), "utf8")),
+    { checked: 219, recordedMatches: 214, reviewed: 5, stockExit: 1, allowance: fixture });
+  for (const bad of [{ ...config, profile: "other" }, { ...config, schemaVersion: 2 }]) {
+    const failure = run(bad);
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /unexpected storage probe profile/);
+  }
+  save("storage-matrix.json", { ...matrix, extra: true });
+  const failure = run(config);
+  assert.equal(failure.status, 1);
+  assert.match(failure.stderr, /official storage matrix differs/);
+});
