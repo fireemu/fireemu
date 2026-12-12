@@ -39,7 +39,7 @@ while header := sys.stdin.buffer.readline():
 """
 
 
-def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None):
+def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None, node_worker=False):
     output = directory / "ready.json"
     output.unlink(missing_ok=True)
     log = directory / "startup.log"
@@ -48,6 +48,8 @@ def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None):
                "--tasks-port", "0", "--ready-file", str(output), "--owner-stdin"]
     if is_rust:
         command += ["--eventarc-port", "0", "--ui-port", "0", "--log-verbosity", "quiet"]
+    elif node_worker:
+        command += ["--runner-script", Path(__file__).resolve().parents[2] / "tools/runner-node/femu_runner.mjs"]
     with log.open("wb") as diagnostic:
         child = subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE,
                                  stdout=diagnostic, stderr=subprocess.STDOUT)
@@ -66,7 +68,7 @@ def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None):
                               headers={"Authorization": "Bearer " + ready["controlToken"]})
             with urlopen(request, timeout=5) as response:
                 inventory = json.load(response)
-            argv = json.loads((directory / "codebase" / "observed.json").read_text())
+            argv = None if node_worker else json.loads((directory / "codebase" / "observed.json").read_text())
             names = inventory["functions"]
             assert all(isinstance(entry, str) for entry in names)
             return argv, sorted(names)

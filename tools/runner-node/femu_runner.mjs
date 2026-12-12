@@ -776,6 +776,28 @@ function describeTaskQueue(base, queue) {
   return { ...base, trigger: { type: "tasks", retryConfig, rateLimits } };
 }
 
+const unservedProducts = [
+  ["remoteconfig", "remoteConfig", "deferred", "deferred: only Remote Config update triggers are served by the local injection action"],
+  ["dataconnect", "dataconnect", "deferred", "deferred: the Data Connect emulator is not in the active supported surface"],
+  ["ailogic", "ai", "notPlanned", "not planned: Firebase AI Logic blocking triggers have no local emulator"],
+  ["analytics", "analytics", "notPlanned", "not planned: Google Analytics triggers have no local emulator"],
+  ["testing", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"],
+];
+
+function unservedEvent(base, type, kind) {
+  for (const [marker, triggerType, scope, reason] of unservedProducts) {
+    if (type.includes(marker)) return { ...base, ignored: { triggerType, scope, reason } };
+  }
+  const blocking = kind === "blocking";
+  const reason = blocking ? `blocking identity event ${type} is not served`
+    : `${kind === "v1" ? "v1 " : ""}event type ${type} is not recognised`;
+  return { ...base, ignored: { triggerType: blocking ? "blocking" : "unknown", scope: "unsupported", reason } };
+}
+
+function isIdentityEvent(type) {
+  return ["beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"].some(suffix => type.endsWith(suffix));
+}
+
 function describeV1Event(base, type, resource, schedule, retry) {
   const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
   if (fsMatch) {
@@ -860,6 +882,7 @@ function describeV1Event(base, type, resource, schedule, retry) {
       },
     };
   }
+  if (type !== "google.firebase.remoteconfig.update") return unservedEvent(base, type, "v1");
   return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `v1 event type ${type} is not recognised` } };
 }
 
@@ -975,6 +998,7 @@ function describeFunction(name, entryPoint, fn) {
     }
     if (ep.blockingTrigger) {
       const eventType = String(ep.blockingTrigger.eventType || "");
+      if (!isIdentityEvent(eventType)) return unservedEvent(base, eventType, "blocking");
       const opts = ep.blockingTrigger.options || {};
       return {
         ...base,
@@ -1056,6 +1080,9 @@ function describeFunction(name, entryPoint, fn) {
           },
         };
       }
+      if (et.channel === undefined && evType !== "google.firebase.remoteconfig.remoteConfig.v1.updated" && !evType.includes("firebasealerts")) {
+        return unservedEvent(base, evType, "v2");
+      }
     }
   }
 
@@ -1078,6 +1105,7 @@ function describeFunction(name, entryPoint, fn) {
     }
     if (tr.blockingTrigger) {
       const eventType = String(tr.blockingTrigger.eventType || "");
+      if (!isIdentityEvent(eventType)) return unservedEvent(base, eventType, "blocking");
       const opts = tr.blockingTrigger.options || {};
       return {
         ...base,
