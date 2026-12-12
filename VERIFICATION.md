@@ -806,3 +806,13 @@ FirestorePartitionUnary checks that REST partition queries validate the request 
 AppCheckToml checks that array entries are independent. One bounded harness checks the two path components, and another checks two registrations, serialization and allocation failure with four nodes. With the same inputs the combined check took 20.43 seconds and the two independent checks took 1.29 seconds in total.
 
 The decimal midpoint check for Auth attribute files covers the mode, exponent and candidate digit in PAL and an eight-bit arithmetic model in CBMC. The conversion functions and the choice of the shortest digits rely on the platform and are tested at runtime. Run `make test-auth-attribute-numbers` to compare both writers directly.
+
+### Auth provider files and project settings
+
+PAL and CBMC check that derived phone and password entries consume no linked profile slots and that an append requires space. The CLI keeps up to 16 linked profiles per account and refuses larger lists and email-link provider rows on this path. CliAuthFileProviders checks the order and publication of a three-entry file with two slots, including failure after a valid prefix. CLI comparisons cover lookup, export and restoration with absent and explicitly empty profile fields.
+
+The project settings sidecar supports the seven public configuration members that survive reconstruction without changing value. PAL and CBMC check the version, matching project, envelope counts and member limits. AuthUpdatedSettings checks defaulting, preservation and publication of an edited configuration, including an explicit false value. JSON decoding, the 128 KiB and depth limits, index updates and file I/O are checked by tests, outside these scalar proofs.
+
+### RTDB repeated expressions
+
+FemuRtdbTail specifies the prefix encoding for one mandatory copy followed by an unbounded tail. PAL proves the source selection and RtdbRegexTail checks the representation and restart rule on a finite child automaton. Four CBMC harnesses check source selection, labels, transitions and failure cleanup on bounded inputs. The ordinary work budget matches the 4,863 recorded classifications. The bounded checks do not establish equivalence for arbitrary regular expressions.

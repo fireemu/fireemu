@@ -184,18 +184,23 @@ build/femu_cli: $(CLI_OBJS)
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
-.PHONY: test-auth-attribute-numbers
+.PHONY: test-auth-attribute-numbers test-auth-updated-settings
+test-auth-updated-settings:
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) test/auth_updated_settings.c $(LDFLAGS) -o build/test_auth_updated_settings
+	./build/test_auth_updated_settings
+
 test-auth-attribute-numbers:
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_auth_attribute_numbers.c $(JSON_SRCS) $(BASE_SRCS) $(LDFLAGS) -o build/test_cli_auth_attribute_numbers
 	./build/test_cli_auth_attribute_numbers
 
-test: test-auth-attribute-numbers
+test: test-auth-attribute-numbers test-auth-updated-settings
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-auth-attribute-numbers
+test-serial: test-auth-attribute-numbers test-auth-updated-settings
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -300,6 +305,8 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/auth_admin_query.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_email_links.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/cli_auth_file_defaults.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/cli_auth_updated_settings.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/cli_auth_file_providers.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/cli_auth_activity_times.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/cli_auth_mfa_artifact.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/cli_auth_exact_sidecar.py --native build/femu_cli --reference "$$rust"; \

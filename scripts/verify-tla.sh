@@ -333,6 +333,11 @@ schedule_tlc CliAuthFileDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileDefaults early Preserved
 schedule_tlc_violation CliAuthFileDefaults floor Defaults
 schedule_tlc_violation CliAuthFileDefaults clock Defaults
+schedule_tlc CliAuthFileProviders "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliAuthFileProviders partial Preserved
+schedule_tlc_violation CliAuthFileProviders reorder Ordered
+schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliConfigNumber collapse CorrectResult
 schedule_tlc_violation CliConfigNumber early ValidatedNotes
@@ -358,6 +363,9 @@ schedule_tlc_violation FirestorePartitionUnary skip IndexBeforePage
 schedule_tlc RtdbRegexRuns "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRegexRuns fixedTarget SameSubset
 schedule_tlc_violation RtdbRegexRuns missingEnd SameSubset
+schedule_tlc RtdbRegexTail "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbRegexTail dropRoot SameKey
+schedule_tlc_violation RtdbRegexTail skipRestart SameKey
 schedule_tlc FirestoreRestUnary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRestUnary skip SchemaFirst
 schedule_tlc FunctionsSchedulePrecision "$TLC_WORKERS_LIGHT"
