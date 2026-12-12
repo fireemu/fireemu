@@ -647,6 +647,10 @@ size_t femu_ps_sub_outstanding_count(const femu_ps_sub_state_t *state) { return 
 
 size_t femu_ps_sub_entry_count(const femu_ps_sub_state_t *state) { return state->count; }
 
+femu_ps_stored_t *femu_ps_sub_message_at(const femu_ps_sub_state_t *state, size_t index) {
+  return state->entries[index].stored;
+}
+
 uint64_t femu_ps_sub_retained_bytes(const femu_ps_sub_state_t *state) { return state->retained_bytes; }
 
 size_t femu_ps_sub_pending_forward_count(const femu_ps_sub_state_t *state) {

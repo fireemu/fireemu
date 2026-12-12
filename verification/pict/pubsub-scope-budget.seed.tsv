@@ -1,0 +1,6 @@
+Attachment	Delivery	Holders
+local	empty	log
+external	queued	fanout
+detached	queued	seek
+long	leased	shared
+local	queued	shared

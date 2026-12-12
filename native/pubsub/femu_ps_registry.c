@@ -129,6 +129,14 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
   return 47U;
 }
 
+static uint64_t scope_bytes_add(uint64_t total, uint64_t extra)
+  _ensures(extra <= 18446744073709551615ULL - total ==> return == total + extra)
+  _ensures(extra > 18446744073709551615ULL - total ==> return == 18446744073709551615ULL)
+{
+  if (extra > 18446744073709551615ULL - total) return 18446744073709551615ULL;
+  return total + extra;
+}
+
 #ifndef C2PULSE
 
 #include <stdlib.h>
@@ -1901,6 +1909,7 @@ static bool context_project(const issued_context_t *c, femu_slice_t *project) {
 
 struct femu_ps_scope_snapshot {
   femu_ps_registry_t *registry;
+  uint64_t retained_bytes;
   /* Indexed by the saved subscription's position. Zero represents an internal or detached attachment. */
   uint64_t external_topics[];
 };
@@ -2006,14 +2015,90 @@ static bool scope_account_snapshot(femu_ps_registry_t *image, const snapshot_ent
   return true;
 }
 
+/* Rust reference layout on a 64-bit target. Scope capture clones the subscription Vec at its exact length. */
+#define RUST_TOPIC_ENTRY_BYTES 192ULL
+#define RUST_SUBSCRIPTION_STATE_BYTES 560ULL
+#define RUST_SUBSCRIPTION_ENTRY_BYTES 80ULL
+#define RUST_OUTSTANDING_LEASE_BYTES (32ULL + 64ULL + 2ULL * FEMU_PS_ACK_ID_LEN)
+
+static uint64_t scope_topic_bytes(const topic_entry_t *entry) {
+  const femu_ps_topic_t *topic = &entry->view;
+  return femu_ps_snapshot_string_bytes(topic->name.len) + RUST_TOPIC_ENTRY_BYTES +
+         (topic->name.len - (sizeof("projects//topics/") - 1U)) + topic->kms_key_name.len +
+         femu_ps_snapshot_label_bytes(topic->labels, topic->label_count) +
+         femu_ps_snapshot_label_bytes(topic->tags, topic->tag_count);
+}
+
+/* The Rust external-topic index owns a freshly formatted name instead of cloning a string. */
+static uint64_t scope_external_topic_bytes(const topic_entry_t *topic) {
+  uint64_t capacity = 2U * (sizeof("projects//topics/") - 1U);
+  uint64_t ends[] = {sizeof("projects/") - 1U + topic->project.len,
+                     sizeof("projects//topics/") - 1U + topic->project.len, topic->view.name.len};
+  for (size_t i = 0U; i < sizeof(ends) / sizeof(ends[0]); i++) {
+    if (ends[i] > capacity) {
+      capacity *= 2U;
+      if (ends[i] > capacity) capacity = ends[i];
+    }
+  }
+  return femu_ps_snapshot_string_bytes(capacity) + 8U;
+}
+
+static uint64_t scope_subscription_bytes(const sub_entry_t *sub) {
+  const femu_ps_subscription_config_t *config = &sub->view.config;
+  uint64_t topic_parts = config->topic.len;
+  if (!slice_eq(config->topic, sentinel_topic())) topic_parts -= sizeof("projects//topics/") - 1U;
+  return femu_ps_snapshot_string_bytes(config->name.len) + RUST_SUBSCRIPTION_STATE_BYTES +
+         (config->name.len - (sizeof("projects//subscriptions/") - 1U)) + topic_parts +
+         config->filter.len + config->push_endpoint.len +
+         RUST_SUBSCRIPTION_ENTRY_BYTES * femu_ps_sub_entry_count(sub->delivery) +
+         RUST_OUTSTANDING_LEASE_BYTES * femu_ps_sub_outstanding_count(sub->delivery) +
+         femu_ps_snapshot_label_bytes(config->labels, config->label_count) +
+         femu_ps_snapshot_label_bytes(config->push_attributes, config->push_attribute_count);
+}
+
+static bool scope_account_message(femu_ps_id_table_t *seen, uint64_t *total, femu_ps_stored_t *message) {
+  if (femu_ps_id_table_find(seen, message->message_id) != NULL) return true;
+  if (!femu_ps_id_table_reserve(seen, 1U)) return false;
+  femu_ps_id_table_insert(seen, message);
+  *total = scope_bytes_add(*total, femu_ps_snapshot_shared_message_bytes(message));
+  return true;
+}
+
+static bool scope_account_messages(femu_ps_scope_snapshot_t *capture) {
+  const femu_ps_registry_t *image = capture->registry;
+  femu_ps_id_table_t seen;
+  femu_ps_id_table_init(&seen, false);
+  bool ok = false;
+  for (size_t i = 0U; i < image->subs.count; i++) {
+    const sub_entry_t *sub = image->subs.items[i];
+    for (size_t j = 0U; j < femu_ps_sub_entry_count(sub->delivery); j++) {
+      if (!scope_account_message(&seen, &capture->retained_bytes, femu_ps_sub_message_at(sub->delivery, j))) goto done;
+    }
+  }
+  const femu_ps_id_table_t *seek = &image->snap_store.refs;
+  for (size_t i = 0U; i < seek->cap; i++) {
+    femu_ps_stored_t *message = seek->slots[i].owner;
+    if (message != NULL && !scope_account_message(&seen, &capture->retained_bytes, message)) goto done;
+  }
+  ok = true;
+
+done:
+  femu_ps_id_table_free(&seen);
+  return ok;
+}
+
+uint64_t femu_ps_scope_snapshot_retained_bytes(const femu_ps_scope_snapshot_t *capture) {
+  return capture->retained_bytes;
+}
+
 void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture) {
   if (capture == NULL) return;
   femu_ps_registry_free(capture->registry);
   free(capture);
 }
 
-femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
-                                                         void *ctx, femu_ps_error_t *err) {
+static femu_ps_scope_snapshot_t *capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
+                                              void *ctx, bool account, femu_ps_error_t *err) {
   size_t subscriptions = 0U;
   for (size_t i = 0U; i < reg->subs.count; i++) {
     const sub_entry_t *entry = reg->subs.items[i];
@@ -2023,9 +2108,11 @@ femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_
   if (capture == NULL) goto out_of_memory;
   femu_ps_registry_t *image = femu_ps_registry_new();
   capture->registry = image;
+  capture->retained_bytes = 0U;
   if (image == NULL) goto out_of_memory;
   if (!vec_reserve(&image->subs, subscriptions)) goto out_of_memory;
 
+  uint8_t external_seen[(FEMU_PS_MAX_TOPICS + 7U) / 8U] = {0};
   for (size_t i = 0U; i < reg->topics.count; i++) {
     const topic_entry_t *entry = reg->topics.items[i];
     if (!owns(ctx, entry->project)) continue;
@@ -2033,14 +2120,28 @@ femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_
     topic_entry_t *copy = clone_topic(entry);
     if (copy == NULL) goto out_of_memory;
     image->topics.items[image->topics.count++] = copy;
+    if (account) capture->retained_bytes = scope_bytes_add(capture->retained_bytes, scope_topic_bytes(copy));
   }
   for (size_t i = 0U; i < reg->subs.count; i++) {
     const sub_entry_t *entry = reg->subs.items[i];
     if (!owns(ctx, entry->project)) continue;
     sub_entry_t *copy = clone_subscription(entry);
     if (copy == NULL) goto out_of_memory;
-    const topic_entry_t *topic = entry->attached ? find_topic(reg, entry->view.config.topic) : NULL;
-    capture->external_topics[image->subs.count] = topic != NULL && !owns(ctx, topic->project) ? topic->view.incarnation : 0U;
+    size_t at;
+    const topic_entry_t *topic = entry->attached && vec_find(&reg->topics, topic_key, entry->view.config.topic, &at)
+                                     ? reg->topics.items[at] : NULL;
+    bool external = topic != NULL && !owns(ctx, topic->project);
+    capture->external_topics[image->subs.count] = external ? topic->view.incarnation : 0U;
+    if (account) {
+      capture->retained_bytes = scope_bytes_add(capture->retained_bytes, scope_subscription_bytes(copy));
+      if (external) {
+        uint8_t mask = (uint8_t)(1U << (at % 8U));
+        if ((external_seen[at / 8U] & mask) == 0U) {
+          capture->retained_bytes = scope_bytes_add(capture->retained_bytes, scope_external_topic_bytes(topic));
+          external_seen[at / 8U] |= mask;
+        }
+      }
+    }
     image->subs.items[image->subs.count++] = copy;
   }
   for (size_t i = 0U; i < reg->snapshots.count; i++) {
@@ -2051,6 +2152,12 @@ femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_
     if (copy == NULL) goto out_of_memory;
     image->snapshots.items[image->snapshots.count++] = copy;
     if (!scope_account_snapshot(image, copy)) goto out_of_memory;
+    if (account) {
+      uint64_t metadata = scope_bytes_add(femu_ps_snapshot_non_label_bytes(&copy->view, &copy->capture),
+                                         femu_ps_snapshot_label_bytes(copy->view.labels, copy->view.label_count));
+      capture->retained_bytes = scope_bytes_add(capture->retained_bytes, metadata);
+      capture->retained_bytes = scope_bytes_add(capture->retained_bytes, femu_ps_snapshot_string_bytes(copy->view.name.len));
+    }
   }
   for (size_t i = 0U; i < reg->issued.count; i++) {
     const issued_context_t *entry = reg->issued.items[i];
@@ -2061,12 +2168,18 @@ femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_
     if (copy == NULL) goto out_of_memory;
     image->issued.items[image->issued.count++] = copy;
   }
+  if (account && !scope_account_messages(capture)) goto out_of_memory;
   return capture;
 
 out_of_memory:
   femu_ps_scope_snapshot_free(capture);
   fail_oom(err);
   return NULL;
+}
+
+femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
+                                                         void *ctx, femu_ps_error_t *err) {
+  return capture_scope(reg, owns, ctx, true, err);
 }
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS)
@@ -2220,7 +2333,7 @@ femu_ps_scope_restore_t *femu_ps_registry_prepare_scope_restore(femu_ps_registry
   }
   *restore = (femu_ps_scope_restore_t){.live = reg};
   femu_ps_snap_store_init(&restore->next.snap_store);
-  restore->owned = femu_ps_registry_capture_scope(capture->registry, owns, ctx, err);
+  restore->owned = capture_scope(capture->registry, owns, ctx, false, err);
   if (restore->owned == NULL) goto failed;
 
   femu_ps_registry_t *next = &restore->next;
