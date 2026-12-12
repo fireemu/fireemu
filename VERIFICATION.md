@@ -908,3 +908,5 @@ PAL verifies the byte escape predicate and selection of binary delivery for seco
 PAL and CBMC check the provisioning decision for Functions triggers. TLC models startup with a finite set of topics and subscriptions. Differential tests compare public lists and startup outcomes. Reset, scheduled functions and delivery are outside this startup model.
 
 The RTDB parameter counter has a PAL proof for one nonempty-pair counting step. CBMC compares the required capacity with the production iterator on inputs through six bytes. Allocation and request decoding are covered by tests.
+
+For TOML MFA provider arrays, PAL and CBMC check the condition for descending into the latest row. TLC models up to three rows and checks that writing a child table updates the latest row. A model that always selects the first row violates LatestRow. Parsing of key text and validation of settings are covered by CLI comparisons.

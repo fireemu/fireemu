@@ -244,6 +244,7 @@ harness verification/cbmc/verify_grpc_partition.c proof_grpc_partition 0 "" "--u
 harness verification/cbmc/verify_cli_config_number.c proof_cli_config_number 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_cli_toml_number.c proof_cli_toml_number 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_toml_text.c proof_toml_text 0 "" "--unwind 7 --unsigned-overflow-check"
+harness verification/cbmc/verify_mfa_toml.c proof_mfa_toml 0 "" "--unwind 7 --unsigned-overflow-check"
 harness verification/cbmc/verify_source_display.c proof_source_display 0 "" "--unwind 1"
 harness verification/cbmc/verify_cli_auth_attribute_numbers.c proof_cli_auth_attribute_numbers 0 "" "--unwind 2"
 harness verification/cbmc/verify_appcheck_toml.c proof_appcheck_toml_path 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 10 --unsigned-overflow-check --memory-leak-check"
