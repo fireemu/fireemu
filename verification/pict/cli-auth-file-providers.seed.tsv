@@ -12,3 +12,6 @@ Emulator	Single	InvalidRaw	Full
 Strict	Shared	Ordinary	Control
 Exact	Phone	Ordinary	Extra
 Emulator	Pair	Ordinary	Number
+Strict	Derived	Ordinary	Blank
+Emulator	FullDerived	Ordinary	Full
+Exact	Single	BlankId	Absent

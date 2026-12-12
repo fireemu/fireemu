@@ -1,4 +1,4 @@
 Profile: Emulator, Strict, Exact
-Layout: Single, Pair, Phone, Shared, Sixteen
-Identity: Ordinary, RawMissing, RawEmpty, Unicode, MissingId, NullId, InvalidRaw
+Layout: Single, Pair, Phone, Shared, Sixteen, Derived, FullDerived
+Identity: Ordinary, BlankId, RawMissing, RawEmpty, Unicode, MissingId, NullId, InvalidRaw
 Details: Absent, Full, Blank, EmptyEmail, Control, Extra, Number, Aliases

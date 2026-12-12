@@ -19,6 +19,8 @@ def users(case):
     identity = case["Identity"]
     if identity == "RawMissing":
         del item["rawId"]
+    elif identity == "BlankId":
+        item.update(providerId="")
     elif identity == "MissingId":
         del item["providerId"]
     elif identity == "Unicode":
@@ -36,10 +38,12 @@ def users(case):
         "Extra": {"unrecognized": "text"}, "Control": {"screenName": "a\tb"}, "Number": {"displayName": 3},
     }[case["Details"]])
     layout = case["Layout"]
-    count = {"Sixteen": 15, "Pair": 1}.get(layout, 0)
+    count = {"Seventeen": 16, "Sixteen": 15, "FullDerived": 15, "Pair": 1}.get(layout, 0)
     providers = [{"providerId": f"oidc.demo{n}", "rawId": f"part-{n}"} for n in range(count)] + [item]
     user = ACCOUNT | {"providerUserInfo": providers}
-    if layout == "Phone":
+    if layout in {"Derived", "FullDerived"}:
+        providers.append({"providerId": "password"})
+    if layout in {"Phone", "FullDerived"}:
         user["phoneNumber"] = "+15555550110"
         providers.append({"providerId": "phone", "rawId": user["phoneNumber"]})
     if layout == "Shared":
@@ -57,7 +61,7 @@ def observe(folder, engine, case):
         "kind": "identitytoolkit#DownloadAccountResponse", "users": users(case)}))
     before, prior = snapshot(source), snapshot(target)
     flags = ["--import", str(source), "--export-on-exit", str(target)]
-    if case["Details"] in {"Control", "Extra", "Number"} or case["Identity"] in {"InvalidRaw", "MissingId", "NullId"}:
+    if case["Layout"] == "Seventeen" or case["Details"] in {"Control", "Extra", "Number"} or case["Identity"] in {"InvalidRaw", "MissingId", "NullId"}:
         ready = folder / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=folder, input=b"",
                                 capture_output=True, timeout=10)
@@ -94,6 +98,9 @@ def main():
                 native = str(error)[:180]
             if rust != native:
                 differences.append((case, rust, native))
+        # The current native store has a fixed limit. It must refuse the entire file before output.
+        limit = dict(Profile="Strict", Layout="Seventeen", Identity="Ordinary", Details="Full")
+        observe(Path(tmp) / "native-capacity", (args.native.resolve(), False), limit)
     for item in differences:
         print(item)
     assert not differences, f"{len(differences)} of {len(cases)} provider file cases differ"
