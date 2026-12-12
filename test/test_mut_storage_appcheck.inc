@@ -3,6 +3,7 @@
    test/suites/56-mut-storage-appcheck.suite, so the main table and the shared files need no edit to add one. */
 
 #define FEMU_TEST_SUITES_MUT_STORAGE_APPCHECK(X) \
+  X(test_mut_storage_default_capture)            \
   X(test_mut_storage_appcheck_boundaries)        \
   X(test_mut_appcheck_config_bounds)             \
   X(test_mut_appcheck_observations)              \
@@ -34,6 +35,48 @@
   X(test_mut_storage_claims_and_records)
 
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
+}
+
+/* A filtered checkpoint retains the original revision and the default entries, even on overwrite. */
+static FEMU_TEST_NOINLINE void test_mut_storage_default_capture(void) {
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, NULL));
+  femu_cow_btree_t *live = &svc.storage_store;
+  const femu_slice_t name = femu_slice_from_cstr("default-capture");
+  const femu_slice_t local = femu_slice_from_cstr("bkt/demo-main.appspot.com");
+  const femu_slice_t other = femu_slice_from_cstr("obj/demo-other.firebasestorage.app/items/a");
+  const femu_slice_t value = femu_slice_from_cstr("live");
+  CHECK(femu_btree_upsert(live, local, value, NULL) == FEMU_STORE_OK);
+  CHECK(femu_btree_upsert(live, other, value, NULL) == FEMU_STORE_OK);
+  CHECK(femu_btree_checkpoint_view(live, name, NULL) == FEMU_STORE_ERR_INVALID_INPUT);
+  CHECK(femu_btree_checkpoint_view(live, femu_slice_from_cstr("bad/name"), live) == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME);
+  CHECK(femu_services_checkpoint(&svc, name) == FEMU_STORE_OK);
+  CHECK(live->snapshots[0].root == live->root && live->snapshots[0].entry_count == 2U);
+
+  femu_session_registry_t *registry = femu_sessions_create("demo-main", true);
+  CHECK(registry != NULL);
+  svc.profile.auth_sessions = registry;
+  CHECK(femu_services_checkpoint(&svc, name) == FEMU_STORE_OK);
+  CHECK(live->snapshots[0].root == live->root);
+  femu_session_request_t request = {.has_project = true, .project = femu_slice_from_cstr("demo-other")};
+  CHECK(femu_sessions_add(registry, &request, NULL, 0U) == 200U);
+  const uint64_t version = live->commit_version;
+  const uint64_t epoch = live->epoch;
+  const femu_btree_node_t *root = live->root;
+  for (size_t i = 0U; i < 2U; ++i) {
+    CHECK(femu_services_checkpoint(&svc, name) == FEMU_STORE_OK);
+    CHECK(live->root == root && live->commit_version == version && live->epoch == epoch);
+    CHECK(live->entry_count == 2U && femu_btree_get(live, other, NULL));
+    CHECK(live->snapshots[0].valid && !live->snapshots[1].valid);
+    CHECK(live->snapshots[0].entry_count == 1U && live->snapshots[0].commit_version == version);
+  }
+  CHECK(femu_sessions_remove(registry, request.project) == 200U);
+  CHECK(femu_services_restore(&svc, name) == FEMU_STORE_OK);
+  CHECK(live->entry_count == 1U && !femu_btree_get(live, other, NULL));
+  femu_slice_t restored;
+  CHECK(femu_btree_get(live, local, &restored) && femu_slice_eq(restored, value));
+  femu_services_destroy(&svc);
+  femu_sessions_destroy(registry);
 }
 
 /* --- App Check --- */

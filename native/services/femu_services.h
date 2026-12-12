@@ -525,7 +525,7 @@ const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena);
 const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t *out);
 
-/* Coordinate `TestWorld` O(1) snapshot lifecycle across Auth & Storage CoW B+Trees */
+/* Coordinate Auth and Storage snapshots. Named sessions require filtering the default Storage view. */
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
