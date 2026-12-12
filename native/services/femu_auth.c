@@ -5122,11 +5122,11 @@ static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items
 
 /* Decode row fields in adapter order. The store checks control characters after the emulator's conflicts. */
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
-                                            femu_slice_t *claims_text, bool artifact) {
+                                            femu_slice_t *claims_text) {
   if (!auth_opt_str(row, "localId", &rec->uid)) return "INVALID_ARGUMENT : localId must be a string";
   if (rec->uid.len == 0U) return "localId is missing";
   if (!auth_opt_str(row, "email", &rec->email)) return "INVALID_ARGUMENT : email must be a string";
-  if (rec->email.ptr != NULL && (!artifact || rec->email.len > 0U) &&
+  if (rec->email.ptr != NULL &&
       memchr(rec->email.ptr, '@', rec->email.len) == NULL) return "email is invalid";
   if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
   if (!auth_opt_str(row, "phoneNumber", &rec->phone_number)) return "INVALID_ARGUMENT : phoneNumber must be a string";
@@ -5193,7 +5193,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo")), true);
   if (shape != NULL) return shape;
   femu_slice_t claims_text;
-  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text, false);
+  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
   if (profile_refusal != NULL) return profile_refusal;
   const char *claims_refusal = auth_account_claims(claims_text, arena, true, rec);
   if (claims_refusal != NULL) return claims_refusal;
@@ -5385,7 +5385,7 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   memset(rec, 0, sizeof(*rec));
   femu_slice_t attributes, phone, created, since;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) ||
-      auth_read_import_profile(row, rec, &attributes, true) != NULL || !auth_artifact_providers(row, rec) ||
+      auth_read_import_profile(row, rec, &attributes) != NULL || !auth_artifact_providers(row, rec) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||

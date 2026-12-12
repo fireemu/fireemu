@@ -42,7 +42,7 @@ def observe(client, case, uid):
     def read():
         status, body = client.request(":lookup", {"localId": [uid]})
         users = body.get("users", [])
-        return status, [(item.get("localId"), item.get("customAttributes")) for item in users]
+        return status, [(item.get("localId"), "customAttributes" in item, item.get("customAttributes")) for item in users]
 
     def update(fields):
         status, body = client.request(":update", {"localId": uid, **fields})
@@ -61,7 +61,7 @@ def observe(client, case, uid):
     return responses
 
 
-def exercise(folder, binary, reference, rows):
+def exercise(folder, binary, reference, rows, scenario=observe):
     folder.mkdir()
     results = {}
     for mode in sorted({case["Profile"] for case in rows}):
@@ -70,7 +70,7 @@ def exercise(folder, binary, reference, rows):
         with running(binary, reference, config, [], None) as address, AuthClient(address) as client:
             for index, case in enumerate(rows):
                 if case["Profile"] == mode:
-                    results[index] = observe(client, case, f"attr-{index}")
+                    results[index] = scenario(client, case, f"attr-{index}")
     return results
 
 

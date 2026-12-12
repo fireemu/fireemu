@@ -41,6 +41,12 @@ def users(case):
     count = {"Seventeen": 16, "Sixteen": 15, "FullDerived": 15, "Pair": 1}.get(layout, 0)
     providers = [{"providerId": f"oidc.demo{n}", "rawId": f"part-{n}"} for n in range(count)] + [item]
     user = ACCOUNT | {"providerUserInfo": providers}
+    if case["AccountEmail"] == "Empty":
+        user["email"] = ""
+    elif case["AccountEmail"] == "Omitted":
+        del user["email"]
+    if layout == "NoProvider":
+        del user["providerUserInfo"]
     if layout in {"Derived", "FullDerived"}:
         providers.append({"providerId": "password"})
     if layout in {"Phone", "FullDerived"}:
@@ -61,7 +67,9 @@ def observe(folder, engine, case):
         "kind": "identitytoolkit#DownloadAccountResponse", "users": users(case)}))
     before, prior = snapshot(source), snapshot(target)
     flags = ["--import", str(source), "--export-on-exit", str(target)]
-    if case["Layout"] == "Seventeen" or case["Details"] in {"Control", "Extra", "Number"} or case["Identity"] in {"InvalidRaw", "MissingId", "NullId"}:
+    if (case["Layout"] == "Seventeen" or case["AccountEmail"] == "Empty"
+            or case["Details"] in {"Control", "Extra", "Number"}
+            or case["Identity"] in {"InvalidRaw", "MissingId", "NullId"}):
         ready = folder / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=folder, input=b"",
                                 capture_output=True, timeout=10)
@@ -99,7 +107,7 @@ def main():
             if rust != native:
                 differences.append((case, rust, native))
         # The current native store has a fixed limit. It must refuse the entire file before output.
-        limit = dict(Profile="Strict", Layout="Seventeen", Identity="Ordinary", Details="Full")
+        limit = dict(Profile="Strict", Layout="Seventeen", Identity="Ordinary", Details="Full", AccountEmail="Present")
         observe(Path(tmp) / "native-capacity", (args.native.resolve(), False), limit)
     for item in differences:
         print(item)
