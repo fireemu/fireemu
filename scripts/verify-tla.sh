@@ -322,6 +322,9 @@ schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocument keepData NoOldData
 schedule_tlc FirestoreRestTransaction "$TLC_WORKERS_LIGHT"
+schedule_tlc PartitionQuerySnapshot "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PartitionQuerySnapshot clock-token StableContinuation
+schedule_tlc_violation PartitionQuerySnapshot observe-clock ClockUnchanged
 schedule_tlc FsWebChannelDocumentToken "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocumentToken acceptStale ValidResume
 schedule_tlc FsWebChannelAppCheck "$TLC_WORKERS_LIGHT"

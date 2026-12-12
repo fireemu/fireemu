@@ -533,6 +533,8 @@ A Storage-listener upload session keeps the accepted prefix in memory until an a
 
 The REST differential test sends requests to both CLIs and checks the status and response body across both profiles, including invalid names, valid names for missing databases, invalid request fields and conflicting read selectors. It separately exercises partition pagination against retained history. The bounded creation-time proof excludes history eviction, request parsing, index selection and transaction effects.
 
+`PartitionQuerySnapshot` models a first page, a commit at the same logical clock instant and a continuation. Choosing the clock as the version violates stable continuation. Reserving a read floor changes the next write time in the negative model. The public tests compare continuation after deletion at the same clock instant and after advancing the virtual clock by more than an hour. These comparisons require the selected commit to remain in the bounded history ring.
+
 ### Resumable Storage across listeners
 
 With the spill setting enabled, chunked Storage POST and PUT requests on the shared data listener use the existing chunk parser and body admission path. GCS DELETE with an upload ID reaches the session cancellation handler on either listener. The public differential uses the reference's dedicated Storage endpoint as the protocol oracle and alternates both native listeners across initiation, chunk receipt, status, finalization or cancellation, and readback. The TLC model checks that shared chunked receipt is admitted, cancellation releases the file, and finalization retains published content. Negative models reject the shared chunked request or retain a cancelled file.
