@@ -339,7 +339,7 @@ harness verification/cbmc/verify_create_collection_path.c proof_create_collectio
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"
 harness verification/cbmc/verify_control_browser_refusal.c proof_control_browser_refusal 0 "-Inative/pubsub -Inative/ui" "--unsigned-overflow-check --unwind 52 --drop-unused-functions --slice-formula"
-harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 2"
+harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 5"
 
 # Firestore's index accounting arithmetic (native/services/femu_fs_index_charge.h): saturation, entry sizes, the
 # entry count and budget verdicts, and the per-route delete threshold against the reference's 128-bit product.
@@ -354,6 +354,7 @@ harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "
 harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_queue 0 "" "--unwind 4 --unsigned-overflow-check --memory-leak-check"
 
 # Identity Platform tenant page size as a signed decimal at both the small and i64 boundaries.
+harness verification/cbmc/verify_auth_mfa_import_display.c proof_auth_mfa_import_display 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 64"
 harness verification/cbmc/verify_auth_provider_display_types.c proof_auth_provider_display_types 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 56"
 harness verification/cbmc/verify_auth_provider_display.c proof_auth_provider_display 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_auth_batch_primary_phones.c proof_auth_batch_primary_phone_uid_policy 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 20"
