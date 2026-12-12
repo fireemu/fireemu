@@ -2596,6 +2596,8 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       }
       const femu_json_val_t *pb_v = fn_jget(trig, "protobuf");
       def->fs_protobuf_payload = (pb_v && pb_v->kind == FEMU_JSON_BOOL && pb_v->u.bool_val);
+      const femu_json_val_t *standalone = fn_jget(trig, "standalone");
+      def->fs_standalone = standalone && standalone->kind == FEMU_JSON_BOOL && standalone->u.bool_val;
 
       size_t ev_len = strlen(ev_str);
       if (ev_len > 16U && strcmp(ev_str + ev_len - 16U, ".withAuthContext") == 0) {

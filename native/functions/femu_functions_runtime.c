@@ -7,6 +7,8 @@
 
 #include "femu_functions_pal.h"
 #include "femu_functions.h"
+#include "femu_fs_segment.h"
+#include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
 #include "femu_fn_remote_config.h"
 #include "femu_fn_message_data.h"
@@ -3550,51 +3552,53 @@ static void rt_pb_append_bytes_field(fn_dynbuf_t *b, uint32_t field_no, const ui
   if (len > 0U) fn_db_append(b, (const char *)data, len);
 }
 
-static bool rt_fs_values_differ(const femu_value_t *a, const femu_value_t *b, femu_arena_t *arena) {
-  if (a->kind != b->kind) return true;
-  femu_slice_t ja, jb;
-  if (!femu_fs_value_to_json(a, arena, &ja) || !femu_fs_value_to_json(b, arena, &jb)) {
-    return true;
-  }
-  return !femu_slice_eq(ja, jb);
+static int rt_mask_order(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
 }
 
-static size_t rt_collect_update_mask_paths(const femu_fs_doc_t *before,
-                                           const femu_fs_doc_t *after,
-                                           femu_arena_t *arena,
-                                           femu_slice_t *out_paths,
-                                           size_t max_paths) {
+/* A stored key is one segment even when it contains a dot. Sorting happens after quoting. */
+static bool rt_collect_update_mask_paths(const femu_fs_doc_t *before, const femu_fs_doc_t *after,
+                                         femu_arena_t *arena, femu_slice_t **paths, size_t *count) {
+  *paths = NULL;
+  *count = 0U;
   if (!before || !after || before->fields_map.kind != FEMU_VAL_MAP ||
-      after->fields_map.kind != FEMU_VAL_MAP) {
-    return 0U;
-  }
+      after->fields_map.kind != FEMU_VAL_MAP) return true;
   const femu_map_entry_t *bm = before->fields_map.u.map_val.entries;
   size_t bcnt = before->fields_map.u.map_val.count;
   const femu_map_entry_t *am = after->fields_map.u.map_val.entries;
   size_t acnt = after->fields_map.u.map_val.count;
 
+  if (bcnt > SIZE_MAX - acnt || bcnt + acnt > SIZE_MAX / sizeof(femu_slice_t)) return false;
+  if (bcnt + acnt == 0U) return true;
+  femu_slice_t *out = femu_arena_alloc(arena, (bcnt + acnt) * sizeof(*out));
+  if (!out) return false;
   size_t bi = 0U;
   size_t ai = 0U;
-  size_t count = 0U;
-  while ((bi < bcnt || ai < acnt) && count < max_paths) {
-    int cmp;
-    if (bi >= bcnt) cmp = 1;
-    else if (ai >= acnt) cmp = -1;
-    else cmp = femu_slice_cmp(bm[bi].key, am[ai].key);
-
-    if (cmp < 0) {
-      out_paths[count++] = bm[bi++].key;
-    } else if (cmp > 0) {
-      out_paths[count++] = am[ai++].key;
-    } else {
-      if (rt_fs_values_differ(bm[bi].value, am[ai].value, arena)) {
-        out_paths[count++] = am[ai].key;
-      }
+  size_t used = 0U;
+  bool quoted = false;
+  while (bi < bcnt || ai < acnt) {
+    int cmp = bi >= bcnt ? 1 : ai >= acnt ? -1 : femu_slice_cmp(bm[bi].key, am[ai].key);
+    femu_slice_t key = cmp < 0 ? bm[bi].key : am[ai].key;
+    if (cmp == 0 && femu_fs_stored_equal(bm[bi].value, am[ai].value)) {
       bi++;
       ai++;
+      continue;
     }
+    if (cmp <= 0) bi++;
+    if (cmp >= 0) ai++;
+    if (!femu_fs_segment_simple(key.ptr, key.len)) {
+      if (key.len > (SIZE_MAX - 2U) / 2U) return false;
+      uint8_t *buf = femu_arena_alloc(arena, key.len * 2U + 2U);
+      if (!buf) return false;
+      key = femu_slice_from_bytes(buf, femu_fs_quote_segment(buf, key.ptr, key.len));
+      quoted = true;
+    }
+    out[used++] = key;
   }
-  return count;
+  if (quoted && used > 1U) qsort(out, used, sizeof(*out), rt_mask_order);
+  *paths = out;
+  *count = used;
+  return true;
 }
 
 static void rt_ensure_staged_tx(femu_fn_runtime_t *rt) {
@@ -3715,8 +3719,13 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
     return false;
   }
 
-  femu_slice_t mask_paths[256];
-  size_t mask_cnt = rt_collect_update_mask_paths(before_opt, after_opt, &arena, mask_paths, 256U);
+  femu_slice_t *mask_paths;
+  size_t mask_cnt;
+  if (!rt_collect_update_mask_paths(before_opt, after_opt, &arena, &mask_paths, &mask_cnt)) {
+    femu_arena_destroy(&arena);
+    rt_cb_trigger_batch_abort(rt);
+    return false;
+  }
 
   char time_str[40];
   rt_format_rfc3339_short_frac(commit_ns, 9U, time_str);
@@ -3796,7 +3805,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
       }
     }
 
-    if (def->fs_protobuf_payload && def->generation == 2U) {
+    if (femu_fn_event_binary(def->generation, rt_strict(rt), def->fs_standalone, def->fs_protobuf_payload)) {
       /* Encode `google.events.cloud.firestore.v1.DocumentEventData` protobuf (tags 1, 2, 3) -> base64 */
       fn_dynbuf_t pb;
       fn_db_init(&pb, 512U);

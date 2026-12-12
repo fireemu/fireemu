@@ -112,7 +112,7 @@ def exercise(info, root, rows):
     return results
 
 
-def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None):
+def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions"):
     source = root / "functions"
     source.mkdir(parents=True)
     (source / "node_modules").symlink_to(sdk, target_is_directory=True)
@@ -125,7 +125,7 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
         "functions": {**({"taskRetryBackoff": backoff} if backoff is not None else {}),
                       "source": "functions", "maxGlobalConcurrency": 3, "clock": {"tasks": "virtual"} if clock is None else clock},
     }))
-    args = [binary, "up", "--only", "functions", "--project", PROJECT, "--config", config,
+    args = [binary, "up", "--only", products, "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
             "--functions-port", "0", "--tasks-port", "0", "--storage-port", "0", "--ui-port", "auto"]
     if reference:

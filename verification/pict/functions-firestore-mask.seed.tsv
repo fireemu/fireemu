@@ -1,0 +1,5 @@
+Profile	Key	Change
+emulator	simple	change
+strict	dot	change
+emulator	slash	remove
+strict	tick	add
