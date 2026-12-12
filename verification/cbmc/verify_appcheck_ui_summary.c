@@ -8,7 +8,9 @@
 #define atomic_init(object, value) (*(object) = (value))
 #define atomic_load_explicit(object, order) (*(object))
 
+#define FEMU_SCALAR_SCANS 1
 #include "../../native/services/femu_appcheck.c"
+#include "../../native/base/femu_utf8.c"
 
 size_t nondet_size_t(void);
 bool nondet_bool(void);
@@ -34,6 +36,12 @@ void proof_appcheck_ui_summary(void) {
   femu_appcheck_t ac = {.reg = {.projects = projects, .project_count = 2U, .apps = apps, .app_count = count,
                                 .ttl_seconds = FEMU_APPCHECK_DEFAULT_TOKEN_TTL_SECONDS},
                         .kid = "key-id"};
+  femu_slice_t embedded_zero = femu_slice_from_bytes((const uint8_t *)projects[0].id, 3U);
+  assert(!ac_registration_id_ok(&ac.reg, embedded_zero, project));
+  ac.reg.metadata_only = true;
+  assert(ac_registration_id_ok(&ac.reg, embedded_zero, project));
+  const uint8_t invalid[] = {0xffU};
+  assert(!ac_registration_id_ok(&ac.reg, femu_slice_from_bytes(invalid, 1U), project));
   assert(ac_project_by_id(&ac.reg, femu_slice_from_cstr("p")) == NULL);
   assert(ac_project_by_id(&ac.reg, femu_slice_from_bytes((const uint8_t *)"p\0b", 3U)) == &projects[1]);
   atomic_init(&ac.key_state, ready ? AC_KEY_READY : (nondet_bool() ? AC_KEY_PREPARING : AC_KEY_FAILED));

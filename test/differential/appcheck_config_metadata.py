@@ -29,10 +29,12 @@ def configuration(row):
     return {"schemaVersion": 1, "profile": row["Profile"], "appCheck": {"apps": apps}}
 
 
-def show(binary, path):
+def show(binary, path, native=False):
     result = subprocess.run([binary, "config", "show", "--config", path, "--json"], capture_output=True, timeout=10)
     if result.returncode:
         assert result.returncode > 0 and not result.stdout and result.stderr, result
+        if native:
+            assert b"appCheck:" in result.stderr, result.stderr
         return None
     rows = [row for row in json.loads(result.stdout) if row["key"] == "appCheck.apps"]
     assert len(rows) == 1
@@ -56,7 +58,7 @@ def main():
             if valid:
                 apps = [dict(a, enabled=True, debugTokenSha256=[]) for a in config["appCheck"]["apps"]]
                 assert expected["value"] == apps, (row, expected)
-            if show(native, path) != expected:
+            if show(native, path, native=True) != expected:
                 differences.append(row)
     assert not differences, (len(differences), differences)
     print(f"{len(rows)} App Check configuration metadata cases match")
