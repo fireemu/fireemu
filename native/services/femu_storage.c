@@ -5343,6 +5343,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
   bool replace = kind == SE_PATCH_REPLACE;
   bool gcs_patch = kind == SE_PATCH_GCS;
+  bool gcs_update = gcs_patch || replace;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
     m->content_type = ct->kind == FEMU_JSON_STRING ? ct->u.str_val : femu_slice_from_cstr("application/octet-stream");
@@ -5350,8 +5351,8 @@ static const char *se_apply_patch(se_ctx_t *c,
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
     m->empty_content_disposition = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, kind == SE_PATCH_UPLOAD, disposition != NULL && disposition->kind == FEMU_JSON_STRING,
-        m->content_disposition.len);
+        kind == SE_PATCH_COPY, gcs_update || kind == SE_PATCH_UPLOAD,
+        disposition != NULL && disposition->kind == FEMU_JSON_STRING, m->content_disposition.len);
   }
   const femu_json_val_t *encoding = se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   m->has_content_encoding = femu_storage_optional_text(
@@ -5364,7 +5365,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
   if (cache != NULL || replace) {
     m->gcs_empty_cache_control = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, gcs_patch, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
+        kind == SE_PATCH_COPY, gcs_update, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
   }
   /* A JSON type stays in the metadata document, including when the document belongs to a resumable upload. */
   if (!femu_storage_content_type_fits(true, m->content_type.len) || !se_header_safe(m->content_type) ||
