@@ -2365,6 +2365,23 @@ bool femu_fn_task_strict_duration(femu_slice_t text, int64_t *out_seconds, uint3
   return true;
 }
 
+/* The manifest uses whole seconds. The first unrepresentable unsigned second is exactly 2^64. */
+static uint64_t fn_schedule_seconds(double seconds) {
+  if (!(seconds > 0.0)) return 0U;
+  return seconds >= 0x1p64 ? UINT64_MAX : (uint64_t)seconds;
+}
+
+static femu_fn_schedule_retry_t fn_schedule_retry(const femu_json_val_t *trigger) {
+  const femu_json_val_t *retry = fn_jget(trigger, "retryConfig");
+  return (femu_fn_schedule_retry_t){
+      .retry_count = fn_task_count(fn_task_number(retry, "retryCount", 0.0)),
+      .max_doublings = fn_task_count(fn_task_number(retry, "maxDoublings", 5.0)),
+      .max_retry_seconds = fn_schedule_seconds(fn_task_number(retry, "maxRetrySeconds", 0.0)),
+      .max_backoff_seconds = fn_schedule_seconds(fn_task_number(retry, "maxBackoffSeconds", 3600.0)),
+      .min_backoff_seconds = fn_schedule_seconds(fn_task_number(retry, "minBackoffSeconds", 5.0)),
+  };
+}
+
 static uint64_t fn_task_duration_ms(double seconds) {
   double rounded = round(fmax(seconds, 0.0) * 1000.0);
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
@@ -2711,6 +2728,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         fn_set_err(err_buf, err_cap, "schedule trigger %s missing schedule", def->name);
         goto fail;
       }
+      def->schedule_retry = fn_schedule_retry(trig);
       def->has_schedule_tz = fn_jcopy_str(trig, "timeZone", def->schedule_tz, sizeof(def->schedule_tz));
       if (!def->has_schedule_tz) {
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), "UTC", 3U);
