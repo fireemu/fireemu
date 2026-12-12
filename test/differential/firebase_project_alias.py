@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from storage_declared_bucket import ALLOW
+from storage_declared_bucket import ALLOW, DENY, anonymous_upload, bucket
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/firebase-project-alias.tsv"
 FLAGS = {"named": "staging", "literal": "demo-literal", "default": "default"}
@@ -23,7 +23,7 @@ def settings(root, row, custom=None):
     cfg_dir.mkdir()
     cfg = cfg_dir / "fireemu.json"
     # Both of these files are outside the Firebase project and must not participate.
-    for wrong in [root, cfg_dir]:
+    for wrong in ([cfg_dir] if row["Source"] == "configOnly" else [root, cfg_dir]):
         (wrong / ".firebaserc").write_text('{"projects":{"default":"demo-wrong","staging":"demo-wrong"}}')
     (cfg_dir / "shadow.json").write_text("{}")
     canonical = {"schemaVersion": 1, "appCheck": {"enabled": False}}
@@ -35,8 +35,8 @@ def settings(root, row, custom=None):
     elif row["Source"] == "override":
         canonical["firebaseJson"] = "shadow.json"
     cfg.write_text(json.dumps(canonical))
-    args = ["--config", cfg]
-    if row["Source"] != "linked":
+    args = [] if row["Source"] == "solo" else ["--config", cfg]
+    if row["Source"] not in ("linked", "configOnly"):
         args.extend(["--firebase-json", project])
     requested = FLAGS.get(row["Project"])
     if requested is not None:
@@ -44,7 +44,7 @@ def settings(root, row, custom=None):
     alias = requested or "default"
     mapping = row["Mapping"]
     projects = {
-        "absent": {}, "empty": {}, "valid": PROJECTS, "self": {alias: alias},
+        "absent": {}, "empty": {}, "directory": {}, "valid": PROJECTS, "self": {alias: alias},
         "invalidProjects": [], "invalidSelected": {alias: 1},
         "invalidUnused": {**PROJECTS, "unused": []}, "malformed": {},
     }[mapping]
@@ -53,10 +53,16 @@ def settings(root, row, custom=None):
     if custom:
         rc, data = custom
     if mapping != "absent":
-        text = "{" if mapping == "malformed" else rc if isinstance(rc, str) else json.dumps(rc)
-        (folder / ".firebaserc").write_text(text)
+        if mapping == "directory":
+            (folder / ".firebaserc").mkdir()
+        elif isinstance(rc, bytes):
+            (folder / ".firebaserc").write_bytes(rc)
+        else:
+            text = "{" if mapping == "malformed" else rc if isinstance(rc, str) else json.dumps(rc)
+            (folder / ".firebaserc").write_text(text)
     project.write_text(json.dumps(data))
     (folder / "allow.rules").write_text(ALLOW)
+    (folder / "deny.rules").write_text(DENY)
     return args
 
 
@@ -78,7 +84,9 @@ def observe(binary, reference, row, custom=None):
                     if child.poll() is not None:
                         error = log.read_text(errors="replace")
                         assert child.returncode > 0 and "Sanitizer" not in error and not ready.exists(), (binary, row)
-                        for key in ("daemon.authProject must be a string", "projects must be an object",
+                        if any(reason in error for reason in ("project id:", "invalid project id", "failed to initialize server")):
+                            return ("rejected", "invalid project")
+                        for key in (".firebaserc is larger", "daemon.authProject must be a string", "projects must be an object",
                                     "must be a string", "does not parse",
                                     "no .firebaserc", "storage is required"):
                             if key in error:
@@ -86,7 +94,16 @@ def observe(binary, reference, row, custom=None):
                         return ("rejected", "other")
                     assert time.monotonic() < deadline, (binary, row)
                     time.sleep(.005)
-                return ("started", json.loads(ready.read_text())["projectId"])
+                info = json.loads(ready.read_text())
+                if only == "storage" and custom and "storage" in custom[1]:
+                    host = info["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
+                    rules = custom[1]["storage"]
+                    if isinstance(rules, list):
+                        assert bucket(host, "primary.bucket")[0] == 200
+                        assert anonymous_upload(host, "primary.bucket") == 200
+                    else:
+                        assert anonymous_upload(host, "primary.bucket") == 403
+                return ("started", info["projectId"])
             finally:
                 child.stdin.close()
                 try:
@@ -124,19 +141,38 @@ def main(native, reference):
         compare(row, expected=expected)
     alias = {"Mapping": "valid", "Source": "flag", "Project": "named", "Service": "auth", "Canonical": "set"}
     for bad in ["", "p" * 64, "demo-x\x00extra", "demo-x\n", "-head", "tail-", "Capital"]:
-        compare(alias, ({"projects": {"staging": bad}}, {}), ("rejected", "other"))
+        compare(alias, ({"projects": {"staging": bad}}, {}), ("rejected", "invalid project"))
     compare(alias, ('{"a":1}\x00', {}), ("rejected", "does not parse"))
     for invalid in ["", "bad-", "demo-x\x00extra", "x" * 64]:
         compare({**alias, "Canonical": invalid}, expected=("started", "demo-staging"))
         compare({**alias, "Canonical": invalid, "Mapping": "empty", "Project": "omitted"},
-                expected=("rejected", "other"))
+                expected=("rejected", "invalid project"))
+    for mode, expected in [("omitted", "demo-default"), ("named", "demo-staging"), ("literal", "demo-literal")]:
+        compare({**alias, "Canonical": "absent", "Source": "solo", "Project": mode}, expected=("started", expected))
+    compare({**alias, "Source": "configOnly", "Project": "omitted"}, expected=("started", "demo-conf"))
+    compare({**alias, "Source": "configOnly", "Project": "named"}, expected=("started", "staging"))
+    for text in ["null", "true", "3", "[]", "{}", b"\xff"]:
+        compare(alias, (text, {}), ("started", "staging"))
+    compare(alias, ("", {}), ("rejected", "does not parse"))
+    for depth in (127, 128):
+        nested = "[" * depth + "0" + "]" * depth
+        compare(alias, (nested, {}), ("started", "staging") if depth == 127 else ("rejected", "does not parse"))
+    largest = json.dumps({"projects": PROJECTS}).rjust(1024 * 1024)
+    compare(alias, (largest, {}), ("started", "demo-staging"))
+    # The native project file cap is independent of Rust's unbounded file reader.
+    assert observe(native, False, alias, (" " + largest, {})) == ("rejected", ".firebaserc is larger")
+    compare({**alias, "Mapping": "directory"}, expected=("started", "staging"))
     rng = random.Random(793)
     for length in (1, 7, 31, 63):
         project_id = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=length))
         compare(alias, ({"projects": {"staging": project_id}}, {}), ("started", project_id))
     compare(alias, ('{"projects":{"staging":"demo-old","staging":"demo-new"}}', {}), ("started", "demo-new"))
     compare(alias, ({"projects": PROJECTS}, {"storage": {"rules": "allow.rules"}}), ("started", "demo-staging"))
+    compare({**alias, "Service": "storage"}, ({"projects": PROJECTS}, {"storage": {"rules": "deny.rules"}}),
+            ("started", "demo-staging"))
     targeted = {"storage": [{"target": "assets", "rules": "allow.rules"}]}
+    compare({**alias, "Mapping": "absent"}, ({}, targeted), ("rejected", "no .firebaserc"))
+    compare(alias, ({"projects": {"staging": 1}}, targeted), ("rejected", "must be a string"))
     for service in ("auth", "storage"):
         for project, source in [("demo-staging", "named"), ("demo-conf", "omitted")]:
             row = {**alias, "Service": service, "Project": source}
