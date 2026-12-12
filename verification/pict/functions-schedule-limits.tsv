@@ -1,0 +1,12 @@
+Profile	Source	Generation	Count	Seconds	Range
+strict	manifest	1	5	whole	equal
+strict	manifest	1	6	fraction	inverted
+strict	manifest	2	5	fraction	inverted
+strict	sdk	2	0	whole	inverted
+strict	sdk	2	6	whole	valid
+emulator	sdk	2	6	fraction	inverted
+strict	sdk	2	0	whole	valid
+emulator	manifest	1	0	fraction	equal
+emulator	manifest	1	5	fraction	valid
+emulator	sdk	2	6	whole	equal
+strict	sdk	2	5	fraction	equal
