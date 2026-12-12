@@ -27,6 +27,11 @@ void proof_auth_batch_sanity(void) {
 
   size_t provider = nondet_size(), raw = nondet_size(), limit = nondet_size();
   assert(femu_auth_batch_provider_fits(provider, raw, limit) == (raw < limit && provider < limit - raw));
+  size_t framing = nondet_size();
+  __CPROVER_assume(framing > 0U && framing <= limit);
+  size_t capacity = femu_auth_batch_error_size(raw, framing, limit);
+  assert((capacity == 0U) == (raw > limit || framing > limit - raw));
+  if (capacity != 0U) assert(capacity >= framing && capacity - framing == raw);
   size_t index = nondet_size(), earliest = nondet_size();
   bool same = nondet_bool();
   assert(femu_auth_batch_earlier_repeat(same, index, earliest) == (same && index < earliest));

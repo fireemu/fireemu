@@ -3927,11 +3927,11 @@ static bool auth_index_names(const femu_cow_btree_t *tree, femu_slice_t key, fem
   return key.ptr != NULL && femu_btree_get(tree, key, out_uid);
 }
 
-/* --- An Address with Several Owners (strict import) ---
+/* --- An Address with Several Owners ---
  *
  * The reference keeps every owner of an address (`local_ids_for_email`, store.rs 2009-2051) beside the one an email
- * lookup reaches (`local_id_for_email`). Production's import takes an address another account holds
- * (`allow_shared_email`, identity_toolkit.rs 12904); nothing else does. `email/<addr>` stays the owner a lookup
+ * lookup reaches (`local_id_for_email`). Strict imports accept shared addresses. The emulator can share one
+ * when a mixed-case spelling misses the active index or a deletion has cleared it. `email/<addr>` stays the owner a lookup
  * reaches; an import that shares an address records the owner `email/<addr>` named until then and the imported
  * account under `emailown/<addr>\0<uid>`, valued with the order they were recorded in (`emailown#seq`). A record is
  * never removed: it counts only while its account exists and holds the address, so a deletion or an address change
@@ -5519,8 +5519,17 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
   if (email_mode != FEMU_BATCH_EMAIL_SHARE && rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
       !femu_slice_eq(owner, rec->uid)) {
     if (email_mode == FEMU_BATCH_EMAIL_SANITY) return "email exists in other account in database";
-    snprintf(why, why_cap, "((Auth Emulator does not support importing duplicate email: %.*s))",
-             (int)(rec->email.len > 320U ? 320U : rec->email.len), (const char *)rec->email.ptr);
+    static const char prefix[] = "((Auth Emulator does not support importing duplicate email: ";
+    static const char suffix[] = "))";
+    size_t length = femu_auth_batch_error_size(rec->email.len, sizeof(prefix) - 1U + sizeof(suffix), SIZE_MAX);
+    if (length == 0U) return "";
+    if (length > why_cap) {
+      why = (char *)femu_arena_alloc(arena, length);
+      if (why == NULL) return "";
+    }
+    memcpy(why, prefix, sizeof(prefix) - 1U);
+    memcpy(why + sizeof(prefix) - 1U, rec->email.ptr, rec->email.len);
+    memcpy(why + length - sizeof(suffix), suffix, sizeof(suffix));
     return why;
   }
   /* Strict passes `allow_overwrite`: production upserts by localId whatever the request says. */
@@ -5599,7 +5608,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
           oom = true;
           break;
         }
-        rec.email = femu_slice_from_bytes(key.ptr + 6U, spelling.len);
+        rec.email = femu_slice_from_bytes(key.ptr + 6U, key.len - 6U);
       }
       uint32_t mode = femu_auth_batch_email_mode(strict, femu_slice_eq(spelling, rec.email), sanity, duplicates);
       refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, mode, arena, why, sizeof(why));
@@ -9874,41 +9883,28 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (jems != NULL && jems->kind == FEMU_JSON_ARRAY) {
       for (size_t i = 0U; i < jems->u.array_val.count; i++) {
         if (jems->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
-        femu_slice_t uid_r, uj;
-        if (strict_lookup) {
-          /* Every owner of the address, in creation order (`users_by_email`, store.rs 5282). */
-          auth_email_owner_t *owners = NULL;
-          size_t owner_count = 0U;
-          if (!auth_email_owners(&svc->auth_store, arena, jems->u.array_val.items[i].u.str_val, &owners, &owner_count)) {
+        femu_slice_t uj;
+        /* Every owner of the address, in creation order (`users_by_email`, store.rs 5282). */
+        auth_email_owner_t *owners = NULL;
+        size_t owner_count = 0U;
+        if (!auth_email_owners(&svc->auth_store, arena, jems->u.array_val.items[i].u.str_val, &owners, &owner_count)) {
+          femu_sbuf_free(&rb);
+          return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+        }
+        if (seen_count + owner_count > seen_cap) {
+          /* Room to remember every owner, so that one named twice is still reported once. */
+          size_t cap = seen_count + owner_count + seen_cap;
+          const uint8_t **grown = (const uint8_t **)femu_arena_alloc(arena, cap * sizeof(const uint8_t *));
+          if (grown == NULL) {
             femu_sbuf_free(&rb);
             return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
           }
-          if (seen_count + owner_count > seen_cap) {
-            /* Room to remember every owner, so that one named twice is still reported once. */
-            size_t cap = seen_count + owner_count + seen_cap;
-            const uint8_t **grown = (const uint8_t **)femu_arena_alloc(arena, cap * sizeof(const uint8_t *));
-            if (grown == NULL) {
-              femu_sbuf_free(&rb);
-              return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-            }
-            if (seen_count > 0U) memcpy(grown, seen, seen_count * sizeof(const uint8_t *));
-            seen = grown;
-            seen_cap = cap;
-          }
-          for (size_t k = 0U; k < owner_count; k++) {
-            if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, owners[k].uid), &uj)) continue;
-            if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
-            bool written = false;
-            if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {
-              femu_sbuf_free(&rb);
-              return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-            }
-            if (written) em++;
-          }
-          continue;
+          if (seen_count > 0U) memcpy(grown, seen, seen_count * sizeof(const uint8_t *));
+          seen = grown;
+          seen_cap = cap;
         }
-        if (femu_btree_get(&svc->auth_store, auth_email_key(arena, jems->u.array_val.items[i].u.str_val), &uid_r) &&
-            femu_btree_get(&svc->auth_store, auth_uid_key(arena, femu_svc_arena_dup(arena, uid_r)), &uj)) {
+        for (size_t k = 0U; k < owner_count; k++) {
+          if (!femu_btree_get(&svc->auth_store, auth_uid_key(arena, owners[k].uid), &uj)) continue;
           if (!auth_lookup_first_time(seen, &seen_count, seen_cap, uj.ptr)) continue;
           bool written = false;
           if (!auth_put_stored_account_info(&rb, uj, em > 0U, arena, &written, svc->profile.kind)) {

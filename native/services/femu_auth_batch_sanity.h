@@ -77,4 +77,14 @@ static inline uint32_t femu_auth_batch_provider_issue(bool derived, bool raw_tex
   return email_text ? 0U : 4U;
 }
 
+/* Include the entire address, framing and trailing NUL. Zero indicates an unrepresentable size. */
+static inline size_t femu_auth_batch_error_size(size_t address, size_t framing, size_t limit)
+  _requires(framing > 0 && framing <= limit)
+  _ensures(return == 0 || return == address + framing)
+  _ensures((return == 0) == (address > limit - framing))
+{
+  if (address > limit - framing) return 0U;
+  return address + framing;
+}
+
 #endif
