@@ -15,10 +15,11 @@ void proof_functions_await_options(void) {
   const bool flag_b = nondet_bool(), flag_c = nondet_bool();
   const bool valid_b = nondet_bool(), valid_c = nondet_bool();
   const femu_json_val_t scope = {.kind = kind == 4U ? FEMU_JSON_NULL : FEMU_JSON_STRING,
-      .u.str_val = femu_slice_from_cstr(kind == 1U ? "all" : kind == 2U ? "runnable" : "other")};
+      .u.str_val = femu_slice_from_cstr((kind == 1U || kind == 4U) ? "all" : kind == 2U ? "runnable" : "other")};
   const femu_json_val_t broker = {.kind = valid_b ? FEMU_JSON_BOOL : FEMU_JSON_NULL, .u.bool_val = flag_b};
   const femu_json_val_t compact = {.kind = valid_c ? FEMU_JSON_BOOL : FEMU_JSON_STRING, .u.bool_val = flag_c};
-  femu_fn_await_options_t opts;
+  const femu_fn_await_options_t original = {nondet_bool(), nondet_bool(), nondet_bool()};
+  femu_fn_await_options_t opts = original;
   const uint32_t err = femu_fn_await_decode(kind ? &scope : NULL, present_b ? &broker : NULL,
                                            present_c ? &compact : NULL, &opts);
   assert((err == 1U) == (kind > 2U));
@@ -29,6 +30,8 @@ void proof_functions_await_options(void) {
     assert(opts.all == (kind != 2U));
     assert(opts.broker == (present_b && flag_b));
     assert(opts.compact == (present_c && flag_c));
+  } else {
+    assert(opts.all == original.all && opts.broker == original.broker && opts.compact == original.compact);
   }
 
   const bool all = nondet_bool(), leased = nondet_bool();

@@ -89,8 +89,16 @@ def exercise(info, rows, broker):
     with closing(connection()) as first, closing(connection()) as peer:
         for round_no in range(2):
             submit(f"hold-{round_no}", f"00:0{round_no + 2}")
+            if round_no == 0:
+                for delay in (-1, 0.01, -0.01):
+                    with closing(connection()) as probe:
+                        probe.request("POST", ROUTE, json.dumps({"timeoutSeconds": delay}), headers)
+                        assert select.select([probe.sock], [], [], 3)[0], ("timeoutSeconds was ignored", delay)
+                        observations[f"deadline {delay}"] = receive(probe)[0]
             for client, short in ((first, not round_no), (peer, bool(round_no))):
                 opts = {"compact": True, "includeBroker": True} if short else {}
+                if round_no == 1:
+                    opts.update(timeoutMillis=0, timeoutSeconds="0" if short else 2**63)
                 client.request("POST", ROUTE, json.dumps(opts), headers)
             sockets = [first.sock, peer.sock]
             assert not select.select(sockets, [], [], 0.06)[0], "a future task must hold all-work requests"
@@ -201,6 +209,7 @@ def main():
             root = Path(folder)
             rust = sample(reference, True, sdk, root / "rust", profile, rows)
             c = sample(native, False, sdk, root / "native", profile, rows)
+        assert all(rust[f"deadline {delay}"] == 504 for delay in (-1, 0.01, -0.01))
         assert rust["retry"][1]["tasks"]["reasons"] == {"retryBackoff": 1}, rust["retry"]
         assert rust["truncated"][1]["tasks"]["omitted"] == 1
         assert rust["ordered"][1]["tasks"]["waiting"][0]["function"] == "alpha"

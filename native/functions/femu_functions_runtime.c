@@ -6470,8 +6470,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
       femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("awaitIdle"))) {
-    bool scheduler_configured = rt_scheduler_configured(rt);
-    uint64_t timeout_ms = scheduler_configured ? 30000ULL : 5000ULL;
+    uint64_t timeout_ms = 30000ULL;
     femu_fn_await_options_t options = {.all = true};
     if (req->body.len > 0U) {
       femu_json_val_t jb;
@@ -6493,16 +6492,13 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
         femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request", message, ka);
         return true;
       }
-      const femu_json_val_t *jtms = femu_json_object_get(&jb, femu_slice_from_cstr("timeoutMillis"));
-      const femu_json_val_t *jtsec = femu_json_object_get(&jb, femu_slice_from_cstr("timeoutSeconds"));
-      if (jtms && jtms->kind == FEMU_JSON_INT64 && jtms->u.int64_val >= 0) {
-        timeout_ms = (uint64_t)jtms->u.int64_val;
-      } else if (jtsec && scheduler_configured &&
-                 (jtsec->kind == FEMU_JSON_DOUBLE || jtsec->kind == FEMU_JSON_INT64)) {
-        double seconds = jtsec->kind == FEMU_JSON_DOUBLE ? jtsec->u.double_val : (double)jtsec->u.int64_val;
+      const femu_json_val_t *timeout = rt_task_field(&jb, "timeoutSeconds");
+      if (timeout != NULL) {
+        double seconds = 30.0;
+        if (timeout->kind == FEMU_JSON_INT64) seconds = (double)timeout->u.int64_val;
+        if (timeout->kind == FEMU_JSON_UINT64) seconds = (double)timeout->u.uint64_val;
+        if (timeout->kind == FEMU_JSON_DOUBLE) seconds = timeout->u.double_val;
         timeout_ms = seconds <= 0.0 ? 0ULL : seconds >= 600.0 ? 600000ULL : (uint64_t)(seconds * 1000.0);
-      } else if (jtsec && jtsec->kind == FEMU_JSON_INT64 && jtsec->u.int64_val >= 0) {
-        timeout_ms = (uint64_t)jtsec->u.int64_val * 1000ULL;
       }
     }
     femu_arena_destroy(&arena);
