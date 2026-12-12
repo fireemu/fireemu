@@ -114,6 +114,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream(void) {
   CHECK(fclose(rows) == 0 && cases >= 18U);
 }
 
+static bool rt7_record_stream_preparation(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
+                                          femu_rtdb_format_t format, const femu_rtdb_query_t *query, bool anonymous) {
+  (void)ns;
+  (void)path;
+  (void)format;
+  CHECK(query != NULL && anonymous);
+  size_t *prepared = (size_t *)ctx;
+  (*prepared)++;
+  return true;
+}
+
 /* The REST limit is inclusive and a failed preparation is an ordinary error, never an open stream. */
 static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
   static const char initial[] = "event: put\ndata: {\"path\":\"/\",\"data\":null}\n\n";
@@ -121,7 +132,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
       {(const uint8_t *)"Accept", sizeof("Accept") - 1U},
       {(const uint8_t *)"text/event-stream", sizeof("text/event-stream") - 1U}};
   femu_rtdb_request_t req = {.method = femu_slice_from_cstr("GET"),
-                           .target = femu_slice_from_cstr("/absent.json"),
+                           .target = femu_slice_from_cstr("/absent.json?orderBy=%22%24key%22&limitToFirst=2"),
                            .headers = &accept,
                            .header_count = 1U};
   for (size_t delta = 0U; delta <= 1U; delta++) {
@@ -131,7 +142,10 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
     femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 42U);
     CHECK(db != NULL);
     femu_rtdb_response_t resp = {0};
-    femu_rtdb_rest_handle(db, &req, 0, false, &resp);
+    size_t prepared = 0U;
+    femu_rtdb_rest_observer_t observer = {.ctx = &prepared, .prepare_stream = rt7_record_stream_preparation};
+    femu_rtdb_rest_handle_observed(db, &req, 0, false, &observer, &resp);
+    CHECK(prepared == (delta == 0U ? 1U : 0U));
     if (delta == 0U) {
       CHECK(resp.status == 200U && resp.stream && resp.body.len == sizeof(initial) - 1U);
       CHECK(memcmp(resp.body.bytes, initial, resp.body.len) == 0);
@@ -139,6 +153,17 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
       CHECK(resp.status == 500U && !resp.stream);
     }
     femu_rtdb_response_free(&resp);
+    if (delta == 0U) {
+      const femu_rtdb_rest_observer_t without_prepare = {0};
+      femu_rtdb_rest_handle_observed(db, &req, 0, false, &without_prepare, &resp);
+      CHECK(resp.status == 200U && resp.stream);
+      femu_rtdb_response_free(&resp);
+      femu_rtdb_request_t priority = req;
+      priority.target = femu_slice_from_cstr("/absent/.priority.json?orderBy=%22%24key%22&limitToFirst=2");
+      femu_rtdb_rest_handle_observed(db, &priority, 0, false, &observer, &resp);
+      CHECK(resp.status == 200U && resp.stream && prepared == 1U);
+      femu_rtdb_response_free(&resp);
+    }
     /* The first failure is before any response can be prepared. */
     femu_rtdb_rest_debug_fail_at(1U);
     femu_rtdb_rest_handle(db, &req, 0, false, &resp);
