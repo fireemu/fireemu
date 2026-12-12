@@ -6,7 +6,7 @@ import random
 import sys
 
 from firestore_webchannel_capacity import LIMIT_MESSAGE, batch, grpc
-from firestore_webchannel_document import DATABASE, Subscription, add_target, daemon, target_change
+from firestore_webchannel_document import DATABASE, Subscription, add_target, daemon, event_sequence, target_change
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/listen-ids.tsv"
 MIXED = "an explicit target_id cannot follow a server-assigned one on this stream"
@@ -34,6 +34,8 @@ def requests_for(row):
                        "max": 2147483647, "negative": -1}[requested])
     if requested == "omitted":
         del item["addTarget"]["targetId"]
+    if row["Count"] != "absent":
+        item["addTarget"]["expectedCount"] = {"valid": {"value": "2"}, "invalid": "bad"}[row["Count"]]
     if row["Kind"] == "missing":
         del item["addTarget"]["documents"]
     # A local rejection preserves the original target and leaves the lowest gap available.
@@ -51,6 +53,8 @@ def expected(requests, strict):
                 events.append(("REMOVE", key))
             continue
         target = request["addTarget"]
+        if target.get("expectedCount") == "bad":
+            return events, (3, "expectedCount must be an int32")
         key = target.get("targetId", 0)
         if key < 0:
             return events, (3, NEGATIVE)
@@ -94,6 +98,7 @@ def webchannel(host, requests, want):
     status = (0, "")
     if "error" in rows[-1]:
         error = rows.pop()["error"]
+        assert error["code"] in (400, 429), error
         code = {400: (3, "INVALID_ARGUMENT"), 429: (8, "RESOURCE_EXHAUSTED")}[error["code"]]
         assert error["status"] == code[1], error
         status = (code[0], error["message"])
@@ -125,9 +130,13 @@ def check_json_ids(host, strict):
              (-2147483648, -2147483648), ("-2147483648", -2147483648),
              ({}, 0), ({"value": {"value": "00002"}}, 2), ({"value": None}, 0)]
     invalid = [2147483648, -2147483649, "2147483648", "-2147483649", "1.2", "", " 2", False, 1.5, []]
-    for key in ("targetId", "removeTarget"):
+    for key in ("targetId", "removeTarget", "expectedCount"):
         def change(value):
-            return add_target(value) if key == "targetId" else {key: value}
+            if key == "removeTarget":
+                return {key: value}
+            item = add_target(0)
+            item["addTarget"][key] = value
+            return item
 
         prefix = [add_target(2), add_target(0)]
         for raw, parsed in cases + [(raw, None) for raw in invalid]:
@@ -137,6 +146,20 @@ def check_json_ids(host, strict):
                 want = expected(prefix + [change(parsed), add_target(0)], strict)
             actual = webchannel(host, prefix + [change(raw), add_target(0)], want)
             assert actual == want, (key, raw, strict, actual, want)
+
+
+def check_count_resume(host):
+    invalid = add_target("bad")
+    invalid["addTarget"]["expectedCount"] = "bad"
+    want = [], (3, "targetId must be an int32")
+    assert webchannel(host, [invalid], want) == want
+    first = Subscription(host, add_target(2))
+    initial = first.until(lambda rows: len(rows) >= 3 or any("error" in x for x in rows))
+    target = add_target(0)
+    target["addTarget"].update(resumeToken=initial[-1]["targetChange"]["resumeToken"], expectedCount=1)
+    resumed = Subscription(host, target)
+    rows = resumed.until(lambda group: len(group) >= 4 or any("error" in x for x in group))
+    assert event_sequence(rows) == [("ADD", [1]), ("NO_CHANGE", []), ("CURRENT", [1]), ("NO_CHANGE", [])], rows
 
 
 def check_gaps(host, strict):
@@ -165,6 +188,7 @@ def exercise(binary, reference, rows):
                     check(host, row)
             check_json_ids(host, profile == "strict")
             check_gaps(host, profile == "strict")
+            check_count_resume(host)
     print(f"{len(rows)} Listen ID histories, ProtoJSON boundaries and seeded gaps matched for {Path(binary).name}", flush=True)
 
 

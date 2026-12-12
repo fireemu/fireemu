@@ -20771,7 +20771,7 @@ static bool wc_listen_int32(const femu_json_val_t *value, int64_t *id) {
 }
 
 static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target,
-                                          const char **id_error) {
+                                          const char **int32_error) {
   if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
   static const char *const keys[] = {"documents", "targetId", "resumeToken", "query", "readTime", "once", "expectedCount"};
   if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
@@ -20780,9 +20780,8 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
   if (doc && doc->kind == FEMU_JSON_NULL) doc = NULL;
   if (query && query->kind != FEMU_JSON_NULL)
     return doc ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_UNIMPLEMENTED;
-  for (size_t i = 4U; i < sizeof(keys) / sizeof(keys[0]); i++) {
-    if (femu_json_object_get(add, femu_slice_from_cstr(keys[i]))) return FEMU_GRPC_UNIMPLEMENTED;
-  }
+  if (femu_json_object_get(add, femu_slice_from_cstr("readTime")) ||
+      femu_json_object_get(add, femu_slice_from_cstr("once"))) return FEMU_GRPC_UNIMPLEMENTED;
   const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
   const femu_json_val_t *list = doc ? femu_json_object_get(doc, femu_slice_from_cstr("documents")) : NULL;
   if (doc) {
@@ -20802,7 +20801,13 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
   }
   int64_t target_id;
   if (!wc_listen_int32(id, &target_id)) {
-    *id_error = "targetId must be an int32";
+    *int32_error = "targetId must be an int32";
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+  /* Only resumed queries use the count to select an existence filter. Document targets still validate it. */
+  int64_t expected_count;
+  if (!wc_listen_int32(femu_json_object_get(add, femu_slice_from_cstr("expectedCount")), &expected_count)) {
+    *int32_error = "expectedCount must be an int32";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
   bool ok = sbuf_put_byte(target, 40U) && sbuf_put_varint(target, (uint64_t)target_id);
@@ -20824,8 +20829,8 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
 /* WebChannel carries the ProtoJSON form of a ListenRequest. Share the existing
  * protobuf stream and reject target or resume features this adapter cannot serve. */
 uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project,
-                                          const char **id_error) {
-  *id_error = NULL;
+                                          const char **int32_error) {
+  *int32_error = NULL;
   femu_json_val_t root;
   femu_json_err_t error = femu_json_parse(json, arena, &root);
   if (error == FEMU_JSON_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
@@ -20854,7 +20859,7 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
   if (rem) {
     int64_t target_id;
     if (!wc_listen_int32(rem, &target_id)) {
-      *id_error = "removeTarget must be an int32";
+      *int32_error = "removeTarget must be an int32";
       status = FEMU_GRPC_INVALID_ARGUMENT;
     } else {
       (void)sbuf_put_byte(&request, 24U);
@@ -20863,7 +20868,7 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
   } else {
     svc_buf_t target;
     sbuf_init(&target, arena, 128U);
-    status = wc_listen_document_target(add, arena, &target, id_error);
+    status = wc_listen_document_target(add, arena, &target, int32_error);
     if (status == FEMU_GRPC_OK) {
       (void)sbuf_put_tag_len(&request, 2U, target.len);
       (void)sbuf_put(&request, target.buf, target.len);
