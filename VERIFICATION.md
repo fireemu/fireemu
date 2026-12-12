@@ -652,3 +652,5 @@ The three `proof_storage_default_capture_*` harnesses scan a live two-key leaf w
 ### Firestore REST request parsing
 
 For a RunQuery body whose first member has a bare key and a missing colon, PAL checks the scanner and the arithmetic bounding the diagnostic excerpt. CBMC checks scanner positions for up to ten input bytes, reserved literals, and a twenty-byte window on each side of an arbitrary offset. The public differential exercises the request and response in both profiles. This covers a subset of the reference JSON grammar. Error precedence across unrelated authentication and route failures remains outside these checks.
+
+For a semicolon in expression position in a Firestore rules upload, PAL and CBMC check recognition of the punctuation token. The public comparison covers compiler positions, the official single-file envelope, and rejection without replacing a working ruleset. The parser, position reporting and publication logic are tested in context. Equivalence of every diagnostic, Unicode whitespace rule and source-size limit is outside this proof.
