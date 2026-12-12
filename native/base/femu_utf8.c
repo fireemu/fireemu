@@ -30,14 +30,15 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
   return true;
 }
 
-bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
+/* Zero represents either an empty input or malformed UTF-8. */
+static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, size_t size)
   _requires(text._length == size)
-  _ensures(return ==> *out_units <= size)
+  _ensures(return <= size)
 {
   size_t at = 0U;
   size_t units = 0U;
   while (at < size)
-    _invariant(at <= size && units <= at)
+    _invariant(at <= size && units <= at && (at == 0 || units > 0))
   {
 #ifndef C2PULSE
     while (size - at >= 16U) {
@@ -56,15 +57,24 @@ bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t 
 #endif
     size_t step = femu_utf8_step(text, size, at);
     if (step == 0U) {
-      *out_units = 0U;
-      return false;
+      return 0U;
     }
     size_t add_units = step == 4U ? 2U : 1U;
     at = at + step;
     units = units + add_units;
   }
+  _assert(at == size && (size == 0 || units > 0));
+  return units;
+}
+
+bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
+  _requires(text._length == size)
+  _ensures(*out_units <= size)
+  _ensures(return == (size == 0 || *out_units > 0))
+{
+  size_t units = femu_utf8_count_utf16_units(text, size);
   *out_units = units;
-  return true;
+  return size == 0U || units > 0U;
 }
 
 /* PAL-verified check for reserved `__.*__` identifier pattern (`len >= 4 && starts_with("__") && ends_with("__")`) */
