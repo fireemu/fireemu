@@ -899,6 +899,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
       memset(long_name[i], 'A' + (int)i, len);
       long_name[i][len] = '\0';
       cfg.product_ports[i].enabled = true;
+      cfg.product_ports[i].port = 0U; /* The placeholders must not bind the default product ports. */
       cfg.product_ports[i].ops = &femu_product_unimplemented_pubsub_ops;
       cfg.product_ports[i].ready_env = long_name[i];
     }
