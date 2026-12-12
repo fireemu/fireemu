@@ -12,6 +12,15 @@ void proof_firebase_project_alias(void) {
   assert((source == FEMU_PROJECT_CONFIG) == (!matched && !requested && configured));
   assert((source == FEMU_PROJECT_DEFAULT) == (!matched && !requested && !configured));
 
+  bool regular = nondet_bool(), discovered = nondet_bool(), inspected = nondet_bool();
+  bool directory_writable = nondet_bool(), file_writable = nondet_bool();
+  uint32_t action = femu_project_file_action(regular, discovered, inspected, directory_writable, file_writable);
+  assert((action == FEMU_PROJECT_FILE_ABSENT) == !regular);
+  assert((action == FEMU_PROJECT_FILE_READ) == (regular && (!discovered || (inspected && !directory_writable && !file_writable))));
+  assert((action == FEMU_PROJECT_DIRECTORY_UNKNOWN) == (regular && discovered && !inspected));
+  assert((action == FEMU_PROJECT_DIRECTORY_WRITABLE) == (regular && discovered && inspected && directory_writable));
+  assert((action == FEMU_PROJECT_FILE_WRITABLE) == (regular && discovered && inspected && !directory_writable && file_writable));
+
   size_t length = nondet_size(), capacity = nondet_size();
   bool fits = femu_project_fits(length, capacity);
   assert(fits == (length >= 1U && length <= 63U && capacity > length));
