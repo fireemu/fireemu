@@ -100,12 +100,22 @@ def scenario(desc, case, suffix):
         topic = topics[projects.index(removed)]
         recreated = call(host, "PUT", topic, {}, (200, 409))[0]
         after = observe()
-        messages = []
-        if case["Pending"] == "Yes":
-            for i, sub in enumerate(subscriptions):
-                if resources[len(topics) + i][0] == 200:
-                    _, pull = call(host, "POST", sub + ":pull", {"maxMessages": 1, "returnImmediately": True})
-                    messages.append((sub, [m["message"]["data"] for m in pull.get("receivedMessages", [])]))
+        # A fresh subscriber witnesses the new payload. A second pull detects any delivery behind the old backlog.
+        fresh = f"projects/{removed}/subscriptions/fresh-{suffix}"
+        call(host, "PUT", fresh, {"topic": topic})
+        call(host, "POST", topic + ":publish", {"messages": [{"data": "Yg=="}]})
+
+        def pull_twice(sub):
+            payloads = []
+            for _ in range(2):
+                _, pull = call(host, "POST", sub + ":pull", {"maxMessages": 1, "returnImmediately": True})
+                payloads.extend(m["message"]["data"] for m in pull.get("receivedMessages", []))
+            return payloads
+
+        published = pull_twice(fresh)
+        assert published == ["Yg=="], (case, fresh, published)
+        messages = [(sub, pull_twice(sub)) for i, sub in enumerate(subscriptions)
+                    if resources[len(topics) + i][0] == 200]
         return {"before": before, "status": status, "resources": resources, "repeats": repeats,
                 "recreated": recreated, "after": after, "messages": messages}
     finally:
