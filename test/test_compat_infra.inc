@@ -572,8 +572,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
   CHECK(strcmp(tiny, "schemaV") == 0);
 }
 
-/* Every section the reference knows and this build only notes: an unknown key is refused, a non-object is refused,
- * a known key is named once. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
+/* Configuration sections with known keys: an unknown key is refused, a non-object is refused,
+ * only unimplemented keys produce a note. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
  * with spaces, and the smallest documents. */
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
   /* `projects`, `pubsub` and `database` are read now (test_infra_s3.inc). */
@@ -594,10 +594,12 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
     snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
-    const char *value = strcmp(k_sections[i], "scheduler") == 0 ? "\"virtual\"" : "1";
+    bool scheduler = strcmp(k_sections[i], "scheduler") == 0;
+    const char *value = scheduler ? "\"virtual\"" : "1";
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":%s}}", k_sections[i], k_known[i], value);
     CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
-    snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
+    if (scheduler) want[0] = '\0';
+    else snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);
     femu_config_destroy(&cfg);
