@@ -338,6 +338,29 @@ mutation-storage-capture:
 	  --sanitizer-test-cmd 'ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./build/test_storage_capture_asan' \
 	  --parse-arg -std=c11 $(foreach arg,$(CPPFLAGS),--parse-arg $(arg)) -j 3 --format json --out build/storage-capture-mutation.json
 
+.PHONY: listen-backlog-bin listen-backlog-proof mutation-listen-backlog
+# Compile the same queue checks without rebuilding the all-services test driver for each mutant.
+listen-backlog-bin:
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LISTEN_MUTATION_FLAGS) test/test_listen_backlog.c native/wire/generated/FemuWireSpec.c $(LDFLAGS) -o build/test_listen_backlog
+
+listen-backlog-proof:
+	cbmc $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check \
+	  --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8 --unsigned-overflow-check \
+	  --memory-leak-check --function proof_listen_backlog verification/cbmc/verify_listen_backlog.c
+
+mutation-listen-backlog:
+	@mkdir -p build
+	@set -eu; src=native/io/femu_listen_backlog.h; \
+	flags="-Wno-error=unused-variable -Wno-error=unused-parameter"; \
+	if $(CC) --version | grep -qi clang; then flags="$$flags -Wno-error=tautological-overlap-compare"; fi; \
+	"$${TMTC_EXE:-tmtc}" analyze --no-config --source-only --deterministic --lines "$$src:1-$$(awk 'END {print NR}' "$$src")" \
+	  --build-cmd "make listen-backlog-bin LISTEN_MUTATION_FLAGS='$$flags'" \
+	  --test-cmd 'make listen-backlog-proof >build/listen-backlog-proof.log && ./build/test_listen_backlog' \
+	  --sanitizer-build-cmd "make listen-backlog-bin CC='$(SAN_CC)' CFLAGS='$(SAN_CFLAGS)' LISTEN_MUTATION_FLAGS='$$flags'" \
+	  --sanitizer-test-cmd 'ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./build/test_listen_backlog' \
+	  --parse-arg -std=c11 $(foreach arg,$(CPPFLAGS),--parse-arg $(arg)) -j 2 --timeout 60 --format json --out build/listen-backlog-mutation.json
+
 verify-fstar:
 	sh scripts/verify-fstar.sh
 
