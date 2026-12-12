@@ -154,6 +154,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
     }
     femu_rtdb_response_free(&resp);
     if (delta == 0U) {
+      femu_rtdb_rest_handle(db, &req, 0, false, &resp);
+      CHECK(resp.status == 200U && resp.stream);
+      femu_rtdb_response_free(&resp);
       const femu_rtdb_rest_observer_t without_prepare = {0};
       femu_rtdb_rest_handle_observed(db, &req, 0, false, &without_prepare, &resp);
       CHECK(resp.status == 200U && resp.stream);
