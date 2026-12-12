@@ -250,6 +250,25 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
     }
   }
 
+  /* A full array is still checked row by row. One extra row takes precedence over missing fields. */
+  {
+    char text[4096];
+    for (size_t count = 1024U; count <= 1025U; ++count) {
+      size_t n = (size_t)snprintf(text, sizeof(text), "{\"schemaVersion\":1,\"appCheck\":{\"apps\":[");
+      for (size_t i = 0U; i < count; ++i) {
+        CHECK(n + 4U < sizeof(text));
+        if (i > 0U) text[n++] = ',';
+        text[n++] = '{';
+        text[n++] = '}';
+      }
+      memcpy(text + n, "]}}", 4U);
+      femu_config_t cfg;
+      CHECK(!femu_config_parse(femu_slice_from_cstr(text), false, "config.json", &cfg, NULL, NULL, err, sizeof(err)));
+      CHECK(strcmp(err, count == 1024U ? "appCheck.apps[0].projectId is required and must be a string"
+                                       : "appCheck.apps: at most 1024 apps may be configured") == 0);
+    }
+  }
+
   /* The read-only view retains the full byte range even when a live registry would reject it. */
   {
     femu_json_val_t doc;

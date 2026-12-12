@@ -35,6 +35,8 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_appcheck.h"
+#include "femu_appcheck_fields.h"
 #include "femu_crypto.h"
 #include "femu_services.h"
 #include "femu_json.h"
@@ -1277,8 +1279,29 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   return true;
 }
 
-/* The `appCheck` block: its own keys and the two switches the profile reports are checked here; the rest of it is
- * checked by the App Check service when the server starts (`femu_appcheck_configure`). */
+/* Validate the shape of the whole registration list before the service checks individual bindings. */
+static bool read_appcheck_apps(cfg_ctx_t *c, const femu_json_val_t *apps) {
+  if (apps == NULL) return true;
+  if (apps->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "appCheck.apps must be an array");
+  if (apps->u.array_val.count > FEMU_APPCHECK_MAX_APPS) {
+    return cfg_fail(c, "appCheck.apps: at most %u apps may be configured", FEMU_APPCHECK_MAX_APPS);
+  }
+  static const char *const keys[] = {"enabled", "projectId", "projectNumber", "appId", "debugTokenSha256"};
+  for (size_t i = 0U; i < apps->u.array_val.count; ++i) {
+    const femu_json_val_t *row = &apps->u.array_val.items[i];
+    char section[40];
+    snprintf(section, sizeof(section), "appCheck.apps[%zu]", i);
+    if (row->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", section);
+    if (!check_known(c, section, row, keys, COUNT_OF(keys))) return false;
+    uint32_t problem = femu_appcheck_row_problem(member(row, "enabled"), member(row, "projectId"),
+                                                 member(row, "projectNumber"), member(row, "appId"));
+    if (problem == 1U) return cfg_fail(c, "%s.enabled must be a boolean", section);
+    if (problem != 0U) return cfg_fail(c, "%s.%s is required and must be a string", section, keys[problem - 1U]);
+  }
+  return true;
+}
+
+/* The service validates the registry bindings and the remaining runtime settings. */
 static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *ac = member(root, "appCheck");
@@ -1303,6 +1326,7 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     }
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS;
   }
+  if (!read_appcheck_apps(c, member(ac, "apps"))) return false;
   p->appcheck_debug_tokens = tokens;
   p->appcheck_block = true;
   femu_slice_t block;

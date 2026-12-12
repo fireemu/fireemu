@@ -34,6 +34,7 @@ def cases():
     yield "strict", [{"appId": None, "enabled": 1}], "appCheck.apps[0].enabled must be a boolean"
     yield "emulator", [valid(0), {"extra": True}], "unknown config key appCheck.apps[1].extra"
     yield "emulator", [valid(0), valid(0), {}], "appCheck.apps[2].projectId is required and must be a string"
+    yield "strict", [{}] * 1024, "appCheck.apps[0].projectId is required and must be a string"
     yield "strict", [{}] * 1025, "appCheck.apps: at most 1024 apps may be configured"
 
 
@@ -44,6 +45,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="appcheck-config-fields-") as root:
         path = Path(root) / "config.json"
         ready = Path(root) / "ready.json"
+        start = ["up", "--only", "appcheck", "--config", path, "--owner-stdin", "--ready-file", ready,
+                 "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
+        # Other config-file failures share the same exit status. Keep their service-specific messages separate.
+        for text in (None, "{", '{"schemaVersion":1,"profile":false}'):
+            if text is not None:
+                path.write_text(text)
+            for binary in (reference, native):
+                result = subprocess.run([binary, *start], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                assert result.returncode == 1 and not result.stdout and result.stderr and not ready.exists(), result
         for profile, apps, message in cases():
             path.write_text(json.dumps(dict(schemaVersion=1, profile=profile, appCheck=dict(apps=apps))))
             display = ["config", "show", "--config", path, "--json"]
@@ -52,8 +62,6 @@ def main():
                     output = subprocess.check_output([binary, *display], timeout=5)
                     assert [row["value"] for row in json.loads(output) if row["key"] == "appCheck.apps"] == [[]]
                 continue
-            start = ["up", "--only", "appcheck", "--config", path, "--owner-stdin", "--ready-file", ready,
-                     "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
             expected = (1, b"", f"error: {path}: {message}\n".encode())
             for args in (display, start):
                 for binary in (reference, native):
@@ -66,7 +74,7 @@ def main():
                         failures.append((args[0], message, result.returncode, result.stderr))
                 compared += 1
     assert not failures, (len(failures), failures[:2])
-    print(f"{compared} App Check field diagnostics matched, plus an empty app list")
+    print(f"{compared} App Check field diagnostics matched, plus an empty app list and three config-file exit statuses")
 
 
 if __name__ == "__main__":
