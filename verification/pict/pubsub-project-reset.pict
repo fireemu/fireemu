@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Action: Create, Duplicate, Named, Delete, Default, Repeat, Unknown
+Source: Local, External, Both
+Pending: No, Yes
