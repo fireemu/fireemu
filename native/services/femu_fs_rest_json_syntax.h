@@ -77,4 +77,22 @@ static inline size_t femu_fs_json_caret_end(size_t at, size_t len)
   return len - at > FEMU_FS_JSON_CARET_CONTEXT ? at + FEMU_FS_JSON_CARET_CONTEXT : len;
 }
 
+/* After femu_utf8_step rejects a scalar, consume the longest prefix that could
+ * start a valid scalar. A lead byte that cannot start a scalar consumes one byte. */
+static inline size_t femu_fs_json_invalid_utf8_prefix(_array const uint8_t *body, size_t len, size_t at)
+  _requires(body._length == len && at < len)
+  _ensures(return >= 1 && return <= 3 && return <= len - at)
+{
+  size_t remaining = len - at;
+  uint8_t lead = body[at];
+  if (remaining < 2U || lead < 0xE0U || lead > 0xF4U) return 1U;
+  uint8_t second = body[at + 1U];
+  uint8_t low = lead == 0xE0U ? 0xA0U : (lead == 0xF0U ? 0x90U : 0x80U);
+  uint8_t high = lead == 0xEDU ? 0x9FU : (lead == 0xF4U ? 0x8FU : 0xBFU);
+  if (second < low || second > high) return 1U;
+  if (remaining < 3U || lead < 0xF0U) return 2U;
+  uint8_t third = body[at + 2U];
+  return third >= 0x80U && third <= 0xBFU ? 3U : 2U;
+}
+
 #endif

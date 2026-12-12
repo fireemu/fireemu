@@ -11,6 +11,9 @@ CASES = {
     "Compact": (b"", b"{not json", b""),
     "Offset": (b" \t", b"{\n$field42 \t7 trailing", b"\n"),
     "Window": (b" " * 3, b"{a_long_first_member_name another_long_unquoted_token", b" " * 23),
+    "ClipUTF8": (b"", b"{a b" + b"x" * 18 + "é".encode(), b""),
+    "EmbeddedNul": (b"", b"{a b\x00", b""),
+    "MalformedUTF8": (b"", b"{a b\xf0\x90\x80=\xed\xa0\x80\xe0\xa0!", b""),
 }
 MESSAGE_PREFIX = "Invalid JSON payload received. Expected : between key:value pair."
 

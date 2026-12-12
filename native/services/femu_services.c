@@ -13803,6 +13803,50 @@ static bool fs_rest_query_counts(const femu_json_val_t *query, fs_rest_query_cou
   return fs_tc_integer(limit, INT32_MIN, INT32_MAX, &out->limit);
 }
 
+/* The Rust frontend quotes a byte window as lossy UTF-8. Encode the resulting
+ * message as a slice so JSON escaping also sees embedded NUL bytes. */
+static void fs_reply_missing_json_colon(femu_arena_t *arena, femu_slice_t body, size_t at,
+                                       uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+  size_t begin = femu_fs_json_caret_start(at);
+  size_t end = femu_fs_json_caret_end(at, body.len);
+  static const char kIndent[] = "                    ";
+  _Static_assert(sizeof(kIndent) - 1U == FEMU_FS_JSON_CARET_CONTEXT, "caret indentation covers its window");
+  svc_buf_t message;
+  sbuf_init(&message, arena, 256U);
+  (void)sbuf_puts(&message, "Invalid JSON payload received. Expected : between key:value pair.\n");
+  for (size_t i = begin; i < end;) {
+    size_t width = femu_utf8_step(body.ptr, end, i);
+    if (width != 0U) {
+      (void)sbuf_put(&message, body.ptr + i, width);
+      i += width;
+    } else {
+      (void)sbuf_puts(&message, "\xef\xbf\xbd");
+      i += femu_fs_json_invalid_utf8_prefix(body.ptr, end, i);
+    }
+  }
+  (void)sbuf_put_byte(&message, '\n');
+  (void)sbuf_put(&message, kIndent, at - begin);
+  (void)sbuf_put_byte(&message, '^');
+
+  bool encoded = false;
+  if (!message.oom) {
+    svc_buf_t response;
+    sbuf_init(&response, arena, 256U);
+    (void)sbuf_puts(&response, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+    (void)sbuf_put_json_str(&response, femu_slice_from_bytes(message.buf, message.len));
+    (void)sbuf_puts(&response, "}}]");
+    encoded = sbuf_finish_arena(&response, out);
+  }
+  sbuf_free(&message);
+  if (!encoded) {
+    (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+    return;
+  }
+  *status = 400U;
+  *reason = "Bad Request";
+  *ct = "application/json";
+}
+
 /* Decode a REST RunQuery request without looking up snapshots or transactions.
  * False means the response already contains the request error. */
 static bool fs_decode_rest_run_query(femu_services_t *svc,
@@ -13837,17 +13881,8 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
   if (err == FEMU_JSON_ERR_SYNTAX) {
     size_t at = femu_fs_json_missing_first_colon(body.ptr, body.len);
     if (at != 0U) {
-      size_t begin = femu_fs_json_caret_start(at);
-      size_t end = femu_fs_json_caret_end(at, body.len);
-      const uint8_t *context = body.ptr + begin;
-      if (femu_utf8_validate(context, end - begin) && memchr(context, 0, end - begin) == NULL) {
-        const char *message = fs_fmt(arena, "Invalid JSON payload received. Expected : between key:value pair.\n%.*s\n%*s^",
-                                     (int)(end - begin), (const char *)context, (int)(at - begin), "");
-        femu_svc_err_t refusal = message == NULL ? FEMU_SVC_ERR_OOM :
-            fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message);
-        (void)reply_svc_err_stream(svc, refusal, arena, out_status, out_reason, out_ct, out_body);
-        return false;
-      }
+      fs_reply_missing_json_colon(arena, body, at, out_status, out_reason, out_ct, out_body);
+      return false;
     }
   }
   const femu_json_val_t *query = err == FEMU_JSON_OK && out_json->kind == FEMU_JSON_OBJECT

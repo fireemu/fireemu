@@ -1,3 +1,5 @@
 Profile: emulator, strict
 Request: MissingColon, EmptyObject, ValidQuery
-Layout: Compact, Offset, Window
+Layout: Compact, Offset, Window, ClipUTF8, EmbeddedNul, MalformedUTF8
+
+IF [Request] <> "MissingColon" THEN [Layout] IN {"Compact", "Offset", "Window"};

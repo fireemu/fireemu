@@ -47,3 +47,24 @@ void proof_fs_rest_json_caret(void) {
   assert(end - at == (length - at < 20U ? length - at : 20U));
   assert(end - begin <= 40U);
 }
+
+/* Completing the prefix with a valid scalar's smallest continuation bytes
+ * witnesses the standard maximal subpart before resuming after an error. */
+static bool can_complete_utf8(const uint8_t *prefix, size_t length) {
+  uint8_t probe[4] = {prefix[0], 0x80U, 0x80U, 0x80U};
+  for (size_t i = 1U; i < length; i++) probe[i] = prefix[i];
+  return femu_utf8_step(probe, sizeof(probe), 0U) >= length;
+}
+
+void proof_fs_rest_json_invalid_utf8(void) {
+  const uint8_t bytes[] = {nondet_byte(), nondet_byte(), nondet_byte(), nondet_byte(), nondet_byte()};
+  size_t len = nondet_size(), at = nondet_size();
+  __CPROVER_assume(at < len && len <= sizeof(bytes));
+  __CPROVER_assume(femu_utf8_step(bytes, len, at) == 0U);
+  const uint8_t *first = bytes + at;
+  size_t expected = 1U;
+  for (size_t n = 2U; n <= 3U && n <= len - at; n++) {
+    if (can_complete_utf8(first, n)) expected = n;
+  }
+  assert(femu_fs_json_invalid_utf8_prefix(bytes, len, at) == expected);
+}

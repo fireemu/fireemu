@@ -7,6 +7,12 @@ emulator	EmptyObject	Compact
 strict	EmptyObject	Compact
 emulator	ValidQuery	Compact
 strict	ValidQuery	Compact
+emulator	MissingColon	ClipUTF8
+strict	MissingColon	ClipUTF8
+emulator	MissingColon	EmbeddedNul
+strict	MissingColon	EmbeddedNul
+emulator	MissingColon	MalformedUTF8
+strict	MissingColon	MalformedUTF8
 emulator	MissingColon	Offset
 emulator	ValidQuery	Window
 strict	EmptyObject	Offset
