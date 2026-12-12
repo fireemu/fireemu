@@ -27,6 +27,22 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
   return dots == 2U && has_digit;
 }
 
+/* The pending buffer contains consecutive NUL-terminated notes. */
+static inline size_t femu_config_note_next(_array const uint8_t *bytes, size_t len, size_t start)
+  _requires(bytes._length == len && start < len)
+  _ensures(start < return && return <= len)
+{
+  size_t at = start;
+  while (at < len)
+    _invariant(bytes._length == len && start <= at && at <= len)
+  {
+    uint8_t byte = bytes[at];
+    at = at + 1U;
+    if (byte == 0U) return at;
+  }
+  return len;
+}
+
 #ifndef C2PULSE
 
 #include <errno.h>
@@ -1708,7 +1724,7 @@ static bool config_accepts_schema(femu_slice_t url) {
   return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
 }
 
-static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
@@ -1747,6 +1763,35 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
   }
   return true;
+}
+
+static void collect_note(void *context, const char *text) {
+  femu_ps_buf_bytes(context, text, strlen(text) + 1U);
+}
+
+/* An invalid document reports only its error, even if earlier sections produced notes. */
+static bool finish_notes(cfg_ctx_t *c, femu_ps_buf_t *pending, bool valid) {
+  if (valid && pending->failed) valid = cfg_fail(c, "out of memory");
+  if (valid) {
+    size_t at = 0U;
+    while (at < pending->len) {
+      c->note(c->note_ctx, pending->ptr + at);
+      at = femu_config_note_next((const uint8_t *)pending->ptr, pending->len, at);
+    }
+  }
+  femu_ps_buf_free(pending);
+  return valid;
+}
+
+static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+  if (c->note == NULL) return validate_document(c, root, arena);
+  femu_ps_buf_t pending;
+  femu_ps_buf_init(&pending);
+  cfg_ctx_t staged = *c;
+  staged.note = collect_note;
+  staged.note_ctx = &pending;
+  bool valid = validate_document(&staged, root, arena);
+  return finish_notes(c, &pending, valid);
 }
 
 void femu_config_destroy(femu_config_t *cfg) {
