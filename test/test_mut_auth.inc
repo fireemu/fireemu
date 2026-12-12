@@ -1277,8 +1277,12 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
       CHECK(false);
     }
   }
-  /* Another account's phone number is refused. */
-  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"ph-dup\",\"phoneNumber\":\"+1234567\""), "PHONE_NUMBER_EXISTS") == 0);
+  /* A shared primary number resolves to the smallest UID. The old owner remains after the import. */
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"ph-dup\",\"phoneNumber\":\"+1234567\""), "") == 0);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"+1234567\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 1U && mauth_has(m, "\"localId\":\"ph-dup\""));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"ph0\",\"ph-dup\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 2U);
 
   /* Two rows naming one uid are refused as a request; one-character uids are compared too. */
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
