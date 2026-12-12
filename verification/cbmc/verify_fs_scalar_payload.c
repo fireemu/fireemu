@@ -4,6 +4,7 @@
 
 uint8_t nondet_byte(void);
 int64_t nondet_int64(void);
+size_t nondet_size(void);
 
 /* Model lookup in a three-key fixture without passing a member array through
  * a union. CBMC 6.11 can lose that pointer when lowering the JSON union. */
@@ -21,6 +22,10 @@ const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_sli
 }
 
 void proof_fs_scalar_payload(void) {
+  size_t count = nondet_size();
+  bool present = nondet_byte() != 0U;
+  assert(femu_fs_json_container_keys(count, present) == (count == (size_t)present));
+
   uint8_t bytes[11];
   size_t length = nondet_byte();
   __CPROVER_assume(length <= sizeof(bytes));

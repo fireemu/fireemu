@@ -527,7 +527,9 @@ The control server selects a response format after the existing browser request 
 
 A REST Commit with 20 nested maps places an integer payload 66 JSON levels below the request root. A vector is also a scalar, though its map and array wrappers require six more levels. The Commit parser allows 75 levels so that the Firestore decoder can diagnose the first excessive nesting level. It decodes updates directly from the parsed tree. A static assertion checks the budget against the JSON parser ceiling. Other routes retain their parsing budgets.
 
-FirestoreCommitDepth checks atomic publication of two writes at map depths 0, 19, 20 and 21 with integer or vector leaves. Negative controls cover the generic 64-level cap, the former 69-level budget and premature publication. Native and Rust HTTP comparisons check storage and rejection at depths 19 through 21.
+FirestoreCommitDepth checks atomic publication of two writes at map depths 0, 19, 20 and 21 with integer or vector leaves and an optional unknown wrapper key in each row. Negative controls cover the generic 64-level cap, the former 69-level budget, acceptance of unknown keys and premature publication. Native and Rust HTTP comparisons check storage and rejection at depths 19 through 21.
+
+The PAL and CBMC checks for array and map wrappers establish that the member count equals one when the designated key is present and zero otherwise. This relies on the parsed object having unique keys. The public tests cover omitted, null and empty members, unknown keys inside a nested vector, and the precedence of JSON conversion errors over timestamp range errors in Commit.
 
 The scalar CBMC harness checks null recognition for null, a floating-point tag, all signed 64-bit integers and strings up to 11 bytes. It checks the vector marker over those strings with up to three outer members and two members per wrapper. The harness models JSON lookup by key presence and assumes consistent counts. It does not verify the parser, binary search, vector elements or the error formatter. The native and HTTP tests use the production parser and lookup.
 
