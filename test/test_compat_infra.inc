@@ -1104,7 +1104,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   FILE *fp = fopen(bad, "wb");
   CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"profile\":\"lenient\"}", fp) >= 0 && fclose(fp) == 0);
   const char *const k_bad[] = {"femu_cli", "up", "--config", bad, "--http-port", "0", "--firestore-port", "0", NULL};
-  CHECK(ci_run_cli(k_bad, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(ci_run_cli(k_bad, out, sizeof(out), errout, sizeof(errout)) == 1);
   char want[512];
   snprintf(want, sizeof(want), "error: %s: unknown profile \"lenient\"\n", bad);
   CHECK(out[0] == '\0' && strcmp(errout, want) == 0);
@@ -1118,7 +1118,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fclose(fp) == 0);
   const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                   "--ready-file", ready, "--owner-stdin", NULL};
-  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 1);
   CHECK(strstr(errout, "does not compile") != NULL && access(ready, F_OK) != 0);
 
   /* A good one: the daemon starts (and stops at once, its stdin being /dev/null) under the strict profile. */

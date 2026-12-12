@@ -2248,7 +2248,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"database\":{\"defaultAccess\":\"locked\"},\"profile\":\"emulator\"}", fp) >= 0 &&
         fclose(fp) == 0);
   const char *const k_badconf[] = {"femu_cli", "up", "--config", badconf, "--http-port", "0", "--firestore-port", "0", NULL};
-  CHECK(ci_run_cli(k_badconf, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(ci_run_cli(k_badconf, out, sizeof(out), errout, sizeof(errout)) == 1);
   char want[256];
   snprintf(want, sizeof(want), "error: %s: database.defaultAccess \"locked\" requires the strict profile\n", badconf);
   CHECK(strcmp(errout, want) == 0);
