@@ -894,3 +894,7 @@ PAL and CBMC check when an explicit empty header survives a copy or a metadata u
 ### Configuration text and Functions source inspection
 
 PAL proves the number of content quotes for a closing delimiter and the condition under which a Functions source string can be read directly from the inspected document. CBMC checks the quote scanner on slices of up to seven bytes and checks the inspection decision. CLI comparisons cover line endings, continuations, delimiter runs, source values and Firebase overrides. The proofs do not cover the complete parser, path handling or JSON output.
+
+### Optional Storage metadata and Pub/Sub event names
+
+PAL and CBMC verify the optional Storage text predicate and the generation selector for Pub/Sub subscription names. TLC checks optional text updates and reads in a finite model. Collapsing an explicit empty value violates ReadsMatch. Rust comparisons exercise language and encoding on the Storage APIs and the subscription string delivered to Functions. These checks do not prove the serializers or event transport.

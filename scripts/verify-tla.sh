@@ -688,6 +688,8 @@ schedule_tlc_violation StorageSharedResumable retained-file CancelledReleasesFil
 schedule_tlc StorageGcsCancelRoute "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsCancelRoute empty-is-missing UploadIdStatus
 schedule_tlc_violation StorageGcsCancelRoute swap-route RouteOwnsState
+schedule_tlc StorageOptionalText 2
+schedule_tlc_violation StorageOptionalText collapse ReadsMatch
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches

@@ -204,6 +204,8 @@ harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_st
 harness verification/cbmc/verify_ui_service_selection.c proof_ui_service_selection 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_storage_copy_empty.c proof_storage_copy_empty 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_text 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_wc_target_order.c proof_wc_target_order 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_task_run_now.c proof_functions_task_run_now 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fn_selected_hosts.c proof_fn_selected_hosts 0 "" "--unwind 3 --unsigned-overflow-check"
