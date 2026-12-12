@@ -285,6 +285,40 @@ diff-test-public-rest: build/femu_cli
 bench: build/femu_cli
 	sh scripts/run-bench.sh
 
+# Compile the capture path in isolation so every allocation can be observed and failed independently.
+.PHONY: test-storage-capture storage-capture-bin storage-capture-asan-bin mutation-storage-capture
+CAPTURE_FLAGS := -ffunction-sections -fdata-sections
+ifeq ($(shell uname -s),Darwin)
+CAPTURE_FLAGS += -Wl,-dead_strip
+else
+CAPTURE_FLAGS += -Wl,--gc-sections
+endif
+
+storage-capture-bin:
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(CAPTURE_FLAGS) $(CAPTURE_MUTATION_FLAGS) test/test_storage_capture_faults.c $(LDFLAGS) -o build/test_storage_capture
+
+storage-capture-asan-bin:
+	@mkdir -p build
+	$(SAN_CC) $(SAN_CFLAGS) $(CPPFLAGS) $(CAPTURE_FLAGS) $(CAPTURE_MUTATION_FLAGS) test/test_storage_capture_faults.c $(LDFLAGS) -o build/test_storage_capture_asan
+
+test-storage-capture: storage-capture-bin storage-capture-asan-bin
+	./build/test_storage_capture
+	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./build/test_storage_capture_asan
+
+# A constant mutant can leave a local variable unused. Keep that warning visible and let the tests judge the mutant.
+mutation-storage-capture:
+	@mkdir -p build
+	@set -eu; src=native/services/femu_session_scope.c; \
+	first=$$(awk '/^static bool exclude_named_storage\(/ {print NR}' "$$src"); \
+	last=$$(awk '/^bool femu_session_scope_carry_named\(/ {print NR-1}' "$$src"); \
+	test -n "$$first" && test -n "$$last" && test "$$first" -lt "$$last" || exit 1; \
+	"$${TMTC_EXE:-tmtc}" analyze --no-config --source-only --deterministic --lines "$$src:$$first-$$last" \
+	  --build-cmd 'make storage-capture-bin CAPTURE_MUTATION_FLAGS=-Wno-error=unused-variable' --test-cmd './build/test_storage_capture' \
+	  --sanitizer-build-cmd 'make storage-capture-asan-bin CAPTURE_MUTATION_FLAGS=-Wno-error=unused-variable' \
+	  --sanitizer-test-cmd 'ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./build/test_storage_capture_asan' \
+	  --parse-arg -std=c11 $(foreach arg,$(CPPFLAGS),--parse-arg $(arg)) -j 3 --format json --out build/storage-capture-mutation.json
+
 verify-fstar:
 	sh scripts/verify-fstar.sh
 
