@@ -261,6 +261,7 @@ harness verification/cbmc/verify_storage_default_capture.c proof_storage_default
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_copy_generation.c proof_storage_copy_generation 0 "-Inative/pubsub -Inative/ui" "--unwind 20"
+harness verification/cbmc/verify_storage_version_target.c proof_storage_version_target 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_chunk_progress 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_auth.c proof_storage_spill_bounds 0 "" "--unwind 6 --unsigned-overflow-check"

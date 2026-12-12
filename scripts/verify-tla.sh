@@ -455,6 +455,8 @@ schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyGeneration ignore_selector Selection
+schedule_tlc StorageVersionTarget "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageVersionTarget live Isolated
 schedule_tlc StorageCopyContentType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyContentType length_limit CopyAgrees
 schedule_tlc_violation StorageCopyContentType lose_empty CopyAgrees
