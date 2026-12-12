@@ -3,9 +3,13 @@
 #include "../../native/services/femu_listen_filter.h"
 
 bool nondet_bool(void);
+uint8_t nondet_uint8(void);
 uint64_t nondet_uint64(void);
 
 void proof_rest_unary(void) {
+  uint8_t ch = nondet_uint8();
+  assert(femu_rest_enum_upper(ch) == ((ch >= 'a' && ch <= 'z') ? ch - 'a' + 'A' : ch));
+
   bool strict = nondet_bool(), present = nondet_bool(), is_null = nondet_bool(), alias = nondet_bool();
   uint32_t member = femu_rest_unary_member(strict, present, is_null, alias);
   bool use_alias = strict && alias;

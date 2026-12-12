@@ -33,7 +33,7 @@ def cases(rows, profile):
 
     rng = random.Random(793)
     for op in (2, 3, 4, 5, -2147483649, -2147483648, -1, 1, 2147483647, "OPERATOR_UNSPECIFIED",
-               "Is_NoT_NaN", "IS_NOT_NULL", "IS_NAN", "IS_NULL", "é" * 513,
+               "Is_NoT_NaN", "IS_NOT_NULL", "IS_NAN", "IS_NULL", "is_nan", "IS_NAX", "é" * 513,
                *[rng.randrange(-(1 << 32), 1 << 32) for _ in range(12)]):
         yield "query", {"unaryFilter": {"field": FIELDS["path"], "op": op}}
     for value in (None, [], 1, "text", {}, {"op": "BAD", "extra": 7, "field": FIELDS["wrongPath"]},
@@ -43,10 +43,24 @@ def cases(rows, profile):
     yield "query", {"unary_filter": {"field": FIELDS["alias"], "op": "BAD"}}
     yield "query", {"compositeFilter": {"op": "AND", "filters": [
         {"unaryFilter": {"op": True, "field": False}} for _ in range(10)]}}
+    sibling = {"fieldFilter": {"field": FIELDS["path"], "op": "EQUAL", "value": {"integerValue": "3"}}}
+    for filters in ([sibling], [sibling, {"unaryFilter": {"op": "BAD"}}]):
+        yield "query", {"compositeFilter": {"op": "AND", "filters": filters}}
+    yield "aggregate", {"unaryFilter": {"field": FIELDS["alias"], "op": "is_null"}}
+    yield "query", {"unaryFilter": {"field": {"fieldPath": "x", "field_path": "n"}, "op": "IS_NULL"}}
+    yield "wrongShape", None
     yield "query", {"unaryFilter": {"field": FIELDS["path"], "op": "IS_NULL"}}
 
 
+def seed(host):
+    for key, value in (("ordinary", {"integerValue": "3"}), ("null", {"nullValue": None}), ("nan", {"doubleValue": "NaN"})):
+        status, reply = request(host, "PATCH", DOCS + "/items/" + key, {"fields": {"n": value}})
+        assert status == 200, reply
+
+
 def exercise(host, shape, where):
+    if shape == "wrongShape":
+        return request(host, "POST", DOCS + ":runQuery", {"structuredQuery": False})
     if shape == "composite":
         where = {"compositeFilter": {"op": "AND", "filters": [where]}}
     body = {"structuredQuery": {"from": [{"collectionId": "items"}], "where": where}}
@@ -82,12 +96,14 @@ def main():
         requests = list(cases(rows, profile))
         total += len(requests)
         with server(args.reference.resolve(), profile, True) as oracle:
+            seed(oracle)
             expected = [exercise(oracle, *case) for case in requests]
         for op in ("BAD", True):
             case = ("query", {"unaryFilter": {"op": op, "field": FIELDS["path"]}})
             check_regression(profile, op, expected[requests.index(case)])
-        assert expected[-1][0] == 200, expected[-1]
+        assert expected[-1][0] == 200 and expected[-1][1][0]["document"]["name"].endswith("/items/null"), expected[-1]
         with server(args.native.resolve(), profile, False) as target:
+            seed(target)
             for case, want in zip(requests, expected):
                 have = exercise(target, *case)
                 if want != have:

@@ -7443,7 +7443,19 @@ static bool fs_json_enum_unspecified(const femu_json_val_t *v, const char *unspe
          v->kind == FEMU_JSON_INT64;
 }
 
+/* Keep the wire defaults until the target decoder applies the semantic checks. */
+typedef struct {
+  const femu_json_val_t *path;
+  int64_t op;
+  bool has_value;
+  femu_value_t value;
+} fs_rq_simple_filter_t;
+
+static const femu_json_val_t *fs_unary_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict);
+static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict, fs_rq_simple_filter_t *out);
+
 static bool parse_json_filter(const femu_json_val_t *jf,
+                              bool strict,
                               femu_arena_t *arena,
                               uint32_t depth,
                               femu_query_filter_t *out) {
@@ -7485,25 +7497,19 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     return true;
   }
 
-  const femu_json_val_t *juf = femu_json_object_get(jf, femu_slice_from_cstr("unaryFilter"));
-  if (juf != NULL && juf->kind == FEMU_JSON_OBJECT) {
-    const femu_json_val_t *jfield = femu_json_object_get(juf, femu_slice_from_cstr("field"));
-    const femu_json_val_t *jop = femu_json_object_get(juf, femu_slice_from_cstr("op"));
-    if (jfield == NULL) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
-    if (jop == NULL || fs_json_enum_unspecified(jop, "OPERATOR_UNSPECIFIED")) {
-      return fs_decode_refuse("Unknown UnaryFilter operator.");
-    }
-    if (jfield->kind != FEMU_JSON_OBJECT || jop->kind != FEMU_JSON_STRING) return false;
-    const femu_json_val_t *jfp = femu_json_object_get(jfield, femu_slice_from_cstr("fieldPath"));
-    if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
-    femu_slice_t os = jop->u.str_val;
-    if (femu_slice_eq(os, femu_slice_from_cstr("IS_NAN"))) out->uop = FEMU_UOP_IS_NAN;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("IS_NULL"))) out->uop = FEMU_UOP_IS_NULL;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("IS_NOT_NAN"))) out->uop = FEMU_UOP_IS_NOT_NAN;
-    else if (femu_slice_eq(os, femu_slice_from_cstr("IS_NOT_NULL"))) out->uop = FEMU_UOP_IS_NOT_NULL;
-    else return false;
+  const femu_json_val_t *juf = fs_unary_member(jf, "unaryFilter", "unary_filter", strict);
+  if (juf != NULL) {
+    fs_rq_simple_filter_t decoded;
+    const char *refusal = fs_rq_unary_filter(juf, strict, &decoded);
+    if (refusal) return fs_decode_refuse(refusal);
+    femu_slice_t path = decoded.path ? decoded.path->u.str_val : femu_slice_from_cstr("");
+    uint32_t decision = femu_listen_unary_operator(decoded.path != NULL, fs_field_path_is_valid(path), (uint64_t)decoded.op);
+    if (decision == FEMU_FILTER_NO_OPERAND) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
+    if (decision == FEMU_FILTER_NO_PATH) return fs_decode_refuse(fs_field_path_refusal(arena, path));
+    if (decision == FEMU_FILTER_BAD_OPERATOR) return fs_decode_refuse("Unknown UnaryFilter operator.");
     out->kind = FEMU_FILTER_UNARY;
-    out->field_path = svc_arena_dup(arena, jfp->u.str_val);
+    out->uop = (femu_query_uop_t)decoded.op;
+    out->field_path = svc_arena_dup(arena, path);
     return true;
   }
 
@@ -7524,14 +7530,14 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     femu_query_filter_t *subs = (femu_query_filter_t *)femu_arena_alloc(arena, (cnt == 0U ? 1U : cnt) * sizeof(femu_query_filter_t));
     if (subs == NULL) return false;
     for (size_t i = 0U; i < cnt; i++) {
-      if (!parse_json_filter(&jarr->u.array_val.items[i], arena, depth + 1U, &subs[i])) return false;
+      if (!parse_json_filter(&jarr->u.array_val.items[i], strict, arena, depth + 1U, &subs[i])) return false;
     }
     out->subfilters = subs;
     out->sub_count = cnt;
     return true;
   }
 
-  if (jff == NULL && juf == NULL && jcf == NULL) return fs_decode_refuse("Unknown Filter type.");
+  if (jff == NULL && jcf == NULL) return fs_decode_refuse("Unknown Filter type.");
   return false;
 }
 
@@ -7580,6 +7586,7 @@ typedef struct {
 } fs_rest_query_counts_t;
 
 static bool parse_json_structured_query(const femu_json_val_t *jsq,
+                                        bool strict,
                                         femu_slice_t parent_rel,
                                         femu_arena_t *arena,
                                         const fs_rest_query_counts_t *strict_counts,
@@ -7610,7 +7617,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
   const femu_json_val_t *jwhere = femu_json_object_get(jsq, femu_slice_from_cstr("where"));
   if (jwhere != NULL) {
     femu_query_filter_t *wf = (femu_query_filter_t *)femu_arena_alloc(arena, sizeof(femu_query_filter_t));
-    if (wf == NULL || !parse_json_filter(jwhere, arena, 0U, wf)) return false;
+    if (wf == NULL || !parse_json_filter(jwhere, strict, arena, 0U, wf)) return false;
     out->where = wf;
   }
 
@@ -7767,6 +7774,7 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
 }
 
 static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
+                                                    bool strict,
                                                     femu_slice_t parent_rel,
                                                     femu_arena_t *arena,
                                                     femu_structured_query_t *out_sq,
@@ -7779,7 +7787,7 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
 
   const femu_json_val_t *jsq = femu_json_object_get(jsaq, femu_slice_from_cstr("structuredQuery"));
   if (jsq != NULL) {
-    if (!parse_json_structured_query(jsq, parent_rel, arena, NULL, out_sq)) return false;
+    if (!parse_json_structured_query(jsq, strict, parent_rel, arena, NULL, out_sq)) return false;
   }
   const femu_json_val_t *jaggs = femu_json_object_get(jsaq, femu_slice_from_cstr("aggregations"));
   if (jaggs == NULL || (jaggs->kind == FEMU_JSON_ARRAY && femu_fs_query_cardinality_error(true, jaggs->u.array_val.count)))
@@ -12005,7 +12013,7 @@ static bool rest_partition_query(femu_services_t *svc,
   const femu_json_val_t *jsq = femu_json_object_get(&jbody, femu_slice_from_cstr("structuredQuery"));
   if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
   femu_structured_query_t sq;
-  if (!parse_json_structured_query(jsq, femu_slice_from_cstr(""), arena, NULL, &sq)) {
+  if (!parse_json_structured_query(jsq, false, femu_slice_from_cstr(""), arena, NULL, &sq)) {
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   fs_partition_req_t req;
@@ -12416,7 +12424,8 @@ static bool rest_batch_write(femu_services_t *svc,
  * and aggregation_query_from_json, `rest/mod.rs` query_parse_status, `rest/transcode.rs`) ---
  *
  * The reference parses a `:runQuery` / `:runAggregationQuery` body into its proto and refuses the
- * first member it cannot read, in its own words. When that first refusal is an unknown field
+ * first member it cannot read, in its own words. Strict requests with unary filters first pass
+ * through the schema checker. When the first parse refusal is an unknown field
  * filter operator, the emulator profile answers as production's JSON transcoder would instead:
  * every violation of the whole body against the request's proto schema, as a `BadRequest`. */
 
@@ -12469,6 +12478,19 @@ static const fs_tc_enum_t kFsNullValue = FS_TC_ENUM(kFsNullValueValues, "type.go
 static const fs_tc_enum_value_t *fs_tc_named_value(const fs_tc_enum_t *e, femu_slice_t name) {
   for (size_t i = 0U; i < e->count; i++) {
     if (femu_slice_eq(name, femu_slice_from_cstr(e->values[i].name))) return &e->values[i];
+  }
+  return NULL;
+}
+
+/* ProtoJSON enum names are case insensitive. The parser otherwise requires an exact name. */
+static const fs_tc_enum_value_t *fs_tc_folded_name(const fs_tc_enum_t *e, femu_slice_t text) {
+  for (size_t i = 0U; i < e->count; i++) {
+    const char *name = e->values[i].name;
+    bool same = strlen(name) == text.len;
+    for (size_t k = 0U; same && k < text.len; k++) {
+      same = femu_rest_enum_upper(text.ptr[k]) == (uint8_t)name[k];
+    }
+    if (same) return &e->values[i];
   }
   return NULL;
 }
@@ -12582,14 +12604,6 @@ static const char *fs_rq_enum(const femu_json_val_t *v,
   return fs_rq_enum_number(v, e, unknown_name, wrong_type, &ignored);
 }
 
-/* Keep the wire defaults until the target decoder applies the semantic checks. */
-typedef struct {
-  const femu_json_val_t *path;
-  int64_t op;
-  bool has_value;
-  femu_value_t value;
-} fs_rq_simple_filter_t;
-
 static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_t *arena, fs_rq_simple_filter_t *out) {
   const femu_json_val_t *field = fs_jget(filter, "field");
   const char *refusal = fs_rq_field_reference(field);
@@ -12610,19 +12624,33 @@ static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_
   return out->has_value ? fs_rq_decode_value(value, arena, &out->value) : NULL;
 }
 
-static const char *fs_rq_unary_filter(const femu_json_val_t *filter, fs_rq_simple_filter_t *out) {
-  const char *refusal = fs_rq_enum_number(fs_jget(filter, "op"), &kFsUnaryOperator, "unknown unary filter operator",
-                                          "unaryFilter.op must be a string or enum number", &out->op);
-  if (refusal) return refusal;
-  const femu_json_val_t *field = fs_jget(filter, "field");
-  refusal = fs_rq_field_reference(field);
-  if (refusal) return refusal;
-  out->path = fs_jget(field, "fieldPath");
+static const femu_json_val_t *fs_unary_member(const femu_json_val_t *object, const char *json, const char *proto, bool strict) {
+  const femu_json_val_t *value = fs_jget(object, json);
+  const femu_json_val_t *alias = proto ? fs_jget(object, proto) : NULL;
+  uint32_t member = femu_rest_unary_member(strict, value != NULL, fs_jnull(value), !fs_jnull(alias));
+  if (member == 2U) return alias;
+  return member == 1U ? value : NULL;
+}
+
+static const char *fs_rq_unary_filter(const femu_json_val_t *filter, bool strict, fs_rq_simple_filter_t *out) {
+  const femu_json_val_t *op = fs_unary_member(filter, "op", NULL, strict);
+  if (strict && op && op->kind == FEMU_JSON_STRING) {
+    const fs_tc_enum_value_t *entry = fs_tc_folded_name(&kFsUnaryOperator, op->u.str_val);
+    if (!entry) return "unknown unary filter operator";
+    out->op = entry->number;
+  } else {
+    const char *refusal = fs_rq_enum_number(op, &kFsUnaryOperator, "unknown unary filter operator",
+                                            "unaryFilter.op must be a string or enum number", &out->op);
+    if (refusal) return refusal;
+  }
+  const femu_json_val_t *field = fs_unary_member(filter, "field", NULL, strict);
+  out->path = fs_unary_member(field, "fieldPath", "field_path", strict);
+  if (field && (!out->path || out->path->kind != FEMU_JSON_STRING)) return "field.fieldPath is required";
   out->has_value = false;
   return NULL;
 }
 
-static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
+static const char *fs_rq_filter(const femu_json_val_t *v, bool strict, femu_arena_t *arena) {
   const femu_json_val_t *composite = fs_jget(v, "compositeFilter");
   if (composite != NULL) {
     if (composite->kind != FEMU_JSON_OBJECT) return "compositeFilter must be an object";
@@ -12633,7 +12661,7 @@ static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
     if (fs_jnull(filters)) return NULL;
     if (filters->kind != FEMU_JSON_ARRAY) return "compositeFilter.filters must be an array";
     for (size_t i = 0U; i < filters->u.array_val.count; i++) {
-      refusal = fs_rq_filter(&filters->u.array_val.items[i], arena);
+      refusal = fs_rq_filter(&filters->u.array_val.items[i], strict, arena);
       if (refusal != NULL) return refusal;
     }
     return NULL;
@@ -12641,8 +12669,8 @@ static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
   fs_rq_simple_filter_t decoded;
   const femu_json_val_t *field_filter = fs_jget(v, "fieldFilter");
   if (field_filter != NULL) return fs_rq_field_filter(field_filter, arena, &decoded);
-  const femu_json_val_t *unary = fs_jget(v, "unaryFilter");
-  return unary ? fs_rq_unary_filter(unary, &decoded) : NULL;
+  const femu_json_val_t *unary = fs_unary_member(v, "unaryFilter", "unary_filter", strict);
+  return unary ? fs_rq_unary_filter(unary, strict, &decoded) : NULL;
 }
 
 /* The code points Rust's `{:?}` of a string writes as `\u{..}` (`char::escape_debug`: control
@@ -12958,7 +12986,7 @@ static const char *fs_rq_from_order(const femu_json_val_t *v, femu_arena_t *aren
   return NULL;
 }
 
-static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena, bool counts_checked) {
+static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t *arena, bool strict, bool counts_checked) {
   const char *refusal = fs_rq_from_order(v, arena);
   if (refusal) return refusal;
   const femu_json_val_t *select = fs_jget(v, "select");
@@ -12975,7 +13003,7 @@ static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t
   const femu_json_val_t *find_nearest = fs_jget(v, "findNearest");
   if (!fs_jnull(find_nearest) && (refusal = fs_rq_find_nearest(find_nearest, arena)) != NULL) return refusal;
   const femu_json_val_t *where = fs_jget(v, "where");
-  if (!fs_jnull(where) && (refusal = fs_rq_filter(where, arena)) != NULL) return refusal;
+  if (!fs_jnull(where) && (refusal = fs_rq_filter(where, strict, arena)) != NULL) return refusal;
   if ((refusal = fs_rq_cursor(fs_jget(v, "startAt"), arena)) != NULL) return refusal;
   if ((refusal = fs_rq_cursor(fs_jget(v, "endAt"), arena)) != NULL) return refusal;
   if (counts_checked) return NULL;
@@ -12983,7 +13011,7 @@ static const char *fs_rq_structured_query(const femu_json_val_t *v, femu_arena_t
   return fs_rq_int32(fs_jget(v, "limit"), "limit must be an int32");
 }
 
-static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_t *arena) {
+static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_t *arena, bool strict) {
   const femu_json_val_t *aggregations = fs_jget(v, "aggregations");
   const char *refusal = NULL;
   if (!fs_jnull(aggregations)) {
@@ -13011,12 +13039,12 @@ static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_
     }
   }
   const femu_json_val_t *query = fs_jget(v, "structuredQuery");
-  return query != NULL ? fs_rq_structured_query(query, arena, false) : NULL;
+  return query != NULL ? fs_rq_structured_query(query, arena, strict, false) : NULL;
 }
 
 /* The reference's first refusal of a `:runQuery` (or `:runAggregationQuery`) body, or NULL when
  * its parser reads the body (`rest/mod.rs` run_query, run_aggregation_query). */
-static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, bool counts_checked, femu_arena_t *arena) {
+static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, bool strict, bool counts_checked, femu_arena_t *arena) {
   static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction",
                                            "readTime", "explainOptions", "requestOptions"};
   static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction",
@@ -13027,7 +13055,7 @@ static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, boo
   if (query == NULL) {
     return aggregation ? "Only structured aggregation queries are supported." : "only structured queries are supported";
   }
-  return aggregation ? fs_rq_aggregation_query(query, arena) : fs_rq_structured_query(query, arena, counts_checked);
+  return aggregation ? fs_rq_aggregation_query(query, arena, strict) : fs_rq_structured_query(query, arena, strict, counts_checked);
 }
 
 /* --- Production's JSON transcoder (`rest/transcode.rs` check_body), for the two query methods --- */
@@ -13521,20 +13549,7 @@ static bool fs_tc_scalar_ok(const fs_tc_field_t *f, const femu_json_val_t *v) {
     case FS_TC_ENUM:
       if (v->kind == FEMU_JSON_NULL || v->kind == FEMU_JSON_INT64) return true;
       if (v->kind != FEMU_JSON_STRING) return false;
-      /* A name in any case (`eq_ignore_ascii_case`). */
-      // tmt:ignore[comparison-boundary,comparison-margin] i <= count only reads one entry past the enum table
-      for (size_t i = 0U; i < f->enumeration->count; i++) {
-        const char *name = f->enumeration->values[i].name;
-        bool same = strlen(name) == v->u.str_val.len;
-        for (size_t k = 0U; same && k < v->u.str_val.len; k++) {
-          uint8_t ch = v->u.str_val.ptr[k];
-          // tmt:ignore[comparison-boundary,integer-threshold] no enum name holds 'Z', '@' or '[', so a fold one code off matches nothing new
-          if (ch >= 'a' && ch <= 'z') ch = (uint8_t)(ch - 32U);
-          same = ch == (uint8_t)name[k];
-        }
-        if (same) return true;
-      }
-      return false;
+      return fs_tc_folded_name(f->enumeration, v->u.str_val) != NULL;
     case FS_TC_INT32: return fs_tc_integer(v, INT32_MIN, INT32_MAX, NULL);
     case FS_TC_INT64: return fs_tc_integer(v, INT64_MIN, INT64_MAX, NULL);
     case FS_TC_BOOL:
@@ -13791,6 +13806,18 @@ static bool fs_reply_collection_ids_transcoder_refusal(const femu_json_val_t *bo
   return fs_reply_schema_refusal(body, &kTcListCollectionIds, false, arena, out_status, out_reason, out_ct, out_body);
 }
 
+/* The JSON parser bounds the nesting of composite filters. */
+static bool fs_rq_has_unary(const femu_json_val_t *where) {
+  if (fs_jget(where, "unaryFilter") || fs_jget(where, "unary_filter")) return true;
+  const femu_json_val_t *filters = fs_jget(fs_jget(where, "compositeFilter"), "filters");
+  if (filters && filters->kind == FEMU_JSON_ARRAY) {
+    for (size_t i = 0U; i < filters->u.array_val.count; i++) {
+      if (fs_rq_has_unary(&filters->u.array_val.items[i])) return true;
+    }
+  }
+  return false;
+}
+
 /* Answers a `:runQuery` / `:runAggregationQuery` body the reference's parser refuses, in its
  * words (`rest/mod.rs` query_parse_status); false when the parser reads it. */
 static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
@@ -13809,11 +13836,12 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
     return true;
   }
   const femu_json_val_t *query = fs_jget(body, aggregation ? "structuredAggregationQuery" : "structuredQuery");
-  if (production && !fs_jnull(query) && query->kind != FEMU_JSON_OBJECT &&
+  const femu_json_val_t *structured = aggregation ? fs_jget(query, "structuredQuery") : query;
+  if (production && ((!fs_jnull(query) && query->kind != FEMU_JSON_OBJECT) || fs_rq_has_unary(fs_jget(structured, "where"))) &&
       fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) {
     return true;
   }
-  const char *refusal = fs_rq_body(body, aggregation, counts_checked, arena);
+  const char *refusal = fs_rq_body(body, aggregation, production, counts_checked, arena);
   if (refusal == NULL) return false;
   if (refusal == kFsQueryJsonRefused) {
     if (production && fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) return true;
@@ -13957,7 +13985,7 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
       fs_reply_query_parse_refusal(out_json, svc->profile.kind == FEMU_PROFILE_STRICT, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
     return false;
   }
-  if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, strict_counts, out_query)) {
+  if (query == NULL || !parse_json_structured_query(query, strict_counts != NULL, parent_rel, arena, strict_counts, out_query)) {
     if (s_fs_decode_detail != NULL) {
       (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
     }
@@ -14716,7 +14744,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_structured_query_t sq;
       femu_aggregation_t aggs[5];
       size_t agg_cnt = 0U;
-      if (!parse_json_structured_aggregation_query(jsaq, parent_rel, arena, &sq, aggs, &agg_cnt)) {
+      if (!parse_json_structured_aggregation_query(jsaq, svc->profile.kind == FEMU_PROFILE_STRICT, parent_rel, arena, &sq, aggs, &agg_cnt)) {
         if (s_fs_decode_detail != NULL) (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -20946,7 +20974,7 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
       }
       if (filter) {
         s_fs_map_detail = NULL;
-        *error = unary ? fs_rq_unary_filter(filter, &decoded) : fs_rq_field_filter(filter, target->arena, &decoded);
+        *error = unary ? fs_rq_unary_filter(filter, false, &decoded) : fs_rq_field_filter(filter, target->arena, &decoded);
         if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
         if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
       }
