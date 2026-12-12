@@ -1,0 +1,5 @@
+Style: basic, literal
+Ending: lf, crlf
+Prefix: immediate, newline, blank
+Body: plain, quotes, pair, multiline, unicode, continuation, backslash
+Tail: zero, one, two

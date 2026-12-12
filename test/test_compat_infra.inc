@@ -434,7 +434,7 @@ static const ci_toml_case_t k_ci_toml[] = {
     {"a = 1.5\n", "{\"a\":1.5}", NULL},
     {"a = 1979-05-27\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)"},
     {"a = 0x10\n", "{\"a\":16}", NULL},
-    {"a = \"\"\"x\"\"\"\n", NULL, "t.toml:1:5: multi-line strings are not supported"},
+    {"a = \"\"\"x\"\"\"\n", "{\"a\":\"x\"}", NULL},
     {"[[a]]\n", NULL, "t.toml:1:1: arrays of tables are not supported"},
     {"a = \"\\q\"\n", NULL, "t.toml:1:5: invalid escape"},
     {"a = \"\\ud800\"\n", NULL, "t.toml:1:5: invalid escape"},
