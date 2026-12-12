@@ -17,6 +17,7 @@ struct femu_session_snap {
   uint64_t bytes;
   femu_fs_timeline_t *fs_timelines;
   femu_appcheck_project_snapshot_t *appcheck;
+  femu_ps_scope_snapshot_t *pubsub;
 };
 
 static femu_session_registry_t *scope_registry(const femu_services_t *svc) {
@@ -29,6 +30,7 @@ static void snap_free(femu_session_snap_t *snap) {
   for (size_t i = 0U; i < 3U; i++) femu_btree_destroy(&snap->trees[i]);
   femu_fs_timeline_list_destroy(snap->fs_timelines);
   femu_appcheck_project_snapshot_destroy(snap->appcheck);
+  femu_ps_scope_snapshot_free(snap->pubsub);
   free(snap);
 }
 
@@ -418,8 +420,19 @@ uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps) {
   return total;
 }
 
-uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
-                                    const char *clock, bool *out_replaced, size_t *out_retained) {
+static bool pubsub_owns_project(void *ctx, femu_slice_t project) {
+  return femu_slice_eq(*(const femu_slice_t *)ctx, project);
+}
+
+static uint64_t snapshot_bytes_add(uint64_t total, uint64_t added) {
+  return added > UINT64_MAX - total ? UINT64_MAX : total + added;
+}
+
+uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
+                                               femu_slice_t name, const char *clock, femu_ps_registry_t *pubsub,
+                                               femu_ps_error_t *ps_error, bool *out_replaced, size_t *out_retained,
+                                               uint64_t *out_projected_bytes) {
+  if (out_projected_bytes != NULL) *out_projected_bytes = 0U;
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
@@ -460,16 +473,27 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
       }
       ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
     }
-    if (ok) snap->bytes += keys.bytes;
+    if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, keys.bytes);
   }
   femu_arena_destroy(&arena);
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
-  if (ok) snap->bytes += femu_appcheck_project_snapshot_bytes(snap->appcheck);
-  uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
-  if (!ok || snap->bytes > FEMU_SESSION_SNAPSHOT_BYTES_MAX - others) {
+  if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
+  if (ok && pubsub != NULL) {
+    snap->pubsub = femu_ps_registry_capture_scope(pubsub, pubsub_owns_project, &project, ps_error);
+    ok = snap->pubsub != NULL;
+    if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, femu_ps_scope_snapshot_retained_bytes(snap->pubsub));
+  }
+  if (!ok) {
     snap_free(snap);
-    return ok ? 429U : 500U;
+    return 500U;
+  }
+  uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
+  uint64_t projected = snapshot_bytes_add(others, snap->bytes);
+  if (projected > FEMU_SESSION_SNAPSHOT_BYTES_MAX) {
+    if (out_projected_bytes != NULL) *out_projected_bytes = projected;
+    snap_free(snap);
+    return 429U;
   }
   if (found) {
     snap_free(snaps->items[at]);
@@ -483,8 +507,14 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
   return 200U;
 }
 
-uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
-                                    const char **out_clock) {
+uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
+                                    const char *clock, bool *out_replaced, size_t *out_retained) {
+  return femu_session_scope_capture_with_pubsub(svc, reg, session, name, clock, NULL, NULL, out_replaced, out_retained, NULL);
+}
+
+uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
+                                               femu_slice_t name, femu_ps_registry_t *pubsub, femu_ps_error_t *ps_error,
+                                               const char **out_clock) {
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
@@ -500,16 +530,33 @@ uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_
     femu_fs_timeline_list_destroy(clock);
     return 500U;
   }
-  if (!scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+  femu_ps_scope_restore_t *prepared = NULL;
+  if (snap->pubsub != NULL) {
+    if (pubsub == NULL) {
+      (void)femu_ps_fail(ps_error, FEMU_PS_FAILED_PRECONDITION, "the Pub/Sub listener is closed");
+    } else {
+      prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, pubsub_owns_project, &project, ps_error);
+    }
+  }
+  if ((snap->pubsub != NULL && prepared == NULL) || !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
     femu_fs_timeline_list_destroy(clock);
     femu_appcheck_project_restore_destroy(appcheck);
+    femu_ps_scope_restore_free(prepared);
     return 500U;
   }
+  /* All fallible work completed before scope_put_back published the trees. No other request or delivery tick can
+   * observe this transition in progress. */
+  if (prepared != NULL) femu_ps_scope_restore_commit(prepared);
   femu_fs_timeline_replace(svc, &project, clock);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session);
   if (out_clock != NULL) *out_clock = snap->clock;
   return 200U;
+}
+
+uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
+                                    const char **out_clock) {
+  return femu_session_scope_restore_with_pubsub(svc, reg, session, name, NULL, NULL, out_clock);
 }
 
 uint16_t femu_session_scope_drop(femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name, size_t *out_retained) {

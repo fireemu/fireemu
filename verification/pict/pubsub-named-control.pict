@@ -1,0 +1,5 @@
+Listener: Open, Closed
+Topology: Local, CapturedExternal, RetainedExternal
+Capture: New, Replace
+
+IF [Listener] = "Closed" THEN [Topology] = "Local";

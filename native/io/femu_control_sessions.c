@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_json.h"
 #include "femu_functions_runtime.h"
+#include "femu_ps_port.h"
 #include "femu_services.h"
 #include "femu_session_scope.h"
 #include "femu_services_internal.h"
@@ -823,6 +824,28 @@ static bool reply_snapshot_budget(femu_server_t *srv, femu_server_route_reply_t 
   return route_error(srv, reply, 429U, message);
 }
 
+static bool reply_snapshot_byte_budget(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session,
+                                       uint64_t projected) {
+  char message[280U + FEMU_SESSION_ID_MAX];
+  (void)snprintf(message, sizeof(message),
+                 "RESOURCE_EXHAUSTED : session \"%.*s\" would retain about %llu bytes across its snapshots "
+                 "(the per-session byte budget is %llu bytes); delete or reduce a retained snapshot",
+                 (int)session.len, (const char *)session.ptr, (unsigned long long)projected,
+                 (unsigned long long)FEMU_SESSION_SNAPSHOT_BYTES_MAX);
+  return route_error(srv, reply, 429U, message);
+}
+
+static bool reply_snapshot_pubsub_error(femu_server_t *srv, femu_server_route_reply_t *reply,
+                                        const femu_ps_error_t *error, bool restore) {
+  const char *detail = error->message != NULL ? error->message : "out of memory";
+  size_t size = strlen(detail) + 80U;
+  char *message = femu_arena_alloc(&srv->scratch_arena, size);
+  if (message == NULL) return route_error(srv, reply, 500U, "INTERNAL : Pub/Sub snapshot transition failed");
+  (void)snprintf(message, size, restore ? "INTERNAL : restoring pubsub: %s; nothing was restored"
+                                        : "INTERNAL : capturing pubsub: %s", detail);
+  return route_error(srv, reply, 500U, message);
+}
+
 static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                                    femu_session_registry_t *reg, femu_slice_t session, femu_i128_t now) {
   femu_json_val_t body;
@@ -837,7 +860,19 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   if (femu_format_rfc3339(now, false, clock, NULL) != FEMU_CLOCK_OK) memcpy(clock, "out-of-range", 13U);
   bool replaced = false;
   size_t retained = 0U;
-  uint16_t st = femu_session_scope_capture(&srv->services, reg, session, name->u.str_val, clock, &replaced, &retained);
+  uint64_t projected = 0U;
+  femu_ps_service_t *pubsub = femu_ps_port_service(srv);
+  femu_ps_error_t ps_error;
+  femu_ps_error_init(&ps_error);
+  uint16_t st = femu_session_scope_capture_with_pubsub(&srv->services, reg, session, name->u.str_val, clock,
+                                                       pubsub != NULL ? pubsub->reg : NULL, &ps_error, &replaced,
+                                                       &retained, &projected);
+  if (ps_error.code != FEMU_PS_OK || ps_error.out_of_memory) {
+    bool replied = reply_snapshot_pubsub_error(srv, reply, &ps_error, false);
+    femu_ps_error_reset(&ps_error);
+    return replied;
+  }
+  if (projected != 0U) return reply_snapshot_byte_budget(srv, reply, session, projected);
   const femu_session_snapshots_t *snaps = femu_session_scope_snapshots(reg, session);
   if (st == 429U) return reply_snapshot_budget(srv, reply, session, snaps != NULL ? snaps->count : 0U);
   if (st != 200U || snaps == NULL) return route_error(srv, reply, st == 200U ? 500U : st, st == 400U ? kSnapshotNameRequired : "INTERNAL");
@@ -865,9 +900,20 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
 static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t *reply, femu_session_registry_t *reg,
                                    femu_slice_t session, femu_slice_t name) {
   const char *clock = NULL;
-  uint16_t st = femu_session_snap_name_ok(name) ? femu_session_scope_restore(&srv->services, reg, session, name, &clock) : 404U;
+  if (!femu_session_snap_name_ok(name)) return reply_no_snapshot(srv, reply, name);
+  femu_ps_service_t *pubsub = femu_ps_port_service(srv);
+  femu_ps_error_t ps_error;
+  femu_ps_error_init(&ps_error);
+  uint16_t st = femu_session_scope_restore_with_pubsub(&srv->services, reg, session, name, pubsub != NULL ? pubsub->reg : NULL,
+                                                       &ps_error, &clock);
+  if (ps_error.code != FEMU_PS_OK || ps_error.out_of_memory) {
+    bool replied = reply_snapshot_pubsub_error(srv, reply, &ps_error, true);
+    femu_ps_error_reset(&ps_error);
+    return replied;
+  }
   if (st == 404U) return reply_no_snapshot(srv, reply, name);
   if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  if (pubsub != NULL) femu_ps_port_invalidate_delivery(srv);
   char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"%.*s\"}", clock,
                  (int)name.len, (const char *)name.ptr, (int)session.len, (const char *)session.ptr);
