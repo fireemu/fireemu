@@ -21,8 +21,12 @@ VALUES = {
     "Thousand": '{"x":"' + "é" * 496 + '"}', "Over": '{"x":"' + "é" * 496 + 'a"}',
     "EmptyName": '{"":1}', "Reserved": '{"email":"none"}', "Malformed": '{',
     "Array": "[]", "Null": None, "Object": {"theme": "day"},
+    "Deep": '{"preferences":' + '[' * 63 + '0' + ']' * 63 + '}',
+    "TooDeep": '{"preferences":' + '[' * 64 + '0' + ']' * 64 + '}',
+    "Overflow": '{"ratio":[-1e309,1e309,{"x":1e309}]}',
+    "Expansion": '{"x":"' + r'\b' * 496 + '"}',
 }
-INVALID = {"Over", "EmptyName", "Reserved", "Malformed", "Array", "Null", "Object"}
+INVALID = {"TooDeep", "Over", "EmptyName", "Reserved", "Malformed", "Array", "Null", "Object"}
 
 
 def observe(root, engine, case):
@@ -56,8 +60,16 @@ def observe(root, engine, case):
         assert snapshot(output) == prior
     assert snapshot(source) == before
     saved = json.loads((output / ACCOUNTS_PATH).read_text())
-    with running(*engine, config, ["--import", str(output)], None) as address:
-        restored = lookup(address)
+    if name == "Expansion":
+        ready = root / "retry-ready.json"
+        result = subprocess.run(launch(*engine, config, ready, ["--import", str(output)], None),
+                                cwd=root, input=b"", capture_output=True, timeout=10)
+        assert result.returncode == 1 and not ready.exists(), (case, result.returncode)
+        assert (b"--import" if engine[1] else b"cannot import Auth accounts:") in result.stderr
+        restored = "refused"
+    else:
+        with running(*engine, config, ["--import", str(output)], None) as address:
+            restored = lookup(address)
     return original, saved, restored
 
 
