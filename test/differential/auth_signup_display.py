@@ -22,7 +22,7 @@ CONTROL_NAMES = {
     "C1First": "a\u0080b",
     "C1Last": "a\u009fb",
 }
-DISPLAY_VALUES = {"Null": None, "Number": 7, "Text": ORDINARY_NAME, **CONTROL_NAMES}
+DISPLAY_VALUES = {"Null": None, "Number": 7, "Array": [None], "Object": {"name": "ordinary"}, "Text": ORDINARY_NAME, **CONTROL_NAMES}
 LOCAL_IDS = {"Null": None, "Text": "client-chosen-id", "Number": 7}
 
 

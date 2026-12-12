@@ -50,3 +50,13 @@ Exact	Anonymous	Text	Null
 Strict	Upgrade	Del	Number
 Exact	MissingPassword	Null	Number
 Strict	Anonymous	Text	Number
+Strict	Anonymous	Array	Omitted
+Emulator	Password	Object	Omitted
+Exact	Upgrade	Array	Null
+Emulator	Password	Array	Number
+Strict	Upgrade	Object	Null
+Exact	MissingPassword	Object	Number
+Emulator	MissingEmail	Object	Text
+Emulator	MissingPassword	Array	Text
+Emulator	Anonymous	Object	Null
+Strict	MissingEmail	Array	Null
