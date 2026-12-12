@@ -12218,7 +12218,7 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
   uint8_t response[16384];
   static const char stats[] = "GET /queueStats/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   static const char idle[] = "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
-                             "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+                             "Content-Length: 20\r\nConnection: close\r\n\r\n{\"scope\":\"runnable\"}";
   static const char stats_key[] = "\"queue:demo-m7-us-central1-taskManage\":{";
   size_t got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
   CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
@@ -13426,7 +13426,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
       "GET /demo-m7/us-central1/taskReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   static const char task_await[] =
       "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
-      "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
+      "Content-Length: 20\r\nConnection: close\r\n\r\n{\"scope\":\"runnable\"}";
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)task_get, sizeof(task_get) - 1U, resp, sizeof(resp));
