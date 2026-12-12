@@ -11905,6 +11905,65 @@ static const char *fs_partition_precheck(const fs_partition_req_t *req) {
   }
 }
 
+/* The first non-key leaf in a kindless filter supplies the diagnostic. Field comparisons precede unary tests. */
+static const femu_query_filter_t *fs_partition_non_key_filter(const femu_query_filter_t *filter) {
+  if (filter == NULL) return NULL;
+  if (fs_filter_is_leaf(filter))
+    return femu_slice_eq(filter->field_path, femu_slice_from_cstr("__name__")) ? NULL : filter;
+
+  const femu_query_filter_t *first = NULL;
+  for (size_t i = 0U; i < filter->sub_count; i++) {
+    const femu_query_filter_t *leaf = fs_partition_non_key_filter(&filter->subfilters[i]);
+    if (leaf != NULL && (first == NULL || leaf->kind < first->kind ||
+                         (leaf->kind == first->kind && cmp_field_path_canonical(leaf->field_path, first->field_path) < 0)))
+      first = leaf;
+  }
+  return first;
+}
+
+/* Equal fields are sorted by their position in the same order_by array. */
+static int fs_partition_field_cmp(const void *left, const void *right) {
+  const femu_query_order_t *a = *(const femu_query_order_t *const *)left;
+  const femu_query_order_t *b = *(const femu_query_order_t *const *)right;
+  int diff = cmp_field_path_canonical(a->field_path, b->field_path);
+  return diff != 0 ? diff : (a > b) - (a < b);
+}
+
+static femu_svc_err_t fs_partition_field_error(femu_services_t *svc, femu_arena_t *arena, const char *reason,
+                                               femu_slice_t path) {
+  femu_slice_t field;
+  if (!canonical_field_path(path, arena, &field)) return FEMU_SVC_ERR_OOM;
+  bool cut;
+  int n = fs_echo_len(field, &cut);
+  return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                         fs_fmt(arena, "%s%.*s%s", reason, n, (const char *)field.ptr, cut ? "..." : ""));
+}
+
+static femu_svc_err_t fs_partition_strict_order(femu_services_t *svc, femu_arena_t *arena, const femu_structured_query_t *sq) {
+  if (sq->collection_id.len == 0U) {
+    const femu_query_filter_t *filter = fs_partition_non_key_filter(sq->where);
+    if (filter != NULL) return fs_partition_field_error(svc, arena, "kind is required for filter: ", filter->field_path);
+    for (size_t i = 0U; i < sq->order_count; i++) {
+      if (sq->order_by[i].descending || !femu_slice_eq(sq->order_by[i].field_path, femu_slice_from_cstr("__name__")))
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "kind is required for all orders except __key__ ascending");
+    }
+  }
+  if (sq->order_count < 2U) return FEMU_SVC_OK;
+
+  /* Select the first repeated clause in request order without a quadratic scan. */
+  const femu_query_order_t **sorted = femu_arena_alloc(arena, sq->order_count * sizeof(*sorted));
+  if (sorted == NULL) return FEMU_SVC_ERR_OOM;
+  for (size_t i = 0U; i < sq->order_count; i++) sorted[i] = &sq->order_by[i];
+  qsort(sorted, sq->order_count, sizeof(*sorted), fs_partition_field_cmp);
+  const femu_query_order_t *duplicate = NULL;
+  for (size_t i = 1U; i < sq->order_count; i++) {
+    if (cmp_field_path_canonical(sorted[i - 1U]->field_path, sorted[i]->field_path) == 0 &&
+        (duplicate == NULL || sorted[i] < duplicate)) duplicate = sorted[i];
+  }
+  if (duplicate == NULL) return FEMU_SVC_OK;
+  return fs_partition_field_error(svc, arena, "order by clause cannot contain duplicate fields ", duplicate->field_path);
+}
+
 /* The rest of `local.rs` partition_query, shared by REST and gRPC: the query's shape, the page token, the version the
  * cuts are computed at, and the page. On a refusal with production's own text, returns INVALID_ARGUMENT (or
  * UNIMPLEMENTED for findNearest) with `*out_refusal` set; any other failure leaves it NULL. */
@@ -11922,6 +11981,10 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
   /* Both transports pass the ordinary query checks even when the partition would be empty. */
   femu_svc_err_t err = validate_structured_query(svc, arena, sq, proj, db);
   if (err != FEMU_SVC_OK) return err;
+  if (svc->profile.kind == FEMU_PROFILE_STRICT) {
+    err = fs_partition_strict_order(svc, arena, sq);
+    if (err != FEMU_SVC_OK) return err;
+  }
   femu_query_order_t *orders;
   size_t order_count;
   err = fs_prepare_query_order(svc, sq, true, arena, &orders, &order_count);
