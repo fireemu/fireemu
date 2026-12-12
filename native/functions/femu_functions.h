@@ -322,10 +322,16 @@ typedef struct {
   /* Schedule trigger options */
   char schedule_expr[128];
   char schedule_tz[64];
+  bool has_schedule_tz;
   femu_fn_schedule_t schedule;
   bool has_last_scheduled;
   int64_t last_scheduled_ms;
 } femu_fn_def_t;
+
+/* The scheduler defaults to UTC, while the console reports only an explicitly declared zone. */
+static inline const char *femu_fn_declared_schedule_zone(const femu_fn_def_t *def) {
+  return def->has_schedule_tz ? def->schedule_tz : NULL;
+}
 
 typedef struct {
   uint32_t count;

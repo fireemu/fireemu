@@ -4963,10 +4963,13 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
       break;
     }
     case FEMU_FN_TRIG_REMOTE_CONFIG: break;
-    case FEMU_FN_TRIG_SCHEDULE:
+    case FEMU_FN_TRIG_SCHEDULE: {
+      const char *zone = femu_fn_declared_schedule_zone(def);
       rt_ui_string(out, "schedule", def->schedule_expr);
-      rt_ui_string(out, "timeZone", def->schedule_tz);
+      if (zone) rt_ui_string(out, "timeZone", zone);
+      else fn_db_puts(out, ",\"timeZone\":null");
       break;
+    }
   }
   fn_db_puts(out, "}");
 }

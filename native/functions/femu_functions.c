@@ -2711,7 +2711,8 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         fn_set_err(err_buf, err_cap, "schedule trigger %s missing schedule", def->name);
         goto fail;
       }
-      if (!fn_jcopy_str(trig, "timeZone", def->schedule_tz, sizeof(def->schedule_tz))) {
+      def->has_schedule_tz = fn_jcopy_str(trig, "timeZone", def->schedule_tz, sizeof(def->schedule_tz));
+      if (!def->has_schedule_tz) {
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), "UTC", 3U);
       }
       if (!femu_fn_schedule_parse(
