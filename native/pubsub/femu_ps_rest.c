@@ -329,14 +329,13 @@ static bool object_strings(rest_ctx_t *c, jval_t *body, const char *name, femu_p
   return true;
 }
 
-/* serde_json's `as_u64` of a number: a non-negative integer. A float is never one. Integers at or above 2^63 parse as
- * floats here; they are reported as too large, as `u32::try_from` reports them. */
 static bool femu_ps_rest_unsigned_fits(uint64_t number, uint64_t limit)
   _ensures(return == (number <= limit))
 {
   return number <= limit;
 }
 
+/* Preserve serde_json's integer kind check before narrowing to the caller's unsigned width. */
 static bool parse_unsigned(rest_ctx_t *c, const jval_t *v, uint64_t limit, uint64_t *out) {
   uint64_t number;
   if (v->kind == FEMU_JSON_UINT64) {

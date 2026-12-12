@@ -58,7 +58,7 @@ ASan builds back each logical arena allocation with its own heap block. ASan che
 
 ## Pub/Sub REST unsigned request numbers
 
-Pub/Sub REST preserves bare JSON integers through `UINT64_MAX` when it builds the value tree. The subscription deadline and emulator ModifyAckDeadline readers distinguish a valid integer outside the `uint32_t` range from a fractional or exponential spelling. Emulator Pull uses the platform's `size_t` range. Strict Pull and ModifyAckDeadline continue to require signed JSON integers.
+Pub/Sub REST preserves bare JSON integers through `UINT64_MAX` when it builds the value tree. The subscription deadline, dead-letter policy attempt count, and emulator ModifyAckDeadline readers distinguish a valid integer outside the `uint32_t` range from a fractional or exponential spelling. Emulator Pull uses the platform's `size_t` range. Strict Pull and ModifyAckDeadline continue to require signed JSON integers.
 
 PAL proves the inclusive unsigned comparison for every pair of 64-bit values. CBMC includes the production adapter and checks that the `uint32_t` and `size_t` readers reject non-integer kinds and out-of-range values, produce the exact value for admitted inputs, and leave the output untouched on failure. The harness starts from symbolic parsed value kinds and checks the bounded error-rendering path with allocation failure enabled.
 
