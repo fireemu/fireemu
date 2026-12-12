@@ -508,36 +508,36 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_field_paths(void) {
   /* A space in a quoted segment is no control character. */
   CHECK(mf_mask_get(&e, "` a`", 4U) == 200U);
 
-  /* Lengths count the written-out segment: 1500 bytes for one segment and for the whole path
-   * (dots included, backticks and escaping backslashes not). */
+  /* The REST mask admits up to 1,499 decoded bytes. Dots count; backticks and escape overhead do not. */
   {
     char *fp = (char *)malloc(1600U);
     CHECK(fp != NULL);
     if (fp != NULL) {
-      memset(fp, 'a', 1500U);
-      CHECK(mf_mask_get(&e, fp, 1500U) == 200U);
       memset(fp, 'a', 1501U);
+      CHECK(mf_mask_get(&e, fp, 1499U) == 200U);
+      CHECK(mf_mask_get(&e, fp, 1500U) == 400U);
       CHECK(mf_mask_get(&e, fp, 1501U) == 400U);
-      /* `a..a` with one escaped backslash: 1499 + 1 written out. */
+      /* A quoted segment with one escaped backslash. */
       fp[0] = '`';
-      memset(fp + 1, 'a', 1499U);
-      memcpy(fp + 1500U, "\\\\`", 3U);
-      CHECK(mf_mask_get(&e, fp, 1503U) == 200U);
-      memcpy(fp + 1500U, "a\\\\`", 4U);
-      CHECK(mf_mask_get(&e, fp, 1504U) == 400U);
-      /* 749 + 1 + 750 = 1500 for the path; one byte more is too long. */
+      memset(fp + 1, 'a', 1498U);
+      memcpy(fp + 1499U, "\\\\`", 3U);
+      CHECK(mf_mask_get(&e, fp, 1502U) == 200U);
+      memcpy(fp + 1499U, "a\\\\`", 4U);
+      CHECK(mf_mask_get(&e, fp, 1503U) == 400U);
+      /* A separator contributes one decoded byte. */
       memset(fp, 'a', 749U);
       fp[749] = '.';
-      memset(fp + 750U, 'b', 750U);
-      CHECK(mf_mask_get(&e, fp, 1500U) == 200U);
       memset(fp + 750U, 'b', 751U);
+      CHECK(mf_mask_get(&e, fp, 1499U) == 200U);
+      CHECK(mf_mask_get(&e, fp, 1500U) == 400U);
       CHECK(mf_mask_get(&e, fp, 1501U) == 400U);
-      /* Quoted: the backticks are not counted. */
+      /* The backticks around a segment contribute no decoded bytes. */
       fp[0] = '`';
       memset(fp + 1, 'a', 749U);
       memcpy(fp + 750U, "`.", 2U);
       memset(fp + 752U, 'b', 751U);
-      CHECK(mf_mask_get(&e, fp, 1502U) == 200U);
+      CHECK(mf_mask_get(&e, fp, 1501U) == 200U);
+      CHECK(mf_mask_get(&e, fp, 1502U) == 400U);
       CHECK(mf_mask_get(&e, fp, 1503U) == 400U);
       free(fp);
     }
