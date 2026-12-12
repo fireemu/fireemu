@@ -29,4 +29,12 @@ static inline uint32_t femu_auth_batch_shape_error(bool provider, bool array, bo
   return 0U;
 }
 
+/* Both profiles decode timestamps. Only strict decodes the two byte fields that follow. */
+static inline uint32_t femu_auth_batch_byte_count(bool strict)
+  _ensures((return == 2) == strict)
+  _ensures((return == 0) == !strict)
+{
+  return strict ? 2U : 0U;
+}
+
 #endif

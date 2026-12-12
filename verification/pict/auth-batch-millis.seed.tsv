@@ -1,0 +1,16 @@
+Profile	Time	Value	Context	Position
+Emulator	lastLoginAt	Bool	Plain	Middle
+Emulator	createdAt	Zero	Plain	First
+Strict	createdAt	Zero	Plain	First
+Exact	createdAt	Zero	Plain	First
+Emulator	createdAt	Min	Plain	First
+Emulator	lastLoginAt	Max	Plain	Last
+Emulator	createdAt	Overflow	Plain	Middle
+Emulator	lastLoginAt	Underflow	Plain	Last
+Emulator	Both	Float	RowShape	Last
+Emulator	createdAt	Bad	InvalidBytes	First
+Strict	createdAt	Bad	InvalidBytes	First
+Emulator	lastLoginAt	Null	InvalidBytes	First
+Strict	lastLoginAt	Null	InvalidBytes	First
+Strict	Both	Bool	RowShape	Middle
+Emulator	createdAt	Signed	Plain	First

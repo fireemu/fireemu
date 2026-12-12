@@ -1,30 +1,72 @@
 """Compare request-wide decoding of Auth import timestamps with the Rust emulator."""
 
 import argparse
+import csv
 from pathlib import Path
 import tempfile
 
 from cli_auth_exact_sidecar import profile
 from cli_auth_file_roundtrip import ROOT, request, running
 
+VALUES = {
+    "Null": None, "Zero": 0, "Min": str(-(2 ** 63)), "Max": str(2 ** 63 - 1),
+    "Overflow": str(2 ** 63), "Underflow": str(-(2 ** 63) - 1), "Bad": "yesterday",
+    "Float": 1.5, "Bool": True, "List": [0], "Object": {}, "Signed": "+0000123",
+}
 
-def trial(engine, reference, config):
-    with running(engine, reference, config, ["--storage-port", "0"], None) as address:
-        users = [{"localId": "first"}, {"localId": "bad", "lastLoginAt": True}, {"localId": "last"}]
-        return request(address, ":batchCreate", {"users": users})
+
+def trial(address, index, case):
+    uid = f"row-{index}"
+    previous = f"old-{uid}@example.test"
+    status, result = request(address, ":batchCreate", {"users": [{"localId": uid, "email": previous}]})
+    assert status == 200 and not result.get("error"), result
+    field = case["Time"]
+    target = {"localId": uid, "email": f"new-{uid}@example.test"}
+    if field == "Both":
+        target.update(createdAt=VALUES[case["Value"]], lastLoginAt="invalid")
+    else:
+        target[field] = VALUES[case["Value"]]
+    if case["Context"] == "RowShape":
+        target["mfaInfo"] = [None]
+    if case["Context"] == "InvalidBytes":
+        target["salt"] = "!"
+    users = [{"localId": f"left-{uid}"}, {"localId": f"right-{uid}"}]
+    users.insert(("First", "Middle", "Last").index(case["Position"]), target)
+    status, response = request(address, ":batchCreate", {"users": users, "allowOverwrite": True})
+    lookup, result = request(address, ":lookup", {"localId": [u["localId"] for u in users]})
+    assert lookup == 200 and status in (200, 400), (case, status, lookup)
+    found = {item["localId"]: item.get("email") for item in result["users"]}
+    if status == 400:
+        assert found == {uid: previous}, (case, found)
+    else:
+        assert len(found) == 3
+    return status, response, found
+
+
+def run(engine, reference, config, cases, portctl):
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
+        return [trial(address, i, case) for i, case in enumerate(cases)]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--native", type=Path, default=ROOT / "build/femu_cli")
+    parser.add_argument("--portctl", type=Path)
     args = parser.parse_args()
+    with (ROOT / "verification/pict/auth-batch-millis.tsv").open() as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
-        profile(config, "Emulator")
-        rust = trial(args.reference.resolve(), True, config)
-        native = trial(args.native.resolve(), False, config)
-        assert rust == native, (rust, native)
+        for mode in ("Emulator", "Strict", "Exact"):
+            profile(config, mode)
+            cases = [row for row in rows if row["Profile"] == mode]
+            rust = run(args.reference.resolve(), True, config, cases, args.portctl)
+            native = run(args.native.resolve(), False, config, cases, args.portctl)
+            assert len(cases) == len(rust) == len(native)
+            for case, expected, result in zip(cases, rust, native):
+                assert expected == result, (case, expected, result)
+    print(f"{len(rows)} Auth batch timestamp decoding cases matched")
 
 
 if __name__ == "__main__":
