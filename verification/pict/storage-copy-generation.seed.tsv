@@ -18,3 +18,12 @@ emulator	copyTo	other	live	empty
 emulator	rewriteTo	same	live	overflow
 strict	copyTo	same	live	maximum
 emulator	rewriteTo	other	live	plus
+emulator	copyTo	same	live	repeated
+strict	rewriteTo	other	live	repeated
+emulator	rewriteTo	same	live	lastEmpty
+strict	copyTo	other	live	lastEmpty
+emulator	copyTo	other	live	tail
+strict	rewriteTo	same	deleted	tail
+emulator	rewriteTo	same	live	quoted
+strict	copyTo	other	live	quoted
+emulator	copyTo	other	live	text
