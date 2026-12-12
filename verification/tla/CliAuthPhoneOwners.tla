@@ -1,6 +1,6 @@
 ------------------------- MODULE CliAuthPhoneOwners -------------------------
 EXTENDS Naturals, FiniteSets
-CONSTANT Promote
+CONSTANTS Promote, CheckExtras
 Users == 1..3
 Smallest(S) == IF S = {} THEN 0 ELSE CHOOSE u \in S: \A v \in S: u <= v
 VARIABLES owners, primary, extras
@@ -16,4 +16,6 @@ Drop(u) == /\ u \in owners /\ owners' = owners \ {u}
 Next == (\E u \in Users: Add(u) \/ Drop(u)) \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 OwnersAgree == /\ primary = Smallest(owners) /\ extras = owners \ {primary}
+MaySet(u) == primary = 0 \/ (primary = u /\ (~CheckExtras \/ extras = {}))
+AssignmentAgrees == \A u \in Users: MaySet(u) = (owners \subseteq {u})
 =============================================================================

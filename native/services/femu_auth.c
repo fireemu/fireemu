@@ -3810,6 +3810,27 @@ static bool auth_phone_first_owner(femu_slice_t key, femu_slice_t uid, void *con
   return false;
 }
 
+static bool auth_phone_next_owner(const femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t phone, femu_slice_t *next) {
+  femu_slice_t empty = {0};
+  *next = empty;
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, auth_phone_owner_key(arena, phone, 0U, empty)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, auth_phone_owner_key(arena, phone, 1U, empty)};
+  if (lo.key.ptr == NULL || hi.key.ptr == NULL) return false;
+  (void)femu_btree_range_scan(tree, lo, hi, false, 0U, 1U, auth_phone_first_owner, next);
+  return true;
+}
+
+/* A phone number can be assigned only when it is free or the requester is its sole owner. */
+static const char *auth_phone_assignment_refusal(const femu_cow_btree_t *tree, femu_arena_t *arena,
+                                                 femu_slice_t phone, femu_slice_t key, femu_slice_t uid) {
+  femu_slice_t current, next;
+  if (key.ptr == NULL) return "";
+  if (!femu_btree_get(tree, key, &current)) return NULL;
+  if (!femu_slice_eq(current, uid)) return "PHONE_NUMBER_EXISTS";
+  if (!auth_phone_next_owner(tree, arena, phone, &next)) return "";
+  return next.ptr == NULL ? NULL : "PHONE_NUMBER_EXISTS";
+}
+
 static bool auth_phone_remove_owner(femu_cow_btree_t *tree, femu_arena_t *arena, femu_slice_t phone, femu_slice_t uid) {
   femu_slice_t key = auth_phone_key(arena, phone), current;
   if (key.ptr == NULL) return false;
@@ -3818,11 +3839,8 @@ static bool auth_phone_remove_owner(femu_cow_btree_t *tree, femu_arena_t *arena,
     femu_slice_t extra = auth_phone_owner_key(arena, phone, 0U, uid);
     return extra.ptr != NULL && femu_btree_remove(tree, extra, NULL) == FEMU_STORE_OK;
   }
-  femu_slice_t empty = {0}, next = {0};
-  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, auth_phone_owner_key(arena, phone, 0U, empty)};
-  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, auth_phone_owner_key(arena, phone, 1U, empty)};
-  if (lo.key.ptr == NULL || hi.key.ptr == NULL) return false;
-  (void)femu_btree_range_scan(tree, lo, hi, false, 0U, 1U, auth_phone_first_owner, &next);
+  femu_slice_t next;
+  if (!auth_phone_next_owner(tree, arena, phone, &next)) return false;
   if (next.ptr == NULL) return femu_btree_remove(tree, key, NULL) == FEMU_STORE_OK;
   next = femu_svc_arena_dup(arena, next);
   if (next.ptr == NULL) return false;
@@ -8083,8 +8101,7 @@ static bool auth_is_end_user_route(const femu_rest_path_t *rp) {
 
 /* The code of a phone sign-in (`sign_in_with_phone_number`): the session's record key and its number, or the
  * refusal ("" when out of memory). A code lives ten minutes, and one sent for a second factor signs nobody in by its
- * number (`verified.purpose != VerificationPurpose::SignIn`). Under strict an unknown session is
- * INVALID_SESSION_INFO (recording auth-account/phone#invalid-session-info). */
+ * number (`verified.purpose != VerificationPurpose::SignIn`). A consumed or unknown session is INVALID_SESSION_INFO. */
 static const char *auth_check_sign_in_code(const femu_services_t *svc,
                                            const femu_json_val_t *jb,
                                            femu_i128_t now,
@@ -8099,9 +8116,8 @@ static const char *auth_check_sign_in_code(const femu_services_t *svc,
   }
   *out_key = auth_vcode_key(arena, jsi->u.str_val);
   femu_slice_t vref;
-  if (out_key->ptr == NULL || !femu_btree_get(&svc->auth_store, *out_key, &vref)) {
-    return svc->profile.kind == FEMU_PROFILE_STRICT ? "INVALID_SESSION_INFO" : "SESSION_EXPIRED";
-  }
+  if (out_key->ptr == NULL) return "";
+  if (!femu_btree_get(&svc->auth_store, *out_key, &vref)) return "INVALID_SESSION_INFO";
   femu_slice_t vcopy = femu_svc_arena_dup(arena, vref);
   femu_json_val_t jv;
   if (femu_json_parse(vcopy, arena, &jv) != FEMU_JSON_OK || jv.kind != FEMU_JSON_OBJECT) return "";
@@ -11397,6 +11413,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (svc->profile.kind == FEMU_PROFILE_STRICT) return auth_reply_temporary_proof(svc, vkey, phone, now, arena, AUTH_OUT);
         return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
       }
+      const char *refusal = auth_phone_assignment_refusal(&svc->auth_store, arena, phone, pkey, sess_uid);
+      if (refusal != NULL) {
+        if (refusal[0] == '\0' || femu_btree_remove(&svc->auth_store, vkey, NULL) != FEMU_STORE_OK) return auth_reply_oom(arena, AUTH_OUT);
+        return auth_reply_invalid(arena, refusal, AUTH_OUT);
+      }
       bool found = false;
       if (!load_user_by_uid(&svc->auth_store, sess_uid, arena, &found, &urec, NULL) || !found) {
         return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
@@ -11511,6 +11532,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         bool pk_live = femu_btree_get(&svc->auth_store, pkey, &pk_owner);
         if (pk_live && !femu_slice_eq(pk_owner, live_u.uid)) {
           return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
+        }
+        if (has_tok) {
+          const char *refusal = auth_phone_assignment_refusal(&svc->auth_store, arena, phone, pkey, live_u.uid);
+          if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
         }
         /* Same rule as federated sign-in: a number removed while the hook ran must not be set back. */
         if (resolved_by_phone_index && (!pk_live || !femu_slice_eq(live_u.phone_number, phone))) {
@@ -12014,17 +12039,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
       }
     }
-    /* A number another account holds is refused (reference `update`: PHONE_NUMBER_EXISTS), the account's own
-     * is no conflict. */
-    if (urec.phone_number.len > 0U) {
-      femu_slice_t phone_owner;
-      femu_slice_t pk = auth_phone_key(arena, urec.phone_number);
-      if (pk.ptr == NULL) {
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (femu_btree_get(&svc->auth_store, pk, &phone_owner) && !femu_slice_eq(phone_owner, uid)) {
-        return auth_reply_invalid(arena, "PHONE_NUMBER_EXISTS", out_status, out_reason, out_content_type, out_body);
-      }
+    if (raw_phone.ptr != NULL && urec.phone_number.len > 0U) {
+      const char *refusal = auth_phone_assignment_refusal(&svc->auth_store, arena, urec.phone_number,
+                                                          auth_phone_key(arena, urec.phone_number), uid);
+      if (refusal != NULL) return refusal[0] == '\0' ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, refusal, AUTH_OUT);
     }
     /* An identity another account holds is refused, whether or not this request also unlinks it (`update`,
      * 11896-11903). */
