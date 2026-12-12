@@ -20,7 +20,7 @@ serve loop in process, so that mutation testing sees them.
 
 ## Mutation testing
 
-[targeted-mutation](https://pypi.org/project/targeted-mutation/) (TMT Python) 0.9.2 is pinned with hashes in
+[targeted-mutation](https://pypi.org/project/targeted-mutation/) (TMT Python) 0.11.0 is pinned with hashes in
 `requirements-mutation.txt`, which is the SDK lock of the fixture plus the tool:
 
 ```sh

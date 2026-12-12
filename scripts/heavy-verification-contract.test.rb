@@ -107,7 +107,7 @@ class HeavyVerificationContractTest < Minitest::Test
     assert_violation(REAL.sub('show "$ref_sha:tools/ci/critical-selection.py"', 'show "HEAD:tools/ci/critical-selection.py"'), "read the helper and the list from the ref")
     assert_violation(REAL.sub('--baseline tools/ci/tmt-baseline.txt', ''), "expected packages, baseline and critical lists")
     assert_violation(sub_last(REAL, '--critical tools/ci/mutation-critical.txt', ''), "expected packages, baseline and critical lists")
-    assert_violation(REAL.sub("cargo install targeted-mutation --version '=0.27.0' --locked", "cargo install targeted-mutation"), "pinned targeted-mutation 0.27.0")
+    assert_violation(REAL.sub("cargo install targeted-mutation --version '=0.27.1' --locked", "cargo install targeted-mutation"), "pinned targeted-mutation 0.27.1")
   end
 
   def test_a_wider_token_is_refused

@@ -5,7 +5,7 @@
 Install the version used by the workspace campaign runner:
 
 ```bash
-cargo install targeted-mutation --version '=0.27.0' --locked
+cargo install targeted-mutation --version '=0.27.1' --locked
 ```
 
 Run mutation tests from an independent, credential-free checkout in a loopback-only sandbox. On a Fireemu development machine, use the local mutation sandbox and run its guard before executing mutants. Give direct invocations their own work directory. TMT sets both Cargo output directories inside it. Keep the paths outside the source checkout so reports and caches stay out of later scans.
@@ -81,7 +81,7 @@ Retain the tool version, source commit, selection diff, reviewed list, test argu
 
 ## Rust: scheduled runs on GitHub
 
-`heavy-verification.yml` runs targeted mutation testing (`cargo tmt` 0.27.0 via `tools/ci/tmt-ci-run.py`) on a schedule, on the default branch only. All three runs reuse the `mutants` package-matrix job and `tools/ci/tmt-summary.py` merge; they only choose which packages and scopes to analyse.
+`heavy-verification.yml` runs targeted mutation testing (`cargo tmt` 0.27.1 via `tools/ci/tmt-ci-run.py`) on a schedule, on the default branch only. All three runs reuse the `mutants` package-matrix job and `tools/ci/tmt-summary.py` merge; they only choose which packages and scopes to analyse.
 
 | Run | When | What is analysed | A new finding |
 | --- | --- | --- | --- |
@@ -108,7 +108,7 @@ pnpm -C ui mutation -- --since "$(git merge-base origin/main HEAD)" --undo-chang
 pnpm -C ui mutation -- src/lib/rtdbTree.ts --test src/lib/rtdbTree.test.ts --mutators full
 ```
 
-The UI pins `targeted-mutation` 0.11.8 in `ui/package.json` and `ui/pnpm-lock.yaml`. Rerun `pnpm -C ui mutation:sanity` after Vitest or dependency upgrades.
+The UI pins `targeted-mutation` 0.12.0 in `ui/package.json` and `ui/pnpm-lock.yaml`. Rerun `pnpm -C ui mutation:sanity` after Vitest or dependency upgrades.
 
 For targeted Playwright analysis, supply a Playwright config with a managed `webServer` that serves the UI from TMT's temporary source copy. The ordinary Playwright config uses the daemon's prebuilt UI assets. For mutation runs, serve the copied sources through Vite, forward `/ui/api` to the local daemon, and provide the runtime bootstrap that the daemon normally injects. Select the relevant spec with `--test` and pass `--runner playwright --mutators targeted` to `pnpm -C ui mutation`.
 
@@ -121,7 +121,7 @@ The Test World helpers under `sdks/` use the targeted-mutation implementation of
 | SDK | Tool | Command |
 | --- | --- | --- |
 | `sdks/go/fireemu` | `targeted-mutation-go` 0.9.9 (`go install github.com/t-k/targeted-mutation-go/cmd/targeted-mutation-go@v0.9.9`) | `targeted-mutation-go analyze ./...` |
-| `sdks/python/fireemu_testing` | `targeted-mutation` 0.9.1 from PyPI, in a virtual environment that also holds `pytest` and the SDK (`pip install 'targeted-mutation==0.9.1' 'pytest>=8,<10' -e .`) | `tmtpy analyze .` |
+| `sdks/python/fireemu_testing` | `targeted-mutation` 0.11.0 from PyPI, in a virtual environment that also holds `pytest` and the SDK (`pip install 'targeted-mutation==0.11.0' 'pytest>=8,<10' -e .`) | `tmtpy analyze .` |
 | `sdks/swift` | `targeted-mutation-swift` 0.9.7 (release archive of `t-k/targeted-mutation-swift`) | `targeted-mutation-swift analyze . --timeout-as-killed` |
 
 The Swift run passes `--timeout-as-killed` because a mutant that never accepts the ready file makes the lifecycle tests wait for the startup timeout. A survivor that no test can tell apart (for example the exact instant of a deadline) carries a `tmt:ignore` comment with its reason on the line above; do not add one for a survivor a test could kill.

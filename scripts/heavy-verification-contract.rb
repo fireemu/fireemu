@@ -175,9 +175,9 @@ def violations(source, toolchain_channel: nil, lock: ActionsLockContract.read(RO
     merge["run"].to_s.include?('"${extra[@]}"')
   errors << "the summary upload must fail when there is no summary (if-no-files-found: error)" unless upload && upload.dig("with", "if-no-files-found") == "error"
   tmt_install = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["name"].to_s == "install pinned targeted-mutation" }
-  errors << "mutants must install pinned targeted-mutation 0.27.0" unless tmt_install &&
-    tmt_install["run"].to_s.include?("cargo install targeted-mutation --version '=0.27.0' --locked") &&
-    tmt_install["run"].to_s.include?('cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.27.0"')
+  errors << "mutants must install pinned targeted-mutation 0.27.1" unless tmt_install &&
+    tmt_install["run"].to_s.include?("cargo install targeted-mutation --version '=0.27.1' --locked") &&
+    tmt_install["run"].to_s.include?('cargo tmt --version | tee /dev/stderr | grep -qx "cargo-tmt 0.27.1"')
   tmt_run_step = (workflow.dig("jobs", "mutants", "steps") || []).find { |step| step["name"].to_s == "run cargo tmt for this package" }
   errors << "mutants must run tools/ci/tmt-ci-run.py with critical/weekly/diff selection" unless tmt_run_step &&
     tmt_run_step["run"].to_s.include?("python3 tools/ci/tmt-ci-run.py") &&
