@@ -1,3 +1,4 @@
+#include "femu_wc_document_resume_policy.h"
 #include "femu_tx_pal.h"
 #include "femu_pipeline_pal.h"
 #include "femu_storage_pal.h"
@@ -18919,6 +18920,8 @@ typedef struct {
 
 struct femu_grpc_listen_stream {
   femu_grpc_appcheck_context_t *appcheck;
+  bool webchannel;
+  uint8_t wc_database_tag[8];
   bool bound_db;
   uint64_t incarnation;
   char *project_id;
@@ -18964,6 +18967,52 @@ femu_grpc_listen_stream_t *femu_services_listen_stream_create(const femu_service
   if (ls == NULL) return NULL;
   ls->incarnation = svc != NULL ? svc->db_incarnation : 1ULL;
   return ls;
+}
+
+femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(const femu_services_t *svc) {
+  femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(svc);
+  if (ls != NULL) ls->webchannel = true;
+  return ls;
+}
+
+/* The token authenticates a version and, in strict mode, the issuance timestamp
+ * and a nonce. The scope tag is an HMAC input rather than a client-visible field. */
+enum {
+  WC_TOKEN_BODY = 32U,
+  WC_TOKEN_MAC = 16U,
+  WC_TOKEN_BYTES = WC_TOKEN_BODY + WC_TOKEN_MAC,
+};
+
+static void wc_listen_token_mac(const femu_services_t *svc, const uint8_t *body,
+                                const uint8_t scope[8], uint8_t mac[32]) {
+  uint8_t signed_data[8U + WC_TOKEN_BODY + 8U];
+  memcpy(signed_data, "wclisten", 8U);
+  memcpy(signed_data + 8U, body, WC_TOKEN_BODY);
+  memcpy(signed_data + 8U + WC_TOKEN_BODY, scope, 8U);
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(signed_data, sizeof(signed_data)), mac);
+}
+
+static bool wc_listen_token_issue(const femu_services_t *svc, const uint8_t scope[8],
+                                  femu_timestamp_t read_time, uint8_t out[WC_TOKEN_BYTES]) {
+  memset(out, 0, WC_TOKEN_BODY);
+  femu_tx_pack_u64_be(out, svc->mutation_seq);
+  if (svc->profile.enforce_limits) {
+    femu_tx_pack_u64_be(out + 8U, (uint64_t)read_time.seconds);
+    femu_tx_pack_u64_be(out + 16U, (uint64_t)read_time.nanos);
+    if (!svc_csprng_bytes(out + 24U, 8U)) return false;
+  }
+  uint8_t mac[32];
+  wc_listen_token_mac(svc, out, scope, mac);
+  memcpy(out + WC_TOKEN_BODY, mac, WC_TOKEN_MAC);
+  return true;
+}
+
+static bool wc_listen_token_matches(const femu_services_t *svc, femu_slice_t token, const uint8_t scope[8]) {
+  if (token.len != WC_TOKEN_BYTES) return false;
+  uint8_t mac[32];
+  wc_listen_token_mac(svc, token.ptr, scope, mac);
+  return femu_ct_slice_eq(femu_slice_from_bytes(token.ptr + WC_TOKEN_BODY, WC_TOKEN_MAC),
+                          femu_slice_from_bytes(mac, WC_TOKEN_MAC));
 }
 
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls) {
@@ -19819,6 +19868,14 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
       memcpy(tbuf, pre, 17U);
       if (ls->project_id_len > 0U) memcpy(tbuf + 17U, ls->project_id, ls->project_id_len);
       if (ls->database_id_len > 0U) memcpy(tbuf + 17U + ls->project_id_len, ls->database_id, ls->database_id_len);
+      if (ls->webchannel) {
+        uint8_t db_hash[32];
+        /* A reserved discriminator keeps global and document scopes distinct. */
+        tbuf[16] = 2U;
+        femu_sha256(femu_slice_from_bytes(tbuf, tot - raw_t.len), db_hash);
+        memcpy(ls->wc_database_tag, db_hash, sizeof(ls->wc_database_tag));
+        tbuf[16] = pre[16];
+      }
       if (raw_t.len > 0U) memcpy(tbuf + 17U + ls->project_id_len + ls->database_id_len, raw_t.ptr, raw_t.len);
       uint8_t thash[32];
       femu_sha256(femu_slice_from_bytes(tbuf, tot), thash);
@@ -19839,15 +19896,59 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
     memcpy(rtok_buf + 8U, slot->target_tag8, 8U);
     femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
+    uint8_t wc_global_buf[WC_TOKEN_BYTES];
+    uint8_t wc_current_buf[WC_TOKEN_BYTES];
+    femu_slice_t current_token = rtok;
+    femu_slice_t global_token = rtok;
+    femu_timestamp_t resume_time = read_ts;
     bool skip_all_initial = false;
     bool emit_reset_first = false;
-    if (has_resume_tok) {
+    if (ls->webchannel) {
+      bool strict = svc->profile.enforce_limits;
+      if (resume_tok_sl.ptr != NULL) {
+        bool valid = wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
+            (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8));
+        uint64_t version = valid ? femu_tx_unpack_u64_be(resume_tok_sl.ptr) : 0U;
+        uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, svc->mutation_seq);
+        if (action == FEMU_WC_RESUME_REFUSE) {
+          listen_target_clear(slot);
+          if (!encode_listen_target_change_frame(&wire, arena, 2U /* REMOVE */, &tid, 1U, true,
+                  FEMU_GRPC_INVALID_ARGUMENT, "bad resume token", (femu_slice_t){0}, false, read_ts) ||
+              !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
+            sbuf_free(&wire);
+            *out_grpc_status = FEMU_GRPC_INTERNAL;
+            *out_grpc_msg = "Out of memory";
+          } else {
+            *out_grpc_status = FEMU_GRPC_OK;
+            *out_grpc_msg = "";
+          }
+          return true;
+        }
+        skip_all_initial = action == FEMU_WC_RESUME_ACCEPT;
+        emit_reset_first = action == FEMU_WC_RESUME_RESET;
+        if (skip_all_initial && strict) {
+          uint64_t seconds = femu_tx_unpack_u64_be(resume_tok_sl.ptr + 8U);
+          resume_time.seconds = seconds <= INT64_MAX ? (int64_t)seconds : -1 - (int64_t)(UINT64_MAX - seconds);
+          resume_time.nanos = (int32_t)femu_tx_unpack_u64_be(resume_tok_sl.ptr + 16U);
+        }
+      }
+      if (!wc_listen_token_issue(svc, ls->wc_database_tag, read_ts, wc_global_buf) ||
+          (!strict && !wc_listen_token_issue(svc, slot->target_tag8, read_ts, wc_current_buf))) {
+        listen_target_clear(slot);
+        sbuf_free(&wire);
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Could not issue Listen token";
+        return true;
+      }
+      global_token = femu_slice_from_bytes(wc_global_buf, sizeof(wc_global_buf));
+      current_token = strict ? global_token : femu_slice_from_bytes(wc_current_buf, sizeof(wc_current_buf));
+    } else if (has_resume_tok) {
       if (resume_tok_sl.len == 16U &&
           femu_tx_unpack_u64_be(resume_tok_sl.ptr) == svc->mutation_seq &&
           memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0) {
         skip_all_initial = true;
       } else {
-        /* Mutations/deletions or target/DB mismatch: emit `RESET` (`4`) so client syncs cleanly! */
+        /* Mutations/deletions or target/DB mismatch: emit RESET so the client synchronizes. */
         emit_reset_first = true;
       }
     } else if (has_resume_rt) {
@@ -19860,21 +19961,26 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
       ok_frames = encode_listen_target_change_frame(
           &wire, arena, 4U /* RESET */, &tid, 1U, false, 0U, NULL, femu_slice_from_bytes(NULL, 0U), false, read_ts);
     }
+    if (ok_frames && ls->webchannel && skip_all_initial) {
+      femu_slice_t origin = svc->profile.enforce_limits ? resume_tok_sl : global_token;
+      ok_frames = encode_listen_target_change_frame(
+          &wire, arena, 0U /* NO_CHANGE */, NULL, 0U, false, 0U, NULL, origin, true, resume_time);
+    }
     if (!skip_all_initial) {
       for (size_t i = 0U; ok_frames && i < dcnt; i++) {
         ok_frames = encode_listen_doc_change_frame(&wire, arena, &docs[i], &tid, 1U, NULL, 0U);
       }
     }
-    if (ok_frames && (has_resume_tok || has_resume_rt)) {
+    if (ok_frames && !ls->webchannel && (has_resume_tok || has_resume_rt)) {
       ok_frames = encode_listen_existence_filter_frame(&wire, arena, tid, dcnt);
     }
     if (ok_frames) {
       ok_frames = encode_listen_target_change_frame(
-          &wire, arena, 3U /* CURRENT */, &tid, 1U, false, 0U, NULL, rtok, true, read_ts);
+          &wire, arena, 3U /* CURRENT */, &tid, 1U, false, 0U, NULL, current_token, true, read_ts);
     }
     if (ok_frames) {
       ok_frames = encode_listen_target_change_frame(
-          &wire, arena, 0U /* NO_CHANGE */, NULL, 0U, false, 0U, NULL, rtok, true, read_ts);
+          &wire, arena, 0U /* NO_CHANGE */, NULL, 0U, false, 0U, NULL, global_token, true, read_ts);
     }
     if (once && ok_frames) {
       listen_target_clear(slot);
@@ -20130,6 +20236,16 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   }
 
   if (emitted_any) {
+    uint8_t wc_global_buf[WC_TOKEN_BYTES];
+    if (ls->webchannel) {
+      if (!wc_listen_token_issue(svc, ls->wc_database_tag, read_ts, wc_global_buf)) {
+        sbuf_free(&wire);
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Could not issue Listen token";
+        return true;
+      }
+      rtok = femu_slice_from_bytes(wc_global_buf, sizeof(wc_global_buf));
+    }
     if (!encode_listen_target_change_frame(
             &wire, arena, 0U /* NO_CHANGE */, NULL, 0U, false, 0U, NULL, rtok, true, read_ts)) {
       sbuf_free(&wire);
@@ -20161,12 +20277,12 @@ static bool wc_listen_known_keys(const femu_json_val_t *object, const char *cons
 
 static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target) {
   if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
-  static const char *const keys[] = {"documents", "targetId", "query", "resumeToken", "readTime", "once", "expectedCount"};
+  static const char *const keys[] = {"documents", "targetId", "resumeToken", "query", "readTime", "once", "expectedCount"};
   if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
   const femu_json_val_t *doc = femu_json_object_get(add, femu_slice_from_cstr("documents"));
   const femu_json_val_t *query = femu_json_object_get(add, femu_slice_from_cstr("query"));
   if (doc && query) return FEMU_GRPC_INVALID_ARGUMENT;
-  for (size_t i = 2U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+  for (size_t i = 3U; i < sizeof(keys) / sizeof(keys[0]); i++) {
     if (femu_json_object_get(add, femu_slice_from_cstr(keys[i]))) return FEMU_GRPC_UNIMPLEMENTED;
   }
   const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
@@ -20176,6 +20292,15 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
     return FEMU_GRPC_INVALID_ARGUMENT;
   if (list->u.array_val.count != 1U) return FEMU_GRPC_UNIMPLEMENTED;
   if (list->u.array_val.items[0].kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+  const femu_json_val_t *token = femu_json_object_get(add, femu_slice_from_cstr("resumeToken"));
+  femu_slice_t raw_token = {0};
+  bool has_token = token && token->kind != FEMU_JSON_NULL;
+  if (has_token) {
+    if (token->kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+    femu_crypto_err_t error = femu_base64_std_decode(token->u.str_val, arena, &raw_token);
+    if (error == FEMU_CRYPTO_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
+    if (error != FEMU_CRYPTO_OK) return FEMU_GRPC_INVALID_ARGUMENT;
+  }
   femu_slice_t name = list->u.array_val.items[0].u.str_val;
   svc_buf_t documents;
   sbuf_init(&documents, arena, 128U);
@@ -20185,6 +20310,9 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
       sbuf_put(target, documents.buf, documents.len) && sbuf_put_byte(target, 40U) &&
       sbuf_put_varint(target, (uint64_t)id->u.int64_val);
   sbuf_free(&documents);
+  if (ok && has_token) {
+    ok = sbuf_put_tag_len(target, 4U, raw_token.len) && sbuf_put(target, raw_token.ptr, raw_token.len);
+  }
   return ok ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
 }
 

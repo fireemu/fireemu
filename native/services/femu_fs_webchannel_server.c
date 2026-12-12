@@ -341,7 +341,7 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
       }
       free(listen->opening_token);
       listen->opening_token = NULL;
-      listen->stream = femu_services_listen_stream_create(&st->srv->services);
+      listen->stream = femu_services_wc_listen_stream_create(&st->srv->services);
       if (!listen->stream) {
         code = FEMU_GRPC_RESOURCE_EXHAUSTED;
         message = "Out of memory";
