@@ -593,24 +593,40 @@ const femu_session_snapshots_t *femu_session_scope_snapshots(const femu_session_
 
 /* --- The daemon's checkpoints, reset and restore --- */
 
+typedef struct {
+  scope_sel_t selection;
+  femu_cow_btree_t *view;
+  bool failed;
+} storage_capture_t;
+
+static bool exclude_named_storage(femu_slice_t key, femu_slice_t value, void *ctx) {
+  (void)value;
+  storage_capture_t *capture = ctx;
+  if (!sel_match(&capture->selection, key)) return true;
+  bool removed = false;
+  if (femu_btree_remove(capture->view, key, &removed) != FEMU_STORE_OK || !removed) {
+    capture->failed = true;
+    return false;
+  }
+  return true;
+}
+
 bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_cow_btree_t *out) {
   const femu_cow_btree_t *live = &svc->storage_store;
   const femu_session_registry_t *reg = scope_registry(svc);
   femu_btree_fork_view(live, out);
   if (reg == NULL || femu_sessions_count(reg) < 2U) return true;
 
-  femu_arena_t arena;
-  if (femu_arena_init(&arena, 4096U)) {
-    scope_sel_t sel = {FEMU_SESSION_TREE_STORAGE, reg, femu_slice_from_bytes(NULL, 0U)};
-    bool ok = scope_replace(NULL, out, &sel, &arena);
-    femu_arena_destroy(&arena);
-    if (ok) {
-      out->commit_version = live->commit_version;
-      return true;
-    }
+  /* The live root keeps every borrowed key alive while removals copy paths in the private view. */
+  storage_capture_t capture = {{FEMU_SESSION_TREE_STORAGE, reg, femu_slice_from_bytes(NULL, 0U)}, out, false};
+  const femu_range_bound_t all = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
+  size_t visited = femu_btree_range_scan(live, all, all, false, 0U, 0U, exclude_named_storage, &capture);
+  if (capture.failed || visited != live->entry_count) {
+    femu_btree_destroy(out);
+    return false;
   }
-  femu_btree_destroy(out);
-  return false;
+  out->commit_version = live->commit_version;
+  return true;
 }
 
 bool femu_session_scope_carry_named(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *next) {

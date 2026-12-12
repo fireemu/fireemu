@@ -37,8 +37,68 @@
 static FEMU_TEST_NOINLINE void test_mut_storage_appcheck_boundaries(void) {
 }
 
+#include "femu_session_scope.h"
+
+typedef struct {
+  femu_btree_attachment_t attachment;
+  size_t references;
+} capture_attachment_t;
+
+static void capture_retain(femu_btree_attachment_t *attachment) {
+  ((capture_attachment_t *)attachment)->references++;
+}
+
+static void capture_release(femu_btree_attachment_t *attachment) {
+  capture_attachment_t *owner = (capture_attachment_t *)attachment;
+  CHECK(owner->references > 0U);
+  owner->references--;
+}
+
+static void check_storage_capture_across_leaves(void) {
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, NULL));
+  femu_session_registry_t *registry = femu_sessions_create("demo-main", true);
+  CHECK(registry != NULL);
+  svc.profile.auth_sessions = registry;
+  femu_session_request_t request = {.has_project = true, .project = femu_slice_from_cstr("demo-other")};
+  CHECK(femu_sessions_add(registry, &request, NULL, 0U) == 200U);
+  femu_cow_btree_t *live = &svc.storage_store;
+  capture_attachment_t data = {{capture_retain, capture_release, 31U}, 0U};
+  const femu_slice_t value = femu_slice_from_cstr("payload");
+  const size_t count = 4U * FEMU_BTREE_MAX_KEYS;
+  for (size_t i = 0U; i < count; ++i) {
+    char key[80];
+    int n = snprintf(key, sizeof(key), "obj/%s.appspot.com/item-%03zu", i % 2U ? "demo-main" : "demo-other", i);
+    CHECK(n > 0 && (size_t)n < sizeof(key));
+    CHECK(femu_btree_upsert_attached(live, femu_slice_from_cstr(key), value, &data.attachment, NULL) == FEMU_STORE_OK);
+  }
+  const femu_btree_node_t *root = live->root;
+  const uint64_t version = live->commit_version;
+  femu_cow_btree_t view;
+  CHECK(femu_session_scope_stage_default_storage(&svc, &view));
+  CHECK(view.entry_count == count / 2U && view.commit_version == version);
+  CHECK(live->root == root && live->entry_count == count && live->commit_version == version);
+  CHECK(data.references == count);
+  femu_services_destroy(&svc);
+  CHECK(data.references == count / 2U);
+  for (size_t i = 0U; i < count; ++i) {
+    char key[80];
+    int n = snprintf(key, sizeof(key), "obj/%s.appspot.com/item-%03zu", i % 2U ? "demo-main" : "demo-other", i);
+    CHECK(n > 0 && (size_t)n < sizeof(key));
+    femu_slice_t payload;
+    femu_btree_attachment_t *attachment = NULL;
+    bool found = femu_btree_get_attached(&view, femu_slice_from_cstr(key), &payload, &attachment);
+    CHECK(found == (i % 2U != 0U));
+    if (found) CHECK(attachment == &data.attachment && femu_slice_eq(payload, value));
+  }
+  femu_btree_destroy(&view);
+  CHECK(data.references == 0U);
+  femu_sessions_destroy(registry);
+}
+
 /* A filtered checkpoint retains the original revision and the default entries, even on overwrite. */
 static FEMU_TEST_NOINLINE void test_mut_storage_default_capture(void) {
+  check_storage_capture_across_leaves();
   femu_services_t svc;
   CHECK(femu_services_init(&svc, NULL));
   femu_cow_btree_t *live = &svc.storage_store;
