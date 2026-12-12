@@ -1990,6 +1990,9 @@ static int cmp_map_entry_key(const void *a, const void *b) {
   return femu_slice_cmp(ea->key, eb->key);
 }
 
+static bool map_set_child(femu_value_t *map, const femu_slice_t *segs, size_t seg_cnt,
+                          const femu_value_t *new_val, femu_arena_t *arena, femu_value_t sub_map);
+
 static bool map_set_path(femu_value_t *map,
                          const femu_slice_t *segs,
                          size_t seg_cnt,
@@ -2053,7 +2056,16 @@ static bool map_set_path(femu_value_t *map,
   } else if (new_val == NULL) {
     return true;
   }
+  return map_set_child(map, segs, seg_cnt, new_val, arena, sub_map);
+}
+
+static bool map_set_child(femu_value_t *map, const femu_slice_t *segs, size_t seg_cnt,
+                          const femu_value_t *new_val, femu_arena_t *arena, femu_value_t sub_map) {
+  /* A successful edit replaces the entry array even when deleting its last element.
+   * A missing descendant leaves it unchanged, so no ancestor needs a copy. */
+  const femu_map_entry_t *original = sub_map.u.map_val.entries;
   if (!map_set_path(&sub_map, segs + 1U, seg_cnt - 1U, new_val, arena)) return false;
+  if (new_val == NULL && sub_map.u.map_val.entries == original) return true;
   return map_set_path(map, segs, 1U, &sub_map, arena);
 }
 

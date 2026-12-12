@@ -952,3 +952,7 @@ The Enterprise pipeline source check treats an absent repeated stages field or J
 ### Storage list cursors with matchGlob
 
 For a non-versioned strict GCS list with a glob, the continuation token bounds original object names before delimiter folding. PAL verifies the choice between original names, folded keys and an inactive cursor. CBMC checks the decision over all flag combinations. The HTTP parser, byte comparison and listing loop remain outside this proof. Public comparisons cover prefix boundaries, delimiter folding and page continuation.
+
+### Missing nested field removals
+
+A successful child edit replaces its entry array, including removal of the final key. When a deletion leaves the array unchanged, the caller can retain its parent. The CBMC no-allocation harness starts after the parent lookup with an empty child and two path components. It asserts that no call to the allocator is reachable and that the edit succeeds. The harness does not verify the lookup through a populated value union. A REST service test checks equal arena consumption for 64 missing leaf and missing parent removals. REST and gRPC comparisons exercise populated maps, repeated removals and sort order.

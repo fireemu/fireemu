@@ -9,7 +9,20 @@
 #include "../../native/base/femu_utf8.c"
 #include "../../native/codec/generated/FemuPbWire.c"
 #include "../../native/json/femu_json.c"
+#ifdef FEMU_PROVE_MISSING_CHILD
+/* The first allocation is itself a violation, regardless of allocator behavior. */
+static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
+  (void)arena;
+  (void)bytes;
+  assert(0 && "missing child deletion must not allocate");
+  return NULL;
+}
+#define femu_arena_alloc unexpected_allocation
+#endif
 #include "../../native/services/femu_services.c"
+#ifdef FEMU_PROVE_MISSING_CHILD
+#undef femu_arena_alloc
+#endif
 
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
   assert(femu_pipeline_source_status(stage, false) == (stage ? 0U : 400U));
@@ -36,3 +49,17 @@ void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, s
   assert(doc.fields_map.u.map_val.count == 0U);
   femu_arena_destroy(&arena);
 }
+
+#ifdef FEMU_PROVE_MISSING_CHILD
+void proof_pipeline_missing_child(void) {
+  femu_arena_t arena = {0};
+  femu_value_t child = {.kind = FEMU_VAL_MAP};
+  /* Start after the parent lookup. CBMC 6.11 loses entry pointers across the value union. */
+  femu_value_t root = {.kind = FEMU_VAL_MAP};
+  femu_slice_t path[] = {femu_slice_from_cstr("v"), femu_slice_from_cstr("x")};
+  size_t used = arena.total_used;
+  assert(map_set_child(&root, path, 2U, NULL, &arena, child));
+  assert(root.u.map_val.count == 0U);
+  assert(arena.total_used == used);
+}
+#endif

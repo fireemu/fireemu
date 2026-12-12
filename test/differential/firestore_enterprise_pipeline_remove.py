@@ -40,5 +40,5 @@ def chain(row, remove, offset, limit, sort):
     middle = {"adjacent": [], "offset": [offset(1)], "limit": [limit], "empty": [offset(2)],
               "third": [remove("v.x")], "sortName": [sort("__name__", "ascending")],
               "sortV": [sort("v", "descending")]}
-    padding = [remove("missing")] * (int(row.get("Depth", 4)) - 4)
+    padding = [remove("v.missing")] * (int(row.get("Depth", 4)) - 4)
     return [remove(row["First"]), *padding, *middle[row["Between"]], remove(row["Second"])]

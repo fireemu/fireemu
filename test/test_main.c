@@ -19741,7 +19741,43 @@ static bool fsc_is(femu_slice_t body, const char *exact) {
 #define FSC_DOCS "/v1/projects/p1/databases/(default)/documents"
 #define FSC_NAME "projects/p1/databases/(default)/documents"
 
+static void check_pipeline_missing_removals(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  svc.profile.firestore_enterprise = true;
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+  const char *doc = "{\"fields\":{\"v\":{\"mapValue\":{\"fields\":{\"keep\":{\"integerValue\":\"1\"}}}}}}";
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", doc, &body) == 200U);
+  size_t bytes[2];
+  for (size_t i = 0U; i < 2U; i++) {
+    femu_arena_reset_state(&arena);
+    char request[8192] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}";
+    size_t used = strlen(request);
+    for (size_t stage = 0U; stage < 64U; stage++) {
+      int n = snprintf(request + used, sizeof(request) - used,
+                       ",{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"%s\"}]}", i ? "v.absent" : "x.absent");
+      CHECK(n > 0 && (size_t)n < sizeof(request) - used);
+      used += (size_t)n;
+    }
+    CHECK(sizeof(request) - used >= sizeof("]}}}"));
+    memcpy(request + used, "]}}}", sizeof("]}}}"));
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    CHECK(fsc_has(body, "\"keep\""));
+    bytes[i] = arena.total_used;
+  }
+  CHECK(bytes[1] == bytes[0]);
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_collection(void) {
+  check_pipeline_missing_removals();
   CHECK(!femu_pipeline_batch_cut(1048560U, 0U, true));
   CHECK(femu_pipeline_batch_cut(1048561U, 0U, true));
   CHECK(femu_pipeline_sat_add(UINT64_MAX - 1U, 2U) == UINT64_MAX);
