@@ -17,3 +17,7 @@ Strict	Malformed	Last
 Strict	Array	Only
 Strict	Null	Only
 Exact	Object	Last
+Strict	Deep	Last
+Emulator	TooDeep	Last
+Exact	Overflow	First
+Emulator	Expansion	Only

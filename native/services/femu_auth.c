@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_stored_json.h"
 #include "femu_json_attributes.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_auth_batch_sanity.h"
@@ -604,7 +605,11 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
   }
   if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT) {
     femu_slice_t cj;
-    if (femu_json_write(u->custom_claims, arena, &cj) != FEMU_JSON_OK) {
+    femu_json_err_t err = femu_json_write(u->custom_claims, arena, &cj);
+    if (err == FEMU_JSON_ERR_NUMBER_RANGE && u->custom_attributes_text.ptr != NULL) {
+      err = femu_json_write_attributes(u->custom_claims, arena, &cj);
+    }
+    if (err != FEMU_JSON_OK) {
       femu_sbuf_free(&b);
       return false;
     }
@@ -950,7 +955,7 @@ static bool auth_put_stored_account_info(femu_sbuf_t *b,
   // tmt:ignore[comparison-boundary,comparison-negation,integer-threshold] copy.ptr is NULL only when the allocation fails (empty text gets a one-byte buffer)
   if (stored_json.len > 0U && copy.ptr == NULL) return false;
   femu_json_val_t parsed;
-  if (femu_json_parse(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return true;
+  if (femu_auth_parse_stored_user(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return true;
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
   if (comma_before) (void)femu_sbuf_put_byte(b, ',');
@@ -974,7 +979,7 @@ bool load_user_by_uid(const femu_cow_btree_t *tree,
   femu_slice_t copy = femu_svc_arena_dup(arena, ref);
   if (ref.len > 0U && copy.ptr == NULL) return false;
   femu_json_val_t ju;
-  if (femu_json_parse(copy, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) return false;
+  if (femu_auth_parse_stored_user(copy, arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) return false;
   parse_stored_user(&ju, out_rec);
   if (out_raw_copy != NULL) *out_raw_copy = copy;
   *out_found = true;
@@ -5393,7 +5398,9 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   if (action == 1U) {
     femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(*claims));
     if (claims == NULL) return "out of memory";
-    femu_json_err_t err = femu_json_parse(attributes, arena, claims);
+    /* Rust accepts syntactically valid exponents outside the finite binary64 range. */
+    femu_json_parse_opts_t options = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
+    femu_json_err_t err = femu_json_parse_ex(attributes, arena, options, claims, NULL);
     if (err == FEMU_JSON_ERR_OOM) return "out of memory";
     if (err != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) return invalid;
     for (size_t i = 0U; i < claims->u.object_val.count; i++) {
@@ -5508,7 +5515,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
     return false;
   }
   femu_json_val_t parsed;
-  if (femu_json_parse(value, export->arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) {
+  if (femu_auth_parse_stored_user(value, export->arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) {
     export->error = "invalid stored Auth account";
     return false;
   }
@@ -5551,7 +5558,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
   if (export.count > 1U) qsort(export.items, export.count, sizeof(*export.items), auth_artifact_item_cmp);
   for (size_t i = 0U; i < export.count; i++) {
     femu_json_val_t parsed;
-    if (femu_json_parse(export.items[i].value, arena, &parsed) != FEMU_JSON_OK) {
+    if (femu_auth_parse_stored_user(export.items[i].value, arena, &parsed) != FEMU_JSON_OK) {
       femu_sbuf_free(&output);
       return "invalid stored Auth account";
     }
@@ -5987,7 +5994,7 @@ static bool auth_query_emit(femu_slice_t key, femu_slice_t value, void *opaque) 
   auth_query_output_t *out = opaque;
   femu_sbuf_t *body = out->body;
   femu_json_val_t stored;
-  femu_json_err_t parsed = femu_json_parse(value, body->arena, &stored);
+  femu_json_err_t parsed = femu_auth_parse_stored_user(value, body->arena, &stored);
   if (parsed == FEMU_JSON_ERR_OOM) {
     body->oom = true;
     return false;
@@ -6146,7 +6153,7 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
   size_t matched = 0U;
   for (size_t i = 0U; i < sc.count; i++) {
     femu_json_val_t stored;
-    if (femu_json_parse(sc.vals[i], arena, &stored) != FEMU_JSON_OK || stored.kind != FEMU_JSON_OBJECT) continue;
+    if (femu_auth_parse_stored_user(sc.vals[i], arena, &stored) != FEMU_JSON_OK || stored.kind != FEMU_JSON_OBJECT) continue;
     parse_stored_user(&stored, &rows[matched].rec);
     if (!auth_query_matches(&rows[matched].rec, selector, selected)) continue;
     rows[matched].field = field;
@@ -7258,7 +7265,7 @@ static bool auth_emulator_totp_codes(const femu_services_t *svc,
   size_t emitted = 0U;
   for (size_t i = 0U; i < sc.count; i++) {
     femu_json_val_t ju;
-    if (femu_json_parse(sc.vals[i], arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) continue;
+    if (femu_auth_parse_stored_user(sc.vals[i], arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) continue;
     auth_user_rec_t u;
     memset(&u, 0, sizeof(u));
     parse_stored_user(&ju, &u);
@@ -9191,7 +9198,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     for (size_t i = 0U; i < take; i++) {
       bool written = false;
       femu_json_val_t stored_user;
-      if (strict_download && femu_json_parse(sc.vals[st + i], arena, &stored_user) == FEMU_JSON_OK && stored_user.kind == FEMU_JSON_OBJECT) {
+      if (strict_download && femu_auth_parse_stored_user(sc.vals[st + i], arena, &stored_user) == FEMU_JSON_OK && stored_user.kind == FEMU_JSON_OBJECT) {
         auth_user_rec_t rec;
         parse_stored_user(&stored_user, &rec);
         if (listed > 0U) (void)femu_sbuf_put_byte(&rb, ',');

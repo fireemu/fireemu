@@ -1,4 +1,5 @@
 #include "femu_auth_view.h"
+#include "femu_auth_stored_json.h"
 
 #include "femu_auth_internal.h"
 
@@ -64,7 +65,7 @@ static bool view_tenant_account(const femu_services_t *svc, femu_slice_t tenant,
   if (!femu_btree_get(&svc->auth_store, key, &stored)) return true;
   femu_slice_t copy = femu_svc_arena_dup(arena, stored);
   femu_json_val_t parsed;
-  if (copy.ptr == NULL || femu_json_parse(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return false;
+  if (copy.ptr == NULL || femu_auth_parse_stored_user(copy, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) return false;
   parse_stored_user(&parsed, out);
   *out_found = true;
   return true;
