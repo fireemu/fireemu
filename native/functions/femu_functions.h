@@ -420,6 +420,7 @@ typedef struct {
   uint64_t task_deadline_seconds;
   uint64_t task_finished_ms;
   char *task_extended_id;
+  femu_mut_slice_t task_emulator_key; /* Owned by the active record through the retirement callback. */
   uint64_t task_retry_budget_ms;
   uint64_t task_retry_expiry_ms;
   uint32_t task_attempt_limit;

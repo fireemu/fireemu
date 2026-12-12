@@ -6,6 +6,7 @@
 #endif
 
 #include "femu_functions.h"
+#include "femu_functions_task_lookup.h"
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
 #include "femu_functions_ui_history.h"
@@ -4805,17 +4806,25 @@ static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, c
   fn_db_printf(out, ",\"pendingTaskCount\":%u,\"pendingTasks\":[", count);
   for (size_t i = 0U; i < listed; i++) {
     const femu_fn_event_record_t *rec = waiting[i];
-    const char *id = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
     if (i != 0U) fn_db_puts(out, ",");
     fn_db_puts(out, "{\"id\":");
-    fn_db_put_json_str(out, id, strlen(id));
-    fn_dynbuf_t name;
-    fn_db_init(&name, 256U);
-    fn_db_printf(&name, "projects/%s/locations/%s/queues/%s/tasks/%s",
-                 rt->srv->project_id, rec->task_region, rec->function_name, id);
-    if (name.oom) out->oom = true;
-    else rt_ui_string(out, "name", name.buf);
-    fn_db_free(&name);
+    if (rec->task_emulator_key.ptr != NULL) {
+      femu_slice_t name = femu_fn_task_key_name(rec->task_emulator_key);
+      femu_slice_t id = femu_fn_task_leaf(name);
+      fn_db_put_json_str(out, (const char *)id.ptr, id.len);
+      fn_db_puts(out, ",\"name\":");
+      fn_db_put_json_str(out, (const char *)name.ptr, name.len);
+    } else {
+      const char *id = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
+      fn_db_put_json_str(out, id, strlen(id));
+      fn_dynbuf_t name;
+      fn_db_init(&name, 256U);
+      fn_db_printf(&name, "projects/%s/locations/%s/queues/%s/tasks/%s",
+                   rt->srv->project_id, rec->task_region, rec->function_name, id);
+      if (name.oom) out->oom = true;
+      else rt_ui_string(out, "name", name.buf);
+      fn_db_free(&name);
+    }
     fn_db_puts(out, ",\"scheduleTime\":");
     rt_ui_task_schedule(out, rec);
     fn_db_printf(out, ",\"runNow\":%s}", rec->task_run_now ? "true" : "false");
@@ -5042,10 +5051,12 @@ static uint64_t rt_task_name_hold_ms(const femu_fn_runtime_t *rt) {
   return rt->srv->services.profile.production_exact ? 3600000U : 0U;
 }
 
-static bool rt_task_record_named(const femu_fn_event_record_t *record, const femu_fn_def_t *queue, const char *id) {
+static bool rt_task_record_named(const femu_fn_event_record_t *record, const femu_fn_def_t *queue, femu_slice_t lookup) {
+  if (!record->task_dispatch || strcmp(record->function_name, queue->name) != 0 ||
+      strcmp(record->task_region, queue->region) != 0) return false;
+  if (record->task_emulator_key.ptr != NULL) return femu_slice_eq(femu_fn_task_key_view(record->task_emulator_key), lookup);
   const char *stored = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
-  return record->task_dispatch && strcmp(record->function_name, queue->name) == 0 &&
-         strcmp(record->task_region, queue->region) == 0 && strcmp(stored, id) == 0;
+  return rt_slice_eq_cstr(lookup, stored);
 }
 
 static void rt_task_tombstones_clear(femu_fn_runtime_t *rt) {
@@ -5113,13 +5124,19 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
   bool immediate_strict = hold == 0U && rt_strict(rt);
   bool immediate_emulator = hold == 0U && !immediate_strict;
   if (immediate_strict) hold = RT_TASK_IMMEDIATE_LOOKUP_MS;
-  const char *id = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
   char name[1024];
-  int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
-                        rt->srv->project_id, record->task_region, record->function_name, id);
-  if (length <= 0 || (size_t)length >= sizeof(name)) goto unavailable;
-  femu_slice_t key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
-  size_t bytes = key.len + strlen(record->function_name);
+  femu_slice_t key = femu_fn_task_key_view(record->task_emulator_key);
+  size_t bytes;
+  if (key.ptr != NULL) {
+    bytes = key.len - 1U; /* Rust charges the queue and the name, excluding our separator. */
+  } else {
+    const char *id = record->task_extended_id != NULL ? record->task_extended_id : record->event_id;
+    int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
+                          rt->srv->project_id, record->task_region, record->function_name, id);
+    if (length <= 0 || (size_t)length >= sizeof(name)) goto unavailable;
+    key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
+    bytes = key.len + strlen(record->function_name);
+  }
   if (bytes > FEMU_TASK_COMPLETED_NAME_BYTES ||
       !rt_task_tombstone_expire(rt, record->task_finished_ms, immediate_emulator ? UINT64_MAX : hold)) goto unavailable;
   uint64_t state[3] = {record->task_finished_ms, record->task_name_released ? 1U : 0U, record->seq_id};
@@ -5137,8 +5154,9 @@ static void rt_task_record_retired_name(void *context, const femu_fn_event_recor
     rt->task_tombstones = calloc(FEMU_TASK_COMPLETED_NAMES, sizeof(*rt->task_tombstones));
     if (rt->task_tombstones == NULL) goto unavailable;
   }
-  char *stored = strdup(name);
+  char *stored = malloc(key.len);
   if (stored == NULL) goto unavailable;
+  memcpy(stored, key.ptr, key.len);
   while (rt->task_tombstone_count >= FEMU_TASK_COMPLETED_NAMES ||
          bytes > FEMU_TASK_COMPLETED_NAME_BYTES - rt->task_tombstone_bytes) {
     if (!rt_task_tombstone_remove_oldest(rt)) {
@@ -5162,26 +5180,26 @@ unavailable:
   rt->task_tombstone_failed = true;
 }
 
-static rt_task_name_state_t rt_task_completed_name_state(femu_fn_runtime_t *rt, const char *name, uint64_t hold) {
+static rt_task_name_state_t rt_task_completed_name_state(femu_fn_runtime_t *rt, femu_slice_t key, uint64_t hold) {
   if (rt->task_tombstone_failed) return RT_TASK_NAME_UNAVAILABLE;
   uint64_t now = rt_task_now_ms(rt);
   if (!rt_task_tombstone_expire(rt, now, hold)) return RT_TASK_NAME_UNAVAILABLE;
   femu_slice_t timestamp;
-  if (!femu_btree_get(&rt->task_tombstone_index, femu_slice_from_cstr(name), &timestamp) ||
+  if (!femu_btree_get(&rt->task_tombstone_index, key, &timestamp) ||
       timestamp.len != 3U * sizeof(uint64_t)) return RT_TASK_NAME_FREE;
   uint64_t finished;
   memcpy(&finished, timestamp.ptr, sizeof(finished));
   return hold == UINT64_MAX || now < finished || now - finished < hold ? RT_TASK_NAME_RETAINED : RT_TASK_NAME_FREE;
 }
 
-static rt_task_name_state_t rt_task_name_state(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const char *id, const char *name) {
+static rt_task_name_state_t rt_task_name_state(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t lookup, femu_slice_t key) {
   const femu_fn_outbox_t *outbox = &rt->outbox;
   for (uint32_t i = 0U; i < outbox->active_count; i++) {
-    if (rt_task_record_named(&outbox->active[i], queue, id)) return RT_TASK_NAME_ACTIVE;
+    if (rt_task_record_named(&outbox->active[i], queue, lookup)) return RT_TASK_NAME_ACTIVE;
   }
   uint64_t hold = rt_task_name_hold_ms(rt);
   if (hold == 0U) return RT_TASK_NAME_FREE;
-  return rt_task_completed_name_state(rt, name, hold);
+  return rt_task_completed_name_state(rt, key, hold);
 }
 
 static const femu_json_val_t *rt_task_field(const femu_json_val_t *obj, const char *key) {
@@ -5504,15 +5522,15 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     return 400U;
   }
   const femu_json_val_t *given_name = rt_task_field(task, "name");
-  if (given_name != NULL && given_name->kind == FEMU_JSON_STRING && (!strict || given_name->u.str_val.len != 0U)) {
+  if (strict && given_name != NULL && given_name->kind == FEMU_JSON_STRING && given_name->u.str_val.len != 0U) {
     femu_slice_t full = given_name->u.str_val;
     size_t plen = (size_t)prefix_len;
-    if (full.len <= plen || full.len - plen >= (strict ? sizeof(id) : FEMU_FN_REC_ID_CAP) || memcmp(full.ptr, prefix, plen) != 0 ||
+    if (full.len <= plen || full.len - plen >= sizeof(id) || memcmp(full.ptr, prefix, plen) != 0 ||
         memchr(full.ptr + plen, '\0', full.len - plen) != NULL || memchr(full.ptr + plen, '/', full.len - plen) != NULL) {
       *error = "the task name must address its own queue and a single task id";
       return 400U;
     }
-    if (strict && !femu_fn_task_strict_id_valid(femu_slice_from_bytes(full.ptr + plen, full.len - plen))) {
+    if (!femu_fn_task_strict_id_valid(femu_slice_from_bytes(full.ptr + plen, full.len - plen))) {
       *error = "Task ID can contain only letters ([A-Za-z]), numbers ([0-9]), hyphens (-), or underscores (_).";
       return 400U;
     }
@@ -5609,7 +5627,28 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     uint16_t failure = rt_task_decode_request(encoded, true, arena, &dispatch_body, &body_json, error);
     if (failure != 0U) return failure;
   }
-  rt_task_name_state_t held = rt_task_name_state(rt, queue, id, name);
+  femu_slice_t resource = femu_slice_from_cstr(name);
+  femu_slice_t leaf = femu_slice_from_cstr(id);
+  femu_mut_slice_t emulator_key = {0};
+  if (!strict) {
+    if (given_name != NULL && given_name->kind == FEMU_JSON_STRING) {
+      resource = given_name->u.str_val;
+      leaf = femu_fn_task_leaf(resource);
+      /* Preserve ordinary event labels. Task identity and dispatch use the unabridged slices. */
+      if (leaf.len > 0U && leaf.len < FEMU_FN_REC_ID_CAP && memchr(leaf.ptr, '\0', leaf.len) == NULL) {
+        memcpy(id, leaf.ptr, leaf.len);
+        id[leaf.len] = '\0';
+      }
+    }
+    emulator_key = femu_fn_task_new_key(queue->name, "", resource);
+    if (emulator_key.ptr == NULL) {
+      *error = "the local task queue capacity is exhausted";
+      return 429U;
+    }
+  }
+  femu_slice_t key = strict ? resource : femu_fn_task_key_view(emulator_key);
+  rt_task_name_state_t held = rt_task_name_state(rt, queue, strict ? leaf : key, key);
+  if (held != RT_TASK_NAME_FREE) free(emulator_key.ptr);
   if (held == RT_TASK_NAME_UNAVAILABLE) {
     *error = "temporarily unable to release expired task names";
     return 503U;
@@ -5623,7 +5662,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   fn_dynbuf_t metadata;
   fn_db_init(&metadata, 256U);
   fn_db_puts(&metadata, "{\"id\":");
-  fn_db_put_json_str(&metadata, id, strlen(id));
+  fn_db_put_json_str(&metadata, (const char *)leaf.ptr, leaf.len);
   fn_db_puts(&metadata, ",\"region\":");
   fn_db_put_json_str(&metadata, queue->region, strlen(queue->region));
   fn_db_puts(&metadata, ",\"body\":");
@@ -5674,7 +5713,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
         femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, NULL, arena);
   } else {
     fn_db_puts(answer, "{\"task\":{\"name\":");
-    fn_db_put_json_str(answer, name, strlen(name));
+    fn_db_put_json_str(answer, (const char *)resource.ptr, resource.len);
     fn_db_puts(answer, ",\"httpRequest\":{\"url\":");
     fn_db_put_json_str(answer, uri, strlen(uri));
     fn_db_puts(answer, ",\"body\":");
@@ -5705,13 +5744,14 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   size_t long_id_bytes = strlen(id) >= FEMU_FN_REC_ID_CAP ? strlen(id) + 1U : 0U;
   char *long_id = long_id_bytes != 0U ? strdup(id) : NULL;
   bool accepted = !metadata.oom && !answer->oom && (long_id_bytes == 0U || long_id != NULL) &&
-      femu_fn_outbox_can_enqueue(&rt->outbox, 1U, (uint64_t)metadata.len + long_id_bytes) &&
+      femu_fn_outbox_can_enqueue(&rt->outbox, 1U, (uint64_t)metadata.len + long_id_bytes + emulator_key.len) &&
       femu_fn_outbox_enqueue(&rt->outbox, &delivery, "tasks", id, metadata.buf, metadata.len, NULL, 0U,
                              now, &seq_id) && seq_id != 0U;
   if (accepted) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
     record->task_extended_id = long_id;
-    rt->outbox.active_bytes += long_id_bytes;
+    record->task_emulator_key = emulator_key;
+    rt->outbox.active_bytes += long_id_bytes + emulator_key.len;
     record->task_dispatch = true;
     snprintf(record->task_region, sizeof(record->task_region), "%s", queue->region);
     size_t queue_index = (size_t)(queue - rt->task_definitions);
@@ -5729,6 +5769,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   fn_db_free(&metadata);
   if (!accepted) {
     free(long_id);
+    free(emulator_key.ptr);
     *error = "the local task queue capacity is exhausted";
     return 429U;
   }
@@ -5770,12 +5811,12 @@ static void rt_task_stats(femu_fn_runtime_t *rt, fn_dynbuf_t *result) {
   fn_db_puts(result, "}");
 }
 
-static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const char *id, bool strict) {
+static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, femu_slice_t key, bool strict) {
   femu_fn_outbox_t *box = &rt->outbox;
   uint64_t now = rt_now_virtual_ms(rt), task_now = rt_task_now_ms(rt);
   for (uint32_t i = 0U; i < box->active_count; i++) {
     femu_fn_event_record_t *rec = &box->active[i];
-    if (!rt_task_record_named(rec, queue, id)) continue;
+    if (!rt_task_record_named(rec, queue, key)) continue;
     if (femu_fn_outbox_cancel_pending_task(box, rec->seq_id, now, task_now, !strict)) return true;
     if (!strict && !rec->task_name_released) {
       rec->task_name_released = true;
@@ -5784,12 +5825,7 @@ static bool rt_task_delete(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, co
     return false;
   }
   if (strict) return false;
-  /* The emulator remembers whether DELETE has acknowledged the name independently from whether it stays held. */
-  char name[1024];
-  int length = snprintf(name, sizeof(name), "projects/%s/locations/%s/queues/%s/tasks/%s",
-                        rt->srv->project_id, queue->region, queue->name, id);
-  if (length <= 0 || (size_t)length >= sizeof(name)) return false;
-  femu_slice_t key = femu_slice_from_bytes((const uint8_t *)name, (size_t)length);
+  /* The emulator remembers whether DELETE acknowledged a name independently of retention. */
   femu_slice_t value;
   uint64_t state[3];
   if (!femu_btree_get(&rt->task_tombstone_index, key, &value) || value.len != sizeof(state)) return false;
@@ -5844,7 +5880,7 @@ static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, f
 
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
     const femu_fn_event_record_t *record = &rt->outbox.active[i];
-    if (!rt_task_record_named(record, queue, id)) continue;
+    if (!rt_task_record_named(record, queue, femu_slice_from_cstr(id))) continue;
     femu_json_val_t task;
     if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)record->event_json, record->event_json_len),
         arena, &task) != FEMU_JSON_OK) break;
@@ -5860,9 +5896,9 @@ static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, f
         creation->u.str_val, deadline->u.str_val, full, record, arena);
     return 200U;
   }
-  rt_task_name_state_t held = rt_task_name_state(rt, queue, id, name);
+  rt_task_name_state_t held = rt_task_name_state(rt, queue, femu_slice_from_cstr(id), femu_slice_from_cstr(name));
   if (held == RT_TASK_NAME_FREE && rt_task_name_hold_ms(rt) == 0U) {
-    held = rt_task_completed_name_state(rt, name, RT_TASK_IMMEDIATE_LOOKUP_MS);
+    held = rt_task_completed_name_state(rt, femu_slice_from_cstr(name), RT_TASK_IMMEDIATE_LOOKUP_MS);
   }
   if (held == RT_TASK_NAME_RETAINED) {
     *error = "The task no longer exists, though a task with this name existed recently. "
@@ -5962,17 +5998,31 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
                        : "Tried to remove a task from a non-existent queue";
       } else {
         femu_slice_t target = path.segments[7];
-        char id[501];
-        if (target.len > 0U && target.len < sizeof(id) &&
-            memchr(target.ptr, '\0', target.len) == NULL) {
-          memcpy(id, target.ptr, target.len);
-          id[target.len] = '\0';
-          if (rt_task_delete(rt, queue, id, strict)) {
-            fn_db_puts(&answer, strict ? "{}\n" : "{\"res\":\"OK\"}");
-            status = 200U;
+        bool removed = false;
+        if (strict) {
+          if (target.len > 0U && target.len <= 500U && memchr(target.ptr, '\0', target.len) == NULL) {
+            removed = rt_task_delete(rt, queue, target, true);
+          }
+        } else {
+          char prefix[512];
+          int length = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
+                                rt->srv->project_id, queue->region, queue->name);
+          if (length > 0 && (size_t)length < sizeof(prefix)) {
+            femu_mut_slice_t key = femu_fn_task_new_key(queue->name, prefix, target);
+            if (key.ptr == NULL) {
+              status = 503U;
+              reason = "Service Unavailable";
+              error = "out of memory";
+            } else {
+              removed = rt_task_delete(rt, queue, femu_fn_task_key_view(key), false);
+              free(key.ptr);
+            }
           }
         }
-        if (status != 200U) {
+        if (removed) {
+          fn_db_puts(&answer, strict ? "{}\n" : "{\"res\":\"OK\"}");
+          status = 200U;
+        } else if (status == 404U) {
           error = strict ? "Requested entity was not found." : "Tried to remove a task that doesn't exist";
         }
       }
@@ -6075,7 +6125,9 @@ static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t 
       return;
     }
     id = task->u.str_val;
-    /* Enqueue forbids slashes in IDs. Strip only the exact prefix accepted for this queue. */
+  }
+  /* Only strict tasks require a canonical name. An emulator selector can name a single alias. */
+  if (id.ptr != NULL && rt_strict(rt)) {
     char prefix[512];
     int length = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
                           rt->srv->project_id, queue->region, queue->name);
