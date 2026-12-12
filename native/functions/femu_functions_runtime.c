@@ -8,6 +8,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
 #include "femu_functions_ui_history.h"
+#include "femu_functions_activity.h"
 
 #ifndef C2PULSE
 
@@ -4764,17 +4765,7 @@ static void rt_ui_causality(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
 
 static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
   const femu_fn_outbox_t *box = &rt->outbox;
-  uint32_t pending = 0U, retry_waiting = 0U, tasks = 0U;
-  for (uint32_t i = 0U; i < box->active_count; i++) {
-    const femu_fn_event_record_t *event = &box->active[i];
-    if (event->task_dispatch) {
-      tasks++;
-    } else {
-      pending += event->state == FEMU_FN_EV_PENDING || event->state == FEMU_FN_EV_LEASED;
-      retry_waiting += event->state == FEMU_FN_EV_RETRY_WAITING;
-    }
-  }
-
+  femu_fn_activity_t activity = femu_fn_active_records(box);
   bool runner_alive = rt->worker_pid > 0 && rt->hello_received;
   bool catch_up = rt->catch_up_backlog_pending || rt_has_due_unscheduled_runs(rt);
   unsigned running = box->running_count + rt->active_http_count + rt->active_blocking_count;
@@ -4784,9 +4775,9 @@ static void rt_ui_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) 
                    ",\"deadLettered\":%" PRIu64 ",\"catchUpPending\":%s,\"tasksInFlight\":%u"
                    ",\"tasks\":{\"failedTotal\":%" PRIu64 "},\"overlapRejected\":%" PRIu64
                    ",\"runnerAlive\":%s,\"epoch\":%" PRIu64,
-               pending, running, retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
+               activity.pending, running, activity.retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
                catch_up ? "true" : "false",
-               tasks, box->failed_tasks_total, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
+               activity.tasks_in_flight, box->failed_tasks_total, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
   fn_db_printf(out, ",\"authEventsPending\":%u", rt->auth_pending_count);
   rt_ui_causality(rt, out);
   rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);
@@ -4844,10 +4835,14 @@ static void rt_ui_worker_logs(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
 char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
+  femu_fn_activity_t activity = femu_fn_active_records(&rt->outbox);
   fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"invocations.running\","
-                     "\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,\"limit\":%" PRIu64 ",\"reclaimable\":0}],"
+                     "\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,\"limit\":%" PRIu64 ",\"reclaimable\":0},"
+                     "{\"id\":\"tasks.in_flight\",\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,"
+                     "\"limit\":null,\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
-               rt_running_worker_count(rt), rt->srv->functions_max_running, rt->schedule_overlap_rejected);
+               rt_running_worker_count(rt), rt->srv->functions_max_running,
+               activity.tasks_in_flight, rt->schedule_overlap_rejected);
   if (rt->auth_deferred_total != 0U) {
     fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_deferred\",\"count\":%" PRIu64 "}", rt->auth_deferred_total);
   }
