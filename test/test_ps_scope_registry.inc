@@ -1,5 +1,8 @@
 #include "femu_ps_delivery.h"
 #include "femu_ps_name.h"
+#include "femu_ps_pb_delivery.h"
+#include "generated/femu_ps_pb_schema.h"
+#include "femu_ps_rest.h"
 
 #include "femu_ps_snapshot.h"
 
@@ -7,6 +10,7 @@
   X(test_ps_scope_registry_capture)          \
   X(test_ps_scope_registry_capture_oom)      \
   X(test_ps_scope_registry_budget)           \
+  X(test_ps_scope_registry_wire_budget)      \
   X(test_ps_scope_registry_restore)          \
   X(test_ps_scope_registry_restore_oom)      \
   X(test_ps_scope_registry_restore_limit)    \
@@ -259,6 +263,103 @@ static FEMU_TEST_NOINLINE void test_ps_scope_registry_budget(void) {
     rows++;
   }
   CHECK(!ferror(table) && rows == 48U);
+  fclose(table);
+}
+
+static uint64_t ps_scope_registry_wire_charge(const femu_ps_message_t *message, const char *json) {
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  femu_ps_topic_t topic = {.name = ps_scope_registry_slice(PS_SCOPE_TOPIC)};
+  femu_ps_subscription_config_t sub = {.name = ps_scope_registry_slice(PS_SCOPE_SUB), .topic = topic.name,
+                                       .ack_deadline_seconds = 10U};
+  CHECK(femu_ps_registry_create_topic(reg, &topic, NULL));
+  CHECK(femu_ps_registry_create_subscription(reg, &sub, NULL));
+  if (json == NULL) {
+    CHECK(femu_ps_publish(reg, topic.name, message, 1U, 100, NULL, NULL));
+  } else {
+    femu_ps_service_t service = {.reg = reg};
+    femu_ps_rest_request_t req = {.method = ps_scope_registry_slice("POST"),
+                                  .path = ps_scope_registry_slice("/v1/" PS_SCOPE_TOPIC ":publish"),
+                                  .body = ps_scope_registry_slice(json)};
+    femu_ps_rest_reply_t reply;
+    femu_ps_rest_reply_init(&reply);
+    femu_ps_rest_handle(&service, &req, (femu_ps_reading_t){.logical = 100}, &reply);
+    CHECK(reply.status == 200U);
+    femu_ps_rest_reply_free(&reply);
+  }
+  char scope[] = "all";
+  femu_ps_scope_snapshot_t *capture = femu_ps_registry_capture_scope(reg, ps_scope_registry_owns, scope, NULL);
+  CHECK(capture != NULL);
+  uint64_t bytes = femu_ps_scope_snapshot_retained_bytes(capture);
+  femu_ps_scope_snapshot_free(capture);
+  femu_ps_registry_free(reg);
+  return bytes;
+}
+
+static void ps_scope_registry_wire_grpc(const char *scalar, bool map_replaced) {
+  const uint8_t before_growth[] = {10U, 1U, 'z'};
+  const uint8_t before_scalar[] = {10U, 9U, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'};
+  const uint8_t scalars[] = {10U, 1U, 'a', 42U, 1U, 'a'};
+  const uint8_t before_map[] = {18U, 16U, 10U, 9U, 'o', 'l', 'd', 'l', 'e', 'n', 'g', 't', 'h', 10U, 1U, 'k', 18U, 0U};
+  const uint8_t map[] = {18U, 6U, 10U, 1U, 'k', 18U, 1U, 'v'};
+  uint8_t encoded[sizeof(before_growth) + sizeof(before_scalar) + sizeof(scalars) + sizeof(before_map) + sizeof(map)];
+  size_t bytes = 0U;
+  bool grew = strcmp(scalar, "grow") == 0;
+  if (grew) {
+    memcpy(encoded, before_growth, sizeof(before_growth));
+    bytes += sizeof(before_growth);
+  }
+  bool scalar_replaced = strcmp(scalar, "absent") != 0;
+  if (scalar_replaced) {
+    memcpy(encoded + bytes, before_scalar, sizeof(before_scalar));
+    bytes += sizeof(before_scalar);
+  }
+  memcpy(encoded + bytes, scalars, sizeof(scalars));
+  bytes += sizeof(scalars);
+  if (map_replaced) {
+    memcpy(encoded + bytes, before_map, sizeof(before_map));
+    bytes += sizeof(before_map);
+  }
+  memcpy(encoded + bytes, map, sizeof(map));
+  bytes += sizeof(map);
+
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4096U));
+  femu_ps_pb_error_t error;
+  femu_ps_pb_msg_t *pb = femu_ps_pb_decode(&arena, FEMU_PS_PB_DESC_PUBSUB_MESSAGE, encoded, bytes, &error);
+  CHECK(pb != NULL);
+  femu_ps_message_t message;
+  CHECK(femu_ps_pb_message_read(&arena, pb, &message));
+  // See pubsub-scope-wire-oracle.rs for the reference counts.
+  uint64_t expected = 1537U + (grew ? 8U : (uint64_t)scalar_replaced) + (uint64_t)map_replaced;
+  CHECK(ps_scope_registry_wire_charge(&message, NULL) == expected);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_scope_registry_wire_budget(void) {
+  FILE *table = fopen("verification/pict/pubsub-scope-wire.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL);
+  CHECK(strcmp(line, "Protocol\tScalarReplacement\tMapReplacement\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char protocol[10], scalar[10], map[10];
+    CHECK(sscanf(line, "%9s %9s %9s", protocol, scalar, map) == 3);
+    if (strcmp(protocol, "grpc") == 0) {
+      CHECK(strcmp(scalar, "absent") == 0 || strcmp(scalar, "shrink") == 0 || strcmp(scalar, "grow") == 0);
+      ps_scope_registry_wire_grpc(scalar, strcmp(map, "present") == 0);
+    } else {
+      CHECK(strcmp(protocol, "rest0") == 0 || strcmp(protocol, "rest1") == 0 || strcmp(protocol, "rest2") == 0);
+      const char *data = strcmp(protocol, "rest0") == 0 ? "YWFh" : strcmp(protocol, "rest1") == 0 ? "YWE=" : "YQ==";
+      char json[96];
+      int size = snprintf(json, sizeof(json), "{\"messages\":[{\"data\":\"%s\",\"orderingKey\":\"a\",\"attributes\":{\"k\":\"v\"}}]}", data);
+      CHECK(size > 0 && (size_t)size < sizeof(json));
+      CHECK(ps_scope_registry_wire_charge(NULL, json) == 1511U);
+    }
+    rows++;
+  }
+  CHECK(!ferror(table) && rows == 9U);
   fclose(table);
 }
 

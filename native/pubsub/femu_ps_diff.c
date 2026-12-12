@@ -204,7 +204,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
     understood = understood && parse_attrs(f[2], attrs, &count, store, &nstore) && decode(f[3], &ord);
     if (understood) {
       store[nstore++] = ord;
-      femu_ps_message_t msg = {sl(data), attrs, count, sl(ord)};
+      femu_ps_message_t msg = {sl(data), attrs, count, sl(ord), 0U};
       if (femu_ps_message_validate(&msg, &err)) fputs("OK\n", out); else answer_err(out, &err);
     }
   } else if (strcmp(cmd, "LABEL") == 0 && nf == 3U) {

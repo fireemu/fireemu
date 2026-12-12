@@ -1524,14 +1524,14 @@ static FEMU_TEST_NOINLINE void test_ps_2_builders(void) {
   CHECK(topic != NULL && ps2_encodes(topic, PS2_BYTES(0x0a, 0x01, 0x74)));
 
   femu_ps_attr_t attrs[1] = {{ps2_s("k"), ps2_s("v")}};
-  femu_ps_message_t message = {ps2_s("hi"), attrs, 1U, ps2_s("o")};
+  femu_ps_message_t message = {ps2_s("hi"), attrs, 1U, ps2_s("o"), 0U};
   femu_ps_pb_msg_t *wire = femu_ps_pb_message_new(a, &message, ps2_s("7"), 1500000000LL);
   CHECK(wire != NULL);
   CHECK(ps2_encodes(wire, PS2_BYTES(0x0a, 0x02, 0x68, 0x69, 0x12, 0x06, 0x0a, 0x01, 0x6b, 0x12, 0x01, 0x76, 0x1a, 0x01,
                                     0x37, 0x22, 0x08, 0x08, 0x01, 0x10, 0x80, 0xca, 0xb5, 0xee, 0x01, 0x2a, 0x01,
                                     0x6f)));
   /* The publish time is present even at the epoch; before the epoch the seconds go negative and nanos stay positive. */
-  femu_ps_message_t empty = {ps2_s(""), NULL, 0U, ps2_s("")};
+  femu_ps_message_t empty = {ps2_s(""), NULL, 0U, ps2_s(""), 0U};
   wire = femu_ps_pb_message_new(a, &empty, ps2_s(""), 0);
   CHECK(wire != NULL && ps2_encodes(wire, PS2_BYTES(0x22, 0x00)));
   wire = femu_ps_pb_message_new(a, &empty, ps2_s(""), -1);

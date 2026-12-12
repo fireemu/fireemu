@@ -177,6 +177,8 @@ bool femu_ps_pb_update_snapshot_request_read(femu_arena_t *arena, const femu_ps_
 void femu_ps_pb_snapshot_creation_error(femu_slice_t requested_name, bool strict, femu_ps_error_t *err);
 
 /* The entries of a string map as attributes. False when the arena is exhausted. */
+/* Convert a decoded PubsubMessage for publication, retaining the reference decoder's byte estimate. */
+bool femu_ps_pb_message_read(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, femu_ps_message_t *out);
 bool femu_ps_pb_map_attrs(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint32_t field,
                           const femu_ps_attr_t **attrs, size_t *count);
 

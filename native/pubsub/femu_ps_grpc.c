@@ -329,10 +329,7 @@ static bool publish(call_t *c, femu_ps_pb_msg_t *request) {
   if (messages == NULL) return fail_oom(c);
   for (uint32_t i = 0U; i < count; i++) {
     const femu_ps_pb_msg_t *m = femu_ps_pb_item_sub(request, FEMU_PS_PB_PUBLISH_REQUEST__MESSAGES, i);
-    messages[i].data = femu_ps_pb_str(m, FEMU_PS_PB_PUBSUB_MESSAGE__DATA);
-    messages[i].ordering_key = femu_ps_pb_str(m, FEMU_PS_PB_PUBSUB_MESSAGE__ORDERING_KEY);
-    if (!femu_ps_pb_map_attrs(&c->arena, m, FEMU_PS_PB_PUBSUB_MESSAGE__ATTRIBUTES, &messages[i].attrs,
-                              &messages[i].attr_count)) {
+    if (!femu_ps_pb_message_read(&c->arena, m, &messages[i])) {
       free(messages);
       return fail_oom(c);
     }

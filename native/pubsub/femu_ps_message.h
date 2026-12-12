@@ -33,6 +33,7 @@ typedef struct {
   const femu_ps_attr_t *attrs;
   size_t attr_count;
   femu_slice_t ordering_key;
+  uint64_t reference_wire_slack; /* Spare Rust decoder capacity, used only for retained snapshot estimates. */
 } femu_ps_message_t;
 
 /* `PubsubMessage::validate`: empty message, data size, attribute count, each attribute in key byte order (empty key,

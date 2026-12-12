@@ -263,6 +263,21 @@ bool femu_ps_pb_map_attrs(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, uint
   return true;
 }
 
+bool femu_ps_pb_message_read(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, femu_ps_message_t *out) {
+  *out = (femu_ps_message_t){
+      .data = femu_ps_pb_str(msg, FEMU_PS_PB_PUBSUB_MESSAGE__DATA),
+      .ordering_key = femu_ps_pb_str(msg, FEMU_PS_PB_PUBSUB_MESSAGE__ORDERING_KEY),
+      .reference_wire_slack = (uint64_t)femu_ps_pb_scalar_slack(msg, FEMU_PS_PB_PUBSUB_MESSAGE__DATA) +
+                              femu_ps_pb_scalar_slack(msg, FEMU_PS_PB_PUBSUB_MESSAGE__ORDERING_KEY)};
+  const uint32_t field = FEMU_PS_PB_PUBSUB_MESSAGE__ATTRIBUTES;
+  if (!femu_ps_pb_map_attrs(arena, msg, field, &out->attrs, &out->attr_count)) return false;
+  for (uint32_t i = 0U; i < out->attr_count; i++) {
+    const femu_ps_pb_entry_t *entry = femu_ps_pb_entry(msg, field, i);
+    out->reference_wire_slack += (uint64_t)entry->key_slack + entry->value_slack;
+  }
+  return true;
+}
+
 bool femu_ps_pb_push_config_read(femu_arena_t *arena, const femu_ps_pb_msg_t *push, bool strict,
                                  femu_slice_t *endpoint, const femu_ps_attr_t **attributes, size_t *attribute_count,
                                  femu_ps_error_t *err) {

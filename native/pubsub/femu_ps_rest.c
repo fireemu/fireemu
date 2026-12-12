@@ -1113,6 +1113,8 @@ static bool message_from_json(rest_ctx_t *c, jval_t *value, femu_ps_message_t *o
       return false;
     }
     femu_ps_buf_free(&why);
+    /* The reference allocates three bytes per base64 quad and keeps the allocation after truncating. */
+    out->reference_wire_slack = data->u.str_val.len / 4U * 3U - out->data.len;
   }
   if (jfield(c, value, "attributes") != NULL) {
     femu_ps_attr_t *attrs;

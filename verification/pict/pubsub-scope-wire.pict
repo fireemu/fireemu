@@ -1,0 +1,5 @@
+# pict-order: 3
+Protocol: rest0, rest1, rest2, grpc
+ScalarReplacement: absent, shrink, grow
+MapReplacement: absent, present
+IF [Protocol] <> "grpc" THEN [ScalarReplacement] = "absent" AND [MapReplacement] = "absent";

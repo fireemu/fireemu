@@ -1,6 +1,7 @@
 test_ps_scope_registry_capture
 test_ps_scope_registry_capture_oom
 test_ps_scope_registry_budget
+test_ps_scope_registry_wire_budget
 test_ps_scope_registry_restore
 test_ps_scope_registry_restore_oom
 test_ps_scope_registry_restore_limit
