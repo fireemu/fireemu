@@ -2,15 +2,21 @@ import FirestoreAggregates.Spec
 
 namespace FirestoreAggregates
 
-theorem integer_add_is_exact_within_bounds (a b : Int)
-    (fits : minI64 ≤ a + b ∧ a + b ≤ maxI64) :
-    plus (.whole a) (.whole b) = .whole (a + b) := by
-  simp only [plus, ite_eq_left fits]
+theorem integer_fold_is_exact (items : List Int) (start : Int) :
+    (items.map Number.whole).foldl plus (.whole start) = .whole (start + items.sum) := by
+  induction items generalizing start with
+  | nil => simp
+  | cons x xs ih => simp only [List.map_cons, List.foldl_cons, plus, ih, List.sum_cons, Int.add_assoc]
 
-theorem integer_add_promotes_on_overflow (a b : Int)
-    (outside : ¬(minI64 ≤ a + b ∧ a + b ≤ maxI64)) :
-    (plus (.whole a) (.whole b)).isDouble = true := by
-  simp only [plus, ite_eq_right outside, Number.isDouble]
+theorem integer_sum_is_exact_within_bounds (items : List Int)
+    (fits : minI64 ≤ items.sum ∧ items.sum ≤ maxI64) :
+    sum (items.map Number.whole) = .whole items.sum := by
+  simp only [sum, integer_fold_is_exact, Int.zero_add, finish, ite_eq_left fits]
+
+theorem integer_sum_promotes_on_overflow (items : List Int)
+    (outside : ¬(minI64 ≤ items.sum ∧ items.sum ≤ maxI64)) :
+    (sum (items.map Number.whole)).isDouble = true := by
+  simp only [sum, integer_fold_is_exact, Int.zero_add, finish, ite_eq_right outside, Number.isDouble]
 
 theorem promoted_accumulator_stays_promoted (value : Float) (items : List Number) :
     (items.foldl plus (.double value)).isDouble = true := by

@@ -14,20 +14,20 @@ def Number.isDouble : Number → Bool
   | .double _ => true
 
 def Number.toFloat : Number → Float
-  | .whole n =>
-    let magnitude := (UInt64.ofNat n.natAbs).toFloat
-    if n < 0 then -magnitude else magnitude
+  | .whole n => Float.ofInt n
   | .double f => f
 
 def plus : Number → Number → Number
-  | .whole a, .whole b =>
-    let exact := a + b
-    if minI64 ≤ exact ∧ exact ≤ maxI64 then .whole exact
-    else .double ((Number.whole a).toFloat + (Number.whole b).toFloat)
+  | .whole a, .whole b => .whole (a + b)
   | a, b => .double (a.toFloat + b.toFloat)
 
+def finish : Number → Number
+  | .whole n =>
+    if minI64 ≤ n ∧ n ≤ maxI64 then .whole n else .double (Float.ofInt n)
+  | .double f => .double f
+
 def sum (inputs : List Number) : Number :=
-  inputs.foldl plus (.whole 0)
+  finish (inputs.foldl plus (.whole 0))
 
 def average (inputs : List Number) : Option Float :=
   if inputs.isEmpty then none

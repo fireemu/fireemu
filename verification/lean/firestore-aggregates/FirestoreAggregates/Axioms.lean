@@ -2,11 +2,14 @@ import FirestoreAggregates.Theorems
 
 /-! Build-time guard for the permitted Lean axioms. -/
 
-/-- info: 'FirestoreAggregates.integer_add_is_exact_within_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms FirestoreAggregates.integer_add_is_exact_within_bounds
+/-- info: 'FirestoreAggregates.integer_fold_is_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms FirestoreAggregates.integer_fold_is_exact
 
-/-- info: 'FirestoreAggregates.integer_add_promotes_on_overflow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms FirestoreAggregates.integer_add_promotes_on_overflow
+/-- info: 'FirestoreAggregates.integer_sum_is_exact_within_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms FirestoreAggregates.integer_sum_is_exact_within_bounds
+
+/-- info: 'FirestoreAggregates.integer_sum_promotes_on_overflow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms FirestoreAggregates.integer_sum_promotes_on_overflow
 
 /-- info: 'FirestoreAggregates.promoted_accumulator_stays_promoted' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms FirestoreAggregates.promoted_accumulator_stays_promoted
