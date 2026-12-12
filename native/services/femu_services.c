@@ -11921,12 +11921,15 @@ static const femu_query_filter_t *fs_partition_non_key_filter(const femu_query_f
   return first;
 }
 
-/* Equal fields are sorted by their position in the same order_by array. */
+typedef struct {
+  femu_slice_t field;
+  size_t position;
+} fs_partition_order_field_t;
+
 static int fs_partition_field_cmp(const void *left, const void *right) {
-  const femu_query_order_t *a = *(const femu_query_order_t *const *)left;
-  const femu_query_order_t *b = *(const femu_query_order_t *const *)right;
-  int diff = cmp_field_path_canonical(a->field_path, b->field_path);
-  return diff != 0 ? diff : (a > b) - (a < b);
+  const fs_partition_order_field_t *a = left, *b = right;
+  int diff = femu_slice_cmp(a->field, b->field);
+  return diff != 0 ? diff : (a->position > b->position) - (a->position < b->position);
 }
 
 static femu_svc_err_t fs_partition_field_error(femu_services_t *svc, femu_arena_t *arena, const char *reason,
@@ -11951,17 +11954,21 @@ static femu_svc_err_t fs_partition_strict_order(femu_services_t *svc, femu_arena
   if (sq->order_count < 2U) return FEMU_SVC_OK;
 
   /* Select the first repeated clause in request order without a quadratic scan. */
-  const femu_query_order_t **sorted = femu_arena_alloc(arena, sq->order_count * sizeof(*sorted));
+  fs_partition_order_field_t *sorted = femu_arena_alloc(arena, sq->order_count * sizeof(*sorted));
   if (sorted == NULL) return FEMU_SVC_ERR_OOM;
-  for (size_t i = 0U; i < sq->order_count; i++) sorted[i] = &sq->order_by[i];
-  qsort(sorted, sq->order_count, sizeof(*sorted), fs_partition_field_cmp);
-  const femu_query_order_t *duplicate = NULL;
-  for (size_t i = 1U; i < sq->order_count; i++) {
-    if (cmp_field_path_canonical(sorted[i - 1U]->field_path, sorted[i]->field_path) == 0 &&
-        (duplicate == NULL || sorted[i] < duplicate)) duplicate = sorted[i];
+  for (size_t i = 0U; i < sq->order_count; i++) {
+    femu_slice_t field = sq->order_by[i].field_path;
+    if (memchr(field.ptr, '`', field.len) != NULL && !canonical_field_path(field, arena, &field)) return FEMU_SVC_ERR_OOM;
+    sorted[i] = (fs_partition_order_field_t){field, i};
   }
-  if (duplicate == NULL) return FEMU_SVC_OK;
-  return fs_partition_field_error(svc, arena, "order by clause cannot contain duplicate fields ", duplicate->field_path);
+  qsort(sorted, sq->order_count, sizeof(*sorted), fs_partition_field_cmp);
+  size_t duplicate = sq->order_count;
+  for (size_t i = 1U; i < sq->order_count; i++) {
+    if (sorted[i].position < duplicate && femu_slice_eq(sorted[i - 1U].field, sorted[i].field))
+      duplicate = sorted[i].position;
+  }
+  if (duplicate == sq->order_count) return FEMU_SVC_OK;
+  return fs_partition_field_error(svc, arena, "order by clause cannot contain duplicate fields ", sq->order_by[duplicate].field_path);
 }
 
 /* The rest of `local.rs` partition_query, shared by REST and gRPC: the query's shape, the page token, the version the
