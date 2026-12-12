@@ -183,6 +183,7 @@ harness verification/cbmc/verify_query_parameter_count.c proof_query_parameter_c
 harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
+harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_copy_generation.c proof_storage_copy_generation 0 "-Inative/pubsub -Inative/ui" "--unwind 20"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
@@ -306,6 +307,7 @@ done
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
 harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 
+harness verification/cbmc/verify_fs_rest_mask.c proof_fs_rest_mask 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_rest_precondition.c proof_fs_rest_precondition 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_scalar_payload.c proof_fs_scalar_payload 0 "-Inative/pubsub -Inative/ui" "--unwind 14 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fs_document_name.c proof_fs_document_name 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"

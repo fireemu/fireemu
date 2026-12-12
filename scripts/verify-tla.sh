@@ -259,6 +259,8 @@ schedule_tlc_violation StorageGcsPatchAdmission accept_blank ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission budget_first ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission publish_refusal RefusalPreserves
 
+schedule_tlc StorageConfigPort "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageConfigPort priority PortChoice
 schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"
@@ -612,6 +614,9 @@ schedule_tlc FirestorePipelineBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineBatch nocut Bound
 schedule_tlc FirestorePipelineLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineLimit extra Bound
+schedule_tlc FirestoreRestMaskAdmission "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRestMaskAdmission early AtomicPublication
+schedule_tlc_violation FirestoreRestMaskAdmission close RefusalKeepsTransaction
 schedule_tlc FirestoreRestWritePrecondition "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRestWritePrecondition publish-refused RefusedLeavesStore
 schedule_tlc_violation FirestoreRestWritePrecondition wrong-target FailureNamesTarget
