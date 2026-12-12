@@ -6,3 +6,5 @@ strict	descending	distinct	readd
 emulator	ascending	distinct	remove
 strict	extremes	same	replace
 emulator	extremes	distinct	readd
+emulator	capacity	distinct	replace
+strict	capacity	same	keep

@@ -14,6 +14,8 @@ void proof_wc_target_order(void) {
     if (source[i] == 0) continue;
     size_t pos = femu_wc_insert_target(ids, slots, count, source[i], i);
     assert(pos <= count && ids[pos] == source[i] && slots[pos] == i);
+    assert(pos == 0U || ids[pos - 1U] < source[i]);
+    assert(pos == count || ids[pos + 1U] >= source[i]);
     count++;
   }
   bool visited[capacity] = {false};

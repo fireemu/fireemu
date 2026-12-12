@@ -21,14 +21,15 @@ static inline size_t femu_wc_insert_target(_array uint32_t *ids, _array uint32_t
     _invariant(pos < count ==> ids[pos + 1] >= id)
     _decreases(pos)
   {
-    if (ids[pos - 1U] < id) {
+    size_t previous = pos - 1U;
+    if (ids[previous] < id) {
       ids[pos] = id;
       slots[pos] = slot;
       return pos;
     }
-    ids[pos] = ids[pos - 1U];
-    slots[pos] = slots[pos - 1U];
-    pos--;
+    ids[pos] = ids[previous];
+    slots[pos] = slots[previous];
+    pos = previous;
   }
   ids[pos] = id;
   slots[pos] = slot;
@@ -40,7 +41,8 @@ static inline bool femu_wc_refresh_boundary(bool webchannel, bool has_targets, b
   _ensures(webchannel ==> return == has_targets)
   _ensures(!webchannel ==> return == emitted)
 {
-  return webchannel ? has_targets : emitted;
+  if (webchannel) return has_targets;
+  return emitted;
 }
 
 #endif

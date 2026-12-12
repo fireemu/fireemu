@@ -3,6 +3,7 @@ import argparse
 import base64
 import csv
 import json
+import random
 from pathlib import Path
 
 from firestore_webchannel_document import (
@@ -10,7 +11,12 @@ from firestore_webchannel_document import (
 )
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/wc-target-order.tsv"
-ORDERS = {"descending": (9, 2), "ascending": (2, 9), "extremes": (2147483647, 1, 7)}
+ORDERS = {
+    "descending": (9, 2),
+    "ascending": (2, 9),
+    "extremes": (2147483647, 1, 7),
+    "capacity": random.Random(793).sample(range(100, 2147483647), 64),
+}
 
 
 def write(host, names, number):
