@@ -5,7 +5,7 @@ import pathlib
 
 def cases():
     table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-remove.tsv"
-    for path in (table, table.with_name("enterprise-pipeline-remove-chain.tsv")):
+    for path in (table, table.with_name("enterprise-pipeline-remove-chain.tsv"), table.with_name("enterprise-pipeline-length.tsv")):
         with path.open() as handle:
             yield from csv.DictReader(handle, delimiter="\t")
 
@@ -32,4 +32,5 @@ def chain(row, remove, offset, limit, sort):
     middle = {"adjacent": [], "offset": [offset(1)], "limit": [limit], "empty": [offset(2)],
               "third": [remove("v.x")], "sortName": [sort("__name__", "ascending")],
               "sortV": [sort("v", "descending")]}
-    return [remove(row["First"]), *middle[row["Between"]], remove(row["Second"])]
+    padding = [remove("missing")] * (int(row.get("Depth", 4)) - 4)
+    return [remove(row["First"]), *padding, *middle[row["Between"]], remove(row["Second"])]
