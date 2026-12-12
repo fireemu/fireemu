@@ -1082,7 +1082,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_texts(void)
   }
 }
 
-/* A mask path that does not parse: production's text on the listing, the read and gRPC `ListDocuments` (strict). */
+/* REST mask diagnostics are shared across profiles. gRPC ListDocuments has its own profile-specific response. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_2_mask_refusal_texts(void) {
   static const char k_grammar[] =
       "Invalid property path \\\"a..b\\\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), and quoted "
@@ -1093,13 +1093,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_mask_refusal_texts(void) 
     femu_slice_t rb;
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c", "mask.fieldPaths=a..b", "owner", NULL,
                   &rb) == 400U);
-    CHECK(fsc_has(rb, strict ? k_grammar : "\"message\":\"Invalid argument\""));
+    CHECK(fsc_has(rb, k_grammar));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c", "mask.fieldPaths=", "owner", NULL,
                   &rb) == 400U);
-    CHECK(fsc_has(rb, strict ? "Invalid empty property path string." : "\"message\":\"Invalid argument\""));
+    CHECK(fsc_has(rb, "Invalid empty property path string."));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c/d", "mask.fieldPaths=a..b", "owner",
                   NULL, &rb) == 400U);
-    CHECK(fsc_has(rb, strict ? k_grammar : "\"message\":\"Invalid argument\""));
+    CHECK(fsc_has(rb, k_grammar));
     /* gRPC ListDocuments with `mask` (7) `{field_paths: "a..b"}`. */
     uint8_t pb[256], mask[32];
     size_t mn = fsc_pb_str(mask, 0U, 1U, "a..b");

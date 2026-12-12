@@ -10,6 +10,7 @@
 #include "femu_fs_create_bytes.h"
 #include "femu_fs_reference_diagnostic.h"
 #include "femu_fs_rest_precondition.h"
+#include "femu_fs_rest_mask.h"
 #include "femu_fs_json_container.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_create_collection_path.h"
@@ -4913,107 +4914,116 @@ bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *a
 
 /* `FieldPath::parse` (`field_path.rs`): dot-separated segments, each either
  * `[A-Za-z_][A-Za-z0-9_]*` or backtick-quoted with only `` \` `` and `\\` as escapes. */
-/* Why a field path does not parse (`FieldPathError`), for production's refusal text. */
-typedef enum { FS_FP_OK = 0, FS_FP_EMPTY, FS_FP_GRAMMAR, FS_FP_RESERVED, FS_FP_TOO_LONG } fs_fp_fault_kind_t;
+/* A grammar fault, a segment validation fault, or the decoded path length limit. */
+typedef enum {
+  FS_FP_OK = 0, FS_FP_EMPTY, FS_FP_EMPTY_SEGMENT, FS_FP_UNQUOTED, FS_FP_UNTERMINATED,
+  FS_FP_CONTROL, FS_FP_RESERVED, FS_FP_SEGMENT_TOO_LONG, FS_FP_TOO_LONG
+} fs_fp_fault_kind_t;
 
 typedef struct {
   fs_fp_fault_kind_t kind;
-  size_t segment; /* FS_FP_RESERVED: the index of the reserved segment */
-  size_t offset;  /* FS_FP_GRAMMAR: the byte the grammar stopped at */
+  size_t segment;
+  size_t offset;
+  size_t bytes;
 } fs_fp_fault_t;
 
-static bool fs_fp_fail(fs_fp_fault_t *fault, fs_fp_fault_kind_t kind, size_t segment, size_t offset) {
-  if (fault != NULL) {
-    fault->kind = kind;
-    fault->segment = segment;
-    fault->offset = offset;
-  }
+static bool fs_fp_fail(fs_fp_fault_t *fault, fs_fp_fault_t value) {
+  if (fault != NULL) *fault = value;
   return false;
 }
 
-static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault) {
+static bool fs_field_control_at(femu_slice_t text, size_t i) {
+  uint8_t next = i + 1U < text.len ? text.ptr[i + 1U] : 0U;
+  return femu_fs_field_control_byte(text.ptr[i], next);
+}
+
+static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault, bool rest_mask) {
   if (fault != NULL) fault->kind = FS_FP_OK;
-  if (fp.len == 0U) return fs_fp_fail(fault, FS_FP_EMPTY, 0U, 0U);
+  if (fp.len == 0U) return fs_fp_fail(fault, (fs_fp_fault_t){.kind = FS_FP_EMPTY});
   size_t i = 0U;
   size_t segment = 0U;
-  size_t total = 0U; /* segment bytes plus separating dots, quotes not counted */
+  size_t total = 0U;
+  fs_fp_fault_t first_invalid_segment = {.kind = FS_FP_OK};
   for (;;) {
-    // tmt:ignore[comparison-boundary,comparison-margin] i > len differs only by reading one byte past an empty trailing segment
-    if (i >= fp.len) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i); /* empty segment after a dot */
-    size_t st;
+    // tmt:ignore[comparison-boundary,comparison-margin] i > len differs only by reading past the trailing segment
+    if (i >= fp.len || fp.ptr[i] == '.') {
+      return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_EMPTY_SEGMENT, segment, i, 0U});
+    }
+    size_t st = i;
     size_t seg_len;
     size_t raw_len;
+    size_t control = SIZE_MAX;
     if (fp.ptr[i] == '`') {
-      i++;
-      st = i;
-      bool closed = false;
+      st = ++i;
       size_t escapes = 0U;
-      // tmt:ignore[comparison-boundary,comparison-margin] i <= len only reads past an unclosed quoted segment, which is refused either way
-      while (i < fp.len) {
-        uint8_t ch = fp.ptr[i];
-        if (ch == '\\') {
-          // tmt:ignore[comparison-boundary,comparison-margin] a backslash in the last two bytes leaves no closing backtick: refused either way
+      // tmt:ignore[comparison-boundary,comparison-margin] i <= len reads past an unclosed quoted segment
+      while (i < fp.len && fp.ptr[i] != '`') {
+        if (fp.ptr[i] == '\\') {
           if (i + 1U >= fp.len || (fp.ptr[i + 1U] != '`' && fp.ptr[i + 1U] != '\\')) {
-            return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+            return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_UNQUOTED, segment, i, 0U});
           }
           i += 2U;
           escapes++;
           continue;
         }
-        if (ch == '`') {
-          closed = true;
-          break;
-        }
-        /* `char::is_control`: C0, DEL and the C1 controls U+0080..U+009F (UTF-8 `C2 80`..`C2 9F`). */
-        if (ch < 0x20U || ch == 0x7FU) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
-        // tmt:ignore[comparison-boundary,comparison-margin,integer-threshold] C2 in the last two bytes leaves no closing backtick; C2 7F is refused at the 7F (DEL)
-        if (ch == 0xC2U && i + 1U < fp.len && fp.ptr[i + 1U] >= 0x80U && fp.ptr[i + 1U] <= 0x9FU) {
-          return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+        if (control == SIZE_MAX && fs_field_control_at(fp, i)) {
+          if (!rest_mask) return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_CONTROL, segment, i, 0U});
+          control = i - st - escapes;
         }
         i++;
       }
-      if (!closed) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+      if (i == fp.len) return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_UNTERMINATED, segment, st - 1U, 0U});
       raw_len = i - st;
-      /* The limits count the segment as written out, one byte per escaped character. */
       seg_len = raw_len - escapes;
       i++; /* closing backtick */
-      // tmt:ignore[comparison-margin] a byte after a closing backtick at len-2 leaves an empty segment: refused either way
-      if (i < fp.len && fp.ptr[i] != '.') return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+      if (i < fp.len && fp.ptr[i] != '.') return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_UNQUOTED, segment, i, 0U});
     } else {
-      st = i;
-      uint8_t c0 = fp.ptr[i];
-      if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
-        return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
-      }
-      i++;
-      while (i < fp.len && fp.ptr[i] != '.') {
+      do {
         uint8_t ch = fp.ptr[i];
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) {
-          return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, i);
+        bool letter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+        if (!letter && !(i != st && ch >= '0' && ch <= '9')) {
+          fs_fp_fault_kind_t kind = fs_field_control_at(fp, i) ? FS_FP_CONTROL : FS_FP_UNQUOTED;
+          return fs_fp_fail(fault, (fs_fp_fault_t){kind, segment, i, 0U});
         }
         i++;
-      }
+      } while (i < fp.len && fp.ptr[i] != '.');
       seg_len = i - st;
       raw_len = seg_len;
     }
-    if (seg_len == 0U) return fs_fp_fail(fault, FS_FP_GRAMMAR, segment, st);
-    // tmt:ignore[integer-threshold] a 1501-byte segment also exceeds the total limit checked right after, with the same fault
-    if (seg_len > FEMU_FS_MAX_PATH_BYTES) return fs_fp_fail(fault, FS_FP_TOO_LONG, segment, st);
-    /* An escape writes out a backtick or a backslash, never `_`, so the written-out segment is
-     * `__x__` exactly when its quoted form is. */
-    if (fs_name_is_reserved(fp.ptr + st, raw_len) && !(raw_len == 8U && memcmp(fp.ptr + st, "__name__", 8U) == 0)) {
-      return fs_fp_fail(fault, FS_FP_RESERVED, segment, st);
+
+    fs_fp_fault_t invalid = {.kind = FS_FP_OK};
+    if (seg_len == 0U) {
+      invalid = (fs_fp_fault_t){FS_FP_EMPTY_SEGMENT, segment, st, 0U};
+    } else if (control != SIZE_MAX) {
+      invalid = (fs_fp_fault_t){FS_FP_CONTROL, segment, control, 0U};
+    } else if (seg_len > FEMU_FS_MAX_PATH_BYTES) {
+      invalid = (fs_fp_fault_t){FS_FP_SEGMENT_TOO_LONG, segment, st, seg_len};
+    } else if (fs_name_is_reserved(fp.ptr + st, raw_len) && !(raw_len == 8U && memcmp(fp.ptr + st, "__name__", 8U) == 0)) {
+      /* An escape writes out a backtick or a backslash, so it cannot change the underscores delimiting a reserved segment. */
+      invalid = (fs_fp_fault_t){FS_FP_RESERVED, segment, st, 0U};
+    }
+    if (invalid.kind != FS_FP_OK) {
+      if (!rest_mask) return fs_fp_fail(fault, invalid);
+      /* FieldPath::parse checks the complete syntax before checking the decoded segments in order. */
+      if (first_invalid_segment.kind == FS_FP_OK) first_invalid_segment = invalid;
     }
     total += seg_len;
-    if (total > FEMU_FS_MAX_PATH_BYTES) return fs_fp_fail(fault, FS_FP_TOO_LONG, segment, st);
-    if (i == fp.len) return true;
-    i++; /* the dot */
+    if (!rest_mask && total > FEMU_FS_MAX_PATH_BYTES) {
+      return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_TOO_LONG, segment, st, total});
+    }
+    if (i == fp.len) break;
+    i++; /* dot */
     total++;
     segment++;
   }
+  if (first_invalid_segment.kind != FS_FP_OK) return fs_fp_fail(fault, first_invalid_segment);
+  if (rest_mask && !femu_fs_rest_mask_length_allowed(total)) {
+    return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_TOO_LONG, segment, i, total});
+  }
+  return true;
 }
 
-static bool fs_field_path_is_valid(femu_slice_t fp) { return fs_field_path_scan(fp, NULL); }
+static bool fs_field_path_is_valid(femu_slice_t fp) { return fs_field_path_scan(fp, NULL, false); }
 
 /* At most 1024 bytes of `text` as production echoes it, cut at a character boundary and marked `...` (reference
  * `codec.rs` `echo`). */
@@ -5028,16 +5038,26 @@ static int fs_echo_len(femu_slice_t text, bool *cut) {
   return (int)n;
 }
 
+static const char *fs_property_path_grammar_error(femu_arena_t *arena, femu_slice_t fp, bool limit_echo) {
+  bool cut = false;
+  int n = limit_echo ? fs_echo_len(fp, &cut) : (int)fp.len;
+  return fs_fmt(arena,
+                "Invalid property path \"%.*s%s\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), "
+                "and quoted property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)",
+                n, (const char *)fp.ptr, cut ? "..." : "");
+}
+
 /* Production's refusal of a property path (`query_messages.rs` `property_path_error`); NULL for a path that parses. */
 static const char *fs_field_path_refusal(femu_arena_t *arena, femu_slice_t fp) {
   fs_fp_fault_t fault;
-  if (fs_field_path_scan(fp, &fault)) return NULL;
+  if (fs_field_path_scan(fp, &fault, false)) return NULL;
   bool cut = false;
   int n;
   switch (fault.kind) {
     case FS_FP_EMPTY:
       return "Invalid empty property path string.";
     case FS_FP_TOO_LONG:
+    case FS_FP_SEGMENT_TOO_LONG:
       return "property path is longer than 1500 bytes.";
     case FS_FP_RESERVED: {
       /* The segment as the request spelled it: the `segment`-th piece between dots. */
@@ -5055,29 +5075,60 @@ static const char *fs_field_path_refusal(femu_arena_t *arena, femu_slice_t fp) {
       }
       break;
     }
-    case FS_FP_GRAMMAR:
+    case FS_FP_EMPTY_SEGMENT:
+    case FS_FP_UNTERMINATED:
+    case FS_FP_CONTROL:
+    case FS_FP_UNQUOTED:
       /* An unquoted `[` is refused without the grammar. */
       if (fault.offset < fp.len && fp.ptr[fault.offset] == '[') return "Invalid property path";
       break;
     case FS_FP_OK:
       break;
   }
-  n = fs_echo_len(fp, &cut);
-  return fs_fmt(arena,
-                "Invalid property path \"%.*s%s\". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), "
-                "and quoted property paths must match regex (`(?:[^`\\\\]|(?:\\\\.))+`)",
-                n, (const char *)fp.ptr, cut ? "..." : "");
+  return fs_property_path_grammar_error(arena, fp, true);
 }
 
-/* The refusal of a mask with a path that does not parse, with production's text for its first such path (strict,
- * `fs_fail`). */
-static femu_svc_err_t fs_mask_failure(femu_services_t *svc, femu_arena_t *arena, const femu_fs_mask_t *mask) {
-  for (size_t i = 0U; mask != NULL && i < mask->count; i++) {
-    if (!fs_field_path_is_valid(mask->field_paths[i])) {
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, mask->field_paths[i]));
-    }
+/* REST GetDocument and writes use the shared decoder; list syntax is checked separately below. */
+static const char *fs_rest_mask_fault_message(femu_arena_t *arena, femu_slice_t path, fs_fp_fault_t fault) {
+  switch (fault.kind) {
+    case FS_FP_EMPTY: return "invalid field path: field path is empty";
+    case FS_FP_EMPTY_SEGMENT:
+      if (path.len <= 4096U) return fs_property_path_grammar_error(arena, path, false);
+      return fs_fmt(arena, "invalid field path: field path segment %zu is empty", fault.segment);
+    case FS_FP_UNQUOTED: return fs_fmt(arena, "invalid field path: character at byte %zu must be backtick-quoted", fault.offset);
+    case FS_FP_UNTERMINATED: return fs_fmt(arena, "invalid field path: unterminated backtick quote at byte %zu", fault.offset);
+    case FS_FP_CONTROL: return fs_fmt(arena, "invalid field path: control character at byte %zu", fault.offset);
+    case FS_FP_RESERVED: return fs_fmt(arena, "invalid field path: segment %zu matches the reserved pattern __.*__", fault.segment);
+    case FS_FP_SEGMENT_TOO_LONG:
+      return fs_fmt(arena, "invalid field path: segment %zu is %zu bytes, maximum is 1500", fault.segment, fault.bytes);
+    case FS_FP_TOO_LONG: return "property path is longer than 1500 bytes.";
+    case FS_FP_OK: return NULL;
   }
-  return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  return NULL;
+}
+
+static femu_svc_err_t fs_rest_mask_check(femu_services_t *svc, femu_arena_t *arena, const femu_fs_mask_t *mask, bool list) {
+  fs_fp_fault_t first_length_fault = {.kind = FS_FP_OK};
+  for (size_t i = 0U; i < mask->count; i++) {
+    femu_slice_t path = mask->field_paths[i];
+    fs_fp_fault_t fault;
+    if (fs_field_path_scan(path, &fault, true)) continue;
+    if (list) {
+      if (fault.kind == FS_FP_SEGMENT_TOO_LONG || fault.kind == FS_FP_TOO_LONG) {
+        if (first_length_fault.kind == FS_FP_OK) first_length_fault = fault;
+        continue;
+      }
+      const char *problem = fault.kind == FS_FP_EMPTY ? "Invalid empty property path string."
+                                                    : fs_property_path_grammar_error(arena, path, true);
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+    }
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_rest_mask_fault_message(arena, path, fault));
+  }
+  if (first_length_fault.kind != FS_FP_OK) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           fs_rest_mask_fault_message(arena, (femu_slice_t){0}, first_length_fault));
+  }
+  return FEMU_SVC_OK;
 }
 
 /* The bytes of a parsed field path as the reference counts them: its decoded segments and one per dot, so the
@@ -8408,8 +8459,7 @@ static bool extract_query_mask_entries(const fs_query_parameters_t *qp,
   }
   if (mcnt > 0U) out_mask->field_paths = paths;
   out_mask->count = mcnt;
-  /* "Invalid property path": a mask is refused before the document is looked for. */
-  return fs_mask_paths_are_valid(out_mask);
+  return true;
 }
 
 static bool extract_query_masks_and_precond(const femu_qparams_t *qp, const char *mask_key, femu_arena_t *arena,
@@ -10147,7 +10197,7 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
 
   if ((jdel != NULL) + (jupd != NULL) + (jtr != NULL) + (jver != NULL) != 1) return false;
 
-  if (jum != NULL) {
+  if (jum != NULL && jum->kind != FEMU_JSON_NULL) {
     if (jum->kind != FEMU_JSON_OBJECT) return false;
     out_op->has_update_mask = true;
     const femu_json_val_t *jfps = femu_json_object_get(jum, femu_slice_from_cstr("fieldPaths"));
@@ -10171,13 +10221,13 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
   }
 
   if (jdel != NULL) {
-    if (jdel->kind != FEMU_JSON_STRING || jum != NULL || jutr != NULL) return false;
+    if (jdel->kind != FEMU_JSON_STRING || jutr != NULL) return false;
     out_op->kind = FEMU_WOP_DELETE;
     out_op->doc_name = jdel->u.str_val;
     return true;
   }
   if (jver != NULL) {
-    if (jver->kind != FEMU_JSON_STRING || jum != NULL || jutr != NULL) return false;
+    if (jver->kind != FEMU_JSON_STRING || jutr != NULL) return false;
     out_op->kind = FEMU_WOP_VERIFY;
     out_op->doc_name = jver->u.str_val;
     return true;
@@ -10196,7 +10246,7 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
     }
     return true;
   }
-  if (jtr->kind != FEMU_JSON_OBJECT || jum != NULL || jutr != NULL) return false;
+  if (jtr->kind != FEMU_JSON_OBJECT || out_op->has_update_mask || jutr != NULL) return false;
   const femu_json_val_t *jdn = femu_json_object_get(jtr, femu_slice_from_cstr("document"));
   const femu_json_val_t *jfts = femu_json_object_get(jtr, femu_slice_from_cstr("fieldTransforms"));
   if (jdn == NULL || jdn->kind != FEMU_JSON_STRING || jfts == NULL) return false;
@@ -10206,6 +10256,40 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
     return false;
   }
   return out_op->transform_count > 0U;
+}
+
+/* A delete or verify cannot carry an update mask, even when its list of paths is empty. */
+static femu_svc_err_t fs_rest_write_mask_check(femu_services_t *svc, femu_arena_t *arena, const fs_write_op_t *op) {
+  if (!op->has_update_mask) return FEMU_SVC_OK;
+  if (op->kind != FEMU_WOP_UPDATE) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           "invalid query: update_mask is only valid with an update operation");
+  }
+  return fs_rest_mask_check(svc, arena, &op->update_mask, false);
+}
+
+/* Commit decodes a root name as one stored segment, so dots in the spelling are literal. */
+static const char *fs_rest_stored_root_refusal(const femu_json_val_t *write, femu_arena_t *arena) {
+  const femu_json_val_t *update = femu_json_object_get(write, femu_slice_from_cstr("update"));
+  const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
+  if (!fields || fields->kind != FEMU_JSON_OBJECT) return NULL;
+  for (size_t i = 0U; i < fields->u.object_val.count; ++i) {
+    femu_slice_t key = fields->u.object_val.members[i].key;
+    switch (femu_firestore_validate_field_name(key, false)) {
+      case FEMU_PATH_ERR_EMPTY_ID: return "The property.name is the empty string.";
+      case FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED:
+        return fs_fmt(arena, "field name %.*s is reserved", (int)key.len, (const char *)key.ptr);
+      case FEMU_PATH_ERR_ID_TOO_LONG:
+        return fs_fmt(arena, "invalid field path: segment 0 is %zu bytes, maximum is 1500", key.len);
+      case FEMU_PATH_ERR_CONTROL_CHAR:
+        for (size_t j = 0U; j < key.len; ++j) {
+          if (fs_field_control_at(key, j)) return fs_fmt(arena, "invalid field path: control character at byte %zu", j);
+        }
+        break;
+      default: break;
+    }
+  }
+  return NULL;
 }
 
 static int fs_slice_qsort_cmp(const void *a, const void *b) {
@@ -11075,8 +11159,10 @@ static bool rest_list_documents(femu_services_t *svc,
   (void)fs_list_query_scalar(&params, "orderBy", strict ? "order_by" : NULL, &lreq.order_by);
   femu_fs_precond_t pc_unused;
   if (!extract_query_mask_entries(&params, "mask.fieldPaths", strict ? "mask.field_paths" : NULL, arena, &lreq.mask, &pc_unused)) {
-    FS_LIST_FAIL(arena->allocation_failed ? FEMU_SVC_ERR_OOM : fs_mask_failure(svc, arena, &lreq.mask));
+    FS_LIST_FAIL(arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
+  femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &lreq.mask, true);
+  if (mask_err != FEMU_SVC_OK) FS_LIST_FAIL(mask_err);
   lreq.page_token = femu_slice_from_cstr("");
   (void)fs_list_query_scalar(&params, "pageToken", strict ? "page_token" : NULL, &lreq.page_token);
   femu_slice_t q_tx = femu_slice_from_cstr("");
@@ -11995,7 +12081,8 @@ static bool rest_batch_write(femu_services_t *svc,
   }
   for (size_t i = 0U; i < wcnt; i++) {
     bool op_oom = false;
-    if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
+    if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom) ||
+        fs_rest_write_mask_check(svc, arena, &ops[i]) != FEMU_SVC_OK) {
       if (!op_oom) {
         const char *problem = fs_batch_write_problem(jwrites, i, arena);
         if (arena->allocation_failed) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
@@ -14360,8 +14447,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
               return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
             }
             for (size_t m = 0U; m < mcnt; m++) {
-              if (jfps->u.array_val.items[m].kind != FEMU_JSON_STRING ||
-                  jfps->u.array_val.items[m].u.str_val.len == 0U) {
+              if (jfps->u.array_val.items[m].kind != FEMU_JSON_STRING) {
                 return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
               }
               arr[m] = jfps->u.array_val.items[m].u.str_val;
@@ -14370,6 +14456,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             bmask.count = mcnt;
           }
         }
+      }
+
+      femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &bmask, false);
+      if (mask_err != FEMU_SVC_OK) {
+        return reply_svc_err_stream(svc, mask_err, arena, out_status, out_reason, out_content_type, out_body);
       }
 
       /* Pre-validate all document paths and enforce `(proj, db)` scope boundary */
@@ -14395,10 +14486,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      if (!fs_mask_paths_are_valid(&bmask)) {
-        if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-      }
       if (!fs_batch_get_order(rtree, bg_names, bg_cnt, arena)) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -14531,9 +14618,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         for (size_t i = 0U; i < wcnt; i++) {
           bool op_oom = false;
-          if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
+          bool parsed = parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom);
+          if (!parsed || fs_rest_write_mask_check(svc, arena, &ops[i]) != FEMU_SVC_OK) {
             if (!op_oom) {
               const char *problem = fs_writes_value_problem(jwrites, arena, &op_oom);
+              if (!problem && !op_oom && !parsed) {
+                problem = fs_rest_stored_root_refusal(&jwrites->u.array_val.items[i], arena);
+              }
+              op_oom = op_oom || arena->allocation_failed;
               if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
             }
             return reply_svc_err(svc, op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
@@ -14713,8 +14805,12 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
         if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &mask, &pc_unused)) {
-          return reply_svc_err(svc, fs_mask_failure(svc, arena, &mask), arena, out_status, out_reason, out_content_type,
-                               out_body);
+          return reply_svc_err(svc, arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               arena, out_status, out_reason, out_content_type, out_body);
+        }
+        femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &mask, false);
+        if (mask_err != FEMU_SVC_OK) {
+          return reply_svc_err(svc, mask_err, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_slice_t q_tx = femu_slice_from_cstr("");
         femu_slice_t q_rt = femu_slice_from_cstr("");
@@ -14803,6 +14899,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             !parse_doc_fields_body(req->body, arena, &fields, NULL)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
+        femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &umask, false);
+        if (mask_err != FEMU_SVC_OK) {
+          return reply_svc_err(svc, mask_err, arena, out_status, out_reason, out_content_type, out_body);
+        }
         femu_fs_doc_t updated;
         femu_svc_err_t uerr = fs_update_doc(
             svc,
@@ -14831,7 +14931,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
         femu_fs_mask_t unused_m;
         femu_fs_precond_t pc;
-        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &unused_m, &pc)) {
+        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &unused_m, &pc) ||
+            !fs_mask_paths_are_valid(&unused_m)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_svc_err_t derr = fs_delete_doc(
