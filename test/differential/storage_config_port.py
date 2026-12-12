@@ -136,6 +136,11 @@ def boundaries(binary, reference):
             flags = [busy, 0] if override else []
             outcome = run(binary, reference, Path(directory), {}, {"storage": {"port": busy}}, "storage", flags)
             outcomes.append(("dedicated" if isinstance(outcome, int) else outcome, "dedicated" if override else "bind failed"))
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        busy = reserve(stack).getsockname()[1]
+        entries = {"storage": {"port": 0}, "tasks": {"port": busy}}
+        outcome = run(binary, reference, Path(directory), {}, entries, "storage", [])
+        outcomes.append(("dedicated" if isinstance(outcome, int) else outcome, "dedicated"))
     return outcomes
 
 
