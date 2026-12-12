@@ -1349,6 +1349,8 @@ static int cmd_up(int argc, char **argv) {
   };
   bool product_flag_given[FEMU_PRODUCT_COUNT] = {false};
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
+  bool storage_flag_given = false;
+  uint16_t storage_flag_port = 0U;
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   femu_profile_t default_profile = {0};
@@ -1431,9 +1433,17 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--functions-port") == 0 && i + 1 < argc) {
       cfg.functions_port = (uint16_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--storage-port") == 0 && i + 1 < argc) {
-      /* Opens the dedicated Cloud Storage port; the data port keeps serving Storage as before. */
-      cfg.storage_port_enabled = true;
-      cfg.storage_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+      /* Rust's u16 parser accepts a single plus and any number of leading zeroes. */
+      const char *digits = argv[++i];
+      if (*digits == '+') digits++;
+      while (digits[0] == '0' && digits[1] != '\0') digits++;
+      if (!parse_product_port_flag(digits, &storage_flag_port)) {
+        fprintf(stderr, "femu_cli up: --storage-port must be a port from 0 to 65535\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      storage_flag_given = true;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
       if (!parse_product_port_flag(argv[i + 1], &product_flag_port[product_id])) {
         fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
@@ -1509,6 +1519,8 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
+  femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
+                                  &cfg.storage_port_enabled, &cfg.storage_port);
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
     free(appcheck_config);
