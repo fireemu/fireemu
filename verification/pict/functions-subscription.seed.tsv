@@ -1,0 +1,7 @@
+Profile	Topic	Function
+emulator	sample	observe
+emulator	sample	mixedCase
+strict	sample	observe
+strict	sample	mixedCase
+strict	boundary	mixedCase
+emulator	boundary	observe
