@@ -868,3 +868,7 @@ The control publish comparison also checks the exact rejection response or accep
 ### Functions control message IDs
 
 The Functions publisher advances an affine sequence modulo five trillion. It commits the position with the batch. PAL and CBMC check one step on bounded operands and the disjoint counter range supplied to the Pub/Sub formatter. Z3 checks widened addition and the correction of an odd multiple of five. FunctionsPublishIds uses a span of ten to check wraparound, uniqueness through a full cycle and refusal without advancement. Neither this model nor the step proof verifies the full random generator. Seeded CLI comparisons cover both profiles, exact output sequences, settings and rejected batches. Without a seed, a boot draws an independent value. Different boots can still collide.
+
+### Application timers, MFA import diagnostics and Storage list pages
+
+PAL and CBMC check the success predicate for timer reports, the precedence of an invalid enrollment time over a missing factor type, the Storage page limit and the selection of an exact visible object for empty pages. The predicates take decoded inputs. Parsing, callback execution and I/O remain outside these proofs. FunctionsInterval checks bounded catch-up from the previous deadline. A variant that skips overdue ticks violates Cadence. Differential tests compare the Node timer traces, account-specific import diagnostics and HTTP list responses against Rust.
