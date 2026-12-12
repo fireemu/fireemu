@@ -2,6 +2,7 @@
 #define FEMU_AUTH_ARTIFACT_DEFAULTS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "pal.h"
@@ -22,6 +23,29 @@ static inline bool femu_auth_artifact_after_creation(bool supplied, int64_t seco
 {
   if (supplied) return seconds > floor_sec;
   return fractional;
+}
+
+/* Empty text is absent. Count the original UTF-8 bytes, including padding, before decoding. */
+static inline uint32_t femu_auth_attributes_input(size_t bytes, size_t limit)
+  _ensures(bytes == 0 ==> return == 0)
+  _ensures(bytes > 0 && bytes <= limit ==> return == 1)
+  _ensures(bytes > limit ==> return == 2)
+{
+  if (bytes == 0U) return 0U;
+  if (bytes > limit) return 2U;
+  return 1U;
+}
+
+static inline bool femu_auth_attributes_name(size_t bytes, bool reserved)
+  _ensures(return == (bytes > 0 && !reserved))
+{
+  return bytes != 0U && !reserved;
+}
+
+static inline bool femu_auth_attributes_original(bool publishing, bool source)
+  _ensures(return == (!publishing && source))
+{
+  return !publishing && source;
 }
 
 #endif

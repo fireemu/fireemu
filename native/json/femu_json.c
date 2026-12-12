@@ -5,6 +5,7 @@
 #endif
 
 #include "femu_json.h"
+#include "femu_json_attributes.h"
 
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
@@ -121,7 +122,7 @@ static bool f64_digits_read_back(const char *digits, size_t nd, long e10, double
   return c_locale_strtod(text, &end, &back) && back == v;
 }
 
-size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
+static size_t json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES], bool attributes) {
   out[0] = '\0';
   if (!isfinite(v)) return 0U;
   if (v == 0.0) {
@@ -196,8 +197,7 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
       if (j == kk) out[n++] = '.';
       out[n++] = digits[j];
     }
-  // tmt:ignore[integer-threshold] kk <= 1 differs only at 1, which the branch before takes
-  } else if (kk > -5 && kk <= 0) {
+  } else if (femu_attributes_fixed_fraction(attributes, kk)) {
     out[n++] = '0';
     out[n++] = '.';
     for (long j = 0; j < -kk; j++) out[n++] = '0';
@@ -208,13 +208,17 @@ size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
       out[n++] = '.';
       for (long j = 1; j < length; j++) out[n++] = digits[j];
     }
-    int en = snprintf(out + n, FEMU_JSON_F64_MAX_BYTES - n, kk - 1L >= 0 ? "e+%ld" : "e%ld", kk - 1L);
+    int en = snprintf(out + n, FEMU_JSON_F64_MAX_BYTES - n, !attributes && kk - 1L >= 0 ? "e+%ld" : "e%ld", kk - 1L);
     // tmt:ignore[comparison-boundary,integer-threshold] snprintf of an exponent always writes something
     if (en <= 0) return 0U;
     n += (size_t)en;
   }
   out[n] = '\0';
   return n;
+}
+
+size_t femu_json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES]) {
+  return json_format_f64(v, out, false);
 }
 
 typedef struct {
@@ -913,6 +917,7 @@ typedef struct {
   size_t len;
   size_t cap;
   femu_arena_t *arena;
+  bool attributes;
 } json_writer_t;
 
 static bool jw_reserve(json_writer_t *w, size_t add) {
@@ -972,8 +977,8 @@ static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
       switch (b) {
         case '"':  if (!jw_put_bytes(w, "\\\"", 2U)) return false; break;
         case '\\': if (!jw_put_bytes(w, "\\\\", 2U)) return false; break;
-        case '\b': if (!jw_put_bytes(w, "\\b", 2U)) return false; break;
-        case '\f': if (!jw_put_bytes(w, "\\f", 2U)) return false; break;
+        case '\b': if (!jw_put_bytes(w, w->attributes ? "\\u0008" : "\\b", w->attributes ? 6U : 2U)) return false; break;
+        case '\f': if (!jw_put_bytes(w, w->attributes ? "\\u000c" : "\\f", w->attributes ? 6U : 2U)) return false; break;
         case '\n': if (!jw_put_bytes(w, "\\n", 2U)) return false; break;
         case '\r': if (!jw_put_bytes(w, "\\r", 2U)) return false; break;
         case '\t': if (!jw_put_bytes(w, "\\t", 2U)) return false; break;
@@ -1020,7 +1025,7 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
       /* As the reference's services write a JSON double (serde_json `to_string`): shortest
        * round-trip digits, `-0.0` included. */
       char tmp[FEMU_JSON_F64_MAX_BYTES];
-      size_t n = femu_json_format_f64(v->u.double_val, tmp);
+      size_t n = json_format_f64(v->u.double_val, tmp, w->attributes);
       if (n == 0U) {
         return FEMU_JSON_ERR_OOM;
       }
@@ -1058,19 +1063,26 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
   }
 }
 
-femu_json_err_t femu_json_write(const femu_json_val_t *val,
-                                femu_arena_t *arena,
-                                femu_slice_t *out_json) {
+static femu_json_err_t json_write(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *out_json,
+                                  bool attributes) {
   if (val == NULL || arena == NULL || out_json == NULL) {
     return FEMU_JSON_ERR_INVALID_INPUT;
   }
-  json_writer_t w = {NULL, 0U, 0U, arena};
+  json_writer_t w = {NULL, 0U, 0U, arena, attributes};
   femu_json_err_t err = jw_write_val_rec(&w, val, 0U);
   if (err != FEMU_JSON_OK) {
     return err;
   }
   *out_json = femu_slice_from_bytes(w.buf, w.len);
   return FEMU_JSON_OK;
+}
+
+femu_json_err_t femu_json_write(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *out_json) {
+  return json_write(val, arena, out_json, false);
+}
+
+femu_json_err_t femu_json_write_attributes(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *out_json) {
+  return json_write(val, arena, out_json, true);
 }
 
 #endif /* !C2PULSE */

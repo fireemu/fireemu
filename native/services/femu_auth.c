@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_json_attributes.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_auth_batch_sanity.h"
 #include "femu_auth_email_case.h"
@@ -902,13 +903,16 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   if (u->disabled || u->admin_created) (void)femu_sbuf_puts(b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
   /* `attributes_text`: the text the claims were set from when there is one (strict keeps it, and reports even an
    * empty object), else their canonical JSON when there are any. */
-  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT && u->custom_attributes_text.ptr != NULL) {
+  if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
+      femu_auth_attributes_original(cli_artifact, u->custom_attributes_text.ptr != NULL)) {
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
     (void)femu_sbuf_put_json_str(b, u->custom_attributes_text);
   } else if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
              u->custom_claims->u.object_val.count > 0U) {
     femu_slice_t claims_text;
-    if (femu_json_write(u->custom_claims, arena, &claims_text) != FEMU_JSON_OK) return false;
+    femu_json_err_t err = cli_artifact ? femu_json_write_attributes(u->custom_claims, arena, &claims_text)
+                                       : femu_json_write(u->custom_claims, arena, &claims_text);
+    if (err != FEMU_JSON_OK) return false;
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
     (void)femu_sbuf_put_json_str(b, claims_text);
   }
@@ -5364,7 +5368,7 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   if (row->kind != FEMU_JSON_OBJECT) return invalid;
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
-      "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo",
+      "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo", "customAttributes",
   };
   if (!auth_artifact_fields_known(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
   /* The HTTP import helpers accept null as missing. The file codec requires a value of the declared type. */
@@ -5372,9 +5376,9 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
     if (row->u.object_val.members[i].value->kind == FEMU_JSON_NULL) return invalid;
   }
   memset(rec, 0, sizeof(*rec));
-  femu_slice_t unused_claims, phone, created, since;
+  femu_slice_t attributes, phone, created, since;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) || !auth_artifact_phone_providers(row) ||
-      auth_read_import_profile(row, rec, &unused_claims, true) != NULL ||
+      auth_read_import_profile(row, rec, &attributes, true) != NULL ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
@@ -5383,6 +5387,21 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
       (created.ptr != NULL && !auth_parse_file_time(created, &rec->created_at_ms)) ||
       (since.ptr != NULL && !auth_parse_file_time(since, &rec->valid_since_sec))) {
     return invalid;
+  }
+  uint32_t action = femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
+  if (action == 2U) return invalid;
+  if (action == 1U) {
+    femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(*claims));
+    if (claims == NULL) return "out of memory";
+    femu_json_err_t err = femu_json_parse(attributes, arena, claims);
+    if (err == FEMU_JSON_ERR_OOM) return "out of memory";
+    if (err != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) return invalid;
+    for (size_t i = 0U; i < claims->u.object_val.count; i++) {
+      femu_slice_t name = claims->u.object_val.members[i].key;
+      if (!femu_auth_attributes_name(name.len, auth_custom_claim_name_reserved(name))) return invalid;
+    }
+    rec->custom_claims = claims;
+    rec->custom_attributes_text = attributes;
   }
   rec->valid_since_sec = femu_auth_artifact_since(since.ptr != NULL, rec->valid_since_sec, rec->created_at_ms);
   const char *activity_refusal = auth_artifact_read_activity(row, rec);
@@ -5496,7 +5515,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
   if (auth_has_password(&rec) || rec.provider_count != 0U ||
-      rec.custom_claims != NULL || rec.custom_auth || rec.has_password_updated_at ||
+      rec.custom_auth || rec.has_password_updated_at ||
       !rec.has_created_at || !rec.has_valid_since) {
     export->error = "unsupported Auth account fields";
     return false;
