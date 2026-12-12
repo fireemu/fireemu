@@ -332,6 +332,15 @@ schedule_tlc_violation AuthEmailLinks provider StoredProvider
 schedule_tlc CliAuthFileDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileDefaults early Preserved
 schedule_tlc_violation CliAuthFileDefaults floor Defaults
+schedule_tlc_violation CliAuthFileDefaults clock Defaults
+schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliConfigNumber collapse CorrectResult
+schedule_tlc FunctionsAwaitOptions "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
+schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions
+schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
+schedule_tlc FirestoreRestUnary "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRestUnary skip SchemaFirst
 schedule_tlc FunctionsSchedulePrecision "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsSchedulePrecision truncate ExactOccurrence
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
