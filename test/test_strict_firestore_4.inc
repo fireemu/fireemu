@@ -2201,7 +2201,7 @@ static size_t sf4_string_field(char *out, size_t cap, size_t n, const char *name
  * document implies by nesting past 1,500 bytes (`check_stored_field_paths`, worded by `field_path.rs`
  * `implied_path_too_long_message`: "Property " and the path, cut at 400 bytes). The document size is charged
  * between the two (adapter-grpc `local.rs` `rest_limit_diagnostic` words it with grouped digits).
- * The emulator profile keeps its limits and its generic text: the two production-scope refusals are not its. */
+ * Both profiles name over-limit values. The production-scope checks have separate limits and diagnostics. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void) {
   enum { CAP = 1200000 };
   char *f = (char *)malloc(CAP);
@@ -2222,22 +2222,22 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     n = sf4_string_field(f, CAP, n, "b", 1048488U);
     (void)sf4_appendf(f, CAP, n, "}");
     CHECK(sf4_fields_case(&c, "string over the limit", f, 400U,
-                          SF4_WORDED("\"The value of property \\\"b\\\" is longer than 1048487 bytes.\"")));
+                          "\"The value of property \\\"b\\\" is longer than 1048487 bytes.\""));
     n = sf4_appendf(f, CAP, 0U, "{");
     n = sf4_string_field(f, CAP, n, "a b", 1048488U);
     (void)sf4_appendf(f, CAP, n, "}");
     CHECK(sf4_fields_case(&c, "quoted property", f, 400U,
-                          SF4_WORDED("\"The value of property \\\"`a b`\\\" is longer than 1048487 bytes.\"")));
+                          "\"The value of property \\\"`a b`\\\" is longer than 1048487 bytes.\""));
     /* Held by an array of the property it is still that property's value; held by a map it is a nested entity. */
     n = sf4_appendf(f, CAP, 0U, "{\"a\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"");
     n = sf4_fill(f, CAP, n, 'x', 1048488U);
     (void)sf4_appendf(f, CAP, n, "\"}]}}}");
     CHECK(sf4_fields_case(&c, "string in an array", f, 400U,
-                          SF4_WORDED("\"The value of property \\\"a\\\" is longer than 1048487 bytes.\"")));
+                          "\"The value of property \\\"a\\\" is longer than 1048487 bytes.\""));
     n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{");
     n = sf4_string_field(f, CAP, n, "s", 1048488U);
     (void)sf4_appendf(f, CAP, n, "}}}}");
-    CHECK(sf4_fields_case(&c, "string in a map", f, 400U, SF4_WORDED("\"Property m contains an invalid nested entity.\"")));
+    CHECK(sf4_fields_case(&c, "string in a map", f, 400U, "\"Property m contains an invalid nested entity.\""));
 
     /* The document's size: 52 bytes of name and overhead, and each string its name, its bytes and two more. */
     n = sf4_appendf(f, CAP, 0U, "{");
