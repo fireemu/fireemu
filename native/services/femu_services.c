@@ -12559,14 +12559,27 @@ static const char *fs_rq_cursor(const femu_json_val_t *v, femu_arena_t *arena) {
 }
 
 /* An enum member read as the reference reads `op`: a known name, or a number within int32. */
+static const char *fs_rq_enum_number(const femu_json_val_t *v,
+                                     const fs_tc_enum_t *e,
+                                     const char *unknown_name,
+                                     const char *wrong_type,
+                                     int64_t *number) {
+  if (!v) *number = 0;
+  else if (v->kind == FEMU_JSON_STRING) {
+    const fs_tc_enum_value_t *entry = fs_tc_named_value(e, v->u.str_val);
+    if (!entry) return unknown_name;
+    *number = entry->number;
+  } else if (v->kind == FEMU_JSON_INT64 && fs_json_is_i32(v)) *number = v->u.int64_val;
+  else return wrong_type;
+  return NULL;
+}
+
 static const char *fs_rq_enum(const femu_json_val_t *v,
                               const fs_tc_enum_t *e,
                               const char *unknown_name,
                               const char *wrong_type) {
-  if (v == NULL) return NULL;
-  if (v->kind == FEMU_JSON_STRING) return fs_tc_named_value(e, v->u.str_val) ? NULL : unknown_name;
-  if (v->kind == FEMU_JSON_INT64 && fs_json_is_i32(v)) return NULL;
-  return wrong_type;
+  int64_t ignored;
+  return fs_rq_enum_number(v, e, unknown_name, wrong_type, &ignored);
 }
 
 /* Keep the wire defaults until the target decoder applies the semantic checks. */
@@ -12575,9 +12588,9 @@ typedef struct {
   int64_t op;
   bool has_value;
   femu_value_t value;
-} fs_rq_field_filter_t;
+} fs_rq_simple_filter_t;
 
-static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_t *arena, fs_rq_field_filter_t *out) {
+static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_t *arena, fs_rq_simple_filter_t *out) {
   const femu_json_val_t *field = fs_jget(filter, "field");
   const char *refusal = fs_rq_field_reference(field);
   if (refusal) return refusal;
@@ -12597,6 +12610,18 @@ static const char *fs_rq_field_filter(const femu_json_val_t *filter, femu_arena_
   return out->has_value ? fs_rq_decode_value(value, arena, &out->value) : NULL;
 }
 
+static const char *fs_rq_unary_filter(const femu_json_val_t *filter, fs_rq_simple_filter_t *out) {
+  const char *refusal = fs_rq_enum_number(fs_jget(filter, "op"), &kFsUnaryOperator, "unknown unary filter operator",
+                                          "unaryFilter.op must be a string or enum number", &out->op);
+  if (refusal) return refusal;
+  const femu_json_val_t *field = fs_jget(filter, "field");
+  refusal = fs_rq_field_reference(field);
+  if (refusal) return refusal;
+  out->path = fs_jget(field, "fieldPath");
+  out->has_value = false;
+  return NULL;
+}
+
 static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
   const femu_json_val_t *composite = fs_jget(v, "compositeFilter");
   if (composite != NULL) {
@@ -12613,19 +12638,11 @@ static const char *fs_rq_filter(const femu_json_val_t *v, femu_arena_t *arena) {
     }
     return NULL;
   }
+  fs_rq_simple_filter_t decoded;
   const femu_json_val_t *field_filter = fs_jget(v, "fieldFilter");
-  if (field_filter != NULL) {
-    fs_rq_field_filter_t decoded;
-    return fs_rq_field_filter(field_filter, arena, &decoded);
-  }
+  if (field_filter != NULL) return fs_rq_field_filter(field_filter, arena, &decoded);
   const femu_json_val_t *unary = fs_jget(v, "unaryFilter");
-  if (unary != NULL) {
-    const char *refusal = fs_rq_enum(fs_jget(unary, "op"), &kFsUnaryOperator, "unknown unary filter operator",
-                                     "unaryFilter.op must be a string or enum number");
-    if (refusal != NULL) return refusal;
-    return fs_rq_field_reference(fs_jget(unary, "field"));
-  }
-  return NULL;
+  return unary ? fs_rq_unary_filter(unary, &decoded) : NULL;
 }
 
 /* The code points Rust's `{:?}` of a string writes as `\u{..}` (`char::escape_debug`: control
@@ -16301,6 +16318,7 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
       } else {
         /* `UnaryFilter { 1: Operator op (2..5), 2: FieldReference field }` */
         out->kind = FEMU_FILTER_UNARY;
+        bool operand = false;
         uint64_t uop = 0ULL;
         uint32_t sp = 0U, slim = (uint32_t)sub.len;
         while (sp < slim) {
@@ -16319,10 +16337,11 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
           } else if (sf == 2U && sw == 2U) {
             uint32_t spf = 0U, spl = 0U;
             if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)sub.ptr, slim, sp, slim, &spf, &spl) != 0U ||
-                !pb_parse_field_ref_msg(
+                !pb_decode_field_ref(
                     femu_slice_from_bytes(sub.ptr + spf, (size_t)(spl - spf)), arena, &out->field_path)) {
               return false;
             }
+            operand = true;
             sp = spl;
           } else {
             uint32_t ssn = 0U;
@@ -16332,8 +16351,10 @@ static bool pb_parse_filter_msg(femu_slice_t pb,
             sp = ssn;
           }
         }
-        if (out->field_path.len == 0U) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
-        if (uop < 2ULL || uop > 5ULL) return fs_decode_refuse("Unknown UnaryFilter operator.");
+        uint32_t decision = femu_listen_unary_operator(operand, fs_field_path_is_valid(out->field_path), uop);
+        if (decision == FEMU_FILTER_NO_OPERAND) return fs_decode_refuse("Unsupported UnaryFilter operand type (non-FIELD).");
+        if (decision == FEMU_FILTER_NO_PATH) return fs_decode_refuse(fs_field_path_refusal(arena, out->field_path));
+        if (decision == FEMU_FILTER_BAD_OPERATOR) return fs_decode_refuse("Unknown UnaryFilter operator.");
         out->uop = (femu_query_uop_t)uop;
       }
     } else {
@@ -20358,19 +20379,11 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       /* Per-target rules denial or invalid target keeps stream alive and emits `REMOVE` with `cause` */
       const char *cmsg = NULL;
       uint32_t ccode = svc_err_to_grpc_code(svc, verr, &cmsg);
+      /* A path diagnostic may borrow its text from the target's query arena. */
+      bool encoded = encode_listen_target_change_frame(&wire, arena, 2U /* REMOVE */, &tid, 1U, true, ccode, cmsg,
+                                                        femu_slice_from_bytes(NULL, 0U), false, (femu_timestamp_t){0});
       listen_target_clear(slot);
-      if (!encode_listen_target_change_frame(&wire,
-                                             arena,
-                                             2U, /* REMOVE */
-                                             &tid,
-                                             1U,
-                                             true,
-                                             ccode,
-                                             cmsg,
-                                             femu_slice_from_bytes(NULL, 0U),
-                                             false,
-                                             (femu_timestamp_t){0}) ||
-          !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
+      if (!encoded || !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
         sbuf_free(&wire);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Out of memory";
@@ -20872,7 +20885,7 @@ static bool wc_listen_message(svc_buf_t *out, uint32_t field, const svc_buf_t *m
 }
 
 /* Preserve absent operands and unknown enum numbers until the stream has admitted the target ID. */
-static bool wc_listen_field_filter(svc_buf_t *structured, const fs_rq_field_filter_t *filter) {
+static bool wc_listen_simple_filter(svc_buf_t *structured, const fs_rq_simple_filter_t *filter, bool unary) {
   if (!filter) return sbuf_put_tag_len(structured, 3U, 0U);
   svc_buf_t field, item, where;
   sbuf_init(&field, structured->arena, 0U);
@@ -20881,14 +20894,16 @@ static bool wc_listen_field_filter(svc_buf_t *structured, const fs_rq_field_filt
   bool ok = true;
   if (filter->path) {
     femu_slice_t path = filter->path->u.str_val;
-    ok = sbuf_put_tag_len(&item, 2U, path.len) && sbuf_put(&item, path.ptr, path.len) && wc_listen_message(&field, 1U, &item);
+    /* UnaryFilter swaps the field and operator numbers used by FieldFilter. */
+    ok = sbuf_put_tag_len(&item, 2U, path.len) && sbuf_put(&item, path.ptr, path.len) &&
+         wc_listen_message(&field, unary ? 2U : 1U, &item);
   }
-  ok = ok && sbuf_put_byte(&field, 16U) && sbuf_put_varint(&field, (uint64_t)filter->op);
+  ok = ok && sbuf_put_byte(&field, unary ? 8U : 16U) && sbuf_put_varint(&field, (uint64_t)filter->op);
   if (ok && filter->has_value) {
     item.len = 0U;
     ok = encode_pb_value(&item, &filter->value, 0U) && wc_listen_message(&field, 3U, &item);
   }
-  ok = ok && wc_listen_message(&where, 2U, &field) && wc_listen_message(structured, 3U, &where);
+  ok = ok && wc_listen_message(&where, unary ? 3U : 2U, &field) && wc_listen_message(structured, 3U, &where);
   sbuf_free(&where);
   sbuf_free(&item);
   sbuf_free(&field);
@@ -20914,7 +20929,8 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
   const femu_json_val_t *from = NULL, *orders = NULL, *where = NULL, *filter = NULL;
-  fs_rq_field_filter_t decoded;
+  bool unary = false;
+  fs_rq_simple_filter_t decoded;
   if (!fs_jnull(sq)) {
     if (sq->kind == FEMU_JSON_OBJECT && !wc_listen_known_keys(sq, clauses, sizeof(clauses) / sizeof(clauses[0])))
       return FEMU_GRPC_UNIMPLEMENTED;
@@ -20922,11 +20938,15 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
     if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
     where = fs_jget(sq, "where");
     if (!fs_jnull(where)) {
+      if (fs_jget(where, "compositeFilter")) return FEMU_GRPC_UNIMPLEMENTED;
       filter = fs_jget(where, "fieldFilter");
-      if (fs_jget(where, "compositeFilter") || (!filter && fs_jget(where, "unaryFilter"))) return FEMU_GRPC_UNIMPLEMENTED;
+      if (!filter) {
+        filter = fs_jget(where, "unaryFilter");
+        unary = true;
+      }
       if (filter) {
         s_fs_map_detail = NULL;
-        *error = fs_rq_field_filter(filter, target->arena, &decoded);
+        *error = unary ? fs_rq_unary_filter(filter, &decoded) : fs_rq_field_filter(filter, target->arena, &decoded);
         if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
         if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
       }
@@ -20961,7 +20981,7 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
       ok = wc_listen_message(&structured, 2U, &selector);
     }
   }
-  if (ok && !fs_jnull(where)) ok = wc_listen_field_filter(&structured, filter ? &decoded : NULL);
+  if (ok && !fs_jnull(where)) ok = wc_listen_simple_filter(&structured, filter ? &decoded : NULL, unary);
   if (ok && !fs_jnull(orders) && orders->u.array_val.count) {
     /* StructuredQuery.order_by = 4, Order.field = 1, FieldReference.field_path = 2, Order.direction = 2. */
     static const uint8_t ascending[] = {34, 14, 10, 10, 18, 8, '_', '_', 'n', 'a', 'm', 'e', '_', '_', 16, 1};
