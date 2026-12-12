@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from cli_auth_exact_sidecar import profile
-from cli_auth_file_roundtrip import ROOT, artifact, request, running
+from cli_auth_file_roundtrip import AuthClient, ROOT, artifact, running
 from cli_auth_mfa_artifact import ACCOUNTS_PATH, PHONE, USER
 from cli_auth_multi_user import seed
 
@@ -23,13 +23,13 @@ def scenario(root, case, engine, portctl):
     phone = {"Shared": SHARED, "Free": FREE, "Factor": PHONE["phoneInfo"], "Invalid": "bad"}[case["Phone"]]
     batch = {"allowOverwrite": case["Target"] == "ExistingOverwrite",
              "users": [{"localId": target, "phoneNumber": phone}, {"localId": "middle", "phoneNumber": SHARED}]}
-    with running(*engine, config, ["--import", str(source), "--export-on-exit", str(output)], portctl) as address:
-        status, body = request(address, ":batchCreate", batch)
+    with running(*engine, config, ["--import", str(source), "--export-on-exit", str(output)], portctl) as address, AuthClient(address) as client:
+        status, body = client.request(":batchCreate", batch)
         assert status == 200, (case, body)
         rejected = case["Phone"] == "Invalid" or (case["Profile"] == "Emulator" and case["Target"] == "ExistingKeep")
         assert [r["index"] for r in body.get("error", [])] == ([0] if rejected else []), (case, body)
-        phones = [request(address, ":lookup", {"phoneNumber": [number]}) for number in (SHARED, OLD, FREE, PHONE["phoneInfo"])]
-        users = request(address, ":lookup", {"localId": ["alpha", "beta", "middle", "zulu"]})
+        phones = [client.request(":lookup", {"phoneNumber": [number]}) for number in (SHARED, OLD, FREE, PHONE["phoneInfo"])]
+        users = client.request(":lookup", {"localId": ["alpha", "beta", "middle", "zulu"]})
         assert users[0] == 200 and all(status == 200 for status, _ in phones)
         expected_owners = sorted(["zulu", "middle"] + ([target] if not rejected and phone == SHARED else []))
         assert [row["localId"] for row in phones[0][1]["users"]] == expected_owners[:1]

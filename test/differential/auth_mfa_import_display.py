@@ -9,7 +9,7 @@ import uuid
 
 from auth_mfa_totp_import import factor_views
 from cli_auth_exact_sidecar import profile
-from cli_auth_file_roundtrip import ROOT, request, running
+from cli_auth_file_roundtrip import AuthClient, ROOT, running
 
 FIELDS = ("mfaEnrollmentId", "displayName", "enrolledAt", "phoneInfo")
 GROUPS = {"All": FIELDS, "FromName": FIELDS[1:], "FromTime": FIELDS[2:]}
@@ -81,12 +81,12 @@ def exercise(engine, reference, config, mode, rows, portctl):
         users.append(user)
     users.append({"localId": "after"})
 
-    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
-        status, response = request(address, ":batchCreate", {"users": old})
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address, AuthClient(address) as client:
+        status, response = client.request(":batchCreate", {"users": old})
         assert status == 200 and not response.get("error"), response
-        status, response = request(address, ":batchCreate", {"users": users, "allowOverwrite": True})
+        status, response = client.request(":batchCreate", {"users": users, "allowOverwrite": True})
         assert status == 200, response
-        status, result = request(address, ":lookup", {"localId": [u["localId"] for u in users]})
+        status, result = client.request(":lookup", {"localId": [u["localId"] for u in users]})
         assert status == 200, result
         factors = factor_views(result)
         emails = {u["localId"]: u.get("email") for u in result["users"]}
