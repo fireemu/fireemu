@@ -115,6 +115,8 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_product_registry.h"
 #include "femu_ps_name.h"
 #include "femu_ps_port.h"
+#include "femu_ps_name.h"
+#include "femu_ps_provision.h"
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
@@ -7296,6 +7298,51 @@ static uint64_t rt_message_mix(uint64_t *state) {
   return word ^ (word >> 31);
 }
 
+/* The broker remains private until startup succeeds. Server teardown discards any partial registry on failure. */
+static bool rt_provision_pubsub(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap) {
+  femu_ps_service_t *svc = femu_ps_port_service(rt->srv);
+  if (svc == NULL) return true;
+  femu_slice_t project = femu_slice_from_cstr(rt->srv->project_id);
+  femu_ps_error_t err = {0};
+  for (uint32_t i = 0U; i < rt->registry.count; ++i) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_PUBSUB) continue;
+
+    char id[FEMU_PS_MAX_ID_LEN + 1U];
+    uint8_t naming = femu_fn_subscription_generation(rt_strict(rt), def->generation);
+    femu_fn_pubsub_subscription_id(rt->srv->project_id, def->region, def->name, naming, def->pubsub_topic, id, sizeof(id));
+    femu_ps_name_t topic_name, sub_name;
+    char topic[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//topics/")];
+    char subscription[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//subscriptions/")];
+    if (!femu_ps_topic_name_new(project, femu_slice_from_cstr(def->pubsub_topic), &topic_name, &err) ||
+        !femu_ps_subscription_name_new(project, femu_slice_from_cstr(id), &sub_name, &err) ||
+        !femu_ps_name_format(&topic_name, "topics", topic, sizeof(topic)) ||
+        !femu_ps_name_format(&sub_name, "subscriptions", subscription, sizeof(subscription))) goto fail;
+
+    femu_ps_topic_t target = {.name = femu_slice_from_cstr(topic)};
+    femu_ps_subscription_config_t config = {.name = femu_slice_from_cstr(subscription), .topic = target.name,
+                                             .ack_deadline_seconds = FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS};
+    femu_slice_t existing = femu_ps_registry_reported_topic(svc->reg, config.name);
+    uint8_t action = femu_ps_provision_action(femu_ps_registry_topic_exists(svc->reg, target.name),
+                                              existing.len != 0U, femu_slice_eq(existing, target.name));
+    if (action == FEMU_PS_PROVISION_REUSE) continue;
+    if (action == FEMU_PS_PROVISION_CONFLICT) {
+      femu_ps_fail(&err, FEMU_PS_FAILED_PRECONDITION, "subscription already targets a different topic");
+      goto fail;
+    }
+    if (action == FEMU_PS_PROVISION_BOTH && !femu_ps_registry_create_topic(svc->reg, &target, &err)) goto fail;
+    if (!femu_ps_registry_create_subscription(svc->reg, &config, &err)) goto fail;
+    continue;
+
+  fail:
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "function %s cannot provision Pub/Sub topic %s: %s",
+                                    def->name, def->pubsub_topic, err.message ? err.message : "out of memory");
+    femu_ps_error_reset(&err);
+    return false;
+  }
+  return true;
+}
+
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
                                           const char *runner_script_override,
@@ -7415,7 +7462,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   srv->fn_rt = rt;
   srv->admission_closed_for_startup = true;
   bool worker_ready = rt_spawn_worker(rt, err_buf, err_cap) && rt_wait_for_hello(rt, 15000ULL, err_buf, err_cap);
-  if (!worker_ready) {
+  if (!worker_ready || !rt_provision_pubsub(rt, err_buf, err_cap)) {
     srv->admission_closed_for_startup = false;
     femu_fn_runtime_destroy(rt);
     return NULL;
