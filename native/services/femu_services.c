@@ -10,6 +10,7 @@
 #include "femu_services.h"
 #include "femu_wc_target_capacity.h"
 #include "femu_listen_ids.h"
+#include "femu_listen_query.h"
 #include "femu_listen_backlog.h"
 #include "femu_fs_sum_pal.h"
 #include "femu_map_key_policy.h"
@@ -16368,10 +16369,11 @@ static bool pb_parse_cursor_msg(femu_slice_t pb, femu_arena_t *arena, femu_query
   return true;
 }
 
-static bool pb_parse_structured_query_msg(femu_slice_t pb,
-                                          femu_slice_t parent_rel,
-                                          femu_arena_t *arena,
-                                          femu_structured_query_t *out) {
+static bool pb_parse_structured_query_counted(femu_slice_t pb,
+                                              femu_slice_t parent_rel,
+                                              femu_arena_t *arena,
+                                              femu_structured_query_t *out,
+                                              size_t *selectors) {
   memset(out, 0, sizeof(*out));
   if (parent_rel.len > 0U) {
     out->parent_doc = svc_arena_dup(arena, parent_rel);
@@ -16412,6 +16414,7 @@ static bool pb_parse_structured_query_msg(femu_slice_t pb,
       pos = sn;
     }
   }
+  if (selectors) *selectors = from_cnt;
   if (from_cnt > 1U) return false;
 
   femu_query_order_t *ords = NULL;
@@ -16693,6 +16696,11 @@ static bool pb_parse_structured_query_msg(femu_slice_t pb,
   out->order_by = ords;
   out->order_count = ord_idx;
   return true;
+}
+
+static bool pb_parse_structured_query_msg(femu_slice_t pb, femu_slice_t parent_rel,
+                                          femu_arena_t *arena, femu_structured_query_t *out) {
+  return pb_parse_structured_query_counted(pb, parent_rel, arena, out, NULL);
 }
 
 static bool pb_parse_structured_agg_query_msg(femu_slice_t pb,
@@ -20099,6 +20107,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     memset(slot, 0, sizeof(*slot));
     slot->target_id = tid;
     slot->assigned = automatic;
+    const char *query_refusal = NULL;
 
     if (has_dt) {
       /* `DocumentsTarget { repeated string documents = 2 }` (note: field 2, NOT 1!) */
@@ -20226,16 +20235,16 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       femu_slice_t proj = femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len);
       femu_slice_t db = femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len);
       femu_slice_t parent_rel = femu_slice_from_cstr("");
-      if (q_parent.len > 0U) {
-        femu_slice_t qproj, qdb;
-        if (!parse_parent_resource_name(q_parent, &qproj, &qdb, &parent_rel) ||
-            !femu_slice_eq(qproj, proj) || !femu_slice_eq(qdb, db)) {
-          listen_target_clear(slot);
-          sbuf_free(&wire);
-          *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-          *out_grpc_msg = "Invalid QueryTarget parent";
-          return true;
-        }
+      femu_slice_t qproj = {0}, qdb = {0};
+      bool parent_valid = parse_parent_resource_name(q_parent, &qproj, &qdb, &parent_rel);
+      bool same_project = parent_valid && femu_slice_eq(qproj, proj);
+      bool same_database = parent_valid && femu_slice_eq(qdb, db);
+      if (!ls->webchannel && q_parent.len > 0U && (!same_project || !same_database)) {
+        listen_target_clear(slot);
+        sbuf_free(&wire);
+        *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+        *out_grpc_msg = "Invalid QueryTarget parent";
+        return true;
       }
       if (!femu_arena_init(&slot->q_arena, 2048U)) {
         listen_target_clear(slot);
@@ -20245,7 +20254,27 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         return true;
       }
       slot->has_q_arena = true;
-      if (has_sq && !pb_parse_structured_query_msg(sq_pb, parent_rel, &slot->q_arena, &slot->sq)) {
+      size_t selectors = 0U;
+      bool decoded = !has_sq || pb_parse_structured_query_counted(sq_pb, parent_rel, &slot->q_arena, &slot->sq, &selectors);
+      if (ls->webchannel) {
+        uint32_t scope = femu_listen_query_scope(parent_valid, same_project, same_database, has_sq, selectors,
+                                                 slot->sq.all_descendants);
+        if (scope == FEMU_QUERY_BAD_PARENT) {
+          query_refusal = fs_doc_name_refusal(arena, q_parent, false);
+          if (!query_refusal && femu_fs_document_name_quotable(q_parent.len))
+            query_refusal = fs_fmt(arena, "invalid parent: %.*s", (int)q_parent.len, (const char *)q_parent.ptr);
+          if (!query_refusal) query_refusal = "invalid parent";
+        } else if (scope == FEMU_QUERY_FOREIGN_PARENT) {
+          query_refusal = "query parent does not belong to the stream database";
+        } else if (scope == FEMU_QUERY_MISSING) {
+          query_refusal = "query target requires a structured_query";
+        } else if (scope == FEMU_QUERY_MULTIPLE) {
+          query_refusal = "StructuredQuery.from cannot have more than one collection selector.";
+        } else {
+          slot->sq.all_descendants = scope == FEMU_QUERY_DESCENDANTS;
+        }
+      }
+      if (!decoded && !query_refusal) {
         listen_target_clear(slot);
         sbuf_free(&wire);
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
@@ -20264,8 +20293,8 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     femu_fs_doc_t *docs = NULL;
     listen_doc_snap_t *snaps = NULL;
     size_t dcnt = 0U;
-    femu_svc_err_t verr = eval_listen_target_view(
-        svc, ls, slot, &auth, admin_bypass, now, arena, &docs, &snaps, &dcnt);
+    femu_svc_err_t verr = query_refusal ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, query_refusal) :
+        eval_listen_target_view(svc, ls, slot, &auth, admin_bypass, now, arena, &docs, &snaps, &dcnt);
     if (verr == FEMU_SVC_ERR_OOM) {
       listen_target_clear(slot);
       sbuf_free(&wire);
@@ -20770,16 +20799,109 @@ static bool wc_listen_int32(const femu_json_val_t *value, int64_t *id) {
   return fs_json_query_count(value, &present, id) && *id >= INT32_MIN && *id <= INT32_MAX;
 }
 
-static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target,
-                                          const char **int32_error) {
+/* The SDK sends an explicit ascending name order for a plain collection subscription. */
+static bool wc_listen_name_order(const femu_json_val_t *orders) {
+  if (fs_jnull(orders) || orders->u.array_val.count == 0U) return true;
+  if (orders->u.array_val.count != 1U) return false;
+  const femu_json_val_t *order = &orders->u.array_val.items[0];
+  const femu_json_val_t *direction = fs_jget(order, "direction");
+  const femu_json_val_t *field = fs_jget(order, "field");
+  if (fs_jnull(field)) return false;
+  const femu_json_val_t *path = fs_jget(field, "fieldPath");
+  return !fs_jnull(path) && path->kind == FEMU_JSON_STRING && femu_slice_eq(path->u.str_val, femu_slice_from_cstr("__name__")) &&
+         !fs_jnull(direction) && ((direction->kind == FEMU_JSON_STRING &&
+            femu_slice_eq(direction->u.str_val, femu_slice_from_cstr("ASCENDING"))) ||
+            (direction->kind == FEMU_JSON_INT64 && direction->u.int64_val == 1));
+}
+
+static bool wc_listen_message(svc_buf_t *out, uint32_t field, const svc_buf_t *message) {
+  return !message->oom && sbuf_put_tag_len(out, field, message->len) && sbuf_put(out, message->buf, message->len);
+}
+
+/* Keep selector presence on the wire. The stream must decide parent and cardinality errors after ID admission. */
+static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *target, const char **error) {
+  static const char *const keys[] = {"parent", "structuredQuery"};
+  static const char *const clauses[] = {"from", "orderBy"};
+  if (query->kind != FEMU_JSON_OBJECT) {
+    *error = "query must be an object";
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+  if (!wc_listen_known_keys(query, keys, sizeof(keys) / sizeof(keys[0]))) {
+    *error = kFsPayloadInvalid;
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+  const femu_json_val_t *parent = fs_jget(query, "parent");
+  const femu_json_val_t *sq = fs_jget(query, "structuredQuery");
+  if (!fs_jnull(parent) && parent->kind != FEMU_JSON_STRING) {
+    *error = "query.parent must be a string";
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+  const femu_json_val_t *from = NULL, *orders = NULL;
+  if (!fs_jnull(sq)) {
+    if (sq->kind == FEMU_JSON_OBJECT && !wc_listen_known_keys(sq, clauses, sizeof(clauses) / sizeof(clauses[0])))
+      return FEMU_GRPC_UNIMPLEMENTED;
+    *error = fs_rq_structured_query(sq, target->arena, false);
+    if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;
+    from = fs_jget(sq, "from");
+    orders = fs_jget(sq, "orderBy");
+    if (!wc_listen_name_order(orders)) return FEMU_GRPC_UNIMPLEMENTED;
+  }
+  svc_buf_t qt, structured, selector;
+  sbuf_init(&qt, target->arena, 0U);
+  sbuf_init(&structured, target->arena, 0U);
+  sbuf_init(&selector, target->arena, 0U);
+  if (!fs_jnull(parent)) {
+    (void)sbuf_put_tag_len(&qt, 1U, parent->u.str_val.len);
+    (void)sbuf_put(&qt, parent->u.str_val.ptr, parent->u.str_val.len);
+  }
+  bool ok = !qt.oom;
+  if (!fs_jnull(from)) {
+    for (size_t i = 0U; ok && i < from->u.array_val.count; i++) {
+      const femu_json_val_t *item = &from->u.array_val.items[i];
+      const femu_json_val_t *id = fs_jget(item, "collectionId");
+      const femu_json_val_t *all = fs_jget(item, "allDescendants");
+      selector.len = 0U;
+      if (!fs_jnull(id)) {
+        (void)sbuf_put_tag_len(&selector, 2U, id->u.str_val.len);
+        (void)sbuf_put(&selector, id->u.str_val.ptr, id->u.str_val.len);
+      }
+      if (!fs_jnull(all) && all->u.bool_val) {
+        (void)sbuf_put_byte(&selector, 24U);
+        (void)sbuf_put_byte(&selector, 1U);
+      }
+      ok = wc_listen_message(&structured, 2U, &selector);
+    }
+  }
+  if (ok && !fs_jnull(orders) && orders->u.array_val.count) {
+    /* StructuredQuery.order_by = 4, Order.field = 1, FieldReference.field_path = 2, Order.direction = 2. */
+    static const uint8_t ascending[] = {34, 14, 10, 10, 18, 8, '_', '_', 'n', 'a', 'm', 'e', '_', '_', 16, 1};
+    ok = sbuf_put(&structured, ascending, sizeof(ascending));
+  }
+  if (ok && !fs_jnull(sq)) ok = wc_listen_message(&qt, 2U, &structured);
+  if (ok) ok = wc_listen_message(target, 2U, &qt);
+  sbuf_free(&selector);
+  sbuf_free(&structured);
+  sbuf_free(&qt);
+  return ok ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
+}
+
+static uint32_t wc_listen_add_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target,
+                                          const char **request_error) {
   if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
   static const char *const keys[] = {"documents", "targetId", "resumeToken", "query", "readTime", "once", "expectedCount"};
   if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
   const femu_json_val_t *doc = femu_json_object_get(add, femu_slice_from_cstr("documents"));
   const femu_json_val_t *query = femu_json_object_get(add, femu_slice_from_cstr("query"));
   if (doc && doc->kind == FEMU_JSON_NULL) doc = NULL;
-  if (query && query->kind != FEMU_JSON_NULL)
-    return doc ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_UNIMPLEMENTED;
+  if (!fs_jnull(query)) {
+    if (doc) {
+      *request_error = kFsPayloadInvalid;
+      return FEMU_GRPC_INVALID_ARGUMENT;
+    }
+    uint32_t status = wc_listen_query_target(query, target, request_error);
+    if (status != FEMU_GRPC_OK) return status;
+    if (!fs_jnull(fs_jget(add, "resumeToken"))) return FEMU_GRPC_UNIMPLEMENTED;
+  }
   if (femu_json_object_get(add, femu_slice_from_cstr("readTime")) ||
       femu_json_object_get(add, femu_slice_from_cstr("once"))) return FEMU_GRPC_UNIMPLEMENTED;
   const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
@@ -20801,13 +20923,13 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
   }
   int64_t target_id;
   if (!wc_listen_int32(id, &target_id)) {
-    *int32_error = "targetId must be an int32";
+    *request_error = "targetId must be an int32";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
-  /* Only resumed queries use the count to select an existence filter. Document targets still validate it. */
+  /* Only resumed queries use the count to select an existence filter. Every target validates it. */
   int64_t expected_count;
   if (!wc_listen_int32(femu_json_object_get(add, femu_slice_from_cstr("expectedCount")), &expected_count)) {
-    *int32_error = "expectedCount must be an int32";
+    *request_error = "expectedCount must be an int32";
     return FEMU_GRPC_INVALID_ARGUMENT;
   }
   bool ok = sbuf_put_byte(target, 40U) && sbuf_put_varint(target, (uint64_t)target_id);
@@ -20829,8 +20951,8 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
 /* WebChannel carries the ProtoJSON form of a ListenRequest. Share the existing
  * protobuf stream and reject target or resume features this adapter cannot serve. */
 uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project,
-                                          const char **int32_error) {
-  *int32_error = NULL;
+                                          const char **request_error) {
+  *request_error = NULL;
   femu_json_val_t root;
   femu_json_err_t error = femu_json_parse(json, arena, &root);
   if (error == FEMU_JSON_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
@@ -20859,7 +20981,7 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
   if (rem) {
     int64_t target_id;
     if (!wc_listen_int32(rem, &target_id)) {
-      *int32_error = "removeTarget must be an int32";
+      *request_error = "removeTarget must be an int32";
       status = FEMU_GRPC_INVALID_ARGUMENT;
     } else {
       (void)sbuf_put_byte(&request, 24U);
@@ -20868,7 +20990,7 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
   } else {
     svc_buf_t target;
     sbuf_init(&target, arena, 128U);
-    status = wc_listen_document_target(add, arena, &target, int32_error);
+    status = wc_listen_add_target(add, arena, &target, request_error);
     if (status == FEMU_GRPC_OK) {
       (void)sbuf_put_tag_len(&request, 2U, target.len);
       (void)sbuf_put(&request, target.buf, target.len);
