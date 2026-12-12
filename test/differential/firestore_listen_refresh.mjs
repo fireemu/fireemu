@@ -129,7 +129,7 @@ async function listen() {
     await written;
     const all = [];
     for (const text of mode === 'slow' ? [first] : [first, 'second']) {
-      if (text === 'second' && mode !== 'overlap') await write(text);
+      if (text === 'second' && mode !== 'overlap' && mode !== 'burst') await write(text);
       const seen = [];
       for (let i = 0; i < count; i++) {
         const change = fields((await receive()).get(3));
@@ -140,6 +140,11 @@ async function listen() {
         assert(fields(entry.get(2)).get(17).equals(Buffer.from(text)));
         seen.push(singleId(change.get(5)));
         if (i === 0 && text === first && mode === 'overlap') await write('second');
+        if (i === 0 && text === first && mode === 'burst') {
+          // This snapshot still has 999 large frames queued while the client holds its receive window.
+          for (let n = 0; n < 5; n++) await write('intermediate-' + n);
+          await write('second');
+        }
         if (i === 0 && mode === 'cancel') {
           request.close(http2.constants.NGHTTP2_CANCEL);
           const probe = session.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/UnknownMethod',

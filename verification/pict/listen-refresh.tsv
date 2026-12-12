@@ -8,9 +8,11 @@ emulator	descending	full	small	drain
 emulator	ascending	overflow	small	slow
 strict	descending	overflow	small	overlap
 emulator	ascending	overflow	normal	cancel
+emulator	ascending	full	small	burst
+strict	descending	full	small	burst
 strict	descending	oldLimit	small	drain
 strict	ascending	full	normal	overlap
+emulator	descending	full	small	overlap
 strict	descending	overflow	small	cancel
 strict	descending	overflow	small	slow
-emulator	ascending	full	small	overlap
-strict	ascending	pair	small	drain
+emulator	ascending	pair	small	drain

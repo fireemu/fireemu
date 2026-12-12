@@ -8,3 +8,5 @@ emulator	descending	full	small	drain
 emulator	ascending	overflow	small	slow
 strict	descending	overflow	small	overlap
 emulator	ascending	overflow	normal	cancel
+emulator	ascending	full	small	burst
+strict	descending	full	small	burst
