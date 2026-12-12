@@ -353,6 +353,9 @@ public-rest-functions: public-rest-ready
 	python3 -B test/differential/functions_provision.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/functions_scheduled_topic.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/functions_subscription.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_public_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_publish_capacity.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_schedule_zone.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_firestore_mask.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_publish_check.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_retry_defaults.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

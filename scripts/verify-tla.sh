@@ -690,6 +690,8 @@ schedule_tlc_violation StorageGcsCancelRoute empty-is-missing UploadIdStatus
 schedule_tlc_violation StorageGcsCancelRoute swap-route RouteOwnsState
 schedule_tlc FunctionsProvision "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsScheduledTopic "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsPublicPublish "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsPublicPublish partial Atomic
 schedule_tlc MfaToml "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MfaToml first LatestRow
 schedule_tlc StorageOptionalText 2
