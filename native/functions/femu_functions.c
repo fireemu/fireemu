@@ -3,6 +3,7 @@
 #ifndef C2PULSE
 
 #include "femu_functions.h"
+#include "femu_functions_task_lookup.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -2812,6 +2813,8 @@ static void fn_record_free_payloads(femu_fn_event_record_t *rec) {
   free(rec->params_json);
   rec->params_json = NULL;
   rec->params_json_len = 0U;
+  free(rec->task_emulator_key.ptr);
+  rec->task_emulator_key = (femu_mut_slice_t){0};
   free(rec->task_extended_id);
   rec->task_extended_id = NULL;
 }
@@ -2824,6 +2827,7 @@ static void fn_record_clone_meta(femu_fn_event_record_t *dst, const femu_fn_even
   dst->params_json = NULL;
   dst->params_json_len = 0U;
   dst->task_extended_id = NULL;
+  dst->task_emulator_key = (femu_mut_slice_t){0};
 }
 
 static void fn_outbox_push_history(femu_fn_outbox_t *ob, femu_fn_event_record_t *rec) {
@@ -3237,6 +3241,7 @@ static uint64_t fn_outbox_saturating_time(uint64_t base, uint64_t offset) {
 static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   femu_fn_event_record_t *rec = &ob->active[idx];
   uint64_t bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len;
+  bytes += rec->task_emulator_key.len;
   if (rec->task_extended_id != NULL) bytes += (uint64_t)strlen(rec->task_extended_id) + 1U;
   if (ob->active_bytes >= bytes) ob->active_bytes -= bytes;
   else ob->active_bytes = 0ULL;
@@ -3414,8 +3419,13 @@ uint32_t femu_fn_outbox_run_tasks_now(femu_fn_outbox_t *ob, uint32_t queue, femu
     femu_fn_event_record_t *rec = &ob->active[i];
     if (!femu_fn_task_can_release(rec->task_dispatch, rec->state == FEMU_FN_EV_PENDING, rec->attempt,
                                   rec->task_run_now, rec->task_queue_index, queue)) continue;
-    const char *stored = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
-    if (id.ptr != NULL && !femu_slice_eq(id, femu_slice_from_cstr(stored))) continue;
+    if (id.ptr != NULL && rec->task_emulator_key.ptr != NULL) {
+      femu_slice_t name = femu_fn_task_key_name(rec->task_emulator_key);
+      if (!femu_slice_eq(id, name) && !femu_slice_eq(id, femu_fn_task_leaf(name))) continue;
+    } else if (id.ptr != NULL) {
+      const char *stored = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
+      if (!femu_slice_eq(id, femu_slice_from_cstr(stored))) continue;
+    }
     rec->task_run_now = true;
     released++;
   }
