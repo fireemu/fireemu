@@ -578,7 +578,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
 
 static bool show_project_settings(show_document_t view, const femu_config_t *cfg, char *err, size_t err_cap) {
   static const char key[] = "functions.source";
-  const char *canonical = cfg->functions_source[0] != '\0' ? cfg->functions_source : NULL;
+  const femu_json_val_t *canonical = show_setting(view.document, key);
   if (cfg->firebase_json[0] != '\0') {
     char path[FEMU_FIREBASE_JSON_MAX_PATH];
     if (!femu_firebase_json_join(view.path, cfg->firebase_json, path, sizeof(path))) {
@@ -601,13 +601,13 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
         (void)femu_sbuf_puts(out, ",\"shadowed\":[{\"file\":");
         show_string(out, view.path);
         (void)femu_sbuf_puts(out, ",\"key\":\"functions.source\",\"value\":");
-        show_string(out, canonical);
+        show_value(view, *canonical);
         (void)femu_sbuf_puts(out, "}]");
       }
       return femu_sbuf_put_byte(out, '}');
     }
   } else show_priority_text(view, "firebaseJson", NULL, NULL);
-  show_priority_text(view, key, NULL, canonical);
+  show_priority_row(view, key, NULL, canonical != NULL ? *canonical : (femu_json_val_t){.kind = FEMU_JSON_NULL});
   return !view.out->oom;
 }
 

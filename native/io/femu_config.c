@@ -79,6 +79,7 @@ typedef struct {
   femu_config_note_fn_t note;
   void *note_ctx;
   femu_ps_buf_t *detail;
+  bool inspection;
 } cfg_ctx_t;
 
 static bool cfg_fail(cfg_ctx_t *c, const char *fmt, ...) {
@@ -880,6 +881,8 @@ static bool read_task_retry_mode(cfg_ctx_t *c, const femu_json_val_t *functions,
   return true;
 }
 
+#include "femu_source_display.h"
+
 static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *f = member(root, "functions");
@@ -903,7 +906,8 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_NAME_REUSE;
   }
   const femu_json_val_t *source = member(f, "source");
-  if (source != NULL && !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
+  if (source != NULL && !femu_source_from_document(c->inspection, source->kind == FEMU_JSON_STRING) &&
+      !read_path(c, "functions.source", source, c->cfg->functions_source)) return false;
   const femu_json_val_t *manifest = member(f, "manifest");
   if (manifest != NULL) {
     if (manifest->kind != FEMU_JSON_STRING) {
@@ -1894,7 +1898,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
 
 bool femu_config_parse(femu_slice_t text, bool is_toml, const char *label, femu_config_t *out,
                        femu_config_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL};
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false};
   return config_parse_document(text, is_toml, label, &c, NULL, NULL);
 }
 
@@ -1934,13 +1938,13 @@ static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *i
 
 bool femu_config_load(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                       char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL};
+  cfg_ctx_t c = {out, err, err_cap, note, note_ctx, NULL, false};
   return config_load_document(path, &c, NULL, NULL);
 }
 
 bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
                                char *err, size_t err_cap) {
-  cfg_ctx_t c = {out, err, err_cap, NULL, NULL, NULL};
+  cfg_ctx_t c = {out, err, err_cap, NULL, NULL, NULL, true};
   return config_load_document(path, &c, arena, document);
 }
 
@@ -1957,7 +1961,7 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
   char err[512] = {0};
   femu_ps_buf_t detail;
   femu_ps_buf_init(&detail);
-  cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail};
+  cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL};
   bool ok = config_load_document(path, &c, arena, document);
   if (!ok) {
     char *label = femu_config_display_path(path);
