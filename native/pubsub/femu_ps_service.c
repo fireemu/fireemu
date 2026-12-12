@@ -152,7 +152,12 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
       }
     }
   }
-  return femu_ps_publish(svc->reg, topic, messages, count, at.logical, out, err);
+  if (svc->publish_prepared == NULL) return femu_ps_publish(svc->reg, topic, messages, count, at.logical, out, err);
+  femu_ps_prepared_t *batch = NULL;
+  if (!femu_ps_prepare_publish(svc->reg, topic, messages, count, NULL, at.logical, &batch, err)) return false;
+  bool committed = svc->publish_prepared(svc->bridge_ctx, svc->reg, topic, batch, at.logical, out, err);
+  femu_ps_prepared_free(batch);
+  return committed;
 }
 
 bool femu_ps_service_pull(femu_ps_service_t *svc, femu_slice_t subscription, size_t max, bool separate_unkeyed,

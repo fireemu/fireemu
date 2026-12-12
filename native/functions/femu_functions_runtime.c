@@ -117,6 +117,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_port.h"
 #include "femu_ps_name.h"
 #include "femu_ps_provision.h"
+#include "femu_ps_event_bridge.h"
 #include "femu_ps_schedule.h"
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
@@ -6847,6 +6848,153 @@ static const char *rt_publish_message_error(const femu_json_val_t *message) {
   return NULL;
 }
 
+static const char *rt_trigger_topic(femu_fn_runtime_t *rt, const femu_fn_def_t *def,
+                                    char scheduled[FEMU_PS_MAX_ID_LEN + 1U], bool *topic_only) {
+  *topic_only = false;
+  if (def->kind == FEMU_FN_TRIG_PUBSUB) return def->pubsub_topic;
+  if (def->kind != FEMU_FN_TRIG_SCHEDULE) return NULL;
+  uint8_t plan = femu_ps_schedule_resources(rt_strict(rt), def->generation);
+  if (plan == FEMU_PS_SCHEDULE_NONE) return NULL;
+  *topic_only = plan == FEMU_PS_SCHEDULE_REGIONAL;
+  _Static_assert(sizeof("firebase-schedule--") + sizeof(def->name) + sizeof(def->region) <= FEMU_PS_MAX_ID_LEN + 1U,
+                 "A scheduled topic must fit without truncation");
+  snprintf(scheduled, FEMU_PS_MAX_ID_LEN + 1U, "firebase-schedule-%s%s%s", def->name,
+           *topic_only ? "-" : "", *topic_only ? def->region : "");
+  return scheduled;
+}
+
+static const char *rt_matching_topic(femu_fn_runtime_t *rt, const femu_fn_def_t *def, femu_slice_t topic,
+                                     char scheduled[FEMU_PS_MAX_ID_LEN + 1U]) {
+  bool regional;
+  const char *id = rt_trigger_topic(rt, def, scheduled, &regional);
+  if (id == NULL || (def->kind == FEMU_FN_TRIG_SCHEDULE && !regional)) return NULL;
+  return femu_slice_eq(topic, femu_slice_from_cstr(id)) ? id : NULL;
+}
+
+static bool rt_stage_topic(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t topic,
+                           const char *msg_id, femu_slice_t data_str, femu_slice_t attrs_json,
+                           const femu_slice_t *ordering, const char *pub_time, uint64_t now_ms, femu_i128_t now_ns) {
+  for (uint32_t fi = 0U; fi < rt->registry.count; fi++) {
+    const femu_fn_def_t *def = &rt->registry.defs[fi];
+    char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
+    const char *topic_id = rt_matching_topic(rt, def, topic, scheduled);
+    if (topic_id == NULL) continue;
+
+    char sub_id[256];
+    uint8_t naming = femu_fn_subscription_generation(rt_strict(rt), def->generation);
+    femu_fn_pubsub_subscription_id(
+        rt->srv->project_id, def->region, def->name, naming, topic_id, sub_id, sizeof(sub_id));
+
+    fn_dynbuf_t ce;
+    fn_db_init(&ce, data_str.len + attrs_json.len + 512U);
+    fn_db_printf(&ce,
+                 "{\"specversion\":\"1.0\",\"id\":\"%s\","
+                 "\"source\":\"//pubsub.googleapis.com/projects/%s/topics/%s\","
+                 "\"type\":\"google.cloud.pubsub.topic.v1.messagePublished\","
+                 "\"time\":\"%s\",\"data\":{\"message\":{\"messageId\":\"%s\",\"data\":",
+                 msg_id,
+                 rt->srv->project_id,
+                 topic_id,
+                 pub_time,
+                 msg_id);
+    fn_db_put_json_str(&ce, (const char *)data_str.ptr, data_str.len);
+    fn_db_puts(&ce, ",\"attributes\":");
+    fn_db_append(&ce, (const char *)attrs_json.ptr, attrs_json.len);
+    fn_db_printf(&ce, ",\"publishTime\":\"%s\"", pub_time);
+    if (ordering != NULL) {
+      fn_db_puts(&ce, ",\"orderingKey\":");
+      fn_db_put_json_str(&ce, (const char *)ordering->ptr, ordering->len);
+    }
+    fn_db_printf(&ce, "},\"subscription\":\"projects/%s/subscriptions/%s\"}}", rt->srv->project_id, sub_id);
+    bool ok = !ce.oom &&
+              femu_fn_outbox_stage_add(
+                  &rt->outbox, tx, def, "pubsub", msg_id, ce.buf, ce.len, NULL, 0U, now_ms);
+    fn_db_free(&ce);
+    const char *type = "google.cloud.pubsub.topic.v1.messagePublished";
+    uint64_t metadata = femu_ps_event_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type), (uint32_t)topic.len);
+    if (!ok || !femu_fn_outbox_can_admit(rt->outbox.active_count, tx->count, rt->outbox.active_bytes, tx->bytes + metadata))
+      return false;
+    tx->bytes += metadata;
+    tx->items[tx->count - 1U].retained_metadata_bytes = metadata;
+    rt_causal_mark_staged(tx, type, now_ns);
+  }
+  return true;
+}
+
+static bool rt_stage_public_message(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t topic,
+                                    const femu_ps_stored_t *stored, const char *time, uint64_t ms, femu_i128_t ns) {
+  char id[32];
+  if (stored->message_id.len >= sizeof(id)) return false;
+  memcpy(id, stored->message_id.ptr, stored->message_id.len);
+  id[stored->message_id.len] = '\0';
+  const femu_ps_message_t *message = &stored->message;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) return false;
+  femu_slice_t encoded;
+  fn_dynbuf_t attrs;
+  fn_db_init(&attrs, 128U);
+  fn_db_puts(&attrs, "{");
+  for (size_t i = 0U; i < message->attr_count; i++) {
+    const femu_ps_attr_t *attr = &message->attrs[i];
+    if (i != 0U) fn_db_puts(&attrs, ",");
+    fn_db_put_json_str(&attrs, (const char *)attr->key.ptr, attr->key.len);
+    fn_db_puts(&attrs, ":");
+    fn_db_put_json_str(&attrs, (const char *)attr->value.ptr, attr->value.len);
+  }
+  fn_db_puts(&attrs, "}");
+  const femu_slice_t *key = message->ordering_key.len ? &message->ordering_key : NULL;
+  bool ok = !attrs.oom && femu_base64_std_encode(message->data, &arena, &encoded) == FEMU_CRYPTO_OK &&
+            rt_stage_topic(rt, tx, topic, id, encoded, femu_slice_from_bytes((const uint8_t *)attrs.buf, attrs.len),
+                           key, time, ms, ns);
+  fn_db_free(&attrs);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
+/* No broker state changes until every function has reserved space. Outbox commit cannot fail. */
+static bool rt_publish_prepared(void *ctx, femu_ps_registry_t *reg, femu_slice_t name,
+                                const femu_ps_prepared_t *batch, int64_t logical,
+                                femu_ps_published_t *out, femu_ps_error_t *err) {
+  femu_fn_runtime_t *rt = ctx;
+  femu_slice_t project, topic;
+  bool local = femu_ps_name_split(name, "topics", &project, &topic) &&
+               femu_slice_eq(project, femu_slice_from_cstr(rt->srv->project_id));
+  bool subscribed = false;
+  if (local) {
+    for (uint32_t i = 0U; i < rt->registry.count; i++) {
+      const femu_fn_def_t *def = &rt->registry.defs[i];
+      char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
+      if (rt_matching_topic(rt, def, topic, scheduled) != NULL) {
+        subscribed = true;
+        break;
+      }
+    }
+  }
+  if (!femu_ps_stage_events(rt->outbox.background_triggers_enabled, local, subscribed))
+    return femu_ps_commit_prepared(reg, batch, logical, out, err);
+
+  femu_i128_t ns = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  uint64_t ms = rt_now_virtual_ms(rt);
+  char time[40];
+  rt_format_rfc3339_ms_cut(ns, time);
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  size_t count;
+  femu_ps_stored_t *const *records = femu_ps_prepared_messages(batch, &count);
+  for (size_t i = 0U; i < count; i++) {
+    if (!rt_stage_public_message(rt, &tx, topic, records[i], time, ms, ns)) {
+      femu_fn_outbox_stage_abort(&tx);
+      return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "Functions topic-trigger admission was exhausted");
+    }
+  }
+  if (!femu_ps_commit_prepared(reg, batch, logical, out, err)) {
+    femu_fn_outbox_stage_abort(&tx);
+    return false;
+  }
+  rt_commit_trigger_batch(rt, &tx);
+  return true;
+}
+
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
                                           const femu_http1_req_t *req) {
@@ -7064,54 +7212,19 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
         (void)femu_json_write(jattrs, &arena, &attrs_json);
       }
 
-      for (uint32_t fi = 0U; fi < rt->registry.count; fi++) {
-        const femu_fn_def_t *def = &rt->registry.defs[fi];
-        if (def->kind != FEMU_FN_TRIG_PUBSUB || !femu_slice_eq(topic, femu_slice_from_cstr(def->pubsub_topic))) continue;
-
-        char sub_id[256];
-        uint8_t naming = femu_fn_subscription_generation(rt_strict(rt), def->generation);
-        femu_fn_pubsub_subscription_id(
-            rt->srv->project_id, def->region, def->name, naming, def->pubsub_topic, sub_id, sizeof(sub_id));
-
-        fn_dynbuf_t ce;
-        fn_db_init(&ce, data_str.len + attrs_json.len + 512U);
-        fn_db_printf(&ce,
-                     "{\"specversion\":\"1.0\",\"id\":\"%s\","
-                     "\"source\":\"//pubsub.googleapis.com/projects/%s/topics/%s\","
-                     "\"type\":\"google.cloud.pubsub.topic.v1.messagePublished\","
-                     "\"time\":\"%s\",\"data\":{\"message\":{\"messageId\":\"%s\",\"data\":",
-                     msg_id,
-                     rt->srv->project_id,
-                     def->pubsub_topic,
-                     pub_time,
-                     msg_id);
-        fn_db_put_json_str(&ce, (const char *)data_str.ptr, data_str.len);
-        fn_db_puts(&ce, ",\"attributes\":");
-        fn_db_append(&ce, (const char *)attrs_json.ptr, attrs_json.len);
-        fn_db_printf(&ce, ",\"publishTime\":\"%s\"", pub_time);
-        if (jord && jord->kind == FEMU_JSON_STRING) {
-          fn_db_puts(&ce, ",\"orderingKey\":");
-          fn_db_put_json_str(&ce, (const char *)jord->u.str_val.ptr, jord->u.str_val.len);
-        }
-        fn_db_printf(&ce, "},\"subscription\":\"projects/%s/subscriptions/%s\"}}", rt->srv->project_id, sub_id);
-        bool ok = !ce.oom &&
-                  femu_fn_outbox_stage_add(
-                      &rt->outbox, &pub_tx, def, "pubsub", msg_id, ce.buf, ce.len, NULL, 0U, now_ms);
-        fn_db_free(&ce);
-        if (ok) rt_causal_mark_staged(&pub_tx, "google.cloud.pubsub.topic.v1.messagePublished", now_ns);
-        if (!ok) {
-          femu_fn_outbox_stage_abort(&pub_tx);
-          fn_db_free(&resp_ids);
-          femu_arena_destroy(&arena);
-          femu_server_send_conn_json(
-              rt->srv,
-              client_conn,
-              429U,
-              "Too Many Requests",
-              "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"EventOutbox capacity exhausted\"}}",
-              ka);
-          return true;
-        }
+      const femu_slice_t *ordering = jord && jord->kind == FEMU_JSON_STRING ? &jord->u.str_val : NULL;
+      if (!rt_stage_topic(rt, &pub_tx, topic, msg_id, data_str, attrs_json, ordering, pub_time, now_ms, now_ns)) {
+        femu_fn_outbox_stage_abort(&pub_tx);
+        fn_db_free(&resp_ids);
+        femu_arena_destroy(&arena);
+        femu_server_send_conn_json(
+            rt->srv,
+            client_conn,
+            429U,
+            "Too Many Requests",
+            "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"EventOutbox capacity exhausted\"}}",
+            ka);
+        return true;
       }
     }
     fn_db_puts(&resp_ids, "]}");
@@ -7307,21 +7420,10 @@ static bool rt_provision_pubsub(femu_fn_runtime_t *rt, char *err_buf, size_t err
   femu_ps_error_t err = {0};
   for (uint32_t i = 0U; i < rt->registry.count; ++i) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
-    const char *topic_id = def->pubsub_topic;
     char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
-    bool topic_only = false;
-    if (def->kind == FEMU_FN_TRIG_SCHEDULE) {
-      uint8_t plan = femu_ps_schedule_resources(rt_strict(rt), def->generation);
-      if (plan == FEMU_PS_SCHEDULE_NONE) continue;
-      topic_only = plan == FEMU_PS_SCHEDULE_REGIONAL;
-      _Static_assert(sizeof("firebase-schedule--") + sizeof(def->name) + sizeof(def->region) <= sizeof(scheduled),
-                     "A scheduled topic must fit without truncation");
-      snprintf(scheduled, sizeof(scheduled), "firebase-schedule-%s%s%s", def->name,
-               topic_only ? "-" : "", topic_only ? def->region : "");
-      topic_id = scheduled;
-    } else if (def->kind != FEMU_FN_TRIG_PUBSUB) {
-      continue;
-    }
+    bool topic_only;
+    const char *topic_id = rt_trigger_topic(rt, def, scheduled, &topic_only);
+    if (topic_id == NULL) continue;
 
     femu_ps_name_t topic_name;
     char topic[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//topics/")];
@@ -7489,6 +7591,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   }
 
   /* Register two-phase cross-service trigger & Blocking Auth callbacks on `srv->services` */
+  femu_ps_service_t *broker = femu_ps_port_service(srv);
+  if (broker) {
+    broker->bridge_ctx = rt;
+    broker->publish_prepared = rt_publish_prepared;
+  }
   srv->services.trigger_ctx = rt;
   srv->services.on_fs_stage_mutated = rt_cb_fs_stage_mutated;
   srv->services.on_st_stage_event = rt_cb_st_stage_event;
@@ -7503,6 +7610,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
 void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   if (!rt) return;
   rt->shutting_down = true;
+  femu_ps_service_t *broker = rt->srv ? femu_ps_port_service(rt->srv) : NULL;
+  if (broker && broker->bridge_ctx == rt) {
+    broker->bridge_ctx = NULL;
+    broker->publish_prepared = NULL;
+  }
   rt_cb_trigger_batch_abort(rt);
   rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
   if (rt->srv) {

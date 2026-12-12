@@ -10,7 +10,7 @@
  * logical clock stands still, too). The delivery clock (`delivery_clock.rs`) turns it into the two instants the broker
  * judges leases and retries on, so a frozen logical clock still lets ack deadlines lapse in wall time.
  *
- * Not here: push delivery (push.rs), the Functions topic bridge, the REST negative cache. */
+ * Not here: push delivery (push.rs), the REST negative cache. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -44,6 +44,10 @@ typedef struct {
   bool strict;
   char *local_bearer_token; /* NULL: none */
   femu_ps_delivery_clock_t delivery;
+  /* The bridge borrows a prepared publication and commits it only after staging all deliveries. */
+  void *bridge_ctx;
+  bool (*publish_prepared)(void *, femu_ps_registry_t *, femu_slice_t, const femu_ps_prepared_t *,
+                           int64_t, femu_ps_published_t *, femu_ps_error_t *);
 } femu_ps_service_t;
 
 /* One reading of the clocks a call is made at. */

@@ -128,6 +128,8 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
     args = [binary, "up", "--only", products, "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
             "--functions-port", "0", "--tasks-port", "0", "--storage-port", "0", "--ui-port", "auto"]
+    if "pubsub" in products.split(","):
+        args += ["--pubsub-port", "0"]
     if reference:
         args += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
     else:
