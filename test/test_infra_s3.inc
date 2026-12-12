@@ -82,8 +82,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_ports(void) {
       {"{\"schemaVersion\":1,\"daemon\":{\"pubsubPort\":65536}}", "daemon.pubsubPort must be at most 65535"},
       {"{\"schemaVersion\":1,\"daemon\":{\"pubsubPort\":-1}}", "daemon.pubsubPort must be at least 0"},
       {"{\"schemaVersion\":1,\"daemon\":{\"pubsubPort\":null}}", "daemon.pubsubPort must be an integer, found null"},
-      /* The reference reads the Pub/Sub port before the database port. */
-      {"{\"schemaVersion\":1,\"daemon\":{\"pubsubPort\":-1,\"databasePort\":65536}}", "daemon.pubsubPort must be at least 0"},
+      /* The reference checks integer bounds in schema key order. */
+      {"{\"schemaVersion\":1,\"daemon\":{\"pubsubPort\":-1,\"databasePort\":65536}}", "daemon.databasePort must be at most 65535"},
       {"{\"schemaVersion\":1,\"daemon\":{\"functionsPort\":-1,\"pubsubPort\":-1}}", "daemon.functionsPort must be at least 0"},
   };
   for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
