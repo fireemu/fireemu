@@ -1,68 +1,84 @@
-Profile	Layout	Identity	Details
-Emulator	Single	Ordinary	Absent
-Strict	Single	Ordinary	Full
-Strict	Pair	RawMissing	Blank
-Emulator	Single	RawEmpty	EmptyEmail
-Exact	Phone	Unicode	Aliases
-Emulator	Shared	Ordinary	Full
-Strict	Sixteen	Ordinary	Full
-Exact	Pair	MissingId	Absent
-Strict	Pair	NullId	Full
-Emulator	Single	InvalidRaw	Full
-Strict	Shared	Ordinary	Control
-Exact	Phone	Ordinary	Extra
-Emulator	Pair	Ordinary	Number
-Strict	Derived	Ordinary	Blank
-Emulator	FullDerived	Ordinary	Full
-Exact	Single	BlankId	Absent
-Emulator	Phone	MissingId	Full
-Strict	FullDerived	BlankId	Control
-Exact	Derived	NullId	Absent
-Exact	Sixteen	Ordinary	EmptyEmail
-Emulator	Derived	RawMissing	Aliases
-Exact	Derived	RawEmpty	Full
-Emulator	Sixteen	InvalidRaw	Extra
-Exact	Phone	RawMissing	Control
-Exact	FullDerived	MissingId	Number
-Emulator	Shared	NullId	Aliases
-Exact	Shared	BlankId	Blank
-Strict	Phone	RawEmpty	Blank
-Strict	Sixteen	RawEmpty	Aliases
-Strict	Derived	MissingId	EmptyEmail
-Strict	Single	Unicode	Number
-Emulator	Single	NullId	Blank
-Strict	Shared	RawMissing	Extra
-Emulator	FullDerived	NullId	Extra
-Emulator	Pair	Unicode	EmptyEmail
-Emulator	Sixteen	MissingId	Control
-Strict	Derived	Unicode	Extra
-Strict	Shared	Unicode	Full
-Exact	FullDerived	InvalidRaw	Blank
-Strict	Derived	InvalidRaw	Control
-Exact	Shared	RawEmpty	Number
-Strict	Single	RawMissing	Full
-Emulator	Pair	InvalidRaw	Aliases
-Strict	Shared	MissingId	Blank
-Emulator	Pair	RawEmpty	Control
-Emulator	Sixteen	BlankId	Full
-Emulator	Shared	InvalidRaw	EmptyEmail
-Strict	FullDerived	RawEmpty	Absent
-Emulator	FullDerived	RawMissing	EmptyEmail
-Exact	Phone	NullId	EmptyEmail
-Exact	Sixteen	NullId	Number
-Emulator	Sixteen	RawMissing	Absent
-Strict	Phone	BlankId	Aliases
-Emulator	Single	RawEmpty	Extra
-Emulator	Pair	BlankId	Extra
-Emulator	Single	MissingId	Aliases
-Exact	Sixteen	Unicode	Blank
-Exact	Derived	BlankId	Number
-Strict	Single	NullId	Control
-Exact	Phone	RawMissing	Number
-Strict	Phone	BlankId	EmptyEmail
-Emulator	FullDerived	Unicode	Control
-Strict	Shared	Unicode	Absent
-Exact	FullDerived	Ordinary	Aliases
-Emulator	Phone	InvalidRaw	Number
-Strict	Phone	InvalidRaw	Absent
-Strict	Phone	MissingId	Extra
+Profile	Layout	Identity	Details	AccountEmail
+Emulator	Single	Ordinary	Absent	Present
+Strict	Single	Ordinary	Full	Present
+Strict	Pair	RawMissing	Blank	Present
+Emulator	Single	RawEmpty	EmptyEmail	Present
+Exact	Phone	Unicode	Aliases	Present
+Emulator	Shared	Ordinary	Full	Present
+Strict	Sixteen	Ordinary	Full	Present
+Exact	Pair	MissingId	Absent	Present
+Strict	Pair	NullId	Full	Present
+Emulator	Single	InvalidRaw	Full	Present
+Strict	Shared	Ordinary	Control	Present
+Exact	Phone	Ordinary	Extra	Present
+Emulator	Pair	Ordinary	Number	Present
+Strict	Derived	Ordinary	Blank	Present
+Emulator	FullDerived	Ordinary	Full	Present
+Exact	Single	BlankId	Absent	Present
+Emulator	Single	Ordinary	Absent	Omitted
+Emulator	Single	Ordinary	Absent	Empty
+Emulator	NoProvider	Ordinary	Absent	Omitted
+Emulator	NoProvider	Ordinary	Absent	Empty
+Strict	Single	Ordinary	Absent	Omitted
+Strict	Single	Ordinary	Absent	Empty
+Strict	NoProvider	Ordinary	Absent	Omitted
+Strict	NoProvider	Ordinary	Absent	Empty
+Exact	Single	Ordinary	Absent	Omitted
+Exact	Single	Ordinary	Absent	Empty
+Exact	NoProvider	Ordinary	Absent	Omitted
+Exact	NoProvider	Ordinary	Absent	Empty
+Emulator	Single	Ordinary	EmptyEmail	Omitted
+Emulator	Derived	RawMissing	Extra	Omitted
+Exact	Sixteen	RawMissing	EmptyEmail	Empty
+Exact	FullDerived	RawEmpty	Absent	Empty
+Strict	FullDerived	RawMissing	Aliases	Omitted
+Strict	Phone	RawEmpty	Blank	Omitted
+Strict	Shared	Unicode	Extra	Empty
+Emulator	Phone	MissingId	Control	Empty
+Emulator	Sixteen	BlankId	Extra	Omitted
+Exact	Shared	BlankId	Blank	Empty
+Exact	Derived	InvalidRaw	Number	Empty
+Strict	Pair	Unicode	EmptyEmail	Omitted
+Emulator	Derived	NullId	Aliases	Empty
+Strict	FullDerived	BlankId	Number	Omitted
+Strict	Shared	MissingId	Number	Omitted
+Emulator	FullDerived	MissingId	EmptyEmail	Present
+Exact	Pair	RawEmpty	Number	Empty
+Strict	Shared	InvalidRaw	EmptyEmail	Omitted
+Strict	Sixteen	InvalidRaw	Absent	Present
+Emulator	Single	Unicode	Number	Present
+Exact	Derived	BlankId	Control	Omitted
+Emulator	FullDerived	InvalidRaw	Blank	Present
+Exact	Sixteen	RawEmpty	Aliases	Present
+Exact	Single	NullId	Extra	Omitted
+Exact	Pair	InvalidRaw	Aliases	Present
+Emulator	Phone	RawMissing	Number	Present
+Strict	Phone	NullId	Absent	Present
+Strict	Sixteen	MissingId	Extra	Present
+Strict	Sixteen	Unicode	Blank	Present
+Exact	Derived	MissingId	Full	Empty
+Exact	Phone	BlankId	Aliases	Present
+Strict	Derived	RawEmpty	Control	Present
+Strict	Phone	Unicode	Full	Omitted
+Exact	Single	InvalidRaw	Control	Present
+Strict	Sixteen	NullId	Number	Present
+Exact	Single	MissingId	Blank	Present
+Emulator	Derived	Unicode	Absent	Present
+Emulator	FullDerived	NullId	Blank	Present
+Exact	Shared	Ordinary	Aliases	Present
+Strict	Shared	RawMissing	Control	Present
+Exact	Shared	RawEmpty	Full	Present
+Emulator	Pair	BlankId	Full	Present
+Strict	FullDerived	Unicode	Control	Present
+Emulator	Shared	NullId	EmptyEmail	Present
+Strict	Phone	BlankId	EmptyEmail	Present
+Emulator	Pair	NullId	Control	Present
+Exact	FullDerived	RawEmpty	Extra	Empty
+Emulator	Shared	RawMissing	Absent	Omitted
+Strict	Derived	Ordinary	EmptyEmail	Omitted
+Exact	Sixteen	MissingId	Control	Omitted
+Strict	Single	MissingId	Aliases	Present
+Strict	Phone	InvalidRaw	Extra	Omitted
+Emulator	Pair	Ordinary	Extra	Present
+Strict	NoProvider	Ordinary	Absent	Present
+Strict	Single	RawMissing	Full	Present
