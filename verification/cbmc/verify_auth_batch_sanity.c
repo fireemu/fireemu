@@ -18,6 +18,10 @@ void proof_auth_batch_sanity(void) {
   uint32_t mode = femu_auth_batch_email_mode(strict, canonical, sanity, duplicates);
   assert(mode == (strict || !canonical ? 1U : (sanity && !duplicates ? 2U : 0U)));
 
+  bool derived = nondet_bool(), raw_text = nondet_bool(), pair = nondet_bool(), email_text = nondet_bool();
+  uint32_t issue = femu_auth_batch_provider_issue(derived, raw_text, pair, email_text);
+  assert(issue == (derived ? 1U : (!raw_text ? 2U : (!pair ? 3U : (!email_text ? 4U : 0U)))));
+
   int32_t order = nondet_order();
   assert(femu_auth_owner_change(order) == (order > 0 ? 2U : (order < 0 ? 1U : 0U)));
 

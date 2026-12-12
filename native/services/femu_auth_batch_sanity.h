@@ -63,4 +63,18 @@ static inline uint32_t femu_auth_owner_change(int32_t order)
   return change;
 }
 
+/* Derived providers skip validation of the remaining fields. A missing pair outranks a malformed email. */
+static inline uint32_t femu_auth_batch_provider_issue(bool derived, bool raw_text, bool pair, bool email_text)
+  _ensures((return == 0) == (!derived && raw_text && pair && email_text))
+  _ensures((return == 1) == derived)
+  _ensures((return == 2) == (!derived && !raw_text))
+  _ensures((return == 3) == (!derived && raw_text && !pair))
+  _ensures((return == 4) == (!derived && raw_text && pair && !email_text))
+{
+  if (derived) return 1U;
+  if (!raw_text) return 2U;
+  if (!pair) return 3U;
+  return email_text ? 0U : 4U;
+}
+
 #endif

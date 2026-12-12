@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Field: providerId, rawId, email, displayName, photoUrl
+Value: Null, Bool, Number, Nul, Del, C1, Text
+Context: Regular, Repeated, Reserved, WrongTime
