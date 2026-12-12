@@ -88,7 +88,8 @@ run_make_chain() {
 FEMU_VERIFY_JOBS=${FEMU_VERIFY_JOBS:-6}
 export FEMU_VERIFY_JOBS
 
-run_layer verify-pict sh scripts/verify-pict.sh &
+# shellcheck disable=SC2086
+run_layer verify-pict sh scripts/verify-pict.sh $pass_args &
 pids="$pids $!"
 for layer in tla smt fstar pal cbmc; do
   # shellcheck disable=SC2086
