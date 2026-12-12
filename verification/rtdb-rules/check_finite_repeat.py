@@ -38,7 +38,9 @@ def run_pattern(row):
 
 
 def tail_pattern(row):
-    count = {"small": 5, "before": 2046, "at": 2047, "last": 4998, "past": 4999}[row["Width"]]
+    # Allowing the child to accept the empty word moves the last admitted length by one.
+    last = 4997 if row["Child"] == "nonempty" else 4998
+    count = {"small": 5, "before": 2046, "at": 2047, "last": last, "past": last + 1}[row["Width"]]
     child = {
         "nonempty": f"(a{{2,{count}}})",
         "nullable": f"(a{{0,{count}}})",
@@ -91,6 +93,10 @@ def main():
         body = rng.choice(["a", "[a-c]", "[ac]", ".", "(ab)"])
         count = rng.randrange(2040, 2057)
         cases.append((body, count, rng.choice([True, False]), rng.choice(["exact", "trailing"])))
+    for _ in range(12):
+        low = rng.choice([0, 1, 2, 4])
+        count = rng.randrange(2046, 2051)
+        cases.append((f"(a{{{low},{count}}})", rng.choice(["+", "1,"]), rng.choice([True, False])))
     rust = ask([args.oracle, "rtdb-rules-answers"], cases, "")
     native = ask([args.cli, "diff-rtdb"], cases, "!")
     for case, expected, got in zip(cases, rust, native):
