@@ -18,6 +18,12 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+static inline uint64_t femu_fn_remote_metadata(uint32_t name, uint32_t type, uint32_t project)
+  _ensures(return == (uint64_t)name + (uint64_t)type + (uint64_t)project + 9)
+{
+  return (uint64_t)name + (uint64_t)type + (uint64_t)project + 9ULL;
+}
+
 /* A second-generation envelope adds the data member to the supplied context. */
 static inline size_t femu_fn_remote_fields(bool object, size_t members)
   _ensures(return <= 7)

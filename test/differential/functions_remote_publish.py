@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from functions_retry_idle import ROOT, SESSION, call, sample
+from functions_retry_idle import ROOT, SESSION, call, sample, wait_for
 
 PROJECT = "projects/demo-app"
 SERVICE = "firebaseremoteconfig.googleapis.com"
@@ -73,7 +73,8 @@ def observe(info, root, rows):
 
     code, listing = request("/functions")
     assert code == 200
-    results = [sorted(listing["functions"])]
+    status, _, denial = call(control, SESSION + "/functions/remoteConfig:publish", None, method="POST", payload={})
+    results = [sorted(listing["functions"]), (status, denial)]
     hub = "http://" + info["environment"]["FIREBASE_EMULATOR_HUB"] if root.name == "rust" else control + SESSION
     for i, row in enumerate(rows):
         toggle = "enable" if row["Enabled"] == "yes" else "disable"
@@ -86,8 +87,80 @@ def observe(info, root, rows):
     assert code == 200 and idle["idle"], idle
     events = root / "events"
     results.append(sorted([json.loads(line) for line in events.read_text().splitlines()], key=json.dumps) if events.exists() else [])
-    assert sum(reply["deliveries"] for code, reply in results[1:-1] if code == 200) == len(results[-1])
+    assert sum(reply["deliveries"] for code, reply in results[2:-1] if code == 200) == len(results[-1])
     return results
+
+
+def capacity(info, root, unused):
+    control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
+    outcomes = []
+    for excess in (1, 0, 0):
+        body = payload(1, {"Data": "minimal", "Context": "second"})
+        body["data"]["description"] = ""
+        envelope = dict(body["v2Context"], data=body["data"])
+        length = len(json.dumps(envelope, separators=(",", ":")).encode())
+        overhead = len("probe000") + len(SECOND) + len(PROJECT)
+        body["data"]["description"] = "x" * (262144 - length - overhead + excess)
+        code, _, reply = call(control, SESSION + "/functions/remoteConfig:publish", info["controlToken"],
+                              method="POST", payload=body)
+        outcomes.append((code, reply))
+        if code == 200:
+            status, _, idle = call(control, SESSION + ":awaitIdle", info["controlToken"], method="POST",
+                                   payload={"compact": True, "timeoutSeconds": 20})
+            assert status == 200 and idle["idle"], idle
+    return outcomes
+
+
+def retry(info, root, unused):
+    control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
+
+    def request(path, body):
+        code, _, response = call(control, SESSION + path, info["controlToken"], method="POST", payload=body)
+        assert code == 200, response
+        return response
+
+    assert request("/functions/remoteConfig:publish", payload(1, {"Data": "minimal", "Context": "both"})) == {"deliveries": 2}
+    def settled():
+        _, _, state = call(control, SESSION + "/functions", info["controlToken"])
+        return state["retryWaiting"] + state["deadLettered"] == 2
+
+    wait_for(settled, "initial Remote Config attempts")
+    request("/clock:advance", {"seconds": 20})
+    assert request(":awaitIdle", {"scope": "runnable", "timeoutSeconds": 6})["idle"]
+    status, _, state = call(control, SESSION + "/functions", info["controlToken"])
+    assert status == 200
+    events = sorted((e["function"], e["source"], e["eventType"], e["terminal"]) for e in state["causality"]["events"])
+    return sorted((root / "attempts").read_text().splitlines()), events
+
+
+def boundaries(native, rust, sdk):
+    attempts = """
+const {appendFileSync} = require("node:fs");
+const tried = new Set();
+for (const name of ["first", "second"]) {
+  const endpoint = exports[name].__endpoint;
+  endpoint.eventTrigger.retry = true;
+  exports[name] = () => {
+    appendFileSync(state + "/attempts", name + "\\n");
+    if (!tried.has(name)) {tried.add(name); throw new Error("first attempt");}
+  };
+  exports[name].__endpoint = endpoint;
+}
+"""
+    targets = """
+for (let i = 0; i < 256; i++) {
+  const fn = () => {};
+  fn.__endpoint = exports.second.__endpoint;
+  exports["probe" + String(i).padStart(3, "0")] = fn;
+}
+delete exports.second;
+delete exports.visible;
+"""
+    for check, code in [(retry, fixture("both") + attempts), (capacity, fixture("second") + targets)]:
+        with tempfile.TemporaryDirectory() as tmp:
+            expected, actual = [sample(cli, ref, sdk, Path(tmp) / name, "strict", None, code, check)
+                                for cli, ref, name in ((rust, True, "rust"), (native, False, "native"))]
+            assert expected == actual, (check.__name__, expected, actual)
 
 
 def main(native, rust, sdk):
@@ -101,6 +174,7 @@ def main(native, rust, sdk):
             expected, actual = [sample(cli, ref, sdk, Path(tmp) / name, "emulator" if generation == "sdk" else "strict", rows, fixture(generation), observe)
                                 for cli, ref, name in ((rust, True, "rust"), (native, False, "native"))]
             assert expected == actual, (generation, expected, actual)
+    boundaries(native, rust, sdk)
     print(f"{len(cases)} Remote Config publications and two SDK cases match")
 
 

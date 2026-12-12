@@ -1400,7 +1400,7 @@ static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *
   for (uint32_t i = first; i < rt->outbox.active_count; i++) {
     femu_fn_event_record_t *record = &rt->outbox.active[i];
     if (!record->task_dispatch) record->ui_event_id = rt_ui_next_event(rt);
-    rt_causal_register(rt, record, false);
+    rt_causal_register(rt, record, strcmp(record->trigger_type, "remoteConfig") == 0);
   }
 }
 
@@ -6552,18 +6552,27 @@ static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const 
           "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : the functions runtime cannot admit events\"}}", req->keep_alive);
       return;
     }
+    femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
     uint64_t now = rt_now_virtual_ms(rt);
     for (uint32_t i = 0; i < rt->registry.count; i++) {
       const femu_fn_def_t *def = &rt->registry.defs[i];
       if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
       femu_slice_t event = def->generation == 1U ? one : two;
+      const char *type = def->generation == 1U ? "google.firebase.remoteconfig.update"
+                                               : "google.firebase.remoteconfig.remoteConfig.v1.updated";
+      uint64_t metadata = femu_fn_remote_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type),
+                                                  (uint32_t)strlen(rt->srv->project_id));
       if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "remoteConfig", NULL,
-                                    (const char *)event.ptr, event.len, NULL, 0U, now)) {
+                                    (const char *)event.ptr, event.len, NULL, 0U, now) ||
+          !femu_fn_outbox_can_admit(rt->outbox.active_count, tx.count, rt->outbox.active_bytes, tx.bytes + metadata)) {
         femu_fn_outbox_stage_abort(&tx);
         femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
             "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
         return;
       }
+      tx.bytes += metadata;
+      tx.items[tx.count - 1U].retained_metadata_bytes = metadata;
+      rt_causal_mark_staged(&tx, type, at);
     }
   }
   char response[48];
