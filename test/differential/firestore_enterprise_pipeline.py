@@ -47,12 +47,23 @@ def case(binary, profile):
             if cli_args.remove_only:
                 offset = {"name": "offset", "args": [{"integerValue": "1"}]}
                 empty = {"name": "offset", "args": [{"integerValue": "2"}]}
+                def drop(key):
+                    return {"name": "remove_fields", "args": [{"fieldReferenceValue": key}]}
+
+                def order(key, direction):
+                    fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": key}}
+                    return {"name": "sort", "args": [{"mapValue": {"fields": fields}}]}
+
                 original = run([])
                 for row in removal.cases():
                     if row["Profile"] != profile:
                         continue
-                    remove = {"name": "remove_fields", "args": [{"fieldReferenceValue": k} for k in removal.paths(row)]}
-                    status, body = run(removal.plan(row, remove, offset, empty))
+                    if "Between" in row:
+                        stages = removal.chain(row, drop, lambda n: offset if n == 1 else empty, limit, order)
+                    else:
+                        remove = {"name": "remove_fields", "args": [{"fieldReferenceValue": k} for k in removal.paths(row)]}
+                        stages = removal.plan(row, remove, offset, empty)
+                    status, body = run(stages)
                     assert status == 200, (binary, row, status, body)
                     result["_".join(row.values())] = body
                 assert run([]) == original
@@ -68,12 +79,15 @@ def case(binary, profile):
                     assert status == 200
                     assert body[0]["results"][0]["fields"] == {"v": {"mapValue": {"fields": {"keep": value}}}, "keep": value}
                     result[f"siblings_{i}"] = body
+                    status, body = run([remove, limit, drop("keep")])
+                    assert status == 200 and body[0]["results"][0]["fields"] == {"v": {"mapValue": {"fields": {"keep": value}}}}
+                    result[f"chain_{i}"] = body
                 result["sort_first"] = run([sort, remove])
                 assert result["sort_first"][0] == 200
                 if binary == BINARIES[1]:
                     for invalid in ([], [{"integerValue": "1"}], [{"fieldReferenceValue": ".".join(["v"] * 32)}]):
                         assert run([empty, {"name": "remove_fields", "args": invalid}])[0] == 501
-                    for unsupported in ([remove, select], [select, remove], [remove, sort], [remove, remove]):
+                    for unsupported in ([remove, select], [select, remove]):
                         assert run(unsupported)[0] == 501
                 return result
             if cli_args.sort_name_only:

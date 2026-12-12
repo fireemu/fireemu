@@ -31,7 +31,19 @@ def stage(name, args):
 def request_bytes(kind, row=None):
     collection = stage('collection', [field(5, b'/wide' if kind.startswith('Width') else b'/items')])
     stages = [collection]
-    if kind == "Remove":
+    if kind == "Remove" and "Between" in row:
+        def drop(key):
+            return stage("remove_fields", [field(19, key.encode())])
+
+        def order(key, direction):
+            def entry(name, value):
+                return field(1, field(1, name) + field(2, value))
+            fields = entry(b"direction", field(17, direction.encode())) + entry(b"expression", field(19, key.encode()))
+            return stage("sort", [field(6, fields)])
+
+        stages.extend(removal.chain(row, drop, lambda n: stage("offset", [b"\x10" + varint(n)]),
+                                    stage("limit", [b"\x10\x01"]), order))
+    elif kind == "Remove":
         remove = stage("remove_fields", [field(19, k.encode()) for k in removal.paths(row)])
         stages.extend(removal.plan(row, remove, stage("offset", [b"\x10\x01"]), stage("offset", [b"\x10\x02"])))
     elif row is not None:
