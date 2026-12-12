@@ -2090,6 +2090,47 @@ function invokeTask(spec, msg, server) {
   });
 }
 
+// The Gen2 SDK reports schedule failures through its HTTP wrapper. Its request carries the job ID
+// and the Los Angeles time at the scheduled instant, independent of the job's scheduling zone.
+const schedulerTime = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Los_Angeles", timeZoneName: "longOffset", hourCycle: "h23",
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+});
+
+async function deliverSchedule(fn, { jobName, scheduleTime }) {
+  const parts = Object.fromEntries(schedulerTime.formatToParts(new NativeDate(scheduleTime)).map(({ type, value }) => [type, value]));
+  const digits = scheduleTime.split(".")[1]?.slice(0, -1).replace(/0+$/, "");
+  const fraction = digits ? "." + digits : "";
+  const local = parts.year + "-" + parts.month + "-" + parts.day + "T" + parts.hour + ":" + parts.minute + ":" + parts.second;
+  const headers = {
+    "x-cloudscheduler": "true",
+    "x-cloudscheduler-jobname": jobName.split("/").at(-1),
+    "x-cloudscheduler-scheduletime": local + fraction + parts.timeZoneName.slice(3),
+    "user-agent": "Google-Cloud-Scheduler",
+    "content-length": "0",
+    "accept-encoding": "gzip, deflate, br",
+    "x-forwarded-proto": "https",
+  };
+  const resource = /^projects\/([a-z0-9-]+)\/locations\/([a-z0-9-]+)\/jobs\//i.exec(jobName);
+  if (resource) headers.host = resource[2] + "-" + resource[1] + ".cloudfunctions.net";
+  const header = (name) => headers[String(name).toLowerCase()];
+  const request = { method: "POST", url: "/", originalUrl: "/", headers, header, get: header };
+  const response = {
+    statusCode: 200, answered: false,
+    status(code) { this.statusCode = code; return this; },
+    sendStatus(code) { return this.status(code).send(); },
+    send() { this.answered = true; return this; },
+    json() { return this.send(); },
+    end() { return this.send(); },
+    setHeader() { return this; },
+    set() { return this; },
+    header() { return this; },
+  };
+  await fn(request, response);
+  if (!response.answered) throw new Error("the scheduled function did not answer");
+  if (response.statusCode >= 400) throw new Error("the scheduled function answered " + response.statusCode);
+}
+
 // --- Background Event Invocation (`invoke` -> `result`) ---
 async function invokeBackground(functionsMap, manifest, msg, httpServer) {
   const spec = manifest.functions.find((f) => f.name === msg.function);
@@ -2106,7 +2147,7 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
   }
   const fn = fnEntry.fn;
 
-  await withScopedExecution(spec, msg.invocationId, async () => {
+  await withScopedExecution(spec, msg.logInvocationId ?? msg.invocationId, async () => {
     if (spec.generation === 1) {
       const ctx = buildV1Context(msg);
       let data = msg.event?.data;
@@ -2136,6 +2177,10 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         return;
       }
       case "schedule": {
+        if (strictProfile() && typeof fn.run === "function" && fn.run !== fn) {
+          await deliverSchedule(fn, msg.event.data);
+          return;
+        }
         const target = typeof fn.run === "function" ? fn.run : fn;
         await target(msg.event?.data);
         return;
@@ -2342,7 +2387,7 @@ async function main() {
         })
         .catch((err) => {
           const diag = formatDiagnostic(err);
-          emitLog("ERROR", diag, true, msg.function, msg.invocationId);
+          emitLog("ERROR", diag, false, msg.function, msg.logInvocationId ?? msg.invocationId, "error");
           sendFrame({
             type: "result",
             invocationId: msg.invocationId,

@@ -20,7 +20,10 @@ EXTRA = """
 const {onTaskDispatched} = require("firebase-functions/v2/tasks");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 exports.mQueue = onTaskDispatched(() => {});
-exports.failure = onSchedule({schedule: "0 0 * * *", timeZone: "UTC"}, () => {
+// Make Error stacks independent of temporary source and runner directory names.
+Error.prepareStackTrace = (error) => error.name + ": " + error.message;
+exports.failure = onSchedule({schedule: "0 0 * * *", timeZone: "UTC"}, event => {
+    console.log("scheduled", event.jobName, event.scheduleTime, event.context?.eventId);
     throw new Error("fixture-terminal");
 });
 """
@@ -56,10 +59,11 @@ def sample(binary, reference, root, profile, sdk, rows):
                     continue
                 route = row["Route"]
                 path = base + ROUTES[route]
-                status, _, body = call(control, path, token)
+                status, cache, body = call(control, path, token, browser=True)
                 assert status == 200, (row, body)
-                repeated, _, again = call(control, path + "?x=1", None)
-                assert repeated == status and again == body, row
+                assert cache == (None if route == "status" else "no-store"), row
+                repeated, policy, again = call(control, path + "?x=1", None)
+                assert repeated == status and policy == cache and again == body, row
                 results[phase, route] = body
 
         observe("waiting")
@@ -121,6 +125,9 @@ def main():
         assert actual["http", "logs"]["logs"][-1]["function"] == "probe"
         assert actual["long", "logs"]["logs"][-1]["truncated"] is True
         assert actual["overflow", "logs"]["lines"] == [f"fixture-ring-{i}" for i in range(1, 1001)]
+        event = actual["failed", "status"]["causality"]["events"][0]
+        assert event["eventId"] == "5" and event["source"] == "manual"
+        assert actual["failed", "logs"]["logs"][-1]["invocationId"] == "5-1"
         assert actual["failed", "history"]["deadLetters"] == actual["failed", "history"]["history"][-1:]
         assert actual["reset", "history"] == actual["failed", "history"]
         assert actual["reset", "logs"] == {"lines": [], "logs": []}
