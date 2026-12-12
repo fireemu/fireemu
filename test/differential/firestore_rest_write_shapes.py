@@ -9,15 +9,26 @@ from firestore_create_collection_id import DOCS, RESOURCE, STAMP, request, serve
 ORIGINAL = {"v": {"integerValue": "1"}}
 CHANGED = {"v": {"integerValue": "2"}}
 INVALID_PAYLOAD = "Payload isn't valid for request."
-ACCEPTED = {"null-condition", "null-precondition", "null-operation"}
+TRANSFORMED = {"v": {"integerValue": "5"}}
+ACCEPTED = {"null-condition", "null-precondition", "null-operation", "null-field-transform"}
+ROW_ERRORS = {
+    "nonnumeric-increment": "Input must be a number.",
+    "transform-on-delete": "a delete must not specify a update transform.",
+    "transform-on-verify": "transforms on a verify",
+}
 ERRORS = {
     "empty": "empty write operation",
     "metadata": "empty write operation",
     "conflicting-operations": INVALID_PAYLOAD,
     "conflict-before-value": INVALID_PAYLOAD,
     "empty-before-conflict": INVALID_PAYLOAD,
+    "root-before-conflict": INVALID_PAYLOAD,
     "conflicting-precondition": INVALID_PAYLOAD,
     "empty-precondition": "invalid query: precondition without condition_type",
+    "invalid-transform-path": "invalid field path: character at byte 3 must be backtick-quoted",
+    "missing-field-transform": "fieldTransform without a transform",
+    "conflicting-field-transforms": INVALID_PAYLOAD,
+    **ROW_ERRORS,
 }
 
 
@@ -33,6 +44,13 @@ def writes_for(row, target, neighbor):
         return [conflict, {"update": invalid}]
     if shape == "empty-before-conflict":
         return [{"currentDocument": {"exists": True}}, conflict]
+    if shape == "root-before-conflict":
+        invalid = {"name": RESOURCE + neighbor, "fields": {"": {"integerValue": "1"}}}
+        return [{"update": invalid}, conflict]
+    timestamp = [{"fieldPath": "v", "setToServerValue": "REQUEST_TIME"}]
+    increment = {**update(target), "updateTransforms": [{"fieldPath": "v", "increment": {"stringValue": "1"}}]}
+    if shape == "row-errors":
+        return [increment, {"verify": RESOURCE + neighbor, "updateTransforms": timestamp}]
     conditions = {"exists": True, "updateTime": STAMP}
     if row["Position"] == "first":
         conditions = dict(reversed(tuple(conditions.items())))
@@ -45,6 +63,21 @@ def writes_for(row, target, neighbor):
         "null-condition": {**update(target), "currentDocument": {"exists": True, "updateTime": None}},
         "empty-precondition": {**update(target), "currentDocument": {}},
         "conflicting-precondition": {**update(target), "currentDocument": conditions},
+        "invalid-transform-path": {**update(target), "updateTransforms": [
+            {"fieldPath": "max-missing", "maximum": {"integerValue": "3"}},
+        ]},
+        "nonnumeric-increment": increment,
+        "transform-on-delete": {"delete": RESOURCE + target, "updateTransforms": timestamp},
+        "transform-on-verify": {"verify": RESOURCE + target, "updateTransforms": timestamp},
+        "missing-field-transform": {"transform": {"document": RESOURCE + target, "fieldTransforms": [
+            {"fieldPath": "v"},
+        ]}},
+        "conflicting-field-transforms": {**update(target), "updateTransforms": [
+            {"fieldPath": "v", "maximum": {"integerValue": "3"}, "minimum": {"integerValue": "1"}},
+        ]},
+        "null-field-transform": {**update(target), "updateTransforms": [
+            {"fieldPath": "v", "increment": {"integerValue": "3"}, "maximum": None},
+        ]},
     }[shape]
     return {
         "only": [write],
@@ -76,6 +109,24 @@ def collect(binary, reference, profile, rows):
     return results
 
 
+def expected_result(row):
+    shape, position, route = row["Shape"], row["Position"], row["Route"]
+    only = position == "only"
+    if shape in ACCEPTED:
+        status = ([{}] if only else [{}, {}]) if route == "batchWrite" else None
+        target = TRANSFORMED if shape == "null-field-transform" else CHANGED
+        return (200, status), [target, ORIGINAL if only else CHANGED]
+    if shape == "row-errors":
+        return (200, [{"code": 3, "message": ROW_ERRORS[key]} for key in
+                      ("nonnumeric-increment", "transform-on-verify")]), [ORIGINAL, ORIGINAL]
+    if route == "batchWrite" and shape in ROW_ERRORS:
+        error = {"code": 3, "message": ROW_ERRORS[shape]}
+        statuses = [error] if only else [error, {}] if position == "first" else [{}, error]
+        return (200, statuses), [ORIGINAL, ORIGINAL if only else CHANGED]
+    return ((400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": ERRORS[shape]}}),
+            [ORIGINAL, ORIGINAL])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("native", type=pathlib.Path)
@@ -90,14 +141,7 @@ def main():
         expected = collect(args.reference.resolve(), True, profile, cases)
         actual = collect(args.native.resolve(), False, profile, cases)
         for row, want, got in zip(cases, expected, actual):
-            if row["Shape"] in ACCEPTED:
-                only = row["Position"] == "only"
-                status = ([{}] if only else [{}, {}]) if row["Route"] == "batchWrite" else None
-                assert want == ((200, status), [CHANGED, ORIGINAL if only else CHANGED]), (row, want)
-            else:
-                assert want == ((400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
-                                                "message": ERRORS[row["Shape"]]}}),
-                                [ORIGINAL, ORIGINAL]), (row, want)
+            assert want == expected_result(row), (row, want)
             if want != got:
                 differences.append((row, want, got))
     assert not differences, differences
