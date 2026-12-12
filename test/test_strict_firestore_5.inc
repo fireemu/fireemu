@@ -654,6 +654,35 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_partition_grpc_refusals(v
     e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
   }
 
+  /* A top-level group query with an IS_NULL filter on n. Ordinary query planning precedes page tokens. */
+  {
+    static const uint8_t kNull[] = {
+        0x12U, 0x09U, 0x12U, 0x05U, 'i', 't', 'e', 'm', 's', 0x18U, 0x01U,
+        0x1AU, 0x09U, 0x1AU, 0x07U, 0x08U, 0x03U, 0x12U, 0x03U, 0x12U, 0x01U, 'n'};
+    n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+    n = fsc_pb_bytes(pb, n, 2U, kNull, sizeof(kNull));
+    n = fsc_pb_varint(pb, n, 3U, 2U);
+    CHECK(sf5_grpc_status(&e, "Bearer owner", pb, n, msg, sizeof(msg)) == FEMU_GRPC_OK);
+    size_t bad = fsc_pb_str(pb, n, 4U, "bad");
+    CHECK(sf5_grpc_status(&e, "Bearer owner", pb, bad, msg, sizeof(msg)) == FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(strcmp(msg, "invalid page token") == 0);
+
+    femu_missing_indexes_t previous = e.svc.profile.missing_indexes;
+    e.svc.profile.kind = FEMU_PROFILE_STRICT;
+    e.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REFUSE;
+    CHECK(sf5_grpc_status(&e, "Bearer owner", pb, n, msg, sizeof(msg)) == FEMU_GRPC_FAILED_PRECONDITION);
+    CHECK(strstr(msg, "COLLECTION_GROUP_ASC index for collection items and field n.") != NULL);
+    CHECK(strstr(msg, "?create_exemption=") != NULL);
+    char detail[sizeof(msg)];
+    (void)snprintf(detail, sizeof(detail), "%s", msg);
+    CHECK(sf5_grpc_status(&e, "Bearer owner", pb, bad, msg, sizeof(msg)) == FEMU_GRPC_FAILED_PRECONDITION);
+    CHECK(strcmp(msg, detail) == 0);
+    e.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+    CHECK(sf5_grpc_status(&e, "Bearer owner", pb, n, msg, sizeof(msg)) == FEMU_GRPC_OK);
+    e.svc.profile.missing_indexes = previous;
+    e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  }
+
   /* With rules loaded only the owner may partition, on either transport. */
   CHECK(femu_services_set_rules(&e.svc, femu_slice_from_cstr(FSC_RULES_OPEN), NULL, NULL) == FEMU_CEL_OK);
   n = sf5_partition_pb(pb, FSC_NAME, 2, "", 0);
