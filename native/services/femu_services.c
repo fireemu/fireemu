@@ -8,6 +8,7 @@
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_wc_target_capacity.h"
 #include "femu_fs_sum_pal.h"
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
@@ -19299,8 +19300,6 @@ bool femu_services_write_stream_step(femu_services_t *svc,
 
 /* --- Bidirectional gRPC `Listen` Stream (`google.firestore.v1.Firestore/Listen`) --- */
 
-#define FEMU_MAX_LISTEN_TARGETS 64U
-
 typedef struct {
   char *doc_name;
   size_t doc_name_len;
@@ -19336,7 +19335,8 @@ struct femu_grpc_listen_stream {
   size_t database_id_len;
   char *auth_hdr;
   size_t auth_hdr_len;
-  listen_target_t targets[FEMU_MAX_LISTEN_TARGETS];
+  uint32_t target_capacity;
+  listen_target_t *targets;
 };
 
 void femu_services_grpc_stream_bind_appcheck(femu_grpc_listen_stream_t *listen, femu_grpc_write_stream_t *write,
@@ -19358,8 +19358,8 @@ static void listen_target_clear(listen_target_t *t) {
   if (t->doc_names != NULL) {
     for (size_t i = 0U; i < t->doc_count; i++) free(t->doc_names[i]);
     free(t->doc_names);
-    free(t->doc_name_lens);
   }
+  free(t->doc_name_lens);
   if (t->has_q_arena) {
     femu_arena_destroy(&t->q_arena);
   }
@@ -19423,9 +19423,10 @@ static bool wc_listen_token_matches(const femu_services_t *svc, femu_slice_t tok
 
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls) {
   if (ls == NULL) return;
-  for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+  for (size_t i = 0U; i < ls->target_capacity; i++) {
     if (ls->targets[i].active) listen_target_clear(&ls->targets[i]);
   }
+  free(ls->targets);
   free(ls->project_id);
   free(ls->database_id);
   free(ls->auth_hdr);
@@ -19856,7 +19857,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
   sbuf_init(&wire, arena, 256U);
 
   if (has_rem) {
-    for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+    for (size_t i = 0U; i < ls->target_capacity; i++) {
       if (ls->targets[i].active && ls->targets[i].target_id == rem_tid) {
         listen_target_clear(&ls->targets[i]);
         if (!encode_listen_target_change_frame(&wire,
@@ -20002,7 +20003,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
       /* Auto-assign smallest unused positive `int32_t` */
       for (int32_t cand = 1; cand <= 10000; cand++) {
         bool used = false;
-        for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+        for (size_t i = 0U; i < ls->target_capacity; i++) {
           if (ls->targets[i].active && ls->targets[i].target_id == cand) {
             used = true;
             break;
@@ -20014,9 +20015,11 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
         }
       }
     } else {
-      for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+      for (size_t i = 0U; i < ls->target_capacity; i++) {
         if (ls->targets[i].active && ls->targets[i].target_id == tid) {
           /* Duplicate active `target_id` keeps stream alive and emits `REMOVE` with `ALREADY_EXISTS` */
+          char duplicate[64];
+          (void)snprintf(duplicate, sizeof(duplicate), "Target ID already exists: %" PRId32, tid);
           if (!encode_listen_target_change_frame(&wire,
                                                  arena,
                                                  2U, /* REMOVE */
@@ -20024,7 +20027,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
                                                  1U,
                                                  true,
                                                  6U, /* ALREADY_EXISTS */
-                                                 "Target ID already exists",
+                                                 duplicate,
                                                  femu_slice_from_bytes(NULL, 0U),
                                                  false,
                                                  (femu_timestamp_t){0}) ||
@@ -20042,17 +20045,25 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
     }
 
     listen_target_t *slot = NULL;
-    for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+    for (size_t i = 0U; i < ls->target_capacity; i++) {
       if (!ls->targets[i].active) {
         slot = &ls->targets[i];
         break;
       }
     }
     if (slot == NULL) {
-      sbuf_free(&wire);
-      *out_grpc_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
-      *out_grpc_msg = "Too many active listen targets";
-      return true;
+      /* Document buffers, query arena chunks and views live outside the relocatable slot table. */
+      uint32_t previous = ls->target_capacity;
+      listen_target_t *grown = femu_wc_grow_targets(ls->targets, &ls->target_capacity, sizeof(*grown));
+      if (grown == NULL) {
+        sbuf_free(&wire);
+        bool full = ls->target_capacity == FEMU_MAX_LISTEN_TARGETS;
+        *out_grpc_status = full ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = full ? "this Listen stream already holds 1000 targets" : "Out of memory";
+        return true;
+      }
+      ls->targets = grown;
+      slot = &grown[previous];
     }
     memset(slot, 0, sizeof(*slot));
     slot->target_id = tid;
@@ -20485,7 +20496,7 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   uint32_t ids[FEMU_MAX_LISTEN_TARGETS] = {0};
   uint32_t slots[FEMU_MAX_LISTEN_TARGETS] = {0};
   size_t count = 0U;
-  for (uint32_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+  for (uint32_t i = 0U; i < ls->target_capacity; i++) {
     if (!ls->targets[i].active) continue;
     if (ls->webchannel) {
       (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);

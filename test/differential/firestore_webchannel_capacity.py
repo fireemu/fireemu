@@ -20,6 +20,8 @@ LIMIT_ERROR = {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": LIMIT_MES
 
 
 def scenario(row):
+    if row["Sequence"] == "assign":
+        return [add_target(0) for _ in range(65)] + [{"removeTarget": 3}, add_target(0)], 65
     size = 65 if row["Sequence"] == "grow" else 1000
     ids = list(range(1, size + 1))
     if row["Order"] == "shuffled":
@@ -45,6 +47,8 @@ def expected(requests):
             events.append(("REMOVE", target_id))
             continue
         target_id = item["addTarget"]["targetId"]
+        if target_id == 0:
+            target_id = next(i for i in range(1, len(active) + 2) if i not in active)
         if target_id in active:
             events.append(("REMOVE", target_id, 6, f"Target ID already exists: {target_id}"))
         elif len(active) == 1000:

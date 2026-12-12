@@ -8,3 +8,5 @@ grpc	emulator	reuse	sequential
 grpc	strict	reuse	sequential
 webchannel	strict	overflow	shuffled
 grpc	emulator	overflow	shuffled
+grpc	emulator	assign	sequential
+grpc	strict	assign	sequential
