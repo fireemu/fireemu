@@ -1,0 +1,5 @@
+Profile	Direction	Field	Plan
+emulator	ascending	plain	full
+emulator	descending	plain	window
+strict	descending	plain	window
+strict	descending	plain	full

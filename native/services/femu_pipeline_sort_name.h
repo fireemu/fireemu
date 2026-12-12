@@ -1,0 +1,20 @@
+#ifndef FEMU_PIPELINE_SORT_NAME_H
+#define FEMU_PIPELINE_SORT_NAME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "pal.h"
+
+/* Descending order reverses the key comparison, never the input ordinal. */
+static inline int32_t femu_pipeline_stable_order(int32_t key, bool descending, size_t left, size_t right)
+  _ensures(key < 0 ==> return == (descending ? 1 : -1))
+  _ensures(key > 0 ==> return == (descending ? -1 : 1))
+  _ensures(key == 0 ==> return == (left < right ? -1 : left > right ? 1 : 0))
+{
+  if (key < 0) return descending ? 1 : -1;
+  if (key > 0) return descending ? -1 : 1;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+#endif

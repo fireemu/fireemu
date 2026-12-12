@@ -1,0 +1,43 @@
+#define FEMU_ARENA_MIN_CHUNK_CAP 64ULL
+#define FEMU_ARENA_MAX_TOTAL_BYTES 256ULL
+#define FEMU_ARENA_MAX_CHECKPOINTS 2U
+#include <assert.h>
+#undef memcpy
+#undef memmove
+#undef memset
+#include "../../native/base/femu_arena.c"
+#include "../../native/base/femu_utf8.c"
+#include "../../native/codec/generated/FemuPbWire.c"
+#include "../../native/json/femu_json.c"
+#include "../../native/services/femu_services.c"
+
+void proof_pipeline_sort_name(bool descending, size_t i, size_t j, uint8_t a, uint8_t b, bool prefix) {
+  const uint8_t x[] = {'a', a}, y[] = {'a', b};
+  fs_pipeline_sort_item_t left = {.key = femu_slice_from_bytes(x, prefix ? 1U : 2U), .ordinal = i, .descending = descending};
+  fs_pipeline_sort_item_t right = {.key = femu_slice_from_bytes(y, 2U), .ordinal = j, .descending = descending};
+  int result = fs_pipeline_sort_cmp(&left, &right);
+  if (prefix || a < b) assert(result == (descending ? 1 : -1));
+  else if (a > b) assert(result == (descending ? -1 : 1));
+  else assert(result == (i < j ? -1 : i > j ? 1 : 0));
+  assert(result == -fs_pipeline_sort_cmp(&right, &left));
+}
+
+void proof_pipeline_sort_direction(bool sort, unsigned depth, uint8_t wire, bool descending) {
+  femu_slice_t bytes = femu_slice_from_cstr(descending ? "descending" : "ascending");
+  grpc_pb_field_t field = {.number = 17U, .wire_type = wire, .bytes = bytes};
+  bool accepted = fs_pg_supported_value(&field, depth, sort);
+  assert(accepted == (wire == 2U && depth == 1U && sort));
+  if (!accepted) return;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 128U)) return;
+  svc_buf_t out;
+  sbuf_init(&out, &arena, 32U);
+  bool ok = fs_pg_atom(&out, &field);
+  if (ok) {
+    const char *expected = descending ? "{\"stringValue\":\"descending\"}" : "{\"stringValue\":\"ascending\"}";
+    assert(out.len == strlen(expected));
+    assert(memcmp(out.buf, expected, out.len) == 0);
+  } else assert(out.oom);
+  sbuf_free(&out);
+  femu_arena_destroy(&arena);
+}

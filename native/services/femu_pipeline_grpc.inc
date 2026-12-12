@@ -11,6 +11,13 @@ static bool fs_pg_atom(svc_buf_t *out, const grpc_pb_field_t *value) {
     int n = snprintf(number, sizeof(number), "{\"integerValue\":\"%lld\"}", (long long)signed_value);
     return n > 0 && (size_t)n < sizeof(number) && sbuf_put(out, number, (size_t)n);
   }
+  if (value->number == 17U) {
+    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("ascending")))
+      return sbuf_puts(out, "{\"stringValue\":\"ascending\"}");
+    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("descending")))
+      return sbuf_puts(out, "{\"stringValue\":\"descending\"}");
+    return false;
+  }
   if (value->number == 19U && fs_pipeline_plain_path(value->bytes))
     return fs_pg_plain_field(out, value->bytes);
   if (value->number == 5U || value->number == 19U)
@@ -34,15 +41,21 @@ static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *en
   return entry->ptr != NULL;
 }
 
-static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
+/* Only the direction of a sort ordering accepts a string in this pipeline subset. */
+static bool fs_pg_supported_value(const grpc_pb_field_t *field, unsigned depth, bool sort) {
+  if (field->number == 2U) return field->wire_type == 0U;
+  if (field->wire_type != 2U) return false;
+  if (field->number == 17U) return sort && depth == 1U;
+  return field->number == 5U || field->number == 6U || field->number == 19U;
+}
+
+static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bool sort) {
   if (depth > 8U || pb.len > UINT32_MAX) return false;
   uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
   while (pos < pb.len) {
-    if (!grpc_pb_next_field(pb, &pos, &f)) return false;
-    if ((f.number == 2U && f.wire_type == 0U) ||
-        ((f.number == 5U || f.number == 6U || f.number == 19U) && f.wire_type == 2U)) {
-      value = f; found = true;
-    } else return false;
+    if (!grpc_pb_next_field(pb, &pos, &f) || !fs_pg_supported_value(&f, depth, sort)) return false;
+    value = f;
+    found = true;
   }
   if (!found) return false;
   if (value.number != 6U) return fs_pg_atom(out, &value);
@@ -52,9 +65,15 @@ static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
     if (!grpc_pb_next_field(value.bytes, &mp, &f) || f.number != 1U || f.wire_type != 2U) return false;
     femu_slice_t key, entry;
     if (!fs_pg_map_entry(f.bytes, &key, &entry) || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_put_json_str(out, key) ||
-        !sbuf_put_byte(out, ':') || !fs_pg_value(out, entry, depth + 1U)) return false;
+        !sbuf_put_byte(out, ':')) return false;
+    bool direction = sort && femu_slice_eq(key, femu_slice_from_cstr("direction"));
+    if (!fs_pg_value_impl(out, entry, depth + 1U, direction)) return false;
   }
   return sbuf_puts(out, "}}}");
+}
+
+static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
+  return fs_pg_value_impl(out, pb, depth, false);
 }
 
 static bool fs_pg_stages(svc_buf_t *out, femu_slice_t pb) {
@@ -73,7 +92,13 @@ static bool fs_pg_stages(svc_buf_t *out, femu_slice_t pb) {
     sp = 0U; size_t ac = 0U;
     while (sp < f.bytes.len) {
       if (!grpc_pb_next_field(f.bytes, &sp, &sf)) return false;
-      if (sf.number == 2U && ((ac++ && !sbuf_put_byte(out, ',')) || !fs_pg_value(out, sf.bytes, 0U))) return false;
+      if (sf.number == 2U) {
+        if (ac++ && !sbuf_put_byte(out, ',')) return false;
+        bool sort = femu_slice_eq(name, femu_slice_from_cstr("sort"));
+        if (sort) {
+          if (!fs_pg_value_impl(out, sf.bytes, 0U, true)) return false;
+        } else if (!fs_pg_value(out, sf.bytes, 0U)) return false;
+      }
     }
     if (!sbuf_puts(out, "]}")) return false;
   }

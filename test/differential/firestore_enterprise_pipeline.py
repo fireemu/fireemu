@@ -4,6 +4,7 @@ parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline b
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
+parser.add_argument("--sort-name-only", action="store_true")
 cli_args = parser.parse_args()
 BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
 
@@ -39,6 +40,27 @@ def case(binary, profile):
             select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
             result = {}
+            if cli_args.sort_name_only:
+                for name, n in [("aa", 4), ("z", 3)]:
+                    code, _ = request(host, "PATCH", path + "/items/" + name, {"fields": {"v": {"integerValue": str(n)}}})
+                    assert code == 200, (binary, code)
+                offset = {"name": "offset", "args": [{"integerValue": "1"}]}
+                project = {"name": "select", "args": [{"mapValue": {"fields": {"v": {"fieldReferenceValue": "v"}}}}]}
+                table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-sort-name.tsv"
+                with table.open() as handle:
+                    for row in csv.DictReader(handle, delimiter="\t"):
+                        if row["Profile"] != profile:
+                            continue
+                        field = {"plain": "__name__", "quoted": "`__name__`", "ordinary": "v"}[row["Field"]]
+                        fields = {"direction": {"stringValue": row["Direction"]}, "expression": {"fieldReferenceValue": field}}
+                        ordering = {"name": "sort", "args": [{"mapValue": {"fields": fields}}]}
+                        plans = {"full": [ordering], "window": [offset, ordering, limit], "after": [ordering, offset],
+                                 "projected": [project, ordering], "projectLast": [ordering, project],
+                                 "singleton": [limit, ordering], "empty": [{"name": "offset", "args": [{"integerValue": "4"}]}, ordering]}
+                        status, body = run(plans[row["Plan"]])
+                        assert status == 200, (binary, row, status, body)
+                        result["_".join(row.values())] = body
+                return result
             offsets = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-offset.tsv"
             with offsets.open() as handle:
                 for row in csv.DictReader(handle, delimiter="\t"):

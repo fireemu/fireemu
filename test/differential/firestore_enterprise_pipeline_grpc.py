@@ -26,10 +26,23 @@ def stage(name, args):
     return field(1, name.encode()) + b''.join(field(2, arg) for arg in args)
 
 
-def request_bytes(kind):
+def request_bytes(kind, row=None):
     collection = stage('collection', [field(5, b'/wide' if kind.startswith('Width') else b'/items')])
     stages = [collection]
-    if kind == 'EmptyThenLimit':
+    if row is not None:
+        def entry(key, value):
+            return field(1, field(1, key) + field(2, value))
+        name = {"plain": b"__name__", "quoted": b"`__name__`", "ordinary": b"v"}[row["Field"]]
+        fields = entry(b"direction", field(17, row["Direction"].encode())) + entry(b"expression", field(19, name))
+        ordering = stage("sort", [field(6, fields)])
+        project = stage("select", [field(6, entry(b"v", field(19, b"v")))])
+        offset = stage("offset", [b"\x10\x01"])
+        limit = stage("limit", [b"\x10\x01"])
+        plans = {"full": [ordering], "window": [offset, ordering, limit], "after": [ordering, offset],
+                 "projected": [project, ordering], "projectLast": [ordering, project],
+                 "singleton": [limit, ordering], "empty": [stage("offset", [b"\x10\x04"]), ordering]}
+        stages.extend(plans[row["Plan"]])
+    elif kind == 'EmptyThenLimit':
         stages.append(stage('select', [field(6, b'')]))
         stages.append(stage('limit', [b'\x10\x01']))
     elif kind.startswith('Width'):
@@ -57,7 +70,7 @@ def request_bytes(kind):
     return field(1, b'projects/demo-pipeline/databases/(default)') + field(2, field(1, pipeline))
 
 
-def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T12:01:00Z"):
+def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T12:01:00Z", row=None):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = pathlib.Path(tmp) / 'config.json'
         ready = pathlib.Path(tmp) / 'ready'
@@ -71,7 +84,10 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                 assert child.poll() is None, (binary, child.returncode)
                 time.sleep(.02)
             host = json.loads(ready.read_text())['environment']['FIRESTORE_EMULATOR_HOST']
-            for name, n in ([] if collection == 'Empty' else [('a', 2)] if collection == 'One' else [('a', 2), ('b', 1)]):
+            documents = ([] if collection == 'Empty' else [('a', 2)] if collection == 'One' else [('a', 2), ('b', 1)])
+            if row is not None:
+                documents.extend([("aa", 4), ("z", 3)])
+            for name, n in documents:
                 url = 'http://' + host + '/v1/projects/demo-pipeline/databases/(default)/documents/items/' + name
                 if 'Depth' in kind:
                     depth = int(kind.split('Depth')[1])
@@ -83,7 +99,7 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                 body = json.dumps(doc).encode()
                 req = urllib.request.Request(url, data=body, method='PATCH', headers={'Content-Type': 'application/json', 'Authorization': 'Bearer owner'})
                 with urllib.request.urlopen(req, timeout=5) as response: assert response.status == 200
-            msg = request_bytes(kind)
+            msg = request_bytes(kind, row)
             frame = struct.pack('>BI', 0, len(msg)) + msg
             headers = pathlib.Path(tmp) / 'headers'
             body = pathlib.Path(tmp) / 'body'
@@ -102,7 +118,17 @@ parser = argparse.ArgumentParser()
 parser.add_argument('native', type=pathlib.Path)
 parser.add_argument('reference', type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
+parser.add_argument("--sort-name-only", action="store_true")
 args = parser.parse_args()
+if args.sort_name_only:
+    table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-sort-name.tsv"
+    with table.open() as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            ref = run(args.reference.resolve(), True, row["Profile"], "SortName", "Many", "Owner", row=row)
+            got = run(args.native.resolve(), False, row["Profile"], "SortName", "Many", "Owner", row=row)
+            assert ref[0][0] == "0" and ref == got, (row, ref, got)
+            print(row, "match")
+    raise SystemExit(0)
 for profile in ("emulator", "strict"):
     for amount in (-1, 0, 1, 2, 3, (1 << 63) - 1, -(1 << 63)):
         kind = f"Offset{amount}"
