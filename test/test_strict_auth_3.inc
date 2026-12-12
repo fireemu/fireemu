@@ -1249,10 +1249,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
   CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
                        "{\"localId\":\"ca\",\"email\":\"ca@example.com\",\"password\":\"password123\"}") == 200U);
   CHECK(sa3_set_attributes(&e, "{ \"b\": 1,  \"a\" : [ 2 ] }") == 200U);
-  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{\\\"a\\\":[2],\\\"b\\\":1}\""));
-  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, "[1,2]"), "INVALID_CUSTOM_ATTRIBUTES"));
+  const char *expected_attributes = "\"customAttributes\":\"{ \\\"b\\\": 1,  \\\"a\\\" : [ 2 ] }\"";
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, expected_attributes));
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, "[1,2]"), "INVALID_CLAIMS : Not a JSON Object: [1,2]"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, expected_attributes));
   CHECK(sa3_set_attributes(&e, "{}") == 200U);
-  CHECK(sa3_lookup(&e, "\"ca\"") == 200U && !sac_has(&e, "customAttributes"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{}\""));
   sac_close(&e);
 }
 

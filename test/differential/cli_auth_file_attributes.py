@@ -19,14 +19,14 @@ VALUES = {
     "Escapes": r'{"preferences":"a\n\t\b\f\r\u001d\"\\b"}', "Unicode": '{"色":"緑","size":"大"}',
     "Decimal": '{"width":1.0,"height":-0.5}', "Exponent": '{"v":[1e-4,1e-5,1e-6,-0.0,1.2e-7,1e15,1e16,1.2e20]}',
     "Thousand": '{"x":"' + "é" * 496 + '"}', "Over": '{"x":"' + "é" * 496 + 'a"}',
-    "EmptyName": '{"":1}', "Reserved": '{"email":"none"}', "Malformed": '{',
+    "EmptyName": '{"":1}', "Reserved": '{"email":"none"}', "Malformed": '{', "Trailing": "{}x",
     "Array": "[]", "Null": None, "Object": {"theme": "day"},
     "Deep": '{"preferences":' + '[' * 63 + '0' + ']' * 63 + '}',
     "TooDeep": '{"preferences":' + '[' * 64 + '0' + ']' * 64 + '}',
     "Overflow": '{"ratio":[-1e309,1e309,{"x":1e309}]}',
     "Expansion": '{"x":"' + r'\b' * 496 + '"}',
 }
-INVALID = {"TooDeep", "Over", "EmptyName", "Reserved", "Malformed", "Array", "Null", "Object"}
+INVALID = {"TooDeep", "Over", "EmptyName", "Reserved", "Malformed", "Trailing", "Array", "Null", "Object"}
 
 
 def observe(root, engine, case):
