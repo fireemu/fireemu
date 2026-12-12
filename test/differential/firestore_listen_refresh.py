@@ -13,7 +13,7 @@ def run(binary, reference, row):
     with daemon(str(Path(binary).resolve()), row["Profile"], reference) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
         return json.loads(subprocess.check_output(["node", script, host, DOCUMENT, row["Order"],
-                                                   row["Size"], row["Window"]], timeout=45))
+                                                   row["Size"], row["Window"], row["Mode"]], timeout=45))
 
 
 def main():
@@ -23,7 +23,10 @@ def main():
             print(*row.values(), flush=True)
             expected = run(sys.argv[2], True, row)
             actual = run(sys.argv[1], False, row)
-            assert actual == expected, (row, expected, actual)
+            assert actual == expected, row
+            for stream in expected:
+                for snapshot in stream:
+                    assert snapshot == list(range(1, len(snapshot) + 1)), row
 
 
 if __name__ == "__main__":

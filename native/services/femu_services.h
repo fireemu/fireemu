@@ -905,6 +905,33 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
                                       const char **out_grpc_msg,
                                       uint8_t **out_framed_heap,
                                       size_t *out_framed_len);
+/* A sink borrows complete frames only during an oversized refresh. */
+typedef struct {
+  void *ctx;
+  bool (*append)(void *, const uint8_t *, size_t);
+} femu_listen_sink_t;
+
+bool femu_services_listen_stream_step_to(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_slice_t auth_header,
+                                      femu_slice_t pb_msg,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len,
+                                      const femu_listen_sink_t *sink);
+
+bool femu_services_listen_stream_sync_to(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_i128_t now,
+                                      femu_arena_t *arena,
+                                      uint32_t *out_grpc_status,
+                                      const char **out_grpc_msg,
+                                      uint8_t **out_framed_heap,
+                                      size_t *out_framed_len,
+                                      const femu_listen_sink_t *sink);
 bool femu_services_listen_stream_sync(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,
                                       femu_i128_t now,

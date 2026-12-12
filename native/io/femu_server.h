@@ -152,6 +152,7 @@ typedef struct {
   /* A product route's status messages echo resource names and documentation links (Pub/Sub's run past 200 bytes). */
   char bidi_close_msg[1024];
   femu_grpc_listen_stream_t *listen_state;
+  struct femu_listen_backlog *listen_backlog;
   femu_grpc_write_stream_t *write_state;
   uint64_t write_token_deadline_ms;
   bool write_responded;
@@ -307,6 +308,7 @@ typedef struct {
   femu_services_t services;
   femu_arena_t scratch_arena;
   size_t inflight_h2_data_bytes;
+  uint64_t listen_backlog_bytes;
 
   /* The connection pool (heap): the shared ports' `shared_max_conns` and each product port's quota. */
   femu_conn_t *conns;

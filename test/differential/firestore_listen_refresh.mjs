@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import http2 from 'node:http2';
 
-const [host, path, order, size, window] = process.argv.slice(2);
+const [host, path, order, size, window, mode] = process.argv.slice(2);
 const [count, bytes] = {pair: [2, 32], oldLimit: [64, 254 * 1024], overflow: [65, 254 * 1024],
-  full: [1000, 24 * 1024]}[size];
+  full: [1000, 40 * 1024]}[size];
 const ids = Array.from({length: count}, (_, index) => index + 1);
 if (order === 'descending') ids.reverse();
 
@@ -84,59 +84,86 @@ async function write(value) {
   await response.arrayBuffer();
 }
 
-const session = http2.connect('http://' + host, {settings: {initialWindowSize: window === 'small' ? 8192 : 65535}});
-session.setTimeout(15000, () => session.destroy(new Error('Listen refresh stalled')));
-try {
-  await once(session, 'localSettings');
-  const request = session.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/Listen',
-    'content-type': 'application/grpc', te: 'trailers', authorization: 'Bearer owner'});
-  const status = [];
-  request.on('trailers', headers => status.push(headers['grpc-status']));
-  const replies = frames(request);
-  function singleId(value) {
-    if (typeof value === 'number') return value;
-    assert(value && value.length >= 1 && value.length <= 2);
-    const id = (value[0] & 127) + (value[1] || 0) * 128;
-    assert.deepEqual(value, integer(id));
-    return id;
-  }
-  async function receive() {
-    const {done, value} = await replies.next();
-    assert(!done, 'early end of Listen stream, status ' + status);
-    return value;
-  }
-  async function boundary(kind, id) {
-    const change = fields((await receive()).get(2));
-    assert.equal(change.get(1) ?? 0, kind);
-    if (id) assert.equal(singleId(change.get(2)), id);
-    else assert(!change.has(2));
-  }
-  request.write(Buffer.concat(ids.map(add)));
-  for (const id of ids) {
-    await boundary(1, id);
-    await boundary(3, id);
-    await boundary(0);
-  }
-  const all = [];
-  for (const text of ['x'.repeat(bytes), 'second']) {
-    await write(text);
-    const seen = [];
-    for (let i = 0; i < count; i++) {
-      const change = fields((await receive()).get(3));
-      const doc = fields(change.get(1));
-      assert.equal(doc.get(1).toString(), path);
-      const entry = fields(doc.get(2));
-      assert.equal(entry.get(1).toString(), 'v');
-      assert(fields(entry.get(2)).get(17).equals(Buffer.from(text)));
-      seen.push(singleId(change.get(5)));
+const clients = mode === 'slow' ? 3 : 1;
+let waiting = 0;
+let release;
+let fail;
+const written = new Promise((resolve, reject) => { release = resolve; fail = reject; });
+const first = 'x'.repeat(bytes);
+
+async function listen() {
+  const session = http2.connect('http://' + host, {settings: {initialWindowSize: window === 'small' ? 8192 : 65535}});
+  session.setTimeout(15000, () => session.destroy(new Error('Listen refresh stalled')));
+  try {
+    await once(session, 'localSettings');
+    const request = session.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/Listen',
+      'content-type': 'application/grpc', te: 'trailers', authorization: 'Bearer owner'});
+    const status = [];
+    request.on('trailers', headers => status.push(headers['grpc-status']));
+    const replies = frames(request);
+    function singleId(value) {
+      if (typeof value === 'number') return value;
+      assert(value && value.length >= 1 && value.length <= 2);
+      const id = (value[0] & 127) + (value[1] || 0) * 128;
+      assert.deepEqual(value, integer(id));
+      return id;
     }
-    await boundary(0);
-    all.push(seen);
+    async function receive() {
+      const {done, value} = await replies.next();
+      assert(!done, 'early end of Listen stream, status ' + status);
+      return value;
+    }
+    async function boundary(kind, id) {
+      const change = fields((await receive()).get(2));
+      assert.equal(change.get(1) ?? 0, kind);
+      if (id) assert.equal(singleId(change.get(2)), id);
+      else assert(!change.has(2));
+    }
+    request.write(Buffer.concat(ids.map(add)));
+    for (const id of ids) {
+      await boundary(1, id);
+      await boundary(3, id);
+      await boundary(0);
+    }
+    if (++waiting === clients) write(first).then(release, fail);
+    await written;
+    const all = [];
+    for (const text of mode === 'slow' ? [first] : [first, 'second']) {
+      if (text === 'second' && mode !== 'overlap') await write(text);
+      const seen = [];
+      for (let i = 0; i < count; i++) {
+        const change = fields((await receive()).get(3));
+        const doc = fields(change.get(1));
+        assert.equal(doc.get(1).toString(), path);
+        const entry = fields(doc.get(2));
+        assert.equal(entry.get(1).toString(), 'v');
+        assert(fields(entry.get(2)).get(17).equals(Buffer.from(text)));
+        seen.push(singleId(change.get(5)));
+        if (i === 0 && text === first && mode === 'overlap') await write('second');
+        if (i === 0 && mode === 'cancel') {
+          request.close(http2.constants.NGHTTP2_CANCEL);
+          const probe = session.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/UnknownMethod',
+            'content-type': 'application/grpc', te: 'trailers'});
+          const statuses = [];
+          for (const event of ['response', 'trailers']) probe.on(event, headers => {
+            if (headers['grpc-status'] !== undefined) statuses.push(headers['grpc-status']);
+          });
+          probe.end(Buffer.alloc(5));
+          for await (const chunk of probe) assert.equal(chunk.length, 0);
+          assert.deepEqual(statuses, ['12']);
+          return [];
+        }
+      }
+      await boundary(0);
+      all.push(seen);
+    }
+    request.end();
+    assert((await replies.next()).done);
+    assert.deepEqual(status, ['0']);
+    return all;
+  } finally {
+    session.destroy();
   }
-  request.end();
-  assert((await replies.next()).done);
-  assert.deepEqual(status, ['0']);
-  console.log(JSON.stringify(all));
-} finally {
-  session.destroy();
 }
+
+console.log(JSON.stringify(await Promise.all(Array.from({length: clients}, listen))));
