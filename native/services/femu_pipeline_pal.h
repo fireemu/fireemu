@@ -6,6 +6,16 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Clamp each relative limit or offset to the part of the input that remains. */
+static inline uint64_t femu_pipeline_boundary(uint64_t start, uint64_t end, uint64_t amount)
+  _requires(start <= end)
+  _ensures(start <= return && return <= end)
+  _ensures(amount <= end - start ==> return == start + amount)
+  _ensures(amount > end - start ==> return == end)
+{
+  return amount > end - start ? end : start + amount;
+}
+
 /* Start of the final path segment, or zero when there is no slash. */
 static inline size_t femu_pipeline_last_segment(_array const uint8_t *path, size_t len)
   _requires(path._length == len)

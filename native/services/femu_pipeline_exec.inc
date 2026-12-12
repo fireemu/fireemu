@@ -140,6 +140,21 @@ static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const
   return true;
 }
 
+typedef struct {
+  uint64_t start, end;
+} fs_pipeline_window_t;
+
+/* Offsets are relative to the previous stage. A sort starts a new window. */
+static void fs_pipeline_apply_window(fs_pipeline_window_t window, femu_fs_doc_t **docs, size_t *count) {
+  if (window.end < *count) *count = (size_t)window.end;
+  if (window.start >= *count) {
+    *count = 0U;
+    return;
+  }
+  *docs += (size_t)window.start;
+  *count -= (size_t)window.start;
+}
+
 static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
@@ -169,7 +184,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   if (arg->kind != FEMU_JSON_OBJECT || arg->u.object_val.count != 1U || !ref || ref->kind != FEMU_JSON_STRING ||
       ref->u.str_val.len < 2U || ref->u.str_val.ptr[0] != '/' || memchr(ref->u.str_val.ptr + 1U, '/', ref->u.str_val.len - 1U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
-  uint64_t before_limit = UINT64_MAX, after_limit = UINT64_MAX;
+  fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   bool has_sort = false, descending = false;
   femu_slice_t sort_field = femu_slice_from_cstr("");
   const femu_json_val_t *selection = NULL;
@@ -181,7 +196,8 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
         !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY || params->u.array_val.count != 1U)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
     const femu_json_val_t *param = &params->u.array_val.items[0];
-    if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("limit"))) {
+    bool offset = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("offset"));
+    if (offset || femu_slice_eq(op->u.str_val, femu_slice_from_cstr("limit"))) {
       const femu_json_val_t *number = femu_json_object_get(param, femu_slice_from_cstr("integerValue"));
       int64_t n = 0;
       if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U || !number ||
@@ -190,14 +206,17 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
       if (n < 0) {
         char message[128];
-        int written = snprintf(message, sizeof(message), "The 'limit(...)' cannot have a negative value: %lld", (long long)n);
+        int written = snprintf(message, sizeof(message), "The '%s(...)' cannot have a negative value: %lld",
+                               offset ? "offset" : "limit", (long long)n);
         if (written < 0 || (size_t)written >= sizeof(message))
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
         bool unrecorded = n != -1 || i != 1U || stages->u.array_val.count != 2U;
         return fs_pipeline_invalid(svc, arena, message, femu_slice_from_cstr(""), unrecorded, status, reason, ct, out);
       }
-      uint64_t *target = has_sort ? &after_limit : &before_limit;
-      if ((uint64_t)n < *target) *target = (uint64_t)n;
+      fs_pipeline_window_t *window = has_sort ? &after : &before;
+      uint64_t boundary = femu_pipeline_boundary(window->start, window->end, (uint64_t)n);
+      if (offset) window->start = boundary;
+      else window->end = boundary;
     } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL) {
       const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
       const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
@@ -296,7 +315,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &q, producer ? &producer->view : NULL, true, false, auth, admin, now, arena, &docs, &count, NULL);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
   if (count > 1U) qsort(docs, count, sizeof(*docs), fs_pipeline_scan_cmp);
-  if (before_limit < (uint64_t)count) count = (size_t)before_limit;
+  fs_pipeline_apply_window(before, &docs, &count);
   if (has_sort && count > 1U) {
     fs_pipeline_sort_item_t *items = femu_arena_calloc(arena, count, sizeof(*items));
     if (items == NULL) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
@@ -312,7 +331,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     qsort(items, count, sizeof(*items), fs_pipeline_sort_cmp);
     for (size_t i = 0U; i < count; i++) docs[i] = items[i].doc;
   }
-  if (after_limit < (uint64_t)count) count = (size_t)after_limit;
+  fs_pipeline_apply_window(after, &docs, &count);
   char at[FEMU_RFC3339_MAX_BYTES];
   femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
   if (!producer && femu_format_rfc3339(instant, true, at, NULL) != FEMU_CLOCK_OK)

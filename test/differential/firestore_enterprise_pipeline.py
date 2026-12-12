@@ -3,8 +3,9 @@ import argparse, csv, json, pathlib, subprocess, tempfile, time, urllib.request,
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
-args = parser.parse_args()
-BINARIES = [str(args.reference.resolve()), str(args.native.resolve())]
+parser.add_argument("--offset-only", action="store_true")
+cli_args = parser.parse_args()
+BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
 
 def request(host, method, path, body):
     req = urllib.request.Request('http://' + host + path, data=json.dumps(body).encode(), method=method, headers={'Content-Type':'application/json', 'Authorization':'Bearer owner'})
@@ -37,10 +38,29 @@ def case(binary, profile):
             limit={'name':'limit','args':[{'integerValue':'1'}]}
             select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
+            result = {}
+            offsets = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-offset.tsv"
+            with offsets.open() as handle:
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    if row["Profile"] != profile:
+                        continue
+                    offset = {"name": "offset", "args": [{"integerValue": row["Offset"]}]}
+                    plans = {"only": [offset], "beforeLimit": [offset, limit], "afterLimit": [limit, offset],
+                             "beforeSort": [offset, sort], "afterSort": [sort, offset],
+                             "repeated": [offset, offset, offset], "select": [select, offset]}
+                    status, body = run(plans[row["Order"]])
+                    if isinstance(body, list):
+                        for item in body:
+                            item.pop("executionTime", None)
+                            for doc in item.get("results", []):
+                                doc.pop("createTime", None)
+                                doc.pop("updateTime", None)
+                    result["offset_" + row["Order"] + "_" + row["Offset"]] = [status, body]
+            if cli_args.offset_only:
+                return result
             overlap={'name':'select','args':[{'mapValue':{'fields':{'m':{'fieldReferenceValue':'v'},'m.r':{'fieldReferenceValue':'v'}}}}]}
             status, _ = request(host, 'PATCH', path + '/solo/a', {'fields': {'v': {'integerValue': '1'}}})
             assert status == 200
-            result={}
             options_table = pathlib.Path(__file__).resolve().parents[2] / 'verification/pict/enterprise-pipeline-options.tsv'
             with options_table.open(newline='') as handle:
                 options_rows = list(csv.DictReader(handle, delimiter='\t'))

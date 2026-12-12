@@ -47,6 +47,9 @@ def request_bytes(kind):
     elif kind in ('Select', 'SelectQuoted') or kind.startswith('SelectDepth'):
         entry = field(1, b'out') + field(2, field(19, b'`v`' if kind == 'SelectQuoted' else b'v'))
         stages.append(stage('select', [field(6, field(1, entry))]))
+    elif kind.startswith('Offset'):
+        amount = int(kind[6:]) % (1 << 64)
+        stages.append(stage('offset', [b'\x10' + varint(amount)]))
     elif kind.startswith('Limit'):
         n = (1 << 63) if kind == 'LimitMin' else ((1 << 64) - 1) if kind == 'LimitNegative' else 0 if kind == 'LimitZero' else 100000000000000 if kind == 'LimitHuge' else (1 << 63) - 1 if kind == 'LimitMax' else 1
         stages.append(stage('limit', [b'\x10' + varint(n)]))
@@ -98,7 +101,17 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
 parser = argparse.ArgumentParser()
 parser.add_argument('native', type=pathlib.Path)
 parser.add_argument('reference', type=pathlib.Path)
+parser.add_argument("--offset-only", action="store_true")
 args = parser.parse_args()
+for profile in ("emulator", "strict"):
+    for amount in (-1, 0, 1, 2, 3, (1 << 63) - 1, -(1 << 63)):
+        kind = f"Offset{amount}"
+        ref = run(args.reference.resolve(), True, profile, kind, "Many", "Owner")
+        got = run(args.native.resolve(), False, profile, kind, "Many", "Owner")
+        assert ref == got, (profile, kind, ref[0], got[0], len(ref[1]), len(got[1]))
+        print(profile, kind, "match")
+if args.offset_only:
+    raise SystemExit(0)
 table = pathlib.Path(__file__).resolve().parents[2] / 'verification/pict/enterprise-pipeline-grpc.tsv'
 with table.open(newline='') as handle:
     rows = list(csv.DictReader(handle, delimiter='\t'))
