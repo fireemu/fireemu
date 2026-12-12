@@ -14,7 +14,30 @@ FIXTURE = r"""
 const {onRequest} = require("firebase-functions/v2/https");
 const seen = [];
 let handle;
-exports.probe = onRequest((req, res) => {
+exports.probe = onRequest(async (req, res) => {
+  if (req.query.date) {
+    class DerivedDate extends Date {}
+    const current = new DerivedDate();
+    return res.json([current instanceof DerivedDate, current instanceof Date,
+      Date.prototype.constructor === Date, Date.name, Date.length, Date.now(),
+      current.getTime(), new DerivedDate(42).getTime(), Date.parse("1970-01-01T00:00:00Z")]);
+  }
+  if (req.query.invalid) {
+    const timers = require("node:timers/promises");
+    const outcomes = [];
+    for (const option of [null, 1, {signal: null}, {signal: 1}, {ref: null}]) {
+      for (const interval of [false, true]) {
+        try {
+          const result = interval ? timers.setInterval(1, 0, option).next() : timers.setTimeout(1, 0, option);
+          const state = await Promise.race([result.catch(error => [error.name, error.message]),
+            new Promise(resolve => setImmediate(() => resolve("pending")))]);
+          outcomes.push(state);
+        } catch (error) { outcomes.push(["sync", error.message]); }
+      }
+    }
+    try { setTimeout(null, 1); } catch (error) { outcomes.push(error.message); }
+    return res.json(outcomes);
+  }
   if (req.query.real) {
     setTimeout(() => res.json({clockPinned: Date.now() === 1769932800000}), 10);
     return;
@@ -39,7 +62,8 @@ exports.probe = onRequest((req, res) => {
         seen.push(await wait(500, "resolved", options));
       }
     };
-    work().catch(error => seen.push(error.name, error.message, error.cause ?? null));
+    work().catch(error => seen.push(error.name, error.message, error.cause ?? null))
+      .finally(() => seen.push(require("node:events").getEventListeners(abort.signal, "abort").length));
     if (req.query.cancel === "waiting") abort.abort("waiting");
     timers.setTimeout(() => seen.push("module"), 750);
     const interval = timers.setInterval(() => {
@@ -161,6 +185,11 @@ def observe(info, root, virtual):
                 post("advance", {"seconds": 1})
                 post("runDue", {})
                 invoke()
+        invoke("?invalid=1")
+        for instant in ("1969-12-31T23:59:59.999999999Z", "1970-01-01T00:00:00.000000001Z",
+                        "1969-12-31T23:59:59.999000000Z"):
+            post("set", {"instant": instant, "allowBackwards": True})
+            invoke("?date=1")
     else:
         invoke("?real=1")
     return results

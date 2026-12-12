@@ -464,7 +464,9 @@ function createVirtualClock() {
 
   function currentMillis() {
     const live = following ? process.hrtime.bigint() - anchorHr : 0n;
-    return Number((instantNanos + live) / 1_000_000n);
+    const nanos = instantNanos + live;
+    // BigInt truncates toward zero. A negative partial millisecond belongs to the preceding millisecond.
+    return Number((nanos < 0n ? nanos - 999_999n : nanos) / 1_000_000n);
   }
 
   function currentElapsedNanos() {
@@ -599,21 +601,18 @@ function createVirtualClock() {
 
   function install() {
     if (mode !== "virtual") return;
-    function VirtualDate(...args) {
-      if (!new.target) {
-        return new NativeDate(currentMillis()).toString();
-      }
-      if (args.length === 0) {
-        return new NativeDate(currentMillis());
-      }
-      return new NativeDate(...args);
+    if (process.env.FIREEMU_DATE_MODE !== "real") {
+      globalThis.Date = new Proxy(NativeDate, {
+        apply: () => new NativeDate(currentMillis()).toString(),
+        construct(target, args, newTarget) {
+          return Reflect.construct(target, args.length ? args : [currentMillis()], newTarget);
+        },
+        get(target, key, receiver) {
+          return key === "now" ? currentMillis : Reflect.get(target, key, receiver);
+        },
+      });
+      NativeDate.prototype.constructor = globalThis.Date;
     }
-    VirtualDate.prototype = NativeDate.prototype;
-    Object.setPrototypeOf(VirtualDate, NativeDate);
-    VirtualDate.now = () => currentMillis();
-    VirtualDate.parse = NativeDate.parse;
-    VirtualDate.UTC = NativeDate.UTC;
-    if (process.env.FIREEMU_DATE_MODE !== "real") globalThis.Date = VirtualDate;
 
     if (process.env.FIREEMU_TIMERS_MODE === "real") return;
     globalThis.setTimeout = (cb, ms = 1, ...args) => {
