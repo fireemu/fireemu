@@ -86,7 +86,15 @@ def trial(client, mode, cases):
         assert status == 200 and "error" not in body, body
         for order in ("ASC", "DESC"):
             results[order] = query(client, "Query", {"limit": 1, "offset": 2, "order": order})
+        # The old default limit truncated unpaged queries after 10,000 accounts.
+        for first in range(72, 10001, 1000):
+            users = [{"localId": f"large-{i}"} for i in range(first, min(first + 1000, 10001))]
+            status, body = client.request(":batchCreate", {"users": users})
+            assert status == 200 and "error" not in body, body
+        results["unpaged"] = query(client, "QueryAccounts", {})
         results["count"] = query(client, "QueryAccounts", {"returnUserInfo": False, "limit": -1})
+        assert results["count"] == (200, {"recordsCount": "10001"})
+        assert results["unpaged"][0] == 200 and len(results["unpaged"][1]["userInfo"]) == 10001
     return results
 
 
