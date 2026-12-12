@@ -1,0 +1,4 @@
+Token: absent, before, marker, inside, missing, after
+Glob: absent, empty, active
+Delimiter: none, slash, trailing
+Offset: none, lower, higher
