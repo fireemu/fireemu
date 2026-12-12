@@ -890,3 +890,7 @@ PAL and CBMC check the retained metadata size for three 32-bit lengths, includin
 ### Storage copy metadata and UI index selection
 
 PAL and CBMC check when an explicit empty header survives a copy or a metadata update that preserves empty strings. They also check that the UI uses the configured Firestore index path only when the default database has no file of its own. Differential tests cover the copy and rewrite responses, subsequent reads, and both UI representations. The proofs do not cover path ownership, response serialization or the complete request handlers.
+
+### Configuration text and Functions source inspection
+
+PAL proves the number of content quotes for a closing delimiter and the condition under which a Functions source string can be read directly from the inspected document. CBMC checks the quote scanner on slices of up to seven bytes and checks the inspection decision. CLI comparisons cover line endings, continuations, delimiter runs, source values and Firebase overrides. The proofs do not cover the complete parser, path handling or JSON output.

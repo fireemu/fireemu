@@ -320,6 +320,8 @@ verify_kernel "femu_auth_settings" "native/services/femu_auth_settings_pal.h" fe
 verify_kernel "femu_fn_clock" "native/functions/femu_fn_clock.h" femu_fn_clock_outbox_ms
 verify_kernel "femu_config_number" "native/io/femu_config_number.h" femu_config_number_issue
 verify_kernel "cli_toml_number" "native/io/femu_toml_number.h" femu_toml_digit femu_toml_digits_end femu_toml_append
+verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content
+verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document
 verify_kernel "femu_appcheck_toml" "native/io/femu_appcheck_toml.h" femu_appcheck_toml_path
 verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate
