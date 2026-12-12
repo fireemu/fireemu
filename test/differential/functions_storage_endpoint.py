@@ -49,13 +49,14 @@ function loopbackPort(value, pattern) {
 
 exports.storagePorts = onRequest((req, res) => {
     res.json({
+        marker: process.env.ENDPOINT_FIXTURE_MARKER === "kept",
         firebase: loopbackPort(process.env.FIREBASE_STORAGE_EMULATOR_HOST, /^127[.]0[.]0[.]1:([0-9]+)$/),
         google: loopbackPort(process.env.STORAGE_EMULATOR_HOST, /^http:\/\/127[.]0[.]0[.]1:([0-9]+)$/),
     });
 });
 """)
     if row["Dotenv"] == "fixture":
-        (source / ".env.local").write_text(f"{GOOGLE}=http://127.0.0.1:{DOTENV_PORT}\n")
+        (source / ".env.local").write_text(f"{GOOGLE}=http://127.0.0.1:{DOTENV_PORT}\nENDPOINT_FIXTURE_MARKER=kept\n")
     full_environment = row["Environment"] == "maximum"
     functions = {"source": "codebase"}
     if full_environment:
@@ -131,6 +132,7 @@ def observe(binary, reference, root, modules, functions_port, row):
                 with LOOPBACK_HTTP.open(f"http://127.0.0.1:{functions}/{PROJECT}/us-central1/storagePorts", timeout=10) as response:
                     assert response.status == 200
                     worker = json.load(response)
+                assert worker.pop("marker") is (row["Dotenv"] == "fixture"), row
                 assert worker.keys() == {"firebase", "google"}
                 assert all(port is None or type(port) is int for port in worker.values())
                 return storage, worker
