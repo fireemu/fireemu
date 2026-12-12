@@ -842,3 +842,7 @@ For JSON configuration views, PAL and CBMC check row retention for explicit and 
 ### Firebase Storage folder entries
 
 PAL and CBMC check the length used for the empty-segment test. Only a nonempty folded prefix ending with a slash loses its final byte for that check. StorageEntryPages models two names sharing a prefix, one hidden entry and a sibling, with single-entry pages. Filtering before grouping violates the invariant. The public comparison checks response bodies and continuation tokens on the actual list path. The scan, string comparison and token encoding are outside the length proof.
+
+### Phone enrollment dates at UTC year limits
+
+PAL and CBMC verify the classification of signed epoch seconds into the two UTC days immediately outside the four-digit calendar and the remaining domain. The CLI comparison covers phone enrollment ordering, empty public timestamps and millisecond file output when offset conversion crosses either limit. The checks do not extend the RFC 3339 parser to accept a signed or five-digit input year.
