@@ -1,17 +1,30 @@
-Profile	Layout	Identity	Details
-Emulator	Single	Ordinary	Absent
-Strict	Single	Ordinary	Full
-Strict	Pair	RawMissing	Blank
-Emulator	Single	RawEmpty	EmptyEmail
-Exact	Phone	Unicode	Aliases
-Emulator	Shared	Ordinary	Full
-Strict	Sixteen	Ordinary	Full
-Exact	Pair	MissingId	Absent
-Strict	Pair	NullId	Full
-Emulator	Single	InvalidRaw	Full
-Strict	Shared	Ordinary	Control
-Exact	Phone	Ordinary	Extra
-Emulator	Pair	Ordinary	Number
-Strict	Derived	Ordinary	Blank
-Emulator	FullDerived	Ordinary	Full
-Exact	Single	BlankId	Absent
+Profile	Layout	Identity	Details	AccountEmail
+Emulator	Single	Ordinary	Absent	Present
+Strict	Single	Ordinary	Full	Present
+Strict	Pair	RawMissing	Blank	Present
+Emulator	Single	RawEmpty	EmptyEmail	Present
+Exact	Phone	Unicode	Aliases	Present
+Emulator	Shared	Ordinary	Full	Present
+Strict	Sixteen	Ordinary	Full	Present
+Exact	Pair	MissingId	Absent	Present
+Strict	Pair	NullId	Full	Present
+Emulator	Single	InvalidRaw	Full	Present
+Strict	Shared	Ordinary	Control	Present
+Exact	Phone	Ordinary	Extra	Present
+Emulator	Pair	Ordinary	Number	Present
+Strict	Derived	Ordinary	Blank	Present
+Emulator	FullDerived	Ordinary	Full	Present
+Exact	Single	BlankId	Absent	Present
+Emulator	Single	Ordinary	Absent	Omitted
+Emulator	Single	Ordinary	Absent	Empty
+Emulator	NoProvider	Ordinary	Absent	Omitted
+Emulator	NoProvider	Ordinary	Absent	Empty
+Strict	Single	Ordinary	Absent	Omitted
+Strict	Single	Ordinary	Absent	Empty
+Strict	NoProvider	Ordinary	Absent	Omitted
+Strict	NoProvider	Ordinary	Absent	Empty
+Exact	Single	Ordinary	Absent	Omitted
+Exact	Single	Ordinary	Absent	Empty
+Exact	NoProvider	Ordinary	Absent	Omitted
+Exact	NoProvider	Ordinary	Absent	Empty
+Emulator	Single	Ordinary	EmptyEmail	Omitted
