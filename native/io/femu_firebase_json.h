@@ -89,8 +89,9 @@ bool femu_firebase_json_parse(femu_slice_t text,
                               size_t err_cap);
 
 /* Read .firebaserc beside the Firebase file or in the working directory when there is no Firebase file.
+ * Set discovered only for the implicit working-directory lookup without configuration flags.
  * When Storage declares targets, pass a table to bind them against the same resolved ID. */
-bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb,
+bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap);
 
