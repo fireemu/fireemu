@@ -1,0 +1,3 @@
+Profile: Emulator, Strict
+Operation: Create, Patch, Modify, Pull
+Number: Missing, Zero, One, MaximumStrictModify, AboveStrictModify, MaximumU32, AboveU32, MaximumI64, FirstU64, MaximumU64, AboveU64, LargeFraction, LargeExponent, Negative, SmallFraction, Boolean, String, Null

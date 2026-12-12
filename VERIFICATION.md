@@ -56,6 +56,16 @@ ASan builds back each logical arena allocation with its own heap block. ASan che
 - `verification/pict/arena-asan.tsv` drives 38 tests across alignment, allocation size, access location, and lifetime. The ASan subprocesses check boundary and lifetime failures, and the ordinary test build executes the defined in-bounds cases. The gRPC test checks the complete error message after a scratch-arena reset.
 - The correspondence between the C allocator and the TLA+ model is by review and testing. The ASan runtime, allocator, and compiler instrumentation are trusted for the dynamic diagnostics. The production arena's existing CBMC harness exercises the ordinary allocator.
 
+## Pub/Sub REST unsigned request numbers
+
+Pub/Sub REST preserves bare JSON integers through `UINT64_MAX` when it builds the value tree. The subscription deadline and emulator ModifyAckDeadline readers distinguish a valid integer outside the `uint32_t` range from a fractional or exponential spelling. Emulator Pull uses the platform's `size_t` range. Strict Pull and ModifyAckDeadline continue to require signed JSON integers.
+
+PAL proves the inclusive unsigned comparison for every pair of 64-bit values. CBMC includes the production adapter and checks that the `uint32_t` and `size_t` readers reject non-integer kinds and out-of-range values, produce the exact value for admitted inputs, and leave the output untouched on failure. The harness starts from symbolic parsed value kinds and checks the bounded error-rendering path with allocation failure enabled.
+
+The `PubsubRestUnsigned` TLC model explores one subscription, one message and at most two lease generations. It checks admission, preservation of broker state on rejection, and stale acknowledgement isolation. The three negative configurations permit a floating-point Pull, commit a refused request, or settle a lease with a stale acknowledgement. The model abstracts parsing, wall-clock expiry, batch width, concurrency and the network. The relationship between the model and the adapter is checked by source review and public tests.
+
+The public differential runs the seeded `pubsub-rest-unsigned.tsv` table and deterministic randomized cases against both local CLI binaries. It compares HTTP status, error JSON, subscription readback and subsequent deliveries or acknowledgements. The replay confirms ack IDs and timestamps are present and uses the returned ack IDs in follow-up calls. Equality across processes uses the message payloads and the outcomes of those calls. Run `python3 test/differential/pubsub_rest_unsigned.py build/femu_cli /path/to/firebase-emulator/target/debug/fireemu` after building the CLI. The existing shared JSON parser and Rust reference implementation are trusted for the comparison. The scope covers the unsigned upper boundaries and floating-point spellings in that range. Bare `-0` still follows the shared unsigned parser's normalization.
+
 ## Realtime Database unit 1 (`native/rtdb/`: keys, paths, numbers, push ids, server values, limits)
 
 | Layer | Scope | What is and is not shown |
