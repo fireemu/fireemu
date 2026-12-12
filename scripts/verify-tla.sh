@@ -313,6 +313,12 @@ schedule_tlc_violation AuthMfaBatch priority Priority
 schedule_tlc AuthBatchDecode "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchDecode EarlyWrite Retained
 schedule_tlc_violation AuthBatchDecode SkipTime Validated
+schedule_tlc AuthBatchSanity "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchSanity priority Priority
+schedule_tlc_violation AuthBatchSanity early Retained
+schedule_tlc AuthBatchSanityOwners "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchSanityOwners forget Ownership
+schedule_tlc_violation AuthBatchSanityOwners last Smallest
 schedule_tlc StorageMetadataBlank "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageMetadataBlank accept ParseFirst
 schedule_tlc_violation StorageMetadataBlank publish NoPublication

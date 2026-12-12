@@ -285,6 +285,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/auth_mfa_import_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/auth_batch_sanity.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \

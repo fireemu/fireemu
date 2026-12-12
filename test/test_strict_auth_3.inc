@@ -901,7 +901,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_upsert(void) {
   CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[]}"), "MISSING_USER_ACCOUNT"));
   sac_close(&e);
 
-  /* The emulator profile: no overwrite without the flag, a repeated localId refuses the request, at most 1000 rows,
+  /* The emulator profile: no overwrite without the flag, a repeated localId refuses the request,
      and neither a raw password nor a hash is taken (a bogus algorithm is not even read). */
   sat_open(&e, SAC_EMULATOR);
   CHECK(sac_owner_post(&e, kSa3BatchCreate,
@@ -914,10 +914,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_upsert(void) {
                "\"error\":[{\"index\":0,\"message\":\"localId belongs to an existing account - can not overwrite.\"}]"));
   CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i6\"},{\"localId\":\"i6\"}]}"),
                          "DUPLICATE_LOCAL_ID : i6"));
-  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, sa3_bulk_body(&e)), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
-  /* `sanityCheck` is production's rule here: the emulator profile imports the first row and reports the second. */
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, sa3_bulk_body(&e)) == 200U && sac_body_is(&e, kSa3Imported));
+  /* Only the request with sanityCheck enabled rejects both rows before importing either. */
+  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate,
+                                            "{\"sanityCheck\":true,\"users\":[{\"localId\":\"s1\",\"email\":\"s@example.com\"},{\"localId\":\"s2\",\"email\":\"s@example.com\"}]}"),
+                         "DUPLICATE_EMAIL : s@example.com"));
+  CHECK(sa3_lookup(&e, "\"s1\",\"s2\"") == 200U && !sac_has(&e, "\"localId\""));
   CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate,
-                                  "{\"sanityCheck\":true,\"users\":[{\"localId\":\"s1\",\"email\":\"s@example.com\"},{\"localId\":\"s2\",\"email\":\"s@example.com\"}]}"),
+                                  "{\"sanityCheck\":false,\"users\":[{\"localId\":\"s1\",\"email\":\"s@example.com\"},{\"localId\":\"s2\",\"email\":\"s@example.com\"}]}"),
                200U, "\"error\":[{\"index\":1,"));
   sac_close(&e);
 }

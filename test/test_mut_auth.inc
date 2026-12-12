@@ -1218,8 +1218,8 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
     snprintf(b + o, sizeof(b) - o, "\"");
     CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   }
-  /* email: empty is none; anything else must be an address. */
-  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e0\",\"email\":\"\""), "") == 0);
+  /* An omitted email is allowed. An explicit empty string is invalid. */
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e0\",\"email\":\"\""), "email is invalid") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e1\",\"email\":\"a\""), "email is invalid") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e2\",\"email\":\"not-an-address\""), "email is invalid") == 0);
   /* displayName and photoUrl: at most 4096 bytes. */
@@ -1315,7 +1315,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
                   "{\"users\":[{\"localId\":\"z\"},{\"localId\":\"z\"}]}") == 400U);
   CHECK(mauth_has(m, "DUPLICATE_LOCAL_ID : z"));
 
-  /* At most 1000 rows. */
+  /* The create request can exceed 1000 rows. */
   static char rows[65536];
   size_t o = (size_t)snprintf(rows, sizeof(rows), "{\"users\":[");
   for (int i = 0; i < 1000; i++) o += (size_t)snprintf(rows + o, sizeof(rows) - o, "%s{\"localId\":\"r%d\"}", i > 0 ? "," : "", i);
@@ -1323,8 +1323,9 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", rows) == 200U);
   CHECK(!mauth_has(m, "\"error\""));
   snprintf(rows + o, sizeof(rows) - o, ",{\"localId\":\"r1000\"}]}");
-  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", rows) == 400U);
-  CHECK(mauth_has(m, "at most 1000 users"));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", rows) == 200U);
+  CHECK(mauth_array_len(m, "error") == 1000U);
+  mauth_lookup(m, "r1000");
 
   /* batchDelete: an array of at most 1000 strings. */
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchDelete", "{}") == 400U);

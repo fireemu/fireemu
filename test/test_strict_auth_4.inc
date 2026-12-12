@@ -905,7 +905,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_scope(void) {
    limit (identity_toolkit.rs `admin_batch_create` 13014, `production_batch_request_refusal` 13125); what bounds the
    request there is the body, 256 KiB for every HTTP route (server.rs 55 `MAX_BODY_BYTES`, 270-275: 413
    `PAYLOAD_TOO_LARGE`). The same bound holds here for this route, whatever the port's own limit is. The emulator
-   profile keeps its 1000 rows. */
+   profile also accepts 1001 rows. */
 static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
@@ -941,14 +941,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
       CHECK(!sa4_account_in(&e, NULL, "edge-1"));
     }
   }
-  /* The emulator profile: 1000 rows are taken, 1001 are not (unchanged). The rows outlive the first arena. */
+  /* Exercise the same 1001 rows in the emulator profile. The rows outlive the first arena. */
   char *rows = (char *)malloc(text.len + 1U);
   CHECK(rows != NULL);
   memcpy(rows, text.ptr, text.len);
   rows[text.len] = '\0';
   sac_close(&e);
   sat_open(&e, SAC_EMULATOR);
-  CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, rows), "INVALID_ARGUMENT : at most 1000 users can be imported at once"));
+  CHECK(sac_owner_post(&e, kSa3BatchCreate, rows) == 200U && sac_body_is(&e, kSa3Imported));
+  CHECK(sa4_account_in(&e, NULL, "bulk-1000"));
   sac_close(&e);
   free(rows);
 }
