@@ -838,3 +838,7 @@ For versioned Storage objects, PAL and CBMC check the fallback to a live object 
 PAL and CBMC check the outer account document predicate over all combinations of object shape, member presence and array type. The CLI comparison covers optional metadata, absent users, malformed inputs, rejected rows and the published document across all three profiles. Parsing, writing and the existing account transaction remain outside this predicate.
 
 For JSON configuration views, PAL and CBMC check row retention for explicit and changed origins, including ignored settings with and without a value. The Rust comparison checks App Check rows and all 34 accepted but ineffective settings, including flag precedence. A separate assertion checks filtering against the native unfiltered output. This does not establish completeness or cross-service ordering of the full configuration report.
+
+### Firebase Storage folder entries
+
+PAL and CBMC check the length used for the empty-segment test. Only a nonempty folded prefix ending with a slash loses its final byte for that check. StorageEntryPages models two names sharing a prefix, one hidden entry and a sibling, with single-entry pages. Filtering before grouping violates the invariant. The public comparison checks response bodies and continuation tokens on the actual list path. The scan, string comparison and token encoding are outside the length proof.
