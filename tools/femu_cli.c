@@ -1207,7 +1207,7 @@ static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, con
   const femu_firebase_json_t *fb = &o->firebase_json;
   if (fb->storage_count == 0U || fb->storage[0].target[0] == '\0') {
     const char *path = fb->storage_count == 0U ? o->config.storage_rules : fb->storage[0].rules;
-    if (path[0] == '\0') return true;
+    if (cfg->storage_disabled || path[0] == '\0') return true;
     size_t n = 0U;
     o->storage_rules = read_config_rules(path, &n);
     if (o->storage_rules == NULL) return false;
@@ -1222,7 +1222,7 @@ static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, con
   }
   char *rc = read_appcheck_config(path);
   if (rc == NULL) {
-    fprintf(stderr, "error: firebase.json declares Storage targets but the project has no readable .firebaserc\n");
+    fprintf(stderr, "error: firebase.json declares Storage targets but the project has no .firebaserc\n");
     return false;
   }
   o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
@@ -1235,6 +1235,8 @@ static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, con
     return false;
   }
   cfg->project_id = o->storage_project;
+  /* The project mapping is part of configuration validation. Compiling releases requires a selected service. */
+  if (cfg->storage_disabled) return true;
   for (size_t i = 0U; i < fb->storage_count; i++) {
     size_t n = 0U;
     char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
@@ -1242,6 +1244,7 @@ static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, con
     if (text == NULL) return false;
     free(text);
   }
+  cfg->storage_targets = o->storage_targets;
   return true;
 }
 
@@ -1506,6 +1509,7 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
+  cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1680,7 +1684,6 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 1;
   }
-  srv.services.storage_targets = owned.storage_targets;
   if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }

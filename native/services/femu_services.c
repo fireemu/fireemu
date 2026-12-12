@@ -7874,6 +7874,7 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
 }
 
 bool femu_services_eval_storage_rules(femu_services_t *svc,
+                                      const femu_cel_ruleset_t *st_rules,
                                       femu_slice_t default_project_id,
                                       femu_cel_method_t method,
                                       const femu_slice_t *path_segs,
@@ -7888,9 +7889,6 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_val_t *req_res,
                                       femu_arena_t *arena,
                                       bool *out_allowed) {
-  /* Storage paths begin with b/<bucket>/o. The listener handles a missing release before evaluation. */
-  femu_slice_t bucket = path_seg_count > 1U ? path_segs[1] : femu_slice_from_cstr("");
-  const femu_cel_ruleset_t *st_rules = femu_services_storage_ruleset(svc, bucket);
   if (st_rules == NULL) {
     *out_allowed = svc->storage_targets == NULL;
     return true;

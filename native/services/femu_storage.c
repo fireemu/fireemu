@@ -1189,6 +1189,7 @@ static bool commit_storage_object(femu_services_t *svc,
     }
     bool allowed = false;
     if (!femu_services_eval_storage_rules(svc,
+                                          femu_services_storage_ruleset(svc, bucket),
                                           default_project_id,
                                           FEMU_CEL_METHOD_CREATE,
                                           segs,
@@ -1443,6 +1444,7 @@ static bool handle_storage_list(femu_services_t *svc,
     }
     bool allowed = false;
     if (!femu_services_eval_storage_rules(svc,
+                                          femu_services_storage_ruleset(svc, bucket),
                                           default_project_id,
                                           FEMU_CEL_METHOD_LIST,
                                           segs,
@@ -1901,6 +1903,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   femu_slice_t bucket, obj_name;
   st_path_kind_t pkind = classify_storage_path(req->path_raw, arena, &bucket, &obj_name);
   if (pkind == ST_PATH_NONE) return false;
+  if (svc->storage_disabled) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+  }
 
   if (pkind == ST_PATH_FB_ROOT) {
     if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
@@ -2983,7 +2988,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_UPDATE,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_UPDATE,
                                             segs, scnt, false, auth, now, true, &ex_cel,
                                             true, true, &rq_cel, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3042,7 +3048,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_GET,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_GET,
                                             segs, scnt, false, auth, now, ex_found,
                                             ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3118,7 +3125,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_DELETE,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_DELETE,
                                             segs, scnt, false, auth, now, ex_found,
                                             ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -5291,7 +5299,7 @@ static bool se_authorize(se_ctx_t *c,
   bool null_empty_metadata = c->strict && method == FEMU_CEL_METHOD_CREATE;
   if ((existing != NULL && !se_cel_resource(existing, false, c->arena, &existing_cel)) ||
       (incoming != NULL && !se_cel_resource(incoming, null_empty_metadata, c->arena, &incoming_cel)) ||
-      !femu_services_eval_storage_rules(c->svc, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
+      !femu_services_eval_storage_rules(c->svc, rules, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
                                         &c->auth, c->now, existing != NULL, existing != NULL ? &existing_cel : NULL,
                                         incoming != NULL || method == FEMU_CEL_METHOD_DELETE, incoming != NULL,
                                         incoming != NULL ? &incoming_cel : NULL, c->arena, &allowed)) {
@@ -9398,6 +9406,9 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
 #define ST_RULES_REPLY(status, lit) \
   st_rules_route_reply((status), femu_slice_from_cstr(lit), out_status, out_reason, out_content_type, out_body)
   if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
+    if (svc->storage_targets != NULL) {
+      return ST_RULES_REPLY(200U, "{\"loaded\":true,\"source\":null,\"targeted\":true}");
+    }
     if (svc->storage_rules == NULL) {
       return ST_RULES_REPLY(200U, "{\"loaded\":false,\"source\":null,\"targeted\":false}");
     }

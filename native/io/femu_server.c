@@ -4354,6 +4354,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
   /* Reference `daemon.rs` `contention_for`: production showed a 20 s wait (STRICT_CONTENTION_WAIT). */
   if (srv->services.profile.kind == FEMU_PROFILE_STRICT) srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS;
+  srv->services.storage_disabled = cfg->storage_disabled;
+  srv->services.storage_targets = cfg->storage_targets;
   srv->services.storage_settings = cfg->storage_settings;
   srv->services.storage_bucket_project = server_bucket_project;
   srv->services.storage_bucket_project_ctx = srv;
@@ -4428,7 +4430,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
 
-  if (cfg->storage_port_enabled) {
+  if (!cfg->storage_disabled && cfg->storage_port_enabled) {
     srv->storage_listen_fd = femu_tcp_listen_loopback(cfg->storage_port, &srv->bound_storage_port);
     if (srv->storage_listen_fd < 0 ||
         !femu_event_loop_add(&srv->loop, srv->storage_listen_fd, FEMU_EV_READ, TAG_LISTEN_STORAGE)) {
@@ -4512,6 +4514,16 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     if (srv->storage_capability_published) {
       (void)snprintf(st_userinfo, sizeof(st_userinfo), "fireemu:%s@", srv->storage_capability);
     }
+    char storage_env[192] = "";
+    if (!cfg->storage_disabled) {
+      int n = snprintf(storage_env, sizeof(storage_env),
+                       ",\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+                       "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"", st_port, st_userinfo, st_port);
+      if (n <= 0 || (size_t)n >= sizeof(storage_env)) {
+        femu_server_destroy(srv);
+        return false;
+      }
+    }
     int dn;
     if (srv->fn_rt != NULL) {
       dn = snprintf(
@@ -4521,9 +4533,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
           "\"hostingSites\":[],\"uiUrl\":null,\"functionsUrl\":\"http://127.0.0.1:%u\","
           "\"controlUrl\":\"http://127.0.0.1:%u\",\"controlToken\":\"%s\","
           "\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\","
+          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"%s,"
           "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s%s}}",
           (long)getpid(),
           srv->project_id,
@@ -4532,9 +4542,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
           srv->control_token,
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
-          st_port,
-          st_userinfo,
-          st_port,
+          storage_env,
           (unsigned)srv->bound_functions_port,
           product_env,
           appcheck_env);
@@ -4545,18 +4553,14 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
           "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
           "\"hostingSites\":[],\"uiUrl\":null,\"controlUrl\":\"http://127.0.0.1:%u\","
           "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"%s%s}}",
+          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"%s%s%s}}",
           (long)getpid(),
           srv->project_id,
           (unsigned)srv->bound_http_port,
           srv->control_token,
           (unsigned)srv->bound_firestore_port,
           (unsigned)srv->bound_firestore_port,
-          st_port,
-          st_userinfo,
-          st_port,
+          storage_env,
           product_env,
           appcheck_env);
     }

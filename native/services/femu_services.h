@@ -409,6 +409,7 @@ typedef struct {
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
   size_t fs_db_ruleset_count;
   femu_fs_database_ruleset_t fs_db_rulesets[FEMU_FS_MAX_DATABASE_RULESETS];
+  bool storage_disabled; /* The CLI selection excludes Storage on the shared listener too. */
   /* A successful global replacement detaches the borrowed target bindings, including on unload. */
   const femu_storage_targets_t *storage_targets;
   femu_cel_ruleset_t *storage_rules;

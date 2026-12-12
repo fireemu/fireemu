@@ -85,6 +85,8 @@ typedef struct {
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
+  bool storage_disabled; /* An explicit --only selection excluded Storage on both listeners. */
+  const femu_storage_targets_t *storage_targets; /* Optional immutable releases borrowed for the server lifetime. */
   bool storage_port_enabled; /* Open the dedicated Cloud Storage port (`--storage-port`) */
   uint16_t storage_port;     /* Its port (`0` = ephemeral) */
   const char *appcheck_config_json; /* Optional configuration document carrying `appCheck`. */
