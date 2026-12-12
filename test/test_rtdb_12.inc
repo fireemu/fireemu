@@ -842,6 +842,18 @@ static void test_rtdb_12_regex_guard(void) {
   free(optionals);
   CHECK(strcmp(rt12_admit("^(a?a?a?a?){1}b{4995}$", false), "") == 0);
   CHECK(strcmp(rt12_admit("^(a?[a]?a?[a]?){1}b{4996}$", false), guard) == 0);
+  /* The compact chain still counts the empty subset against the guard. */
+  optionals = rt12_repeat("{\"rules\":{\".read\":\"'x'.matches(/^", "a?", 4999U, "$/)\"}}");
+  rt12_expect(optionals, "ok");
+  free(optionals);
+  optionals = rt12_repeat("{\"rules\":{\".read\":\"'x'.matches(/^", "a?", 5000U, "$/)\"}}");
+  rt12_expect_error(optionals, "1:32: Illegal regular expression, could not determinize efficiently");
+  free(optionals);
+  /* Reject an oversized required word before constructing its explicit graph. */
+  word = rt12_repeat("^b?", "a", 5002U, "$");
+  CHECK(strcmp(rt12_admit(word, false), guard) == 0);
+  CHECK(femu_rtdb_rules_regex_debug_load_work() < 100U);
+  free(word);
   optionals = rt12_repeat("^b?", "a?", 1200U, "$");
   CHECK(strcmp(rt12_admit(optionals, false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
   free(optionals);
@@ -1078,7 +1090,16 @@ static void test_rtdb_12_regex_steps(void) {
     bool ignore_case;
     uint64_t steps;
   } cases[] = {
+      /* Identical optional operands use the compact chain and charge for building it. */
+      {"^a?a?$", false, 220U},
+      {"^.?.?$", false, 252U},
+      /* A differing endpoint or shape keeps the general concatenation's work accounting. */
       {"^a?b?$", false, 296U},
+      {"^[a-c]?[a-d]?$", false, 504U},
+      {"^[b-d]?[a-d]?$", false, 505U},
+      {"^[a-c]?[a-c]$", false, 423U},
+      {"^[a-ce-g]?[a-c]?$", false, 766U},
+      {"^[a-c]?([a-c]b?)*$", false, 1111U},
       {"^(a|b)*a(a|b){11}$", false, 934577U},
       {"^[a-z]+@[a-z]+\\.(com|org|net)$", false, 1980U},
       {"(ab|cd|ef)*g{3,7}", false, 6784U},
