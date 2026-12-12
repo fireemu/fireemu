@@ -156,7 +156,54 @@ def check_begin_during_publish(root):
     assert (target / STAMP).read_bytes() == SUCCESS
 
 
+def check_solver_selection(root):
+    """A fixed SMT proof must keep its own solver even with an explicit SAT override."""
+    scripts = root / "scripts"
+    scripts.mkdir()
+    for name in ("cbmc-cache-seed.py", "verify-lib.sh"):
+        (scripts / name).write_bytes((WORKSPACE / "scripts" / name).read_bytes())
+    launcher = (WORKSPACE / "scripts/verify-cbmc.sh").read_text()
+    start = launcher.index("\n", launcher.index("# femu-registry-begin")) + 1
+    stop = launcher.index("# femu-registry-end", start)
+    registry = ('harness input.c proof_sat 0 "" ""\n'
+                'harness input.c proof_smt 0 "" "--z3"\n')
+    (scripts / "verify-cbmc.sh").write_text(launcher[:start] + registry + launcher[stop:])
+    (root / "input.c").write_text("void proof_sat(void) {}\nvoid proof_smt(void) {}\n")
+    for name in ("cadical", "z3", "cbmc"):
+        program = root / name
+        program.write_text("""#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+echo "$@" >> invocations
+echo '** 0 of 1 failed (1 iterations)'
+""")
+        program.chmod(0o755)
+    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+               CBMC_EXE=str(root / "cbmc"), FEMU_VERIFY_NOCACHE="0", FEMU_VERIFY_JOBS="1",
+               FEMU_CBMC_SOLVER="cadical", FEMU_CBMC_SEED_FROM="")
+    log = root / "invocations"
+
+    def check(expected):
+        log.write_text("")
+        result = subprocess.run(["sh", "scripts/verify-cbmc.sh"], cwd=root, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result
+        calls = [line.split() for line in log.read_text().splitlines()]
+        assert len(calls) == len(expected), (calls, expected)
+        for name in expected:
+            args, = (args for args in calls if name in args)
+            assert ("--z3" in args) == (name == "proof_smt"), args
+            assert ("--external-sat-solver" in args) == (name == "proof_sat"), args
+
+    check(["proof_sat", "proof_smt"])
+    check([])
+    with (root / "z3").open("a") as output:
+        output.write("# changed solver with the same version\n")
+    check(["proof_smt"])
+
+
 def main():
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-solver-check-") as path:
+        check_solver_selection(Path(path))
+    print("SAT override and SMT solver cache isolation passed")
     with (WORKSPACE / "verification/pict/cbmc-cache-seed.tsv").open() as cases:
         for row in csv.DictReader(cases, delimiter="\t"):
             inputs = row["Environment"], row["Evidence"], row["Destination"], row["Freshness"]

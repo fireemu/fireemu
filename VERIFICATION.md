@@ -703,7 +703,11 @@ Both profiles decode import timestamps before applying the first row. Strict mod
 
 Import request checks precede individual row errors. PAL verifies the choice of duplicate checks, email handling, key length arithmetic, first repeated position and the ownership decision. CBMC checks the comparator and the earliest repeat on up to four sorted one-byte keys. The C library sort is trusted. AuthBatchSanity checks priority and retention on refusal. AuthBatchSanityOwners checks the selected owner when accounts share a provider key. The public comparison covers imports of 1,001 rows, lookup, overwrite and deletion. The models abstract the persistent index and JSON parser.
 
+AuthBatchSanityEmail models ordered owner lookup even after removing the active email mapping. The import tests cover empty profile strings, field error priority, long duplicate addresses and each profile's checks for shared addresses. These comparisons do not establish Unicode case conversion.
+
 Blank Storage metadata is handled before looking up or changing the destination. The public comparison covers Firebase PATCH, GCS PATCH and PUT and the optional copy override. The blank-position kernel and bounded harness check the parser decision. StorageMetadataBlank models the ordering of parsing, lookup and publication. It does not model a JSON parser.
+
+JSON metadata may specify types longer than the upload header limit. StorageMetadataTypeSize models acceptance, complete readback and retention on later updates that omit the type. It abstracts the record codec and the overall request size limit.
 
 Functions waits for ordinary event retries in both idle scopes. Only task retries strictly in the future may be skipped by runnable scope. The deadline predicate is proved in PAL, including equality. CBMC checks up to three active records. FunctionsRetryIdle models ordinary, deferred and due retries, with a negative check for each. The differential compares the public status, scope and error code where applicable. It does not establish equality of every diagnostic field.
 
@@ -712,6 +716,8 @@ In the emulator profile, a task retains its full name within a queue. A manual r
 For a configured Functions runtime in the default session, manual runs parse the JSON body before classifying the function. PAL proves that the literal suffix selects a nonempty raw name and returns its exact length. CBMC checks all paths up to eight bytes. FunctionsTaskRoute checks that a refusal leaves the pending queue and scheduled count unchanged. The SDK comparison includes both successful runs after the refusals. These guarantees do not cover missing runtimes or named sessions.
 
 Pub/Sub drops project resources on a committed create, reset or deletion. The default reset skips named projects. PAL checks the per-entry choice and CBMC checks a two-topic registry with one subscription, including the case where the topic and subscription belong to different projects. PubsubProjectReset models four projects, pending messages, snapshots and cursors under event-loop serialization. This is a live reset check. It does not establish checkpoint restoration of the Pub/Sub registry.
+
+For counted RTDB regular expressions, FemuRtdbFinite proves bounds on concatenated word lengths and distinct prefixes, including the dead state after a longest word. PAL checks the width calculation. CBMC checks the graph shape with up to three states, the lower bound for symbolic 32-bit widths and counts, and temporary allocation cleanup on a two-state graph with allocation failures. These proofs do not establish full equivalence of determinization to the Rust loader.
 
 ## Live Listen responses under flow control
 

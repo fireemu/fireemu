@@ -104,12 +104,18 @@ harness() {
 
   solver_flags=""
   eff_solver="builtin-minisat2"
-  if [ -n "$ext_solver_bin" ]; then
-    if [ "$solver_pref" != "auto" ] || [ "$heavy" = "1" ]; then
-      solver_flags="--external-sat-solver $ext_solver_bin"
-      eff_solver="$solver_id"
-    fi
-  fi
+  case " $cbmc_args " in
+    *" --z3 "*)
+      # An SMT proof cannot also select an external SAT solver. Key this proof on the actual Z3 binary.
+      z3_path=$(command -v z3) || { echo "z3 not found for $fn" >&2; exit 1; }
+      z3_id=$(python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$z3_path") || exit 1
+      eff_solver="z3:$z3_id" ;;
+    *)
+      if [ -n "$ext_solver_bin" ] && { [ "$solver_pref" != "auto" ] || [ "$heavy" = "1" ]; }; then
+        solver_flags="--external-sat-solver $ext_solver_bin"
+        eff_solver="$solver_id"
+      fi ;;
+  esac
 
   # キャッシュキー: CBMCの版・ソルバ・全フラグ・関数名と、このハーネスの-Dフラグで
   # プリプロセスした翻訳単位（取り込んだ実装とヘッダをすべて含む）のSHA-256。
@@ -275,6 +281,7 @@ harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_o
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_chain 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_finite.c proof_rtdb_finite_shape 0 "-Inative/rtdb" "--object-bits 12 --unwind 6 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_rtdb_finite.c proof_rtdb_finite_guard 0 "-Inative/rtdb" "--object-bits 12 --unwind 6 --unsigned-overflow-check --drop-unused-functions --slice-formula --z3"
+harness verification/cbmc/verify_rtdb_finite.c proof_rtdb_finite_reachable 0 "-Inative/rtdb" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 3 --unsigned-overflow-check --memory-leak-check --paths lifo"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-Inative/rtdb" "--unwind 2"
 # The bounded Java range and remap lookups solve much faster with an external SAT solver.
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 1 "-Inative/rtdb" "--unwind 6"

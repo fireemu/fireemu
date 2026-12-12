@@ -148,7 +148,9 @@ After changing a harness, run `CBMC_PROG_JOBS=6 bash verification/cbmc/tools/run
 
 ### CBMC solver selection
 
-By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.
+By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other SAT proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every SAT proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.
+
+The counted RTDB expression bound uses Z3 for a symbolic 32-bit product. Install `z3` on PATH even when explicitly selecting a SAT solver. CBMC rejects using both on the same proof. With CBMC 6.11, Z3 proved all 15 properties in 0.26 seconds with unused functions and irrelevant expressions removed. The SAT run still had no verdict at 60 seconds. Run `python3 scripts/test-cbmc-cache-seed.py` to check solver selection and invalidation after replacing Z3.
 
 On macOS arm64 with CBMC 6.11.0, the RTDB regex table lookup proved all 2,715 properties in 2.04 seconds with CaDiCaL 3.1.0 and in 2.96 seconds with Kissat 4.0.4. The earlier run of that same proof with MiniSAT was stopped after 38 minutes and had no verdict at that point. The selected solver uses the same checked properties, source, safety flags, and unwind bound.
 
