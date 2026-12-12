@@ -20,6 +20,7 @@ PROJECT = "demo-storage-events"
 BUCKET = PROJECT + ".appspot.com"
 OBJECTS = f"/v0/b/{BUCKET}/o"
 TABLE = ROOT / "verification/pict/storage-event-data.tsv"
+RETRIES = ROOT / "verification/pict/functions-event-trace.tsv"
 FINAL = ("google.storage.object.finalize", "google.cloud.storage.object.v1.finalized")
 DELETE = ("google.storage.object.delete", "google.cloud.storage.object.v1.deleted")
 ARCHIVE = ("google.storage.object.archive", "google.cloud.storage.object.v1.archived")
@@ -30,13 +31,21 @@ const v1 = require("firebase-functions/v1").storage.bucket(bucket).object();
 const v2 = require("firebase-functions/v2/storage");
 const record = row => appendFileSync(events, JSON.stringify(row) + "\n");
 const legacy = (data, ctx) => record({api: 1, type: ctx.eventType, resource: ctx.resource, params: ctx.params,
-                                    id: ctx.eventId, time: ctx.timestamp, data});
-const current = ({specversion, id, source, subject, type, time, bucket, data, context, object}) =>
-  record({api: 2, specversion, id, source, subject, type, time, bucket, data, context, object});
+                                    id: ctx.eventId, time: ctx.timestamp, traceparent: ctx.traceparent, data});
+const attempts = new Map();
+const current = ({specversion, id, source, subject, type, time, bucket, data, context, object, traceparent}) => {
+  record({api: 2, specversion, id, source, subject, type, time, bucket, data, context, object, traceparent});
+  const [prefix, trigger, failures] = data.name.split("-");
+  if (prefix === "retry" && type.endsWith("." + trigger)) {
+    const count = (attempts.get(id) || 0) + 1;
+    attempts.set(id, count);
+    if (count <= Number(failures)) throw new Error("retry this delivery");
+  }
+};
 exports.createOne = v1.onFinalize(legacy);
-exports.createTwo = v2.onObjectFinalized({bucket}, current);
+exports.createTwo = v2.onObjectFinalized({bucket, retry: true}, current);
 exports.removeOne = v1.onDelete(legacy);
-exports.removeTwo = v2.onObjectDeleted({bucket}, current);
+exports.removeTwo = v2.onObjectDeleted({bucket, retry: true}, current);
 exports.updateOne = v1.onMetadataUpdate(legacy);
 exports.updateTwo = v2.onObjectMetadataUpdated({bucket}, current);
 exports.archiveOne = v1.onArchive(legacy);
@@ -74,33 +83,65 @@ def upload(host, name, route, disposition, payload):
     return json.loads(body)
 
 
-def exercise(descriptor, events, rows):
+def check_trace(event, profile, traces, parents):
+    if profile != "strict" or event["api"] != 2:
+        assert "traceparent" not in event, (profile, event["api"])
+        return
+    value = event.pop("traceparent", None)
+    assert isinstance(value, str), (profile, event["type"], "missing traceparent")
+    match = re.fullmatch(r"00-([0-9a-f]{32})-([0-9a-f]{16})-01", value)
+    assert match, value
+    trace, parent = match.groups()
+    assert int(trace, 16) and int(parent, 16), value
+    assert trace not in traces and parent not in parents, "delivery reused a trace or parent ID"
+    traces.add(trace)
+    parents.add(parent)
+
+
+def exercise(descriptor, events, profile, rows, retries):
     control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = descriptor["controlToken"]
     host = descriptor["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
 
     previous_id = None
 
-    def drain():
-        nonlocal previous_id
+    traces, parents = set(), set()
+
+    def retry_pending():
+        if not events.stat().st_size:
+            return False
         status, _, result = call(control, SESSION + ":awaitIdle", token, method="POST",
-                                 payload={"scope": "runnable", "timeoutSeconds": 10})
-        assert status == 200 and result["idle"], result
+                                 payload={"scope": "all", "timeoutSeconds": 0})
+        assert status == 504, result
+        details = result["diagnostics"] if "diagnostics" in result else result["error"]["status"]
+        return details["retryWaiting"] == 1
+
+    def drain(retry=False, failed=False):
+        nonlocal previous_id
+        if failed:
+            wait_for(retry_pending, "retry was not scheduled")
+        else:
+            status, _, result = call(control, SESSION + ":awaitIdle", token, method="POST",
+                                     payload={"scope": "runnable", "timeoutSeconds": 10})
+            assert status == 200 and result["idle"], result
         records = [json.loads(line) for line in events.read_text().splitlines()]
         events.write_text("")
         # The starting offset belongs to the session. Each delivery advances the same 17-digit sequence.
         for event in records:
+            check_trace(event, profile, traces, parents)
             event_id = event.pop("id")
             assert re.fullmatch(r"[1-9][0-9]{16}", event_id)
             if event["api"] == 2:
                 assert event["context"].pop("eventId") == event_id
-            if previous_id is not None:
+            if retry:
+                assert int(event_id) == previous_id, "retry changed event ID"
+            elif previous_id is not None:
                 assert (int(event_id) - previous_id) % 90000000000000000 == 61803398874989483
             previous_id = int(event_id)
         return records
 
-    def advance():
-        status, _, result = call(control, SESSION + "/clock:advance", token, method="POST", payload={"seconds": 1})
+    def advance(seconds=1):
+        status, _, result = call(control, SESSION + "/clock:advance", token, method="POST", payload={"seconds": seconds})
         assert status == 200, result
 
     # Media reads leave a tokenless GCS generation unchanged. Its first Firebase metadata read mints a token.
@@ -123,6 +164,23 @@ def exercise(descriptor, events, rows):
     assert status == 200 and json.loads(body) == minted and not drain()
     check_pair(first, FINAL, uploaded)
     check_pair(update, METADATA, minted, "minted")
+    # Record each initial v1/v2 pair and fail just the selected v2 handler. The retry retains every event field.
+    attempts = []
+    for row in retries:
+        name = f"retry-{row['Trigger']}-{row['Failures']}"
+        resource = upload(host, name, "media", "absent", b"retry")
+        for trigger, types in (("finalized", FINAL), ("deleted", DELETE)):
+            if trigger == "deleted":
+                status, _, body = request(host, "DELETE", OBJECTS + "/" + name)
+                assert status == 204 and body == b""
+            failures = int(row["Failures"]) if row["Trigger"] == trigger else 0
+            pair = drain(failed=failures > 0)
+            for i in range(failures):
+                advance(10 << i)
+                assert drain(retry=True, failed=i + 1 < failures) == pair[1:], (row, i)
+            check_pair(pair, types, resource, "retry")
+            attempts.append(pair)
+
     outcomes = []
     rng = random.Random(793)
     for row in rows:
@@ -161,7 +219,7 @@ def exercise(descriptor, events, rows):
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
         outcomes.append((old, new, created, replaced, removed))
     minted["downloadTokens"] = "minted"
-    return (minted, first, update), outcomes
+    return (minted, first, update, attempts), outcomes
 
 
 def check_pair(pair, types, resource, label=None):
@@ -184,7 +242,7 @@ def check_pair(pair, types, resource, label=None):
             data["metadata"]["firebaseStorageDownloadTokens"] = label
 
 
-def sample(root, binary, reference, modules, port, profile, rows):
+def sample(root, binary, reference, modules, port, profile, rows, retries):
     source = root / "functions"
     source.mkdir(parents=True)
     (root / "home").mkdir()
@@ -214,7 +272,7 @@ def sample(root, binary, reference, modules, port, profile, rows):
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
             assert ready.is_file(), log.read_text()
-            return exercise(json.loads(ready.read_text()), events, rows)
+            return exercise(json.loads(ready.read_text()), events, profile, rows, retries)
         finally:
             child.stdin.close()
             try:
@@ -233,19 +291,25 @@ def main():
     args = parser.parse_args()
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    with RETRIES.open(newline="") as stream:
+        retry_rows = list(csv.DictReader(stream, delimiter="\t"))
     for profile in ("strict", "emulator"):
         cases = [row for row in rows if row["Profile"] == profile]
+        retries = [row for row in retry_rows if row["Profile"] == profile]
+        assert retries
         with tempfile.TemporaryDirectory(prefix="storage-events-") as scratch:
             root = Path(scratch)
             rust_control, rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
-                                        args.functions_port, profile, cases)
+                                        args.functions_port, profile, cases, retries)
             native_control, native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
-                                            args.functions_port, profile, cases)
+                                            args.functions_port, profile, cases, retries)
             assert rust_control == native_control, (profile, rust_control, native_control)
             assert len(cases) == len(rust) == len(native) > 0
             for row, expected, actual in zip(cases, rust, native):
                 assert expected == actual, (row, expected, actual)
-            print(f"{profile} matched {len(cases)} Firebase object lifecycles and {8 * len(cases) + 4} SDK callbacks")
+            repeated = sum(int(row["Failures"]) for row in retries)
+            count = 8 * len(cases) + 4 + 4 * len(retries) + repeated
+            print(f"{profile} matched {len(cases)} Firebase object lifecycles and {count} SDK callbacks including {repeated} retries")
 
 
 if __name__ == "__main__":
