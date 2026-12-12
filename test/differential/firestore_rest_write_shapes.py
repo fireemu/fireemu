@@ -11,11 +11,25 @@ CHANGED = {"v": {"integerValue": "2"}}
 INVALID_PAYLOAD = "Payload isn't valid for request."
 UNSPECIFIED_SERVER_VALUE = "invalid query: set_to_server_value must be REQUEST_TIME"
 TRANSFORMED = {"v": {"integerValue": "5"}}
-ACCEPTED = {"null-condition", "null-precondition", "null-operation", "null-operation-valid-mask", "null-field-transform"}
+ACCEPTED = {
+    "null-condition": CHANGED,
+    "null-precondition": CHANGED,
+    "null-operation": CHANGED,
+    "null-operation-valid-mask": CHANGED,
+    "null-field-transform": TRANSFORMED,
+    "combined-transform-order": {"v": {"integerValue": "9"}},
+    "empty-outer-transforms": {"v": {"integerValue": "4"}},
+    "standalone-ignore-mask": {"v": {"integerValue": "4"}},
+    "combined-budget-500": {"v": {"integerValue": "501"}},
+}
+TRANSFORM_LIMIT = "cannot have more than 500 field transforms on a single document"
 ROW_ERRORS = {
     "nonnumeric-increment": "Input must be a number.",
     "transform-on-delete": "a delete must not specify a update transform.",
     "transform-on-verify": "transforms on a verify",
+    "combined-row-error": "Input must be a number.",
+    "combined-budget-501": TRANSFORM_LIMIT,
+    "update-budget-501": TRANSFORM_LIMIT,
 }
 ERRORS = {
     "empty": "empty write operation",
@@ -36,6 +50,11 @@ ERRORS = {
     "unknown-server-before-conflict": "unknown setToServerValue",
     "wrong-server-value-type": "setToServerValue must be a string or enum number",
     "bad-path-before-server-value": "invalid field path: character at byte 1 must be backtick-quoted",
+    "empty-inner-transforms": "invalid query: document transform without field transforms",
+    "outer-decode-before-empty-inner": UNSPECIFIED_SERVER_VALUE,
+    "inner-conversion-before-mask": "unknown setToServerValue",
+    "mask-conversion-before-outer": "mask.fieldPaths must be an array",
+    "standalone-invalid-mask-field": "field paths must be strings",
     **ROW_ERRORS,
 }
 
@@ -46,6 +65,38 @@ def update(suffix):
 
 def server_value(value, field="v"):
     return {"fieldPath": field, "setToServerValue": value}
+
+
+def standalone(suffix, transforms, **options):
+    return {"transform": {"document": RESOURCE + suffix, "fieldTransforms": transforms}, **options}
+
+
+def increment(amount):
+    return {"fieldPath": "v", "increment": {"integerValue": str(amount)}}
+
+
+def standalone_write_for(shape, suffix):
+    if shape == "update-budget-501":
+        return {**update(suffix), "updateTransforms": [increment(1)] * 501}
+    if shape in ("combined-budget-500", "combined-budget-501"):
+        outer_count = 250 if shape == "combined-budget-500" else 251
+        return standalone(suffix, [increment(1)] * 250, updateTransforms=[increment(1)] * outer_count)
+    return {
+        "combined-transform-order": standalone(suffix, [increment(3)], updateTransforms=[
+            {"fieldPath": "v", "maximum": {"integerValue": "6"}},
+        ]),
+        "empty-outer-transforms": standalone(suffix, [increment(3)], updateTransforms=[]),
+        "empty-inner-transforms": standalone(suffix, [], updateTransforms=[increment(3)]),
+        "outer-decode-before-empty-inner": standalone(suffix, [], updateTransforms=[server_value(0)]),
+        "inner-conversion-before-mask": standalone(suffix, [server_value(55)], updateMask=[]),
+        "mask-conversion-before-outer": standalone(suffix, [increment(3)], updateMask={"fieldPaths": 42},
+                                                  updateTransforms=[server_value(55)]),
+        "standalone-ignore-mask": standalone(suffix, [increment(3)], updateMask={"fieldPaths": ["v", "x..y"]}),
+        "standalone-invalid-mask-field": standalone(suffix, [increment(3)], updateMask={"fieldPaths": [False]}),
+        "combined-row-error": standalone(suffix, [increment(3)], updateTransforms=[
+            {"fieldPath": "v", "increment": {"stringValue": "3"}},
+        ]),
+    }.get(shape)
 
 
 def writes_for(row, target, neighbor):
@@ -69,7 +120,7 @@ def writes_for(row, target, neighbor):
     conditions = {"exists": True, "updateTime": STAMP}
     if row["Position"] == "first":
         conditions = dict(reversed(tuple(conditions.items())))
-    write = {
+    write = standalone_write_for(shape, target) or {
         "empty": {},
         "metadata": {"currentDocument": {"exists": True}},
         "conflicting-operations": conflict,
@@ -136,8 +187,7 @@ def expected_result(row):
     only = position == "only"
     if shape in ACCEPTED:
         status = ([{}] if only else [{}, {}]) if route == "batchWrite" else None
-        target = TRANSFORMED if shape == "null-field-transform" else CHANGED
-        return (200, status), [target, ORIGINAL if only else CHANGED]
+        return (200, status), [ACCEPTED[shape], ORIGINAL if only else CHANGED]
     if shape == "row-errors":
         return (200, [{"code": 3, "message": ROW_ERRORS[key]} for key in
                       ("nonnumeric-increment", "transform-on-verify")]), [ORIGINAL, ORIGINAL]
