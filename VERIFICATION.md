@@ -717,6 +717,8 @@ PAL proves the block boundary and file admission predicates. CBMC covers the pro
 
 ## Configuration diagnostics and upload type selection
 
+App Check validates the services object before displaying the configuration or starting the daemon. PAL checks which problem wins for an unknown name, invalid mode or a disabled service setting. CBMC checks mode parsing on all JSON kinds and strings of up to eleven bytes. The CLI comparison covers accepted displays and refusal text and exit codes for both commands. This check does not exercise runtime enforcement.
+
 The common App Check field check reports the first invalid field with its array index. The CLI returns status 1 on configuration load refusal and keeps status 2 for argument errors. The PAL predicate and CBMC harness cover field classification. The public tests compare output, exit status and absence of a ready file on refusal. Other configuration diagnostics, including rules compiler positions, can differ.
 
 Strict Firebase one-shot uploads can infer text/plain for a .txt extension before rules and event publication. The PAL scanners prove the index and byte checks. CBMC compares the classification with a forward scan of names up to ten bytes. StorageUploadType models the choice observed by rules and the finalization event. Public comparisons include ordinary and multipart requests and readback. Resumable and GCS upload paths retain their own behavior.
