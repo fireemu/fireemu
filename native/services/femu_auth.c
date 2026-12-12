@@ -9148,6 +9148,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (!admin_bypass && jlid != NULL && jlid->kind != FEMU_JSON_NULL) {
       return auth_reply_invalid(arena, "UNEXPECTED_PARAMETER : User ID", out_status, out_reason, out_content_type, out_body);
     }
+    if (jdn != NULL && jdn->kind == FEMU_JSON_STRING && auth_has_control_character(jdn->u.str_val)) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : displayName must not contain control characters", AUTH_OUT);
+    }
     femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
     /* Any non-null `idToken` names a session to upgrade (reference `sign_up`: `has_session`); an empty or
      * non-string one is then refused as an invalid token, never read as absent. */
