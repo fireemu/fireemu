@@ -58,6 +58,9 @@ def boundary_cases():
     def composite(*filters):
         return lf(3, lf(1, vf(1, 1) + b"".join(lf(2, item) for item in filters)))
 
+    def equal(field):
+        return lf(2, lf(1, lf(2, field)) + vf(2, 5) + lf(3, vf(2, 1)))
+
     group = lf(2, lf(2, "items") + vf(3, 1))
     for value in (-(1 << 31), (1 << 31) - 1):
         yield str(value), group + order("__name__", value)
@@ -72,6 +75,24 @@ def boundary_cases():
     yield "sorted non-key fields", composite(unary("z"), unary("a"))
     yield "empty composite", composite()
     yield "long field", lf(3, unary("f" * 1025))
+    yield "ordered non-key fields", composite(unary("a"), unary("z"))
+    yield "kind before path", composite(unary("a"), equal("z"))
+    yield "field before unary", composite(equal("z"), unary("a"))
+    yield "duplicate followed by keys", group + order("b") + order("b") + order("a") + order("a")
+    yield "interleaved field order", group + order("z") + order("b") + order("d") + order("b")
+    yield "unquoted duplicate", group + order("items") + order("items")
+    yield "bad field", group + order("a..b")
+    yield "missing fields before direction", group + order("", 3)
+    yield "direct named selector", lf(2, lf(2, "items"))
+    yield "kindless property order", order("n")
+    yield "kindless key ascending", order("__name__")
+    yield "kindless key descending", order("__name__", 2)
+    yield "kindless later property", order("__name__") + order("n")
+    yield "zero non-key clauses", composite(unary("__name__"))
+    yield "ambiguous invalid direction", group + order("n", 3) + order("__name__")
+    yield "multi-selector bad order", group + group + order("__name__", -1)
+    yield "quoted name key", group + order("`__name__`")
+    yield "field after invalid first clause", group + order("a..b") + order("__name__", -1)
 
 
 def requests(host, inputs, folder):
