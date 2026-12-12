@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Address: Ascii, Grow, Shrink, Accent, Final, Medial, Initial, Marks, Ignorable, Boundary, Supplementary, Mixed, Distinct
+Write: Batch, Admin, Update, Signup, Upgrade
+Action: Delete, ShareFirst, ShareLast, Sanity
