@@ -6,6 +6,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/cli-config-number.tsv"
@@ -85,10 +86,73 @@ def outcome(binary, args, key):
     return result.returncode, result.stdout, result.stderr
 
 
+def check_notes(native, reference, directory):
+    table = TABLE.with_name("cli-config-number-notes.tsv")
+    with table.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    for row in rows:
+        settings = {"daemon": {"httpPort": 65536 if row["Result"] == "port" else 0}}
+        if row["Note"] in ("firestore", "both"):
+            settings["firestore"] = {"rules": "unused"}
+        if row["Note"] in ("functions", "both"):
+            settings["functions"] = {"isolation": "codebase"}
+        if row["Result"] == "concurrency":
+            settings.setdefault("functions", {})["maxGlobalConcurrency"] = 0
+        if row["Result"] == "appcheck":
+            settings["appCheck"] = {"tokenTtlSeconds": 0}
+        path = directory / ("fireemu." + row["Format"])
+        if row["Format"] == "json":
+            path.write_text(json.dumps(dict(schemaVersion=1, **settings)))
+        else:
+            path.write_text("schemaVersion = 1\n" + "".join(
+                f"{name}.{key} = {json.dumps(value)}\n"
+                for name, options in settings.items() for key, value in options.items()))
+        ready = directory / "ready.json"
+        for binary in (reference, native):
+            ready.unlink(missing_ok=True)
+            args = ["up", "--config", path, "--owner-stdin", "--only", "auth", "--ready-file", ready,
+                    "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
+            if binary == reference:
+                args += ["--hub-port", "0", "--ui-port", "0", "--logging-port", "0", "--eventarc-port", "0"]
+            if row["Result"] != "accepted":
+                if binary == reference:
+                    expected = outcome(reference, ["config", "show", "--json", "--config", path], None)
+                    assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {path}: ".encode()), row
+                result = outcome(binary, args, None)
+                assert result == expected and not ready.exists(), (row, binary, expected, result)
+                continue
+
+            with subprocess.Popen([binary, *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True) as process:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    started = ready.exists()
+                    _, stderr = process.communicate(timeout=5)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=5)
+            assert started and process.returncode == 0, (row, binary, stderr)
+            prefix = f"note: {path}: "
+            notes = [line[len(prefix):] for line in stderr.splitlines() if line.startswith(prefix)]
+            if binary == reference:
+                expected_notes = notes
+                assert len(notes) == int("firestore" in settings), (row, notes)
+            else:
+                # The native CLI also names supported reference settings that it ignores.
+                if "functions" in settings:
+                    expected_notes = expected_notes + ["functions.isolation is not implemented by femu_cli and is ignored"]
+                assert notes == expected_notes, (row, notes, expected_notes)
+    return len(rows)
+
+
 def main(native, reference):
     compared = 0
     failures = []
     with tempfile.TemporaryDirectory(prefix="cli-config-number-") as root:
+        note_count = check_notes(native, reference, Path(root))
         ready = Path(root) / "ready.json"
         for fmt, text, key in cases():
             path = Path(root) / ("fireemu." + fmt)
@@ -113,7 +177,7 @@ def main(native, reference):
                     assert result == expected and not ready.exists(), (binary, text, expected, result)
                 compared += 1
     assert not failures, (len(failures), failures[:2])
-    print(f"{compared} configuration number rows and diagnostics matched")
+    print(f"{compared} configuration number rows and diagnostics matched, plus {note_count} startup note cases")
 
 
 if __name__ == "__main__":
