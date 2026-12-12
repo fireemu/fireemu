@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Generation: 1, 2
+Shape: single, shared, distinct, boundary, invalid
+Listener: open, closed
