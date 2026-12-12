@@ -77,6 +77,28 @@ static inline bool femu_storage_content_type_fits(bool variable_width, uint64_t 
   return variable_width ? length <= 2147483647ULL : length <= 255ULL;
 }
 
+/* The HTTP transport forwards tabs as text. A value used as object metadata must be printable ASCII. */
+static inline bool femu_storage_header_text(_array const uint8_t *value, size_t len, bool allow_tab)
+  _requires(len <= value._length)
+  _ensures(return ==> _forall(size_t k, k < len ==>
+                      ((value[k] >= 32U && value[k] <= 126U) || (allow_tab && value[k] == 9U))))
+  _ensures(_forall(size_t k, k < len ==>
+                      ((value[k] >= 32U && value[k] <= 126U) || (allow_tab && value[k] == 9U))) ==> return)
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= value._length)
+    _invariant(_forall(size_t k, k < i ==>
+                       ((value[k] >= 32U && value[k] <= 126U) || (allow_tab && value[k] == 9U))))
+    _decreases(len - i)
+  {
+    uint8_t ch = value[i];
+    if ((ch < 0x20U || ch >= 0x7fU) && !(allow_tab && ch == '\t')) return false;
+    i++;
+  }
+  return true;
+}
+
 /* A rejected metadata key is printed with Rust debug escapes. C1 characters occupy two bytes in UTF-8. */
 static inline bool femu_storage_debug_c1(_array const uint8_t *bytes, size_t len, size_t pos)
   _requires(pos < len && len <= bytes._length)
