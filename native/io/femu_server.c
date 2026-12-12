@@ -1519,10 +1519,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_vclock_t trial = srv->clock;
     femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
     const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
-    const bool calendar = advance && femu_calendar_requested(&jbody);
+    const bool forward_only = femu_slice_eq(op, femu_slice_from_cstr("advanceTo"));
+    const bool set = femu_slice_eq(op, femu_slice_from_cstr("set"));
+    const bool calendar = (advance || forward_only || set) && femu_calendar_requested(&jbody);
     if (calendar) {
       char detail[768];
-      const char *error = femu_calendar_advance(&jbody, srv->scheduler.default_time_zone, &trial, reading, detail);
+      const char *error = femu_calendar_move(&jbody, srv->scheduler.default_time_zone, advance, forward_only, &trial, reading, detail);
       if (error) {
         char message[832], response[2048];
         snprintf(message, sizeof(message), "INVALID_ARGUMENT : %s", error);
@@ -1554,8 +1556,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       ce = femu_vclock_advance(&trial, delta, reading);
-    } else if (femu_slice_eq(op, femu_slice_from_cstr("advanceTo")) ||
-               femu_slice_eq(op, femu_slice_from_cstr("set"))) {
+    } else if (forward_only || set) {
       const femu_json_val_t *jinst = femu_json_object_get(&jbody, femu_slice_from_cstr("instant"));
       femu_i128_t target;
       if (jinst == NULL || jinst->kind != FEMU_JSON_STRING ||
@@ -1564,7 +1565,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
         return;
       }
-      if (femu_slice_eq(op, femu_slice_from_cstr("advanceTo"))) {
+      if (forward_only) {
         ce = femu_vclock_advance_to(&trial, target, reading);
       } else {
         const femu_json_val_t *jab =
