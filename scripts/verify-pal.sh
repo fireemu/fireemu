@@ -310,6 +310,9 @@ verify_kernel "femu_fn_event_format" "native/functions/femu_fn_event_format.h" f
 verify_kernel "femu_fs_segment" "native/services/femu_fs_segment.h" femu_fs_segment_escape
 verify_kernel "femu_wc_target_order" "native/services/femu_wc_target_order.h" femu_wc_insert_target femu_wc_refresh_boundary
 verify_kernel "femu_functions_zone" "native/functions/femu_functions.h" femu_fn_schedule_default_pacific
+verify_kernel "femu_fn_schedule_limits" "native/functions/femu_fn_schedule_limits.h" femu_fn_schedule_refusal
+verify_kernel "femu_fn_schedule_retry" "native/functions/femu_fn_schedule_retry.h" femu_fn_schedule_millis femu_fn_schedule_attempts femu_fn_schedule_extend
+verify_kernel "femu_fs_aggregation_order" "native/services/femu_fs_aggregation_order.h" femu_fs_fold_scan_order femu_fs_path_byte_less femu_fs_aggregate_cursor_fits
 verify_kernel "femu_functions_task_run_now" "native/functions/femu_functions_pal.h" femu_fn_task_can_release femu_fn_task_waits_for_schedule
 verify_kernel "femu_functions_task_lookup" "native/functions/femu_functions_task_lookup.h" femu_fn_task_leaf_offset femu_fn_task_queue_end femu_fn_task_key_size
 verify_kernel "femu_functions_task_route" "native/functions/femu_functions_task_route.h" femu_fn_task_run_name_size

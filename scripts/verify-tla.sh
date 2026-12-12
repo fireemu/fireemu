@@ -388,6 +388,8 @@ schedule_tlc FirestoreRestUnary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRestUnary skip SchemaFirst
 schedule_tlc FunctionsSchedulePrecision "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsSchedulePrecision truncate ExactOccurrence
+schedule_tlc FunctionsScheduleRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsScheduleRetry boundary Limits
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
