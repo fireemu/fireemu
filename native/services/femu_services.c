@@ -11918,6 +11918,16 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
                                         const char **out_refusal) {
   memset(out, 0, sizeof(*out));
   *out_refusal = NULL;
+  /* Both transports pass the ordinary query checks even when the partition would be empty. */
+  femu_svc_err_t err = validate_structured_query(svc, arena, sq, proj, db);
+  if (err != FEMU_SVC_OK) return err;
+  femu_query_order_t *orders;
+  size_t order_count;
+  err = fs_prepare_query_order(svc, sq, true, arena, &orders, &order_count);
+  if (err != FEMU_SVC_OK) return err;
+  err = fs_index_gate(svc, proj, db, sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+  if (err != FEMU_SVC_OK) return err;
+
   if (sq->find_nearest.present) {
     *out_refusal = "PartitionQuery does not support findNearest";
     return FEMU_SVC_ERR_UNIMPLEMENTED;
@@ -12089,17 +12099,8 @@ static bool rest_partition_query(femu_services_t *svc,
     if (s_fs_decode_detail) FS_PARTITION_REFUSE(s_fs_decode_detail);
     FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
-  femu_svc_err_t err = validate_structured_query(svc, arena, &sq, proj, db);
-  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
-  femu_query_order_t *orders;
-  size_t order_count;
-  err = fs_prepare_query_order(svc, &sq, true, arena, &orders, &order_count);
-  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
-  err = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
-  if (err != FEMU_SVC_OK) FS_LIST_FAIL(err);
-
   fs_partition_page_t page;
-  err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
+  femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
   if (refusal != NULL && err == FEMU_SVC_ERR_UNIMPLEMENTED) {
     return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", refusal, out_status, out_reason,
                           out_content_type, out_body);
