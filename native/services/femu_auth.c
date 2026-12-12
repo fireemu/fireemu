@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_mfa_import_display.h"
 #include "femu_oidc_refresh_budget.h"
 #include "femu_pwhash.h"
 #include "femu_session_scope.h"
@@ -4780,6 +4781,22 @@ static const char *auth_import_totp_secret(femu_slice_t secret, femu_arena_t *ar
   return NULL;
 }
 
+static const char *auth_batch_factor_fields(const femu_json_val_t *item, femu_slice_t *enrollment_id,
+                                            femu_slice_t *name, femu_slice_t *enrolled_text, femu_slice_t *phone) {
+  static const char *const errors[] = {
+      NULL,
+      "INVALID_ARGUMENT : mfaEnrollmentId must be a string",
+      "INVALID_ARGUMENT : displayName must be a string",
+      "INVALID_ARGUMENT : enrolledAt must be a string",
+      "INVALID_ARGUMENT : phoneInfo must be a string",
+  };
+  bool id_ok = auth_opt_str(item, "mfaEnrollmentId", enrollment_id);
+  bool name_ok = auth_opt_str(item, "displayName", name);
+  bool time_ok = auth_opt_str(item, "enrolledAt", enrolled_text);
+  bool phone_ok = auth_opt_str(item, "phoneInfo", phone);
+  return errors[femu_auth_mfa_import_error(id_ok, name_ok, time_ok, phone_ok)];
+}
+
 /* Imported factors require verified email. The emulator also accepts the Rust artifact's private TOTP shape.
  * Missing IDs and times default to the input position and import instant, or strict's UUID and milliseconds. */
 static const char *auth_batch_row_factors(const femu_services_t *svc,
@@ -4803,10 +4820,13 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
       femu_sbuf_free(&b);
       return "Importing TOTP MFA is not supported.";
     }
-    femu_slice_t phone = auth_json_str_member(item, "phoneInfo");
-    femu_slice_t enrollment_id = auth_json_str_member(item, "mfaEnrollmentId");
-    femu_slice_t enrolled_text = auth_json_str_member(item, "enrolledAt");
     uint64_t enrollment_seq = production ? (*next_enrollment_seq)++ : 0U;
+    femu_slice_t enrollment_id, name, enrolled_text, phone;
+    const char *field_error = auth_batch_factor_fields(item, &enrollment_id, &name, &enrolled_text, &phone);
+    if (field_error != NULL) {
+      femu_sbuf_free(&b);
+      return field_error;
+    }
     femu_i128_t enrolled_at = auth_factor_time(svc, now, true);
     if (phone.ptr != NULL && (!auth_phone_is_e164(phone) || auth_has_control_character(enrollment_id))) {
       femu_sbuf_free(&b);
@@ -4835,7 +4855,6 @@ static const char *auth_batch_row_factors(const femu_services_t *svc,
       enrolled_at = auth_factor_time(svc, now, true);
     }
     if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
-    femu_slice_t name = auth_json_str_member(item, "displayName");
     if (phone.ptr != NULL) {
       auth_put_stored_phone_factor(&b, enrollment_id, name, enrolled_at, production, phone);
     } else {
