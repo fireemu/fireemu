@@ -422,6 +422,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_index_page(void) {
   char addr[64];
   snprintf(addr, sizeof(addr), "\"firestoreAddr\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
   CHECK(strstr(body, addr) != NULL);
+  snprintf(addr, sizeof(addr), "\"storageAddr\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+  CHECK(strstr(body, addr) != NULL);
   snprintf(addr, sizeof(addr), "\"httpAddr\":\"127.0.0.1:%u\"", (unsigned)srv.bound_http_port);
   CHECK(strstr(body, addr) != NULL);
   snprintf(addr, sizeof(addr), "\"uiAddr\":\"127.0.0.1:%u\"", (unsigned)femu_ui_bound_port(&srv));
@@ -1492,10 +1494,10 @@ static bool ui1_cli_names_ui(const char *ui_port) {
     if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(127);
     close(in[1]);
     if (ui_port != NULL) {
-      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
             "--ui-port", ui_port, "--ready-file", ready, "--owner-stdin", (char *)NULL);
     } else {
-      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+      execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
             "--ready-file", ready, "--owner-stdin", (char *)NULL);
     }
     _exit(127);

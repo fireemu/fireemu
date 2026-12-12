@@ -1,0 +1,13 @@
+Product	Daemon	Firebase	Flag	Input
+auth	zero	fixed	absent	canonical
+auth	fixed	busy	alias	project
+auth	fixed	busy	absent	canonical
+auth	zero	host	repeat	canonical
+firestore	zero	fixed	absent	project
+firestore	fixed	zero	absent	canonical
+firestore	fixed	busy	absent	canonical
+firestore	fixed	busy	zero	project
+functions	zero	fixed	absent	canonical
+functions	fixed	zero	absent	project
+functions	fixed	busy	absent	project
+functions	zero	busy	fixed	canonical

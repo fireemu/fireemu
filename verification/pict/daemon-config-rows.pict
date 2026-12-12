@@ -1,4 +1,4 @@
-Service: storage, database, pubsub, tasks
+Service: storage, database, pubsub, tasks, auth, firestore, functions
 Base: absent, zero, fixed, max
 Overlay: none, empty, host, zero, fixed, same, max
 Format: json, toml

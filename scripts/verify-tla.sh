@@ -268,6 +268,7 @@ schedule_tlc_violation StorageGcsPatchAdmission publish_refusal RefusalPreserves
 
 schedule_tlc StorageConfigPort "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageConfigPort priority PortChoice
+schedule_tlc_violation StorageConfigPort shared PortChoice
 schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"

@@ -13,3 +13,9 @@ pubsub	zero	fixed	toml	strict
 pubsub	max	host	json	exact
 tasks	fixed	same	json	emulator
 tasks	absent	max	toml	exact
+auth	max	zero	toml	strict
+auth	absent	fixed	json	strict
+firestore	zero	fixed	json	emulator
+firestore	fixed	host	toml	exact
+functions	zero	max	json	exact
+functions	fixed	same	toml	strict

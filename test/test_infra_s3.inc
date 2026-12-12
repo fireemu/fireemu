@@ -458,10 +458,17 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
       femu_slice_from_cstr("{\"emulators\":{\"ui\":{\"enabled\":true},\"firestore\":{\"port\":8080},\"database\":{},"
                            "\"singleProjectMode\":true}}"),
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
-  CHECK(strcmp(notes, "emulators.firestore in firebase.json is not read by femu_cli and is ignored\n"
-                      "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n"
+  CHECK(fb.has_firestore_port && fb.firestore_port == 8080U);
+  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n"
                       "emulators.ui in firebase.json is not read by femu_cli and is ignored\n") == 0);
   CHECK(fb.has_database && !fb.has_database_port);
+
+  CHECK(femu_firebase_json_parse(
+      femu_slice_from_cstr("{\"emulators\":{\"auth\":{\"port\":0},\"firestore\":{\"host\":\"localhost\"},"
+                           "\"functions\":{\"port\":65535}}}"),
+      "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(fb.has_http_port && fb.http_port == 0U);
+  CHECK(!fb.has_firestore_port && fb.has_functions_port && fb.functions_port == 65535U);
 
   static const struct {
     const char *doc;
@@ -2123,7 +2130,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   snprintf(badconf, sizeof(badconf), "%s/bad.json", dir);
 
   /* Neither flag: neither port, neither variable. */
-  const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+  const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
                                  "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_plain, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] == 0U && ports[1] == 0U && strstr(text, "\"FIRESTORE_EMULATOR_HOST\"") != NULL);
@@ -2131,7 +2138,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(strstr(errout, "does not implement the product") == NULL);
 
   /* Both flags. */
-  const char *const k_both[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+  const char *const k_both[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
                                 "--database-port", "0", "--pubsub-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_both, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] != 0U && ports[1] != 0U && ports[0] != ports[1]);
@@ -2141,11 +2148,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(ci_run_cli(k_both, out, sizeof(out), errout, sizeof(errout)) == 0);
   CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) == NULL);
   /* One flag. */
-  const char *const k_db[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+  const char *const k_db[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
                               "--database-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_db, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] != 0U && ports[1] == 0U);
-  const char *const k_ps[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+  const char *const k_ps[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
                               "--pubsub-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_ps, out, sizeof(out), errout, sizeof(errout)) == 0);
   CHECK(strstr(errout, k_db_note) == NULL && strstr(errout, k_ps_note) == NULL);
@@ -2186,14 +2193,14 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--pubsub-port'\n") == 0);
   /* The ends of the range are ports. (65535 may be taken on this machine; only the parse is checked: no usage
    * error.) */
-  const char *const k_max[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0",
+  const char *const k_max[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
                                "--pubsub-port", "65535", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_max, out, sizeof(out), errout, sizeof(errout)) != 2);
 
   /* The configuration's `daemon.databasePort` starts the product; `--only` without it does not. */
   FILE *fp = fopen(conf, "wb");
   CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"daemon\":{\"databasePort\":0}}", fp) >= 0 && fclose(fp) == 0);
-  const char *const k_conf[] = {"femu_cli", "up", "--config", conf, "--http-port", "0", "--firestore-port", "0",
+  const char *const k_conf[] = {"femu_cli", "up", "--config", conf, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                 "--functions-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_conf, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] != 0U && ports[1] == 0U && strncmp(status[0], "HTTP/1.1 400 ", 13U) == 0);
@@ -2211,7 +2218,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   /* `firebase.json`'s `emulators.pubsub` starts Pub/Sub; the flag's port wins over the file's. */
   fp = fopen(fbj, "wb");
   CHECK(fp != NULL && fputs("{\"emulators\":{\"pubsub\":{\"port\":0},\"database\":{\"port\":1}}}", fp) >= 0 && fclose(fp) == 0);
-  const char *const k_fbj[] = {"femu_cli", "up", "--firebase-json", fbj, "--http-port", "0", "--firestore-port", "0",
+  const char *const k_fbj[] = {"femu_cli", "up", "--firebase-json", fbj, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                "--functions-port", "0", "--database-port", "0", "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(s3_cli_live(k_fbj, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
   CHECK(ports[0] != 0U && ports[0] != 1U && ports[1] != 0U);
@@ -2235,7 +2242,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
         fputs("{\"schemaVersion\":1,\"pubsub\":{\"authentication\":{\"localBearerToken\":\"s3-cli-secret\"}},\"daemon\":{\"pubsubPort\":0}}",
               fp) >= 0 &&
         fclose(fp) == 0);
-  const char *const k_secret[] = {"femu_cli", "up", "--config", badconf, "--http-port", "0", "--firestore-port", "0",
+  const char *const k_secret[] = {"femu_cli", "up", "--config", badconf, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                   "--functions-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_secret, out, sizeof(out), errout, sizeof(errout)) == 0);
   CHECK(strstr(out, "s3-cli-secret") == NULL && strstr(errout, "s3-cli-secret") == NULL && strstr(errout, k_ps_note) == NULL);
