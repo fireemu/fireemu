@@ -479,6 +479,10 @@ typedef struct {
   bool notify_listeners; /* the request changed documents: wake this connection's listen streams */
 } femu_server_route_reply_t;
 
+/* Handle one move after session lookup. Keep the reply owned by this dispatch during nested notifications. */
+void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, femu_slice_t op,
+                               femu_server_route_reply_t *reply);
+
 typedef bool (*femu_server_http1_route_fn_t)(femu_server_t *srv,
                                              const femu_http1_req_t *req,
                                              bool control_token_ok,

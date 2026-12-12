@@ -1,0 +1,7 @@
+Session: named, missing, deleted
+Read: self, default, sibling
+Action: advance, set, advanceTo
+Preview: yes, no
+Mode: earlier, later, invalid
+Allow: yes, no
+IF [Session] <> "named" THEN [Read] <> "self";

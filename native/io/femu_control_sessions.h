@@ -6,6 +6,7 @@
  *   GET    /v1/sessions            the sessions, by name                              (`handle_with` 1070)
  *   POST   /v1/sessions            `{"project", "name"?, "buckets"?, "apiKeys"?}`     (`create_session` 1652)
  *   GET    /v1/sessions/{name}     the session's clock (every session shares it)      (`clock_route` 3880)
+ *   POST   /v1/sessions/{name}/clock:{action}  plan or apply a move on the shared clock
  *   DELETE /v1/sessions/{name}     wipes what a session owns and deregisters it; never the default one
  *                                                                                     (`session_route` 1907)
  *   POST   /v1/sessions/{name}/reset, GET|POST /v1/sessions/{name}/snapshots, POST .../snapshots/{s}:restore,

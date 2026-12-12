@@ -870,64 +870,10 @@ static bool reply_snapshot_drop(femu_server_t *srv, femu_server_route_reply_t *r
   return reply_json(srv, reply, 200U, text);
 }
 
-/* `action` is what follows the session's name in the path (`/reset`, `/snapshots`, `/snapshots/{name}[:restore]`). */
-static bool reply_named_clock_advance(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {
-  femu_json_val_t body;
-  if (req->body.len == 0U) {
-    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : seconds or millis required");
-  }
-  if (femu_json_parse(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK) {
-    return route_error(srv, reply, 400U, "INVALID_JSON_PAYLOAD");
-  }
-  static const char *const calendar_fields[] = {"to", "duration", "timeZone"};
-  for (size_t i = 0U; i < sizeof(calendar_fields) / sizeof(calendar_fields[0]); i++) {
-    const femu_json_val_t *field = femu_json_object_get(&body, femu_slice_from_cstr(calendar_fields[i]));
-    if (field != NULL && field->kind != FEMU_JSON_NULL) {
-      return route_error(srv, reply, 400U, "INVALID_ARGUMENT : calendar clock advances are unavailable");
-    }
-  }
-  const femu_json_val_t *seconds = femu_json_object_get(&body, femu_slice_from_cstr("seconds"));
-  const femu_json_val_t *millis = femu_json_object_get(&body, femu_slice_from_cstr("millis"));
-  femu_i128_t delta;
-  if (seconds != NULL && seconds->kind == FEMU_JSON_INT64) {
-    delta = femu_i128_from_sec_nanos(seconds->u.int64_val, 0U);
-  } else if (millis == NULL || millis->kind != FEMU_JSON_INT64 ||
-             !femu_i128_from_millis_checked(millis->u.int64_val, &delta)) {
-    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : seconds or millis required");
-  }
-
-  char rfc[FEMU_RFC3339_MAX_BYTES];
-  /* Relative advances preserve these fields. Notification may dispatch another clock command. */
-  const unsigned backwards_sets = srv->clock.backwards_sets;
-  const bool running = srv->clock.following;
-  femu_clock_err_t result = femu_server_advance_clock(srv, delta, rfc);
-  if (result != FEMU_CLOCK_OK) {
-    const char *message = result == FEMU_CLOCK_ERR_NEGATIVE_DURATION ? "INVALID_ARGUMENT : clock cannot advance by a negative duration"
-                          : result == FEMU_CLOCK_ERR_FORMAT_RANGE ? "OUT_OF_RANGE : clock instant outside RFC 3339 years 0000-9999"
-                          : "INVALID_ARGUMENT : clock overflow";
-    return route_error(srv, reply, 400U, message);
-  }
-  int length = snprintf(reply->clock_body, sizeof(reply->clock_body),
-                        "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
-                        backwards_sets, rfc, running ? "true" : "false");
-  if (length < 0 || (size_t)length >= sizeof(reply->clock_body)) {
-    return route_error(srv, reply, 500U, "INTERNAL");
-  }
-  reply->status = 200U;
-  reply->reason = "OK";
-  reply->content_type = "application/json";
-  reply->body = femu_slice_from_bytes((const uint8_t *)reply->clock_body, (size_t)length);
-  return true;
-}
-
 static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
                                 femu_session_registry_t *reg, femu_slice_t session, const char *project, femu_slice_t action,
                                 femu_i128_t now) {
   femu_slice_t m = req->method;
-  if (slice_is(action, "/clock:advance")) {
-    if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
-    return reply_named_clock_advance(srv, req, reply);
-  }
   if (slice_is(action, "/reset")) {
     if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
     return reply_session_reset(srv, reply, reg, session, project);
@@ -1018,6 +964,16 @@ bool femu_control_sessions_route(femu_server_t *srv,
         return route_error(srv, reply, 400U, "FAILED_PRECONDITION : functions and Pub/Sub topics belong to the default session; use /v1/sessions/default/...");
       if (status == 404U)
         return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
+    }
+    femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
+    if (slice_is(action, "/clock:advance") || slice_is(action, "/clock:advanceTo") ||
+        slice_is(action, "/clock:set") || slice_is(action, "/clock:preview") ||
+        slice_is(action, "/clock:freeze") || slice_is(action, "/clock:resume")) {
+      if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+      const size_t prefix = sizeof("/clock:") - 1U;
+      femu_slice_t op = femu_slice_from_bytes(action.ptr + prefix, femu_control_suffix_offset(action.len, prefix));
+      femu_server_clock_command(srv, req, op, reply);
+      return true;
     }
     if (is_default) return false; /* the server's own routes */
     return named_session_route(srv, req, reply, reg, session, project,

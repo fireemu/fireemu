@@ -12,6 +12,8 @@ void proof_control_diagnostics(void) {
 
   size_t n = nondet_size(), k = nondet_size();
   size_t offset = femu_control_suffix_offset(n, k);
+  const size_t prefix = sizeof("/clock:") - 1U;
+  if (n >= prefix) assert(femu_control_suffix_offset(n, prefix) + prefix == n);
   assert(offset <= n);
   assert(k <= n ? n - offset == k : offset == n);
 

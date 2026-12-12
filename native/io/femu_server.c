@@ -1131,6 +1131,130 @@ static control_post_error_t control_post_error(femu_slice_t method, femu_slice_t
   return CONTROL_POST_ERROR_DEFAULT;
 }
 
+static void clock_response(femu_server_t *srv, femu_server_route_reply_t *reply, uint16_t status,
+                           const char *reason, const char *json) {
+  size_t n = strlen(json);
+  char *dst = n <= sizeof(reply->clock_body) ? reply->clock_body : femu_arena_alloc(&srv->scratch_arena, n);
+  reply->content_type = "application/json";
+  if (dst == NULL) {
+    reply->status = 500U;
+    reply->reason = "Internal Server Error";
+    reply->body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}");
+    return;
+  }
+  memcpy(dst, json, n);
+  reply->body = femu_slice_from_bytes((const uint8_t *)dst, n);
+  reply->status = status;
+  reply->reason = reason;
+}
+
+void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, femu_slice_t op,
+                               femu_server_route_reply_t *reply) {
+  femu_i128_t reading = os_monotonic_ns();
+  femu_json_val_t jbody;
+  memset(&jbody, 0, sizeof(jbody));
+  if (req->body.len > 0U) {
+    if (femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK ||
+        jbody.kind != FEMU_JSON_OBJECT) {
+      clock_response(srv, reply, 400U, "Bad Request",
+                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}");
+      return;
+    }
+  }
+  femu_vclock_t trial = srv->clock;
+  femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
+  const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
+  const bool forward_only = femu_slice_eq(op, femu_slice_from_cstr("advanceTo"));
+  const bool set = femu_slice_eq(op, femu_slice_from_cstr("set"));
+  const bool move = advance || forward_only || set;
+  const bool preview = femu_slice_eq(op, femu_slice_from_cstr("preview"));
+  if (move || preview) {
+    char detail[768];
+    const char *error = femu_clock_plan(op, &jbody, preview, srv->scheduler.default_time_zone, &trial, reading, detail);
+    if (error) {
+      char message[832], response[2048];
+      snprintf(message, sizeof(message), "INVALID_ARGUMENT : %s", error);
+      femu_json_val_t value = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(message)};
+      femu_slice_t quoted;
+      if (femu_json_write(&value, &srv->scratch_arena, &quoted) != FEMU_JSON_OK) {
+        clock_response(srv, reply, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}");
+        return;
+      }
+      snprintf(response, sizeof(response), "{\"error\":{\"code\":400,\"message\":%.*s}}", (int)quoted.len, (const char *)quoted.ptr);
+      clock_response(srv, reply, 400U, "Bad Request", response);
+      return;
+    }
+    ce = FEMU_CLOCK_OK;
+  } else if (femu_slice_eq(op, femu_slice_from_cstr("freeze"))) {
+    ce = femu_vclock_freeze(&trial, reading);
+  } else if (femu_slice_eq(op, femu_slice_from_cstr("resume"))) {
+    const femu_json_val_t *jsync =
+        femu_json_object_get(&jbody, femu_slice_from_cstr("syncToRealTime"));
+    const femu_json_val_t *jab =
+        femu_json_object_get(&jbody, femu_slice_from_cstr("allowBackwards"));
+    if ((jsync != NULL && jsync->kind != FEMU_JSON_BOOL) ||
+        (jab != NULL && jab->kind != FEMU_JSON_BOOL)) {
+      clock_response(srv, reply, 400U, "Bad Request",
+                      jsync && jsync->kind != FEMU_JSON_BOOL
+                          ? "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : syncToRealTime must be a boolean\"}}"
+                          : "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : allowBackwards must be a boolean\"}}");
+      return;
+    }
+    bool sync_wall = (jsync != NULL && jsync->u.bool_val);
+    bool allow_bwd = (jab != NULL && jab->u.bool_val);
+    femu_i128_t wall = os_realtime_ns();
+    ce = femu_vclock_resume_ex(&trial, sync_wall, allow_bwd, wall, reading);
+    if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
+      char previous[FEMU_RFC3339_MAX_BYTES], next[FEMU_RFC3339_MAX_BYTES], response[256];
+      if (femu_format_control_instant(femu_vclock_sample(&trial, reading), previous) == FEMU_CLOCK_OK &&
+          femu_format_control_instant(wall, next) == FEMU_CLOCK_OK) {
+        snprintf(response, sizeof(response),
+                 "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : clock would move backwards from %s to %s\"}}",
+                 previous, next);
+        clock_response(srv, reply, 400U, "Bad Request", response);
+        return;
+      }
+    }
+  }
+
+  if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
+    clock_response(srv, reply, 409U, "Conflict",
+                    "{\"error\":{\"code\":409,\"status\":\"FAILED_PRECONDITION\",\"message\":\"clock would move backwards\"}}");
+    return;
+  }
+  if (ce != FEMU_CLOCK_OK) {
+    clock_response(srv, reply, 400U, "Bad Request",
+                    "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}");
+    return;
+  }
+  char rfc[FEMU_RFC3339_MAX_BYTES];
+  uint32_t fired;
+  const unsigned backwards = trial.backwards_sets;
+  const bool running = trial.following;
+  if (preview) {
+    char proposed[256];
+    if (femu_format_control_instant(femu_vclock_sample(&trial, reading), rfc) != FEMU_CLOCK_OK) {
+      clock_response(srv, reply, 400U, "Bad Request",
+                      "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : clock instant is outside the configured runtime range\"}}");
+      return;
+    }
+    snprintf(proposed, sizeof(proposed), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
+             srv->clock.backwards_sets, rfc, srv->clock.following ? "true" : "false");
+    clock_response(srv, reply, 200U, "OK", proposed);
+    return;
+  }
+  if (publish_clock_transition(srv, &trial, reading, rfc, &fired) != FEMU_CLOCK_OK) {
+    clock_response(srv, reply, 400U, "Bad Request",
+                    "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\",\"message\":\"clock instant outside RFC 3339 years 0000-9999\"}}");
+    return;
+  }
+  char body[256];
+  snprintf(body, sizeof(body), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
+           backwards, rfc, running ? "true" : "false");
+  clock_response(srv, reply, 200U, "OK", body);
+  return;
+}
+
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
   femu_slice_t m = req->method;
@@ -1495,117 +1619,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
 
-  /* Clock control endpoints: dry-run on `trial` so out-of-RFC3339-range moves never mutate `srv->clock`
-   * (`clock:runDue` is handled below by `femu_fn_runtime_handle_control_http1` or rejected without Functions). */
-  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      p.len > 27U && memcmp(p.ptr, "/v1/sessions/default/clock:", 27U) == 0 &&
-      !femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
-    femu_slice_t op = femu_slice_from_bytes(p.ptr + 27U, p.len - 27U);
-    femu_json_val_t jbody;
-    memset(&jbody, 0, sizeof(jbody));
-    if (req->body.len > 0U) {
-      if (femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK ||
-          jbody.kind != FEMU_JSON_OBJECT) {
-        send_http1_json(srv, c, 400U, "Bad Request",
-                        "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-        return;
-      }
-    }
-    femu_vclock_t trial = srv->clock;
-    femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
-    const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
-    const bool forward_only = femu_slice_eq(op, femu_slice_from_cstr("advanceTo"));
-    const bool set = femu_slice_eq(op, femu_slice_from_cstr("set"));
-    const bool move = advance || forward_only || set;
-    const bool preview = femu_slice_eq(op, femu_slice_from_cstr("preview"));
-    if (move || preview) {
-      char detail[768];
-      const char *error = femu_clock_plan(op, &jbody, preview, srv->scheduler.default_time_zone, &trial, reading, detail);
-      if (error) {
-        char message[832], response[2048];
-        snprintf(message, sizeof(message), "INVALID_ARGUMENT : %s", error);
-        femu_json_val_t value = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(message)};
-        femu_slice_t quoted;
-        if (femu_json_write(&value, &srv->scratch_arena, &quoted) != FEMU_JSON_OK) {
-          send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}", ka);
-          return;
-        }
-        snprintf(response, sizeof(response), "{\"error\":{\"code\":400,\"message\":%.*s}}", (int)quoted.len, (const char *)quoted.ptr);
-        send_http1_json(srv, c, 400U, "Bad Request", response, ka);
-        return;
-      }
-      ce = FEMU_CLOCK_OK;
-    } else if (femu_slice_eq(op, femu_slice_from_cstr("freeze"))) {
-      ce = femu_vclock_freeze(&trial, reading);
-    } else if (femu_slice_eq(op, femu_slice_from_cstr("resume"))) {
-      const femu_json_val_t *jsync =
-          femu_json_object_get(&jbody, femu_slice_from_cstr("syncToRealTime"));
-      const femu_json_val_t *jab =
-          femu_json_object_get(&jbody, femu_slice_from_cstr("allowBackwards"));
-      if ((jsync != NULL && jsync->kind != FEMU_JSON_BOOL) ||
-          (jab != NULL && jab->kind != FEMU_JSON_BOOL)) {
-        send_http1_json(srv, c, 400U, "Bad Request",
-                        jsync && jsync->kind != FEMU_JSON_BOOL
-                            ? "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : syncToRealTime must be a boolean\"}}"
-                            : "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : allowBackwards must be a boolean\"}}", ka);
-        return;
-      }
-      bool sync_wall = (jsync != NULL && jsync->u.bool_val);
-      bool allow_bwd = (jab != NULL && jab->u.bool_val);
-      femu_i128_t wall = os_realtime_ns();
-      ce = femu_vclock_resume_ex(&trial, sync_wall, allow_bwd, wall, reading);
-      if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
-        char previous[FEMU_RFC3339_MAX_BYTES], next[FEMU_RFC3339_MAX_BYTES], response[256];
-        if (femu_format_control_instant(femu_vclock_sample(&trial, reading), previous) == FEMU_CLOCK_OK &&
-            femu_format_control_instant(wall, next) == FEMU_CLOCK_OK) {
-          snprintf(response, sizeof(response),
-                   "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : clock would move backwards from %s to %s\"}}",
-                   previous, next);
-          send_http1_json(srv, c, 400U, "Bad Request", response, ka);
-          return;
-        }
-      }
-    }
-
-    if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
-      send_http1_json(srv, c, 409U, "Conflict",
-                      "{\"error\":{\"code\":409,\"status\":\"FAILED_PRECONDITION\",\"message\":\"clock would move backwards\"}}",
-                      ka);
-      return;
-    }
-    if (ce != FEMU_CLOCK_OK) {
-      send_http1_json(srv, c, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-      return;
-    }
-    char rfc[FEMU_RFC3339_MAX_BYTES];
-    uint32_t fired;
-    const unsigned backwards = trial.backwards_sets;
-    const bool running = trial.following;
-    if (preview) {
-      char proposed[256];
-      if (femu_format_control_instant(femu_vclock_sample(&trial, reading), rfc) != FEMU_CLOCK_OK) {
-        send_http1_json(srv, c, 400U, "Bad Request",
-                        "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : clock instant is outside the configured runtime range\"}}", ka);
-        return;
-      }
-      snprintf(proposed, sizeof(proposed), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
-               srv->clock.backwards_sets, rfc, srv->clock.following ? "true" : "false");
-      send_http1_json(srv, c, 200U, "OK", proposed, ka);
-      return;
-    }
-    if (publish_clock_transition(srv, &trial, reading, rfc, &fired) != FEMU_CLOCK_OK) {
-      send_http1_json(srv, c, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\",\"message\":\"clock instant outside RFC 3339 years 0000-9999\"}}",
-                      ka);
-      return;
-    }
-    char body[256];
-    snprintf(body, sizeof(body), "{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s}",
-             backwards, rfc, running ? "true" : "false");
-    send_http1_json(srv, c, 200U, "OK", body, ka);
-    return;
-  }
 
   if (femu_fn_runtime_handle_control_http1(srv->fn_rt, c, req)) {
     return;
