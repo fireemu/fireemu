@@ -12839,6 +12839,8 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-m7";
+  cfg.has_functions_seed = true;
+  cfg.functions_seed = 0U;
   cfg.http_port = 0U;
   cfg.firestore_port = 0U;
   cfg.functions_port = 0U;
@@ -13253,7 +13255,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
         strstr((const char *)resp, "kind,id,selfLink,name") != NULL);
 
   n = snprintf(req, sizeof(req),
-               "GET /v1/projects/demo-m7/databases/(default)/documents/pubsub_events/1 HTTP/1.1\r\n"
+               "GET /v1/projects/demo-m7/databases/(default)/documents/pubsub_events/22256173686882288 HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"task-1\"") != NULL &&
@@ -13365,7 +13367,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
 
   n = snprintf(req, sizeof(req),
-               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/2 HTTP/1.1\r\n"
+               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/22250327102022731 HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"2\"") != NULL);
@@ -13403,9 +13405,9 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"count\":1") != NULL);
 
-  /* `flaky_done/2` created after `m7-base` snapshot was also rolled back by `:restore`! */
+  /* `flaky_done/22250327102022731` created after `m7-base` snapshot was also rolled back by `:restore`! */
   n = snprintf(req, sizeof(req),
-               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/2 HTTP/1.1\r\n"
+               "GET /v1/projects/demo-m7/databases/(default)/documents/flaky_done/22250327102022731 HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "404 Not Found") != NULL);
@@ -14765,6 +14767,8 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   cfg.firestore_port = 0U;
   cfg.functions_port = 0U;
   cfg.project_id = "demo-r1";
+  cfg.has_functions_seed = true;
+  cfg.functions_seed = 0U;
   cfg.functions_dir = fn_dir;
   cfg.pinned_clock = true;
   cfg.clock_start = femu_i128_from_sec_nanos(1700000040LL, 0U);
@@ -14938,7 +14942,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kHoldPub) - 1U, kHoldPub);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"1\"]") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"22256173686882288\"]") != NULL);
 
   /* Wait until `onHold` is `Running` in the Node worker (`control/holding` written) */
   bool hold_running = false;
@@ -14986,7 +14990,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
-  /* 2. Pub/Sub 2-message batch when only 1 slot remains -> `429` all-or-nothing (`next_pubsub_msg_seq` unchanged = 4095!) */
+  /* 2. Pub/Sub 2-message batch when only 1 slot remains -> `429` all-or-nothing (`accepted count` unchanged = 4095!) */
   static const char kTwoPub[] = "{\"messages\":[{},{}]}";
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
@@ -14995,7 +14999,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "429 Too Many Requests") != NULL);
 
-  /* 3. Pub/Sub malformed 2nd message -> `400` all-or-nothing (`next_pubsub_msg_seq` unchanged = 4095!) */
+  /* 3. Pub/Sub malformed 2nd message -> `400` all-or-nothing (`accepted count` unchanged = 4095!) */
   static const char kBadSecondPub[] = "{\"messages\":[{},\"not-an-object\"]}";
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
@@ -15004,13 +15008,13 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "400 Bad Request") != NULL);
 
-  /* 4. Publish 1 message -> `200 OK` with `"messageIds":["4096"]`, filling Outbox to exact `4096/4096`! */
+  /* 4. Publish 1 message -> `200 OK` with the 4096th ID, filling Outbox to exact `4096/4096`! */
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kHoldPub) - 1U, kHoldPub);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"4096\"]") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"messageIds\":[\"22254408686996373\"]") != NULL);
 
   /* 5. At full outbox capacity, Firestore, Storage, and manual Schedule refuse admission. Auth holds its event. */
   n = snprintf(req, 16384U,

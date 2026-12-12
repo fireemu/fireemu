@@ -19,6 +19,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *runner_script_override,
                                           char *const *runner,
                                           const char *manifest_path,
+                                          const uint64_t *message_seed,
                                           char *err_buf,
                                           size_t err_cap);
 

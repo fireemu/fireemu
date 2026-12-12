@@ -1,6 +1,8 @@
 """Compare seeded Functions message IDs after empty, rejected and successful batches."""
 
 import csv
+import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -28,12 +30,24 @@ def observe(info, root, rows):
     return results
 
 
+def settings(binary, path):
+    result = subprocess.run([binary, "config", "show", "--config", path, "--json"], capture_output=True)
+    if result.returncode:
+        return result.returncode, result.stderr
+    return next(row for row in json.loads(result.stdout) if row["key"] == "daemon.seed")
+
+
 def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
     with (ROOT / "verification/pict/functions-publish-ids.tsv").open() as stream:
         table = list(csv.DictReader(stream, delimiter="\t"))
     differences = []
     with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "settings.json"
+        for value in [*SEEDS.values(), -1, 2**64, None, False, 1.0, "42", "missing"]:
+            daemon = {} if value == "missing" else {"seed": value}
+            path.write_text(json.dumps({"schemaVersion": 1, "daemon": daemon}))
+            assert settings(native, path) == settings(reference, path), value
         for seed, value in SEEDS.items():
             for profile in ("strict", "emulator"):
                 root = Path(folder) / seed / profile

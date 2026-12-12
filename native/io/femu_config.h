@@ -43,6 +43,8 @@ typedef struct {
   /* `daemon.databasePort` and `daemon.pubsubPort`: naming one also enables that product (reference `config.rs`
    * 5450-5457). */
   bool has_database_port, has_pubsub_port, has_tasks_port;
+  bool has_functions_seed;
+  uint64_t functions_seed;
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;

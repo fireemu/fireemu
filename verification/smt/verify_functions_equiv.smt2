@@ -2,7 +2,7 @@
 
 ; =============================================================================
 ; Milestone 7 Z3 Bit-Vector Equivalence Proofs (`femu-functions`)
-; Expects 5 `unsat` obligations.
+; Expects 7 `unsat` obligations.
 ; =============================================================================
 
 ; 1. Retry Backoff Recurrence Step (`fn_retry_step_ms` vs exact 128-bit mathematical specification):
@@ -121,5 +121,31 @@
 
 (assert (not (= (impl_admit act_r add_r act_b add_b)
                 (spec_admit_128 act_r add_r act_b add_b))))
+(check-sat)
+(pop)
+
+; The position update agrees with a widened modular sum on the runtime half.
+(push)
+(declare-const position (_ BitVec 64))
+(declare-const step (_ BitVec 64))
+(define-fun span () (_ BitVec 64) (_ bv5000000000000 64))
+(assert (and (bvult position span) (bvult step span)))
+(define-fun total () (_ BitVec 64) (bvadd position step))
+(define-fun reduced () (_ BitVec 64) (ite (bvuge total span) (bvsub total span) total))
+(define-fun wide () (_ BitVec 65) (bvadd ((_ zero_extend 1) position) ((_ zero_extend 1) step)))
+(assert (not (= ((_ zero_extend 1) reduced) (bvurem wide ((_ zero_extend 1) span)))))
+(check-sat)
+(pop)
+
+; For a reduced odd multiplier divisible by five, adding two stays inside the span.
+; Ten divides the span, so an odd multiple of five has the form 10*k+5.
+(push)
+(declare-const k (_ BitVec 64))
+(assert (bvult k (_ bv500000000000 64)))
+(define-fun multiple () (_ BitVec 64) (bvadd (bvmul k (_ bv10 64)) (_ bv5 64)))
+(define-fun adjusted () (_ BitVec 64) (bvadd multiple (_ bv2 64)))
+(assert (or (bvuge adjusted (_ bv5000000000000 64))
+            (bvule adjusted multiple)
+            (= ((_ extract 0 0) adjusted) #b0)))
 (check-sat)
 (pop)

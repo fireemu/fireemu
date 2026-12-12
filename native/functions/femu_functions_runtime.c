@@ -104,6 +104,8 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_appcheck.h"
 #include "femu_config_port_source.h"
 #include "femu_crypto.h"
+#include "femu_fn_message_ids.h"
+#include "femu_ps_delivery.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
 #include "femu_ps_name.h"
@@ -316,7 +318,8 @@ struct femu_fn_runtime {
   uint64_t next_fs_event_seq;
   uint64_t next_st_event_seq;
   uint64_t next_auth_event_seq;
-  uint64_t next_pubsub_msg_seq;
+  uint64_t pubsub_message_position;
+  uint64_t pubsub_message_step;
   uint64_t next_sched_event_seq;
   bool catch_up_clock_sampled;
   bool catch_up_backlog_pending;
@@ -6838,12 +6841,13 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
 
     femu_fn_outbox_tx_t pub_tx;
     femu_fn_outbox_stage_begin(&pub_tx);
-    uint64_t trial_seq = rt->next_pubsub_msg_seq;
+    uint64_t trial_seq = rt->pubsub_message_position;
 
     for (size_t mi = 0U; mi < msg_cnt; mi++) {
       const femu_json_val_t *mobj = &single_arr[mi];
       char msg_id[32];
-      snprintf(msg_id, sizeof(msg_id), "%" PRIu64, ++trial_seq);
+      trial_seq = femu_fn_message_advance(trial_seq, rt->pubsub_message_step);
+      femu_ps_message_id(femu_fn_message_counter(trial_seq), msg_id);
       if (mi > 0U) fn_db_puts(&resp_ids, ",");
       fn_db_put_json_str(&resp_ids, msg_id, strlen(msg_id));
 
@@ -6917,7 +6921,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       return true;
     }
     rt_commit_trigger_batch(rt, &pub_tx);
-    rt->next_pubsub_msg_seq = trial_seq;
+    rt->pubsub_message_position = trial_seq;
     femu_arena_destroy(&arena);
     femu_fn_runtime_tick(rt);
     femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", resp_ids.buf, ka);
@@ -7084,11 +7088,21 @@ static bool rt_read_configured_manifest(const char *path, fn_dynbuf_t *text, cha
   return ok;
 }
 
+/* SplitMix64 as used by session_permutation in pubsub_message_id.rs. */
+static uint64_t rt_message_mix(uint64_t *state) {
+  *state = femu_ps_splitmix_next_state(*state);
+  uint64_t word = *state;
+  word = (word ^ (word >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  word = (word ^ (word >> 27)) * 0x94D049BB133111EBULL;
+  return word ^ (word >> 31);
+}
+
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
                                           const char *runner_script_override,
                                           char *const *runner,
                                           const char *manifest_path,
+                                          const uint64_t *message_seed,
                                           char *err_buf,
                                           size_t err_cap) {
   if (!srv || !functions_dir || functions_dir[0] == '\0') return NULL;
@@ -7104,6 +7118,19 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     free(abs_dir);
     return NULL;
   }
+  uint64_t seed;
+  if (message_seed != NULL) seed = *message_seed;
+  else if (!femu_crypto_random_bytes((uint8_t *)&seed, sizeof(seed))) {
+    free(abs_dir);
+    free(rt);
+    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "cannot initialize Functions message IDs");
+    return NULL;
+  }
+  uint64_t state = rt_message_mix(&seed);
+  /* Reduce before adding two so the all-ones word cannot overflow. */
+  uint64_t step = (rt_message_mix(&state) | 1ULL) % FEMU_PS_MESSAGE_ID_SPAN;
+  rt->pubsub_message_step = step % 5U == 0U ? step + 2U : step;
+  rt->pubsub_message_position = rt_message_mix(&state) % FEMU_PS_MESSAGE_ID_SPAN;
   rt->srv = srv;
   snprintf(rt->functions_dir, sizeof(rt->functions_dir), "%s", abs_dir);
   free(abs_dir);

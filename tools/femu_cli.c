@@ -1142,6 +1142,8 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
     if (o->firestore_rules == NULL) return false;
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
   }
+  cfg->has_functions_seed = c->has_functions_seed;
+  cfg->functions_seed = c->functions_seed;
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
   cfg->scheduler = c->scheduler;
   cfg->functions_max_running = c->functions_max_running;

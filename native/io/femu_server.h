@@ -72,6 +72,8 @@ typedef struct {
   femu_i128_t firestore_create_time;
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
+  bool has_functions_seed;
+  uint64_t functions_seed;
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;

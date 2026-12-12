@@ -4591,7 +4591,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     }
     char fn_err[256] = {0};
     srv->fn_rt = femu_fn_runtime_create(
-        srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest, fn_err,
+        srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
+        cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
       fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",

@@ -505,6 +505,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_boolean(view, "projects.requireDemoPrefix", NULL, cfg->require_demo_prefix);
   show_priority_text(view, "projects.unknownProjects", NULL, p->refuse_unknown_projects ? "refuse" : "serve");
 
+  show_priority_number(view, "daemon.seed", NULL, cfg->has_functions_seed ? cfg->functions_seed : 42U);
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
   if (cfg->firebase_json[0] == '\0') show_product_ports(view, cfg, NULL, NULL);
