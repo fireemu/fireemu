@@ -149,6 +149,9 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
  *   count drops to zero; `rebaseline` and `reset_state` skip slot lookup (`O(1) + O(U * K)`).
  * - Valid snapshot names are 1..`FEMU_BTREE_MAX_SNAP_NAME_LEN` bytes matching `[A-Za-z0-9._-]`. */
 femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name);
+/* Save a staged view in the destination's checkpoint table without replacing its live root.
+ * The checkpoint owns a reference independent of the caller's view. */
+femu_store_err_t femu_btree_checkpoint_view(femu_cow_btree_t *tree, femu_slice_t name, const femu_cow_btree_t *view);
 /* Checks the same name and slot limit as checkpoint without replacing any saved root. */
 femu_store_err_t femu_btree_check_checkpoint(const femu_cow_btree_t *tree, femu_slice_t name);
 femu_store_err_t femu_btree_restore(femu_cow_btree_t *tree, femu_slice_t name);

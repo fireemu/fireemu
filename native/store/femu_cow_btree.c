@@ -996,6 +996,11 @@ femu_store_err_t femu_btree_check_checkpoint(const femu_cow_btree_t *tree, femu_
 }
 
 femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name) {
+  return femu_btree_checkpoint_view(tree, name, tree);
+}
+
+femu_store_err_t femu_btree_checkpoint_view(femu_cow_btree_t *tree, femu_slice_t name, const femu_cow_btree_t *view) {
+  if (view == NULL) return FEMU_STORE_ERR_INVALID_INPUT;
   size_t slot;
   femu_store_err_t error = checkpoint_slot(tree, name, &slot);
   if (error != FEMU_STORE_OK) return error;
@@ -1007,9 +1012,9 @@ femu_store_err_t femu_btree_checkpoint(femu_cow_btree_t *tree, femu_slice_t name
     snapshot->name_len = (uint8_t)name.len;
     memcpy(snapshot->name, name.ptr, name.len);
   }
-  snapshot->root = node_retain(tree->root);
-  snapshot->entry_count = tree->entry_count;
-  snapshot->commit_version = tree->commit_version;
+  snapshot->root = node_retain(view->root);
+  snapshot->entry_count = view->entry_count;
+  snapshot->commit_version = view->commit_version;
   return FEMU_STORE_OK;
 }
 

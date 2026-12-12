@@ -194,6 +194,31 @@ void proof_cow_btree_snapshot_remove(void) {
   assert(tree.root == NULL);
 }
 
+/* Saving a filtered view replaces the old checkpoint, leaving the live tree and its revision untouched. */
+void proof_cow_btree_snapshot_view(void) {
+  uint8_t a = 1U, b = 2U, av = nondet_u8(), bv = nondet_u8();
+  femu_cow_btree_t live, view;
+  harness_tree(&live, harness_leaf(&a, &av, &b, &bv), 2U);
+  harness_tree(&view, harness_leaf(&a, &av, NULL, NULL), 1U);
+  view.commit_version = 8ULL;
+  femu_slice_t name = femu_slice_from_cstr("d");
+  femu_btree_node_t *original = live.root;
+  uint64_t epoch = live.epoch;
+  assert(femu_btree_checkpoint(&live, name) == FEMU_STORE_OK);
+  assert(femu_btree_checkpoint_view(&live, name, NULL) == FEMU_STORE_ERR_INVALID_INPUT);
+  assert(live.snapshots[0].root == original);
+  assert(femu_btree_checkpoint_view(&live, name, &view) == FEMU_STORE_OK);
+  assert(live.root == original && live.entry_count == 2U && live.commit_version == 1ULL && live.epoch == epoch);
+  assert(live.snapshots[0].root == view.root && live.snapshots[0].commit_version == 8ULL);
+  femu_btree_destroy(&view);
+  harness_expect(&live, &b, bv);
+  assert(femu_btree_restore(&live, name) == FEMU_STORE_OK);
+  assert(live.entry_count == 1U && live.commit_version == 8ULL);
+  harness_expect(&live, &a, av);
+  assert(!femu_btree_get(&live, femu_slice_from_bytes(&b, 1U), NULL));
+  femu_btree_destroy(&live);
+}
+
 /* Harness 3: Height-2 internal remove -> underfull leaf sibling borrow & merge/collapse -> OOM preservation */
 void proof_cow_btree_remove_rebalance(void) {
   uint8_t k0 = nondet_u8();

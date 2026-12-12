@@ -145,6 +145,7 @@ harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_empty 0 "" "
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_value 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_separator 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
+harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_view 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_checkpoint_admission 0 "" "--object-bits 12 --unwind 8 --unwindset memcmp.0:256"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
