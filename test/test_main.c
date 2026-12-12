@@ -25651,14 +25651,21 @@ static void storage_media_type_row(const char *profile_name, const char *record,
     reply = ao_send(&srv, port, "GET", target, "Authorization: Bearer owner\r\nRange: bytes=0-0\r\n", "", resp,
                     sizeof(resp));
     CHECK(strncmp(reply, "HTTP/1.1 206 ", 13U) == 0);
-    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && strcmp(value, "application/octet-stream") == 0);
+    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && value[0] == '\0');
+    body = strstr(reply, "\r\n\r\n");
+    CHECK(body != NULL && strcmp(body + 4, "o") == 0);
     for (unsigned with_alt = 0U; with_alt < 2U; with_alt++) {
       snprintf(target, sizeof(target), "%s%s", alias, with_alt ? "?alt=media" : "");
       reply = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
       CHECK(strncmp(reply, "HTTP/1.1 200 OK\r\n", 17U) == 0);
       body = strstr(reply, "\r\n\r\n");
-      CHECK(body != NULL && strcmp(body + 4, "old") == 0);
-      CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && strcmp(value, "application/octet-stream") == 0);
+      CHECK(body != NULL && og_header(reply, "Content-Type", value, sizeof(value)));
+      if (with_alt) {
+        CHECK(value[0] == '\0' && strcmp(body + 4, "old") == 0);
+      } else {
+        CHECK(strncmp(value, "application/json", 16U) == 0);
+        CHECK(strstr(body + 4, "\"contentType\":\"\"") != NULL || strstr(body + 4, "\"contentType\": \"\"") != NULL);
+      }
     }
     if (strcmp(profile_name, "Strict") == 0) {
       const char *firebase = "/v0/b/demo-app.appspot.com/o/media.txt?alt=media";

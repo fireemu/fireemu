@@ -2835,7 +2835,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_copy_content_type(void) {
   CHECK(s3_object(&s, "PUT", "long", "", request) == 200U);
   CHECK(s3_str_is(&s, "contentType", long_type));
   CHECK(s3_object(&s, "PUT", "long", "", "{\"contentType\":\"\"}") == 200U);
-  CHECK(s3_str_is(&s, "contentType", "application/octet-stream"));
+  CHECK(s3_str_is(&s, "contentType", ""));
+  CHECK(s3_object(&s, "GET", "long", "", "") == 200U);
+  CHECK(s3_str_is(&s, "contentType", ""));
 
   static const char *const fields[] = {"contentDisposition", "contentEncoding", "contentLanguage", "cacheControl"};
   for (size_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); ++i) {
