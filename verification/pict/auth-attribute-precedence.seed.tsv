@@ -17,3 +17,13 @@ Exact	Update	Absent	Clean
 Emulator	Update	Null	Clean
 Emulator	Batch	NegativeZero	Clean
 Strict	Update	Large	Clean
+Strict	Batch	Overflow	Clean
+Strict	Update	Overflow	Clean
+Strict	Batch	DeepOk	Clean
+Strict	Update	DeepOk	Clean
+Strict	Batch	Deep	Clean
+Strict	Update	Deep	Clean
+Strict	Batch	Depth127	Clean
+Strict	Update	Depth127	Clean
+Strict	Batch	Depth128	Clean
+Strict	Update	Depth128	Clean
