@@ -2,5 +2,7 @@
 Profile: strict, emulator
 Route: firebase, gcs
 Metadata: valid, absent, other, empty
-Data: valid, absent, other, empty
-Declared: absent, explicit, empty
+Data: valid, absent, other, empty, one, atLimit, aboveLimit
+Declared: absent, explicit, empty, null
+Fallback: no, yes
+IF [Fallback] = "yes" THEN [Route] = "gcs";

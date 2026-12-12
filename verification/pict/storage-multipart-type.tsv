@@ -1,79 +1,157 @@
-Profile	Route	Metadata	Data	Declared
-strict	firebase	valid	valid	absent
-strict	firebase	valid	absent	absent
-strict	firebase	valid	other	absent
-strict	firebase	absent	valid	absent
-strict	firebase	other	valid	absent
-strict	firebase	empty	empty	absent
-strict	firebase	valid	empty	absent
-strict	firebase	valid	empty	explicit
-strict	firebase	valid	valid	empty
-strict	firebase	absent	absent	explicit
-strict	gcs	valid	valid	absent
-strict	gcs	valid	absent	absent
-strict	gcs	valid	other	absent
-strict	gcs	absent	valid	absent
-strict	gcs	other	valid	absent
-strict	gcs	empty	empty	absent
-strict	gcs	valid	empty	absent
-strict	gcs	valid	empty	explicit
-strict	gcs	valid	valid	empty
-strict	gcs	absent	absent	explicit
-emulator	firebase	valid	valid	absent
-emulator	firebase	valid	absent	absent
-emulator	firebase	valid	other	absent
-emulator	firebase	absent	valid	absent
-emulator	firebase	other	valid	absent
-emulator	firebase	empty	empty	absent
-emulator	firebase	valid	empty	absent
-emulator	firebase	valid	empty	explicit
-emulator	firebase	valid	valid	empty
-emulator	firebase	absent	absent	explicit
-emulator	gcs	valid	valid	absent
-emulator	gcs	valid	absent	absent
-emulator	gcs	valid	other	absent
-emulator	gcs	absent	valid	absent
-emulator	gcs	other	valid	absent
-emulator	gcs	empty	empty	absent
-emulator	gcs	valid	empty	absent
-emulator	gcs	valid	empty	explicit
-emulator	gcs	valid	valid	empty
-emulator	gcs	absent	absent	explicit
-strict	firebase	empty	valid	explicit
-strict	firebase	absent	absent	absent
-emulator	firebase	empty	absent	absent
-emulator	gcs	absent	valid	empty
-strict	gcs	other	absent	empty
-strict	gcs	valid	absent	explicit
-strict	gcs	empty	other	empty
-emulator	gcs	empty	valid	absent
-emulator	firebase	empty	other	absent
-emulator	firebase	empty	empty	empty
-emulator	firebase	absent	other	empty
-emulator	firebase	valid	absent	empty
-emulator	firebase	other	other	empty
-emulator	gcs	empty	empty	explicit
-strict	gcs	absent	empty	empty
-strict	gcs	other	empty	empty
-strict	gcs	empty	absent	empty
-emulator	gcs	valid	valid	explicit
-emulator	gcs	valid	other	empty
-emulator	firebase	absent	empty	absent
-emulator	firebase	other	valid	empty
-emulator	firebase	valid	empty	empty
-emulator	firebase	other	absent	absent
-strict	firebase	empty	absent	explicit
-emulator	firebase	absent	empty	explicit
-strict	gcs	other	other	explicit
-emulator	firebase	other	valid	explicit
-emulator	firebase	other	empty	absent
-emulator	firebase	empty	other	explicit
-strict	firebase	empty	valid	empty
-strict	firebase	absent	absent	empty
-strict	gcs	valid	other	explicit
-emulator	gcs	other	other	absent
-strict	firebase	other	empty	explicit
-emulator	firebase	absent	valid	explicit
-strict	gcs	absent	other	explicit
-strict	firebase	absent	other	absent
-emulator	gcs	other	absent	explicit
+Profile	Route	Metadata	Data	Declared	Fallback
+strict	firebase	valid	valid	absent	no
+strict	firebase	valid	absent	absent	no
+strict	firebase	valid	other	absent	no
+strict	firebase	absent	valid	absent	no
+strict	firebase	other	valid	absent	no
+strict	firebase	empty	empty	absent	no
+strict	firebase	valid	empty	absent	no
+strict	firebase	valid	empty	explicit	no
+strict	firebase	valid	valid	empty	no
+strict	firebase	absent	absent	explicit	no
+strict	gcs	valid	valid	absent	no
+strict	gcs	valid	absent	absent	no
+strict	gcs	valid	other	absent	no
+strict	gcs	absent	valid	absent	no
+strict	gcs	other	valid	absent	no
+strict	gcs	empty	empty	absent	no
+strict	gcs	valid	empty	absent	no
+strict	gcs	valid	empty	explicit	no
+strict	gcs	valid	valid	empty	no
+strict	gcs	absent	absent	explicit	no
+emulator	firebase	valid	valid	absent	no
+emulator	firebase	valid	absent	absent	no
+emulator	firebase	valid	other	absent	no
+emulator	firebase	absent	valid	absent	no
+emulator	firebase	other	valid	absent	no
+emulator	firebase	empty	empty	absent	no
+emulator	firebase	valid	empty	absent	no
+emulator	firebase	valid	empty	explicit	no
+emulator	firebase	valid	valid	empty	no
+emulator	firebase	absent	absent	explicit	no
+emulator	gcs	valid	valid	absent	no
+emulator	gcs	valid	absent	absent	no
+emulator	gcs	valid	other	absent	no
+emulator	gcs	absent	valid	absent	no
+emulator	gcs	other	valid	absent	no
+emulator	gcs	empty	empty	absent	no
+emulator	gcs	valid	empty	absent	no
+emulator	gcs	valid	empty	explicit	no
+emulator	gcs	valid	valid	empty	no
+emulator	gcs	absent	absent	explicit	no
+strict	firebase	valid	one	absent	no
+strict	firebase	valid	atLimit	absent	no
+strict	firebase	valid	aboveLimit	absent	no
+strict	gcs	valid	one	absent	no
+strict	gcs	valid	atLimit	absent	no
+strict	gcs	valid	aboveLimit	absent	no
+strict	gcs	valid	valid	null	yes
+strict	gcs	valid	empty	null	yes
+strict	gcs	valid	one	null	yes
+strict	gcs	valid	aboveLimit	null	yes
+emulator	firebase	valid	one	absent	no
+emulator	firebase	valid	atLimit	absent	no
+emulator	firebase	valid	aboveLimit	absent	no
+emulator	gcs	valid	one	absent	no
+emulator	gcs	valid	atLimit	absent	no
+emulator	gcs	valid	aboveLimit	absent	no
+emulator	gcs	valid	valid	null	yes
+emulator	gcs	valid	empty	null	yes
+emulator	gcs	valid	one	null	yes
+emulator	gcs	valid	aboveLimit	null	yes
+strict	gcs	empty	absent	empty	yes
+emulator	firebase	empty	atLimit	empty	no
+emulator	gcs	empty	empty	explicit	yes
+strict	gcs	other	other	null	yes
+emulator	gcs	empty	one	empty	yes
+emulator	gcs	other	atLimit	explicit	yes
+strict	gcs	empty	atLimit	absent	yes
+emulator	gcs	valid	absent	empty	yes
+emulator	gcs	other	aboveLimit	absent	yes
+strict	firebase	valid	absent	null	no
+strict	firebase	empty	atLimit	explicit	no
+strict	gcs	other	valid	explicit	yes
+strict	firebase	other	atLimit	absent	no
+emulator	gcs	valid	aboveLimit	explicit	yes
+strict	gcs	valid	atLimit	explicit	yes
+emulator	firebase	empty	absent	explicit	no
+emulator	firebase	empty	valid	explicit	no
+emulator	gcs	other	valid	empty	yes
+emulator	gcs	empty	atLimit	null	no
+strict	firebase	other	absent	empty	no
+emulator	gcs	empty	other	null	yes
+emulator	firebase	other	atLimit	null	no
+emulator	gcs	absent	empty	explicit	yes
+emulator	gcs	other	absent	absent	yes
+strict	gcs	empty	valid	null	yes
+emulator	gcs	empty	absent	null	yes
+strict	gcs	empty	absent	absent	yes
+emulator	firebase	other	one	explicit	no
+strict	gcs	absent	aboveLimit	absent	yes
+strict	gcs	absent	absent	absent	yes
+strict	gcs	absent	other	explicit	yes
+strict	gcs	valid	atLimit	null	yes
+emulator	firebase	absent	atLimit	absent	no
+strict	firebase	other	aboveLimit	null	no
+strict	firebase	other	one	null	no
+emulator	gcs	other	absent	explicit	yes
+strict	firebase	empty	aboveLimit	null	no
+emulator	gcs	absent	other	absent	yes
+emulator	firebase	absent	aboveLimit	null	no
+emulator	gcs	absent	absent	empty	yes
+emulator	gcs	empty	valid	empty	no
+strict	gcs	absent	one	null	yes
+emulator	firebase	valid	other	explicit	no
+strict	gcs	absent	atLimit	null	yes
+emulator	firebase	valid	other	null	no
+emulator	gcs	empty	aboveLimit	absent	yes
+emulator	gcs	valid	absent	explicit	no
+emulator	firebase	absent	other	null	no
+strict	gcs	empty	aboveLimit	empty	yes
+strict	gcs	valid	empty	empty	yes
+strict	gcs	other	empty	absent	yes
+strict	firebase	empty	other	explicit	no
+emulator	firebase	other	aboveLimit	empty	no
+strict	firebase	other	valid	null	no
+strict	firebase	other	aboveLimit	explicit	no
+emulator	firebase	other	empty	null	no
+strict	firebase	empty	one	explicit	no
+strict	gcs	empty	one	null	no
+emulator	firebase	other	other	absent	no
+strict	firebase	valid	one	empty	no
+strict	gcs	other	other	explicit	yes
+emulator	gcs	valid	other	empty	yes
+emulator	gcs	other	one	absent	yes
+emulator	gcs	empty	one	absent	yes
+strict	gcs	other	atLimit	empty	yes
+emulator	gcs	absent	atLimit	explicit	yes
+strict	firebase	absent	valid	empty	no
+strict	gcs	other	empty	explicit	no
+strict	gcs	valid	valid	explicit	yes
+strict	firebase	absent	empty	empty	no
+emulator	gcs	empty	empty	empty	yes
+emulator	gcs	absent	aboveLimit	empty	yes
+strict	firebase	absent	other	empty	no
+strict	gcs	absent	empty	absent	no
+strict	gcs	absent	valid	null	yes
+strict	gcs	absent	aboveLimit	explicit	yes
+emulator	gcs	absent	one	explicit	no
+strict	gcs	valid	atLimit	empty	yes
+emulator	gcs	absent	valid	explicit	yes
+strict	gcs	other	empty	empty	no
+emulator	gcs	valid	one	explicit	yes
+emulator	firebase	absent	one	absent	no
+strict	gcs	absent	one	empty	yes
+emulator	gcs	empty	valid	absent	yes
+strict	firebase	other	absent	null	no
+strict	gcs	absent	atLimit	empty	no
+strict	gcs	empty	aboveLimit	explicit	yes
+strict	gcs	absent	empty	null	yes
+emulator	firebase	empty	other	absent	no
+strict	gcs	other	one	empty	no
+emulator	gcs	other	other	empty	yes
+emulator	gcs	empty	empty	null	no
+strict	gcs	empty	other	empty	yes
+emulator	gcs	valid	aboveLimit	empty	yes
+emulator	gcs	valid	aboveLimit	absent	yes
+strict	firebase	absent	absent	null	no
