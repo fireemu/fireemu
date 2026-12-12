@@ -1440,7 +1440,18 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_double_output(void) {
   };
   for (size_t i = 0U; i < sizeof(kGeo) / sizeof(kGeo[0]); i++) {
     (void)snprintf(body, sizeof(body), "{\"fields\":{\"g\":{\"geoPointValue\":%s}}}", kGeo[i].in);
-    CHECK(mf_req(&e, "PATCH", FSC_DOCS "/dbl/g", "", body) == 200U);
+    char path[128];
+    (void)snprintf(path, sizeof(path), FSC_DOCS "/dbl/g%zu", i);
+    CHECK(mf_req(&e, "PATCH", path, "", body) == 200U);
+    CHECK(fsc_has(e.rb, kGeo[i].out));
+    /* The same stored coordinate keeps its original representation on a no-op write. */
+    if (i >= 3U) {
+      CHECK(mf_req(&e, "PATCH", FSC_DOCS "/dbl/zero", "", body) == 200U);
+      CHECK(fsc_has(e.rb, kGeo[3].out));
+      CHECK(mf_req(&e, "GET", FSC_DOCS "/dbl/zero", "", NULL) == 200U);
+      CHECK(fsc_has(e.rb, kGeo[3].out));
+      CHECK(mf_req(&e, "GET", path, "", NULL) == 200U);
+    }
     if (!fsc_has(e.rb, kGeo[i].out)) fprintf(stderr, "  geo point %s: %.*s\n", kGeo[i].in, (int)e.rb.len, (const char *)e.rb.ptr);
     CHECK(fsc_has(e.rb, kGeo[i].out));
   }

@@ -13259,7 +13259,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                "Host: localhost\r\nConnection: close\r\n\r\n");
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "\"task-1\"") != NULL &&
-        strstr((const char *)resp, "eventarc-us-central1-ontopicmsg-") != NULL);
+        strstr((const char *)resp, "projects/demo-m7/subscriptions/emulator-sub-jobs") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/projects/demo-m7/databases/(default)/documents/cron_runs/latest HTTP/1.1\r\n"
