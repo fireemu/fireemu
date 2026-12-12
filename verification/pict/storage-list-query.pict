@@ -1,0 +1,5 @@
+Profile: emulator, strict
+API: firebase, gcs
+Noise: none, edge, beyond
+Query: plus, size, token, prefix, delimiter, badUtf8, malformed, emptyToken, zero, encodedKey, versions, filters
+IF [API] = "firebase" THEN [Query] NOT IN {"versions", "filters"};
