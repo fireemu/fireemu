@@ -308,13 +308,13 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_listing(void) {
         200U);
   CHECK(mauth_has(m, "\"localId\":\"u2\"") && mauth_has(m, "\"localId\":\"u3\"") && !mauth_has(m, "\"localId\":\"u1\""));
 
-  /* `limit`: zero lists nothing, a negative number is refused. */
+  /* Emulator ignores paging even when the page is empty or the supplied value is invalid. */
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"limit\":0}") == 200U);
-  CHECK(mauth_array_len(m, "userInfo") == 0U);
+  CHECK(mauth_array_len(m, "userInfo") == 3U);
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"limit\":1}") == 200U);
-  CHECK(mauth_array_len(m, "userInfo") == 1U);
-  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"limit\":-1}") == 400U);
-  CHECK(mauth_has(m, "INVALID_LIMIT"));
+  CHECK(mauth_array_len(m, "userInfo") == 3U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"limit\":-1}") == 200U);
+  CHECK(mauth_array_len(m, "userInfo") == 3U);
   /* `order`: DESC as a string reverses the listing. */
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"order\":\"DESC\"}") == 200U);
   CHECK(mauth_array_len(m, "userInfo") == 3U);
@@ -329,7 +329,13 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_listing(void) {
     const char *c = strstr(m->body, "\"localId\":\"u3\"");
     CHECK(a != NULL && c != NULL && a < c);
   }
-  /* `expression`: at most 128 clauses; a null value is no filter value; a string value at most 4096 bytes. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1:queryAccounts",
+                  "{\"expression\":[{}],\"returnUserInfo\":false,\"limit\":-1}") == 501U);
+  CHECK(mauth_has(m, "\"status\":\"NOT_IMPLEMENTED\"") && mauth_has(m, "\"reason\":\"unimplemented\""));
+  CHECK(!mauth_has(m, "recordsCount") && !mauth_has(m, "userInfo"));
+
+  femu_profile_set(&m->svc.profile, FEMU_PROFILE_STRICT);
+  /* Strict expressions have at most 128 clauses; a null value is no filter value; a string value at most 4096 bytes. */
   static char big[16384];
   size_t o = 0U;
   o += (size_t)snprintf(big + o, sizeof(big) - o, "{\"expression\":[");
@@ -339,21 +345,21 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_listing(void) {
   CHECK(mauth_array_len(m, "userInfo") == 1U);
   snprintf(big + o, sizeof(big) - o, ",{\"userId\":\"u2\"}]}");
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", big) == 400U);
-  CHECK(mauth_has(m, "INVALID_EXPRESSION"));
+  CHECK(mauth_has(m, "invalid expression array"));
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query",
                   "{\"expression\":[{\"email\":null,\"userId\":\"u1\"}]}") == 200U);
   CHECK(mauth_array_len(m, "userInfo") == 1U);
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"expression\":[{\"userId\":7}]}") == 400U);
-  CHECK(mauth_has(m, "INVALID_EXPRESSION"));
+  CHECK(mauth_has(m, "invalid expression selector"));
   o = (size_t)snprintf(big, sizeof(big), "{\"expression\":[{\"userId\":\"");
   memset(big + o, 'x', 4096U);
   snprintf(big + o + 4096U, sizeof(big) - o - 4096U, "\"}]}");
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", big) == 200U);
-  CHECK(mauth_array_len(m, "userInfo") == 0U);
+  CHECK(mauth_has(m, "\"recordsCount\":\"0\"") && !mauth_has(m, "userInfo"));
   memset(big + o, 'x', 4097U);
   snprintf(big + o + 4097U, sizeof(big) - o - 4097U, "\"}]}");
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", big) == 400U);
-  CHECK(mauth_has(m, "INVALID_EXPRESSION"));
+  CHECK(mauth_has(m, "invalid expression selector"));
   mauth_close(m);
 }
 
@@ -860,7 +866,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_lookup_lists(void) {
   mauth_close(m);
 }
 
-/* `accounts:query` reads `limit` and `offset` as non-negative numbers or decimal strings. */
+/* Both aliases ignore paging in emulator mode. Strict validates the fields and counts only the page. */
 static FEMU_TEST_NOINLINE void test_mut_auth_query_paging(void) {
   mauth_t *m = mauth_open();
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate",
@@ -872,16 +878,31 @@ static FEMU_TEST_NOINLINE void test_mut_auth_query_paging(void) {
     const char *first;
   } kQueries[] = {
       {"{\"limit\":\"1\"}", 200U, 1U, "q1"},
-      {"{\"limit\":\"x\"}", 400U, 0U, "INVALID_LIMIT"},
-      {"{\"limit\":true}", 400U, 0U, "INVALID_LIMIT"},
+      {"{\"limit\":\"x\"}", 400U, 0U, "invalid limit"},
+      {"{\"limit\":true}", 400U, 0U, "invalid limit"},
       {"{\"offset\":1}", 200U, 2U, "q2"},
       {"{\"offset\":\"2\"}", 200U, 1U, "q3"},
       {"{\"offset\":0}", 200U, 3U, "q1"},
-      {"{\"offset\":-1}", 400U, 0U, "INVALID_OFFSET"},
-      {"{\"offset\":\"-1\"}", 400U, 0U, "INVALID_OFFSET"},
-      {"{\"offset\":1.5}", 400U, 0U, "INVALID_OFFSET"},
-      {"{\"returnUserInfo\":false,\"offset\":1}", 400U, 0U, "INVALID_PAGE_SELECTION"},
+      {"{\"offset\":-1}", 500U, 0U, "INTERNAL"},
+      {"{\"offset\":\"-1\"}", 500U, 0U, "INTERNAL"},
+      {"{\"offset\":1.5}", 400U, 0U, "invalid offset"},
+      {"{\"returnUserInfo\":false,\"offset\":1}", 400U, 0U, "limit and offset require returnUserInfo"},
   };
+  for (size_t i = 0U; i < sizeof(kQueries) / sizeof(kQueries[0]); i++) {
+    CHECK(mauth_req(m, true, "POST", "/v1/projects/p1:queryAccounts", kQueries[i].body) == 200U);
+    CHECK(mauth_has(m, "\"recordsCount\":\"3\""));
+    if (strstr(kQueries[i].body, "returnUserInfo") != NULL) CHECK(!mauth_has(m, "userInfo"));
+    else CHECK(mauth_array_len(m, "userInfo") == 3U);
+  }
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query",
+                  "{\"expression\":{},\"returnUserInfo\":\"false\",\"order\":\"desc\"}") == 200U);
+  CHECK(mauth_array_len(m, "userInfo") == 3U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "[]") == 200U);
+  CHECK(mauth_array_len(m, "userInfo") == 3U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1:queryAccounts", "{") == 400U);
+  CHECK(mauth_has(m, "INVALID_JSON_PAYLOAD"));
+
+  femu_profile_set(&m->svc.profile, FEMU_PROFILE_STRICT);
   for (size_t i = 0U; i < sizeof(kQueries) / sizeof(kQueries[0]); i++) {
     CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", kQueries[i].body) == kQueries[i].status);
     if (kQueries[i].status == 200U) {
@@ -1846,6 +1867,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_project_account_routes(void) {
       {"[{\"userId\":\"k\"}]", 1U},
       {"[{\"userId\":\"z\"}]", 0U},
   };
+  femu_profile_set(&m->svc.profile, FEMU_PROFILE_STRICT);
   for (size_t i = 0U; i < sizeof(kExpr) / sizeof(kExpr[0]); i++) {
     snprintf(req, sizeof(req), "{\"expression\":%s}", kExpr[i].expr);
     CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", req) == 200U);

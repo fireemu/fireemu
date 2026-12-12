@@ -490,13 +490,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
     CHECK(!sac_has(&e, "q-carol"));
     sac_close(&e);
   }
-  /* The emulator profile counts every match and always answers the list. */
+  /* The emulator profile ignores sort fields and page selection and rejects any nonempty expression array. */
   sac_env_t e;
   sac_open(&e, SAC_EMULATOR);
   sa5_query_fixture(&e);
-  CHECK(sa5_query(&e, "{\"limit\":\"0\"}") == 200U && sac_body_is(&e, "{\"recordsCount\":\"5\",\"userInfo\":[]}"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"limit\":\"0\"}"), "q1,q2,q3,q4,q5"));
+  CHECK(sac_has(&e, "\"recordsCount\":\"5\""));
   CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}"), "q1,q2,q3,q4,q5"));
-  CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}"), "q2,q3"));
+  CHECK(sa5_order(&e, sa5_query(&e, "{\"sortBy\":\"USER_EMAIL\",\"order\":\"DESC\",\"offset\":1}"), "q5,q4,q3,q2,q1"));
+  CHECK(sa5_query(&e, "{\"expression\":[{\"userId\":\"q2\"},{\"userId\":\"q3\"}]}") == 501U);
+  CHECK(sac_body_is(&e, "{\"error\":{\"code\":501,\"errors\":[{\"message\":\"expression is not implemented.\",\"reason\":\"unimplemented\"}],"
+                        "\"message\":\"expression is not implemented.\",\"status\":\"NOT_IMPLEMENTED\"}}"));
   sac_close(&e);
 }
 

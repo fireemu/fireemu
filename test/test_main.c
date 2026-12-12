@@ -10108,18 +10108,18 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
                         femu_slice_from_cstr(rt_req), xh, &xhc, &rbody) == 400U &&
         strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
 
-  /* 6. Admin `accounts:query` `expression` union, field priority (`email > phoneNumber > userId`), & validation */
+  /* 6. Emulator admin queries ignore paging and reject any nonempty expression. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"returnUserInfo\":false,\"limit\":1}"),
-                        xh, &xhc, &rbody) == 400U);
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(strstr((const char *)rbody.ptr, "recordsCount") != NULL && strstr((const char *)rbody.ptr, "userInfo") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"unknownField\":\"x\"}]}"),
-                        xh, &xhc, &rbody) == 400U);
-  /* Item 1 prioritizes `email` over conflicting `userId`; Item 2 unions `phoneNumber` (generated uid #6) => 2 matches! */
+                        xh, &xhc, &rbody) == 501U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"no-such-user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
-                        xh, &xhc, &rbody) == 200U &&
-        strstr((const char *)rbody.ptr, "\"recordsCount\":\"2\"") != NULL);
+                        xh, &xhc, &rbody) == 501U);
+  CHECK(strstr((const char *)rbody.ptr, "expression is not implemented.") != NULL);
 
   /* 7. Storage `/v0` resumable declared total length, Rules denial (`FEMU_ST_UPLOAD_DENIED`), & `PATCH` `downloadTokens` merge */
   uint32_t rl = 0U, rc = 0U;
