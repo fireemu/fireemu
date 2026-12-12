@@ -38,6 +38,7 @@
 #include "femu_server.h"
 #include "femu_control_sessions.h"
 #include "femu_services.h"
+#include "femu_services_internal.h"
 #include "femu_pipeline_pal.h"
 #include "femu_slice.h"
 #include "femu_wire.h"
@@ -20247,6 +20248,44 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
     femu_arena_destroy(&scratch);
   }
   CHECK(used[0] == used[1]);
+  const struct { const char *request; const char *detail; bool conversion_error; bool needs_storage; } capped_cases[] = {
+    {"{\"writes\":[{},{\"verify\":\"" FSC_NAME "/batch/last\"}]}", "empty write operation", false, false},
+    {"{\"writes\":[{},{\"verify\":\"" FSC_NAME "/batch/last\",\"delete\":\"" FSC_NAME "/batch/last\"}]}",
+     "Payload isn't valid for request.", true, false},
+    {"{\"writes\":[{},{\"update\":{\"name\":\"" FSC_NAME "/batch/last\",\"fields\":{\"v\":{\"integerValue\":1}}}}]}",
+     "empty write operation", false, true},
+  };
+  for (size_t i = 0U; i < sizeof(capped_cases) / sizeof(capped_cases[0]); ++i) {
+    femu_arena_t scratch;
+    CHECK(femu_arena_init(&scratch, 65536U));
+    CHECK(fsc_req(&svc, &scratch, now, "POST", FSC_DOCS ":batchWrite", "", "owner", capped_cases[i].request, &body) == 400U);
+    CHECK(svc.fs_err_detail && strcmp(svc.fs_err_detail, capped_cases[i].detail) == 0);
+    const size_t request_bytes = scratch.total_used;
+    femu_arena_reset_state(&scratch);
+    uint16_t status = 0U;
+    const char *reason = NULL, *content_type = NULL;
+    CHECK(femu_services_reply_json_err(&scratch, 400U, "Bad Request", "INVALID_ARGUMENT", capped_cases[i].detail,
+                                      &status, &reason, &content_type, &body));
+    CHECK(status == 400U);
+    /* The ordinary refusal allocates its response and copies any diagnostic from the scratch arena. */
+    const size_t detail_bytes = capped_cases[i].conversion_error
+                                  ? (size_t)femu_align_up_u64(strlen(capped_cases[i].detail) + 1U, 8U) : 0U;
+    CHECK(request_bytes > scratch.total_used + detail_bytes);
+    const size_t conversion_bytes = request_bytes - scratch.total_used - detail_bytes;
+    femu_arena_destroy(&scratch);
+
+    CHECK(femu_arena_init_bounded(&scratch, conversion_bytes, conversion_bytes));
+    /* At this budget response serialization still needs space. Check the refusal before serialization. */
+    CHECK(fsc_req(&svc, &scratch, now, "POST", FSC_DOCS ":batchWrite", "", "owner", capped_cases[i].request, &body) == 500U);
+    CHECK(fsc_has(body, "Out of memory") && scratch.total_used == conversion_bytes);
+    if (capped_cases[i].needs_storage) {
+      CHECK(svc.fs_err_detail == NULL);
+    } else {
+      CHECK(svc.fs_err_detail_code == FEMU_SVC_ERR_INVALID_ARGUMENT);
+      CHECK(svc.fs_err_detail && strcmp(svc.fs_err_detail, capped_cases[i].detail) == 0);
+    }
+    femu_arena_destroy(&scratch);
+  }
   femu_json_val_t parsed;
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"z\":1,\"a\":2,\"z\":3}"), &arena, &parsed) == FEMU_JSON_OK);
   const femu_json_member_t *items = parsed.u.object_val.members;
