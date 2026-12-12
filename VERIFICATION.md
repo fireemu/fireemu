@@ -820,3 +820,11 @@ FemuRtdbTail specifies the prefix encoding for one mandatory copy followed by an
 ### Functions event tracing
 
 PAL checks which event types carry a trace header, the nonzero test for identifier digits and the closing offset computed from the payload size and endpoint bytes. CBMC exercises the production byte reader with bounded payloads. FunctionsEventTrace checks that each eligible dispatch uses a fresh identity in the model, that retries leave queued data unchanged and that other deliveries carry no trace. The model assumes fresh identifiers. Randomness and SDK behavior remain outside the proof. The differential runner observes the SDK callbacks and checks the trace format and retry behavior.
+
+### Account attributes, gRPC partitions and clock notifications
+
+Account management reads preserve the submitted attribute text, including whitespace, key order and an explicit empty object. The scalar proof and CBMC check which supplied values must be parsed. AuthAttributeText checks two successive edits and the preservation of the last successful value. The CLI tests compare the spelling and error responses with Rust. These checks do not prove the complete error ordering of the account API.
+
+For gRPC PartitionQuery, PAL and CBMC check the scope and ordering decisions. FirestoreGrpcPartition checks that index errors precede pagination and that only eligible queries proceed. The gRPC comparison covers the public responses to selector, direction, ordering and cursor combinations, including long field paths.
+
+The server notifies Pub/Sub after publishing a clock change. PAL checks the delivery poll decision. CBMC checks the listener slots and arguments, the order of the expiration and delivery notifications and the wake-up decision using stubs at the clock and expiration boundaries. PubsubSnapshotClock checks that expired state cannot reappear after a rewind and that pending delivery is revisited. Public tests cover retention and snapshot deadlines in default and named sessions. Internal Pub/Sub timestamps still saturate at the signed 64-bit nanosecond limits.

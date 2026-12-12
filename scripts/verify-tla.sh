@@ -336,6 +336,9 @@ schedule_tlc_violation CliAuthFileDefaults clock Defaults
 schedule_tlc CliAuthFileProviders "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileProviders partial Preserved
 schedule_tlc_violation CliAuthFileProviders reorder Ordered
+schedule_tlc AuthAttributeText "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthAttributeText drop Original
+schedule_tlc_violation AuthAttributeText stale Original
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
@@ -364,6 +367,9 @@ schedule_tlc_violation StorageEventData early_payload EventMetadata
 schedule_tlc_violation StorageEventData silent_mint TokenUpdate
 schedule_tlc FirestorePartitionUnary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePartitionUnary skip IndexBeforePage
+schedule_tlc FirestoreGrpcPartition "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreGrpcPartition skip IndexFirst
+schedule_tlc_violation FirestoreGrpcPartition late Allowed
 schedule_tlc RtdbRegexRuns "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRegexRuns fixedTarget SameSubset
 schedule_tlc_violation RtdbRegexRuns missingEnd SameSubset
@@ -388,6 +394,9 @@ schedule_tlc PubsubProjectReset "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubProjectReset scope Scope
 schedule_tlc_violation PubsubProjectReset partial Whole
 schedule_tlc_violation PubsubProjectReset links Attachments
+schedule_tlc PubsubSnapshotClock "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubSnapshotClock skip Expired
+schedule_tlc_violation PubsubSnapshotClock noWake Wake
 schedule_tlc ListenBoundary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenBoundary EarlyAdd Consistent
 schedule_tlc_violation ListenBoundary LateClose LastVersion
