@@ -3206,6 +3206,14 @@ static void sa5_cli_phone_provider_artifacts(void) {
     CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
     CHECK(femu_slice_eq(output, published));
   }
+  CHECK(sa5_ok(&restored, sac_owner_post(&restored, kSa5Update, "{\"localId\":\"phone-user\",\"deleteProvider\":[\"phone\"]}")));
+  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+  CHECK(!fsc_has(output, "\"providerUserInfo\"") && !fsc_has(output, "\"phoneNumber\""));
+  femu_slice_t index;
+  CHECK(!femu_btree_get(&restored.svc.auth_store, femu_slice_from_cstr("phone/"), &index));
+  CHECK(sa5_ok(&restored, sac_owner_post(&restored, kSa5Update, "{\"localId\":\"phone-user\",\"phoneNumber\":\"+15550100303\"}")));
+  CHECK(femu_btree_get(&restored.svc.auth_store, femu_slice_from_cstr("phone/+15550100303"), &index));
+  CHECK(femu_slice_eq(index, femu_slice_from_cstr("phone-user")));
   sac_close(&restored);
   sac_close(&e);
 }
