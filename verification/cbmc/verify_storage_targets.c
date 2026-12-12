@@ -10,7 +10,10 @@ femu_cel_ruleset_t *nondet_rule(void);
 /* A sorted table of up to four distinct one-byte bucket names, with two opaque releases.
  * An arbitrary empty, single-byte or longer query must return precisely the matching release. */
 void proof_storage_targets(void) {
-  femu_storage_binding_t bindings[4];
+  /* Give each key its own symbolic byte at construction. This avoids nested array updates in the SSA. */
+  femu_storage_binding_t bindings[4] = {
+      {.name = {nondet_byte()}}, {.name = {nondet_byte()}}, {.name = {nondet_byte()}}, {.name = {nondet_byte()}},
+  };
   femu_cel_ruleset_t *rules[2];
   unsigned count = nondet_uint();
   __CPROVER_assume(count <= 4U);
@@ -22,11 +25,10 @@ void proof_storage_targets(void) {
   __CPROVER_assume(len <= sizeof(name));
   const femu_cel_ruleset_t *expected = NULL;
   for (unsigned i = 0U; i < count; ++i) {
-    uint8_t byte = nondet_byte();
+    uint8_t byte = bindings[i].name[0];
     __CPROVER_assume(byte >= 'a' && byte <= 'z');
     if (i != 0U) __CPROVER_assume(bindings[i - 1U].name[0] < byte);
     unsigned target = nondet_bool() ? 0U : 1U;
-    bindings[i].name[0] = byte;
     bindings[i].len = 1U;
     bindings[i].target = target;
     if (len == 1U && byte == name[0]) expected = rules[target];
