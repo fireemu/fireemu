@@ -37,7 +37,10 @@ def exercise(host, index, case):
     missing = str(random.Random(index).randrange(1 << 63, (1 << 64) - 1))
     assert missing not in (old, latest)
     value = {"omitted": None, "old": old, "latest": latest, "missing": missing, "empty": "", "negative": "-1",
-             "overflow": str(1 << 64), "maximum": str((1 << 64) - 1), "plus": "%2B" + old}[case["Selector"]]
+             "overflow": str(1 << 64), "maximum": str((1 << 64) - 1), "plus": "%2B" + old,
+             "repeated": f"{latest}&other=x&source%47eneration={old}", "lastEmpty": f"{old}&sourceGeneration=",
+             "tail": "-1&" + "other=x&" * 32 + f"sourceGeneration={old}",
+             "quoted": "%22%5C%09%0A%00", "text": "bad"}[case["Selector"]]
     query = "" if value is None else f"?sourceGeneration={value}"
     path = f"{BASE}/o/{source}/{case['Verb']}/b/{BUCKET}/o/{destination}{query}"
     status, _, body = request(host, "POST", path, b"{}", JSON)

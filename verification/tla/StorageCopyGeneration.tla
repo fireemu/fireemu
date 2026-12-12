@@ -16,7 +16,7 @@ InitialStore == [source |-> InitialLive, other |-> 3]
 
 Init ==
   /\ profile \in {"strict", "emulator"}
-  /\ selector \in {"omitted", "old", "latest", "missing", "invalid"}
+  /\ selector \in {"omitted", "old", "latest", "missing", "invalid", "latestThenOld", "oldThenInvalid"}
   /\ deleted \in BOOLEAN
   /\ sameName \in BOOLEAN
   /\ phase = "start"
@@ -28,7 +28,10 @@ Init ==
 
 Read ==
   /\ phase = "start"
-  /\ LET param == IF IgnoreSelector /\ profile = "emulator" THEN "omitted" ELSE selector
+  /\ LET last == CASE selector = "latestThenOld" -> "old"
+                   [] selector = "oldThenInvalid" -> "invalid"
+                   [] OTHER -> selector
+         param == IF IgnoreSelector /\ profile = "emulator" THEN "omitted" ELSE last
          number == CASE param = "omitted" -> live.source
                      [] param = "old" -> 1
                      [] param = "latest" -> 2
@@ -52,9 +55,9 @@ Spec == Init /\ [][Next]_vars
 
 Selection ==
   phase # "start" =>
-    CASE selector = "invalid" -> status = 400
+    CASE selector \in {"invalid", "oldThenInvalid"} -> status = 400
       [] selector = "missing" \/ (selector = "omitted" /\ deleted) -> status = 404
-      [] OTHER -> status = 200 /\ selected = (IF selector = "old" THEN 1 ELSE 2)
+      [] OTHER -> status = 200 /\ selected = (IF selector \in {"old", "latestThenOld"} THEN 1 ELSE 2)
 
 NoWriteOnError ==
   status \in {400, 404} => live = InitialStore /\ archive = InitialArchive /\ events = <<>>

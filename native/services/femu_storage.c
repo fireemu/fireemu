@@ -6957,19 +6957,13 @@ static bool se_pre_refuse(se_ctx_t *c, se_pre_outcome_t outcome, bool media) {
   return se_prod_gcs_err(c, 412U, femu_slice_from_cstr(k_msg), "conditionNotMet", "header", "If-Match");
 }
 
-/* GCS generation selectors use Rust's u64::from_str rules in both profiles. */
-static bool se_u64_param(se_ctx_t *c, const char *key, bool *has, uint64_t *value) {
-  femu_slice_t raw;
-  *has = se_q(c, key, &raw);
-  if (!*has) return true;
-  if (se_parse_usize(raw, value)) return true;
-  (void)se_gcs_err(c, 400U, se_fmt(c, "invalid %s: \"%.*s\"", key, (int)raw.len, (const char *)raw.ptr), "invalid");
-  return false;
-}
-
 /* The GCS `generation` selector. */
 static bool se_generation_param(se_ctx_t *c, bool *has, uint64_t *gen) {
-  return se_u64_param(c, "generation", has, gen);
+  femu_slice_t raw;
+  *has = se_q(c, "generation", &raw);
+  if (!*has || se_parse_usize(raw, gen)) return true;
+  (void)se_gcs_err(c, 400U, se_fmt(c, "invalid generation: \"%.*s\"", (int)raw.len, (const char *)raw.ptr), "invalid");
+  return false;
 }
 
 /* `is_recorded_text_plain`: `text/plain` exactly (any case, spaces around), with no parameter or one `charset=utf-8`. */
@@ -7492,6 +7486,31 @@ static bool se_copy_crosses_projects_refused(se_ctx_t *c, femu_slice_t src_bucke
   return true;
 }
 
+static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s);
+
+/* Rust collects form-decoded pairs into a map, so the last occurrence wins in both profiles. */
+static const femu_slice_t *se_copy_source_value(const femu_st_query_t *query) {
+  for (size_t i = query->count; i > 0U; i--) {
+    if (se_is(query->names[i - 1U], "sourceGeneration")) return &query->values[i - 1U];
+  }
+  return NULL;
+}
+
+static bool se_copy_source_generation(se_ctx_t *c, bool *has, uint64_t *generation) {
+  *has = false;
+  if (c->req->query_raw.len == 0U) return true;
+  femu_st_query_t query;
+  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &query)) return se_oom(c) && false;
+  const femu_slice_t *value = se_copy_source_value(&query);
+  if (value == NULL) return true;
+  *has = true;
+  if (se_parse_usize(*value, generation)) return true;
+  femu_slice_t quoted = se_debug_quote(c, *value);
+  femu_slice_t message = se_fmt(c, "invalid sourceGeneration: %.*s", (int)quoted.len, (const char *)quoted.ptr);
+  (void)se_gcs_err(c, 400U, message, "invalid");
+  return false;
+}
+
 static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t src_bucket,
                         femu_slice_t src_name,
@@ -7512,7 +7531,7 @@ static bool se_gcs_copy(se_ctx_t *c,
    * (reference `gcs_copy`: `precondition_named(.., "ifSource")`, `precondition`); the official emulator reads none. */
   se_pre_t source_pre, dst_pre;
   if (!se_preconditions(c, "ifSource", &source_pre) || !se_preconditions(c, "if", &dst_pre)) return true;
-  if (!se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
+  if (!se_copy_source_generation(c, &has_source_gen, &source_gen)) return true;
   /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
   if (!(has_source_gen ? se_load_generation(c, src_bucket, src_name, source_gen, &src, &found)
                        : se_load(c, src_bucket, src_name, &src, &found))) {

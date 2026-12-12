@@ -724,8 +724,11 @@ static void s3_copy_source_generation(bool strict) {
   /* Restoring an old generation: copy it over the live name. */
   uint64_t one = s3_upload(&s, "o.txt", "one");
   uint64_t two = s3_upload(&s, "o.txt", "two");
+  /* A generation selector for an ordinary GET does not select the copy source. */
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/live.txt?generation=%" PRIu64, one);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U && s3_media_is(&s, "live.txt", "", "two"));
   (void)s3_drain();
-  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64, one);
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64 "&other=1", one);
   CHECK(s3_call(&s, "POST", target, "{}") == 200U);
   uint64_t restored = s3_gen_of(s3_body(&s));
   CHECK(restored > two && !s3_has(&s, "timeDeleted"));
@@ -755,6 +758,14 @@ static void s3_copy_source_generation(bool strict) {
   CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/copy.txt", "{}") == 404U);
   CHECK(s3_call(&s, "POST", target, "{}") == 200U);
   CHECK(s3_media_is(&s, "copy.txt", "", "two"));
+  /* The last decoded sourceGeneration wins, even when an earlier value is invalid. */
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/copy.txt?sourceGeneration=-1&source%%47eneration=%" PRIu64, one);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  CHECK(s3_media_is(&s, "copy.txt", "", "one"));
+  (void)s3_drain();
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/copy.txt?sourceGeneration=1&sourceGeneration=%22%00", "{}") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "invalid sourceGeneration: \"\\\"\\0\""));
+  CHECK(s3_events_are("") && s3_media_is(&s, "copy.txt", "", "one"));
   s2_close(&s);
 }
 
