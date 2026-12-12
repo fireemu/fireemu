@@ -1,0 +1,123 @@
+"""Compare Auth batchCreate duplicate precedence and visible account changes with Rust."""
+
+import argparse
+from collections import defaultdict
+import csv
+import json
+from pathlib import Path
+import tempfile
+
+from cli_auth_exact_sidecar import profile
+from cli_auth_file_roundtrip import ROOT, request, running
+
+
+def trial(address, index, case):
+    prefix = f"case{index}"
+    first, second = {"localId": prefix + "-one"}, {"localId": prefix + "-two"}
+    email = f"{prefix}@example.test"
+    previous = {"localId": prefix + "-old", "email": f"old-{email}"}
+    status, body = request(address, ":batchCreate", {"users": [previous]})
+    assert status == 200 and not body.get("error"), body
+    rows = [first, second]
+    key = case["Keys"]
+    if key in ("Email", "Combined", "Fold", "EmptyEmail", "EmailOrder"):
+        first["email"] = "" if key == "EmptyEmail" else email
+        second["email"] = email.upper() if key == "Fold" else first["email"]
+        if key == "EmailOrder":
+            rows = [{"localId": prefix + "-a", "email": "z" + email}, first,
+                    {"localId": prefix + "-b", "email": "z" + email}, second]
+    if key in ("Provider", "Nested", "ProviderOrder", "Delimiter", "Combined"):
+        provider = {"providerId": "google.com", "rawId": prefix}
+        first["providerUserInfo"] = [provider]
+        second["providerUserInfo"] = [provider]
+        if key == "Nested":
+            first["providerUserInfo"].append(provider)
+            del second["providerUserInfo"]
+        if key == "Delimiter":
+            provider["providerId"] += ":extra"
+            second["providerUserInfo"] = [{"providerId": "google.com", "rawId": "extra:" + prefix}]
+        if key == "ProviderOrder":
+            other = {"providerId": "z", "rawId": prefix}
+            first["providerUserInfo"].insert(0, other)
+            second["providerUserInfo"].insert(0, other)
+    if key in ("Id", "Combined", "LongId"):
+        if key == "LongId":
+            first["localId"] += "-" * 129
+        second["localId"] = first["localId"]
+    if key in ("EmptyId", "NonString"):
+        del first["localId"]
+        second["localId"] = 42 if key == "NonString" else None
+    if key == "Existing":
+        second["email"] = previous["email"]
+    if case["Decode"] == "BadTime":
+        first["createdAt"] = "invalid"
+    marker = prefix + "-marker"
+    users = [{"localId": marker}] + rows
+    payload = {"users": users}
+    if case["Sanity"] != "Absent":
+        payload["sanityCheck"] = {"Enabled": True, "Disabled": False, "Text": "true"}[case["Sanity"]]
+    if case["Overwrite"] != "Absent":
+        payload["allowOverwrite"] = {"Allowed": True, "Denied": False, "Invalid": 1}[case["Overwrite"]]
+    if case["Overwrite"] == "Allowed" and key != "Existing":
+        users.insert(0, {"localId": previous["localId"], "email": "replaced-" + email})
+    status, body = request(address, ":batchCreate", payload)
+    assert status in (200, 400), (case, status, body)
+    ids = {previous["localId"]} | {row["localId"] for row in users if isinstance(row.get("localId"), str)}
+    lookup, result = request(address, ":lookup", {"localId": sorted(ids)})
+    assert lookup == 200, result
+    found = {item["localId"]: item.get("email") for item in result["users"]}
+    if status == 400:
+        assert found == {previous["localId"]: previous["email"]}, (case, found)
+    else:
+        assert marker in found, (case, found)
+    return status, body, found
+
+
+def bulk(address, size):
+    ids = [f"bulk-{size}-{i}" for i in range(size)]
+    status, body = request(address, ":batchCreate", {"users": [{"localId": uid} for uid in ids]})
+    lookup, result = request(address, ":lookup", {"localId": [ids[0], ids[-1]]})
+    assert lookup == 200
+    return status, body, sorted(row["localId"] for row in result.get("users", []))
+
+
+def check(engine, reference, config, cases, portctl, boundaries):
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
+        result = [trial(address, index, case) for index, case in enumerate(cases)]
+        result.extend(bulk(address, size) for size in boundaries)
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--native", type=Path, default=ROOT / "build/femu_cli")
+    parser.add_argument("--portctl", type=Path)
+    args = parser.parse_args()
+    groups = defaultdict(list)
+    with (ROOT / "verification/pict/auth-batch-sanity.tsv").open() as table:
+        for row in csv.DictReader(table, delimiter="\t"):
+            groups[row["Profile"], row["DuplicateEmails"]].append(row)
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        config = Path(tmp) / "config.json"
+        for (mode, duplicate), cases in groups.items():
+            profile(config, mode)
+            document = json.loads(config.read_text())
+            document["auth"] = {"signIn": {"allowDuplicateEmails": duplicate == "Yes"}}
+            config.write_text(json.dumps(document))
+            sizes = [1000, 1001] if (mode, duplicate) == ("Emulator", "No") else []
+            expected = check(args.reference.resolve(), True, config, cases, args.portctl, sizes)
+            result = check(args.native.resolve(), False, config, cases, args.portctl, sizes)
+            assert len(expected) == len(result) == len(cases) + len(sizes)
+            for case, left, right in zip(cases + sizes, expected, result):
+                if left != right:
+                    failures.append((case, left, right))
+    for failure in failures:
+        print(failure)
+    assert not failures, f"{len(failures)} Auth batch duplicate mismatches"
+    print(f"{sum(map(len, groups.values()))} Auth batch duplicate cases and two bulk boundaries matched")
+
+
+if __name__ == "__main__":
+    main()
