@@ -448,6 +448,8 @@ schedule_tlc FunctionsJsonBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsJsonBatch partial Atomic
 schedule_tlc FunctionsRetryDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsRetryGaps "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsRemoteBytes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsRemoteBytes forget Charged
 schedule_tlc FunctionsRemotePublish "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsRemotePublish partial Atomic
 schedule_tlc FunctionsFollowing "$TLC_WORKERS_LIGHT"
