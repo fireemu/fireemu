@@ -3385,19 +3385,20 @@ static bool se_rpc_err(se_ctx_t *c, uint16_t status, femu_slice_t msg, const cha
   return se_reply(c, status, SE_CT_JSON, out);
 }
 
-/* The JSON API envelope with its `errors` detail array. */
+/* Match serde_json key order. Strict framing rearranges the fields for the Google JSON layout. */
 static bool se_gcs_err(se_ctx_t *c, uint16_t status, femu_slice_t msg, const char *gcs_reason) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 160U + msg.len * 2U);
   char h[48];
-  int hn = snprintf(h, sizeof(h), "{\"error\":{\"code\":%u,\"message\":", (unsigned)status);
+  int hn = snprintf(h, sizeof(h), "{\"error\":{\"code\":%u", (unsigned)status);
   (void)femu_sbuf_put(&b, h, (size_t)hn);
+  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"domain\":\"global\",\"message\":");
   (void)femu_sbuf_put_json_str(&b, msg);
-  (void)femu_sbuf_puts(&b, ",\"errors\":[{\"domain\":\"global\",\"reason\":");
+  (void)femu_sbuf_puts(&b, ",\"reason\":");
   (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(gcs_reason));
-  (void)femu_sbuf_puts(&b, ",\"message\":");
+  (void)femu_sbuf_puts(&b, "}],\"message\":");
   (void)femu_sbuf_put_json_str(&b, msg);
-  (void)femu_sbuf_puts(&b, "}]}}");
+  (void)femu_sbuf_puts(&b, "}}");
   femu_slice_t out;
   if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
   return se_reply(c, status, SE_CT_JSON, out);
