@@ -256,6 +256,8 @@ schedule_tlc_violation StorageGcsPatchAdmission accept_blank ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission budget_first ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission publish_refusal RefusalPreserves
 
+schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyGeneration ignore_selector Selection
 schedule_tlc StorageCopyContentType "$TLC_WORKERS_LIGHT"
@@ -476,6 +478,9 @@ schedule_tlc_violation PubsubPush no_cap WorkerCap
 schedule_tlc_violation PubsubPush keep_rest NoStrandedLease
 schedule_tlc_violation PubsubPush ignore_backoff NoSendWhileHeld
 schedule_tlc_violation PubsubPush by_address NoStaleSend
+schedule_tlc PubsubScopeClone "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubScopeClone alias Independent
+schedule_tlc_violation PubsubScopeClone rollback Ownership
 schedule_tlc PubsubRestUnsigned "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubRestUnsigned float_is_integer ExactAdmission
 schedule_tlc_violation PubsubRestUnsigned commit_rejected RejectedRequestsPreserveBroker
