@@ -28,3 +28,4 @@ test_fs_webchannel_resume_pict
 test_fs_webchannel_resume_public
 test_fs_webchannel_resume_reentrant
 test_fs_webchannel_reentrant_budget
+test_fs_webchannel_listen_document_public
