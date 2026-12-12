@@ -223,6 +223,33 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
   char err[256];
   femu_slice_t body;
 
+  /* Both CLI paths diagnose malformed app rows while loading the file, before creating the registry. */
+  {
+    static const struct { const char *apps; const char *message; } cases[] = {
+        {"null", "appCheck.apps must be an array"},
+        {"[null]", "appCheck.apps[0] must be an object"},
+        {"[{\"extra\":0}]", "unknown config key appCheck.apps[0].extra"},
+        {"[{\"enabled\":0}]", "appCheck.apps[0].enabled must be a boolean"},
+        {"[{}]", "appCheck.apps[0].projectId is required and must be a string"},
+        {"[{\"projectId\":1}]", "appCheck.apps[0].projectId is required and must be a string"},
+        {"[{\"projectId\":\"p\",\"projectNumber\":1}]", "appCheck.apps[0].projectNumber is required and must be a string"},
+        {"[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":null}]", "appCheck.apps[0].appId is required and must be a string"},
+        {"[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\"},{}]", "appCheck.apps[1].projectId is required and must be a string"},
+        {"[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\",\"enabled\":false}]", NULL},
+        {"[]", NULL},
+    };
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      char text[256];
+      int n = snprintf(text, sizeof(text), "{\"schemaVersion\":1,\"appCheck\":{\"apps\":%s}}", cases[i].apps);
+      CHECK(n > 0 && (size_t)n < sizeof(text));
+      femu_config_t cfg;
+      bool ok = femu_config_parse(femu_slice_from_cstr(text), false, "config.json", &cfg, NULL, NULL, err, sizeof(err));
+      CHECK(ok == (cases[i].message == NULL));
+      if (ok) femu_config_destroy(&cfg);
+      else CHECK(strcmp(err, cases[i].message) == 0);
+    }
+  }
+
   /* The read-only view retains the full byte range even when a live registry would reject it. */
   {
     femu_json_val_t doc;
