@@ -223,6 +223,7 @@ harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_
 harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ps_provision.c proof_ps_provision 0 "-Inative/pubsub" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ps_schedule.c proof_ps_schedule 0 "-Inative/pubsub" "--unsigned-overflow-check"
+harness verification/cbmc/verify_ps_schedule_id.c proof_ps_schedule_id 0 "-Inative/pubsub" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ps_event_bridge.c proof_ps_event_bridge 0 "-Inative/pubsub" "--unwind 7 --unsigned-overflow-check"
 harness verification/cbmc/verify_rtdb_params.c proof_rtdb_param_capacity 0 "" "--unwind 8"
 harness verification/cbmc/verify_fn_mask.c proof_fn_mask 0 "" "--unwind 7 --unsigned-overflow-check"
@@ -427,7 +428,7 @@ TWO_PHASE_CPP="-DCBMC_LINK_FUNCTIONS_C \
 TWO_PHASE_ARGS="--slice-formula --memory-leak-check --object-bits 12 --unwindset fn_append_lit.0:52,fn_copy_cstr.0:16,femu_fn_outbox_append_log.1:17,strlen.0:9 --unwind 3"
 for fn in proof_functions_outbox_stage_add_first proof_functions_outbox_stage_add_grow \
           proof_functions_outbox_stage_add_active_grow proof_functions_outbox_stage_commit \
-          proof_functions_outbox_stage_commit_append proof_functions_outbox_stage_cap_boundary; do
+          proof_functions_outbox_stage_commit_append proof_functions_outbox_stage_cap_boundary proof_functions_outbox_stage_truncate; do
   harness verification/cbmc/verify_functions.c "$fn" 0 "$TWO_PHASE_CPP" "$TWO_PHASE_ARGS"
 done
 
