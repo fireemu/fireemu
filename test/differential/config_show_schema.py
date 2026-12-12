@@ -32,6 +32,8 @@ def main(native, rust):
                                "auth": {"logActionCodes": False}, "scheduler": {"maxCatchUpRuns": 8}})
                 config["auth"]["providers"] = {"oidc": [
                     {"name": "oidc.first", "issuer": "https://issuer.test", "clientId": "first"},
+                    {"name": "oidc.explicit", "issuer": "https://issuer.test", "clientId": "explicit",
+                     "responseType": {"idToken": True}, "clientSecret": None},
                     {"name": "oidc.second", "issuer": "https://issuer.test", "clientId": "second",
                      "enabled": True, "displayName": "Example", "responseType": {"code": True},
                      "clientSecret": "SYNTHETIC-OMIT"},
