@@ -1,0 +1,9 @@
+Profile	Request	Layout
+emulator	MissingColon	Compact
+strict	MissingColon	Compact
+emulator	MissingColon	Window
+strict	MissingColon	Window
+emulator	EmptyObject	Compact
+strict	EmptyObject	Compact
+emulator	ValidQuery	Compact
+strict	ValidQuery	Compact

@@ -15,6 +15,7 @@
 #include "femu_fs_rest_write_shape.h"
 #include "femu_fs_rest_mask.h"
 #include "femu_fs_json_container.h"
+#include "femu_fs_rest_json_syntax.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_document_name.h"
@@ -13799,6 +13800,22 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
   if (err == FEMU_JSON_ERR_OOM) {
     (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     return false;
+  }
+  if (err == FEMU_JSON_ERR_SYNTAX) {
+    size_t at = femu_fs_json_missing_first_colon(body.ptr, body.len);
+    if (at != 0U) {
+      size_t begin = femu_fs_json_caret_start(at);
+      size_t end = femu_fs_json_caret_end(at, body.len);
+      const uint8_t *context = body.ptr + begin;
+      if (femu_utf8_validate(context, end - begin) && memchr(context, 0, end - begin) == NULL) {
+        const char *message = fs_fmt(arena, "Invalid JSON payload received. Expected : between key:value pair.\n%.*s\n%*s^",
+                                     (int)(end - begin), (const char *)context, (int)(at - begin), "");
+        femu_svc_err_t refusal = message == NULL ? FEMU_SVC_ERR_OOM :
+            fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, message);
+        (void)reply_svc_err_stream(svc, refusal, arena, out_status, out_reason, out_ct, out_body);
+        return false;
+      }
+    }
   }
   const femu_json_val_t *query = err == FEMU_JSON_OK && out_json->kind == FEMU_JSON_OBJECT
                                     ? fs_jget(out_json, "structuredQuery")

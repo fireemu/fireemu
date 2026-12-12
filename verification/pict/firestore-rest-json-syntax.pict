@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Request: MissingColon, EmptyObject, ValidQuery
+Layout: Compact, Offset, Window
