@@ -115,3 +115,46 @@ let nonempty_guard (d:dfa) (min_count hi:nat) (pieces:list word)
   : Lemma (requires within 1 hi pieces /\ piece_count pieces >= min_count)
           (ensures width (concatenate pieces) + 1 >= min_count + 1) =
   length_bounds d 1 hi pieces
+
+// For an unbounded repetition, the reference retains indexed pairs until the required copies run out.
+// Index each state of a nonnullable chain by its depth. The tail never contributes to this projection of a key.
+type indexed = nat -> nat -> prop
+let initial_indexed (i depth:nat) : prop = i == 0 /\ depth == 0
+
+let next_indexed (w m:pos) (accepts hit:nat -> bool) (p:indexed) (i depth:nat) : prop =
+  (depth > 0 /\ depth <= w /\ p i (depth - 1) /\ hit (depth - 1)) \/
+  (depth == 1 /\ i > 0 /\ i < m /\ hit 0 /\ (exists (d:nat). p (i - 1) d /\ accepts d))
+
+let ranked (w m:pos) (n:nat) (p:indexed) : prop =
+  forall (i d:nat). p i d ==> (i < m /\ d <= w /\ n <= i * w + d)
+
+let witness (w:pos) (n:nat) (p:indexed) (i d:nat) : prop =
+  p i d /\ i * w + d == n
+
+let indexed_start (w m:pos)
+  : Lemma (ranked w m 0 initial_indexed /\ witness w 0 initial_indexed 0 0) = ()
+
+// Continuing adds one to the rank. Restarting after a shorter accepted prefix can only increase it further.
+let indexed_step (w m:pos) (n:nat) (accepts hit:nat -> bool) (p:indexed)
+  : Lemma (requires ranked w m n p)
+          (ensures ranked w m (n + 1) (next_indexed w m accepts hit p)) = ()
+
+// Choose the next unit on the path spelling a longest child word m times. At a terminal the first edge of the next copy matches.
+let indexed_witness (w m:pos) (n i d:nat) (accepts hit:nat -> bool) (p:indexed)
+  : Lemma (requires ranked w m n p /\ witness w n p i d /\ n < m * w /\ accepts w /\ hit (if d = w then 0 else d))
+          (ensures (if d = w then witness w (n + 1) (next_indexed w m accepts hit p) (i + 1) 1
+                    else witness w (n + 1) (next_indexed w m accepts hit p) i (d + 1))) =
+  if d = w then (
+    assert (i + 1 < m);
+    FStar.Classical.exists_intro (fun (k:nat) -> p i k /\ accepts k) w
+  )
+
+// A pair of minimum rank in the earlier key distinguishes it from every later key, regardless of the tail.
+let indexed_distinct (w m:pos) (n later i d:nat) (p q:indexed)
+  : Lemma (requires witness w n p i d /\ n < later /\ ranked w m later q)
+          (ensures p i d /\ ~(q i d)) = ()
+
+// At index m*w + 1 even the largest available pair is gone. Count indices starting at zero.
+let indexed_end (w m:pos) (p:indexed)
+  : Lemma (requires ranked w m (m * w + 1) p)
+          (ensures (forall (i d:nat). ~(p i d)) /\ finite_subsets w m == m * w + 2) = ()
