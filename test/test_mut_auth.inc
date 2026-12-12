@@ -1181,6 +1181,14 @@ static void mauth_fill(char *dst, char ch, size_t n) {
 static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   mauth_t *m = mauth_open();
   static char a[8192], b[16384];
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"profile-metadata\",\"providerUserInfo\":["
+      "{\"providerId\":\"oidc.zulu\",\"rawId\":\"z\",\"displayName\":\"\",\"photoUrl\":\"\"},"
+      "{\"providerId\":\"oidc.alpha\",\"rawId\":\"a\"},"
+      "{\"providerId\":\"oidc.beta\",\"rawId\":\"b\",\"displayName\":\"Beta\",\"photoUrl\":\"image\"}]"), "") == 0);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"profile-metadata\"]}") == 200U);
+  CHECK(mauth_has(m, "\"federatedId\":\"z\",\"displayName\":\"\",\"photoUrl\":\"\"},{\"providerId\":\"oidc.alpha\""));
+  CHECK(mauth_has(m, "\"federatedId\":\"a\"},{\"providerId\":\"oidc.beta\""));
+  CHECK(mauth_has(m, "\"federatedId\":\"b\",\"displayName\":\"Beta\",\"photoUrl\":\"image\"}"));
   /* localId: at most 256 UTF-16 units. */
   mauth_fill(a, 'i', 256U);
   snprintf(b, sizeof(b), "\"localId\":\"%s\"", a);

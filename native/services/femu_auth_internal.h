@@ -297,6 +297,8 @@ typedef struct {
   femu_slice_t email;
   femu_slice_t display_name;
   femu_slice_t photo_url;
+  bool display_name_empty;
+  bool photo_url_empty;
 } auth_idp_info_t;
 
 #define FEMU_AUTH_MAX_PROVIDERS 16U

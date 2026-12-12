@@ -318,6 +318,22 @@ static void auth_mark_signed_in(auth_user_rec_t *u, femu_i128_t now) {
   auth_mark_token_issued(u, now);
 }
 
+static femu_slice_t auth_provider_display_member(const femu_json_val_t *member, bool *set_empty) {
+  femu_slice_t value = {0};
+  if (member != NULL && member->kind == FEMU_JSON_STRING) {
+    value = member->u.str_val;
+    *set_empty = value.len == 0U;
+  } else {
+    *set_empty = false;
+  }
+  return value;
+}
+
+static void auth_read_provider_display(auth_idp_info_t *dst, const femu_json_val_t *object) {
+  dst->display_name = auth_provider_display_member(femu_json_object_get(object, femu_slice_from_cstr("displayName")), &dst->display_name_empty);
+  dst->photo_url = auth_provider_display_member(femu_json_object_get(object, femu_slice_from_cstr("photoUrl")), &dst->photo_url_empty);
+}
+
 void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   memset(out, 0, sizeof(*out));
   if (ju == NULL || ju->kind != FEMU_JSON_OBJECT) return;
@@ -417,12 +433,17 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
       dst->raw_id = jr->u.str_val;
       const femu_json_val_t *je = femu_json_object_get(pi, femu_slice_from_cstr("email"));
       if (je != NULL && je->kind == FEMU_JSON_STRING) dst->email = je->u.str_val;
-      const femu_json_val_t *jd = femu_json_object_get(pi, femu_slice_from_cstr("displayName"));
-      if (jd != NULL && jd->kind == FEMU_JSON_STRING) dst->display_name = jd->u.str_val;
-      const femu_json_val_t *jph = femu_json_object_get(pi, femu_slice_from_cstr("photoUrl"));
-      if (jph != NULL && jph->kind == FEMU_JSON_STRING) dst->photo_url = jph->u.str_val;
+      auth_read_provider_display(dst, pi);
     }
   }
+}
+
+/* A profile member: its value, or the empty string it was set to (`user_json`: `Some("")` is written, `None` is
+ * not). */
+static void auth_put_profile_str(femu_sbuf_t *b, const char *comma_and_name, femu_slice_t value, bool set_empty) {
+  if (value.len == 0U && !set_empty) return;
+  (void)femu_sbuf_puts(b, comma_and_name);
+  (void)femu_sbuf_put_json_str(b, value);
 }
 
 bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_slice_t *out_json) {
@@ -560,14 +581,8 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
         (void)femu_sbuf_puts(&b, ",\"email\":");
         (void)femu_sbuf_put_json_str(&b, u->providers[i].email);
       }
-      if (u->providers[i].display_name.len > 0U) {
-        (void)femu_sbuf_puts(&b, ",\"displayName\":");
-        (void)femu_sbuf_put_json_str(&b, u->providers[i].display_name);
-      }
-      if (u->providers[i].photo_url.len > 0U) {
-        (void)femu_sbuf_puts(&b, ",\"photoUrl\":");
-        (void)femu_sbuf_put_json_str(&b, u->providers[i].photo_url);
-      }
+      auth_put_profile_str(&b, ",\"displayName\":", u->providers[i].display_name, u->providers[i].display_name_empty);
+      auth_put_profile_str(&b, ",\"photoUrl\":", u->providers[i].photo_url, u->providers[i].photo_url_empty);
       (void)femu_sbuf_put_byte(&b, '}');
     }
     (void)femu_sbuf_put_byte(&b, ']');
@@ -607,31 +622,19 @@ static void auth_put_optional_str(femu_sbuf_t *b, const char *comma_and_name, fe
   (void)femu_sbuf_put_json_str(b, value);
 }
 
-/* A profile member: its value, or the empty string it was set to (`user_json`: `Some("")` is written, `None` is
- * not). */
-static void auth_put_profile_str(femu_sbuf_t *b, const char *comma_and_name, femu_slice_t value, bool set_empty) {
-  if (value.len == 0U && !set_empty) return;
-  (void)femu_sbuf_puts(b, comma_and_name);
-  (void)femu_sbuf_put_json_str(b, value);
-}
-
 static void auth_put_provider_entry(femu_sbuf_t *b,
                                     bool first,
-                                    femu_slice_t provider_id,
-                                    femu_slice_t raw_id,
-                                    femu_slice_t email,
-                                    femu_slice_t display_name,
-                                    femu_slice_t photo_url) {
+                                    const auth_idp_info_t *p) {
   if (!first) (void)femu_sbuf_put_byte(b, ',');
   (void)femu_sbuf_puts(b, "{\"providerId\":");
-  (void)femu_sbuf_put_json_str(b, provider_id);
+  (void)femu_sbuf_put_json_str(b, p->provider_id);
   (void)femu_sbuf_puts(b, ",\"rawId\":");
-  (void)femu_sbuf_put_json_str(b, raw_id);
+  (void)femu_sbuf_put_json_str(b, p->raw_id);
   (void)femu_sbuf_puts(b, ",\"federatedId\":");
-  (void)femu_sbuf_put_json_str(b, raw_id);
-  auth_put_optional_str(b, ",\"email\":", email);
-  auth_put_optional_str(b, ",\"displayName\":", display_name);
-  auth_put_optional_str(b, ",\"photoUrl\":", photo_url);
+  (void)femu_sbuf_put_json_str(b, p->raw_id);
+  auth_put_optional_str(b, ",\"email\":", p->email);
+  auth_put_profile_str(b, ",\"displayName\":", p->display_name, p->display_name_empty);
+  auth_put_profile_str(b, ",\"photoUrl\":", p->photo_url, p->photo_url_empty);
   (void)femu_sbuf_put_byte(b, '}');
 }
 
@@ -652,7 +655,7 @@ static void auth_put_provider_user_info(femu_sbuf_t *b, const auth_user_rec_t *u
   }
   for (size_t i = 0U; i < u->provider_count; i++) {
     const auth_idp_info_t *p = &u->providers[i];
-    auth_put_provider_entry(b, first, p->provider_id, p->raw_id, p->email, p->display_name, p->photo_url);
+    auth_put_provider_entry(b, first, p);
     first = false;
   }
   if (lists_password) {
@@ -4689,8 +4692,7 @@ static const char *auth_batch_row_providers(const femu_json_val_t *row, auth_use
     dst->provider_id = provider_id;
     dst->raw_id = raw_id;
     dst->email = auth_json_str_member(item, "email");
-    dst->display_name = auth_json_str_member(item, "displayName");
-    dst->photo_url = auth_json_str_member(item, "photoUrl");
+    auth_read_provider_display(dst, item);
   }
   return NULL;
 }
@@ -10313,6 +10315,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                             out_status, out_reason, out_content_type, out_body);
       }
       auth_idp_info_t *np = &target_u.providers[target_u.provider_count++];
+      *np = (auth_idp_info_t){0};
       np->provider_id = provider_id;
       np->raw_id = raw_sub;
       np->email = a_email;
@@ -10520,6 +10523,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                               out_status, out_reason, out_content_type, out_body);
         }
         auth_idp_info_t *np = &live_u.providers[live_u.provider_count++];
+        *np = (auth_idp_info_t){0};
         np->provider_id = provider_id;
         np->raw_id = raw_sub;
         np->email = a_email;
@@ -11730,7 +11734,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED", out_status, out_reason, out_content_type, out_body);
     }
     /* `linkProviderUserInfo` (`parse_identity`), read before the account is looked at. */
-    auth_idp_info_t link;
+    auth_idp_info_t link = {0};
     bool has_link = false;
     const femu_json_val_t *jlink = femu_json_object_get(&jb, femu_slice_from_cstr("linkProviderUserInfo"));
     if (admin_bypass && jlink != NULL && jlink->kind != FEMU_JSON_NULL) {
