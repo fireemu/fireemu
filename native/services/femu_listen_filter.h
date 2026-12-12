@@ -10,6 +10,7 @@
 #define FEMU_FILTER_NO_PATH 1U
 #define FEMU_FILTER_BAD_OPERATOR 2U
 #define FEMU_FILTER_NO_VALUE 3U
+#define FEMU_FILTER_NO_OPERAND 4U
 
 /* Check the complete wire number before narrowing it to the FieldFilter enum. */
 static inline uint32_t femu_listen_filter_operator(bool has_path, uint64_t op, bool has_value)
@@ -20,6 +21,19 @@ static inline uint32_t femu_listen_filter_operator(bool has_path, uint64_t op, b
   if (!has_path) return FEMU_FILTER_NO_PATH;
   if (op == 0ULL || op > 10ULL) return FEMU_FILTER_BAD_OPERATOR;
   if (!has_value) return FEMU_FILTER_NO_VALUE;
+  return FEMU_FILTER_READY;
+}
+
+/* UnaryFilter uses a oneof. A present field with an invalid path is a distinct refusal. */
+static inline uint32_t femu_listen_unary_operator(bool operand, bool valid_path, uint64_t op)
+  _ensures(!operand ==> return == 4)
+  _ensures((operand && !valid_path) ==> return == 1)
+  _ensures((operand && valid_path && (op < 2 || op > 5)) ==> return == 2)
+  _ensures((operand && valid_path && op >= 2 && op <= 5) ==> return == 0)
+{
+  if (!operand) return FEMU_FILTER_NO_OPERAND;
+  if (!valid_path) return FEMU_FILTER_NO_PATH;
+  if (op < 2ULL || op > 5ULL) return FEMU_FILTER_BAD_OPERATOR;
   return FEMU_FILTER_READY;
 }
 
