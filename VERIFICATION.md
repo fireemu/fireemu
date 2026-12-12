@@ -496,3 +496,7 @@ Supply a Python interpreter with the `h2` package as the final argument to the d
 ### GCS cancellation IDs and object deletion
 
 The GCS upload collection interprets DELETE as session cancellation on both listeners, including when spilling is disabled. A missing upload ID yields 400 and a supplied empty or unknown ID yields 404. The differential fixture compares the response and the resulting session offset and object data against Rust for cancellation and object deletion. The TLC model checks that cancellation preserves the published object and object deletion preserves the active upload. Negative controls collapse empty and missing IDs and route object deletion to cancellation. The model abstracts parsing, admission, and storage.
+
+### Verification schedule
+
+The optional differential overlap changes the order of work after a successful native test. The VerifyAllSchedule model checks that normal completion waits for every started branch and reports success only when the build checks and the oracle succeed. The negative control skips the join. The driver test runs a PICT table against substitute tools to cover failures, stale build inputs and golden output requests. The model abstracts the six independent proof checks, build timestamps, process signals and external tool behavior. A comparison of two runs should check the actual oracle cases and verdicts, including the number of unanswered regex cases. Cargo's build times and the count of equivalent protobuf map reorderings can vary.

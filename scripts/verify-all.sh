@@ -59,8 +59,7 @@ can_overlap_diff() {
   [ "${FEMU_VERIFY_OVERLAP_DIFF:-0}" = 1 ] || return 1
   # Golden regeneration writes fixtures that are read by the suite processes.
   [ -z "${FEMU_RTDB_GOLDEN_OUT+x}${FEMU_RTDB_QUERY_GOLDEN_OUT+x}${FEMU_RTDB_JSON_GOLDEN_OUT+x}${FEMU_RTDB_REGEX_GOLDEN_OUT+x}" ] || return 1
-  # The remaining builds use separate object trees. Share the release CLI
-  # for reading only when make confirms it has nothing to rebuild.
+  # Share the CLI for reading only when make confirms it has nothing to rebuild.
   make -q build/femu_cli
 }
 
