@@ -1,0 +1,33 @@
+#include <assert.h>
+#include "femu_storage_upload_type.h"
+
+size_t nondet_size(void);
+uint8_t nondet_byte(void);
+
+void proof_storage_upload_type(void) {
+  uint8_t name[10];
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= sizeof(name));
+  for (size_t i = 0; i < len; i++) name[i] = nondet_byte();
+
+  /* Scan components from the front and find the last dot within each. */
+  size_t start = 0, end = 0, dot = 0;
+  bool text = false;
+  for (size_t i = 0; i <= len; i++) {
+    if (i < len && name[i] != '/') {
+      if (name[i] == '.') dot = i;
+      continue;
+    }
+    if (start == 0 || i != start + 1 || name[start] != '.') {
+      end = i;
+      text = dot > start && end - dot == 4 &&
+             (name[dot + 1] == 'T' || name[dot + 1] == 't') &&
+             (name[dot + 2] == 'X' || name[dot + 2] == 'x') &&
+             (name[dot + 3] == 'T' || name[dot + 3] == 't');
+    }
+    start = i + 1;
+  }
+  size_t observed = femu_storage_upload_name_end(name, len);
+  assert(observed == end);
+  assert(femu_storage_upload_txt(name, observed) == text);
+}
