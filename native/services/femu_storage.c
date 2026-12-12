@@ -17,6 +17,7 @@
 #include "femu_storage_event.h"
 #include "femu_storage_version_target.h"
 #include "femu_storage_entry.h"
+#include "femu_storage_list_cursor.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -5717,11 +5718,10 @@ static void se_put_json_string_list(femu_sbuf_t *b, const se_listing_t *l, size_
   }
 }
 
-/* Whether a Firebase page token reads as the reference's lenient Base64 (`base64_decode`: both alphabets, stopping at
- * the first `=`) of UTF-8 text. A space stands for the `+` the query decoding turned into one. */
-static bool se_fb_token_ok(se_ctx_t *c, femu_slice_t token) {
-  uint8_t *out = (uint8_t *)femu_arena_alloc(c->arena, token.len + 1U);
-  if (out == NULL) return false;
+/* Rust accepts both Base64 alphabets, ignores any suffix from the first '=' and requires UTF-8. */
+static femu_crypto_err_t se_fb_decode_token(se_ctx_t *c, femu_slice_t token, femu_slice_t *after) {
+  uint8_t *out = (uint8_t *)femu_arena_alloc(c->arena, token.len);
+  if (out == NULL) return FEMU_CRYPTO_ERR_OOM;
   size_t n = 0U;
   uint32_t acc = 0U;
   unsigned bits = 0U;
@@ -5730,10 +5730,10 @@ static bool se_fb_token_ok(se_ctx_t *c, femu_slice_t token) {
     if (ch >= 'A' && ch <= 'Z') v = (uint8_t)(ch - 'A');
     else if (ch >= 'a' && ch <= 'z') v = (uint8_t)(ch - 'a' + 26);
     else if (ch >= '0' && ch <= '9') v = (uint8_t)(ch - '0' + 52);
-    else if (ch == '+' || ch == '-' || ch == ' ') v = 62U;
+    else if (ch == '+' || ch == '-') v = 62U;
     else if (ch == '/' || ch == '_') v = 63U;
     else if (ch == '=') break;
-    else return false;
+    else return FEMU_CRYPTO_ERR_INVALID_BASE64;
     acc = (acc << 6) | v;
     bits += 6U;
     if (bits >= 8U) {
@@ -5741,7 +5741,9 @@ static bool se_fb_token_ok(se_ctx_t *c, femu_slice_t token) {
       out[n++] = (uint8_t)((acc >> bits) & 0xFFU);
     }
   }
-  return femu_utf8_validate(out, n);
+  if (!femu_utf8_validate(out, n)) return FEMU_CRYPTO_ERR_INVALID_INPUT;
+  *after = femu_slice_from_bytes(out, n);
+  return FEMU_CRYPTO_OK;
 }
 
 static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
@@ -5766,8 +5768,13 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   bool max_ok = has_max && se_parse_usize(raw_max, &parsed_max);
   static const char k_positive[] = "Expect maxResults to be a positive number.";
   if (c->strict && has_max && !max_ok) return se_prod_err(c, 400U, k_positive);
-  if (c->strict && se_q(c, "pageToken", &token) && !se_fb_token_ok(c, token)) {
-    return se_prod_err(c, 400U, "Invalid pageToken.");
+  uint64_t max = femu_storage_page_limit(max_ok, parsed_max);
+  bool has_token = se_q(c, "pageToken", &token) && token.len > 0U;
+  femu_slice_t after = femu_slice_from_cstr("");
+  if (has_token && (c->strict || max != 0U)) {
+    femu_crypto_err_t err = se_fb_decode_token(c, token, &after);
+    if (err == FEMU_CRYPTO_ERR_OOM) return se_oom(c);
+    if (c->strict && err != FEMU_CRYPTO_OK) return se_prod_err(c, 400U, "Invalid pageToken.");
   }
   if (!se_authorize(c, FEMU_CEL_METHOD_LIST, bucket, rule_path, NULL, NULL, delimiter)) return true;
   if (c->strict && max_ok && parsed_max == 0ULL) return se_prod_err(c, 400U, k_positive);
@@ -5775,23 +5782,22 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, true, &l)) return se_oom(c);
   size_t from = 0U;
-  if (se_q(c, "pageToken", &token) && token.len > 0U) {
-    /* The token is the Base64 of the last entry served; `+` arrives as a space from the query. */
-    uint8_t *norm = (uint8_t *)femu_arena_alloc(c->arena, token.len);
-    femu_slice_t after = token;
-    if (norm == NULL) return se_oom(c);
-    for (size_t i = 0U; i < token.len; i++) norm[i] = token.ptr[i] == ' ' ? (uint8_t)'+' : token.ptr[i];
-    if (femu_base64_std_decode(femu_slice_from_bytes(norm, token.len), c->arena, &after) != FEMU_CRYPTO_OK) {
-      after = token;
+  if (max == 0U && l.count > 0U) {
+    /* Empty pages use a raw, inclusive object name and expose every folded prefix. */
+    from = femu_storage_first_unfolded_index(l.is_prefix, l.count, 0U);
+    if (has_token) {
+      size_t at = from;
+      while (at < l.count && femu_slice_cmp(l.entries[at], token) < 0) at++;
+      if (at < l.count) from = femu_storage_empty_cursor(from, at, femu_slice_eq(l.entries[at], token), l.is_prefix[at]);
     }
+  } else if (after.len > 0U) {
     while (from < l.count && femu_slice_cmp(l.entries[from], after) <= 0) from++;
   }
-  uint64_t max = se_page_size(c);
   size_t to = (uint64_t)(l.count - from) > max ? from + (size_t)max : l.count;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 256U);
   (void)femu_sbuf_puts(&b, "{\"prefixes\":[");
-  se_put_json_string_list(&b, &l, from, to, true);
+  se_put_json_string_list(&b, &l, max == 0U ? 0U : from, max == 0U ? l.count : to, true);
   (void)femu_sbuf_puts(&b, "],\"items\":[");
   size_t emitted = 0U;
   for (size_t i = from; i < to; i++) {
