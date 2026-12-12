@@ -20342,6 +20342,7 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
     {"{\"geoPointValue\":{\"latitude\":90,\"longitude\":-181}}", "geoPointValue.longitude out of range"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col\"}", "is not a document path"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col/doc/sub\"}", "Document parent name"},
+    {"{\"referenceValue\":\"projects/p1/databases/(default)/documents//\"}", "Document parent name"},
     {"{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}", "Nested arrays are not allowed"},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -20356,6 +20357,9 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   }
   femu_slice_t response;
   CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/value", "", "owner", NULL, &response) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/items/value", "", "owner",
+                "{\"fields\":{\"coord\":{\"geoPointValue\":{\"latitude\":-90,\"longitude\":-180}}}}", &response) == 200U);
+  CHECK(fsc_has(response, "\"latitude\":-90") && fsc_has(response, "\"longitude\":-180"));
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
   femu_arena_destroy(&arena);

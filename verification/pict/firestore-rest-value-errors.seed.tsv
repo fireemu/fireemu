@@ -16,3 +16,4 @@ strict	query	foreign-reference
 emulator	query	foreign-reference
 emulator	commit	reference-before-conversion
 strict	commit	geo-boundary
+strict	commit	empty-reference

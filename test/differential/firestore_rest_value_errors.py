@@ -36,6 +36,7 @@ def sample(label):
         "latitude": lambda: {"geoPointValue": {"latitude": 91, "longitude": 0}},
         "longitude": lambda: {"geoPointValue": {"latitude": 0, "longitude": 181}},
         "short-reference": lambda: {"referenceValue": RESOURCE + "/x"},
+        "empty-reference": lambda: {"referenceValue": RESOURCE + "//"},
         "odd-reference": lambda: {"referenceValue": RESOURCE + "/x/y/z"},
         "foreign-reference": lambda: FOREIGN,
         "reference-before-conversion": lambda: {"mapValue": {"fields": {
