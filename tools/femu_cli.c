@@ -1219,16 +1219,14 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
       return false;
     }
   }
-  if (o->has_firebase_json || o->config.auth_project.ptr != NULL) {
-    char err[1400] = {0};
-    const char *path = o->has_firebase_json ? o->firebase_json_path : NULL;
-    if (!femu_firebase_json_resolve_project(path, fb, requested_project, o->config.auth_project, o->project,
-                                            sizeof(o->project), o->storage_targets, err, sizeof(err))) {
-      fprintf(stderr, "error: %s\n", err);
-      return false;
-    }
-    cfg->project_id = o->project;
+  char err[1400] = {0};
+  const char *firebase_path = o->has_firebase_json ? o->firebase_json_path : NULL;
+  if (!femu_firebase_json_resolve_project(firebase_path, fb, requested_project, o->config.auth_project, o->project,
+                                         sizeof(o->project), o->storage_targets, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return false;
   }
+  cfg->project_id = o->project;
   if (!targeted) {
     const char *path = fb->storage_count == 0U ? o->config.storage_rules : fb->storage[0].rules;
     if (cfg->storage_disabled || path[0] == '\0') return true;
@@ -1350,7 +1348,6 @@ static int cmd_up(int argc, char **argv) {
   cfg.http_port = FEMU_SERVER_DEFAULT_HTTP_PORT;
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
-  cfg.project_id = "demo-fireemu";
   const char *requested_project = NULL;
   const char *only_arg = NULL;
   const char *import_dir = NULL, *export_dir = NULL;
@@ -1457,7 +1454,6 @@ static int cmd_up(int argc, char **argv) {
       cfg.ready_file = argv[++i];
     } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
       requested_project = argv[++i];
-      cfg.project_id = requested_project;
     } else if (strcmp(argv[i], "--owner-stdin") == 0) {
       cfg.owner_stdin = true;
     } else if (strcmp(argv[i], "--require-control-token") == 0) {

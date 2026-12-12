@@ -105,7 +105,6 @@ def main(lease_fd) -> int:
         return 2
 
     up_args = []
-    values = {}
     config_path = None
     firebase_json = None
     requested_ready = None
@@ -125,7 +124,6 @@ def main(lease_fd) -> int:
             requested_ready = Path(options[i + 1])
             i += 2
         elif opt in PASS_THROUGH and i + 1 < len(options):
-            values[opt] = options[i + 1]
             up_args += [opt, options[i + 1]]
             i += 2
         elif opt in DROPPED_WITH_VALUE and i + 1 < len(options):
@@ -223,7 +221,7 @@ def main(lease_fd) -> int:
         # The daemon already resolves service selection, aliases and implicit App Check activation.
         listeners = ready.get("environment", {})
         env.update(listeners)
-        project = values.get("--project", ready.get("projectId", "demo-fireemu"))
+        project = ready["projectId"]
         env["GCLOUD_PROJECT"] = project
         env["GOOGLE_CLOUD_PROJECT"] = project
         env["FIREEMU_CONTROL_URL"] = ready["controlUrl"].rstrip("/") + "/v1/"
