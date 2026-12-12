@@ -696,6 +696,8 @@ schedule_tlc FunctionsPublicPublish "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsPublicPublish partial Atomic
 schedule_tlc MfaToml "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MfaToml first LatestRow
+schedule_tlc CorsToml "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CorsToml replace PreserveOrder
 schedule_tlc StorageOptionalText 2
 schedule_tlc_violation StorageOptionalText collapse ReadsMatch
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
