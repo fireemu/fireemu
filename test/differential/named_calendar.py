@@ -12,6 +12,26 @@ BASE = "/v1/sessions"
 START = "2024-01-31T12:00:00Z"
 
 
+def check_dispatch(request):
+    clock = BASE + "/named/clock:"
+    sibling = BASE + "/sibling"
+    before = request(sibling, control=True)[1]["clock"]
+    for method, action, body in (("GET", "advance", None), ("POST", "advanceX", {"seconds": 1})):
+        response = request(clock + action, control=True, method=method, body=body)
+        assert response == (404, {"error": {"code": 404, "message": "NOT_FOUND"}}), (method, action, response)
+        assert request(sibling, control=True)[1]["clock"] == before
+
+    # A running clock can move between the reply and the sibling read.
+    for action, running in (("resume", True), ("freeze", False)):
+        status, reply = request(clock + action, control=True, body={})
+        assert status == 200 and reply["running"] is running, (action, reply)
+        status, read = request(sibling, control=True)
+        assert status == 200 and read["clock"]["running"] is running, (action, read)
+        assert reply["backwardsSets"] == read["clock"]["backwardsSets"] == before["backwardsSets"]
+        if not running:
+            assert read["clock"] == reply, (reply, read)
+
+
 def run(binary, reference, rows):
     results = []
     with daemon(binary, START, reference, enabled=False) as request:
@@ -38,6 +58,7 @@ def run(binary, reference, rows):
             if response[0] != 200 or action == "preview":
                 assert before == reply["clock"], (row, before, reply)
             results.append((response, reply["clock"]))
+        check_dispatch(request)
     return results
 
 
