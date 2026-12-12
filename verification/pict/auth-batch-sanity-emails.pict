@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Address: Basic, At320, At321, Long, Utf8
+Action: DeleteFirst, DeleteLast, DeleteBoth, Move, Refresh
+DuplicateEmails: No, Yes
