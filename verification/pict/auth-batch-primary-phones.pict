@@ -1,0 +1,3 @@
+Profile: Strict, Emulator, Exact
+Target: New, ExistingKeep, ExistingOverwrite
+Phone: Shared, Free, Factor, Invalid

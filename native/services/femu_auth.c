@@ -5323,7 +5323,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
 }
 
 /* Why a row that parsed is still not imported, or NULL: its address (unless `shares_email`: production's import
- * takes an address another account holds, `allow_shared_email`), number or federated identity belongs to another
+ * takes an address another account holds, `allow_shared_email`) or federated identity belongs to another
  * account, or its uid exists and the request does not overwrite. */
 static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
                                            const auth_user_rec_t *rec,
@@ -5342,10 +5342,6 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
   }
   /* Strict passes `allow_overwrite`: production upserts by localId whatever the request says. */
   if (exists && !allow_overwrite) return "localId belongs to an existing account - can not overwrite.";
-  if (rec->phone_number.len > 0U && auth_index_names(tree, auth_phone_key(arena, rec->phone_number), &owner) &&
-      !femu_slice_eq(owner, rec->uid)) {
-    return "PHONE_NUMBER_EXISTS";
-  }
   for (size_t i = 0U; i < rec->provider_count; i++) {
     if (auth_index_names(tree, auth_idp_key(arena, rec->providers[i].provider_id, rec->providers[i].raw_id), &owner) &&
         !femu_slice_eq(owner, rec->uid)) {

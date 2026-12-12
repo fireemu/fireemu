@@ -1,0 +1,9 @@
+Profile	Target	Phone
+Emulator	New	Shared
+Strict	New	Shared
+Emulator	ExistingKeep	Shared
+Emulator	ExistingOverwrite	Shared
+Strict	ExistingKeep	Shared
+Strict	ExistingOverwrite	Invalid
+Emulator	New	Factor
+Exact	ExistingKeep	Shared
