@@ -899,7 +899,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  char fixed_vars[21][512];
+  /* Seventeen entries are unconditional. Storage adds two, and Tasks, Date and App Check can each add one. */
+  char fixed_vars[22][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");

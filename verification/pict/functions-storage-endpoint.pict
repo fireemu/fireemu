@@ -2,3 +2,5 @@ Profile: strict, emulator
 Selection: selected, excluded
 Port: default, cli_auto, firebase_auto, cli_override
 Dotenv: absent, fixture
+Environment: ordinary, maximum
+IF [Environment] = "maximum" THEN [Profile] = "strict" AND [Selection] = "selected" AND [Port] = "cli_auto" AND [Dotenv] = "absent";

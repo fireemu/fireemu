@@ -56,10 +56,14 @@ exports.storagePorts = onRequest((req, res) => {
 """)
     if row["Dotenv"] == "fixture":
         (source / ".env.local").write_text(f"{GOOGLE}=http://127.0.0.1:{DOTENV_PORT}\n")
+    full_environment = row["Environment"] == "maximum"
+    functions = {"source": "codebase"}
+    if full_environment:
+        functions["clock"] = {"date": "virtual"}
     config = root / "settings.json"
     config.write_text(json.dumps({
-        "schemaVersion": 1, "profile": row["Profile"], "appCheck": {"enabled": False},
-        "functions": {"source": "codebase"},
+        "schemaVersion": 1, "profile": row["Profile"], "appCheck": {"enabled": full_environment},
+        "functions": functions,
     }))
     return config
 
@@ -69,7 +73,10 @@ def observe(binary, reference, root, modules, functions_port, row):
     selected = row["Selection"] == "selected"
     port_source = row["Port"]
     ready = root / "ready.json"
-    args = [binary, "up", "--only", "firestore,functions,storage" if selected else "firestore,functions",
+    products = "firestore,functions,storage" if selected else "firestore,functions"
+    if row["Environment"] == "maximum":
+        products += ",appcheck"
+    args = [binary, "up", "--only", products,
             "--project", PROJECT, "--http-port", "0", "--firestore-port", "0",
             "--functions-port", str(functions_port), "--tasks-port", "0", "--ui-port", "auto",
             "--owner-stdin", "--ready-file", ready, "--config", config]
@@ -104,6 +111,9 @@ def observe(binary, reference, root, modules, functions_port, row):
                     )
                     time.sleep(.02)
                 ports = json.loads(ready.read_text())["environment"]
+                if row["Environment"] == "maximum":
+                    assert "CLOUD_TASKS_EMULATOR_HOST" in ports
+                    assert "FIREEMU_APP_CHECK_EMULATOR_HOST" in ports
                 functions = local_port(ports["FIREEMU_FUNCTIONS_HOST"])
                 firestore = local_port(ports["FIRESTORE_EMULATOR_HOST"])
                 storage = local_port(ports.get(FIREBASE))
