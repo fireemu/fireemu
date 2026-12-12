@@ -1,0 +1,8 @@
+Listener	Topology	Capture
+Open	Local	New
+Open	CapturedExternal	New
+Open	RetainedExternal	New
+Closed	Local	Replace
+Open	RetainedExternal	Replace
+Open	CapturedExternal	Replace
+Closed	Local	New

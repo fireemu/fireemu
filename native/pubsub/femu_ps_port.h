@@ -15,8 +15,10 @@
 
 extern const femu_product_ops_t femu_ps_product_ops;
 
-/* The Pub/Sub service of a running server (NULL when the port is not open). For tests. */
+/* Borrows the service of a running server for the current request (NULL when the port is closed). */
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv);
+/* Rescans streaming and push deliveries on the next event-loop tick after a control-plane commit. */
+void femu_ps_port_invalidate_delivery(femu_server_t *srv);
 /* Its push dispatcher (NULL when the port is not open). For tests. */
 struct femu_ps_pusher *femu_ps_port_pusher(femu_server_t *srv);
 /* How many strict gRPC Pulls are waiting for a message or their deadline. For tests. */

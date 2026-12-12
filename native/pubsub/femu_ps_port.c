@@ -122,13 +122,21 @@ static void ps_destroy(void *ctx) {
   free(port);
 }
 
-femu_ps_service_t *femu_ps_port_service(femu_server_t *srv) {
+static ps_port_t *ps_running_port(femu_server_t *srv) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-    if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) {
-      return &((ps_port_t *)srv->product_ctx[i])->svc;
-    }
+    if (srv->product_ops[i] == &femu_ps_product_ops && srv->product_ctx[i] != NULL) return srv->product_ctx[i];
   }
   return NULL;
+}
+
+femu_ps_service_t *femu_ps_port_service(femu_server_t *srv) {
+  ps_port_t *port = ps_running_port(srv);
+  return port != NULL ? &port->svc : NULL;
+}
+
+void femu_ps_port_invalidate_delivery(femu_server_t *srv) {
+  ps_port_t *port = ps_running_port(srv);
+  if (port != NULL) port->delivery_stale = true;
 }
 
 femu_ps_pusher_t *femu_ps_port_pusher(femu_server_t *srv) {
