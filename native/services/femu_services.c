@@ -1271,7 +1271,7 @@ static uint32_t fs_stored_reference_error(femu_slice_t reference) {
     /* The path parser validates the project and database before diagnosing the descendant. */
     size_t database = fs_after_first(reference, sizeof("projects/") - 1U, "/databases/");
     size_t relative = fs_after_first(reference, database, "/documents/");
-    // tmt:ignore[comparison-boundary,comparison-margin] allowing equality still finds no separator in an empty suffix
+    // tmt:ignore[comparison-boundary:relative <= reference.len,comparison-margin:relative < ((unsigned long long)(reference.len) + 1ULL)] An empty suffix has no separator.
     separator = relative < reference.len && memchr(reference.ptr + relative, '/', reference.len - relative) != NULL;
   }
   return femu_fs_reference_error_kind(error == FEMU_PATH_ERR_MISSING_PREFIX, improper, separator);
