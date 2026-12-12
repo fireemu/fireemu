@@ -413,6 +413,13 @@ bool auth_reply_identity_error(femu_arena_t *arena,
                                const char **out_content_type,
                                femu_slice_t *out_body);
 /* Identity Toolkit's 400 `BadRequestError` with `message`. */
+bool auth_reply_malformed_json(const femu_http1_req_t *req,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body);
+
 bool auth_reply_invalid(femu_arena_t *arena,
                         const char *message,
                         uint16_t *out_status,

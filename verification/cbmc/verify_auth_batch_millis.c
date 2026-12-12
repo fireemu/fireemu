@@ -17,6 +17,9 @@ const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_sli
 }
 
 void proof_auth_batch_millis(void) {
+  bool batch = nondet_bool(), parsed = nondet_bool(), object = nondet_bool();
+  uint32_t issue = femu_auth_account_json_issue(batch, parsed, object);
+  assert(issue == (parsed && (batch || object) ? 0U : (batch ? 2U : 1U)));
   bool strict = nondet_bool();
   assert(femu_auth_batch_byte_count(strict) == (strict ? 2U : 0U));
 
