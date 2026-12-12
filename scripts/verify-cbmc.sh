@@ -186,6 +186,11 @@ harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--o
 harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_storage_endpoint 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
+# One two-key leaf per Storage family. Keep the full key comparison and unwind checks on every path.
+STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --paths lifo --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,scope_replace.0:2,scope_copy_keys.0:1,femu_arena_alloc_aligned.0:2,femu_arena_init_bounded.0:17,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
+harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_config 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:11"
+harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_object 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:15"
+harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_copy_generation.c proof_storage_copy_generation 0 "-Inative/pubsub -Inative/ui" "--unwind 20"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
