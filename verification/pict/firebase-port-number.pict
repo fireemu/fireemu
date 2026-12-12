@@ -1,0 +1,7 @@
+# pict-order: 5
+Service: storage, database, pubsub, tasks
+Number: negative_zero, zero, decimal, exponent, uint64
+Source: flag, reference
+Selection: storage, auth
+Override: absent, auto
+IF [Number] <> "negative_zero" THEN [Source] = "flag" AND [Selection] = "auth" AND [Override] = "absent";

@@ -16,13 +16,14 @@ from storage_max_object_bytes import BUCKET, launch_command
 
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/storage-config-port.tsv"
+NUMBER_TABLE = TABLE.with_name("firebase-port-number.tsv")
 ONLY = {"storage": "storage", "mixed": "auth,storage", "auth": "auth", "default": None}
 
 
 def run(binary, reference, root, config, firebase, selection, flags, send_flag=True):
     ready, canonical, project = root / "ready.json", root / "fireemu.json", root / "firebase.json"
     canonical.write_text(json.dumps({"schemaVersion": 1, "profile": "emulator", **config}))
-    project.write_text(json.dumps({"emulators": firebase}))
+    project.write_text(firebase if isinstance(firebase, str) else json.dumps({"emulators": firebase}))
     command = launch_command(binary, canonical, ready, reference)
     i = command.index("--storage-port")
     del command[i:i + 2]
@@ -46,8 +47,10 @@ def run(binary, reference, root, config, firebase, selection, flags, send_flag=T
                     error = child.stderr.read()
                     assert child.returncode > 0 and b"Sanitizer" not in error, (binary, error)
                     for line in error.splitlines():
-                        if line.startswith(b"error: firebase.json: emulators.storage"):
+                        if line.startswith(b"error: firebase.json: emulators."):
                             return line.split(b"firebase.json: ")[-1].decode()
+                    if b"firebase.json does not parse" in error:
+                        return "invalid document"
                     return "invalid flag" if b"--storage-port" in error else "bind failed"
                 assert time.monotonic() < deadline, binary
                 time.sleep(.01)
@@ -115,8 +118,33 @@ def observe(binary, reference, row):
         return next((source for source, port in ports.items() if port == value), "auto")
 
 
-def boundaries(binary, reference):
+def number_boundaries(binary, reference):
+    # JSON serialization would turn bare -0 into the integer 0 or the float -0.0.
     outcomes = []
+    numbers = {"negative_zero": "-0", "zero": "0", "decimal": "-0.0", "exponent": "-0e0", "uint64": "18446744073709551615"}
+    with NUMBER_TABLE.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    for row in rows:
+        service = row["Service"]
+        value = numbers[row["Number"]]
+        raw = '{"emulators":{"%s":{"port":%s}}}' % (service, value)
+        explicit = row["Source"] == "flag"
+        config = {} if explicit else {"firebaseJson": "firebase.json"}
+        flags = [0] if row["Override"] == "auto" else []
+        with tempfile.TemporaryDirectory() as directory:
+            result = run(binary, reference, Path(directory), config, raw, row["Selection"], flags, explicit)
+            outcomes.append((result, "off" if value == "0" else f"emulators.{service}.port must be an integer from 0 to 65535"))
+    for fields, valid in ((r'"po\u0072t":-0', False), ('"port":0,"port":-0', False),
+                          ('"port":-0,"port":0', True), ('"port":0,"other":-0', True)):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = '{"emulators":{"storage":{%s}}}' % fields
+            result = run(binary, reference, Path(directory), {}, raw, "auth", [])
+            outcomes.append((result, "off" if valid else "emulators.storage.port must be an integer from 0 to 65535"))
+    return outcomes
+
+
+def boundaries(binary, reference):
+    outcomes = number_boundaries(binary, reference)
     for entry in (None, [], 1, {"host": 1}, *({"port": p} for p in (-1, 65536, 0.5, 1.0, "0", True, None, [], {}))):
         with tempfile.TemporaryDirectory() as directory:
             outcome = run(binary, reference, Path(directory), {}, {"storage": entry}, "auth", [0])
@@ -166,8 +194,13 @@ def main():
     for entry in ({}, {"storage": {}}, {"storage": {"host": "127.0.0.1"}}):
         with tempfile.TemporaryDirectory() as directory:
             assert run(native, False, Path(directory), {}, entry, "storage", []) == "shared"
+    # The native loader caps document depth at 32 even when number kinds are preserved.
+    for levels, expected in ((31, "off"), (32, "invalid document")):
+        raw = '{"other":' + '[' * levels + '0' + ']' * levels + ',"emulators":{"storage":{"port":0}}}'
+        with tempfile.TemporaryDirectory() as directory:
+            assert run(native, False, Path(directory), {}, raw, "auth", []) == expected
     assert not failures, (len(failures), failures[:5])
-    print(f"{len(rows)} Storage port cases, {len(edges)} boundaries and 3 native shared defaults passed")
+    print(f"{len(rows)} Storage port cases, {len(edges)} boundaries, 3 native shared defaults and 2 depth checks passed")
 
 
 if __name__ == "__main__":

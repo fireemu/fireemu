@@ -1,0 +1,8 @@
+Service	Number	Source	Selection	Override
+storage	negative_zero	flag	storage	absent
+storage	negative_zero	reference	auth	auto
+storage	zero	flag	auth	absent
+database	negative_zero	flag	auth	absent
+pubsub	negative_zero	reference	storage	auto
+tasks	negative_zero	flag	storage	absent
+tasks	uint64	flag	auth	absent
