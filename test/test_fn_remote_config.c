@@ -21,7 +21,41 @@ static void check(const char *input, bool expected) {
   femu_arena_destroy(&arena);
 }
 
+static void check_fields(void) {
+  static const char valid[] = "{\"data\":{\"versionNumber\":42,\"updateTime\":" TIME_TEXT FULL "}" V1 V2 ",\"subject\":\"projects/demo\"}}";
+  static const struct { const char *before, *after; } invalid[] = {
+    {"\"data\"", "\"unknown\""}, {"\"data\"", "\"other\":null,\"data\""},
+    {"\"versionNumber\"", "\"version\""}, {"\"updateTime\"", "\"time\""}, {TIME_TEXT, "\"bad\""},
+    {"\"description\":\"\"", "\"description\":false"}, {"\"updateType\":\"\"", "\"updateType\":null"},
+    {"\"updateOrigin\":\"\"", "\"updateOrigin\":1"}, {"\"updateUser\"", "\"unknown\""},
+    {"\"email\":\"x\"", "\"email\":null"}, {"\"email\"", "\"other\""},
+    {"\"imageUrl\":\"\"", "\"imageUrl\":1"}, {"\"name\":\"\"", "\"name\":false"},
+    {"\"eventId\"", "\"extra\":0,\"eventId\""}, {"\"one\"", "\"\""},
+    {"\"timestamp\":" TIME_TEXT, "\"timestamp\":\"invalid\""},
+    {"remoteconfig.update", "remoteconfig.delete"}, {"\"service\"", "\"other\":0,\"service\""},
+    {"firebaseremoteconfig.googleapis.com", "firebaseremoteconfig.googleapis.coM"},
+    {"projects/demo", "projects/demO"}, {"projects/demo", "projects/demoX"},
+    {"\"two\"", "\"\""}, {"\"time\":" TIME_TEXT, "\"time\":\"bad\""}, {"\"1.0\"", "\"2.0\""},
+    {"v1.updated", "v1.created"}, {"//firebaseremoteconfig", "//Firebaseremoteconfig"},
+    {".com/projects/demo", ".com/projects/other"}, {"\"subject\"", "\"extra\""},
+    {"\"subject\":\"projects/demo\"", "\"subject\":null"}, {"\"subject\":\"projects/demo\"", "\"subject\":\"projects/demO\""}
+  };
+  check(valid, true);
+  for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+    const char *p = strstr(valid, invalid[i].before);
+    assert(p);
+    char json[2048];
+    int n = snprintf(json, sizeof json, "%.*s%s%s", (int)(p - valid), valid, invalid[i].after, p + strlen(invalid[i].before));
+    assert(n > 0 && (size_t)n < sizeof json);
+    check(json, false);
+  }
+  check("{}", false);
+  check("null", false);
+  check("{\"data\":null}", false);
+}
+
 int main(void) {
+  check_fields();
   FILE *f = fopen("verification/pict/functions_remote_config_validation.tsv", "r");
   char line[256], json[2048], contexts[32], version[32], details[32];
   assert(f && fgets(line, sizeof line, f));
