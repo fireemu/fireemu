@@ -62,7 +62,10 @@ def write_seed(source, initial, origin):
     members = {"multiTenant": {"allowTenants": origin == "Enabled"}}
     if origin == "Combined":
         members = {"monitoring": {"requestLogging": {"enabled": False}}, "autodeleteAnonymousUsers": True}
-    (source / SIDECAR).write_text(json.dumps(envelope(members), indent=2))
+    sidecar = envelope(members)
+    if origin == "Disabled":
+        sidecar["version"] = 1
+    (source / SIDECAR).write_text(json.dumps(sidecar, indent=2))
 
 
 def exercise(folder, initial, index, case, binary, reference, portctl):
