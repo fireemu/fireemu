@@ -26,6 +26,7 @@
 
 #include "femu_arena.h"
 #include "femu_slice.h"
+#include "femu_wire.h"
 
 /* The largest form body a profile accepts (reference `max_form_bytes`): production accepted 12,582,912 bytes on a
  * valid session and refused 16,777,216, so strict accepts everything below the refusal; the official emulator
@@ -78,6 +79,8 @@ bool femu_wc_frame(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out);
  * without `=` has the empty value, the last duplicate wins, keys and values percent-decoded with `+` as a space and
  * malformed escapes kept). `false` when absent or memory ran out. */
 bool femu_wc_form_get(femu_slice_t form, const char *key, femu_arena_t *arena, femu_slice_t *out);
+/* Distinguishes a missing field from allocation failure. */
+bool femu_wc_form_get_checked(femu_slice_t form, const char *key, femu_arena_t *arena, bool *present, femu_slice_t *out);
 
 /* --- The hub --- */
 
@@ -90,6 +93,7 @@ typedef struct {
   femu_slice_t body;          /* the form body */
   femu_slice_t origin;        /* the one loopback `Origin`, or empty */
   femu_slice_t authorization; /* the `Authorization` header, or empty */
+  const femu_http1_req_t *http; /* Original headers, borrowed during dispatch. */
 } femu_wc_request_t;
 
 typedef enum {
@@ -117,6 +121,13 @@ typedef void (*femu_wc_send_fn)(void *ctx, void *conn, uint64_t conn_gen, femu_s
 typedef bool (*femu_wc_random_fn)(void *ctx, uint8_t *out, size_t len);
 
 typedef struct femu_wc_session femu_wc_session_t;
+
+typedef bool (*femu_wc_access_fn)(void *ctx, femu_wc_session_t *s, const femu_wc_request_t *req,
+                                   bool opening, femu_arena_t *arena, uint32_t *code, const char **message);
+void femu_wc_set_access_hook(femu_wc_hub_t *hub, femu_wc_access_fn hook, void *ctx);
+
+typedef void (*femu_wc_visit_fn)(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s);
+void femu_wc_visit_sessions(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_wc_visit_fn visit, void *ctx);
 
 /* The stream a session carries. `deliver` gets each forward-channel map in map-id order, parsed as JSON (its text);
  * it answers through `femu_wc_session_push`, and `false` with `*code` and `*message` ends the stream with that error
@@ -180,5 +191,8 @@ bool femu_wc_session_push(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t
  * error, `spawn_stream`'s pump). */
 void femu_wc_session_fail(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t grpc_code, const char *message,
                           uint64_t now_ms);
+/* Discards queued arrays before emitting a terminal error. */
+void femu_wc_session_refuse(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t code, const char *message,
+                            uint64_t now_ms);
 
 #endif

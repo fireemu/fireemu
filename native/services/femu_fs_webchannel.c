@@ -2,6 +2,7 @@
  * `crates/fireemu-adapter-grpc/src/webchannel.rs`; line numbers below are that file's unless named otherwise. */
 
 #include "femu_fs_webchannel.h"
+#include "femu_fs_webchannel_policy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,7 +133,7 @@ static bool form_key_is(femu_slice_t raw, femu_slice_t key, femu_arena_t *arena,
   return femu_slice_eq(dk, key);
 }
 
-bool femu_wc_form_get(femu_slice_t form, const char *key, femu_arena_t *arena, femu_slice_t *out) {
+bool femu_wc_form_get_checked(femu_slice_t form, const char *key, femu_arena_t *arena, bool *present, femu_slice_t *out) {
   femu_slice_t want = femu_slice_from_cstr(key);
   femu_slice_t k, v, found = femu_slice_from_bytes(NULL, 0U);
   bool have = false, oom = false;
@@ -144,7 +145,13 @@ bool femu_wc_form_get(femu_slice_t form, const char *key, femu_arena_t *arena, f
     }
     if (oom) return false;
   }
-  return have && form_decode(found, arena, out);
+  *present = have;
+  return !have || form_decode(found, arena, out);
+}
+
+bool femu_wc_form_get(femu_slice_t form, const char *key, femu_arena_t *arena, femu_slice_t *out) {
+  bool present = false;
+  return femu_wc_form_get_checked(form, key, arena, &present, out) && present;
 }
 
 /* The parts of a forward-channel form the hub reads: `count`, `ofs`, `headers` and `req<n>___data__` for every `n`
@@ -339,6 +346,8 @@ struct femu_wc_hub {
   void *random_ctx;
   bool has_streams;
   femu_wc_stream_ops_t streams;
+  femu_wc_access_fn access;
+  void *access_ctx;
   size_t map_byte_limit;
   size_t process_retained;
   femu_wc_session_t *sessions; /* FEMU_WC_MAX_SESSIONS slots */
@@ -370,6 +379,18 @@ femu_wc_hub_t *femu_wc_hub_create(bool strict, femu_wc_send_fn send, void *send_
   }
   hub->map_byte_limit = FEMU_WC_MAX_BUFFERED_MAP_BYTES;
   return hub;
+}
+
+void femu_wc_set_access_hook(femu_wc_hub_t *hub, femu_wc_access_fn hook, void *ctx) {
+  hub->access = hook;
+  hub->access_ctx = ctx;
+}
+
+void femu_wc_visit_sessions(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_wc_visit_fn visit, void *ctx) {
+  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+    femu_wc_session_t *s = &hub->sessions[i];
+    if (s->used && !s->terminated && s->kind == kind) visit(ctx, hub, s);
+  }
 }
 
 void femu_wc_hub_set_map_byte_limit(femu_wc_hub_t *hub, size_t limit) { hub->map_byte_limit = limit; }
@@ -679,6 +700,14 @@ void femu_wc_session_fail(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t grp
   }
   end_stream(hub, s, now_ms);
   serve_held(hub, s);
+}
+
+void femu_wc_session_refuse(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t code, const char *message,
+                            uint64_t now_ms) {
+  clear_outbound(hub, s);
+  s->next_aid = s->committed_aid;
+  s->stream_ended = false;
+  femu_wc_session_fail(hub, s, code, message, now_ms);
 }
 
 /* --- Forward-channel maps (2410-2552) --- */
@@ -1004,8 +1033,10 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
   s->last_seen_ms = now_ms;
   s->stream_open = true;
   /* The first message rides along with the handshake. */
-  wc_status_t err;
-  if (!deliver_form(hub, s, f, arena, now_ms, &err)) {
+  wc_status_t err = {FEMU_GRPC_PERMISSION_DENIED, "App Check token is invalid."};
+  bool admitted = !hub->access || hub->access(hub->access_ctx, s, req, true, arena, &err.code, &err.message);
+  if (!admitted) femu_wc_session_fail(hub, s, err.code, err.message, now_ms);
+  if (admitted && !deliver_form(hub, s, f, arena, now_ms, &err)) {
     free_session(hub, s);
     *reply = error_chunk(err, arena);
     return;
@@ -1016,6 +1047,7 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
   uint8_t *sid_copy = (uint8_t *)femu_arena_alloc(arena, sid_len);
   if (n < 0 || sid_copy == NULL ||
       !femu_wc_frame(femu_slice_from_bytes((const uint8_t *)text, (size_t)n), arena, &reply->body)) {
+    free_session(hub, s);
     *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
@@ -1056,10 +1088,11 @@ static void forward(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_requ
 
 /* 2092 `backchannel`. */
 static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_request_t *req, uint64_t now_ms,
-                        void *conn, uint64_t conn_gen, bool keep_alive, femu_arena_t *arena, femu_wc_reply_t *reply) {
+                        void *conn, uint64_t conn_gen, bool keep_alive, bool admitted, femu_arena_t *arena, femu_wc_reply_t *reply) {
   femu_slice_t text;
-  uint64_t acked = 0U;
-  if (query_get(req, "AID", arena, &text)) (void)femu_wc_parse_u64(text, &acked);
+  uint64_t requested = 0U;
+  if (query_get(req, "AID", arena, &text)) (void)femu_wc_parse_u64(text, &requested);
+  uint64_t acked = femu_wc_backchannel_cursor(admitted, requested);
   wc_status_t err;
   if (!acknowledge(hub, s, acked, &err)) {
     *reply = error_chunk(err, arena);
@@ -1152,10 +1185,14 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
     *reply = unknown_session(hub);
     return;
   }
+  wc_status_t err = {FEMU_GRPC_PERMISSION_DENIED, "App Check token is invalid."};
+  bool admitted = s->stream_ended || !hub->access || hub->access(hub->access_ctx, s, req, false, arena, &err.code, &err.message);
+  if (!admitted) femu_wc_session_refuse(hub, s, err.code, err.message, now_ms);
   if (post) {
-    forward(hub, s, req, now_ms, arena, reply);
+    if (admitted) forward(hub, s, req, now_ms, arena, reply);
+    else if (!forward_ack(s, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
   } else {
-    backchannel(hub, s, req, now_ms, conn, conn_gen, keep_alive, arena, reply);
+    backchannel(hub, s, req, now_ms, conn, conn_gen, keep_alive, admitted, arena, reply);
   }
   if (s->used && s->terminated) free_session(hub, s);
 }

@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include "femu_appcheck.h"
 #include "femu_fs_webchannel.h"
 #include "femu_server.h"
 #include "femu_http_drain_policy.h"
@@ -154,6 +155,277 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
   return count != 0U;
 }
 
+/* The transport owns this state from opening until the last error or termination. */
+typedef struct {
+  femu_grpc_listen_stream_t *stream;
+  uint8_t *opening_token;
+  size_t opening_token_len;
+  size_t opening_token_count;
+  bool app_bound;
+  size_t app_id_len;
+  uint8_t app_id[FEMU_APPCHECK_MAX_APP_ID_BYTES];
+  char epoch[33];
+} wc_listen_t;
+
+static femu_slice_t wc_header_trim(femu_slice_t text) {
+  size_t lo = 0U, hi = text.len;
+  while (lo < hi && (text.ptr[lo] == ' ' || (text.ptr[lo] >= '\t' && text.ptr[lo] <= '\r'))) lo++;
+  while (hi > lo && (text.ptr[hi - 1U] == ' ' || (text.ptr[hi - 1U] >= '\t' && text.ptr[hi - 1U] <= '\r'))) hi--;
+  return femu_slice_from_bytes(text.ptr + lo, hi - lo);
+}
+
+static void wc_appcheck_block(femu_slice_t block, femu_slice_t values[2], size_t *count) {
+  for (size_t start = 0U; start < block.len && *count < 2U;) {
+    size_t end = start;
+    while (end < block.len && !(block.ptr[end] == '\r' && end + 1U < block.len && block.ptr[end + 1U] == '\n')) end++;
+    size_t colon = start;
+    while (colon < end && block.ptr[colon] != ':') colon++;
+    if (colon < end) {
+      femu_slice_t name = wc_header_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
+      if (hdr_is(name, "x-firebase-appcheck"))
+        values[(*count)++] = wc_header_trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
+    }
+    start = end < block.len ? end + 2U : block.len;
+  }
+}
+
+static bool wc_appcheck_values(const femu_wc_request_t *req, femu_arena_t *arena, femu_slice_t values[2], size_t *count) {
+  femu_slice_t block;
+  bool present = false;
+  if (!femu_wc_form_get_checked(req->body, "headers", arena, &present, &block)) return false;
+  if (present) wc_appcheck_block(block, values, count);
+  if (!femu_wc_form_get_checked(req->query, "$httpHeaders", arena, &present, &block)) return false;
+  if (present) wc_appcheck_block(block, values, count);
+  if (req->http) {
+    for (size_t i = 0U; i < req->http->header_count && *count < 2U; i++) {
+      if (hdr_is(req->http->headers[i].name, "x-firebase-appcheck"))
+        values[(*count)++] = req->http->headers[i].value;
+    }
+  }
+  return true;
+}
+
+static femu_i128_t wc_now(wc_server_state_t *st) {
+  struct timespec source = {0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &source);
+  return femu_vclock_sample(&st->srv->clock, femu_i128_from_sec_nanos((int64_t)source.tv_sec, (uint32_t)source.tv_nsec));
+}
+
+static bool wc_appcheck_admit(wc_server_state_t *st, femu_wc_session_t *s, femu_slice_t project,
+                              const char *operation, bool owner_allowed, const femu_slice_t values[2], size_t count,
+                              femu_i128_t now, femu_arena_t *arena, femu_appcheck_decision_t *decision, const char **message) {
+  bool owner = owner_allowed && femu_slice_eq(femu_wc_session_authorization(s), femu_slice_from_cstr("Bearer owner"));
+  femu_appcheck_admit(st->srv->services.appcheck, FEMU_APPCHECK_SVC_FIRESTORE, project, "webchannel",
+                      femu_slice_from_cstr(operation), owner ? FEMU_APPCHECK_BYPASS_FIRESTORE_OWNER : FEMU_APPCHECK_BYPASS_NONE,
+                      values, count, now, arena, decision);
+  if (decision->allowed) return true;
+  *message = decision->category == FEMU_APPCHECK_CRED_MISSING
+      ? "App Check token is required by this project's Cloud Firestore enforcement." : "App Check token is invalid.";
+  return false;
+}
+
+static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const femu_slice_t values[2], size_t count,
+                           femu_i128_t now, femu_arena_t *arena, uint32_t *code, const char **message) {
+  femu_appcheck_decision_t decision;
+  femu_slice_t project = femu_wc_session_project(s);
+  if (!wc_appcheck_admit(st, s, project, "channel.open", true, values, count, now, arena, &decision, message))
+    return false;
+  wc_listen_t *listen = (wc_listen_t *)calloc(1U, sizeof(*listen));
+  if (listen == NULL) {
+    *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+    *message = "Out of memory";
+    return false;
+  }
+  femu_wc_session_set_stream_state(s, listen);
+  if (decision.mode == FEMU_APPCHECK_MODE_ENFORCED && decision.has_identity) {
+    if (decision.app_id.len > sizeof(listen->app_id) ||
+        !femu_appcheck_project_epoch_text(st->srv->services.appcheck, project, listen->epoch)) {
+      *code = FEMU_GRPC_INTERNAL;
+      *message = "App Check binding unavailable";
+      return false;
+    }
+    memcpy(listen->app_id, decision.app_id.ptr, decision.app_id.len);
+    listen->app_id_len = decision.app_id.len;
+    listen->app_bound = true;
+  }
+  /* Recheck the initial header against the database named in the first Listen map. An empty
+   * retained slice represents a malformed singleton if the header was too large to copy. */
+  listen->opening_token_count = count;
+  if (count == 1U && values[0].len > 0U && values[0].len <= FEMU_APPCHECK_MAX_TOKEN_BYTES) {
+    listen->opening_token = (uint8_t *)malloc(values[0].len);
+    if (!listen->opening_token) {
+      *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      *message = "Out of memory";
+      return false;
+    }
+    memcpy(listen->opening_token, values[0].ptr, values[0].len);
+    listen->opening_token_len = values[0].len;
+  }
+  return true;
+}
+
+static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_request_t *req, bool opening,
+                             femu_arena_t *arena, uint32_t *code, const char **message) {
+  if (femu_wc_session_kind(s) != FEMU_WC_LISTEN) return true;
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
+    femu_slice_t ci;
+    bool present = false;
+    if (!femu_wc_form_get_checked(req->query, "CI", arena, &present, &ci)) {
+      *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      *message = "Out of memory";
+      return false;
+    }
+    if (!present || !femu_slice_eq(ci, femu_slice_from_cstr("1"))) {
+      *code = FEMU_GRPC_UNIMPLEMENTED;
+      *message = "WebChannel Listen requires CI=1";
+      return false;
+    }
+  }
+  wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
+  if (!opening && (!listen || !listen->app_bound)) return true;
+  femu_slice_t values[2] = {0};
+  size_t count = 0U;
+  if (!wc_appcheck_values(req, arena, values, &count)) {
+    *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+    *message = "Out of memory";
+    return false;
+  }
+  wc_server_state_t *st = (wc_server_state_t *)ctx;
+  if (opening) return wc_listen_open(st, s, values, count, wc_now(st), arena, code, message);
+  if (count == 0U) return true;
+  femu_appcheck_decision_t decision;
+  femu_slice_t project = femu_wc_session_project(s);
+  if (!wc_appcheck_admit(st, s, project, "channel.replacement", false, values, count, wc_now(st), arena, &decision, message))
+    return false;
+  char epoch[33];
+  femu_slice_t bound = femu_slice_from_bytes(listen->app_id, listen->app_id_len);
+  return decision.has_identity && femu_slice_eq(bound, decision.app_id) &&
+      femu_appcheck_project_epoch_text(st->srv->services.appcheck, project, epoch) && strcmp(epoch, listen->epoch) == 0;
+}
+
+static bool wc_send_listen_frames(femu_wc_hub_t *hub, femu_wc_session_t *s, const uint8_t *framed, size_t len,
+                                  bool strict, femu_arena_t *arena, uint64_t now_ms) {
+  size_t pos = 0U;
+  while (pos < len) {
+    femu_slice_t pb, payload;
+    size_t consumed = 0U;
+    if (femu_grpc_parse_message(femu_slice_from_bytes(framed + pos, len - pos), &pb, &consumed) != FEMU_WIRE_OK ||
+        consumed == 0U || !femu_services_wc_listen_response(pb, strict, arena, &payload)) return false;
+    if (!femu_wc_session_push(hub, s, payload, now_ms)) return true; /* The hub already closed the stream. */
+    pos += consumed;
+  }
+  return true;
+}
+
+static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_session_t *s, wc_listen_t *listen,
+                            femu_slice_t *json, femu_i128_t now, uint64_t now_ms, femu_arena_t *arena) {
+  uint8_t *framed = NULL;
+  size_t len = 0U;
+  uint32_t code = FEMU_GRPC_INTERNAL;
+  const char *message = "Internal error";
+  if (json) {
+    femu_slice_t pb, project;
+    code = femu_services_wc_listen_request(*json, arena, &pb, &project);
+    if (code != FEMU_GRPC_OK) {
+      message = code == FEMU_GRPC_INVALID_ARGUMENT ? "Invalid Listen request" :
+          code == FEMU_GRPC_UNIMPLEMENTED ? "Unsupported Listen request" : "Out of memory";
+      goto done;
+    }
+    if (!listen->stream) {
+      const femu_slice_t presented[2] = {femu_slice_from_bytes(listen->opening_token, listen->opening_token_len), {0}};
+      femu_appcheck_decision_t decision;
+      if (project.len != 0U &&
+          !wc_appcheck_admit(st, s, project, "Listen", true, presented, listen->opening_token_count, now, arena, &decision, &message)) {
+        code = FEMU_GRPC_PERMISSION_DENIED;
+        goto done;
+      }
+      free(listen->opening_token);
+      listen->opening_token = NULL;
+      listen->stream = femu_services_listen_stream_create(&st->srv->services);
+      if (!listen->stream) {
+        code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+        message = "Out of memory";
+        goto done;
+      }
+    }
+    code = FEMU_GRPC_INTERNAL;
+    (void)femu_services_listen_stream_step(&st->srv->services, listen->stream, femu_wc_session_authorization(s),
+                                           pb, now, arena, &code, &message, &framed, &len);
+  } else {
+    (void)femu_services_listen_stream_sync(&st->srv->services, listen->stream, now, arena, &code, &message, &framed, &len);
+  }
+  if (code == FEMU_GRPC_OK &&
+      !wc_send_listen_frames(hub, s, framed, len, st->srv->services.profile.enforce_limits, arena, now_ms)) {
+    code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+    message = "Could not encode Listen response";
+  }
+done:
+  if (code != FEMU_GRPC_OK) femu_wc_session_fail(hub, s, code, message, now_ms);
+  free(framed);
+}
+
+static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t json,
+                              uint64_t now_ms, uint32_t *code, const char **message) {
+  if (femu_wc_session_kind(s) != FEMU_WC_LISTEN) return false; /* Keep the transport's unsupported status for Write. */
+  wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) {
+    *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+    *message = "Out of memory";
+    return false;
+  }
+  wc_server_state_t *st = (wc_server_state_t *)ctx;
+  wc_listen_apply(st, hub, s, listen, &json, wc_now(st), now_ms, &arena);
+  femu_arena_destroy(&arena);
+  return true; /* wc_listen_apply emits terminal errors while their arena is still alive. */
+}
+
+static void wc_listen_closed(void *ctx, femu_wc_session_t *s) {
+  (void)ctx;
+  wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
+  if (!listen) return;
+  femu_services_listen_stream_destroy(listen->stream);
+  free(listen->opening_token);
+  free(listen);
+}
+
+typedef struct {
+  wc_server_state_t *state;
+  femu_i128_t now;
+  uint64_t now_ms;
+} wc_sync_ctx_t;
+
+static void wc_sync_listen(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s) {
+  wc_sync_ctx_t *sync = (wc_sync_ctx_t *)ctx;
+  wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
+  if (!listen || !listen->stream) return;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) {
+    femu_wc_session_fail(hub, s, FEMU_GRPC_RESOURCE_EXHAUSTED, "Out of memory", sync->now_ms);
+    return;
+  }
+  wc_listen_apply(sync->state, hub, s, listen, NULL, sync->now, sync->now_ms, &arena);
+  femu_arena_destroy(&arena);
+}
+
+static void wc_abort_listen(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s) {
+  femu_wc_session_refuse(hub, s, FEMU_GRPC_ABORTED, "the session was reset", *(const uint64_t *)ctx);
+}
+
+void femu_fs_webchannel_abort(femu_server_t *srv) {
+  wc_server_state_t *st = (wc_server_state_t *)srv->webchannel;
+  if (!st) return;
+  uint64_t now_ms = monotonic_ms();
+  femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_abort_listen, &now_ms);
+}
+
+void femu_fs_webchannel_notify(femu_server_t *srv, femu_i128_t now) {
+  wc_server_state_t *st = (wc_server_state_t *)srv->webchannel;
+  if (!st) return;
+  wc_sync_ctx_t ctx = {st, now, monotonic_ms()};
+  femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_sync_listen, &ctx);
+}
+
 /* The hub, made on first use for the server's profile (production's shapes when Firestore enforces its limits). */
 static femu_wc_hub_t *hub_of(femu_server_t *srv) {
   wc_server_state_t *st = state_of(srv);
@@ -161,11 +433,13 @@ static femu_wc_hub_t *hub_of(femu_server_t *srv) {
   st = (wc_server_state_t *)calloc(1U, sizeof(*st));
   if (st == NULL) return NULL;
   st->srv = srv;
-  st->hub = femu_wc_hub_create(srv->services.profile.enforce_limits, on_send, st, NULL, NULL, NULL);
+  femu_wc_stream_ops_t streams = {wc_listen_deliver, wc_listen_closed, st};
+  st->hub = femu_wc_hub_create(srv->services.profile.enforce_limits, on_send, st, NULL, NULL, &streams);
   if (st->hub == NULL) {
     free(st);
     return NULL;
   }
+  femu_wc_set_access_hook(st->hub, wc_listen_access, st);
   srv->webchannel = st;
   return st->hub;
 }
@@ -202,6 +476,7 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
     return true;
   }
   femu_wc_request_t r;
+  r.http = req;
   r.kind = listen ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
   r.method = req->method;
   r.query = req->query_raw;

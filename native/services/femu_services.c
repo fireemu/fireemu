@@ -20149,4 +20149,182 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   return true;
 }
 
+static bool wc_listen_known_keys(const femu_json_val_t *object, const char *const *known, size_t count) {
+  for (size_t i = 0U; i < object->u.object_val.count; i++) {
+    femu_slice_t key = object->u.object_val.members[i].key;
+    size_t k = 0U;
+    for (; k < count && !femu_slice_eq(key, femu_slice_from_cstr(known[k])); k++) {}
+    if (k == count) return false;
+  }
+  return true;
+}
+
+static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target) {
+  if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
+  static const char *const keys[] = {"documents", "targetId", "query", "resumeToken", "readTime", "once", "expectedCount"};
+  if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
+  const femu_json_val_t *doc = femu_json_object_get(add, femu_slice_from_cstr("documents"));
+  const femu_json_val_t *query = femu_json_object_get(add, femu_slice_from_cstr("query"));
+  if (doc && query) return FEMU_GRPC_INVALID_ARGUMENT;
+  for (size_t i = 2U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    if (femu_json_object_get(add, femu_slice_from_cstr(keys[i]))) return FEMU_GRPC_UNIMPLEMENTED;
+  }
+  const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
+  const femu_json_val_t *list = doc ? femu_json_object_get(doc, femu_slice_from_cstr("documents")) : NULL;
+  if (!doc || doc->kind != FEMU_JSON_OBJECT || doc->u.object_val.count != 1U || !list || list->kind != FEMU_JSON_ARRAY ||
+      !id || id->kind != FEMU_JSON_INT64 || id->u.int64_val <= 0 || id->u.int64_val > INT32_MAX)
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  if (list->u.array_val.count != 1U) return FEMU_GRPC_UNIMPLEMENTED;
+  if (list->u.array_val.items[0].kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+  femu_slice_t name = list->u.array_val.items[0].u.str_val;
+  svc_buf_t documents;
+  sbuf_init(&documents, arena, 128U);
+  (void)sbuf_put_tag_len(&documents, 2U, name.len);
+  (void)sbuf_put(&documents, name.ptr, name.len);
+  bool ok = !documents.oom && sbuf_put_tag_len(target, 3U, documents.len) &&
+      sbuf_put(target, documents.buf, documents.len) && sbuf_put_byte(target, 40U) &&
+      sbuf_put_varint(target, (uint64_t)id->u.int64_val);
+  sbuf_free(&documents);
+  return ok ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
+}
+
+/* WebChannel carries the ProtoJSON form of a ListenRequest. Share the existing
+ * protobuf stream and reject target or resume features this adapter cannot serve. */
+uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project) {
+  femu_json_val_t root;
+  femu_json_err_t error = femu_json_parse(json, arena, &root);
+  if (error == FEMU_JSON_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
+  if (error != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
+  static const char *const keys[] = {"database", "addTarget", "removeTarget", "labels", "requestOptions"};
+  if (!wc_listen_known_keys(&root, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
+  if (femu_json_object_get(&root, femu_slice_from_cstr("labels")) ||
+      femu_json_object_get(&root, femu_slice_from_cstr("requestOptions"))) return FEMU_GRPC_UNIMPLEMENTED;
+  const femu_json_val_t *db = femu_json_object_get(&root, femu_slice_from_cstr("database"));
+  const femu_json_val_t *add = femu_json_object_get(&root, femu_slice_from_cstr("addTarget"));
+  const femu_json_val_t *rem = femu_json_object_get(&root, femu_slice_from_cstr("removeTarget"));
+  if ((db && db->kind != FEMU_JSON_STRING) || (add == NULL) == (rem == NULL)) return FEMU_GRPC_INVALID_ARGUMENT;
+  *project = femu_slice_from_bytes(NULL, 0U);
+  if (db && db->u.str_val.len) {
+    femu_slice_t database;
+    if (!parse_database_resource_name(db->u.str_val, project, &database)) return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+
+  uint32_t status = FEMU_GRPC_OK;
+  svc_buf_t request;
+  sbuf_init(&request, arena, 128U);
+  if (db && db->u.str_val.len) {
+    (void)sbuf_put_tag_len(&request, 1U, db->u.str_val.len);
+    (void)sbuf_put(&request, db->u.str_val.ptr, db->u.str_val.len);
+  }
+  if (rem) {
+    if (rem->kind != FEMU_JSON_INT64 || rem->u.int64_val <= 0 || rem->u.int64_val > INT32_MAX) {
+      status = FEMU_GRPC_INVALID_ARGUMENT;
+    } else {
+      (void)sbuf_put_byte(&request, 24U);
+      (void)sbuf_put_varint(&request, (uint64_t)rem->u.int64_val);
+    }
+  } else {
+    svc_buf_t target;
+    sbuf_init(&target, arena, 128U);
+    status = wc_listen_document_target(add, arena, &target);
+    if (status == FEMU_GRPC_OK) {
+      (void)sbuf_put_tag_len(&request, 2U, target.len);
+      (void)sbuf_put(&request, target.buf, target.len);
+    }
+    sbuf_free(&target);
+  }
+  if (status != FEMU_GRPC_OK) {
+    sbuf_free(&request);
+    return status;
+  }
+  return sbuf_finish_arena(&request, out) ? FEMU_GRPC_OK : FEMU_GRPC_RESOURCE_EXHAUSTED;
+}
+
+static bool wc_json_int(svc_buf_t *b, int64_t value) {
+  char text[32]; int n = snprintf(text, sizeof(text), "%" PRId64, value);
+  return n > 0 && sbuf_put(b, text, (size_t)n);
+}
+
+static bool wc_json_time(svc_buf_t *b, femu_slice_t pb) {
+  femu_timestamp_t ts; char text[FEMU_RFC3339_MAX_BYTES];
+  return pb_parse_timestamp_msg(pb, &ts) &&
+    femu_format_rfc3339(femu_i128_from_sec_nanos(ts.seconds, ts.nanos), true, text, NULL) == FEMU_CLOCK_OK &&
+    sbuf_put_json_str(b, femu_slice_from_cstr(text));
+}
+
+/* One unframed ListenResponse as the single-element WebChannel payload. */
+bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t *arena, femu_slice_t *out) {
+  uint32_t pos = 0U; grpc_pb_field_t field;
+  if (!grpc_pb_next_field(pb, &pos, &field) || field.wire_type != 2U || pos != pb.len) return false;
+  svc_buf_t b; sbuf_init(&b, arena, 256U);
+  (void)sbuf_puts(&b, "[{");
+  if (field.number == 2U) {
+    femu_slice_t msg = field.bytes, token = femu_slice_from_bytes(NULL, 0U), time = token, cause = token;
+    uint32_t p = 0U; uint64_t type = 0U; int32_t ids[128]; size_t count = 0U;
+    bool has_cause = false, has_time = false;
+    while (p < msg.len) {
+      grpc_pb_field_t f; if (!grpc_pb_next_field(msg, &p, &f)) goto fail;
+      if (f.number == 1U && f.wire_type == 0U) type = f.varint;
+      else if (f.number == 2U && f.wire_type == 0U) { if (count == 128U) goto fail; ids[count++] = (int32_t)f.varint; }
+      else if (f.number == 3U && f.wire_type == 2U) { cause = f.bytes; has_cause = true; }
+      else if (f.number == 4U && f.wire_type == 2U) token = f.bytes;
+      else if (f.number == 6U && f.wire_type == 2U) { time = f.bytes; has_time = true; }
+    }
+    static const char *const names[] = {"NO_CHANGE", "ADD", "REMOVE", "CURRENT", "RESET"};
+    if (type >= sizeof(names)/sizeof(names[0])) goto fail;
+    (void)sbuf_puts(&b, "\"targetChange\":{");
+    bool comma = false;
+    if (type != 0U || !strict) { (void)sbuf_puts(&b, "\"targetChangeType\":"); (void)sbuf_put_json_str(&b, femu_slice_from_cstr(names[type])); comma = true; }
+    if (count > 0U || !strict) { if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"targetIds\":["); for (size_t i=0; i<count; i++) { if (i) (void)sbuf_put_byte(&b, ','); (void)wc_json_int(&b, ids[i]); } (void)sbuf_put_byte(&b, ']'); comma = true; }
+    if (has_cause) {
+      uint32_t cp = 0U; uint64_t code = 0U; femu_slice_t message = femu_slice_from_bytes(NULL, 0U);
+      while (cp < cause.len) { grpc_pb_field_t f; if (!grpc_pb_next_field(cause, &cp, &f)) goto fail; if (f.number == 1U && f.wire_type == 0U) code = f.varint; else if (f.number == 2U && f.wire_type == 2U) message = f.bytes; }
+      if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"cause\":{\"code\":"); (void)wc_json_int(&b, (int32_t)code);
+      (void)sbuf_puts(&b, ",\"message\":"); (void)sbuf_put_json_str(&b, message); (void)sbuf_put_byte(&b, '}'); comma = true;
+    }
+    if (token.len) { femu_slice_t encoded; if (femu_base64_std_encode(token, arena, &encoded) != FEMU_CRYPTO_OK) goto fail; if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"resumeToken\":"); (void)sbuf_put_json_str(&b, encoded); comma = true; }
+    if (has_time) { if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"readTime\":"); if (!wc_json_time(&b, time)) goto fail; }
+    (void)sbuf_put_byte(&b, '}');
+  } else if (field.number == 3U) {
+    femu_slice_t msg = field.bytes, doc = femu_slice_from_bytes(NULL, 0U); int32_t ids[128], removed[128]; size_t count = 0U, removed_count = 0U;
+    uint32_t p = 0U;
+    while (p < msg.len) { grpc_pb_field_t f; if (!grpc_pb_next_field(msg, &p, &f)) goto fail; if (f.number == 1U && f.wire_type == 2U) doc = f.bytes; else if (f.number == 5U && f.wire_type == 0U) { if (count == 128U) goto fail; ids[count++] = (int32_t)f.varint; } else if (f.number == 6U && f.wire_type == 0U) { if (removed_count == 128U) goto fail; removed[removed_count++] = (int32_t)f.varint; } }
+    femu_fs_doc_t d; memset(&d, 0, sizeof(d));
+    if (!femu_fs_pb_to_doc_fields(doc, arena, &d.name, &d.fields_map)) goto fail;
+    p = 0U; while (p < doc.len) { grpc_pb_field_t f; if (!grpc_pb_next_field(doc, &p, &f)) goto fail; if (f.number == 3U && f.wire_type == 2U && !pb_parse_timestamp_msg(f.bytes, &d.create_time)) goto fail; if (f.number == 4U && f.wire_type == 2U && !pb_parse_timestamp_msg(f.bytes, &d.update_time)) goto fail; }
+    femu_slice_t json; if (!femu_fs_doc_to_json(&d, NULL, arena, &json)) goto fail;
+    (void)sbuf_puts(&b, "\"documentChange\":{\"document\":"); (void)sbuf_put(&b, json.ptr, json.len);
+    (void)sbuf_puts(&b, ",\"targetIds\":["); for (size_t i=0; i<count; i++) { if (i) (void)sbuf_put_byte(&b, ','); (void)wc_json_int(&b, ids[i]); } (void)sbuf_put_byte(&b, ']');
+    if (removed_count > 0U || !strict) { (void)sbuf_puts(&b, ",\"removedTargetIds\":["); for (size_t i=0; i<removed_count; i++) { if (i) (void)sbuf_put_byte(&b, ','); (void)wc_json_int(&b, removed[i]); } (void)sbuf_put_byte(&b, ']'); }
+    (void)sbuf_put_byte(&b, '}');
+  } else if (field.number == 4U || field.number == 6U) {
+    femu_slice_t msg = field.bytes, doc = femu_slice_from_bytes(NULL, 0U), time = doc;
+    int32_t ids[128]; size_t count = 0U; uint32_t p = 0U; bool has_time = false;
+    while (p < msg.len) {
+      grpc_pb_field_t f; if (!grpc_pb_next_field(msg, &p, &f)) goto fail;
+      if (f.number == 1U && f.wire_type == 2U) doc = f.bytes;
+      else if (f.number == 4U && f.wire_type == 2U) { time = f.bytes; has_time = true; }
+      else if (f.number == (field.number == 4U ? 6U : 2U) && f.wire_type == 0U) {
+        if (count == 128U) goto fail; ids[count++] = (int32_t)f.varint;
+      }
+    }
+    if (!doc.len) goto fail;
+    (void)sbuf_puts(&b, field.number == 4U ? "\"documentDelete\":{\"document\":" : "\"documentRemove\":{\"document\":");
+    (void)sbuf_put_json_str(&b, doc);
+    if (field.number == 4U) { (void)sbuf_puts(&b, ",\"readTime\":"); if (has_time) { if (!wc_json_time(&b, time)) goto fail; } else (void)sbuf_puts(&b, "null"); }
+    (void)sbuf_puts(&b, ",\"removedTargetIds\":["); for (size_t i=0; i<count; i++) { if (i) (void)sbuf_put_byte(&b, ','); (void)wc_json_int(&b, ids[i]); } (void)sbuf_put_byte(&b, ']');
+    if (field.number == 6U) { (void)sbuf_puts(&b, ",\"readTime\":"); if (has_time) { if (!wc_json_time(&b, time)) goto fail; } else (void)sbuf_puts(&b, "null"); }
+    (void)sbuf_put_byte(&b, '}');
+  } else if (field.number == 5U) {
+    uint32_t p = 0U; uint64_t id = 0U, count = 0U;
+    while (p < field.bytes.len) { grpc_pb_field_t f; if (!grpc_pb_next_field(field.bytes, &p, &f)) goto fail; if (f.wire_type == 0U && f.number == 1U) id = f.varint; if (f.wire_type == 0U && f.number == 2U) count = f.varint; }
+    (void)sbuf_puts(&b, "\"filter\":{\"targetId\":"); (void)wc_json_int(&b, (int32_t)id);
+    (void)sbuf_puts(&b, ",\"count\":"); (void)wc_json_int(&b, (int32_t)count); (void)sbuf_put_byte(&b, '}');
+  } else goto fail;
+  (void)sbuf_puts(&b, "}]");
+  return sbuf_finish_arena(&b, out);
+fail:
+  sbuf_free(&b); return false;
+}
+
 #endif /* !C2PULSE */

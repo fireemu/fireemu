@@ -2551,6 +2551,7 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
+  femu_fs_webchannel_abort(srv);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
@@ -2585,6 +2586,7 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
 
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  femu_fs_webchannel_notify(srv, now);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
