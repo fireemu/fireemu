@@ -10,6 +10,14 @@ def cases():
             yield from csv.DictReader(handle, delimiter="\t")
 
 
+def sources(transport):
+    table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-source.tsv"
+    with table.open() as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            if row["Transport"] == transport:
+                yield row
+
+
 def paths(row):
     key = row["Paths"]
     return {"quoted": ["`__name__`"], "multiple": ["__name__", "v.x", "missing"],

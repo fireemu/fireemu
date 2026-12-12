@@ -12,6 +12,8 @@
 #include "../../native/services/femu_services.c"
 
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
+  assert(femu_pipeline_source_status(stage, false) == (stage ? 0U : 400U));
+  assert(femu_pipeline_source_status(stage, true) == (stage ? 0U : 501U));
   bool before = femu_pipeline_remove_due(stage, sort, true);
   bool after = femu_pipeline_remove_due(stage, sort, false);
   assert(before == (stage < sort));

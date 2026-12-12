@@ -6,6 +6,16 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* An omitted repeated stages field and an empty array describe the same pipeline. */
+static inline uint32_t femu_pipeline_source_status(size_t count, bool strict)
+  _ensures((return == 0) == (count > 0))
+  _ensures(count == 0 && strict ==> return == 501)
+  _ensures(count == 0 && !strict ==> return == 400)
+{
+  if (count != 0U) return 0U;
+  return strict ? 501U : 400U;
+}
+
 /* split_field_path stops at 32 segments. Reject that ambiguous result before mutating a row. */
 static inline uint32_t femu_pipeline_remove_target(size_t depth, bool name)
   _ensures((depth == 0 || depth >= 32) ==> return == 0)

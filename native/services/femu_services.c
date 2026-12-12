@@ -17682,6 +17682,11 @@ static const char kPipelineStandardStrict[] =
     "Please switch to an Enterprise edition database to take advantage of such functionality.";
 
 size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t headers[2]) {
+  if (message == kPipelineEmptyEmulator || message == kPipelineEmptyStrict) {
+    const char *code = message == kPipelineEmptyStrict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID";
+    headers[0] = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr(code)};
+    return 1U;
+  }
   if (message != kPipelineStandardEmulator && message != kPipelineStandardStrict) return 0U;
   headers[0] = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr("FS_PIPE_EDITION")};
   if (message == kPipelineStandardEmulator) return 1U;

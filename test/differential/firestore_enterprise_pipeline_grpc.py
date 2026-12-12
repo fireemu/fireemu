@@ -30,7 +30,7 @@ def stage(name, args):
 
 def request_bytes(kind, row=None):
     collection = stage('collection', [field(5, b'/wide' if kind.startswith('Width') else b'/items')])
-    stages = [collection]
+    stages = [] if kind == "NoStages" else [collection]
     if kind == "Remove" and "Between" in row:
         def drop(key):
             return stage("remove_fields", [field(19, key.encode())])
@@ -126,6 +126,9 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
             header_lines = headers.read_text().splitlines()
             status = next((line.split(':', 1)[1].strip() for line in header_lines if line.lower().startswith('grpc-status:')), None)
             message = next((line.split(':', 1)[1].strip() for line in header_lines if line.lower().startswith('grpc-message:')), '')
+            if kind == "NoStages":
+                metadata = [line for line in header_lines if line.lower().startswith(("fireemu-code:", "grpc-status-details-bin:"))]
+                return (status, message, metadata), body.read_bytes()
             return (status, message), body.read_bytes()
         finally:
             child.stdin.close()
@@ -141,6 +144,13 @@ parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
 args = parser.parse_args()
 if args.remove_only:
+    for row in removal.sources("grpc"):
+        # A repeated field with no elements has no wire bytes, whether omitted or explicitly empty.
+        kind = "Collection" if row["Source"] == "collection" else "NoStages"
+        ref = run(args.reference.resolve(), True, row["Profile"], kind, "Many", "Owner")
+        got = run(args.native.resolve(), False, row["Profile"], kind, "Many", "Owner")
+        assert ref == got, (row, ref, got)
+        print(row, "match")
     for row in removal.cases():
         ref = run(args.reference.resolve(), True, row["Profile"], "Remove", "Many", "Owner", row=row)
         got = run(args.native.resolve(), False, row["Profile"], "Remove", "Many", "Owner", row=row)

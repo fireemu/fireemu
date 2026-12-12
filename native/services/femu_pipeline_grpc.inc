@@ -233,6 +233,13 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     *message = "";
     return;
   }
+  /* Preserve the static diagnostic identity for trailers only after the shared admission checks. */
+  if (pipeline.len == 0U && (http_status == 400U || http_status == 501U)) {
+    *status = http_status == 501U ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
+    *message = http_status == 501U ? kPipelineEmptyStrict : kPipelineEmptyEmulator;
+    femu_grpc_producer_free(producer);
+    return;
+  }
   femu_json_val_t root;
   if (femu_json_parse(reply, arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_ARRAY) goto oom;
   if (root.u.array_val.count != 1U) goto unsupported;
