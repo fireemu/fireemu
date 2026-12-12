@@ -2851,12 +2851,17 @@ static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name, b
   bool prefix = name.len >= sizeof(kProjects) - 1U && memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) == 0;
   size_t after_db = prefix ? fs_after_first(name, sizeof(kProjects) - 1U, "/databases/") : name.len + 1U;
   size_t start = after_db <= name.len ? fs_after_first(name, after_db, "/documents/") : after_db;
-  if (start > name.len) {
+  /* REST parse_parent requires "documents" immediately after the database component. */
+  size_t marker = rest ? fs_after_first(name, after_db, "/") : 0U;
+  if (start > name.len || (rest && start != marker + sizeof("documents/") - 1U)) {
     if (!rest || !femu_fs_document_name_quotable(name.len) || memchr(name.ptr, 0, name.len)) return NULL;
-    bool root = after_db <= name.len && fs_after_first(name, after_db, "/documents") == name.len;
+    bool root = marker <= name.len && femu_slice_eq(femu_slice_from_bytes(name.ptr + marker, name.len - marker),
+                                                   femu_slice_from_cstr("documents"));
     const char *suffix = root ? " is not a document name" : "";
     return fs_fmt(arena, "invalid parent: %.*s%s", (int)name.len, (const char *)name.ptr, suffix);
   }
+  /* Reuse the diagnosis already rendered by the shared path decoder after checking the parent. */
+  if (rest && s_fs_decode_detail) return s_fs_decode_detail;
   if (start == name.len) return rest ? "invalid parent: path is empty" : NULL;
   bool quotable = femu_fs_document_name_quotable(name.len);
   int name_len = (int)name.len;
@@ -7634,8 +7639,8 @@ static bool reply_svc_err(const femu_services_t *svc,
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_INVALID_ARGUMENT: {
       const char *message = fs_err_text(svc, err, NULL);
-      if (!message && svc && s_fs_refused_name.ptr) {
-        message = s_fs_decode_detail ? s_fs_decode_detail : fs_doc_name_refusal(arena, s_fs_refused_name, true);
+      if (svc && s_fs_refused_name.ptr && (!message || message == s_fs_decode_detail)) {
+        message = fs_doc_name_refusal(arena, s_fs_refused_name, true);
       }
       return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message ? message : "Invalid argument",
                             out_status, out_reason, out_ct, out_body);
