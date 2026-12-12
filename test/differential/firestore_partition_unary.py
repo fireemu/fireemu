@@ -57,6 +57,25 @@ def cases(rows, profile):
                   {"partitionCount": "-9223372036854775808"}, {"partitionCount": "9223372036854775807"},
                   {"pageSize": 2147483648}, {"pageSize": 0}, {"partitionCount": 1, "pageSize": 1}):
         yield "group", {**payload("group", "nullName", "implicit", "default"), **extra}
+    for extra in ({"partitionCount": 2.0}, {"partitionCount": "+2"}, {"pageToken": None}, {"page_size": "-1"},
+                  {"page_token": "bad"}, {"parent": "ignored"}, {"parent": None}, {"unknown": 1}):
+        yield "group", {**payload("group", "none", "key", "default"), **extra}
+    for op, value in (("BAD", {"integerValue": "1"}), ("EQUAL", {"integerValue": "x"}), ("EQUAL", {"booleanValue": 3})):
+        body = payload("group", "field", "implicit", "default")
+        body["structuredQuery"]["where"]["fieldFilter"].update(op=op, value=value)
+        yield "group", body
+    for key, order, count in (("startAt", "implicit", 1), ("startAt", "key", 1), ("endAt", "key", 2)):
+        body = payload("group", "nullName", order, "default")
+        body["structuredQuery"][key] = {"values": [{"integerValue": "1"}] * count}
+        yield "group", body
+    body = payload("group", "notNull", "implicit", "default")
+    query = body["structuredQuery"]
+    query["where"] = {"compositeFilter": {"op": "AND", "filters": [query["where"]] * 2}}
+    yield "group", body
+    yield "group", {"structured_query": query, "partition_count": 1}
+    yield "group", {"structuredQuery": False}
+    yield "group", False
+    yield "group", []
     yield "group", {}
     yield "group", payload("group", "none", "key", "default")
 
