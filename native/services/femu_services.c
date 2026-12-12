@@ -12182,22 +12182,55 @@ static femu_svc_err_t fs_rest_decode_writes(femu_services_t *svc, const femu_jso
   return FEMU_SVC_OK;
 }
 
+static femu_svc_err_t fs_rest_convert_write(femu_services_t *svc, const femu_json_val_t *writes, size_t index,
+                                           fs_write_op_t *op, femu_arena_t *arena, femu_arena_t *conversion_arena,
+                                           bool batch) {
+  const bool temporary = conversion_arena != arena;
+  const char *const saved_map_detail = s_fs_map_detail;
+  const char *problem = NULL;
+  bool oom = false;
+  const bool converted = parse_json_write_op(&writes->u.array_val.items[index], conversion_arena, op, &oom, &problem);
+  if (!converted && !oom && !conversion_arena->allocation_failed) {
+    if (problem != NULL) {
+      if (temporary) problem = fs_fmt(arena, "%s", problem);
+    } else {
+      problem = batch ? fs_batch_write_problem(writes, arena) : fs_writes_value_problem(writes, arena, &oom);
+      if (temporary && problem == NULL && !oom && s_fs_map_detail != NULL && s_fs_map_detail != saved_map_detail) {
+        problem = fs_fmt(arena, "%s", s_fs_map_detail);
+      }
+    }
+  }
+  if (temporary) s_fs_map_detail = saved_map_detail;
+  if (oom || conversion_arena->allocation_failed || arena->allocation_failed) return FEMU_SVC_ERR_OOM;
+  if (converted) return FEMU_SVC_OK;
+  if (problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+  return FEMU_SVC_ERR_INVALID_ARGUMENT;
+}
+
 static femu_svc_err_t fs_rest_parse_writes(femu_services_t *svc, const femu_json_val_t *writes, fs_write_op_t *ops,
                                           size_t count, femu_arena_t *arena, bool batch) {
-  /* The reference converts every write's JSON before reporting any protobuf decode error. */
+  femu_arena_t scratch;
+  femu_arena_t *conversion_arena = arena;
+  size_t decode_count = count;
+  femu_svc_err_t error = FEMU_SVC_OK;
   for (size_t i = 0U; i < count; i++) {
-    const femu_json_val_t *write = &writes->u.array_val.items[i];
-    const char *problem = NULL;
-    bool oom = false;
-    if (parse_json_write_op(write, arena, &ops[i], &oom, &problem)) continue;
-    if (!oom && problem == NULL) {
-      problem = batch ? fs_batch_write_problem(writes, arena) : fs_writes_value_problem(writes, arena, &oom);
+    fs_write_op_t discarded;
+    fs_write_op_t *op = conversion_arena == arena ? &ops[i] : &discarded;
+    error = fs_rest_convert_write(svc, writes, i, op, arena, conversion_arena, batch);
+    if (error != FEMU_SVC_OK) break;
+    if (conversion_arena != arena) {
+      femu_arena_reset_state(&scratch);
+    } else if (op->kind == FEMU_WOP_NONE && i + 1U < count) {
+      /* Later JSON refusals still take precedence, so convert the remaining rows without retaining their ASTs. */
+      const size_t remaining = arena->max_total_bytes - arena->total_used;
+      if (!femu_arena_init_bounded(&scratch, 0U, remaining)) return FEMU_SVC_ERR_OOM;
+      conversion_arena = &scratch;
+      decode_count = i + 1U;
     }
-    if (oom || arena->allocation_failed) return FEMU_SVC_ERR_OOM;
-    if (problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
-  return fs_rest_decode_writes(svc, writes, ops, count, arena);
+  if (conversion_arena != arena) femu_arena_destroy(&scratch);
+  if (error != FEMU_SVC_OK) return error;
+  return fs_rest_decode_writes(svc, writes, ops, decode_count, arena);
 }
 
 /* REST `:batchWrite`: every write is its own commit and reports its own status. A request that
