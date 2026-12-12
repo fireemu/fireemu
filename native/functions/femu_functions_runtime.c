@@ -7,6 +7,7 @@
 
 #include "femu_functions.h"
 #include "femu_fn_clock.h"
+#include "femu_fn_message_data.h"
 #include "femu_fn_await_options.h"
 #include "femu_fn_await.h"
 #include "femu_functions_control_test.h"
@@ -6757,7 +6758,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     topic[tl] = '\0';
 
     femu_json_val_t jb;
-    if (femu_json_parse(req->body, &arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+    if (femu_json_parse_preserve_number_kinds(req->body, &arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
       femu_arena_destroy(&arena);
       femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
                                  "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
@@ -6794,6 +6795,27 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       }
     }
 
+    /* Resolve every message before reserving IDs or staging any event. */
+    femu_slice_t *payloads = femu_arena_alloc(&arena, msg_cnt * sizeof(*payloads));
+    bool prepared = payloads != NULL;
+    for (size_t mi = 0U; prepared && mi < msg_cnt; mi++) {
+      const femu_json_val_t *data = femu_json_object_get(&single_arr[mi], femu_slice_from_cstr("data"));
+      const femu_json_val_t *json = femu_json_object_get(&single_arr[mi], femu_slice_from_cstr("json"));
+      if (femu_fn_use_json(data == NULL, data != NULL && data->kind == FEMU_JSON_NULL, json != NULL)) {
+        femu_slice_t bytes;
+        prepared = femu_json_write(json, &arena, &bytes) == FEMU_JSON_OK &&
+                   femu_base64_std_encode(bytes, &arena, &payloads[mi]) == FEMU_CRYPTO_OK;
+      } else {
+        payloads[mi] = data != NULL && data->kind == FEMU_JSON_STRING ? data->u.str_val : femu_slice_from_cstr("");
+      }
+    }
+    if (!prepared) {
+      femu_arena_destroy(&arena);
+      femu_server_send_conn_json(rt->srv, client_conn, 500U, "Internal Server Error",
+                                 "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
+      return true;
+    }
+
     femu_i128_t now_ns = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
     char pub_time[40];
     rt_format_rfc3339_ms_cut(now_ns, pub_time);
@@ -6818,10 +6840,9 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
         continue;
       }
 
-      const femu_json_val_t *jdata = femu_json_object_get(mobj, femu_slice_from_cstr("data"));
       const femu_json_val_t *jattrs = femu_json_object_get(mobj, femu_slice_from_cstr("attributes"));
       const femu_json_val_t *jord = femu_json_object_get(mobj, femu_slice_from_cstr("orderingKey"));
-      femu_slice_t data_str = (jdata && jdata->kind == FEMU_JSON_STRING) ? jdata->u.str_val : femu_slice_from_cstr("");
+      femu_slice_t data_str = payloads[mi];
       femu_slice_t attrs_json = femu_slice_from_cstr("{}");
       if (jattrs && jattrs->kind == FEMU_JSON_OBJECT) {
         (void)femu_json_write(jattrs, &arena, &attrs_json);
