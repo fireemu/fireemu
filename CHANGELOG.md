@@ -10,6 +10,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- Firestore keeps integer sums exact through intermediate overflow and converts the final result to a double only if needed. This also corrects averages after cancellation.
+- In strict mode, Storage listings with `versions=true` and `includeTrailingDelimiter=true` return each matching marker generation and emit its prefix only once across pages.
+- `world.clock.drain({ failOnFunctionError: true })` reports new task failures and dead letters even when the clock never moves.
+- With `scheduler.catchUp: all`, reaching a job's catch-up limit now defers later occurrences of other jobs until earlier runs have been admitted.
 - Realtime Database: a floating-point number is written in answers, exports and event streams as the official emulator (run on JDK 21, as firebase-tools requires) writes it with Java's `Double.toString`: where two shortest decimals are as near the double, the one with the even last digit (`1000000000000000.25` reads back as `1.0000000000000002E15`, not `...03E15`), and where one digit would do, the nearest of the one- and two-digit decimals (`5e-324` as `4.9E-324`, not `5.0E-324`). The texts read back to the same doubles as before. 12,327 numbers recorded from the official emulator are checked in as a fixture.
 
 ## [0.79.2] - 2026-12-08
