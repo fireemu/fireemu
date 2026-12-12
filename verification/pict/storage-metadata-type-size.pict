@@ -1,6 +1,8 @@
 Profile: strict, emulator
 Route: fbMultipart, gcsMultipart, fbResumable, gcsResumable, fbPatch, gcsPatch, gcsPut, copy
-Length: empty, one, atLimit, aboveLimit, next, long, random, absent, null, control
+Length: empty, one, atLimit, aboveLimit, next, long, random, absent, null, control, nul, tab, del, c1First, c1Last, afterC1, disposition, encoding, language, cache, custom, key, keyC1, nestedC1, nestedC0, both, hashMismatch
 Read: gcs, firebase
 Range: whole, partial
-IF [Length] = "control" THEN [Route] IN {"fbMultipart", "gcsMultipart", "fbPatch", "gcsPatch", "gcsPut"};
+IF [Length] = "control" THEN [Route] <> "copy";
+IF [Length] IN {"nul", "tab", "del", "c1First", "c1Last", "afterC1", "disposition", "encoding", "language", "cache", "custom", "key", "keyC1", "nestedC1", "nestedC0", "both", "hashMismatch"} THEN [Route] IN {"fbResumable", "gcsResumable"};
+IF [Length] = "hashMismatch" THEN [Profile] = "strict";
