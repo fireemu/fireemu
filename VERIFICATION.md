@@ -746,3 +746,15 @@ WebChannel accepts unfiltered structured queries with an optional collection sel
 ## Selecting products at startup
 
 The public CLI validates comma-separated `--only` lists against Fireemu 0.79.3. Its first invalid item aborts selection. A nonempty qualifier is accepted for Functions and Storage only. The Rust differential test checks config show's selected App Check modes, the product endpoints published at startup, and the exit code and diagnostic on rejection. PAL and Pulse verify the qualifier, Unicode whitespace width and support-only startup decisions. CBMC also checks trimming on inputs of at most four bytes. TLC explores three-item lists drawn from two products, empty items and two refusal classes. String matching, diagnostic rendering, configuration discovery and process startup remain outside the formal model. This selection check does not provide Hosting or an Eventarc listener and does not load a named Functions codebase.
+
+## Auth addresses and input order
+
+The Auth email index uses UTF-8 lowercase bytes and context-sensitive Greek final sigma. The public comparison regenerates the case mapping from the Rust reference toolchain and exercises lookup, import and account creation. The generated Unicode data and the reference compiler are trusted. PAL checks buffer sizes, range lookup and case context. CBMC exercises bounded UTF-8 inputs and selected capacity boundaries. AuthEmailCase models storage and lookup across changes in encoded width. These checks cover the account paths in the comparison. They do not cover all provider-specific or email action routes.
+
+Within one batch row, factor validation precedes the password fields, and ordinary profile field types follow them. The public comparison observes the first reported error and both neighboring rows. PAL verifies byte decoding policy for both profiles. The bounded proof checks the selection of literal bytes, invalid input and allocation failure with an abstract decoder. The codec has a separate bounded proof. AuthBatchPriority checks refusal order and partial success for three rows.
+
+## Storage upload admission and Functions control views
+
+Firebase and GCS check decoded metadata before issuing a resumable upload URL. StorageMetadataTypeSize distinguishes admission from completion. The public tests observe the status and URL at startup and the eventual result separately. The PAL predicate and bounded byte checks cover the two-byte C1 range used in diagnostic formatting. They do not model the complete JSON parser.
+
+The public Functions comparisons check the live status, history and worker logs of the default session. They compare HTTP, scheduled and task invocations in both profiles. Test fixtures use stable exception text. PAL verifies exact path comparison and CBMC checks view selection on inputs up to nine bytes. FunctionsControlView models history retention. It abstracts the JavaScript runner and its scheduling.
