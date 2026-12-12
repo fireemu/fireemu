@@ -289,6 +289,28 @@ typedef bool (*femu_ps_project_pred_t)(void *ctx, femu_slice_t project);
 /* False (nothing cleared) when memory runs out while collecting the project names. */
 bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx);
 
+typedef struct femu_ps_scope_snapshot femu_ps_scope_snapshot_t;
+
+/* Captures resource state selected by `owns` (a stable predicate for the duration of the call). The caller serializes access to the registry. Returns NULL on allocation failure. */
+femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
+                                                         void *ctx, femu_ps_error_t *err);
+void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture);
+
+typedef struct femu_ps_scope_restore femu_ps_scope_restore_t;
+
+/* Stages a reusable capture from this registry for the current scope. The caller serializes all access to the registry through commit or free. */
+femu_ps_scope_restore_t *femu_ps_registry_prepare_scope_restore(femu_ps_registry_t *reg, const femu_ps_scope_snapshot_t *capture,
+                                                                femu_ps_project_pred_t owns, void *ctx, femu_ps_error_t *err);
+/* Consumes the prepared restore and installs it without allocation. */
+void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore);
+/* Abandons a prepared restore without changing the live registry. Accepts NULL. */
+void femu_ps_scope_restore_free(femu_ps_scope_restore_t *restore);
+
+#if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
+femu_ps_registry_t *femu_ps_scope_snapshot_debug_registry(femu_ps_scope_snapshot_t *capture);
+uint64_t femu_ps_scope_snapshot_debug_external_topic(const femu_ps_scope_snapshot_t *capture, femu_slice_t subscription);
+#endif
+
 /* Topics. `create` reads name, labels, retention, storage policy, key name and tags of `topic`
  * (`create_topic_with_options`, state.rs:1117). */
 bool femu_ps_registry_create_topic(femu_ps_registry_t *reg, const femu_ps_topic_t *topic, femu_ps_error_t *err);

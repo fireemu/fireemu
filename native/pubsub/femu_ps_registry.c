@@ -1897,6 +1897,388 @@ static bool context_project(const issued_context_t *c, femu_slice_t *project) {
   return true;
 }
 
+/* --- Session scope capture (state.rs:765-820) --- */
+
+struct femu_ps_scope_snapshot {
+  femu_ps_registry_t *registry;
+  /* Indexed by the saved subscription's position. Zero represents an internal or detached attachment. */
+  uint64_t external_topics[];
+};
+
+static bool clone_policy(const policy_state_t *source, policy_state_t *copy) {
+  *copy = *source;
+  if (source->block == NULL) return true;
+  copy->block = blob_build(copy_bindings, &source->bindings, &copy->bindings);
+  return copy->block != NULL;
+}
+
+static topic_entry_t *clone_topic(const topic_entry_t *source) {
+  topic_entry_t *copy = ps_alloc(sizeof(*copy));
+  if (copy == NULL) return NULL;
+  copy->block = blob_build(copy_topic, &source->view, &copy->view);
+  copy->policy.block = NULL;
+  if (copy->block == NULL || !clone_policy(&source->policy, &copy->policy)) {
+    topic_free(copy);
+    return NULL;
+  }
+  size_t offset = (size_t)(source->project.ptr - source->view.name.ptr);
+  copy->project = femu_slice_from_bytes(copy->view.name.ptr + offset, source->project.len);
+  return copy;
+}
+
+static sub_entry_t *clone_subscription(const sub_entry_t *source) {
+  sub_entry_t *copy = ps_alloc(sizeof(*copy));
+  if (copy == NULL) return NULL;
+  *copy = *source;
+  sub_source_t input = {&source->view.config, source->view.filter};
+  copy->block = blob_build(copy_subscription, &input, &copy->view);
+  copy->policy.block = NULL;
+  copy->delivery = NULL;
+  if (copy->block == NULL || !clone_policy(&source->policy, &copy->policy) ||
+      (copy->delivery = femu_ps_sub_state_clone(source->delivery, NULL)) == NULL) {
+    sub_free(copy);
+    return NULL;
+  }
+  size_t offset = (size_t)(source->project.ptr - source->view.config.name.ptr);
+  copy->project = femu_slice_from_bytes(copy->view.config.name.ptr + offset, source->project.len);
+  return copy;
+}
+
+static snapshot_entry_t *clone_snapshot(const snapshot_entry_t *source) {
+  snapshot_entry_t *copy = ps_alloc(sizeof(*copy));
+  if (copy == NULL) return NULL;
+  femu_ps_snap_capture_init(&copy->capture);
+  copy->block = blob_build(copy_snapshot, &source->view, &copy->view);
+  if (copy->block == NULL || !femu_ps_snap_capture_reserve(&copy->capture, source->capture.count)) {
+    snapshot_free(copy);
+    return NULL;
+  }
+  for (size_t i = 0U; i < source->capture.count; i++) {
+    femu_ps_stored_t *message = source->capture.messages[i];
+    femu_ps_snap_capture_push(&copy->capture, message, femu_ps_snap_capture_unacked(&source->capture, message->message_id));
+  }
+  return copy;
+}
+
+static issued_context_t *clone_context(const issued_context_t *source) {
+  issued_context_t *copy = ps_alloc(sizeof(*copy));
+  if (copy == NULL) return NULL;
+  *copy = (issued_context_t){.context_len = source->context_len, .cap = source->count};
+  copy->context = dup_bytes(femu_slice_from_bytes((const uint8_t *)source->context, source->context_len));
+  if (copy->context == NULL ||
+      (copy->tokens = ps_alloc(source->count * sizeof(*copy->tokens))) == NULL) {
+    issued_context_free(copy);
+    return NULL;
+  }
+  for (size_t i = 0U; i < source->count; i++) {
+    issued_token_t token = source->tokens[i];
+    if (token.boundary != NULL) {
+      token.boundary = dup_bytes(femu_slice_from_bytes((const uint8_t *)token.boundary, token.boundary_len));
+      if (token.boundary == NULL) {
+        issued_context_free(copy);
+        return NULL;
+      }
+    }
+    copy->tokens[copy->count++] = token;
+  }
+  return copy;
+}
+
+/* Rebuilds the seek budget for a private image, counting each message ID once and retaining every occurrence. */
+static bool scope_account_snapshot(femu_ps_registry_t *image, const snapshot_entry_t *snapshot) {
+  const femu_ps_snap_capture_t *capture = &snapshot->capture;
+  femu_ps_snap_store_t *store = &image->snap_store;
+  if (!femu_ps_id_table_reserve(&store->refs, capture->ids.count)) return false;
+  uint64_t bytes = femu_ps_snapshot_non_label_bytes(&snapshot->view, capture) +
+                   femu_ps_snapshot_label_bytes(snapshot->view.labels, snapshot->view.label_count);
+  for (size_t i = 0U; i < capture->ids.cap; i++) {
+    const femu_ps_stored_t *message = capture->ids.slots[i].owner;
+    if (message != NULL && femu_ps_id_table_find(&store->refs, message->message_id) == NULL) {
+      bytes += femu_ps_snapshot_shared_message_bytes(message);
+    }
+  }
+  femu_ps_snap_store_add(store, capture, bytes);
+  // tmt:ignore[comparison-boundary] Reassigning an equal expiry and a flag already true has the same effect.
+  if (!image->has_next_snapshot_expiry || snapshot->view.expire_at_nanos < image->next_snapshot_expiry) {
+    image->has_next_snapshot_expiry = true;
+    image->next_snapshot_expiry = snapshot->view.expire_at_nanos;
+  }
+  return true;
+}
+
+void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture) {
+  if (capture == NULL) return;
+  femu_ps_registry_free(capture->registry);
+  free(capture);
+}
+
+femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
+                                                         void *ctx, femu_ps_error_t *err) {
+  size_t subscriptions = 0U;
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    const sub_entry_t *entry = reg->subs.items[i];
+    if (owns(ctx, entry->project)) subscriptions++;
+  }
+  femu_ps_scope_snapshot_t *capture = ps_alloc(sizeof(*capture) + subscriptions * sizeof(uint64_t));
+  if (capture == NULL) goto out_of_memory;
+  femu_ps_registry_t *image = femu_ps_registry_new();
+  capture->registry = image;
+  if (image == NULL) goto out_of_memory;
+  if (!vec_reserve(&image->subs, subscriptions)) goto out_of_memory;
+
+  for (size_t i = 0U; i < reg->topics.count; i++) {
+    const topic_entry_t *entry = reg->topics.items[i];
+    if (!owns(ctx, entry->project)) continue;
+    if (!vec_reserve(&image->topics, 1U)) goto out_of_memory;
+    topic_entry_t *copy = clone_topic(entry);
+    if (copy == NULL) goto out_of_memory;
+    image->topics.items[image->topics.count++] = copy;
+  }
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    const sub_entry_t *entry = reg->subs.items[i];
+    if (!owns(ctx, entry->project)) continue;
+    sub_entry_t *copy = clone_subscription(entry);
+    if (copy == NULL) goto out_of_memory;
+    const topic_entry_t *topic = entry->attached ? find_topic(reg, entry->view.config.topic) : NULL;
+    capture->external_topics[image->subs.count] = topic != NULL && !owns(ctx, topic->project) ? topic->view.incarnation : 0U;
+    image->subs.items[image->subs.count++] = copy;
+  }
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    const snapshot_entry_t *entry = reg->snapshots.items[i];
+    if (!owns(ctx, entry->view.owner_project)) continue;
+    if (!vec_reserve(&image->snapshots, 1U)) goto out_of_memory;
+    snapshot_entry_t *copy = clone_snapshot(entry);
+    if (copy == NULL) goto out_of_memory;
+    image->snapshots.items[image->snapshots.count++] = copy;
+    if (!scope_account_snapshot(image, copy)) goto out_of_memory;
+  }
+  for (size_t i = 0U; i < reg->issued.count; i++) {
+    const issued_context_t *entry = reg->issued.items[i];
+    femu_slice_t project;
+    if (!context_project(entry, &project) || !owns(ctx, project)) continue;
+    if (!vec_reserve(&image->issued, 1U)) goto out_of_memory;
+    issued_context_t *copy = clone_context(entry);
+    if (copy == NULL) goto out_of_memory;
+    image->issued.items[image->issued.count++] = copy;
+  }
+  return capture;
+
+out_of_memory:
+  femu_ps_scope_snapshot_free(capture);
+  fail_oom(err);
+  return NULL;
+}
+
+#if defined(FEMU_TEST_ALLOC_COUNTERS)
+femu_ps_registry_t *femu_ps_scope_snapshot_debug_registry(femu_ps_scope_snapshot_t *capture) {
+  return capture->registry;
+}
+
+uint64_t femu_ps_scope_snapshot_debug_external_topic(const femu_ps_scope_snapshot_t *capture, femu_slice_t subscription) {
+  size_t at;
+  return vec_find(&capture->registry->subs, sub_key, subscription, &at) ? capture->external_topics[at] : 0U;
+}
+#endif
+
+/* --- Session scope restore (state.rs:822-1074) --- */
+
+typedef struct {
+  femu_ps_project_pred_t owns;
+  void *ctx;
+} scope_selection_t;
+
+struct femu_ps_scope_restore {
+  femu_ps_registry_t *live;
+  femu_ps_scope_snapshot_t *owned;
+  femu_ps_registry_t next; /* borrows pointers from `live` or `owned` until commit */
+  size_t retired_topics;
+  size_t retired_subs;
+  size_t retired_snapshots;
+  size_t retired_issued;
+};
+
+static femu_slice_t topic_owner_key(const void *entry) { return ((const topic_entry_t *)entry)->project; }
+static femu_slice_t sub_owner_key(const void *entry) { return ((const sub_entry_t *)entry)->project; }
+static femu_slice_t snapshot_owner_key(const void *entry) { return ((const snapshot_entry_t *)entry)->view.owner_project; }
+
+static femu_slice_t context_owner_key(const void *entry) {
+  femu_slice_t project = {0};
+  context_project(entry, &project);
+  return project;
+}
+
+static bool scope_selects(scope_selection_t selection, femu_slice_t project) {
+  return project.ptr != NULL && selection.owns(selection.ctx, project);
+}
+
+static bool scope_topic_matches(const topic_entry_t *topic, uint64_t incarnation) {
+  return topic != NULL && topic->view.incarnation == incarnation;
+}
+
+static bool fail_scope_attachment(femu_ps_error_t *err, const sub_entry_t *sub, bool incoming) {
+  femu_ps_buf_t message;
+  femu_ps_buf_init(&message);
+  femu_ps_buf_str(&message, incoming ? "cannot restore Pub/Sub scope: retained subscription "
+                                     : "cannot restore Pub/Sub scope: captured subscription ");
+  femu_ps_buf_slice(&message, sub->view.config.name);
+  femu_ps_buf_str(&message, incoming ? " would lose its topic incarnation at " : " has no matching topic incarnation at ");
+  femu_ps_buf_slice(&message, sub->view.config.topic);
+  return femu_ps_fail_buf(err, FEMU_PS_FAILED_PRECONDITION, &message);
+}
+
+static bool scope_validate_attachments(const femu_ps_registry_t *live, const femu_ps_scope_snapshot_t *capture,
+                                       scope_selection_t selection, femu_ps_error_t *err) {
+  for (size_t i = 0U; i < live->subs.count; i++) {
+    const sub_entry_t *sub = live->subs.items[i];
+    if (!sub->attached || scope_selects(selection, sub->project)) continue;
+    femu_slice_t topic_name = sub->view.config.topic;
+    femu_ps_name_t name;
+    if (!femu_ps_topic_name_parse(topic_name, &name, err)) return false;
+    if (name.deleted_sentinel || !scope_selects(selection, name.project)) continue;
+    const topic_entry_t *topic = find_topic(live, topic_name);
+    if (topic == NULL || !scope_topic_matches(find_topic(capture->registry, topic_name), topic->view.incarnation)) {
+      return fail_scope_attachment(err, sub, true);
+    }
+  }
+  for (size_t i = 0U; i < capture->registry->subs.count; i++) {
+    const sub_entry_t *sub = capture->registry->subs.items[i];
+    if (!sub->attached || !scope_selects(selection, sub->project)) continue;
+    femu_slice_t topic_name = sub->view.config.topic;
+    femu_ps_name_t name;
+    if (!femu_ps_topic_name_parse(topic_name, &name, err)) return false;
+    if (name.deleted_sentinel || scope_selects(selection, name.project)) continue;
+    if (!scope_topic_matches(find_topic(live, topic_name), capture->external_topics[i])) {
+      return fail_scope_attachment(err, sub, false);
+    }
+  }
+  return true;
+}
+
+static bool fail_scope_capacity(femu_ps_error_t *err, const char *resource, uint64_t maximum) {
+  femu_ps_buf_t message;
+  femu_ps_buf_init(&message);
+  femu_ps_buf_str(&message, "restoring Pub/Sub snapshot would exceed the maximum of ");
+  femu_ps_buf_u64(&message, maximum);
+  femu_ps_buf_str(&message, " ");
+  femu_ps_buf_str(&message, resource);
+  return femu_ps_fail_buf(err, FEMU_PS_RESOURCE_EXHAUSTED, &message);
+}
+
+/* The initialized prefix is the final index. Slots immediately after it hold the live entries discarded at commit. */
+static bool scope_merge_vector(vec_t *next, const vec_t *live, const vec_t *restored, key_of_t owner,
+                               key_of_t key, scope_selection_t selection, size_t *retired, size_t limit,
+                               const char *resource, femu_ps_error_t *err) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < live->count; i++) {
+    if (!scope_selects(selection, owner(live->items[i]))) kept++;
+  }
+  const size_t count = kept + restored->count;
+  if (count > limit) return fail_scope_capacity(err, resource, limit);
+  if (!vec_reserve(next, live->count + restored->count)) return fail_oom(err);
+
+  size_t saved = 0U;
+  for (size_t i = 0U; i < live->count; i++) {
+    void *entry = live->items[i];
+    if (scope_selects(selection, owner(entry))) {
+      next->items[count + (*retired)++] = entry;
+      continue;
+    }
+    // tmt:ignore[comparison-boundary][comparison-margin:slice_cmp(key(restored->items[saved]), key(entry)) < 1] A resource key encodes its owner and cannot be both selected and foreign.
+    while (key != NULL && saved < restored->count && slice_cmp(key(restored->items[saved]), key(entry)) < 0) {
+      next->items[next->count++] = restored->items[saved++];
+    }
+    next->items[next->count++] = entry;
+  }
+  while (saved < restored->count) next->items[next->count++] = restored->items[saved++];
+  return true;
+}
+
+static void scope_release_index(femu_ps_registry_t *reg) {
+  femu_ps_snap_store_clear(&reg->snap_store);
+  free(reg->topics.items);
+  free(reg->subs.items);
+  free(reg->snapshots.items);
+  free(reg->issued.items);
+}
+
+void femu_ps_scope_restore_free(femu_ps_scope_restore_t *restore) {
+  if (restore == NULL) return;
+  scope_release_index(&restore->next);
+  femu_ps_scope_snapshot_free(restore->owned);
+  free(restore);
+}
+
+femu_ps_scope_restore_t *femu_ps_registry_prepare_scope_restore(femu_ps_registry_t *reg, const femu_ps_scope_snapshot_t *capture,
+                                                                femu_ps_project_pred_t owns, void *ctx, femu_ps_error_t *err) {
+  scope_selection_t selection = {owns, ctx};
+  femu_ps_scope_restore_t *restore = ps_alloc(sizeof(*restore));
+  if (restore == NULL) {
+    fail_oom(err);
+    return NULL;
+  }
+  *restore = (femu_ps_scope_restore_t){.live = reg};
+  femu_ps_snap_store_init(&restore->next.snap_store);
+  restore->owned = femu_ps_registry_capture_scope(capture->registry, owns, ctx, err);
+  if (restore->owned == NULL) goto failed;
+
+  femu_ps_registry_t *next = &restore->next;
+  const femu_ps_registry_t *saved = restore->owned->registry;
+  if (!scope_merge_vector(&next->topics, &reg->topics, &saved->topics, topic_owner_key, topic_key,
+                          selection, &restore->retired_topics, FEMU_PS_MAX_TOPICS, "topics", err) ||
+      !scope_merge_vector(&next->subs, &reg->subs, &saved->subs, sub_owner_key, sub_key,
+                          selection, &restore->retired_subs, FEMU_PS_MAX_SUBSCRIPTIONS, "subscriptions", err) ||
+      !scope_merge_vector(&next->snapshots, &reg->snapshots, &saved->snapshots, snapshot_owner_key, snapshot_key,
+                          selection, &restore->retired_snapshots, FEMU_PS_MAX_SNAPSHOTS, "snapshots", err) ||
+      !scope_merge_vector(&next->issued, &reg->issued, &saved->issued, context_owner_key, NULL,
+                          selection, &restore->retired_issued, SIZE_MAX, "pagination contexts", err)) goto failed;
+
+  for (size_t i = 0U; i < next->snapshots.count; i++) {
+    if (!scope_account_snapshot(next, next->snapshots.items[i])) {
+      fail_oom(err);
+      goto failed;
+    }
+    if (!femu_ps_snapshot_budget_fits(next->snap_store.retained_bytes, 0U)) {
+      fail_scope_capacity(err, "retained snapshot bytes", FEMU_PS_MAX_SNAPSHOT_RETAINED_BYTES);
+      goto failed;
+    }
+  }
+  if (!scope_validate_attachments(reg, capture, selection, err)) goto failed;
+  return restore;
+
+failed:
+  femu_ps_scope_restore_free(restore);
+  return NULL;
+}
+
+void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
+  femu_ps_registry_t *live = restore->live;
+  femu_ps_registry_t *next = &restore->next;
+  femu_ps_registry_t *saved = restore->owned->registry;
+  for (size_t i = 0U; i < saved->subs.count; i++) {
+    sub_entry_t *sub = saved->subs.items[i];
+    sub->generation = ++live->sub_generation;
+  }
+  for (size_t i = 0U; i < restore->retired_topics; i++) topic_free(next->topics.items[next->topics.count + i]);
+  for (size_t i = 0U; i < restore->retired_subs; i++) sub_free(next->subs.items[next->subs.count + i]);
+  for (size_t i = 0U; i < restore->retired_snapshots; i++) snapshot_free(next->snapshots.items[next->snapshots.count + i]);
+  for (size_t i = 0U; i < restore->retired_issued; i++) issued_context_free(next->issued.items[next->issued.count + i]);
+
+  scope_release_index(live);
+  live->topics = next->topics;
+  live->subs = next->subs;
+  live->snapshots = next->snapshots;
+  live->issued = next->issued;
+  live->snap_store = next->snap_store;
+  live->has_next_snapshot_expiry = next->has_next_snapshot_expiry;
+  live->next_snapshot_expiry = next->next_snapshot_expiry;
+  saved->topics.count = 0U;
+  saved->subs.count = 0U;
+  saved->snapshots.count = 0U;
+  saved->issued.count = 0U;
+  femu_ps_scope_snapshot_free(restore->owned);
+  free(restore);
+}
+
 /* One project that owns something and that `matches` accepts. */
 static bool next_matching_project(const femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx,
                                   femu_slice_t *project) {
