@@ -1,6 +1,5 @@
-"""Check CBMC SSA findings and scanner failures without invoking the solver."""
+"""Check CBMC SSA findings and scanner failures using a minimal program-only harness."""
 from pathlib import Path
-import os
 import shutil
 import subprocess
 import sys
@@ -35,13 +34,10 @@ def check_failure(root, script):
     (root / "scripts/verify-cbmc.sh").write_text(
         '# femu-registry-begin\nharness example.c proof_example 0 "" "--unwind 2"\n# femu-registry-end\n'
     )
-    fake = root / "cbmc"
-    fake.write_text("#!/bin/sh\necho 'fixture SSA'\n")
-    fake.chmod(0o700)
+    (root / "example.c").write_text("void proof_example(void) {}\n")
     run = subprocess.run(["bash", directory / "run_prog.sh", root / "output"], cwd=root,
-                         env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"]),
                          capture_output=True, text=True)
-    assert run.returncode != 0 and script in run.stderr, run
+    assert run.returncode == 2 and f"run_prog: {script} failed" in run.stderr, run
 
 
 if __name__ == "__main__":
