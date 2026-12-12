@@ -1,0 +1,5 @@
+Only: storage, firestore, auth, auth_storage, firestore_storage, auth_firestore, all
+Collision: none, auth_storage, firestore_storage, auth_firestore, busy_auth, busy_firestore
+Storage: default, auto
+Source: flags, firebase
+IF [Collision] IN {"auth_storage","firestore_storage"} THEN [Storage] = "default";
