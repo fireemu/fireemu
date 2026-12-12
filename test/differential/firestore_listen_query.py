@@ -105,6 +105,10 @@ def refusals(binary, reference, profile):
             (query_target(ROOT, {"from": [1]}), "from elements must be objects"),
             (query_target(ROOT, {"from": [{"collectionId": False}]}), "from.collectionId must be a string"),
             (query_target(ROOT, {"from": [{"allDescendants": 1}]}), "from.allDescendants must be a boolean"),
+            (query_target(ROOT, {"orderBy": False}), "orderBy must be an array"),
+            (query_target(ROOT, {"orderBy": [False]}), "orderBy elements must be objects"),
+            (query_target(ROOT, {"orderBy": [{"direction": "side"}]}), 'unknown order direction "side"'),
+            (query_target(ROOT, {"orderBy": [{"field": False}]}), "field.fieldPath is required"),
             (query_target(ROOT, simple, expectedCount=True), "expectedCount must be an int32"),
             (query_target(ROOT, simple, documents=add_target()["addTarget"]["documents"]), "Payload isn't valid for request."),
             ({"database": DATABASE, "addTarget": {"query": False}}, "query must be an object"),
@@ -131,8 +135,28 @@ def refusals(binary, reference, profile):
                                               "cause": {"code": 3, "message": message}}}], (target, rows)
             channel.forward(query_target(ROOT, {"from": []}))
             initial(channel, [], profile, STAMP, 0)
+        doc = NESTED + "/items/final"
+        at = write(host, [doc], 17)
+        for direction in (None, 0, 1, "DIRECTION_UNSPECIFIED", "ASCENDING"):
+            order = {"field": {"fieldPath": "__name__"}, "direction": direction}
+            channel = Subscription(host, query_target(ROOT, {"from": [], "orderBy": [order]}))
+            initial(channel, [doc], profile, at, 17)
+        for order in ([], [{"field": {"fieldPath": "__name__"}}]):
+            channel = Subscription(host, query_target(NESTED, {
+                "from": [{"collectionId": "items", "allDescendants": False}], "orderBy": order,
+            }))
+            initial(channel, [doc], profile, at, 17)
+        channel.forward(query_target("broken", simple))
+        duplicate = channel.until(bool)
+        assert duplicate == [{"targetChange": {"targetChangeType": "REMOVE", "targetIds": [2],
+                                                "cause": {"code": 6, "message": "Target ID already exists: 2"}}}], duplicate
+        changed = write(host, [doc], 19)
+        snapshot(channel, profile, {2: doc}, 19, changed)
         if not reference:
             for target in (query_target(ROOT, {**simple, "limit": 1}), query_target(ROOT, simple, resumeToken="YQ=="),
+                           query_target(ROOT, {**simple, "orderBy": ORDER + ORDER}),
+                           query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": 2}]}),
+                           query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": "DESCENDING"}]}),
                            query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "n"}}]})):
                 rows = Subscription(host, target).until(bool)
                 assert len(rows) == 1 and rows[0]["error"]["status"] == "UNIMPLEMENTED", (target, rows)

@@ -20235,16 +20235,19 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       femu_slice_t proj = femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len);
       femu_slice_t db = femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len);
       femu_slice_t parent_rel = femu_slice_from_cstr("");
-      femu_slice_t qproj = {0}, qdb = {0};
-      bool parent_valid = parse_parent_resource_name(q_parent, &qproj, &qdb, &parent_rel);
-      bool same_project = parent_valid && femu_slice_eq(qproj, proj);
-      bool same_database = parent_valid && femu_slice_eq(qdb, db);
-      if (!ls->webchannel && q_parent.len > 0U && (!same_project || !same_database)) {
-        listen_target_clear(slot);
-        sbuf_free(&wire);
-        *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-        *out_grpc_msg = "Invalid QueryTarget parent";
-        return true;
+      bool parent_valid = false, same_project = false, same_database = false;
+      if (q_parent.len > 0U) {
+        femu_slice_t qproj, qdb;
+        parent_valid = parse_parent_resource_name(q_parent, &qproj, &qdb, &parent_rel);
+        same_project = parent_valid && femu_slice_eq(qproj, proj);
+        same_database = parent_valid && femu_slice_eq(qdb, db);
+        if (!ls->webchannel && (!same_project || !same_database)) {
+          listen_target_clear(slot);
+          sbuf_free(&wire);
+          *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+          *out_grpc_msg = "Invalid QueryTarget parent";
+          return true;
+        }
       }
       if (!femu_arena_init(&slot->q_arena, 2048U)) {
         listen_target_clear(slot);
@@ -20808,10 +20811,11 @@ static bool wc_listen_name_order(const femu_json_val_t *orders) {
   const femu_json_val_t *field = fs_jget(order, "field");
   if (fs_jnull(field)) return false;
   const femu_json_val_t *path = fs_jget(field, "fieldPath");
-  return !fs_jnull(path) && path->kind == FEMU_JSON_STRING && femu_slice_eq(path->u.str_val, femu_slice_from_cstr("__name__")) &&
-         !fs_jnull(direction) && ((direction->kind == FEMU_JSON_STRING &&
-            femu_slice_eq(direction->u.str_val, femu_slice_from_cstr("ASCENDING"))) ||
-            (direction->kind == FEMU_JSON_INT64 && direction->u.int64_val == 1));
+  /* fs_rq_structured_query already checked the field and enum. Omitted and unspecified directions are ascending. */
+  if (!femu_slice_eq(path->u.str_val, femu_slice_from_cstr("__name__"))) return false;
+  if (fs_jnull(direction)) return true;
+  if (direction->kind == FEMU_JSON_INT64) return direction->u.int64_val != 2;
+  return !femu_slice_eq(direction->u.str_val, femu_slice_from_cstr("DESCENDING"));
 }
 
 static bool wc_listen_message(svc_buf_t *out, uint32_t field, const svc_buf_t *message) {
@@ -20886,7 +20890,7 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
 }
 
 static uint32_t wc_listen_add_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target,
-                                          const char **request_error) {
+                                     const char **request_error) {
   if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
   static const char *const keys[] = {"documents", "targetId", "resumeToken", "query", "readTime", "once", "expectedCount"};
   if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
