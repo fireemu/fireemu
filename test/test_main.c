@@ -20373,6 +20373,7 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
     {"{\"geoPointValue\":{\"latitude\":91,\"longitude\":181}}", "geoPointValue.latitude out of range"},
     {"{\"geoPointValue\":{\"latitude\":90,\"longitude\":-181}}", "geoPointValue.longitude out of range"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col\"}", "is not a document path"},
+    {"{\"referenceValue\":\"projects/documents/databases/documents/documents/one\"}", "is not a document path"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col/doc/sub\"}", "Document parent name"},
     {"{\"referenceValue\":\"projects/p1/databases/(default)/documents//\"}", "Document parent name"},
     {"{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}", "Nested arrays are not allowed"},

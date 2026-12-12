@@ -35,6 +35,7 @@ def sample(label):
         "geo-boundary": lambda: {"geoPointValue": {"latitude": 90, "longitude": -180}},
         "latitude": lambda: {"geoPointValue": {"latitude": 91, "longitude": 0}},
         "longitude": lambda: {"geoPointValue": {"latitude": 0, "longitude": 181}},
+        "marker-reference": lambda: {"referenceValue": "projects/documents/databases/documents/documents/one"},
         "short-reference": lambda: {"referenceValue": RESOURCE + "/x"},
         "empty-reference": lambda: {"referenceValue": RESOURCE + "//"},
         "odd-reference": lambda: {"referenceValue": RESOURCE + "/x/y/z"},
