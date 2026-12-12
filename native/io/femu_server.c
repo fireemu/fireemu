@@ -2405,7 +2405,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   if (st->listen_refresh_due) {
     /* Clear the bit before queuing data. The queue can flush immediately on the same stack. */
     st->listen_refresh_due = false;
-    if ((!st->bidi_close_after_data || st->bidi_close_status == FEMU_GRPC_OK) &&
+    if (!st->bidi_close_after_data &&
         refresh_listen_stream(srv, c, st, femu_vclock_sample(&srv->clock, os_monotonic_ns()))) return;
   }
   if (st->response_producer != NULL && producer_error == NULL &&
@@ -2690,6 +2690,15 @@ static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_st
   return true;
 }
 
+/* An inbound Listen command can publish a global boundary. Queue any earlier changes before
+ * that boundary, or before a clean half-close fixes the last version the client may see. */
+static bool settle_listen_refresh(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+  if (!st->listen_refresh_due) return true;
+  st->listen_refresh_due = false;
+  (void)refresh_listen_stream(srv, c, st, femu_vclock_sample(&srv->clock, os_monotonic_ns()));
+  return c->active && st->active && !st->bidi_close_after_data;
+}
+
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   femu_fs_webchannel_notify(srv, now);
@@ -2835,6 +2844,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       break; /* Wait for remaining bytes of this gRPC message */
     }
 
+    if (!settle_listen_refresh(srv, c, st)) return;
     femu_arena_reset_state(&srv->scratch_arena);
     femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
     femu_slice_t pb_msg = femu_slice_from_bytes(st->data_buf + 5U, (size_t)mlen);
@@ -2974,6 +2984,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
         st->route->on_half_close(srv, ref, st->route_state);
       }
     } else {
+      if (!settle_listen_refresh(srv, c, st)) return;
       close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
     }
   }
