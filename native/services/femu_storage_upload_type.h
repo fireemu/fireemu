@@ -77,4 +77,16 @@ static inline bool femu_storage_content_type_fits(bool variable_width, uint64_t 
   return variable_width ? length <= 2147483647ULL : length <= 255ULL;
 }
 
+/* A rejected metadata key is printed with Rust debug escapes. C1 characters occupy two bytes in UTF-8. */
+static inline bool femu_storage_debug_c1(_array const uint8_t *bytes, size_t len, size_t pos)
+  _requires(pos < len && len <= bytes._length)
+  _ensures(return ==> pos + 1U < len)
+  _ensures(return == (len - pos >= 2U && bytes[pos] == 194U && bytes[pos + 1U] >= 128U && bytes[pos + 1U] <= 159U))
+{
+  if (len - pos < 2U || bytes[pos] != 0xc2U) return false;
+  size_t next = pos + 1U;
+  uint8_t tail = bytes[next];
+  return tail >= 0x80U && tail <= 0x9fU;
+}
+
 #endif
