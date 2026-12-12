@@ -267,6 +267,20 @@ export async function createTestWorld(options={}){
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
     return control('POST','/v1/sessions/default:awaitIdle',{scope,timeoutSeconds});
   };
+  const failureCounts=status=>({
+    deadLettered:Number(status?.deadLettered??0),
+    tasksFailed:Number(status?.tasks?.failedTotal??0),
+  });
+  const checkFailures=(beforeFailures,afterFailures,operation)=>{
+    const newDeadLetters=afterFailures.deadLettered-beforeFailures.deadLettered;
+    const newTaskFailures=afterFailures.tasksFailed-beforeFailures.tasksFailed;
+    if(newDeadLetters>0||newTaskFailures>0){
+      const parts=[];
+      if(newDeadLetters>0)parts.push(`${newDeadLetters} dead-lettered event(s)`);
+      if(newTaskFailures>0)parts.push(`${newTaskFailures} failed task(s)`);
+      throw Error(`background function(s) failed during ${operation}: ${parts.join(', ')}`);
+    }
+  };
   const advanceAndSettle=async(duration,settings={})=>{
     // Due timers exist only where Functions runs with virtual timers; elsewhere the daemon refuses runDue.
     const {scope='runnable',timeoutSeconds=20,timeZone,allowBackwards,failOnFunctionError=false,runTimers=services.some(name=>name==='functions'||name.startsWith('functions:'))&&snapshot.config.functions?.clock?.timers==='virtual'}=settings;
@@ -274,10 +288,6 @@ export async function createTestWorld(options={}){
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
     if(typeof runTimers!=='boolean')throw TypeError('runTimers must be a boolean');
     if(typeof failOnFunctionError!=='boolean')throw TypeError('failOnFunctionError must be a boolean');
-    const failureCounts=status=>({
-      deadLettered:Number(status?.deadLettered??0),
-      tasksFailed:Number(status?.tasks?.failedTotal??0),
-    });
     // The wait is admitted right behind the move, so it sees the move and never delays later clock calls.
     const moved=queue.ordered(async()=>{
       check();
@@ -302,14 +312,7 @@ export async function createTestWorld(options={}){
       if(failOnFunctionError&&beforeFailures){
         const afterStatus=await requestFor(active,'GET','/v1/sessions/default/functions');
         const afterFailures=failureCounts(afterStatus);
-        const newDeadLetters=afterFailures.deadLettered-beforeFailures.deadLettered;
-        const newTaskFailures=afterFailures.tasksFailed-beforeFailures.tasksFailed;
-        if(newDeadLetters>0||newTaskFailures>0){
-          const parts=[];
-          if(newDeadLetters>0)parts.push(`${newDeadLetters} dead-lettered event(s)`);
-          if(newTaskFailures>0)parts.push(`${newTaskFailures} failed task(s)`);
-          throw Error(`background function(s) failed during advanceAndSettle: ${parts.join(', ')}`);
-        }
+        checkFailures(beforeFailures,afterFailures,'advanceAndSettle');
       }
       return {clock,timers,idle};
     });
@@ -440,13 +443,20 @@ export async function createTestWorld(options={}){
     const maxMs=parseDrainMaxMs(max);
     let advancedMs=0;
     let rounds=0;
+    if(typeof failOnFunctionError!=='boolean')throw TypeError('failOnFunctionError must be a boolean');
+    const failures=async()=>failureCounts(await control('GET','/v1/sessions/default/functions'));
+    const before=failOnFunctionError?await failures():null;
+    const finish=async idle=>{
+      if(before)checkFailures(before,await failures(),'clock.drain');
+      return {rounds,advancedMs,idle};
+    };
     while(rounds<maxRounds){
       rounds++;
       // First probe whether all work is already idle without blocking on delayed tasks/retries.
       let details;
       try{
         const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
-        return {rounds,advancedMs,idle};
+        return finish(idle);
       }catch(err){
         if(err?.status!==504||!err.details)throw err;
         details=err.details;
@@ -462,7 +472,7 @@ export async function createTestWorld(options={}){
         }
         try{
           const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
-          return {rounds,advancedMs,idle};
+          return finish(idle);
         }catch(err){
           if(err?.status!==504||!err.details)throw err;
           details=err.details;
@@ -515,7 +525,7 @@ export async function createTestWorld(options={}){
       if(advancedMs>=maxMs||rounds>=maxRounds){
         try{
           const idle=await awaitIdle({scope:'all',timeoutSeconds:0});
-          return {rounds,advancedMs,idle};
+          return finish(idle);
         }catch(err){
           if(err?.status!==504||!err.details)throw err;
         }

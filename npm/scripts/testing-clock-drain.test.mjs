@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createTestWorld } from '../fireemu/testing.mjs';
 
-async function startMockClockWorld(t, initialTasksMs) {
+async function startMockClockWorld(t, initialTasksMs, failure) {
   const tasks = initialTasksMs.map((dueAtMs, i) => ({ id: i, dueAtMs, fired: false }));
   let nowMs = Date.parse('2026-01-01T00:00:00Z');
   let advanceCalls = 0;
@@ -22,6 +22,13 @@ async function startMockClockWorld(t, initialTasksMs) {
         res.writeHead(status, { 'content-type': 'application/json', 'content-length': buf.length });
         res.end(buf);
       };
+      if (req.url === '/v1/sessions/default/functions') {
+        const finished = tasks.some(task => task.fired);
+        return send(200, {
+          deadLettered: 3 + Number(finished && failure === 'event'),
+          tasks: { failedTotal: 5 + Number(finished && failure === 'task') },
+        });
+      }
       if (req.url === '/health/ready') return send(200, { ready: true });
       if (req.url === '/v1/sessions/default') {
         return send(200, { clock: { clock: new Date(nowMs).toISOString(), frozen: true } });
@@ -40,7 +47,8 @@ async function startMockClockWorld(t, initialTasksMs) {
         if (pending.length === 0) return send(200, { idle: true });
         if (body.scope === 'runnable') {
           const runnable = pending.filter(tk => tk.dueAtMs <= nowMs);
-          if (runnable.length === 0) return send(200, { idle: true });
+          for (const task of runnable) task.fired = true;
+          return send(200, { idle: true });
         }
         const waits = pending.map(tk => Math.max(0, tk.dueAtMs - nowMs));
         const minWait = Math.min(...waits);
@@ -52,7 +60,7 @@ async function startMockClockWorld(t, initialTasksMs) {
               pending: 0,
               tasksInFlight: 0,
               tasks: {
-                runnable: 0,
+                runnable: pending.filter(task => task.dueAtMs <= nowMs).length,
                 excluded: pending.length,
                 nextEligibleMillis: String(minWait),
                 waiting: pending.slice(0, 32).map(tk => ({
@@ -207,4 +215,17 @@ test('overlapping injectEnv across two worlds restores cleanly in either release
   assert.equal(target.FIRESTORE_EMULATOR_HOST, '127.0.0.1:18102');
   restoreA2();
   assert.equal(target.FIRESTORE_EMULATOR_HOST, 'sentinel-original');
+});
+
+test('clock.drain detects only new failures while runnable work settles without a clock move', async t => {
+  const base = Date.parse('2026-01-01T00:00:00Z');
+  for (const failure of ['task', 'event']) {
+    const { world, getAdvanceCalls } = await startMockClockWorld(t, [base], failure);
+    await assert.rejects(world.clock.drain({ failOnFunctionError: true }),
+      failure === 'task' ? /1 failed task/ : /1 dead-lettered event/);
+    assert.equal(getAdvanceCalls(), 0);
+    await world.clock.drain({ failOnFunctionError: true });
+  }
+  const { world } = await startMockClockWorld(t, [base], 'task');
+  await world.clock.drain();
 });
