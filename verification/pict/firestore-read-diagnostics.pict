@@ -3,7 +3,7 @@ Profile: emulator, strict
 Database: default, Named, absent
 Method: get, runQuery, batchGet, list, runAggregationQuery
 Time: omitted, now, future, after, submicro, before
-Request: valid, invalidPath, missingQuery, malformedQuery, invalidCollection, foreignDocument, negativePage, showMissingOrder, malformedToken, invalidOrder, emptyAggregations, newTransaction
+Request: valid, invalidPath, missingQuery, malformedQuery, invalidCollection, foreignDocument, negativePage, showMissingOrder, malformedToken, invalidOrder, emptyAggregations, newTransaction, badTransaction, emptyTransaction, badBase64, badMacTransaction, badOrderAndTransaction
 
 IF [Request] <> "valid" THEN [Profile] = "strict" AND [Database] = "absent";
 IF [Request] <> "valid" THEN [Time] IN {"omitted", "future"};
@@ -13,4 +13,6 @@ IF [Request] = "foreignDocument" THEN [Method] = "batchGet";
 IF [Request] IN {"negativePage", "showMissingOrder", "malformedToken", "invalidOrder"} THEN [Method] = "list";
 IF [Request] = "emptyAggregations" THEN [Method] = "runAggregationQuery";
 IF [Request] = "newTransaction" THEN [Method] IN {"runQuery", "batchGet", "runAggregationQuery"} AND [Time] = "omitted";
+IF [Request] IN {"badTransaction", "emptyTransaction", "badBase64", "badMacTransaction", "badOrderAndTransaction"} THEN [Time] = "omitted";
+IF [Request] = "badOrderAndTransaction" THEN [Method] = "list";
 IF [Method] IN {"list", "runAggregationQuery"} THEN [Profile] = "strict" AND [Database] = "absent";
