@@ -16,6 +16,16 @@ VALUES = {
     "Exponent": '{"a" : -0.0, "v" : 2.50e+3}',
     "Unicode": r'{"jp":"\u6771京"}',
     "Newlines": '{\n  "k": [1,\t2]\n}\n',
+    "Limit": '{"k":"' + "x" * 992 + '"}',
+    "Over": '{"k":"' + "x" * 993 + '"}',
+    "EmptyName": '{"":1}',
+    "NonObject": '1',
+    "Null": None,
+    "Missing": None,
+    "Number": 3,
+    "Reserved": '{"sub":"example"}',
+    "Broken": "{",
+    "Blank": "",
     "Sorted": '{"a":1,"b":2}',
 }
 
@@ -23,7 +33,7 @@ VALUES = {
 def observe(client, case, uid):
     text = VALUES[case["Value"]]
     row = {"localId": uid}
-    if case["Route"] == "Batch":
+    if case["Route"] == "Batch" and case["Value"] != "Missing":
         row["customAttributes"] = text
     responses = [client.request(":batchCreate", {"users": [row]})]
 
@@ -37,7 +47,7 @@ def observe(client, case, uid):
         return status, body.get("customAttributes"), body.get("error")
 
     if case["Route"] == "Update":
-        responses.append(update({"customAttributes": text}))
+        responses.append(update({} if case["Value"] == "Missing" else {"customAttributes": text}))
     responses.append(read())
     fields = {
         "Replace": {"customAttributes": ' { "next":true } '},
