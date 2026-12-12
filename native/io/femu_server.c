@@ -4,6 +4,7 @@
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
+#include "femu_restore_reply.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
 #include "femu_listener_policy.h"
@@ -1577,6 +1578,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
           if (jw && jw->kind == FEMU_JSON_BOOL) wait_for_fn = jw->u.bool_val;
         }
       }
+      /* Flushing a Listen stream can rewind the request arena. Keep the validated name in this frame. */
+      femu_restore_name_t restored_name = femu_restore_save_name(sname);
       abort_active_h2_bidi_streams(srv, c);
       srv->clock = next_clock;
       if (srv->fn_rt != NULL &&
@@ -1595,7 +1598,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       (void)femu_format_rfc3339(now, false, rfc, NULL);
       char body[256];
       snprintf(body, sizeof(body), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"default\"}",
-               rfc, (int)sname.len, (const char *)sname.ptr);
+               rfc, restored_name.length, restored_name.bytes);
       send_http1_json(srv, c, 200U, "OK", body, ka);
       return;
     }

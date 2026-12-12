@@ -626,6 +626,8 @@ schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。
 schedule_tlc ResetRestoreWhole "$TLC_WORKERS_LIGHT"
+schedule_tlc RestoreReply "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RestoreReply borrow CorrectName
 schedule_tlc_violation ResetRestoreWhole store_first Whole
 # Realtime Databaseの木のupdate（native/rtdb/femu_rtdb_tree.c）。forkに適用して成功時だけ差し替える。
 schedule_tlc RtdbTreeUpdate "$TLC_WORKERS_LIGHT"
