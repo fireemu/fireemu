@@ -101,6 +101,11 @@ typedef struct femu_ps_sub_state femu_ps_sub_state_t;
 femu_ps_sub_state_t *femu_ps_sub_state_new(void);
 void femu_ps_sub_state_free(femu_ps_sub_state_t *state);
 
+/* Copies the delivery log and lease index, retaining each immutable published record for the new owner. The caller
+ * serializes this call with other access to the delivery state and its records. Configuration, broker counters, and
+ * clocks are supplied by the caller. On allocation failure returns NULL and sets the OOM error, if requested. */
+femu_ps_sub_state_t *femu_ps_sub_state_clone(const femu_ps_sub_state_t *source, femu_ps_error_t *err);
+
 /* The minimum interval between two push deliveries of a message while the subscription has no retry policy
  * (subscription.rs:435). Zero by default. */
 void femu_ps_sub_set_push_minimum(femu_ps_sub_state_t *state, int64_t nanos);
