@@ -44,7 +44,7 @@ def wait_ready(process, ready, log):
     raise AssertionError(f"Missing UI address, daemon exit code {process.poll()}")
 
 
-def inspect_ui(state, port, row):
+def inspect_ui(state, port, row, index_path):
     def get(path, headers):
         with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
             client.request("GET", path, headers=headers)
@@ -57,6 +57,7 @@ def inspect_ui(state, port, row):
     page = get("/ui/", {})
     injected, _ = json.JSONDecoder().raw_decode(page.split("window.__FIREEMU__ = ", 1)[1])
     for data in (config, injected):
+        assert data["firestoreIndexesFile"] == index_path, (row, data["firestoreIndexesFile"], index_path)
         assert data["appCheckEnabled"] is False and data["clockMode"] == "realtime" and data["clockPinned"] is False
     env = state["environment"]
     control = urlsplit(state["controlUrl"]).netloc
@@ -87,14 +88,46 @@ def inspect_ui(state, port, row):
     return observed
 
 
+def index_fixture(root, row, settings, args):
+    if "Config" not in row:
+        return None
+    database = row["DatabaseFiles"]
+    override = database in ("default", "both")
+    configured = {"absent": None, "relative": "./local.json", "absolute": str(root / "local.json"),
+                  "escaped": 'a "quoted" <file> 索引.json'}[row["Config"]]
+    if configured:
+        settings["firestore"] = {"indexFile": configured}
+        # If overridden, leave this file missing so a second load fails.
+        if not override:
+            (root / configured).write_text('{"indexes":[]}')
+    entries = []
+    project = Path("project")
+    (root / project).mkdir()
+    if override:
+        entries.append({"database": "(default)", "indexes": "default.json"})
+        (root / project / "default.json").write_text('{"indexes":[]}')
+    if database == "fallback":
+        entries.append({"database": "(default)"})
+    if database in ("named", "both"):
+        entries.append({"database": "other", "indexes": "other.json"})
+        (root / project / "other.json").write_text('{"indexes":[]}')
+    if entries:
+        firebase = project / "firebase.json"
+        (root / firebase).write_text(json.dumps({"firestore": entries}))
+        args += ["--firebase-json", firebase]
+    return str(project / "default.json") if override else configured
+
+
 def sample(binary, reference, row, require_control=False):
     with tempfile.TemporaryDirectory(prefix="femu-ui-selection-") as scratch:
         root = Path(scratch)
         ready, config, log = root / "ready.json", root / "config.json", root / "daemon.log"
-        config.write_text(json.dumps({"schemaVersion": 1, "appCheck": {"enabled": False}}))
+        settings = {"schemaVersion": 1, "appCheck": {"enabled": False}}
         args = [binary, "up", "--project", "demo-ui-selection", "--config", config, "--owner-stdin",
                 "--ready-file", ready, "--ui-port", "auto", "--http-port", "0", "--firestore-port", "0",
                 "--storage-port", "0"]
+        index_path = index_fixture(root, row, settings, args)
+        config.write_text(json.dumps(settings))
         if reference:
             args += ["--auth-port", "0", "--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
         if require_control:
@@ -111,7 +144,7 @@ def sample(binary, reference, row, require_control=False):
             child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
             try:
                 state, port = wait_ready(child, ready, log)
-                return inspect_ui(state, port, row)
+                return inspect_ui(state, port, row, index_path)
             finally:
                 child.stdin.close()
                 try:
@@ -127,6 +160,10 @@ def main():
     with TABLE.open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     assert len(rows) == 35
+    with TABLE.with_name("ui-index.tsv").open() as stream:
+        for case in csv.DictReader(stream, delimiter="\t"):
+            rows.append({**dict.fromkeys(HOSTS, "off"), "Selection": "only", "Auth": "on",
+                         "Firestore": case["Listener"], **case})
     for row in rows:
         rust = sample(reference, True, row)
         c = sample(native, False, row)

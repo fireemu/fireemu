@@ -34,6 +34,7 @@
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_ui.h"
+#include "femu_ui_index.h"
 #include "femu_wire.h"
 
 static uint64_t monotonic_ns(void) {
@@ -1269,14 +1270,15 @@ static bool up_load_index_file(femu_server_t *srv, const char *database, const c
 static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
-  bool default_named = false;
-  for (size_t i = 0U; o->has_firebase_json && i < o->firebase_json.database_count; i++) {
-    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
-    default_named |= strcmp(db->database, "(default)") == 0 && db->indexes[0] != '\0';
-  }
-  if (o->has_config && o->config.firestore_index_file[0] != '\0' && !default_named &&
-      !up_load_index_file(srv, "(default)", o->config.firestore_index_file)) {
-    return false;
+  const femu_firebase_json_database_t *def =
+      o->has_firebase_json ? femu_firebase_json_database(&o->firebase_json, "(default)") : NULL;
+  bool has_default_file = def != NULL && def->indexes[0] != '\0';
+  bool configured = o->has_config && o->config.firestore_index_file[0] != '\0';
+  if (femu_ui_use_config_index(configured, has_default_file)) {
+    if (!up_load_index_file(srv, "(default)", o->config.firestore_index_file)) return false;
+    srv->firestore_index_file = o->config.firestore_index_file;
+  } else if (has_default_file) {
+    srv->firestore_index_file = def->indexes;
   }
   if (!o->has_firebase_json) return true;
   char err[512] = {0};
