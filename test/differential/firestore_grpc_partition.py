@@ -91,6 +91,12 @@ def boundary_cases():
     yield "zero non-key clauses", composite(unary("__name__"))
     yield "ambiguous invalid direction", group + order("n", 3) + order("__name__")
     yield "multi-selector bad order", group + group + order("__name__", -1)
+    yield "quoted key without group", order("`__name__`")
+    yield "quoted key unary", group + composite(unary("`__name__`"))
+    yield "key unary over kindless field", composite(unary("a"), unary("__name__"))
+    yield "key unary on collection", group + composite(unary("__name__"))
+    yield "direction and field in same clause", group + order("a..b", -1)
+    yield "invalid field following a valid clause", group + order("a") + order("a..b") + order("q", 3)
     yield "quoted name key", group + order("`__name__`")
     yield "field after invalid first clause", group + order("a..b") + order("__name__", -1)
 
