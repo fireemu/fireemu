@@ -19771,6 +19771,13 @@ static void check_pipeline_missing_removals(void) {
     bytes[i] = arena.total_used;
   }
   CHECK(bytes[1] == bytes[0]);
+  femu_arena_reset_state(&arena);
+  const char *drop = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+                     "{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"v.keep\"}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", drop, &body) == 200U);
+  CHECK(fsc_has(body, "\"mapValue\"") && !fsc_has(body, "\"keep\""));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/pipe/a", "", "owner", NULL, &body) == 200U);
+  CHECK(fsc_has(body, "\"keep\""));
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

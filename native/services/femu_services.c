@@ -2065,7 +2065,7 @@ static bool map_set_child(femu_value_t *map, const femu_slice_t *segs, size_t se
    * A missing descendant leaves it unchanged, so no ancestor needs a copy. */
   const femu_map_entry_t *original = sub_map.u.map_val.entries;
   if (!map_set_path(&sub_map, segs + 1U, seg_cnt - 1U, new_val, arena)) return false;
-  if (new_val == NULL && sub_map.u.map_val.entries == original) return true;
+  if (sub_map.u.map_val.entries == original) return true;
   return map_set_path(map, segs, 1U, &sub_map, arena);
 }
 
