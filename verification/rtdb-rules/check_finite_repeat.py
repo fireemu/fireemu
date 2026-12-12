@@ -37,12 +37,23 @@ def run_pattern(row):
     return body, count, row["Fold"] == "on", row["Search"]
 
 
+def tail_pattern(row):
+    count = {"small": 5, "before": 2046, "at": 2047, "last": 4998, "past": 4999}[row["Width"]]
+    child = {
+        "nonempty": f"(a{{2,{count}}})",
+        "nullable": f"(a{{0,{count}}})",
+        "alternative": f"(Z?*b{{0,{count}}}.b?|a*)",
+    }[row["Child"]]
+    return child, "+" if row["Quantifier"] == "plus" else "1,", row["Fold"] == "on"
+
+
 def rules(child, repeat, fold, search=None):
     flags = "i" if fold else ""
     start = "" if search in ("leading", "both") else "^"
     end = "" if search in ("trailing", "both") else "$"
     suffix = "c" if search else ""
-    expr = f"'x'.matches(/{start}{child}{{{repeat}}}{suffix}{end}/{flags})"
+    quantifier = "+" if repeat == "+" else f"{{{repeat}}}"
+    expr = f"'x'.matches(/{start}{child}{quantifier}{suffix}{end}/{flags})"
     return json.dumps({"rules": {".read": expr}}, separators=(",", ":")).encode().hex()
 
 
@@ -64,6 +75,8 @@ def main():
         cases = [pattern(row) for row in csv.DictReader(stream, delimiter="\t")]
     with table.with_name("rtdb-rules-runs.tsv").open() as stream:
         cases.extend(run_pattern(row) for row in csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("rtdb-rules-tail.tsv").open() as stream:
+        cases.extend(tail_pattern(row) for row in csv.DictReader(stream, delimiter="\t"))
     fixed = len(cases)
     rng = random.Random(793)
     for _ in range(64):
