@@ -790,6 +790,10 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_lookup_lists(void) {
     const char *body;
     size_t users;
   } kLookups[] = {
+      {"{\"localId\":\"a1\"}", 1U},
+      {"{\"email\":\"a2@example.com\"}", 1U},
+      {"{\"phoneNumber\":\"+15555550121\"}", 1U},
+      {"{\"localId\":\"a1\",\"email\":[\"a2@example.com\",\"a1@example.com\"],\"phoneNumber\":\"+15555550121\"}", 3U},
       {"{\"localId\":[\"a1\",\"a2\",\"a3\"]}", 3U},
       {"{\"email\":[\"a1@example.com\",\"a2@example.com\"]}", 2U},
       {"{\"phoneNumber\":[\"+15555550120\",\"+15555550121\"]}", 2U},
