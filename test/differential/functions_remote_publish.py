@@ -91,10 +91,10 @@ def observe(info, root, rows):
     return results
 
 
-def capacity(info, root, unused):
+def capacity(info, root, one_extra):
     control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
     outcomes = []
-    for excess in (1, 0, 0):
+    for excess in ((0,) if one_extra else (1, 0, 0)):
         body = payload(1, {"Data": "minimal", "Context": "second"})
         body["data"]["description"] = ""
         envelope = dict(body["v2Context"], data=body["data"])
@@ -156,10 +156,15 @@ for (let i = 0; i < 256; i++) {
 delete exports.second;
 delete exports.visible;
 """
-    for check, code in [(retry, fixture("both") + attempts), (capacity, fixture("second") + targets)]:
+    extended = targets + "exports.probe255X = exports.probe255; delete exports.probe255;\n"
+    for check, code, extra in [(retry, fixture("both") + attempts, False),
+                               (capacity, fixture("second") + targets, False),
+                               (capacity, fixture("second") + extended, True)]:
         with tempfile.TemporaryDirectory() as tmp:
-            expected, actual = [sample(cli, ref, sdk, Path(tmp) / name, "strict", None, code, check)
+            expected, actual = [sample(cli, ref, sdk, Path(tmp) / name, "strict", extra, code, check)
                                 for cli, ref, name in ((rust, True, "rust"), (native, False, "native"))]
+            if check == capacity:
+                assert [status for status, _ in expected] == ([429] if extra else [429, 200, 200])
             assert expected == actual, (check.__name__, expected, actual)
 
 
