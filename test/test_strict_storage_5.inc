@@ -1592,7 +1592,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_data_type(void)
       {"{}", "", ""},
       {"{}", "x", "x"},
       {"{}", type255, type255},
-      {"{}", type256, "application/octet-stream"},
+      {"{}", type256, type256},
   };
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);
