@@ -1,4 +1,4 @@
-"""Compare marker generations and prefixes across GCS listing pages."""
+"""Compare GCS marker generations and Firebase page boundaries."""
 
 import csv
 import json
@@ -15,7 +15,34 @@ from storage_max_object_bytes import BUCKET, launch_command
 BASE = f"/storage/v1/b/{BUCKET}"
 
 
-def observe(binary, reference, profile, rows):
+def firebase_pages(host, profile, cases):
+    bucket = BUCKET if profile == "strict" else "b1"
+    for name in ("l/a", "l/b", "l/c", "l/d/x", "l/d/y", "dirs/d/x", "dirs/e/y"):
+        path = f"/upload/storage/v1/b/{bucket}/o?uploadType=media&name={quote(name, safe='')}"
+        status, _, body = request(host, "POST", path, b"x")
+        assert status == 200, body
+    sizes = {"default": None, "plus": "%2B1", "zero": "0", "one": "1", "plusZero": "%2B0",
+             "overflow": "18446744073709551616", "cap": "1001", "rawPlus": "+1"}
+    tokens = {"absent": None, "item": "l%2Fb", "prefix": "l%2Fd%2F", "folded": "l%2Fd%2Fx",
+              "missing": "l%2Fbb", "base64": "bC9h", "short": "z", "invalid": "z*",
+              "nonUtf8": "%2Fw%3D%3D", "padded": "bC9h=*", "plus": "Pz8+"}
+    results = []
+    for row in cases:
+        prefix = {"mixed": "l", "prefixes": "dirs", "empty": "empty"}[row["Layout"]]
+        query = f"prefix={prefix}%2F"
+        if row["Delimiter"] == "slash":
+            query += "&delimiter=%2F"
+        if (size := sizes[row["Size"]]) is not None:
+            query += f"&maxResults={size}"
+        if (token := tokens[row["Token"]]) is not None:
+            query += f"&pageToken={token}"
+        status, _, body = request(host, "GET", f"/v0/b/{bucket}/o?{query}")
+        assert status in (200, 400), (query, status, body)
+        results.append((query, status, json.loads(body)))
+    return results
+
+
+def observe(binary, reference, profile, rows, cases):
     with tempfile.TemporaryDirectory() as directory:
         config, ready = Path(directory) / "config.json", Path(directory) / "ready.json"
         config.write_text(json.dumps({"schemaVersion": 1, "profile": profile}))
@@ -86,7 +113,7 @@ def observe(binary, reference, profile, rows):
                             next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=" + trailing
                             second, _ = read_page(next_query, token)
                             results.append((first, second))
-                return results
+                return results, firebase_pages(host, profile, cases)
             finally:
                 child.stdin.close()
                 try:
@@ -101,13 +128,20 @@ def main():
     table = Path(__file__).resolve().parents[2] / "verification/pict/storage-793-list.tsv"
     with table.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("storage-list-cursor.tsv").open(newline="") as stream:
+        cursors = list(csv.DictReader(stream, delimiter="\t"))
     for profile in ("emulator", "strict"):
         selected = [row for row in rows if row["Profile"] == profile]
-        expected, actual = observe(rust, True, profile, selected), observe(native, False, profile, selected)
+        cases = [row for row in cursors if row["Profile"] == profile]
+        expected, rust_pages = observe(rust, True, profile, selected, cases)
+        actual, native_pages = observe(native, False, profile, selected, cases)
+        assert len(rust_pages) == len(native_pages) == len(cases)
+        for left, right in zip(rust_pages, native_pages):
+            assert left == right, (profile, left, right)
         assert len(expected) == len(actual)
         for i, (left, right) in enumerate(zip(expected, actual)):
             assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
-    print(f"{len(rows)} GCS listing cases and 12 cursor changes match")
+    print(f"{len(rows)} GCS listing cases with 12 cursor changes and {len(cursors)} Firebase cases match")
 
 
 if __name__ == "__main__":
