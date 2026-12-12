@@ -6762,8 +6762,8 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     declared = named != NULL && named->kind == FEMU_JSON_STRING ? named->u.str_val : media_ct;
-    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) && media_ct.len <= 255U &&
-        se_header_safe(media_ct)) {
+    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) &&
+        femu_storage_content_type_fits(true, media_ct.len) && se_header_safe(media_ct)) {
       m.content_type = media_ct;
     }
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
@@ -8101,7 +8101,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t content_type = femu_slice_from_cstr("");
   se_obj_meta_t m;
   femu_slice_t bytes = c->req->body;
-  bool empty_part_type = false;
+  bool from_data_part = false;
   const femu_json_val_t *doc = NULL;
   if (se_is(upload_type, "resumable")) {
     if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
@@ -8143,7 +8143,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     }
     /* Production falls back to the data part when the resource does not name a type. */
     content_type = c->strict ? media_ct : femu_slice_from_cstr("");
-    empty_part_type = c->strict && media_ct.len == 0U;
+    from_data_part = c->strict;
   }
   if (doc != NULL && !has_name) {
     const femu_json_val_t *jname = femu_json_object_get(doc, femu_slice_from_cstr("name"));
@@ -8163,14 +8163,17 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct != NULL && jct->kind == FEMU_JSON_STRING) {
       content_type = femu_slice_from_cstr("");
-      empty_part_type = false;
-    } else if (content_type.len == 0U && !empty_part_type) {
+      from_data_part = false;
+    } else if (!from_data_part) {
       (void)se_hdr(c, "x-upload-content-type", &content_type);
     }
   } else {
     (void)se_hdr(c, "content-type", &content_type);
   }
-  if (content_type.len > 255U || !se_header_safe(content_type)) content_type = femu_slice_from_cstr("");
+  if (!femu_storage_content_type_fits(from_data_part, content_type.len) || !se_header_safe(content_type)) {
+    content_type = femu_slice_from_cstr("");
+    from_data_part = false;
+  }
   if (se_is(upload_type, "resumable")) {
     se_hashes_t declared;
     if (!se_session_declared(c, doc, true, &declared)) return true;
@@ -8192,7 +8195,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   se_new_meta(&m, bucket, name);
   const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_GCS_UPLOAD);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
-  if (content_type.len > 0U || empty_part_type) m.content_type = content_type;
+  if (content_type.len > 0U || from_data_part) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, doc);
   if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {

@@ -68,4 +68,12 @@ static inline bool femu_storage_multipart_typed(bool metadata, bool data)
   return metadata && data;
 }
 
+/* A one-shot data part never enters the fixed-width session field. Its type still needs to fit a printf precision. */
+static inline bool femu_storage_content_type_fits(bool data_part, uint64_t length)
+  _ensures(data_part ==> (return == (length <= 2147483647ULL)))
+  _ensures(!data_part ==> (return == (length <= 255ULL)))
+{
+  return data_part ? length <= 2147483647ULL : length <= 255ULL;
+}
+
 #endif
