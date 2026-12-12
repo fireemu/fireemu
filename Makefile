@@ -284,8 +284,13 @@ diff-test-firestore-pipeline: build/femu_cli
 
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.
-diff-test-public-rest: build/femu_cli
+.PHONY: public-rest-ready public-rest-core public-rest-functions
+diff-test-public-rest: public-rest-core public-rest-functions
+
+public-rest-ready: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
+
+public-rest-core: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
 	for name in control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors cli_only ui_service_selection exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_toml_number config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock; do \
@@ -315,13 +320,16 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/cli_auth_mfa_artifact.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/cli_auth_exact_sidecar.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/cli_auth_file_roundtrip.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
+	env -u MAKEFLAGS -u MFLAGS python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
 	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/rtdb_filtered_events.py "$$rust" build/femu_cli; \
-	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli; \
+	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli
+
+public-rest-functions: public-rest-ready
+	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
 	python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
