@@ -1,0 +1,7 @@
+Profile: Strict, Emulator, Exact
+Factor: Phone, Totp, Unsupported, BadPhone
+Field: displayName, mfaEnrollmentId, enrolledAt, phoneInfo, All, FromName, FromTime
+Value: Omitted, Null, Empty, Text, Number, Bool, Array, Object
+Context: Valid, Unverified, MissingEmail, Second
+Account: Fresh, Overwrite
+IF [Field] IN {"All", "FromName", "FromTime"} THEN [Value] IN {"Number", "Bool", "Array", "Object"};
