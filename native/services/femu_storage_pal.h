@@ -9,6 +9,23 @@
 
 /* --- C-with-PAL Verified Storage & Auth Extended Kernels (Milestone 6) --- */
 
+/* A primary Auth phone number contains a plus followed by seven to fifteen ASCII digits. */
+static inline bool femu_auth_phone_digits(_array const uint8_t *phone, uint32_t len)
+  _requires(phone._length == len)
+  _requires(len >= 8U && len <= 16U)
+  _ensures(return ==> phone[0U] == 43U)
+{
+  if (phone[0U] != 43U) return false;
+  uint32_t i = 1U;
+  while (i < len)
+    _invariant(i >= 1U && i <= len)
+  {
+    if (phone[i] < 48U || phone[i] > 57U) return false;
+    i++;
+  }
+  return true;
+}
+
 /* The prefix of a retried chunk already present in the session. */
 static inline uint64_t femu_storage_replay_prefix(uint64_t received, uint64_t offset, uint64_t length)
   _requires(offset <= received)

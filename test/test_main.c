@@ -3410,6 +3410,18 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
         strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED") != NULL);
 
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/resources?detail=1 HTTP/1.1\r\nHost: localhost\r\n"
+               "Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  static const char k_resources_browser_error[] =
+      "\r\n\r\n{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need "
+      "Authorization: Bearer <control token>\"}}";
+  const char *resource_body = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "Cache-Control: no-store\r\n") != NULL &&
+        resource_body != NULL && strcmp(resource_body, k_resources_browser_error) == 0);
+
   /* Pipelined 2-request burst in ONE `write()` + immediate `shutdown(SHUT_WR)` half-close:
      Req 1 (Node `Sec-Fetch-Mode: cors`) creates snapshot `snap_pipe` at `12:00:00Z`;
      Req 2 (Browser `Origin: http://127.0.0.1:4000` + valid Bearer) advances clock by `+5000ms`! */
@@ -26787,6 +26799,22 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   CHECK(strstr(resp, token) == NULL);
   CHECK(ace_call(&srv, cport, "GET", "/v1/sessions/other/appCheck/observations", control, NULL, NULL, resp,
                  sizeof(resp)) == 404U);
+
+  static const size_t lengths[] = {128U, 129U, 1024U};
+  static const char *const suffixes[] = {"/appCheck/observations", "/resources", ""};
+  char missing_name[1025], missing_path[1100], missing_body[1150];
+  for (size_t i = 0U; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+    memset(missing_name, 'a', lengths[i]);
+    missing_name[lengths[i]] = '\0';
+    snprintf(missing_body, sizeof(missing_body),
+             "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no session \\\"%s\\\" (POST /v1/sessions creates one)\"}}",
+             missing_name);
+    for (size_t j = 0U; j < sizeof(suffixes) / sizeof(suffixes[0]); j++) {
+      snprintf(missing_path, sizeof(missing_path), "/v1/sessions/%s%s", missing_name, suffixes[j]);
+      CHECK(ace_call(&srv, cport, "GET", missing_path, control, NULL, NULL, resp, sizeof(resp)) == 404U);
+      CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, missing_body) == 0);
+    }
+  }
 
   /* A reset rotates the project epoch: the earlier token stops verifying, a fresh exchange works. */
   CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) == 200U);

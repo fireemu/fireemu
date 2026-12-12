@@ -16,7 +16,8 @@ PROJECT = "demo-resources"
 NAMED_PROJECT = "demo-resources-named"
 SESSIONS = "/v1/sessions"
 SESSION_NAME = {"default": "default", "named": "held", "unknown": "missing",
-                "encoded": "%68eld", "deleted": "held", "recreated": "held"}
+                "encoded": "%68eld", "deleted": "held", "recreated": "held",
+                "longUnknown": "a" * 129}
 EXPECTED_ROOTS = {"default": ["a-default", "z-default"], "named": ["only-named"], "recreated": []}
 
 
@@ -111,8 +112,8 @@ def project_resources(result, enabled, session, caller, reference):
     assert cache == "no-store", result
     if caller == "browserWithoutToken":
         assert status == 403, result
-        return status, cache
-    if session in {"unknown", "encoded", "deleted"}:
+        return status, cache, document
+    if session in {"unknown", "encoded", "deleted", "longUnknown"}:
         assert status == 404, result
         return status, cache, document
     assert status == 200 and document["complete"] == reference, result
@@ -121,6 +122,10 @@ def project_resources(result, enabled, session, caller, reference):
     assert document["rootBudget"] == 64, result
     services = {svc["service"]: svc for svc in document["services"]}
     assert ("functions" in services) == enabled, services
+    if enabled and session == "default":
+        gauges = [g for g in services["functions"]["gauges"] if g["id"] == "invocations.running"]
+        assert gauges == [{"id": "invocations.running", "measure": "logical", "unit": "count",
+                           "current": 0, "limit": 8, "reclaimable": 0}], gauges
     if enabled and session == "default" and not reference:
         assert any(row["reason"] == "schedule.overlap" for row in services["functions"]["refusals"])
     if enabled and session != "default":

@@ -33,6 +33,7 @@ def exercise(binary, fixture, output, is_rust):
     config={"schemaVersion":1,"appCheck":{"enabled":False},"profile":"strict","functions":{"clock":{"tasks":"virtual"}},
             "daemon":{"clockStart":"2026-02-01T08:00:00Z"}}
     config["functions"]["taskNameReuse"]="immediate"
+    config["functions"]["maxGlobalConcurrency"] = 3
     cfg.write_text(json.dumps(config))
     args += ["--config",str(cfg)]
     with (fixture.parent/"diagnostic.log").open("wb+") as diagnostic:
@@ -54,11 +55,19 @@ def exercise(binary, fixture, output, is_rust):
                          "httpRequest":{"body":base64.b64encode(json.dumps(envelope).encode()).decode()}}}
                 if future: command["task"]["scheduleTime"]=future
                 return request(tp,"POST",resource+"/tasks",json.dumps(command))
+            def check_running(expected):
+                status, text = request(cp, "GET", "/v1/sessions/default/resources", headers=auth)
+                assert status == 200, text
+                service = next(s for s in json.loads(text)["services"] if s["service"] == "functions")
+                matches = [g for g in service["gauges"] if g["id"] == "invocations.running"]
+                assert matches == [{"id": "invocations.running", "measure": "logical", "unit": "count",
+                                    "current": expected, "limit": 3, "reclaimable": 0}], matches
             def idle():
                 return request(cp,"POST","/v1/sessions/default:awaitIdle",'{}',auth)
             def advance(seconds):
                 return request(cp,"POST","/v1/sessions/default/clock:advance",json.dumps({"seconds":seconds}),auth)
             assert enqueue("one",future="2026-02-01T08:00:01Z")[0]==200
+            check_running(0)
             target=resource+"/tasks/one"
             assert advance(1)[0]==200
             def wait_marker(name):
@@ -73,6 +82,7 @@ def exercise(binary, fixture, output, is_rust):
                     body["httpRequest"]["url"]=re.sub(r"127\.0\.0\.1:[0-9]+","127.0.0.1:PORT",body["httpRequest"]["url"])
                 return code,body
             wait_marker("attempt-0")
+            check_running(1)
             running=[get(), get("FULL")]
             (fixture/"release-0").touch()
             end=time.monotonic()+1
@@ -80,8 +90,10 @@ def exercise(binary, fixture, output, is_rust):
                 waiting=get()
                 if isinstance(waiting[1],dict) and waiting[1].get("responseCount")==1: break
                 time.sleep(.02)
+            check_running(0)
             assert advance(1)[0]==200
             wait_marker("attempt-1")
+            check_running(1)
             second=[get(), get("FULL")]
             status, text = request(cp, "POST", "/v1/sessions",
                                    json.dumps({"name":"clock-peer", "project":"demo-clock-peer"}), auth)
@@ -102,6 +114,7 @@ def exercise(binary, fixture, output, is_rust):
             finally:
                 waiter.close()
             assert idle()[0]==200
+            check_running(0)
             finished=get()
             assert "existed recently" in finished[1]["error"]["message"]
             assert enqueue("one", future="2026-02-01T10:00:00Z")[0]==200
