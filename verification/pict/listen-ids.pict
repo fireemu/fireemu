@@ -3,5 +3,7 @@ Profile: emulator, strict
 History: empty, explicit, assigned, released, remaining, gap, full, fullAuto
 Requested: zero, omitted, first, fresh, max, negative
 Kind: documents, missing
+Count: absent, valid, invalid
+IF [Transport] = "grpc" THEN [Count] = "absent";
 IF [History] = "fullAuto" THEN [Requested] IN {"first", "fresh", "zero"};
 IF [History] = "full" THEN [Requested] IN {"first", "fresh", "omitted"};
