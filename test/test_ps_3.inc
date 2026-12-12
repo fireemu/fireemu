@@ -1968,7 +1968,14 @@ static FEMU_TEST_NOINLINE void test_ps_3_project_isolation(void) {
   CHECK(femu_ps_registry_clear_projects_where(reg, ps3_never, &never));
   CHECK(never.calls >= 6U && femu_ps_registry_topic_count(reg) == 3U);
   ps3_pred_t keep = {"pp", 0U};
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  femu_ps_registry_debug_fail_at(1U);
+#endif
   CHECK(femu_ps_registry_clear_projects_where(reg, ps3_not_kept, &keep));
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_ps_registry_debug_allocs() == 0U);
+  femu_ps_registry_debug_fail_at(0U);
+#endif
   CHECK(femu_ps_registry_topic_count(reg) == 1U && femu_ps_registry_subscription_count(reg) == 1U);
   CHECK(femu_ps_registry_snapshot_count(reg) == 1U);
   CHECK(ps3_topics_are(reg, "pp", "projects/pp/topics/t-0") && ps3_snapshots_are(reg, "pp", 0, "projects/pp/snapshots/n-0"));
@@ -2391,16 +2398,18 @@ static FEMU_TEST_NOINLINE void test_ps_3_alloc_failure(void) {
   CHECK(femu_ps_registry_debug_allocs() == 0U);
   femu_ps_registry_free(reg);
 
-  /* The registry itself, and the project sweep, report exhaustion. */
+  /* Registry creation can fail. Even with the next allocation denied, a project sweep always completes. */
   femu_ps_registry_debug_fail_at(1U);
   CHECK(femu_ps_registry_new() == NULL);
   femu_ps_registry_debug_fail_at(0U);
   reg = ps3_alloc_fixture();
   ps3_pred_t keep = {"none", 0U};
   femu_ps_registry_debug_fail_at(1U);
-  CHECK(!femu_ps_registry_clear_projects_where(reg, ps3_not_kept, &keep));
+  CHECK(femu_ps_registry_clear_projects_where(reg, ps3_not_kept, &keep));
+  CHECK(femu_ps_registry_debug_allocs() == 0U);
   femu_ps_registry_debug_fail_at(0U);
-  CHECK(femu_ps_registry_topic_count(reg) == 1U && femu_ps_registry_subscription_count(reg) == 1U);
+  CHECK(femu_ps_registry_topic_count(reg) == 0U && femu_ps_registry_subscription_count(reg) == 0U);
+  CHECK(femu_ps_registry_snapshot_count(reg) == 0U);
   CHECK(femu_ps_registry_clear_projects_where(reg, ps3_not_kept, &keep));
   CHECK(femu_ps_registry_topic_count(reg) == 0U && femu_ps_registry_subscription_count(reg) == 0U);
   CHECK(femu_ps_registry_snapshot_count(reg) == 0U);
