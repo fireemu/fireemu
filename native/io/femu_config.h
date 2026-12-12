@@ -148,8 +148,8 @@ bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_
                                char *err, size_t err_cap);
 
 /* Converts the TOML subset this build reads into JSON text in `arena`: tables, dotted and quoted keys, basic and
- * literal strings, integers in all TOML radices, finite floats, booleans, arrays and inline tables. Anything else (dates, multi-line
- * strings, arrays of tables) is refused rather than misread. Syntax errors include the source location. Non-finite numbers are refused by key. */
+ * literal strings, integers in all TOML radices, finite floats, booleans, arrays, inline tables and [[appCheck.apps]].
+ * Dates, multi-line strings and other arrays of tables are refused. Syntax errors include the source location. Non-finite numbers are refused by key. */
 bool femu_config_toml_to_json(femu_slice_t text,
                               const char *label,
                               femu_arena_t *arena,

@@ -1,0 +1,6 @@
+Header: bare, quoted, spaced, escaped
+Parent: explicit, implicit, dotted, late
+Grouping: one, pair, projects, interleaved
+Enabled: default, on, off
+Text: plain, unicode, quote
+Profile: strict, emulator
