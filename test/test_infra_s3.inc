@@ -828,7 +828,13 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
   CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, n), &arena, &doc) == FEMU_JSON_OK &&
         doc.kind == FEMU_JSON_OBJECT);
   const femu_json_val_t *env = femu_json_object_get(&doc, femu_slice_from_cstr("environment"));
-  CHECK(env != NULL && env->kind == FEMU_JSON_OBJECT && env->u.object_val.count == 6U);
+  CHECK(env != NULL && env->kind == FEMU_JSON_OBJECT && env->u.object_val.count == 7U);
+  snprintf(want, sizeof(want), "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+  CHECK(strstr(text, want) != NULL);
+  snprintf(want, sizeof(want), "\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_firestore_port);
+  CHECK(strstr(text, want) != NULL);
+  snprintf(want, sizeof(want), "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", (unsigned)srv.bound_http_port);
+  CHECK(strstr(text, want) != NULL);
   CHECK(femu_json_object_get(&doc, femu_slice_from_cstr("controlToken")) != NULL);
   femu_arena_destroy(&arena);
   femu_server_destroy(&srv);
