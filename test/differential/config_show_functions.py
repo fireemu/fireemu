@@ -32,8 +32,10 @@ payload = json.dumps({"type": "hello", "runner": "fixture", "httpPort": 0,
                       "manifest": json.loads(Path("discovery.json").read_text())}).encode()
 sys.stdout.buffer.write(str(len(payload)).encode() + b"\\n" + payload)
 sys.stdout.buffer.flush()
-while sys.stdin.buffer.read(4096):
-    pass
+while header := sys.stdin.buffer.readline():
+    frame = sys.stdin.buffer.read(int(header))
+    if not frame or json.loads(frame).get("type") == "shutdown":
+        break
 """
 
 
