@@ -112,6 +112,7 @@ verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
+verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict
 verify_kernel "femu_wc_document_resume_policy" "native/services/femu_services.c" femu_wc_resume_action
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
@@ -223,7 +224,7 @@ verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
 # 15c. femu_ps_registry.{h,c} + femu_ps_pb_delivery.{h,c}: page size and window, duration order and bounds, policy counters, base64 alphabets, stream lease and deadline ranges (12 kernels)
 verify_kernel "femu_ps_registry" "native/pubsub/femu_ps_registry.c" \
   femu_ps_page_size_ok femu_ps_page_limit femu_ps_page_end femu_ps_duration_cmp femu_ps_retention_in_bounds femu_ps_backoff_in_bounds \
-  femu_ps_policy_next_incarnation femu_ps_policy_next_revision femu_ps_base64_char
+  femu_ps_policy_next_incarnation femu_ps_policy_next_revision femu_ps_base64_char scope_bytes_add
 verify_kernel "femu_ps_pb_delivery" "native/pubsub/femu_ps_pb_delivery.c" \
   femu_ps_pb_stream_lease_seconds femu_ps_pb_ack_deadline_admitted femu_ps_pb_base64url_value
 

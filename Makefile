@@ -265,7 +265,7 @@ diff-test-firestore-pipeline: build/femu_cli
 diff-test-public-rest: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
-	for name in control_browser_refusal firestore_rest_names firestore_webchannel_document firestore_rest_field_masks firestore_rest_preconditions firestore_rest_value_errors storage_copy_generation storage_declared_bucket storage_selected_listener storage_config_port pubsub_rest_unsigned; do \
+	for name in control_browser_refusal firestore_rest_names firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_value_errors storage_copy_generation storage_declared_bucket storage_selected_listener storage_config_port pubsub_rest_unsigned; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
