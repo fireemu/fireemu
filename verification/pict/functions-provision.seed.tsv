@@ -7,3 +7,9 @@ strict	2	boundary	open
 strict	1	distinct	open
 emulator	2	invalid	open
 strict	2	invalid	closed
+emulator	2	empty	open
+emulator	1	invalid	closed
+strict	2	shared	closed
+emulator	1	boundary	closed
+strict	1	invalid	open
+strict	1	empty	closed

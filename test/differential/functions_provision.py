@@ -22,7 +22,7 @@ def run(binary, rust, row, topics):
         source.mkdir()
         (source / "runner.py").write_text(RUNNER)
         (source / "package.json").write_text('{"name":"fixture"}')
-        functions = [http_function("unrelated")]
+        functions = [http_function("unrelated")] if topics else []
         for index, topic in enumerate(topics):
             functions.append({"name": f"readMessages{index}", "generation": int(row["Generation"]),
                               "region": "europe-west1", "trigger": {"type": "pubsub", "topic": topic}})
@@ -71,13 +71,13 @@ def main(native, rust):
         rows = list(csv.DictReader(stream, delimiter="\t"))
     for row in rows:
         topic = f"sample-{rng.randrange(1000000)}"
-        topics = {"single": [topic], "shared": [topic, topic], "distinct": [topic, "abc"],
+        topics = {"empty": [], "single": [topic], "shared": [topic, topic], "distinct": [topic, "abc"],
                   "boundary": ["T" * 127], "invalid": ["abc", "googBad"]}[row["Shape"]]
         expected = run(rust, True, row, topics)
         if expected is not None:
             names = [f"projects/{PROJECT}/topics/{name}" for name in sorted(set(topics))]
-            assert [item["name"] for item in expected["topics"]["topics"]] == names, expected
-            subs = expected["subscriptions"]["subscriptions"]
+            assert [item["name"] for item in expected["topics"].get("topics", [])] == names, expected
+            subs = expected["subscriptions"].get("subscriptions", [])
             separate = row["Profile"] == "strict" and row["Generation"] == "2"
             assert len(subs) == (len(topics) if separate else len(names)), expected
             assert {item["topic"] for item in subs} == set(names), expected
