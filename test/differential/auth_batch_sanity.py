@@ -171,6 +171,50 @@ def email_trial(address, index, case):
     return history
 
 
+def profile_trial(address, index, case):
+    prefix = f"profile-{index}"
+    prior = case["Prior"]
+    uid = prefix + "-target"
+    email = prefix + "@example.test"
+    previous = {"localId": uid if prior == "UidTaken" else prefix + "-old", "displayName": "Old",
+                "email": email if prior == "EmailTaken" else "old-" + email}
+    status, body = request(address, ":batchCreate", {"users": [previous]})
+    assert status == 200 and not body.get("error"), body
+    row = {"localId": uid, "email": email}
+    member, value = case["Member"], case["Value"]
+    if value == "Absent":
+        row.pop(member, None)
+    elif value == "Number":
+        row[member] = 7
+    elif value in ("Empty", "Null"):
+        row[member] = "" if value == "Empty" else None
+    else:
+        suffix = "@example.test" if member == "email" else ""
+        if value.startswith("At"):
+            text = prefix.ljust(int(value[2:]) - len(suffix), "x")
+        else:
+            text = prefix + {"Text": "-name", "Nul": "\0name", "Del": "\x7fname", "C1": "\x9fname", "Space": " name"}[value]
+        row[member] = text + suffix
+    marker = {"localId": prefix + "-marker"}
+    rows = [marker, row]
+    if prior == "BadProvider":
+        row["providerUserInfo"] = [{"providerId": "google.com"}]
+    if prior == "BadTime":
+        row["lastLoginAt"] = "invalid"
+    if prior == "Preflight":
+        marker["email"] = "same-" + email
+        rows.append({"localId": prefix + "-second", "email": marker["email"]})
+    status, body = request(address, ":batchCreate", {"users": rows, "sanityCheck": True})
+    assert status in (200, 400), (case, status, body)
+    ids = {item["localId"] for item in [previous] + rows if isinstance(item.get("localId"), str)}
+    lookup, result = request(address, ":lookup", {"localId": sorted(ids)})
+    assert lookup == 200, result
+    found = {user["localId"]: {key: user[key] for key in ("email", "displayName", "photoUrl") if key in user}
+             for user in result.get("users", [])}
+    assert (marker["localId"] in found) == (status == 200), (case, found)
+    return status, body, found
+
+
 def bulk(address, size):
     ids = [f"bulk-{size}-{i}" for i in range(size)]
     status, body = request(address, ":batchCreate", {"users": [{"localId": uid} for uid in ids]})
@@ -183,7 +227,9 @@ def check(engine, reference, config, cases, portctl, boundaries):
     with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
         result = []
         for index, case in enumerate(cases):
-            if "Address" in case:
+            if "Member" in case:
+                run = profile_trial
+            elif "Address" in case:
                 run = email_trial
             elif "Field" in case:
                 run = field_trial
@@ -206,7 +252,7 @@ def main():
     with (ROOT / "verification/pict/auth-batch-sanity.tsv").open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             groups[row["Profile"], row["DuplicateEmails"]].append(row)
-    for suffix in ("owners", "fields", "emails"):
+    for suffix in ("owners", "fields", "emails", "profiles"):
         with (ROOT / f"verification/pict/auth-batch-sanity-{suffix}.tsv").open() as table:
             for row in csv.DictReader(table, delimiter="\t"):
                 groups[row["Profile"], row.get("DuplicateEmails", "No")].append(row)

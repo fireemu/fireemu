@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Member: displayName, photoUrl, email, localId
+Value: Absent, Null, Empty, Nul, Del, C1, Space, Number, Text, At4096, At4097
+Prior: None, UidTaken, EmailTaken, Preflight, BadProvider, BadTime
