@@ -1,0 +1,7 @@
+Method	Root	Profile
+GET	Bare	emulator
+GET	Slash	emulator
+DELETE	Bare	emulator
+PATCH	Slash	strict
+POST	Bare	strict
+PUT	Slash	emulator

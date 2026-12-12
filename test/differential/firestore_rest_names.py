@@ -28,7 +28,7 @@ def operation(host, method, relative):
     return request(host, method.upper(), "/v1/" + quote(name, safe="/()"), {"fields": {}} if method == "Patch" else None)
 
 
-def observe(binary, profile, reference, rows):
+def observe(binary, profile, reference, rows, roots):
     observations = {}
     with server(binary, profile, reference) as host:
         for row in rows:
@@ -48,11 +48,38 @@ def observe(binary, profile, reference, rows):
             for n in (8191, 8192, 8193):
                 relative = "é" + "x" * (n - len(RESOURCE) - 3)
                 observations[method, "echo", n] = operation(host, method, relative)
-        for name in ("", "projects", "projects/", RESOURCE, RESOURCE + "x",
+        database = RESOURCE.removesuffix("/documents")
+        for name in ("", "projects", "projects/", "projects/p", database, database + "/", database + "/d",
+                     RESOURCE[:-1], RESOURCE, RESOURCE + "x",
                      RESOURCE.replace("/documents", "/invalid/documents") + "/a/b",
                      RESOURCE.replace("/documents", "/invalid/documents") + "/a"):
             observations["BatchGet", "parent", name] = request(host, "POST", DOCS + ":batchGet", {"documents": [name]})
         observations["BatchGet", "collection-limit"] = operation(host, "BatchGet", "c" * 1500 + "/..")
+        for row in roots:
+            if row["Profile"] != profile:
+                continue
+            method = row["Method"]
+            path = DOCS + ("/" if row["Root"] == "Slash" else "")
+            body = {} if method in ("PATCH", "POST", "PUT") else None
+            result = request(host, method, path, body)
+            observations[method, row["Root"]] = result
+            if reference:
+                if method in ("POST", "PUT"):
+                    assert result == (404, "Not Found\n"), result
+                else:
+                    assert result == (400, {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                                                      "message": f"invalid parent: {RESOURCE} is not a document name"}}), result
+        # Normal collection, document and custom routes still operate after the root refusals.
+        path = DOCS + "/rootCheck"
+        observations["create"] = request(host, "POST", path + "?documentId=item", {"fields": {}})
+        observations["list"] = request(host, "GET", path)
+        observations["get"] = request(host, "GET", path + "/item")
+        observations["patch"] = request(host, "PATCH", path + "/item", {"fields": {"x": {"integerValue": "2"}}})
+        observations["readback"] = request(host, "POST", DOCS + ":batchGet", {"documents": [RESOURCE + "/rootCheck/item"]})
+        observations["delete"] = request(host, "DELETE", path + "/item")
+        observations["deleted"] = request(host, "GET", path + "/item")
+        assert all(observations[key][0] == 200 for key in ("create", "list", "get", "patch", "readback", "delete"))
+        assert observations["deleted"][0] == 404
         rng = random.Random(154)
         for i in range(16):
             rel = "x/é/" * rng.randrange(6) + "items/" + rng.choice([".", "..", "__reserved__", "ø" * 751])
@@ -76,10 +103,12 @@ def main():
     model = Path(__file__).resolve().parents[2] / "verification/pict/firestore-rest-name.tsv"
     with model.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    with model.with_name("firestore-rest-root.tsv").open(newline="") as stream:
+        roots = list(csv.DictReader(stream, delimiter="\t"))
     failed = 0
     for profile in ("emulator", "strict"):
-        expected = observe(args.reference.resolve(), profile, True, rows)
-        actual = observe(args.native.resolve(), profile, False, rows)
+        expected = observe(args.reference.resolve(), profile, True, rows, roots)
+        actual = observe(args.native.resolve(), profile, False, rows, roots)
         diff = [key for key in expected if actual[key] != expected[key]]
         print(f"{profile}: {len(expected)} observations with {len(diff)} differences")
         for key in diff:

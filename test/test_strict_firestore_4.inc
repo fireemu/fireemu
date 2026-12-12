@@ -2156,6 +2156,32 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
     CHECK(fsc_has(rb, "invalid parent: projects/p1/databases/(default)/documents is not a document name"));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", "{\"documents\":[\"projects/p1/databases/(default)/invalid/documents/a\"]}", &rb) == 400U);
     CHECK(fsc_has(rb, "invalid parent: projects/p1/databases/(default)/invalid/documents/a"));
+    /* An absent marker, an empty tail and a partial marker never name the documents root. */
+    static const char *const parents[] = {
+        "", "projects", "projects/", "projects/p", "projects/p1/databases/(default)",
+        "projects/p1/databases/(default)/", "projects/p1/databases/(default)/d",
+        "projects/p1/databases/(default)/document", FSC_NAME "x"
+    };
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); i++) {
+      snprintf(rel, CAP, "{\"documents\":[\"%s\"]}", parents[i]);
+      snprintf(text, CAP, "\"message\":\"invalid parent: %s\"", parents[i]);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", rel, &rb) == 400U);
+      CHECK(fsc_has(rb, text));
+    }
+    static const char *const roots[] = {FSC_DOCS, FSC_DOCS "/"};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+      const char *root = roots[i];
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", root, "", "owner", NULL, &rb) == 400U);
+      CHECK(fsc_has(rb, "invalid parent: " FSC_NAME " is not a document name"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", root, "", "owner", NULL, &rb) == 400U);
+      CHECK(fsc_has(rb, "invalid parent: " FSC_NAME " is not a document name"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", root, "", "owner", "{}", &rb) == 400U);
+      CHECK(fsc_has(rb, "invalid parent: " FSC_NAME " is not a document name"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", root, "", "owner", "{}", &rb) == 404U);
+      CHECK(fsc_is(rb, "Not Found\n"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PUT", root, "", "owner", "{}", &rb) == 404U);
+      CHECK(fsc_is(rb, "Not Found\n"));
+    }
     sf_close(&c);
   }
   free(text);
