@@ -161,10 +161,15 @@ const char *femu_sessions_project_of_api_key(const femu_session_registry_t *reg,
 
 /* `conventional_bucket_project`: the project a default bucket's name carries (empty: not such a name). */
 static femu_slice_t conventional_bucket_project(femu_slice_t bucket) {
-  static const char *const k_suffixes[] = {".appspot.com", ".firebasestorage.app"};
-  for (size_t i = 0U; i < sizeof(k_suffixes) / sizeof(k_suffixes[0]); i++) {
-    size_t n = strlen(k_suffixes[i]);
-    if (bucket.len > n && memcmp(bucket.ptr + bucket.len - n, k_suffixes[i], n) == 0) {
+  static const char appspot[] = ".appspot.com";
+  static const char storage[] = ".firebasestorage.app";
+  static const struct {
+    const char *text;
+    size_t length;
+  } suffixes[] = {{appspot, sizeof(appspot) - 1U}, {storage, sizeof(storage) - 1U}};
+  for (size_t i = 0U; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+    size_t n = suffixes[i].length;
+    if (bucket.len > n && memcmp(bucket.ptr + bucket.len - n, suffixes[i].text, n) == 0) {
       return femu_slice_from_bytes(bucket.ptr, bucket.len - n);
     }
   }
