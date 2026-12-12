@@ -1,8 +1,12 @@
 /* The `WebChannel` hub of Firestore's `Listen` and `Write` streams (see `femu_fs_webchannel.h`). Reference:
  * `crates/fireemu-adapter-grpc/src/webchannel.rs`; line numbers below are that file's unless named otherwise. */
 
-#include "femu_fs_webchannel.h"
 #include "femu_fs_webchannel_policy.h"
+
+/* Only the backchannel cursor policy is registered for PAL translation. */
+#ifndef C2PULSE
+
+#include "femu_fs_webchannel.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1251,3 +1255,5 @@ void femu_wc_conn_closed(femu_wc_hub_t *hub, const void *conn) {
     }
   }
 }
+
+#endif

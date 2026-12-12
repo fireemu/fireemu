@@ -3,6 +3,11 @@
  * applies the profile's form bound and bounded rejection drain, and holds a back
  * channel's response until the hub completes it. */
 
+#include "femu_wc_resume_policy.h"
+
+/* Only the resume slot policy is registered for PAL translation. */
+#ifndef C2PULSE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +18,6 @@
 #include "femu_fs_webchannel.h"
 #include "femu_server.h"
 #include "femu_http_drain_policy.h"
-#include "femu_wc_resume_policy.h"
 
 #define WC_RESUME_BUDGET 64U
 
@@ -671,3 +675,5 @@ void femu_fs_webchannel_destroy(femu_server_t *srv) {
   free(st);
   srv->webchannel = NULL;
 }
+
+#endif
