@@ -454,6 +454,8 @@ schedule_tlc FunctionsFollowing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsFollowing ignore Frozen
 schedule_tlc FunctionsPromise "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsPromise leak Released
+schedule_tlc FirestorePipelineRemove "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineRemove delayed Equivalent
 schedule_tlc PublicRestGroups "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PublicRestGroups partial AllRequired
 schedule_tlc FunctionsHandle "$TLC_WORKERS_LIGHT"
