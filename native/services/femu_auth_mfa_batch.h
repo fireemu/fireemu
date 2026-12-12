@@ -37,14 +37,14 @@ static inline uint32_t femu_auth_batch_byte_count(bool strict)
   return strict ? 2U : 0U;
 }
 
-/* Batch import checks the users field on any valid JSON value. Other account routes expect an object. */
-static inline uint32_t femu_auth_account_json_issue(bool batch, bool parsed, bool object)
+/* Batch import and emulator queries read fields on any valid JSON value. Other account routes expect an object. */
+static inline uint32_t femu_auth_account_json_issue(bool any_json, bool parsed, bool object)
   _ensures(return <= 2)
-  _ensures((return == 0) == (parsed && (batch || object)))
-  _ensures((return == 1) == (!batch && (!parsed || !object)))
-  _ensures((return == 2) == (batch && !parsed))
+  _ensures((return == 0) == (parsed && (any_json || object)))
+  _ensures((return == 1) == (!any_json && (!parsed || !object)))
+  _ensures((return == 2) == (any_json && !parsed))
 {
-  if (batch) return parsed ? 0U : 2U;
+  if (any_json) return parsed ? 0U : 2U;
   return parsed && object ? 0U : 1U;
 }
 
