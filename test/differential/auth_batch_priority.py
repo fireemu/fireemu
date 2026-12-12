@@ -18,6 +18,9 @@ INPUT = {
     "SaltType": {"passwordHash": "YQ==", "salt": 7},
     "RawSaltType": {"rawPassword": "fixture", "salt": 7},
     "IgnoredHash": {"rawPassword": "fixture", "passwordHash": 7},
+    "Literal": {"passwordHash": "not-base64!"},
+    "LiteralSalt": {"passwordHash": "YQ==", "salt": "not-base64!"},
+    "LiteralWrongSalt": {"passwordHash": "not-base64!", "salt": 7},
     "IgnoredSalt": {"salt": 7},
 }
 LATER = {"None": {}, "Display": {"displayName": 7}, "Photo": {"photoUrl": 7}, "Disabled": {"disabled": 7}}

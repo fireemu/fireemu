@@ -1,4 +1,5 @@
 Profile: Emulator, Strict, Exact
-Input: Absent, Null, RawType, RawControl, HashType, EmptyHash, SaltType, RawSaltType, IgnoredHash, IgnoredSalt
+Input: Absent, Null, RawType, RawControl, HashType, EmptyHash, SaltType, RawSaltType, IgnoredHash, IgnoredSalt, Literal, LiteralSalt, LiteralWrongSalt
 Later: None, Display, Photo, Disabled
 Earlier: None, Factor
+IF [Input] IN {"Literal", "LiteralSalt", "LiteralWrongSalt"} THEN [Profile] = "Emulator";

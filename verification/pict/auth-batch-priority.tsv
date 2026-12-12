@@ -42,3 +42,15 @@ Emulator	Null	Disabled	None
 Strict	RawControl	None	None
 Exact	RawControl	Disabled	Factor
 Strict	SaltType	Photo	None
+Emulator	Literal	None	None
+Emulator	LiteralSalt	None	None
+Emulator	Literal	Disabled	None
+Emulator	LiteralWrongSalt	Display	None
+Emulator	LiteralSalt	Display	Factor
+Emulator	Literal	Display	Factor
+Emulator	LiteralSalt	Disabled	Factor
+Emulator	LiteralWrongSalt	Disabled	Factor
+Emulator	LiteralWrongSalt	None	Factor
+Emulator	LiteralSalt	Photo	Factor
+Emulator	LiteralWrongSalt	Photo	Factor
+Emulator	Literal	Photo	None

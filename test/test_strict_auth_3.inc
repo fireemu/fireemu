@@ -755,7 +755,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_hash_bytes(void) {
   CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"typed\",\"passwordHash\":7},{\"localId\":\"typed-2\",\"salt\":{}},"
                                   "{\"localId\":\"typed-3\",\"passwordHash\":\"aGFzaA==\",\"salt\":7},{\"localId\":\"typed-4\",\"rawPassword\":7},"
                                   "{\"localId\":\"typed-5\",\"rawPassword\":\"secret\",\"salt\":7,\"passwordHash\":7}]}"),
-               200U, "\"error\":[{\"index\":0,\"message\":\"INVALID_ARGUMENT : a member has the wrong type\"},{\"index\":2,"));
+               200U, "\"error\":[{\"index\":0,\"message\":\"INVALID_ARGUMENT : passwordHash must be a string\"},{\"index\":2,"));
   CHECK(sac_has(&e, "{\"index\":3,") && sac_has(&e, "{\"index\":4,") && !sac_has(&e, "{\"index\":1,"));
   sac_close(&e);
 }
