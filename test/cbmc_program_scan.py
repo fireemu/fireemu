@@ -1,4 +1,5 @@
 """Check CBMC SSA findings and scanner failures using a minimal program-only harness."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,17 +28,22 @@ def check_assignments(root):
 def check_failure(root, script):
     directory = root / "verification/cbmc/tools"
     directory.mkdir(parents=True)
-    shutil.copyfile(TOOLS / "run_prog.sh", directory / "run_prog.sh")
+    for name in ["run_prog.sh", "prog_cache.py"]:
+        shutil.copyfile(TOOLS / name, directory / name)
     for name in ["scan.py", "scan2.py"]:
         (directory / name).write_text("raise SystemExit(3)\n" if name == script else "")
     (root / "scripts").mkdir()
+    shutil.copyfile(TOOLS.parents[2] / "scripts/cbmc-cache-seed.py", root / "scripts/cbmc-cache-seed.py")
     (root / "scripts/verify-cbmc.sh").write_text(
         '# femu-registry-begin\nharness example.c proof_example 0 "" "--unwind 2"\n# femu-registry-end\n'
     )
     (root / "example.c").write_text("void proof_example(void) {}\n")
-    run = subprocess.run(["bash", directory / "run_prog.sh", root / "output"], cwd=root,
-                         capture_output=True, text=True)
-    assert run.returncode == 2 and f"run_prog: {script} failed" in run.stderr, run
+    for mode in ["0", "1"]:
+        env = dict(os.environ, FEMU_CBMC_PROG_CACHE=mode, FEMU_VERIFY_NOCACHE="0")
+        run = subprocess.run(["bash", directory / "run_prog.sh", root / "output"], cwd=root, env=env,
+                             capture_output=True, text=True)
+        assert run.returncode == 2 and f"run_prog: {script} failed" in run.stderr, run
+        assert not list((root / "build/cbmc-prog-cache").glob("*.ok"))
 
 
 if __name__ == "__main__":
