@@ -18,6 +18,47 @@ static inline uint16_t femu_fn_worker_storage_port(bool storage_disabled, uint16
   return dedicated_port != 0U ? dedicated_port : shared_port;
 }
 
+typedef struct {
+  int64_t at_ms;
+  uint32_t job;
+  uint32_t remaining;
+} femu_fn_schedule_head_t;
+
+/* Every job gets the same width, sampled once at the start of the sweep. */
+static inline uint32_t femu_fn_schedule_chunk(uint32_t cap, uint32_t retained, bool pending)
+  _requires(cap > 0U)
+  _ensures(return <= cap)
+  _ensures(retained < cap ==> return + retained == cap)
+  _ensures(retained >= cap ==> return == (pending ? 0U : 1U))
+{
+  if (retained < cap) return cap - retained;
+  return pending ? 0U : 1U;
+}
+
+static inline bool femu_fn_schedule_before(int64_t at, uint32_t job, int64_t other_at, uint32_t other_job)
+  _ensures(return == (at < other_at || (at == other_at && job < other_job)))
+{
+  return at < other_at || (at == other_at && job < other_job);
+}
+
+/* Keep exhausted heads in the merge. The first such head is the exclusive boundary for every job. */
+static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_t *heads, uint32_t count)
+  _requires(count > 0U && count <= FEMU_FN_MAX_FUNCTIONS && heads._length >= count)
+  _ensures(return <= count)
+{
+  uint32_t first = 0U;
+  uint32_t i = 1U;
+  while (i < count)
+    _invariant(first < i && i <= count && heads._length >= count)
+  {
+    if (femu_fn_schedule_before(heads[i].at_ms, heads[i].job, heads[first].at_ms, heads[first].job)) {
+      first = i;
+    }
+    i++;
+  }
+  return heads[first].remaining == 0U ? count : first;
+}
+
 #ifndef C2PULSE
 
 #include <poll.h>
@@ -4040,6 +4081,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
   femu_scheduler_config_t settings = rt->srv->scheduler;
   femu_scheduler_overlap_t overlap = rt_scheduler_overlap(rt);
   uint32_t cap = settings.max_catch_up_runs ? settings.max_catch_up_runs : FEMU_FN_MAX_CATCH_UP_RUNS;
+  bool ordered = settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && overlap == FEMU_SCHED_OVERLAP_ALLOW;
   bool tracked_backlog = settings.max_catch_up_runs != 0U && settings.catch_up == FEMU_SCHED_CATCH_UP_ALL &&
                          overlap == FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT;
   if (tracked_backlog && forward_progress && completing == NULL &&
@@ -4050,18 +4092,20 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
   rt->catch_up_clock_ms = now_ms_i64;
   uint32_t limit = cap;
   if (forward_progress && rt->outbox.background_triggers_enabled &&
-      settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && settings.max_catch_up_runs != 0U) {
+      settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && (settings.max_catch_up_runs != 0U || ordered)) {
     uint32_t retained = 0U;
     for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
       if (!rt->outbox.active[i].task_dispatch) retained++;
     }
     /* Admission samples the room once for the entire sweep. Only an existing backlog
      * suppresses the one-occurrence sweep when the room is exhausted. */
-    if (retained >= cap && rt->catch_up_backlog_pending) return;
-    limit = retained < cap ? cap - retained : 1U;
+    limit = femu_fn_schedule_chunk(cap, retained, rt->catch_up_backlog_pending);
+    if (limit == 0U) return;
   }
   rt->catch_up_backlog_pending = false;
   bool retry_admission = false;
+  femu_fn_schedule_head_t heads[FEMU_FN_MAX_FUNCTIONS];
+  uint32_t count = 0U;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     femu_fn_def_t *def = &rt->registry.defs[i];
     if (def->kind != FEMU_FN_TRIG_SCHEDULE) continue;
@@ -4089,6 +4133,15 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
       }
       continue;
     }
+    if (ordered) {
+      int64_t at;
+      if (femu_fn_schedule_next_after(&def->schedule, def->last_scheduled_ms, &at) && at <= now_ms_i64) {
+        heads[count++] = (femu_fn_schedule_head_t){at, i, limit};
+      } else {
+        def->last_scheduled_ms = now_ms_i64;
+      }
+      continue;
+    }
     int64_t last_ok_ms = def->last_scheduled_ms;
     bool more_due = false;
     int64_t next_ms;
@@ -4112,6 +4165,25 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     def->last_scheduled_ms = more_due ? last_ok_ms : now_ms_i64;
     rt->catch_up_backlog_pending |= more_due;
   }
+  /* Commit only the admitted prefix. A deferred or refused head leaves its own cursor and every
+   * later cursor before the next occurrence, including ties across the sweep boundary. */
+  while (count != 0U) {
+    uint32_t first = femu_fn_schedule_pick(heads, count);
+    if (first == count) break;
+    femu_fn_schedule_head_t *head = &heads[first];
+    femu_fn_def_t *def = &rt->registry.defs[head->job];
+    if (!rt_enqueue_schedule_run(rt, def, head->at_ms, now_ms)) {
+      retry_admission = true;
+      break;
+    }
+    def->last_scheduled_ms = head->at_ms;
+    head->remaining--;
+    if (!femu_fn_schedule_next_after(&def->schedule, head->at_ms, &head->at_ms) || head->at_ms > now_ms_i64) {
+      def->last_scheduled_ms = now_ms_i64;
+      *head = heads[--count];
+    }
+  }
+  rt->catch_up_backlog_pending |= count != 0U;
   /* A failed admission leaves the same instant eligible for another tick. */
   if (retry_admission) rt->catch_up_clock_sampled = false;
 }
