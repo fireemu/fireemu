@@ -58,8 +58,7 @@ def exercise(host, index, case):
     assert code == 200, (case, created)
     original = json.loads(created)
     status, _, data = write(host, name, route, fields(index, case["Length"]))
-    if case["Length"] == "control":
-        assert status == 400, (case, status, data)
+    assert status == (400 if case["Length"] == "control" else 200), (case, status, data)
     if status != 200:
         status_after, _, body = request(host, "GET", f"{GCS}/{name}")
         assert status_after == 200 and json.loads(body) == original, (case, body)
@@ -73,6 +72,10 @@ def exercise(host, index, case):
         assert result["generation"] == original["generation"]
         assert int(result["metageneration"]) == int(original["metageneration"]) + 1
     target = f"{FIREBASE if case['Read'] == 'firebase' else GCS}/{name}"
+    if case["Length"] == "aboveLimit":
+        verb = "PUT" if route == "gcsPut" and case["Read"] == "gcs" else "PATCH"
+        code, _, updated = request(host, verb, target, b'{"cacheControl":"private"}', JSON)
+        assert code == 200 and json.loads(updated)["contentType"] == result["contentType"], (case, updated)
     code, _, body = request(host, "GET", target)
     assert code == 200, (case, body)
     partial = case["Range"] == "partial"
@@ -80,6 +83,8 @@ def exercise(host, index, case):
     code, media_headers, blob = request(host, "GET", target + "?alt=media", headers=headers)
     wanted = b"after" if route.endswith(("Multipart", "Resumable")) else b"before"
     assert (code, blob) == ((206, wanted[1:4]) if partial else (200, wanted)), (case, code, blob)
+    if case["Length"] not in ("absent", "null"):
+        assert result["contentType"] == fields(index, case["Length"])["contentType"]
     return status, result["contentType"], json.loads(body)["contentType"], media_headers.get_all("Content-Type")
 
 

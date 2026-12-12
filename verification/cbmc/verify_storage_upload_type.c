@@ -42,6 +42,9 @@ void proof_storage_upload_type(void) {
   assert(femu_storage_multipart_typed(true, true));
 
   uint64_t field = nondet_u64();
+  /* Any field that fits the 64 KiB metadata document fits the variable-width type. */
+  if (field <= 65536ULL) assert(femu_storage_content_type_fits(true, field));
+  if (field > 255ULL && field <= 65536ULL) assert(!femu_storage_content_type_fits(false, field));
   assert(femu_storage_content_type_fits(true, field) == (field < 2147483648ULL));
   assert(femu_storage_content_type_fits(false, field) == (field < 256ULL));
 }
