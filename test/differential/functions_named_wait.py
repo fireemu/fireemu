@@ -5,11 +5,14 @@ import csv
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import select
+import socket
 import sys
 import tempfile
 from urllib.parse import urlsplit
 
 from functions_await_options import ROOT, sample, unique_keys
+from resources_session_scope import call
 
 TABLE = ROOT / "verification/pict/functions-named-wait.tsv"
 SESSIONS = "/v1/sessions/"
@@ -23,6 +26,61 @@ def wait_body(row):
     values = {"All": "all", "Runnable": "runnable", "Invalid": 1, "Yes": True, "No": False}
     options = {"scope": row["Scope"], "includeBroker": row["Broker"], "compact": row["Compact"]}
     return {"timeoutSeconds": 0, **{k: values[v] for k, v in options.items() if v != "Omitted"}}
+
+
+def pushes(info, host, headers, request, seen, project):
+    pubsub = "http://" + info["environment"]["PUBSUB_EMULATOR_HOST"]
+    topic = f"projects/{project}/topics/events"
+    subscription = f"projects/{project}/subscriptions/outgoing"
+    owner = "a" if project == OWNED else "default"
+    options = {"compact": True, "includeBroker": True, "timeoutSeconds": 0}
+
+    def send(method, path, payload):
+        code, _, body = call(pubsub, "/v1/" + path, None, method=method, payload=payload)
+        assert code == 200, body
+
+    def wait(name, **overrides):
+        return request("POST", "/" + name + ":awaitIdle", options | overrides)
+
+    def receive(client):
+        response = client.getresponse()
+        return response.status, json.loads(response.read(), object_pairs_hook=unique_keys)
+
+    with socket.create_server(("127.0.0.1", 0)) as listener, closing(HTTPConnection(host, timeout=10)) as waiting:
+        listener.settimeout(5)
+        endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}/push"
+        send("PUT", topic, {})
+        send("PUT", subscription, {"topic": topic, "pushConfig": {"pushEndpoint": endpoint}})
+        send("POST", topic + ":publish", {"messages": [{"data": "YQ=="}]})
+        for status in ("503 Unavailable", "204 No Content"):
+            with listener.accept()[0] as push:
+                push.settimeout(5)
+                with push.makefile("rb") as stream:
+                    assert stream.readline().startswith(b"POST /push ")
+                    fields = dict(line.lower().strip().split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
+                    assert json.loads(stream.read(int(fields[b"content-length"])))["subscription"] == subscription
+                if status.startswith("503"):
+                    for name in ("default", "a", "peer"):
+                        seen[project, "in flight", name] = wait(name)
+                    seen[project, "ignored"] = wait(owner, includeBroker=False)
+                    seen[project, "deadline"] = wait(owner, timeoutSeconds=0.025)
+                else:
+                    waiting.request("POST", SESSIONS + owner + ":awaitIdle", json.dumps(options | {"timeoutSeconds": 5}), headers)
+                    seen[project, "paused"] = not select.select([waiting.sock], [], [], 0.08)[0]
+                    if project != OWNED:
+                        # The old default wait still includes this subscription. A new wait excludes it.
+                        assert request("POST", "", {"name": "late", "project": project})[0] == 200
+                        seen[project, "new default"] = wait("default")
+                        seen[project, "late"] = wait("late")
+                        seen[project, "still paused"] = not select.select([waiting.sock], [], [], 0.08)[0]
+                push.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+            if status.startswith("503"):
+                seen[project, "deferred"] = wait(owner, scope="runnable", timeoutSeconds=3)
+                seen[project, "all"] = wait(owner)
+                assert request("POST", "/default/clock:advance", {"seconds": 2})[0] == 200
+        seen[project, "resumed"] = receive(waiting)
+        waiting.request("POST", SESSIONS + "peer:awaitIdle", "{}", headers)
+        seen[project, "peer after resume"] = receive(waiting)
 
 
 def exercise(info, rows, broker, enabled, root):
@@ -47,6 +105,9 @@ def exercise(info, rows, broker, enabled, root):
             seen[name, data] = request("POST", "/" + name + ":awaitIdle?x=y", data)
     for suffix in ("/functions", "/pubsub/topics/events:publish", "/pubsub/topics/"):
         seen[suffix] = request("POST", "/a" + suffix, {"messages": [{"data": "YQ=="}]})
+    if broker and not enabled:
+        for project in (OWNED, "demo-late"):
+            pushes(info, host, headers, request, seen, project)
     return seen
 
 
