@@ -239,6 +239,7 @@ verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
 
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (10 kernels)
 INC="$INC -Inative/rtdb"
+verify_kernel "femu_rtdb_regex_optional" "native/rtdb/femu_rtdb_rules_regex.c" femu_rtdb_rules_regex_optional_subsets
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
   femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank
 verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \

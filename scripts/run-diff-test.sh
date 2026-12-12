@@ -120,3 +120,4 @@ PYTHON
 )
 FEMU_RTDB_RULES_CACHE_DIR=${FEMU_RTDB_RULES_CACHE_DIR-"$default_rules_cache"} \
   "$run_dir/oracle" diff "$root/build/femu_cli"
+python3 verification/rtdb-rules/check_optional_concatenation.py "$root/build/femu_cli" --oracle "$run_dir/oracle"
