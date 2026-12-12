@@ -1,0 +1,5 @@
+Profile: emulator, strict
+API: gcs, firebase
+Language: omitted, null, empty, text, number
+Encoding: omitted, null, empty, text, number
+Cache: omitted, null, empty, text, number
