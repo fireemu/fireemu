@@ -27,3 +27,9 @@ strict	batchWrite	root-before-conflict	only
 emulator	commit	null-operation-unknown-mask	first
 strict	batchWrite	null-operation-unknown-mask	last
 emulator	batchWrite	null-operation-valid-mask	first
+emulator	commit	unspecified-server-number	only
+strict	batchWrite	unspecified-server-name	last
+emulator	batchWrite	unset-server-before-conflict	only
+strict	commit	unknown-server-before-conflict	only
+strict	batchWrite	wrong-server-value-type	first
+emulator	commit	bad-path-before-server-value	last

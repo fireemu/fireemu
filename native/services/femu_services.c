@@ -8096,6 +8096,7 @@ bool femu_services_handle_put_database_rules(femu_services_t *svc,
 }
 
 typedef enum {
+  FEMU_FT_SERVER_VALUE_UNSPECIFIED = 0,
   FEMU_FT_REQUEST_TIME = 1,
   FEMU_FT_INCREMENT = 2,
   FEMU_FT_MAXIMUM = 3,
@@ -10190,12 +10191,18 @@ static bool parse_json_transforms_array(const femu_json_val_t *jarr,
     }
 
     if (jsv != NULL) {
-      bool ok_sv =
-          (jsv->kind == FEMU_JSON_STRING &&
-           femu_slice_eq(jsv->u.str_val, femu_slice_from_cstr("REQUEST_TIME"))) ||
-          (jsv->kind == FEMU_JSON_INT64 && jsv->u.int64_val == 1LL);
-      if (!ok_sv) return false;
-      tfs[t].kind = FEMU_FT_REQUEST_TIME;
+      if ((jsv->kind == FEMU_JSON_STRING && femu_slice_eq(jsv->u.str_val, femu_slice_from_cstr("REQUEST_TIME"))) ||
+          (jsv->kind == FEMU_JSON_INT64 && jsv->u.int64_val == 1LL)) {
+        tfs[t].kind = FEMU_FT_REQUEST_TIME;
+      } else if ((jsv->kind == FEMU_JSON_STRING &&
+                  femu_slice_eq(jsv->u.str_val, femu_slice_from_cstr("SERVER_VALUE_UNSPECIFIED"))) ||
+                 (jsv->kind == FEMU_JSON_INT64 && jsv->u.int64_val == 0LL)) {
+        tfs[t].kind = FEMU_FT_SERVER_VALUE_UNSPECIFIED;
+      } else {
+        *out_problem = jsv->kind == FEMU_JSON_STRING || jsv->kind == FEMU_JSON_INT64 || jsv->kind == FEMU_JSON_DOUBLE
+                           ? "unknown setToServerValue" : "setToServerValue must be a string or enum number";
+        return false;
+      }
     } else if (jinc != NULL || jmax != NULL || jmin != NULL) {
       const femu_json_val_t *jop = jinc != NULL ? jinc : (jmax != NULL ? jmax : jmin);
       if (!fs_json_to_value_ex(jop, arena, &tfs[t].operand, out_oom)) return false;
@@ -10317,6 +10324,9 @@ static const char *fs_rest_write_decode_problem(const fs_write_op_t *op, femu_ar
         return fs_fmt(arena, "invalid field path: field path segment %zu is empty", fault.segment);
       }
       return fs_rest_mask_fault_message(arena, path, fault);
+    }
+    if (op->transforms[t].kind == FEMU_FT_SERVER_VALUE_UNSPECIFIED) {
+      return "invalid query: set_to_server_value must be REQUEST_TIME";
     }
   }
   if (op->kind == FEMU_WOP_NONE) return "empty write operation";

@@ -9,6 +9,7 @@ from firestore_create_collection_id import DOCS, RESOURCE, STAMP, request, serve
 ORIGINAL = {"v": {"integerValue": "1"}}
 CHANGED = {"v": {"integerValue": "2"}}
 INVALID_PAYLOAD = "Payload isn't valid for request."
+UNSPECIFIED_SERVER_VALUE = "invalid query: set_to_server_value must be REQUEST_TIME"
 TRANSFORMED = {"v": {"integerValue": "5"}}
 ACCEPTED = {"null-condition", "null-precondition", "null-operation", "null-operation-valid-mask", "null-field-transform"}
 ROW_ERRORS = {
@@ -29,12 +30,22 @@ ERRORS = {
     "invalid-transform-path": "invalid field path: character at byte 3 must be backtick-quoted",
     "missing-field-transform": "fieldTransform without a transform",
     "conflicting-field-transforms": INVALID_PAYLOAD,
+    "unspecified-server-number": UNSPECIFIED_SERVER_VALUE,
+    "unspecified-server-name": UNSPECIFIED_SERVER_VALUE,
+    "unset-server-before-conflict": INVALID_PAYLOAD,
+    "unknown-server-before-conflict": "unknown setToServerValue",
+    "wrong-server-value-type": "setToServerValue must be a string or enum number",
+    "bad-path-before-server-value": "invalid field path: character at byte 1 must be backtick-quoted",
     **ROW_ERRORS,
 }
 
 
 def update(suffix):
     return {"update": {"name": RESOURCE + suffix, "fields": CHANGED}}
+
+
+def server_value(value, field="v"):
+    return {"fieldPath": field, "setToServerValue": value}
 
 
 def writes_for(row, target, neighbor):
@@ -48,7 +59,10 @@ def writes_for(row, target, neighbor):
     if shape == "root-before-conflict":
         invalid = {"name": RESOURCE + neighbor, "fields": {"": {"integerValue": "1"}}}
         return [{"update": invalid}, conflict]
-    timestamp = [{"fieldPath": "v", "setToServerValue": "REQUEST_TIME"}]
+    if shape == "unset-server-before-conflict" or shape == "unknown-server-before-conflict":
+        value = 0 if shape == "unset-server-before-conflict" else 2
+        return [{**update(neighbor), "updateTransforms": [server_value(value)]}, conflict]
+    timestamp = [server_value("REQUEST_TIME")]
     increment = {**update(target), "updateTransforms": [{"fieldPath": "v", "increment": {"stringValue": "1"}}]}
     if shape == "row-errors":
         return [increment, {"verify": RESOURCE + neighbor, "updateTransforms": timestamp}]
@@ -82,6 +96,10 @@ def writes_for(row, target, neighbor):
         "null-field-transform": {**update(target), "updateTransforms": [
             {"fieldPath": "v", "increment": {"integerValue": "3"}, "maximum": None},
         ]},
+        "unspecified-server-number": {**update(target), "updateTransforms": [server_value(0)]},
+        "unspecified-server-name": {**update(target), "updateTransforms": [server_value("SERVER_VALUE_UNSPECIFIED")]},
+        "wrong-server-value-type": {**update(target), "updateTransforms": [server_value(True)]},
+        "bad-path-before-server-value": {**update(target), "updateTransforms": [server_value(0, "a-b")]},
     }[shape]
     return {
         "only": [write],
