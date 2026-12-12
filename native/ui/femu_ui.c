@@ -23,6 +23,7 @@
 #include "femu_rtdb_rest.h"
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
+#include "femu_ui_selection.h"
 #include "femu_wire.h"
 
 /* How long a forwarded request may take before the page is answered 504 (the slowest route the fronts reach,
@@ -435,15 +436,24 @@ static bool bundled(void) {
   return false;
 }
 
+static uint16_t product_port(const femu_server_t *srv, femu_product_id_t id) {
+  return femu_ui_service_port(srv->product_ops[id] == femu_product_ops(id), srv->bound_product_port[id], 0U);
+}
+
 static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_val_t *sessions) {
   bool frozen = !srv->clock.following;
   bool functions = srv->fn_rt != NULL;
-  uint16_t storage_port = srv->bound_storage_port != 0U ? srv->bound_storage_port : srv->bound_firestore_port;
+  uint16_t database_port = product_port(srv, FEMU_PRODUCT_DATABASE);
+  uint16_t pubsub_port = product_port(srv, FEMU_PRODUCT_PUBSUB);
+  uint16_t storage_port = femu_ui_service_port(!srv->services.storage_disabled, srv->bound_storage_port,
+                                               srv->bound_firestore_port);
   buf_putf(b, "{\"appCheckEnabled\":%s,\"authEnabled\":true,\"clockMode\":\"%s\",\"clockPinned\":%s,\"controlToken\":",
            femu_appcheck_is_served(srv->services.appcheck) ? "true" : "false", frozen ? "frozen" : "realtime",
            frozen ? "true" : "false");
   buf_json_str(b, femu_slice_from_cstr(srv->control_token));
-  buf_puts(b, ",\"databaseAddr\":null,\"databaseEnabled\":false,\"edition\":\"standard\",");
+  buf_puts(b, ",");
+  put_addr(b, "databaseAddr", database_port, database_port != 0U);
+  buf_putf(b, "\"databaseEnabled\":%s,\"edition\":\"standard\",", database_port != 0U ? "true" : "false");
   put_addr(b, "firestoreAddr", srv->bound_firestore_port, true);
   buf_putf(b, "\"firestoreEnabled\":true,\"firestoreIndexesFile\":null,\"firestoreMissingIndexesMode\":\"%s\",",
            missing_indexes_mode(&srv->services.profile));
@@ -456,12 +466,15 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   put_addr(b, "httpAddr", srv->bound_http_port, true);
   buf_puts(b, "\"project\":");
   buf_json_str(b, femu_slice_from_cstr(srv->project_id));
-  buf_puts(b, ",\"pubsubAddr\":null,\"pubsubEnabled\":false,\"remoteConfigEnabled\":false,\"rulesEnforced\":true,"
-              "\"sessions\":");
+  buf_puts(b, ",");
+  put_addr(b, "pubsubAddr", pubsub_port, pubsub_port != 0U);
+  buf_putf(b, "\"pubsubEnabled\":%s,\"remoteConfigEnabled\":false,\"rulesEnforced\":true,\"sessions\":",
+           pubsub_port != 0U ? "true" : "false");
   put_sessions(b, srv, sessions);
   buf_puts(b, ",");
-  put_addr(b, "storageAddr", storage_port, true);
-  buf_putf(b, "\"storageDefaultBucket\":\"%s\",\"storageEnabled\":true,", default_bucket_setting(srv));
+  put_addr(b, "storageAddr", storage_port, storage_port != 0U);
+  buf_putf(b, "\"storageDefaultBucket\":\"%s\",\"storageEnabled\":%s,", default_bucket_setting(srv),
+           storage_port != 0U ? "true" : "false");
   put_addr(b, "uiAddr", femu_ui_bound_port(srv), true);
   buf_putf(b, "\"uiBundled\":%s,\"version\":", bundled() ? "true" : "false");
   buf_json_str(b, femu_slice_from_cstr(FEMU_VERSION));
