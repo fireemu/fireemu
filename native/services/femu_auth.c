@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_artifact_providers.h"
 #include "femu_auth_stored_json.h"
 #include "femu_json_attributes.h"
 #include "femu_auth_artifact_import.h"
@@ -593,7 +594,7 @@ bool serialize_stored_user(const auth_user_rec_t *u, femu_arena_t *arena, femu_s
       (void)femu_sbuf_put_json_str(&b, u->providers[i].raw_id);
       (void)femu_sbuf_puts(&b, ",\"federatedId\":");
       (void)femu_sbuf_put_json_str(&b, u->providers[i].raw_id);
-      if (u->providers[i].email.len > 0U) {
+      if (u->providers[i].email.ptr != NULL) {
         (void)femu_sbuf_puts(&b, ",\"email\":");
         (void)femu_sbuf_put_json_str(&b, u->providers[i].email);
       }
@@ -652,7 +653,7 @@ static void auth_put_provider_entry(femu_sbuf_t *b,
   (void)femu_sbuf_put_json_str(b, p->raw_id);
   (void)femu_sbuf_puts(b, ",\"federatedId\":");
   (void)femu_sbuf_put_json_str(b, p->raw_id);
-  auth_put_optional_str(b, ",\"email\":", p->email);
+  auth_put_profile_str(b, ",\"email\":", p->email, p->email.ptr != NULL);
   auth_put_profile_str(b, ",\"displayName\":", p->display_name, p->display_name_empty);
   auth_put_profile_str(b, ",\"photoUrl\":", p->photo_url, p->photo_url_empty);
   (void)femu_sbuf_put_byte(b, '}');
@@ -5348,20 +5349,30 @@ static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_
   return NULL;
 }
 
-/* The file codec validates the phone provider metadata, then regenerates it from the top-level number. */
-static bool auth_artifact_phone_providers(const femu_json_val_t *row) {
+/* Phone and password entries are derived from account fields. Keep linked profiles in file order. */
+static bool auth_artifact_providers(const femu_json_val_t *row, auth_user_rec_t *rec) {
   const femu_json_val_t *providers = femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo"));
   if (providers == NULL) return true;
   if (providers->kind != FEMU_JSON_ARRAY) return false;
   static const char *const fields[] = {"providerId", "rawId", "federatedId", "email", "displayName", "photoUrl", "phoneNumber", "screenName"};
   for (size_t i = 0U; i < providers->u.array_val.count; i++) {
     const femu_json_val_t *provider = &providers->u.array_val.items[i];
-    if (!auth_artifact_fields_known(provider, fields, sizeof(fields) / sizeof(fields[0])) ||
-        !femu_slice_eq(auth_json_str_member(provider, "providerId"), femu_slice_from_cstr("phone"))) return false;
+    if (!auth_artifact_fields_known(provider, fields, sizeof(fields) / sizeof(fields[0]))) return false;
     for (size_t j = 0U; j < provider->u.object_val.count; j++) {
       const femu_json_val_t *v = provider->u.object_val.members[j].value;
       if (v->kind != FEMU_JSON_STRING || auth_has_control_character(v->u.str_val)) return false;
     }
+    femu_slice_t id = auth_json_str_member(provider, "providerId");
+    bool derived = femu_slice_eq(id, femu_slice_from_cstr("phone")) || femu_slice_eq(id, femu_slice_from_cstr("password"));
+    bool supported = id.ptr != NULL && !femu_slice_eq(id, femu_slice_from_cstr("emailLink"));
+    uint32_t action = femu_auth_artifact_provider(supported, derived, rec->provider_count, FEMU_AUTH_MAX_PROVIDERS);
+    if (action == 0U) return false;
+    if (action == 1U) continue;
+    auth_idp_info_t *dst = &rec->providers[rec->provider_count++];
+    dst->provider_id = id;
+    dst->raw_id = auth_json_str_member(provider, "rawId");
+    dst->email = auth_json_str_member(provider, "email");
+    auth_read_provider_display(dst, provider);
   }
   return true;
 }
@@ -5382,8 +5393,8 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   }
   memset(rec, 0, sizeof(*rec));
   femu_slice_t attributes, phone, created, since;
-  if (!auth_artifact_optional_text(row, "phoneNumber", &phone) || !auth_artifact_phone_providers(row) ||
-      auth_read_import_profile(row, rec, &attributes, true) != NULL ||
+  if (!auth_artifact_optional_text(row, "phoneNumber", &phone) ||
+      auth_read_import_profile(row, rec, &attributes, true) != NULL || !auth_artifact_providers(row, rec) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
@@ -5508,6 +5519,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   auth_artifact_export_t *export = (auth_artifact_export_t *)opaque;
   if (auth_batch_has_prefix(key, femu_slice_from_cstr("phone/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("phoneown/")) ||
       auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("idp/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("idpown/")) ||
       femu_slice_eq(key, femu_slice_from_cstr(kAuthEmailOwnerSeq)) || auth_artifact_is_project_config_key(key)) return true;
   if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
     export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))
@@ -5521,7 +5533,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   }
   auth_user_rec_t rec;
   parse_stored_user(&parsed, &rec);
-  if (auth_has_password(&rec) || rec.provider_count != 0U ||
+  if (auth_has_password(&rec) ||
       rec.custom_auth || rec.has_password_updated_at ||
       !rec.has_created_at || !rec.has_valid_since) {
     export->error = "unsupported Auth account fields";
