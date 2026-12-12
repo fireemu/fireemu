@@ -9100,9 +9100,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* Imported timestamps distinguish the token -0 from integer zero and quote unsigned values exactly in errors. */
     femu_json_err_t parsed = is_batch_create ? femu_json_parse_preserve_number_kinds(req->body, arena, &jb)
                                              : femu_json_parse(req->body, arena, &jb);
-    if (parsed != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-      return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
-    }
+    uint32_t issue = femu_auth_account_json_issue(is_batch_create, parsed == FEMU_JSON_OK, jb.kind == FEMU_JSON_OBJECT);
+    if (issue == 2U) return auth_reply_malformed_json(req, arena, AUTH_OUT);
+    if (issue == 1U) return auth_reply_invalid(arena, "Malformed JSON", AUTH_OUT);
   }
 
   /* The administrator's own routes: creation, the session cookie, import and bulk deletion. */

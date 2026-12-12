@@ -21,6 +21,26 @@ VALUES = {
 }
 
 
+ENVELOPES = (
+    "", " ", "null", "true", "0", "-0", '"users"', "[0]", "{}", " {} ", '{"other":1}',
+    '{"users":"x"}', '{"users":[]}', "{", "{}x", '{"users":[{"createdAt":1e1000}]}',
+    '{"users":[{"localId":"anchor","email":"new@example.test"}],"allowOverwrite":true}x',
+)
+
+
+def envelopes(address):
+    old = "old@example.test"
+    seed = {"users": [{"localId": "anchor", "email": old}]}
+    assert request(address, ":batchCreate", seed)[0] == 200
+    results = []
+    for raw in ENVELOPES:
+        status, body = request_json_text(address, ":batchCreate", raw)
+        lookup, result = request(address, ":lookup", {"localId": ["anchor"]})
+        assert status == 400 and lookup == 200 and result["users"][0]["email"] == old, raw
+        results.append((status, body))
+    return results
+
+
 def trial(address, index, case):
     uid = f"row-{index}"
     previous = f"old-{uid}@example.test"
@@ -58,7 +78,7 @@ def trial(address, index, case):
 
 def run(engine, reference, config, cases, portctl):
     with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
-        return [trial(address, i, case) for i, case in enumerate(cases)]
+        return envelopes(address) + [trial(address, i, case) for i, case in enumerate(cases)]
 
 
 def main():
@@ -77,12 +97,13 @@ def main():
             cases = [row for row in rows if row["Profile"] == mode]
             rust = run(args.reference.resolve(), True, config, cases, args.portctl)
             native = run(args.native.resolve(), False, config, cases, args.portctl)
+            cases = list(ENVELOPES) + cases
             assert len(cases) == len(rust) == len(native)
             for case, expected, result in zip(cases, rust, native):
                 if expected != result:
                     mismatches.append((case, expected, result))
     assert not mismatches, (len(mismatches), mismatches[:4])
-    print(f"{len(rows)} Auth batch timestamp decoding cases matched")
+    print(f"{len(rows)} Auth batch timestamps and {3 * len(ENVELOPES)} request bodies matched")
 
 
 if __name__ == "__main__":

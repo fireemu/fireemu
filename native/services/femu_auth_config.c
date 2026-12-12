@@ -280,12 +280,12 @@ static bool cfg_reply_refusal_c(femu_arena_t *arena,
 
 /* A body that is not JSON, as the server refuses it before any route (server.rs 324-345): Identity Platform's v2
  * shape under the `identitytoolkit.googleapis.com` v2 and admin v2 prefixes, the minimal Firebase shape elsewhere. */
-static bool cfg_reply_malformed_json(const femu_http1_req_t *req,
-                                     femu_arena_t *arena,
-                                     uint16_t *out_status,
-                                     const char **out_reason,
-                                     const char **out_content_type,
-                                     femu_slice_t *out_body) {
+bool auth_reply_malformed_json(const femu_http1_req_t *req,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_content_type,
+                               femu_slice_t *out_body) {
   static const char kV2[] = "/identitytoolkit.googleapis.com/v2/";
   static const char kAdminV2[] = "/identitytoolkit.googleapis.com/admin/v2/";
   femu_slice_t path = req->path_raw;
@@ -2914,7 +2914,7 @@ static bool cfg_admin_patch(femu_services_t *svc,
   memset(&raw, 0, sizeof(raw));
   raw.kind = FEMU_JSON_OBJECT;
   if (req->body.len > 0U && femu_json_parse(req->body, arena, &raw) != FEMU_JSON_OK) {
-    return cfg_reply_malformed_json(req, arena, AUTH_OUT);
+    return auth_reply_malformed_json(req, arena, AUTH_OUT);
   }
   femu_slice_t fields[CFG_MAX_MASK_FIELDS];
   size_t count = 0U;
@@ -3336,7 +3336,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
   memset(&raw, 0, sizeof(raw));
   raw.kind = FEMU_JSON_OBJECT;
   if (req->body.len > 0U && femu_json_parse(req->body, arena, &raw) != FEMU_JSON_OK) {
-    return cfg_reply_malformed_json(req, arena, AUTH_OUT);
+    return auth_reply_malformed_json(req, arena, AUTH_OUT);
   }
   cfg_err_t e;
   memset(&e, 0, sizeof(e));
@@ -3643,7 +3643,7 @@ static bool cfg_emulator_config(femu_services_t *svc,
     femu_json_val_t body;
     memset(&body, 0, sizeof(body));
     if (req->body.len > 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
-      return cfg_reply_malformed_json(req, arena, AUTH_OUT);
+      return auth_reply_malformed_json(req, arena, AUTH_OUT);
     }
     const femu_json_val_t *dup = auth_json_path2(&body, "signIn", "allowDuplicateEmails");
     const femu_json_val_t *privacy = auth_json_path2(&body, "emailPrivacyConfig", "enableImprovedEmailPrivacy");
