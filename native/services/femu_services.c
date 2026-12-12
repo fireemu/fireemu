@@ -9,6 +9,7 @@
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
 #include "femu_fs_create_collection_path.h"
+#include "femu_fs_document_name.h"
 #include "femu_fs_batch_write.h"
 #include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
@@ -2407,7 +2408,6 @@ static bool validate_value_write(const femu_value_t *v, uint32_t depth) {
 /* Offset just past the first `needle` at or after `from`, or `hay.len + 1` when there is none. */
 static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle) {
   size_t nl = strlen(needle);
-  // tmt:ignore[comparison-boundary,comparison-margin] callers pass valid document names, where each needle is followed by more bytes
   for (size_t i = from; i + nl <= hay.len; i++) {
     if (memcmp(hay.ptr + i, needle, nl) == 0) return i + nl;
   }
@@ -2814,6 +2814,8 @@ static femu_svc_err_t fs_fail(femu_services_t *svc, femu_svc_err_t err, const ch
  * no service at hand, so they leave it here and `fs_err_text` answers it, under the strict profile, for an
  * INVALID_ARGUMENT that has no detail of its own. Each request starts without one (the services run on one thread). */
 static const char *s_fs_decode_detail;
+/* Borrowed only until the REST error is rendered. The next dispatch clears it before any route can fail. */
+static _Thread_local femu_slice_t s_fs_refused_name;
 static const char kFsNegativeOffset[] = "offset is negative";
 static const char kFsNegativeLimit[] = "limit is negative";
 
@@ -2836,51 +2838,56 @@ static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) {
   return out;
 }
 
+static const char *fs_identifier_problem(femu_slice_t collection, char diagnostic[128]);
+
 /* Production's text for a document name the parser refused, or NULL where none is known (reference adapter-grpc
  * `decode.rs` `observed_document_path_error` over core-firestore `path.rs` `DocumentPath::parse` and core-types
  * `ids.rs` `validate_path_segment`). The first fault decides, in the reference's order: an odd number of segments;
- * then each segment in turn (empty, over 1500 bytes, a control character, `.` or `..`, `__.*__`), worded only for a
- * collection id; then more than 100 collections; then a name charged more than 6144 bytes. A name longer than
+ * then each segment in turn (empty, over 1500 bytes, a control character, `.` or `..`, `__.*__`), with a segment-specific fallback on REST; then more than 100 collections; then a name charged more than 6144 bytes. A name longer than
  * 8192 bytes is not quoted back. */
-static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name) {
+static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name, bool rest) {
   static const char kProjects[] = "projects/";
-  if (name.ptr == NULL || name.len < sizeof(kProjects) - 1U || memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) != 0) {
-    return NULL;
-  }
-  size_t after_db = fs_after_first(name, sizeof(kProjects) - 1U, "/databases/");
+  if (name.ptr == NULL) return NULL;
+  bool prefix = name.len >= sizeof(kProjects) - 1U && memcmp(name.ptr, kProjects, sizeof(kProjects) - 1U) == 0;
+  size_t after_db = prefix ? fs_after_first(name, sizeof(kProjects) - 1U, "/databases/") : name.len + 1U;
   size_t start = after_db <= name.len ? fs_after_first(name, after_db, "/documents/") : after_db;
-  if (start >= name.len) return NULL;
-  bool quotable = name.len <= 8192U;
+  if (start > name.len) {
+    if (!rest || !femu_fs_document_name_quotable(name.len) || memchr(name.ptr, 0, name.len)) return NULL;
+    bool root = after_db <= name.len && fs_after_first(name, after_db, "/documents") == name.len;
+    const char *suffix = root ? " is not a document name" : "";
+    return fs_fmt(arena, "invalid parent: %.*s%s", (int)name.len, (const char *)name.ptr, suffix);
+  }
+  if (start == name.len) return rest ? "invalid parent: path is empty" : NULL;
+  bool quotable = femu_fs_document_name_quotable(name.len);
   int name_len = (int)name.len;
   size_t segments = 1U;
   for (size_t i = start; i < name.len; i++) segments += name.ptr[i] == '/' ? 1U : 0U;
   if ((segments & 1U) != 0U) {
     return quotable ? fs_fmt(arena, "Document name \"%.*s\" lacks \"/\" at index %zu.", name_len, (const char *)name.ptr, name.len)
-                    : NULL;
+                    : rest ? fs_fmt(arena, "invalid parent: document path has %zu segments; expected an even number", segments) : NULL;
   }
   size_t seg_start = start;
   size_t index = 0U;
   for (size_t i = start; i <= name.len; i++) {
     if (i != name.len && name.ptr[i] != '/') continue;
     femu_slice_t seg = femu_slice_from_bytes(name.ptr + seg_start, i - seg_start);
-    bool collection = (index & 1U) == 0U;
-    if (seg.len == 0U) return NULL;
-    if (seg.len > FEMU_MAX_ID_UTF8_BYTES) {
-      return collection ? "The key path element kind is longer than 1500 bytes." : NULL;
-    }
+    bool collection = femu_fs_document_segment_is_collection(index);
+    if (collection && seg.len > FEMU_MAX_ID_UTF8_BYTES) return "The key path element kind is longer than 1500 bytes.";
     femu_path_err_t fault = femu_firestore_validate_id(seg);
-    if (fault == FEMU_PATH_ERR_DOT_RESERVED) {
-      return collection && quotable
-                 ? fs_fmt(arena, "Document name \"%.*s\" contains a collection id \"%.*s\" at index %zu.", name_len,
-                          (const char *)name.ptr, (int)seg.len, (const char *)seg.ptr, seg_start)
-                 : NULL;
+    if (collection && quotable && fault == FEMU_PATH_ERR_DOT_RESERVED) {
+      return fs_fmt(arena, "Document name \"%.*s\" contains a collection id \"%.*s\" at index %zu.", name_len,
+                    (const char *)name.ptr, (int)seg.len, (const char *)seg.ptr, seg_start);
     }
-    if (fault == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED) {
-      return collection ? fs_fmt(arena, "Collection id \"%.*s\" is invalid because it is reserved.", (int)seg.len,
-                                 (const char *)seg.ptr)
-                        : NULL;
+    if (collection && fault == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED) {
+      return fs_fmt(arena, "Collection id \"%.*s\" is invalid because it is reserved.", (int)seg.len,
+                    (const char *)seg.ptr);
     }
-    if (fault != FEMU_PATH_OK) return NULL;
+    if (fault != FEMU_PATH_OK) {
+      if (!rest) return NULL;
+      char diagnostic[128];
+      const char *problem = fs_identifier_problem(seg, diagnostic);
+      return fs_fmt(arena, "invalid parent: segment %zu: %s", index, problem);
+    }
     seg_start = i + 1U;
     index++;
   }
@@ -3155,8 +3162,8 @@ static femu_svc_err_t fs_delete_charge(femu_services_t *svc, femu_slice_t doc_na
 static femu_path_err_t fs_parse_doc_name(femu_arena_t *arena, femu_slice_t name, femu_doc_path_view_t *out_view) {
   femu_path_err_t err = femu_firestore_parse_document_path(name, out_view);
   if (err != FEMU_PATH_OK) {
-    const char *text = fs_doc_name_refusal(arena, name);
-    if (text != NULL) s_fs_decode_detail = text;
+    s_fs_refused_name = name;
+    s_fs_decode_detail = fs_doc_name_refusal(arena, name, false);
   }
   return err;
 }
@@ -7625,9 +7632,14 @@ static bool reply_svc_err(const femu_services_t *svc,
     case FEMU_SVC_ERR_UNAUTHENTICATED:
       return reply_json_err(arena, 401U, "Unauthorized", "UNAUTHENTICATED", fs_err_text(svc, err, "Unauthenticated"),
                             out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_INVALID_ARGUMENT:
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", fs_err_text(svc, err, "Invalid argument"),
+    case FEMU_SVC_ERR_INVALID_ARGUMENT: {
+      const char *message = fs_err_text(svc, err, NULL);
+      if (!message && svc && s_fs_refused_name.ptr) {
+        message = s_fs_decode_detail ? s_fs_decode_detail : fs_doc_name_refusal(arena, s_fs_refused_name, true);
+      }
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message ? message : "Invalid argument",
                             out_status, out_reason, out_ct, out_body);
+    }
     default:
       return reply_json_err(arena, 500U, "Internal Server Error", "INTERNAL", "Internal error",
                             out_status, out_reason, out_ct, out_body);
@@ -13376,8 +13388,8 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
   return true;
 }
 
-/* A REST create validates the decoded body before CollectionId::try_new. */
-static const char *fs_create_collection_problem(femu_slice_t collection, char diagnostic[128]) {
+/* The same segment syntax applies to collection IDs and document IDs. */
+static const char *fs_identifier_problem(femu_slice_t collection, char diagnostic[128]) {
   if (collection.len > FEMU_MAX_ID_UTF8_BYTES) {
     (void)snprintf(diagnostic, 128U, "identifier is %zu UTF-8 bytes, maximum is %u", collection.len, FEMU_MAX_ID_UTF8_BYTES);
     return diagnostic;
@@ -13505,6 +13517,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   svc->fs_err_detail = NULL;
   s_fs_map_detail = NULL;
   s_fs_decode_detail = NULL;
+  s_fs_refused_name = femu_slice_from_bytes(NULL, 0U);
 
   femu_qparams_t qp;
   femu_svc_parse_qparams(req->query_raw, arena, &qp);
@@ -14340,7 +14353,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                arena, out_status, out_reason, out_content_type, out_body);
         }
         char diagnostic[128];
-        const char *problem = fs_create_collection_problem(col_id, diagnostic);
+        const char *problem = fs_identifier_problem(col_id, diagnostic);
         if (problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", problem,
                                            out_status, out_reason, out_content_type, out_body);
         /* Resolve document syntax before looking up a syntactically valid database. */
@@ -14391,8 +14404,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
     }
 
-    /* 5e. Single Document routes (`rp.segment_count >= 8`, even segment count: `GET`, `PATCH`, `PUT`, `DELETE`) */
-    if (rp.custom_method.len == 0U && rp.segment_count >= 8U && ((rp.segment_count - 6U) % 2U) == 0U) {
+    /* A DELETE on a collection needs the decoded name for its path diagnostic too. */
+    if (rp.custom_method.len == 0U && rp.segment_count >= 7U &&
+        (!collection_route || femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")))) {
       svc_buf_t dn;
       sbuf_init(&dn, arena, 256U);
       for (size_t k = 1U; k < rp.segment_count; k++) {
@@ -14404,6 +14418,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
 
+      if (collection_route) {
+        s_fs_refused_name = doc_name;
+        return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
       if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
@@ -14547,13 +14565,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
     }
 
-    /* No entry in the route table: DELETE of a collection path is a malformed document name, every
-     * other method on a collection or document path is not routed at all. */
+    /* No other method on a collection or document path is routed. */
     if (rp.custom_method.len == 0U && rp.segment_count >= 7U) {
-      if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
-        return reply_svc_err(svc, 
-            FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-      }
       return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
     }
   }
