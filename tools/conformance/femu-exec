@@ -37,13 +37,19 @@ REPO = Path(__file__).resolve().parent.parent.parent
 FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
-PASS_THROUGH = {"--firestore-port", "--http-port", "--functions-port", "--functions", "--project", "--only",
+PASS_THROUGH = {"--firestore-port", "--http-port", "--auth-port", "--functions-port", "--functions", "--project", "--only",
                 "--storage-port", "--database-port", "--pubsub-port", "--tasks-port"}
 # 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
 DROPPED_WITH_VALUE = {"--ui-port", "--hub-port", "--logging-port",
                       "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
-# 製品が自分のポートを持つもの。C版が開いたときだけready fileの`environment`に入る。
-PRODUCT_HOST_VARIABLES = ("FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST")
+# A conformance suite must use only this daemon's routes. Rust exec keeps inactive routes from the parent.
+PRODUCT_HOST_VARIABLES = (
+    "FIREBASE_AUTH_EMULATOR_HOST", "FIRESTORE_EMULATOR_HOST", "FIREBASE_FIRESTORE_EMULATOR_ADDRESS",
+    "FIREBASE_STORAGE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST",
+    "FIREEMU_APP_CHECK_JWKS_URL", "FIREBASE_DATABASE_EMULATOR_HOST", "PUBSUB_EMULATOR_HOST",
+    "FIREEMU_FUNCTIONS_HOST", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_HOSTING_HOST",
+    "CLOUD_EVENTARC_EMULATOR_HOST", "FIREBASE_EMULATOR_HUB", "FIREBASE_LOGGING_EMULATOR_HOST",
+)
 # C版に製品が無いので、受け取ったら止めるオプション。
 UNSUPPORTED = {"--eventarc-port": "Eventarc"}
 
@@ -182,7 +188,6 @@ def main(lease_fd) -> int:
         copy.write_text(json.dumps(config), encoding="utf-8")
         up_args += ["--config", str(copy)]
 
-    app_check_cfg = config.get("appCheck")
     firestore_cfg = config.get("firestore", {}) if isinstance(config.get("firestore"), dict) else {}
     runner = REPO / "tools" / "runner-node" / "femu_runner.mjs"
     # デーモンの標準出力（プロファイルの行を含む）はそのまま適合テストへ流す。
@@ -213,33 +218,26 @@ def main(lease_fd) -> int:
         ready = json.loads(ready_file.read_text(encoding="utf-8"))
 
         env = dict(os.environ)
-        # 開いていない製品の変数を親から引き継がない（子が別のエミュレーターや本番へ向かないように）。
         for name in PRODUCT_HOST_VARIABLES:
             env.pop(name, None)
-        env.update(ready.get("environment", {}))
+        # The daemon already resolves service selection, aliases and implicit App Check activation.
+        listeners = ready.get("environment", {})
+        env.update(listeners)
         project = values.get("--project", ready.get("projectId", "demo-fireemu"))
         env["GCLOUD_PROJECT"] = project
         env["GOOGLE_CLOUD_PROJECT"] = project
         env["FIREEMU_CONTROL_URL"] = ready["controlUrl"].rstrip("/") + "/v1/"
         env["FIREEMU_CONTROL_TOKEN"] = ready.get("controlToken", "")
-        # 参照実装はAuthを制御ポートと同じソケットで受け、適合テストはこのホストへ制御APIも送る。
-        env["FIREBASE_AUTH_EMULATOR_HOST"] = ready["controlUrl"].split("://", 1)[1].rstrip("/")
-        env["FIREBASE_FIRESTORE_EMULATOR_ADDRESS"] = env.get("FIRESTORE_EMULATOR_HOST", "")
-        # 参照実装はApp Checkの交換・JWKSを制御ポートで受け、有効なときだけこのホストを子に渡す。
-        if isinstance(app_check_cfg, dict) and app_check_cfg.get("enabled") is True:
-            env["FIREEMU_APP_CHECK_EMULATOR_HOST"] = env["FIREBASE_AUTH_EMULATOR_HOST"]
-        else:
-            env.pop("FIREEMU_APP_CHECK_EMULATOR_HOST", None)
 
-        # `firestore.rules`は参照実装では読まれないが（C版も同じ注意を出す）、この版の適合テストの
-        # 一部はそれでルールを入れる前提で数えてきたので、従来どおりアダプタが読み込ませる。
+        # Some historical conformance scenarios rely on this adapter loading firestore.rules.
+        # The reference ignores that setting. Never read it or send a request when Firestore is absent.
         rules = firestore_cfg.get("rules")
-        if rules:
+        if rules and "FIRESTORE_EMULATOR_HOST" in listeners:
             rules_path = Path(resolve(rules, config_bases))
             body = json.dumps({"rules": {"files": [{"name": "firestore.rules",
                                                     "content": rules_path.read_text(encoding="utf-8")}]}})
             request = urllib.request.Request(
-                f"http://{env['FIRESTORE_EMULATOR_HOST']}/emulator/v1/projects/{project}:securityRules",
+                f"http://{listeners['FIRESTORE_EMULATOR_HOST']}/emulator/v1/projects/{project}:securityRules",
                 data=body.encode("utf-8"), method="PUT", headers={"Content-Type": "application/json"})
             try:
                 with urllib.request.urlopen(request, timeout=10) as response:
