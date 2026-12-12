@@ -204,6 +204,17 @@ static femu_appcheck_decision_t mac_admit(femu_appcheck_t *ac,
 
 static femu_i128_t mac_now(void) { return femu_i128_from_sec_nanos(AC_NOW_S, 0U); }
 
+#include "femu_appcheck_runtime_id.h"
+
+static bool mac_inspect_config_ids(const femu_appcheck_t *view, void *context) {
+  femu_appcheck_app_summary_t app;
+  CHECK(femu_appcheck_app_summary(view, 0U, &app));
+  CHECK(app.project_id_len == 3U && memcmp(app.project_id, "p\0q", 3U) == 0);
+  CHECK(app.app_id_len == 3U && memcmp(app.app_id, "a\0b", 3U) == 0);
+  *(bool *)context = true;
+  return true;
+}
+
 static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 16U));
@@ -212,6 +223,27 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
   char err[256];
   femu_slice_t body;
 
+  /* The read-only view retains the full byte range even when a live registry would reject it. */
+  {
+    femu_json_val_t doc;
+    const char *input = MAC_ONE_APP("p\\u0000q", "1", "a\\u0000b");
+    CHECK(femu_json_parse(femu_slice_from_cstr(input), &arena, &doc) == FEMU_JSON_OK);
+    const femu_json_val_t *section = femu_json_object_get(&doc, femu_slice_from_cstr("appCheck"));
+    bool visited = false;
+    CHECK(section && femu_appcheck_inspect_config(section, FEMU_APPCHECK_TARGET_ALL, false,
+                                                 mac_inspect_config_ids, &visited, err, sizeof(err)));
+    CHECK(visited && !mac_configure(ac, input, err, sizeof(err)));
+    uint8_t bytes[4] = {1U, 0x7FU, 0xC2U, 0x85U};
+    for (size_t i = 0U; i < sizeof(bytes); i++) {
+      uint8_t saved = bytes[i];
+      bytes[i] = 0U;
+      CHECK(femu_appcheck_id_zero(bytes, sizeof(bytes)) == i);
+      CHECK(femu_appcheck_id_zero(bytes, i) == i);
+      bytes[i] = saved;
+    }
+    CHECK(femu_appcheck_id_zero(bytes, sizeof(bytes)) == sizeof(bytes));
+  }
+
   /* Configured IDs preserve all nonzero UTF-8 bytes, including C0 and C1 controls. */
   static const char *const k_accepted[] = {
       MAC_ONE_APP("p\\u001f", "1", "a"),
@@ -219,6 +251,8 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
       MAC_ONE_APP("p", "1", "a\\u009f"),
       MAC_ONE_APP("p", "1", "a\\u0080b"),
       MAC_ONE_APP("p q", "1", "a"),
+      MAC_ONE_APP("ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "1", "a"),
+      MAC_ONE_APP("p", "1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
       MAC_ONE_APP("p", "1", "a\\u00a0"),
       MAC_ONE_APP("p", "12345678901234567890123456789012", "a"), /* 32 digits: the longest number */
       /* The project number inside a standard app ID: only digits make one, and only an exact match is bound. */
@@ -244,6 +278,7 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
       MAC_ONE_APP("p", "1", "a\\u0000"),
       MAC_ONE_APP("p", "1", "a\\u0000b"),
       MAC_ONE_APP("p", "123456789012345678901234567890123", "a"), /* 33 digits */
+      MAC_ONE_APP("pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "1", "a"),
       MAC_ONE_APP("p", "1/", "a"),
       MAC_ONE_APP("p", "1:", "a"),
       MAC_ONE_APP("p", "1", "1:2:web:"),

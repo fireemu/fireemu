@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
 #include "femu_appcheck_metadata_pal.h"
+#include "femu_appcheck_runtime_id.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -183,7 +184,7 @@ static bool ac_ieq(femu_slice_t s, const char *lower) {
   return true;
 }
 
-/* Stored text: non-empty, bounded, valid UTF-8, and free of NUL, C0, DEL and C1 control characters. */
+/* Dynamic registrations, observation labels and display names exclude control characters. */
 static bool ac_text_ok(femu_slice_t s, size_t max_bytes) {
   if (s.len == 0U || s.len > max_bytes) return false;
   if (!femu_utf8_validate(s.ptr, s.len)) return false;
@@ -353,14 +354,20 @@ static bool ac_app_known_anywhere(const ac_registry_t *reg, femu_slice_t app_id)
 _Static_assert(FEMU_APPCHECK_MAX_PROJECT_ID_BYTES == 63U && FEMU_APPCHECK_MAX_APP_ID_BYTES == 256U,
                "App Check metadata bounds must agree with the registry");
 
+/* The display registry carries byte lengths. The live registry also feeds C-string consumers. */
 static bool ac_registration_id_ok(const ac_registry_t *reg, femu_slice_t id, bool project) {
-  if (reg->metadata_only) return femu_appcheck_metadata_size(id.len, project) && femu_utf8_validate(id.ptr, id.len);
+  return femu_appcheck_metadata_size(id.len, project) && femu_utf8_validate(id.ptr, id.len) &&
+         (reg->metadata_only || femu_appcheck_id_zero(id.ptr, id.len) == id.len);
+}
+
+typedef enum { AC_FROM_CONFIG, AC_FROM_EXCHANGE, AC_FROM_TEST_MINT } ac_registration_source_t;
+
+static bool ac_source_id_ok(const ac_registry_t *reg, ac_registration_source_t source, femu_slice_t id, bool project) {
+  if (source == AC_FROM_CONFIG) return ac_registration_id_ok(reg, id, project);
   return ac_text_ok(id, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES);
 }
 
-/* Registers one app, creating its project on first use. `relaxed` is the control plane's test mint: the
- * app ID need not embed the project number and may also exist in another project. Returns `NULL` or the
- * reason for the refusal; a refusal changes nothing. */
+/* The control plane's test mint allows an app ID without the project number or one already present in another project. A refusal leaves the registry unchanged. */
 static const char *ac_register_app(ac_registry_t *reg,
                                    femu_slice_t project_id,
                                    femu_slice_t project_number,
@@ -368,11 +375,12 @@ static const char *ac_register_app(ac_registry_t *reg,
                                    bool enabled,
                                    const uint8_t *digests,
                                    size_t digest_count,
-                                   bool relaxed,
+                                   ac_registration_source_t source,
                                    ac_app_t **out_app) {
-  if (!ac_registration_id_ok(reg, project_id, true)) return "invalid projectId";
+  bool relaxed = source == AC_FROM_TEST_MINT;
+  if (!ac_source_id_ok(reg, source, project_id, true)) return "invalid projectId";
   if (!ac_project_number_ok(project_number)) return "invalid projectNumber";
-  if (!ac_registration_id_ok(reg, app_id, false)) return "invalid appId";
+  if (!ac_source_id_ok(reg, source, app_id, false)) return "invalid appId";
   if (digest_count > FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) return "too many debug tokens for one app";
   femu_slice_t embedded;
   if (!relaxed && ac_embedded_project_number(app_id, &embedded) && !femu_slice_eq(embedded, project_number)) {
@@ -943,7 +951,7 @@ static const char *ac_configure_app(ac_registry_t *reg, const femu_json_val_t *e
       return "debugTokenSha256 entries are 64 lowercase hexadecimal characters";
     }
   }
-  const char *refusal = ac_register_app(reg, project_id, project_number, app_id, enabled, raw, count, false, NULL);
+  const char *refusal = ac_register_app(reg, project_id, project_number, app_id, enabled, raw, count, AC_FROM_CONFIG, NULL);
   free(raw);
   return refusal;
 }
@@ -1458,7 +1466,7 @@ bool femu_appcheck_mint_test_token(femu_appcheck_t *ac,
       snprintf(number, sizeof(number), "%llu", (unsigned long long)(v == 0U ? 1U : v));
       number_slice = femu_slice_from_cstr(number);
     }
-    if (ac_register_app(&ac->reg, project_id, number_slice, app_id, true, NULL, 0U, true, &app) != NULL) return false;
+    if (ac_register_app(&ac->reg, project_id, number_slice, app_id, true, NULL, 0U, AC_FROM_TEST_MINT, &app) != NULL) return false;
     project = &ac->reg.projects[app->project];
   }
   return ac_issue(ac, project, app, iat_seconds, exp_seconds, arena, out_token);
@@ -2467,7 +2475,7 @@ static ac_app_t *ac_open_exchange_app(femu_appcheck_t *ac,
   }
   ac_project_t *target = ac_project_by_id(&ac->reg, project_id);
   ac_app_t *app = target != NULL ? ac_find_app(&ac->reg, target, app_id) : NULL;
-  if (app == NULL && ac_register_app(&ac->reg, project_id, number, app_id, true, NULL, 0U, false, &app) != NULL) {
+  if (app == NULL && ac_register_app(&ac->reg, project_id, number, app_id, true, NULL, 0U, AC_FROM_EXCHANGE, &app) != NULL) {
     return NULL;
   }
   return app;
