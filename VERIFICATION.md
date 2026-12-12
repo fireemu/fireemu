@@ -816,3 +816,7 @@ The project settings sidecar supports the seven public configuration members tha
 ### RTDB repeated expressions
 
 FemuRtdbTail specifies the prefix encoding for one mandatory copy followed by an unbounded tail. PAL proves the source selection and RtdbRegexTail checks the representation and restart rule on a finite child automaton. Four CBMC harnesses check source selection, labels, transitions and failure cleanup on bounded inputs. The ordinary work budget matches the 4,863 recorded classifications. The bounded checks do not establish equivalence for arbitrary regular expressions.
+
+### Functions event tracing
+
+PAL checks which event types carry a trace header, the nonzero test for identifier digits and the closing offset computed from the payload size and endpoint bytes. CBMC exercises the production byte reader with bounded payloads. FunctionsEventTrace checks that each eligible dispatch uses a fresh identity in the model, that retries leave queued data unchanged and that other deliveries carry no trace. The model assumes fresh identifiers. Randomness and SDK behavior remain outside the proof. The differential runner observes the SDK callbacks and checks the trace format and retry behavior.

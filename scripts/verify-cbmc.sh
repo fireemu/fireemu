@@ -234,6 +234,7 @@ harness verification/cbmc/verify_cli_auth_file_attributes.c proof_cli_auth_file_
 harness verification/cbmc/verify_storage_event_data.c proof_storage_event_data 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_cli_config_notes.c proof_cli_config_notes 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 6 --slice-formula --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_await_options.c proof_functions_await_options 0 "" "--unwind 10 --unsigned-overflow-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_functions_event_trace.c proof_functions_event_trace 0 "" "--unwind 34 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_values 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 18 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_text 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 25 --unsigned-overflow-check"
 harness verification/cbmc/verify_pubsub_project_reset.c proof_pubsub_project_reset 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4 --unwindset strlen.0:17,memcmp.0:17 --unsigned-overflow-check --memory-leak-check"

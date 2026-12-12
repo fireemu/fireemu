@@ -346,6 +346,10 @@ schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
 schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions
 schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
 schedule_tlc_violation FunctionsAwaitOptions deadline DeadlineStatus
+schedule_tlc FunctionsEventTrace "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsEventTrace reuse TraceFresh
+schedule_tlc_violation FunctionsEventTrace leak TraceScope
+schedule_tlc_violation FunctionsEventTrace persist QueueUnchanged
 schedule_tlc CliTomlNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliTomlNumber collapse CorrectResult
 schedule_tlc AppCheckToml "$TLC_WORKERS_LIGHT"
