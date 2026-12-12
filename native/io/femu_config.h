@@ -149,7 +149,7 @@ bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_
 
 /* Converts the TOML subset this build reads into JSON text in `arena`: tables, dotted and quoted keys, basic and
  * literal strings, decimal integers, booleans, arrays and inline tables. Anything else (floats, dates, multi-line
- * strings, arrays of tables) is refused rather than misread. On failure `err` holds `<label>:<line>:<column>: <why>`. */
+ * strings, arrays of tables other than [[appCheck.apps]]) is refused. On failure `err` holds `<label>:<line>:<column>: <why>`. */
 bool femu_config_toml_to_json(femu_slice_t text,
                               const char *label,
                               femu_arena_t *arena,

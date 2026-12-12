@@ -39,6 +39,7 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
+#include "femu_appcheck_toml.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_config_number.h"
@@ -1898,9 +1899,11 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
 
 #define TOML_MAX_DEPTH 32U
 
+typedef enum { TOML_VALUE, TOML_TABLE, TOML_TABLE_ARRAY } toml_kind_t;
+
 typedef struct toml_node {
   femu_slice_t key;
-  bool is_table;
+  toml_kind_t kind;
   bool header_defined;     /* opened by its own `[header]` */
   femu_slice_t value_json; /* a leaf's value */
   struct toml_node *first;
@@ -2155,12 +2158,12 @@ static bool toml_key(toml_t *t, femu_slice_t *parts, size_t *count) {
   }
 }
 
-static toml_node_t *node_new(toml_t *t, femu_slice_t key, bool is_table) {
+static toml_node_t *node_new(toml_t *t, femu_slice_t key, toml_kind_t kind) {
   toml_node_t *n = (toml_node_t *)femu_arena_alloc(t->arena, sizeof(toml_node_t));
   if (n == NULL) return NULL;
   memset(n, 0, sizeof(*n));
   n->key = key;
-  n->is_table = is_table;
+  n->kind = kind;
   return n;
 }
 
@@ -2194,13 +2197,13 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const femu_slice_t *
   for (size_t i = 0U; i < count; i++) {
     toml_node_t *next = node_child(cur, parts[i]);
     if (next == NULL) {
-      next = node_new(t, parts[i], true);
+      next = node_new(t, parts[i], TOML_TABLE);
       if (next == NULL) {
         (void)toml_fail_at(t, at, "out of memory");
         return NULL;
       }
       node_append(cur, next);
-    } else if (!next->is_table) {
+    } else if (next->kind != TOML_TABLE) {
       char name[256];
       key_name(parts, i + 1U, name, sizeof(name));
       (void)toml_fail_at(t, at, "%s is not a table", name);
@@ -2217,7 +2220,7 @@ static bool toml_serialize(const toml_node_t *table, toml_buf_t *out);
 /* An inline table on one line, serialized at once (it cannot be extended later). */
 static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
   t->pos++;
-  toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), true);
+  toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
   if (root == NULL) return toml_fail_at(t, t->pos, "out of memory");
   toml_skip_spaces(t);
   if (toml_peek(t, 0U) == '}') {
@@ -2248,7 +2251,7 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
       key_name(parts, count, name, sizeof(name));
       ok = toml_fail_at(t, key_at, "duplicate key %s", name);
     }
-    toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], false) : NULL;
+    toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], TOML_VALUE) : NULL;
     uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
     if (ok && copy == NULL) ok = toml_fail_at(t, key_at, "out of memory");
     if (ok) {
@@ -2353,29 +2356,61 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
 }
 
 static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
-  tb_puts(out, "{");
+  bool array = table->kind == TOML_TABLE_ARRAY;
+  tb_puts(out, array ? "[" : "{");
   for (const toml_node_t *n = table->first; n != NULL; n = n->next) {
     if (n != table->first) tb_puts(out, ",");
-    tb_put_json_string(out, n->key);
-    tb_puts(out, ":");
-    if (n->is_table) {
-      (void)toml_serialize(n, out);
-    } else {
+    if (!array) {
+      tb_put_json_string(out, n->key);
+      tb_puts(out, ":");
+    }
+    if (n->kind == TOML_VALUE) {
       tb_put(out, n->value_json.ptr, n->value_json.len);
+    } else {
+      (void)toml_serialize(n, out);
     }
   }
-  tb_puts(out, "}");
+  tb_puts(out, array ? "]" : "}");
   return true;
 }
 
-/* `[a.b]`: opens the table, which must not have been opened by a header before. */
+/* Each registration has its own key namespace. Keep the array in declaration order. */
+static bool toml_appcheck_app(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t at,
+                              toml_node_t **current) {
+  toml_node_t *parent = toml_walk(t, root, parts, 1U, at);
+  if (parent == NULL) return false;
+  toml_node_t *apps = node_child(parent, parts[1]);
+  if (apps != NULL && apps->kind != TOML_TABLE_ARRAY) {
+    return toml_fail_at(t, at, "appCheck.apps is already defined");
+  }
+  toml_node_t *app = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
+  if (app == NULL) return toml_fail_at(t, at, "out of memory");
+  if (apps == NULL) {
+    apps = node_new(t, parts[1], TOML_TABLE_ARRAY);
+    if (apps == NULL) return toml_fail_at(t, at, "out of memory");
+    node_append(parent, apps);
+  }
+  node_append(apps, app);
+  *current = app;
+  return true;
+}
+
+/* Open a named table once or append a new App Check registration. */
 static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
   size_t at = t->pos;
-  if (toml_peek(t, 1U) == '[') return toml_fail_at(t, at, "arrays of tables are not supported");
-  t->pos++;
+  bool array = toml_peek(t, 1U) == '[';
+  t->pos += array ? 2U : 1U;
   femu_slice_t parts[TOML_MAX_KEY_PARTS];
   size_t count = 0U;
   if (!toml_key(t, parts, &count)) return false;
+  if (array) {
+    if (count != 2U || !femu_appcheck_toml_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len)) {
+      return toml_fail_at(t, at, "arrays of tables are not supported");
+    }
+    if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
+    t->pos += 2U;
+    return toml_end_of_line(t) && toml_appcheck_app(t, root, parts, at, current);
+  }
   if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
   t->pos++;
   toml_node_t *table = toml_walk(t, root, parts, count, at);
@@ -2407,7 +2442,7 @@ static bool toml_key_value(toml_t *t, toml_node_t *current) {
   }
   toml_buf_t value = {NULL, 0U, 0U, false};
   bool ok = toml_value(t, &value, 0U);
-  toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], false) : NULL;
+  toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], TOML_VALUE) : NULL;
   uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
   if (ok && (copy == NULL || value.oom)) ok = toml_fail_at(t, at, "out of memory");
   if (ok) {
@@ -2426,7 +2461,7 @@ bool femu_config_toml_to_json(femu_slice_t text,
                               char *err,
                               size_t err_cap) {
   toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false};
-  toml_node_t *root = node_new(&t, femu_slice_from_bytes(NULL, 0U), true);
+  toml_node_t *root = node_new(&t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
   if (root == NULL) return toml_fail_at(&t, 0U, "out of memory");
   toml_node_t *current = root;
   while (t.pos < t.len) {

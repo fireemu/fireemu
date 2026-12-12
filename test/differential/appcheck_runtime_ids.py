@@ -4,6 +4,7 @@ import csv
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -85,11 +86,95 @@ def compare(native, reference, path, profile, apps, *, valid=True, embedded_zero
     inspect(native, False, path, apps, valid and not embedded_zero)
 
 
+def toml_registrations(row, apps):
+    header = {
+        "bare": "[[appCheck.apps]]",
+        "quoted": """[['appCheck'."apps"]]""",
+        "spaced": "[[ appCheck . apps ]] # next registration",
+        "escaped": r'[["app\u0043heck"."app\u0073"]]',
+    }[row["Header"]]
+    parent = row["Parent"]
+    lines = ["schemaVersion = 1", f'profile = "{row["Profile"]}"']
+    if parent == "explicit":
+        lines.extend(["[appCheck]", "enabled = true"])
+    if parent == "dotted":
+        lines.append("appCheck.enabled = true")
+    for index, app in enumerate(apps):
+        if index == 1 and row["Grouping"] == "interleaved":
+            lines.extend(["[projects]", "requireDemoPrefix = true"])
+        lines.append(header)
+        for key, value in app.items():
+            lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    if parent == "late":
+        lines.extend(["[appCheck]", "enabled = true"])
+    return "\n".join(lines) + "\n"
+
+
+def toml_cases():
+    table = TABLE.with_name("appcheck-runtime-registrations.tsv")
+    with table.open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            text = {"plain": "id", "unicode": "火", "quote": '"\\+'}[row["Text"]]
+            first = dict(projectId="z" + text, projectNumber="101", appId="z" + text)
+            if row["Enabled"] != "default":
+                first["enabled"] = row["Enabled"] == "on"
+            apps = [first]
+            if row["Grouping"] != "one":
+                second = dict(first, appId="a" + text, enabled=not first.get("enabled", True))
+                if row["Grouping"] != "pair":
+                    second.update(projectId="a" + text, projectNumber="202")
+                apps.append(second)
+            live = (row["Header"], row["Parent"], row["Grouping"]) in {
+                ("bare", "explicit", "pair"), ("escaped", "late", "interleaved")}
+            yield toml_registrations(row, apps), apps, live
+
+
+def compare_toml(native, reference, path):
+    cases = list(toml_cases())
+    base = dict(Header="bare", Parent="explicit", Profile="strict", Grouping="pair")
+    apps = [dict(projectId="p", projectNumber="11", appId=f"app-{i}") for i in range(1025)]
+    random.Random(793).shuffle(apps)
+    for count in (0, 1024):
+        cases.append((toml_registrations(base, apps[:count]), apps[:count], False))
+    for text, expected_apps, live in cases:
+        path.write_text(text)
+        expected = show(reference, path)
+        assert expected and expected["value"] == [dict(enabled=True, debugTokenSha256=[]) | app for app in expected_apps]
+        assert show(native, path) == expected, text[:500]
+        if live:
+            inspect(reference, True, path, expected_apps, True)
+            inspect(native, False, path, expected_apps, True)
+
+    for rejected in (apps, [apps[0], apps[0]], [apps[0], {"appId": "incomplete"}]):
+        path.write_text(toml_registrations(base, rejected))
+        reference_errors, native_errors = [], []
+        assert show(reference, path, errors=reference_errors) is None
+        assert show(native, path, errors=native_errors) is None
+        assert native_errors == reference_errors
+
+    valid = toml_registrations(base, apps[:1])
+    header = "[[appCheck.apps]]"
+    for text in (
+        valid.replace(header, "[[appCheck.apps]"),
+        valid.replace(header, "[[appCheck.apps] ]"),
+        valid.replace(header, "apps = []\n" + header),
+        valid.replace(header, "[appCheck.apps]\n" + header),
+        valid + "[appCheck.apps]\n",
+        valid + 'appId = "duplicate"\n',
+        valid.replace(header, "[[appCheck.apps.extra]]"),
+        valid.replace(header, "[[other.apps]]"),
+    ):
+        path.write_text(text)
+        assert show(reference, path) is None and show(native, path) is None, text
+    return len(cases)
+
+
 def main():
     native, reference = (Path(arg).resolve() for arg in sys.argv[1:])
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     with tempfile.TemporaryDirectory(prefix="appcheck-runtime-ids-") as scratch:
+        toml_count = compare_toml(native, reference, Path(scratch) / "config.toml")
         path = Path(scratch) / "config.json"
         for profile in ("emulator", "strict"):
             apps = [app for i, row in enumerate(rows) if row["Profile"] == profile for app in registrations(i, row)]
@@ -101,7 +186,7 @@ def main():
             # The native runtime still has C-string consumers. Reject NUL rather than aliasing a prefix.
             compare(native, reference, path, "strict", [base | {field: "x\0y"}], embedded_zero=True)
         compare(native, reference, path, "strict", [base, base], valid=False)
-    print(f"{len(rows)} App Check ID cases and five refusals match, two embedded NUL cases remain display-only in native")
+    print(f"{toml_count} TOML and {len(rows)} JSON App Check ID cases match. Native keeps embedded NUL display-only.")
 
 
 if __name__ == "__main__":
