@@ -9,3 +9,4 @@ Strict	Object	Absent	No
 Emulator	Scalar	Other	Yes
 Strict	ArrayRoot	Absent	No
 Strict	InvalidRecord	Absent	Yes
+Strict	Malformed	Standard	No

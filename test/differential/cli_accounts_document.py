@@ -27,10 +27,10 @@ def observe(root, engine, case):
         doc["metadata"] = {"users": [ACCOUNT]}
     if name == "ArrayRoot":
         doc = [doc]
-    elif name != "Missing":
+    elif name not in {"Missing", "Malformed"}:
         doc["users"] = {"Empty": [], "Record": [ACCOUNT], "Object": {}, "Scalar": 3,
                         "Null": None, "InvalidRecord": [ACCOUNT, False]}[name]
-    (source / ACCOUNTS_PATH).write_text(json.dumps(doc))
+    (source / ACCOUNTS_PATH).write_text("{" if name == "Malformed" else json.dumps(doc))
     before, prior = snapshot(source), snapshot(output)
     flags = ["--import", str(source), "--export-on-exit", str(output)]
     if name not in {"Missing", "Empty", "Record"}:

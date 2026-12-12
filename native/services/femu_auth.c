@@ -5433,7 +5433,7 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
   if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK) return invalid;
   /* AccountsFile::parse only reads users. The download kind belongs to the canonical export. */
   const bool object = parsed.kind == FEMU_JSON_OBJECT;
-  const femu_json_val_t *users = object ? femu_json_object_get(&parsed, femu_slice_from_cstr("users")) : NULL;
+  const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
   if (!femu_auth_accounts_shape(object, users != NULL, users != NULL && users->kind == FEMU_JSON_ARRAY)) return invalid;
   if (users == NULL) return NULL;
   femu_cow_btree_t staged;

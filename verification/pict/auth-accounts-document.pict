@@ -1,4 +1,4 @@
 Profile: Emulator, Strict, Exact
-Users: Missing, Empty, Record, Null, Object, Scalar, ArrayRoot, InvalidRecord
+Users: Missing, Empty, Record, Null, Object, Scalar, ArrayRoot, InvalidRecord, Malformed
 Kind: Standard, Absent, Other, Null
 Extra: Yes, No
