@@ -1,0 +1,6 @@
+Selection	Storage	Database	PubSub
+implicit	on	off	off
+only	off	off	off
+only	off	on	off
+only	off	off	on
+only	on	on	on

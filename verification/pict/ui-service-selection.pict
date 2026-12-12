@@ -1,0 +1,7 @@
+# pict-order: 4
+Selection: implicit, only
+Storage: on, off
+Database: off, on
+PubSub: off, on
+
+IF [Selection] = "implicit" THEN [Storage] = "on";
