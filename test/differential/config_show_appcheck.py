@@ -23,7 +23,7 @@ PRIORITY_KEYS = {
     "firestore.deletedDatabaseIdCooldownSeconds", "firestore.missingIndexes", "auth.idTokenSigning",
     "auth.improvedEmailPrivacy", "storage.undeclaredBuckets", "functions.clock.tasks", "functions.clock.date",
     "functions.manifest", "functions.runner", "functions.source",
-    "functions.maxGlobalConcurrency", "functions.taskNameReuse", "database.defaultAccess",
+    "functions.maxGlobalConcurrency", "functions.taskDispatchDeadlineSeconds", "functions.taskNameReuse", "database.defaultAccess",
     "pubsub.pushMinimumRedeliveryIntervalMillis",
     "auth.apiKeys", "auth.mfa.state", "auth.mfa.enabledProviders", "auth.mfa.providerConfigs", "auth.allowUnsignedCustomTokens",
     "auth.allowUnsignedIdTokens", "pubsub.authentication.localBearerToken",
