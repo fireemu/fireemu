@@ -119,6 +119,7 @@ module FemuOrderSpec
 module FemuBTreeSpec
 module FemuRtdbOptionalConcat
 module FemuRtdbFinite
+module FemuRtdbRuns
 module FemuClockSpec
 module FemuPbWire native/codec/generated \
   pb_read_varint64 pb_read_tag pb_read_len_delim pb_skip_payload

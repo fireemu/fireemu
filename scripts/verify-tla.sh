@@ -340,6 +340,18 @@ schedule_tlc FunctionsAwaitOptions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
 schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions
 schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
+schedule_tlc_violation FunctionsAwaitOptions deadline DeadlineStatus
+schedule_tlc CliTomlNumber "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliTomlNumber collapse CorrectResult
+schedule_tlc CliAuthFileAttributes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliAuthFileAttributes raw Canonical
+schedule_tlc_violation CliAuthFileAttributes partial Preserved
+schedule_tlc StorageEventData "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageEventData omit_delete EventOrder
+schedule_tlc_violation StorageEventData early_payload EventMetadata
+schedule_tlc RtdbRegexRuns "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbRegexRuns fixedTarget SameSubset
+schedule_tlc_violation RtdbRegexRuns missingEnd SameSubset
 schedule_tlc FirestoreRestUnary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRestUnary skip SchemaFirst
 schedule_tlc FunctionsSchedulePrecision "$TLC_WORKERS_LIGHT"
@@ -805,6 +817,7 @@ schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined
+schedule_tlc_violation VerifyAllSchedule program Joined
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

@@ -109,7 +109,7 @@ make build           # Build test suite and CLI daemon (`femu_cli`)
 make test            # Run unit, live loopback E2E, + 604 PICT combinatorial test cases (each test/suites group in its own process, at once)
 make test-serial     # The same suites in one process, in order
                      # (builds are incremental and parallel: JOBS=<n>, CC=/usr/bin/clang by default where present)
-make verify-all      # All layers in parallel, cached: PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC,
+make verify-all      # All layers in parallel, cached: PICT, TLA+, Z3 SMT, F*/Pulse+KaRaMeL, C-with-PAL, CBMC, CBMC program scan tests,
                      # unit/E2E tests, ASan+UBSan run, leak check, fuzz-corpus replay, Rust diff-test (VERIFY_ARGS=--no-cache to redo all)
 make test-asan       # Test suite under ASan+UBSan
 make test-leaks      # Test suite with leak detection (macOS: leaks --atExit, since its ASan has no LSan)
@@ -335,3 +335,7 @@ For PAL byte scanners, compute each checked index once and load the byte into a 
 For a nonterminating C mutation, an existing CBMC harness can give a deterministic counterexample before the native test. In the isolated replay, put the harness command from `scripts/verify-cbmc.sh` before the original suite using `&&`. Keep the original bounds, unwinding assertions and native timeout. Verify the unmodified harness first and inspect the failing property for each replay. Two 60-second timeouts in the control port search were detected by `proof_control_port_pick` during a three-mutation replay that took 24.43 seconds in total.
 
 A quick concrete run can precede symbolic checking in a mutation test. For example, in a scratch build, include `verification/cbmc/verify_rtdb_finite.c` in a runner that supplies the three nondeterministic integers from the Cartesian product of `0, 1, 2, 5, 2499, 2500, 4999, 5000, 5001, UINT32_MAX` and all eight Boolean assignments. Run `proof_rtdb_finite_guard` with assertions enabled for each input. Follow that runner with the public test and the unchanged CBMC command whenever both pass. The same 41 source mutations had identical results with either order. Concrete checks first took 71.72 seconds versus 173.17 seconds with CBMC first. Verify with source replay when the same translation unit is also included directly in another test binary.
+
+The verification driver runs the two CBMC program scan tests in order, alongside the other layers. It waits for every independent layer and reports a failure of either scan test. A scheduling comparison using the real scan tests and substitutes for the other eleven layers took 68.40 seconds before and 54.83 seconds after the change. This comparison does not measure the full suite.
+
+The live Functions task tests read complete awaitIdle replies and check the body length against Content-Length. The responses reached 25,176 bytes. Increasing the receive buffer from 16 to 64 KiB avoided repeated waits for EOF after a full buffer and reduced the task suite from 69.67 seconds to 6.09 seconds on the test machine.
