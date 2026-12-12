@@ -1904,7 +1904,18 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   st_path_kind_t pkind = classify_storage_path(req->path_raw, arena, &bucket, &obj_name);
   if (pkind == ST_PATH_NONE) return false;
   if (svc->storage_disabled) {
-    return femu_services_reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+    /* The Firestore listener checks a supplied JSON body before reporting an unrecognized route. */
+    femu_json_val_t ignored;
+    femu_json_err_t parsed = req->body.len == 0U ? FEMU_JSON_OK : femu_json_parse(req->body, arena, &ignored);
+    if (parsed != FEMU_JSON_OK) {
+      femu_svc_err_t err = parsed == FEMU_JSON_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
+      return femu_services_reply_svc_err(err, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    *out_status = 404U;
+    *out_reason = "Not Found";
+    *out_content_type = "text/plain; charset=utf-8";
+    *out_body = femu_slice_from_cstr("Not Found\n");
+    return true;
   }
 
   if (pkind == ST_PATH_FB_ROOT) {

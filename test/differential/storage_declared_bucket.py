@@ -83,7 +83,7 @@ def control_transition(desc, host, reference, profile):
             anonymous_upload(host, "denied.bucket"))
 
 
-def run(binary, reference, profile, style, storage, mapping, action=None, only="storage", port=0):
+def run(binary, reference, profile, style, storage, mapping, action=None, only="storage", port=0, spill=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         folder = root / "project"
@@ -92,13 +92,17 @@ def run(binary, reference, profile, style, storage, mapping, action=None, only="
         (folder / "allow.rules").write_text(ALLOW)
         (folder / "deny.rules").write_text(DENY)
         (folder / "invalid.rules").write_text("invalid")
-        fb.write_text(json.dumps({} if style == "absent" else {"storage": storage}))
+        fb.write_text(json.dumps({} if style in ("absent", "empty") else {"storage": storage}))
         if mapping is not None:
             rc = {"projects": {"alias": PROJECT, "default": PROJECT}, "targets": {
                 PROJECT: {"storage": mapping}, "demo-other": {"storage": {"assets": ["foreign.bucket"]}}}}
             (folder / ".firebaserc").write_text(json.dumps(rc))
         canonical = {"schemaVersion": 1, "profile": profile, "storage": {
             "rules": str(folder / "deny.rules"), "buckets": ["canonical.bucket"]}}
+        if style == "empty":
+            del canonical["storage"]
+        if spill:
+            canonical["storage"]["spillObjectBytes"] = 64
         command = launch_command(binary, config, ready, reference)
         idx = command.index("--only")
         if only is None:
@@ -159,14 +163,14 @@ def invalid_cases():
     yield TARGETS[0], MAPPING, "valid only when storage is an array"
     yield [{"rules": "allow.rules"}], MAPPING, "target is required"
     yield [dict(TARGETS[0], bucket="primary.bucket")], MAPPING, "unknown key"
-    for target in ("", 1, None):
+    for target in ("", 1, None, ["assets"]):
         yield [dict(TARGETS[0], target=target)], MAPPING, "target is required"
     yield [TARGETS[0], dict(TARGETS[1], rules="invalid.rules")], MAPPING, "invalid rules"
     yield [TARGETS[0]] * 2, MAPPING, "declares target"
     yield TARGETS, None, "no .firebaserc"
     for mapping in ({}, {"assets": ["a"]}, dict(MAPPING, assets=[]), dict(MAPPING, assets="primary.bucket")):
         yield TARGETS, mapping, "must be a non-empty array"
-    for resource in (1, "", None):
+    for resource in (1, "", None, ["bucket"]):
         yield TARGETS, dict(MAPPING, assets=[resource]), "must be a non-empty string"
     for resource in ("Uppercase", "x" * 223):
         yield TARGETS, dict(MAPPING, assets=[resource]), "not a valid bucket name"
@@ -175,11 +179,9 @@ def invalid_cases():
     yield TARGETS, dict(MAPPING, assets=[f"b{i}" for i in range(1024)]), "more than 1024 Storage buckets"
 
 
-def observations(binary, reference, rows, quick):
+def observations(binary, reference, rows):
     results = {}
     for profile, style in sorted({(r["Profile"], r["Config"]) for r in rows}):
-        if quick and style != "targets":
-            continue
         selected = [r for r in rows if (r["Profile"], r["Config"]) == (profile, style)]
         storage = {"rules": "allow.rules"} if style == "global" else TARGETS
         names = []
@@ -203,28 +205,35 @@ def observations(binary, reference, rows, quick):
                 bucket(host, "empty.bucket")[0] if host else None,
                 anonymous_upload(host, "denied.bucket") if host else None)
 
-    for only in (None, "storage", "auth,storage", "auth", "firestore"):
+    for only in (None, "storage", "storage:assets", "auth,storage", "auth", "firestore"):
         results["ports", only] = run(binary, reference, "emulator", "targets", TARGETS, MAPPING, ports, only)
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         for port in (None, occupied.getsockname()[1]):
             results["ports", "implicit" if port is None else "occupied"] = run(
                 binary, reference, "emulator", "absent", None, None, ports, "auth", port)
+    def no_files(desc, host):
+        if not reference:
+            assert host == desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+        return anonymous_upload(host, "primary.bucket")
+
+    results["empty", "shared"] = run(binary, reference, "emulator", "empty", None, None, no_files, port=None)
     missing = {"rules": "missing.rules"}
     for i, (storage, mapping) in enumerate(((missing, MAPPING), ([dict(missing, target="assets")], MAPPING))):
         results["unselected", i] = run(binary, reference, "strict", "targets", storage, mapping, only="auth")
         results["invalid", f"selected-{i}"] = run(binary, reference, "strict", "targets", storage, mapping)
     results["invalid", "unresolved"] = run(binary, reference, "strict", "targets", TARGETS, {}, only="auth")
-    if not quick:
-        rng = random.Random(46)
-        names = sorted({f"bucket-{x}" for x in rng.sample(range(10**8), 1022)} | {"a", "z" * 222})
-        targets = [{"target": f"t{i}", "rules": "allow.rules" if i % 2 else "deny.rules"} for i in range(64)]
-        mapping = {f"t{i}": names[i::64] for i in range(64)}
-        results["boundary", "full"] = run(binary, reference, "emulator", "targets", targets, mapping,
-            lambda desc, host: [(bucket(host, names[i])[0], anonymous_upload(host, names[i]))
-                          for i in (0, 1, 63, 64, 1022, 1023)])
-        results["invalid", "targets"] = run(binary, reference, "emulator", "targets",
-            targets + [{"target": "extra", "rules": "allow.rules"}], dict(mapping, extra=["extra"]))
+    rng = random.Random(46)
+    names = sorted({f"bucket-{x}" for x in rng.sample(range(10**8), 1022)} | {"a", "z" * 222})
+    targets = [{"target": f"t{i}", "rules": "allow.rules" if i % 2 else "deny.rules"} for i in range(64)]
+    mapping = {f"t{i}": names[i::64] for i in range(64)}
+
+    def boundary(desc, host):
+        return [(bucket(host, names[i])[0], anonymous_upload(host, names[i])) for i in (0, 1, 63, 64, 1022, 1023)]
+
+    results["boundary", "full"] = run(binary, reference, "emulator", "targets", targets, mapping, boundary)
+    results["invalid", "targets"] = run(binary, reference, "emulator", "targets",
+        targets + [{"target": "extra", "rules": "allow.rules"}], dict(mapping, extra=["extra"]))
     for i, (storage, mapping, diagnostic) in enumerate(invalid_cases()):
         result = run(binary, reference, "strict", "targets", storage, mapping)
         assert diagnostic in result, (i, diagnostic, result)
@@ -236,18 +245,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("reference", type=Path, nargs="?")
-    parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
-    expected = observations(args.reference.resolve(), True, rows, args.quick) if args.reference else None
-    actual = observations(args.native.resolve(), False, rows, args.quick)
+    expected = observations(args.reference.resolve(), True, rows) if args.reference else None
+    actual = observations(args.native.resolve(), False, rows)
     if expected is not None:
         differences = [(k, expected[k], value) for k, value in actual.items() if expected[k] != value]
         assert not differences, (len(differences), differences[:2])
     for (profile, style), result in actual.items():
+        if profile == "empty":
+            assert result == 200, result
+            continue
         if profile == "ports":
-            enabled = style in (None, "storage", "auth,storage")
+            enabled = style in (None, "storage", "storage:assets", "auth,storage")
             assert result == ((True, True, 200, 403) if enabled else (False, False, None, None)), (style, result)
             continue
         if profile == "unselected":
@@ -280,8 +291,9 @@ def main():
             upload = 403 if style == "absent" or (mapped and key == "denied") else (
                 400 if profile == "strict" and targeted and not mapped else 200)
             assert value[4] == upload, (case, value)
-    print(f"{sum(len(v[0]) for k, v in actual.items() if k[0] in ('strict', 'emulator'))} bucket cases and "
-          f"{sum(k[0] == 'invalid' for k in actual)} startup refusals passed")
+    print(f"{sum(len(v[0]) for k, v in actual.items() if k[0] in ('strict', 'emulator'))} bucket cases, "
+          f"{sum(k[0] == 'invalid' for k in actual)} startup refusals and "
+          f"{sum(k[0] == 'ports' for k in actual)} service selections passed")
 
 
 if __name__ == "__main__":
