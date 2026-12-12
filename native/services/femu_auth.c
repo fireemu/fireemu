@@ -5957,24 +5957,29 @@ static bool auth_query_matches(const auth_user_rec_t *u, int selector, femu_slic
 
 typedef struct {
   femu_sbuf_t *body;
-  bool comma;
+  bool list;
+  size_t count;
 } auth_query_output_t;
 
-/* The UID range is already in the order required by admin_query. Serialize each borrowed value during the scan. */
+/* Only stored account objects count. The UID range already supplies the requested order. */
 static bool auth_query_emit(femu_slice_t key, femu_slice_t value, void *opaque) {
   (void)key;
   auth_query_output_t *out = opaque;
   femu_sbuf_t *body = out->body;
   femu_json_val_t stored;
-  if (femu_json_parse(value, body->arena, &stored) != FEMU_JSON_OK || stored.kind != FEMU_JSON_OBJECT) {
+  femu_json_err_t parsed = femu_json_parse(value, body->arena, &stored);
+  if (parsed == FEMU_JSON_ERR_OOM) {
     body->oom = true;
     return false;
   }
-  auth_user_rec_t rec;
-  parse_stored_user(&stored, &rec);
-  if (out->comma) (void)femu_sbuf_put_byte(body, ',');
-  out->comma = true;
-  if (!auth_put_account_info(body, &rec, body->arena, FEMU_PROFILE_EMULATOR, false)) body->oom = true;
+  if (parsed != FEMU_JSON_OK || stored.kind != FEMU_JSON_OBJECT) return true;
+  if (out->list) {
+    auth_user_rec_t rec;
+    parse_stored_user(&stored, &rec);
+    if (out->count != 0U) (void)femu_sbuf_put_byte(body, ',');
+    if (!auth_put_account_info(body, &rec, body->arena, FEMU_PROFILE_EMULATOR, false)) body->oom = true;
+  }
+  out->count++;
   return !body->oom;
 }
 
@@ -6001,14 +6006,14 @@ static bool auth_admin_query_emulator(const femu_services_t *svc,
   femu_sbuf_t body;
   femu_sbuf_init(&body, arena, 256U);
   (void)femu_sbuf_puts(&body, list ? "{\"userInfo\":[" : "{");
-  auth_query_output_t out = {.body = &body};
-  size_t count = femu_btree_range_scan(&svc->auth_store,
-                                       (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
-                                       (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")},
-                                       mode == FEMU_AUTH_QUERY_DESC, 0U, 0U, list ? auth_query_emit : NULL, &out);
+  auth_query_output_t out = {.body = &body, .list = list};
+  (void)femu_btree_range_scan(&svc->auth_store,
+                              (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
+                              (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")},
+                              mode == FEMU_AUTH_QUERY_DESC, 0U, 0U, auth_query_emit, &out);
   if (list) (void)femu_sbuf_puts(&body, "],");
   char text[64];
-  (void)snprintf(text, sizeof(text), "\"recordsCount\":\"%zu\"}", count);
+  (void)snprintf(text, sizeof(text), "\"recordsCount\":\"%zu\"}", out.count);
   (void)femu_sbuf_puts(&body, text);
   return auth_reply_json_ok(&body, arena, AUTH_OUT);
 }

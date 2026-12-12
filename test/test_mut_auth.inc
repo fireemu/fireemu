@@ -839,6 +839,11 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_lookup_lists(void) {
   CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=100", &admin_h, 1U, "") == 200U);
   CHECK(mauth_array_len(m, "users") == 43U);
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{}") == 200U);
+  CHECK(mauth_array_len(m, "userInfo") == 43U && mauth_has(m, "\"recordsCount\":\"43\""));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1:queryAccounts", "{\"order\":\"DESC\"}") == 200U);
+  CHECK(mauth_array_len(m, "userInfo") == 43U && mauth_has(m, "\"recordsCount\":\"43\""));
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:query", "{\"returnUserInfo\":false}") == 200U);
+  CHECK(strcmp(m->body, "{\"recordsCount\":\"43\"}") == 0);
   /* A one-character uid is listed like any other. */
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchCreate", "{\"users\":[{\"localId\":\"k\"}]}") == 200U);
   CHECK(mauth_req_h(m, "GET", "/v1/projects/p1/accounts:batchGet", "maxResults=100", &admin_h, 1U, "") == 200U);
