@@ -46,7 +46,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
                                              bool session_reset,
                                              bool wait_for_hello);
 
-/* Quiescence check (`scope_all = true` includes `RetryWaiting`; `false` checks runnable + active HTTP). */
+/* Runnable scope excludes only future task schedules and task backoff. Event retries block both scopes. */
 bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all);
 
 /* Serialize a read-only Functions console inventory; the caller frees the result. */
