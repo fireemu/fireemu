@@ -234,7 +234,8 @@ typedef enum {
   FEMU_FN_TRIG_AUTH_BLOCKING = 5,
   FEMU_FN_TRIG_PUBSUB = 6,
   FEMU_FN_TRIG_SCHEDULE = 7,
-  FEMU_FN_TRIG_TASKS = 8
+  FEMU_FN_TRIG_TASKS = 8,
+  FEMU_FN_TRIG_REMOTE_CONFIG = 9
 } femu_fn_trigger_kind_t;
 
 typedef enum {

@@ -8,6 +8,7 @@
 #include "femu_functions_pal.h"
 #include "femu_functions.h"
 #include "femu_fn_clock.h"
+#include "femu_fn_remote_config.h"
 #include "femu_fn_message_data.h"
 #include "FemuCrypto.h"
 #include "femu_fn_await_options.h"
@@ -4889,6 +4890,7 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
     case FEMU_FN_TRIG_AUTH: return "auth";
     case FEMU_FN_TRIG_AUTH_BLOCKING: return "blockingAuth";
     case FEMU_FN_TRIG_PUBSUB: return "pubsub";
+    case FEMU_FN_TRIG_REMOTE_CONFIG: return "remoteConfig";
     case FEMU_FN_TRIG_SCHEDULE: return "schedule";
     case FEMU_FN_TRIG_TASKS: return "tasks";
   }
@@ -4947,6 +4949,7 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
                    def->blocking_refresh_token ? "true" : "false");
       break;
     }
+    case FEMU_FN_TRIG_REMOTE_CONFIG: break;
     case FEMU_FN_TRIG_SCHEDULE:
       rt_ui_string(out, "schedule", def->schedule_expr);
       rt_ui_string(out, "timeZone", def->schedule_tz);
@@ -6498,14 +6501,91 @@ static void rt_run_name_refusal(femu_fn_runtime_t *rt, femu_conn_t *conn, bool k
   fn_db_free(&message);
 }
 
+/* Each generation shares one encoded payload across the entire publication. */
+static bool rt_remote_event(const femu_json_val_t *data, const femu_json_val_t *context,
+                            bool first, femu_arena_t *arena, femu_slice_t *out) {
+  femu_json_member_t fields[7];
+  size_t count = 2U;
+  if (first) {
+    fields[0] = (femu_json_member_t){femu_slice_from_cstr("context"), context};
+    fields[1] = (femu_json_member_t){femu_slice_from_cstr("data"), data};
+  } else {
+    /* All six allowed context keys sort after "data". */
+    if (context->kind != FEMU_JSON_OBJECT || context->u.object_val.count > 6U) return false;
+    count = context->u.object_val.count + 1U;
+    fields[0] = (femu_json_member_t){femu_slice_from_cstr("data"), data};
+    for (size_t i = 1U; i < count; i++) fields[i] = context->u.object_val.members[i - 1U];
+  }
+  femu_json_val_t event = {.kind = FEMU_JSON_OBJECT, .u.object_val = {fields, count}};
+  return femu_json_write(&event, arena, out) == FEMU_JSON_OK;
+}
+
+static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const femu_http1_req_t *req,
+                              femu_arena_t *arena, const femu_json_val_t *body) {
+  const femu_json_val_t *v1 = femu_fn_remote_get(body, "v1Context");
+  const femu_json_val_t *v2 = femu_fn_remote_get(body, "v2Context");
+  bool first = false, second = false;
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
+    if (def->generation == 1U) first = true;
+    else second = true;
+  }
+  if (!femu_fn_remote_valid(body, rt->srv->project_id) ||
+      !femu_fn_remote_ready(first, second, v1 != NULL, v2 != NULL)) {
+    femu_server_send_conn_json(rt->srv, client, 400U, "Bad Request",
+        "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : Remote Config metadata or generation context is invalid\"}}",
+        req->keep_alive);
+    return;
+  }
+
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  if (rt->outbox.background_triggers_enabled) {
+    const femu_json_val_t *data = femu_fn_remote_get(body, "data");
+    femu_slice_t one = {0}, two = {0};
+    if ((first && !rt_remote_event(data, v1, true, arena, &one)) ||
+        (second && !rt_remote_event(data, v2, false, arena, &two))) {
+      femu_fn_outbox_stage_abort(&tx);
+      femu_server_send_conn_json(rt->srv, client, 503U, "Service Unavailable",
+          "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : the functions runtime cannot admit events\"}}", req->keep_alive);
+      return;
+    }
+    uint64_t now = rt_now_virtual_ms(rt);
+    for (uint32_t i = 0; i < rt->registry.count; i++) {
+      const femu_fn_def_t *def = &rt->registry.defs[i];
+      if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
+      femu_slice_t event = def->generation == 1U ? one : two;
+      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "remoteConfig", NULL,
+                                    (const char *)event.ptr, event.len, NULL, 0U, now)) {
+        femu_fn_outbox_stage_abort(&tx);
+        femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
+            "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
+        return;
+      }
+    }
+  }
+  char response[48];
+  snprintf(response, sizeof(response), "{\"deliveries\":%u}", tx.count);
+  rt_commit_trigger_batch(rt, &tx);
+  femu_fn_runtime_tick(rt);
+  femu_server_send_conn_json(rt->srv, client, 200U, "OK", response, req->keep_alive);
+}
+
 /* Like functions_route, strip the literal suffix without splitting or unescaping the name. */
 static void rt_manual_run(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
                           const femu_http1_req_t *req, femu_slice_t tail, femu_arena_t *arena) {
   bool ka = req->keep_alive;
   femu_json_val_t body = {0};
-  if (req->body.len != 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
+  bool remote = rt_slice_eq_cstr(tail, "remoteConfig:publish");
+  if (req->body.len != 0U && (remote ? femu_json_parse_preserve_number_kinds(req->body, arena, &body)
+                                    : femu_json_parse(req->body, arena, &body)) != FEMU_JSON_OK) {
     femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
         "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
+    return;
+  }
+  if (remote) {
+    rt_remote_publish(rt, client_conn, req, arena, &body);
     return;
   }
   femu_slice_t name = femu_slice_from_bytes(tail.ptr, femu_fn_task_run_name_size(tail.ptr, tail.len));
