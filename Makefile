@@ -281,6 +281,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 
 bench: build/femu_cli

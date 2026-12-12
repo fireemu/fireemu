@@ -252,6 +252,8 @@ schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
 schedule_tlc StorageGcsObjectMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageMarkerPages "$TLC_WORKERS_LIGHT"
+schedule_tlc SchedulerOrder "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation SchedulerOrder bypass OldestFirst
 schedule_tlc_violation StorageMarkerPages repeated TypeOK
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
