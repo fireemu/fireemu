@@ -1084,6 +1084,7 @@ static char *read_config_rules(const char *path, size_t *out_len) {
 typedef struct {
   femu_config_t config;
   bool has_config;
+  bool no_config_discovery;
   char *firestore_rules;
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
@@ -1209,7 +1210,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 }
 
 /* Resolve the project before selecting Storage rules, including when Storage is not requested. */
-static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project) {
+static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered) {
   const femu_firebase_json_t *fb = &o->firebase_json;
   bool targeted = fb->storage_count > 0U && fb->storage[0].target[0] != '\0';
   if (targeted) {
@@ -1221,8 +1222,8 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
   }
   char err[1400] = {0};
   const char *firebase_path = o->has_firebase_json ? o->firebase_json_path : NULL;
-  if (!femu_firebase_json_resolve_project(firebase_path, fb, requested_project, o->config.auth_project, o->project,
-                                         sizeof(o->project), o->storage_targets, err, sizeof(err))) {
+  if (!femu_firebase_json_resolve_project(firebase_path, fb, discovered, requested_project, o->config.auth_project,
+                                         o->project, sizeof(o->project), o->storage_targets, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
   }
@@ -1408,6 +1409,8 @@ static int cmd_up(int argc, char **argv) {
     }
     if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
+    } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
+      owned.no_config_discovery = true;
     } else if (strcmp(argv[i], "--eventarc-port") == 0) {
       fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
       up_owned_free(&owned);
@@ -1510,10 +1513,11 @@ static int cmd_up(int argc, char **argv) {
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  if (!apply_up_project(&cfg, &owned, requested_project)) {
+  bool discovered = !owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery;
+  if (!apply_up_project(&cfg, &owned, requested_project, discovered)) {
     free(appcheck_config);
     up_owned_free(&owned);
-    return 2;
+    return discovered ? 1 : 2;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
   if (export_to_import) {
@@ -1540,7 +1544,7 @@ static int cmd_up(int argc, char **argv) {
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
-  if (cfg.functions_dir == NULL && !owned.has_firebase_json && functions_selected) {
+  if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
     discover_firebase_json_functions_dir(auto_fn_dir, sizeof(auto_fn_dir));
     if (auto_fn_dir[0] != '\0') {
       cfg.functions_dir = auto_fn_dir;
