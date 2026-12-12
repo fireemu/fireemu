@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
+#include "femu_appcheck_fields.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_appcheck_runtime_id.h"
 
@@ -889,15 +890,6 @@ static bool ac_fail(char *err, size_t err_cap, const char *message) {
   return false;
 }
 
-static bool ac_parse_mode(const femu_json_val_t *v, femu_appcheck_mode_t *out) {
-  if (v->kind != FEMU_JSON_STRING) return false;
-  if (ac_slice_is(v->u.str_val, "off")) *out = FEMU_APPCHECK_MODE_OFF;
-  else if (ac_slice_is(v->u.str_val, "unenforced")) *out = FEMU_APPCHECK_MODE_UNENFORCED;
-  else if (ac_slice_is(v->u.str_val, "enforced")) *out = FEMU_APPCHECK_MODE_ENFORCED;
-  else return false;
-  return true;
-}
-
 static bool ac_parse_digest(femu_slice_t hex, uint8_t out[AC_DIGEST_BYTES]) {
   if (hex.len != 2U * AC_DIGEST_BYTES) return false;
   for (size_t i = 0U; i < hex.len; i++) {
@@ -993,7 +985,7 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
         else if (ac_slice_is(name, "firestore")) slot = (size_t)FEMU_APPCHECK_SVC_FIRESTORE;
         else if (ac_slice_is(name, "storage")) slot = (size_t)FEMU_APPCHECK_SVC_STORAGE;
         else return "services knows auth, firestore and storage";
-        if (!ac_parse_mode(v->u.object_val.members[j].value, &reg->modes[slot])) {
+        if (!femu_appcheck_parse_mode(v->u.object_val.members[j].value, &reg->modes[slot])) {
           return "a service mode is \"off\", \"unenforced\" or \"enforced\"";
         }
       }
