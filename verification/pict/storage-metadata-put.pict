@@ -1,0 +1,6 @@
+# pict-order: 3
+Profile: emulator, strict
+Method: PATCH, PUT
+Prior: absent, empty, text
+Disposition: omitted, null, empty, text, boolean
+Cache: omitted, null, empty, text, boolean
