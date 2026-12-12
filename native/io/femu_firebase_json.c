@@ -360,6 +360,11 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
       if (!fbj_emulator_port(c, entry, "pubsub", &c->out->has_pubsub, &c->out->has_pubsub_port, &c->out->pubsub_port)) {
         return false;
       }
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("storage"))) {
+      if (!fbj_emulator_port(c, entry, "storage", &c->out->has_storage, &c->out->has_storage_port,
+                             &c->out->storage_port)) {
+        return false;
+      }
     } else if (femu_slice_eq(key, femu_slice_from_cstr("tasks"))) {
       if (!fbj_emulator_port(c, entry, "tasks", &c->out->has_tasks, &c->out->has_tasks_port, &c->out->tasks_port)) {
         return false;
@@ -370,6 +375,14 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
     }
   }
   return true;
+}
+
+void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,
+                                     bool *dedicated, uint16_t *port) {
+  if (has_flag || fb->has_storage_port) {
+    *dedicated = true;
+    *port = has_flag ? flag : fb->storage_port;
+  }
 }
 
 bool femu_firebase_json_parse(femu_slice_t text,

@@ -21,9 +21,11 @@
  * - `storage`, a global rules file or an array of targets resolved against the selected project in .firebaserc.
  * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
  *   `"default"`, else the first one).
- * - `emulators.database` and `emulators.pubsub` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
+ * - `emulators.database`, `emulators.pubsub` and `emulators.tasks` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
  *   naming one enables the product, `port` sets its port. `host` must be a string and is not applied (every port
- *   of this build listens on loopback). The other entries of `emulators` are reported through `note`.
+ *   of this build listens on loopback).
+ * - `emulators.storage.port` selects the dedicated listener, including automatic allocation with port zero.
+ *   An entry without a port leaves the previous choice in place. Other emulator entries are reported through `note`.
  * - Every other top-level key is reported through `note` and ignored.
  *
  * Paths are joined to `base_dir` (the directory holding the file, `.` when it has none), as the reference joins
@@ -55,12 +57,17 @@ typedef struct {
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
-  /* `emulators.database` / `emulators.pubsub`: the entry is present, and whether it carries a `port`. */
+  /* Each emulator entry records its presence separately from an explicit port. */
   bool has_database, has_database_port;
   bool has_pubsub, has_pubsub_port;
   bool has_tasks, has_tasks_port;
-  uint16_t database_port, pubsub_port, tasks_port;
+  bool has_storage, has_storage_port;
+  uint16_t database_port, pubsub_port, tasks_port, storage_port;
 } femu_firebase_json_t;
+
+/* Overlay a Firebase Storage port and the final CLI flag on the canonical configuration's listener choice. */
+void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,
+                                     bool *dedicated, uint16_t *port);
 
 /* Receives one note, without a prefix. */
 typedef void (*femu_firebase_json_note_fn_t)(void *ctx, const char *text);
