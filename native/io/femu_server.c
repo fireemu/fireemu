@@ -29,6 +29,7 @@
 #include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
+#include "femu_fn_await.h"
 #include "femu_json.h"
 #include "femu_control_sessions.h"
 #include "femu_firestore_admin.h"
@@ -1576,6 +1577,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
+      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default:awaitIdle"))) {
+    femu_fn_await_idle(srv, c, req);
+    return;
+  }
+
   if (femu_fn_runtime_handle_control_http1(srv->fn_rt, c, req)) {
     return;
   }
@@ -1592,21 +1599,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
              fired,
              srv->timers.count);
     send_http1_json(srv, c, 200U, "OK", body, ka);
-    return;
-  }
-
-  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default:awaitIdle"))) {
-    femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
-    bool exhausted = false;
-    (void)femu_timer_queue_run_due(
-        &srv->timers, now, FEMU_TIMER_MAX_BUDGET, on_timer_fired, srv, &exhausted);
-    if (exhausted) {
-      send_http1_json(srv, c, 409U, "Conflict",
-                      "{\"idle\":false,\"reason\":\"step_budget_exhausted\"}", ka);
-    } else {
-      send_http1_json(srv, c, 200U, "OK", "{\"idle\":true}", ka);
-    }
     return;
   }
 
@@ -4976,6 +4968,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   srv->next_write_token_deadline_ms = 0U;
   resume_deferred_requests(srv);
   femu_product_port_tick(srv);
+  if (srv->fn_rt == NULL && femu_ps_port_service(srv) != NULL) femu_fn_await_poll(srv);
   femu_fs_webchannel_tick(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(

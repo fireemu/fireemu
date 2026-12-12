@@ -42,6 +42,18 @@ void proof_functions_await_options(void) {
   assert(listed <= 32U && listed <= total && (listed == 32U || listed == total));
   assert(total - listed == (total > 32U ? total - 32U : 0U));
 
+  const bool active = nondet_bool(), backoff = nondet_bool(), scheduled = nondet_bool();
+  const bool saturated = nondet_bool(), limited = nondet_bool();
+  const uint32_t reason = femu_fn_await_reason(active, backoff, scheduled, saturated, limited);
+  assert((reason == FEMU_FN_AWAIT_HTTP) == active);
+  assert((reason == FEMU_FN_AWAIT_RETRY) == (!active && backoff));
+  assert((reason == FEMU_FN_AWAIT_SCHEDULE) == (!active && !backoff && scheduled));
+  assert((reason == FEMU_FN_AWAIT_CONCURRENCY) == (!active && !backoff && !scheduled && saturated));
+  assert((reason == FEMU_FN_AWAIT_RATE) == (!active && !backoff && !scheduled && !saturated && limited));
+  assert((reason == FEMU_FN_AWAIT_READY) == (!active && !backoff && !scheduled && !saturated && !limited));
+  assert(reason <= FEMU_FN_AWAIT_RATE);
+  assert(femu_fn_await_excluded(all, total) == (all ? 0U : total));
+
   const int32_t queue = nondet_i32();
   const bool retry = nondet_bool(), other_retry = nondet_bool();
   const uint64_t seq = nondet_u64(), other_seq = nondet_u64();
