@@ -41,4 +41,10 @@ static inline uint32_t femu_partition_grpc_order(int32_t direction, bool field)
   return FEMU_PARTITION_ASC;
 }
 
+static inline bool femu_partition_unary_key(bool unary, bool document_name)
+  _ensures(return == (unary && document_name))
+{
+  return unary && document_name;
+}
+
 #endif
