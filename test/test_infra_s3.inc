@@ -623,13 +623,14 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
   CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled && cfg.product_ports[FEMU_PRODUCT_DATABASE].port == 4321U);
   CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].ops == femu_product_ops(FEMU_PRODUCT_DATABASE));
   CHECK(strcmp(cfg.product_ports[FEMU_PRODUCT_DATABASE].ready_env, "FIREBASE_DATABASE_EMULATOR_HOST") == 0);
-  CHECK(!cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled && cfg.product_ports[FEMU_PRODUCT_PUBSUB].port == 0U &&
+  CHECK(!cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled && cfg.product_ports[FEMU_PRODUCT_PUBSUB].port == 8085U &&
         cfg.product_ports[FEMU_PRODUCT_PUBSUB].ops == NULL && cfg.product_ports[FEMU_PRODUCT_PUBSUB].ready_env == NULL);
   CHECK(!cfg.product_ports[2].enabled && !cfg.product_ports[3].enabled);
   femu_product_selection_t only_ps;
   CHECK(femu_product_selection_parse("pubsub", &only_ps, NULL, 0U));
   femu_product_ports_apply(&cfg, &only_ps, requests);
   CHECK(!cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled && cfg.product_ports[FEMU_PRODUCT_DATABASE].ops == NULL);
+  CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].port == 4321U);
   CHECK(cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled && cfg.product_ports[FEMU_PRODUCT_PUBSUB].port == 8085U &&
         cfg.product_ports[FEMU_PRODUCT_PUBSUB].ops == femu_product_ops(FEMU_PRODUCT_PUBSUB));
   CHECK(strcmp(cfg.product_ports[FEMU_PRODUCT_PUBSUB].ready_env, "PUBSUB_EMULATOR_HOST") == 0);

@@ -6,6 +6,26 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Return a configured port's index, or the list length for a fresh candidate. */
+static inline size_t femu_control_port_match(_array uint16_t *ports, size_t count, uint16_t offered)
+  _requires(count <= ports._length)
+  _ensures(return <= count)
+  _ensures(return < count ==> ports[return] == offered)
+  _ensures(return == count ==> _forall(size_t k, k < count ==> ports[k] != offered))
+{
+  size_t i = count;
+  while (i > 0U)
+    _invariant(i <= count && count <= ports._length)
+    _invariant(_forall(size_t k, (i <= k && k < count) ==> ports[k] != offered))
+    _decreases(i)
+  {
+    size_t previous = i - 1U;
+    if (ports[previous] == offered) return previous;
+    i = previous;
+  }
+  return count;
+}
+
 #ifndef C2PULSE
 #ifndef FEMU_CONTROL_PICK_LIMIT
 #define FEMU_CONTROL_PICK_LIMIT 256U
@@ -16,10 +36,24 @@ typedef void (*femu_close_fn)(int *);
 
 static inline int femu_choose_control_listener(bool disabled, uint16_t requested, uint16_t *ports, size_t count,
                                                uint16_t *bound, femu_listen_fn pick, femu_close_fn release) {
-  (void)ports;
-  (void)count;
-  (void)release;
-  return pick(disabled ? 0U : requested, bound);
+  if (!disabled) return pick(requested, bound);
+  /* Hold rejected listeners until the search ends so the kernel cannot offer the same port again. */
+  int held[FEMU_CONTROL_PICK_LIMIT];
+  size_t used = 0U;
+  int chosen = -1;
+  while (used < FEMU_CONTROL_PICK_LIMIT) {
+    uint16_t candidate = 0U;
+    int fd = pick(0U, &candidate);
+    if (fd < 0) break;
+    if (femu_control_port_match(ports, count, candidate) == count) {
+      *bound = candidate;
+      chosen = fd;
+      break;
+    }
+    held[used++] = fd;
+  }
+  while (used > 0U) release(&held[--used]);
+  return chosen;
 }
 #endif
 #endif

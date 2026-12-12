@@ -171,9 +171,10 @@ void femu_product_ports_apply(femu_server_config_t *cfg, const femu_product_sele
   for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
     femu_server_product_port_t *slot = &cfg->product_ports[id];
     memset(slot, 0, sizeof(*slot));
+    /* The internal control endpoint avoids all configured ports, including unselected products. */
+    slot->port = requests[id].port;
     if (!femu_product_starts(sel, (femu_product_id_t)id, &requests[id])) continue;
     slot->enabled = true;
-    slot->port = requests[id].port;
     slot->ops = k_products[id].ops;
     slot->ready_env = k_products[id].env_name;
   }

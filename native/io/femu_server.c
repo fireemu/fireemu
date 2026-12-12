@@ -4,6 +4,7 @@
 #include "femu_http_drain_policy.h"
 #include "femu_server.h"
 #include "femu_config_port_source.h"
+#include "femu_listener_policy.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
 
@@ -4429,13 +4430,6 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   }
 
   srv->auth_disabled = cfg->auth_disabled;
-  uint16_t control_port = femu_selected_port(cfg->auth_disabled, cfg->http_port);
-  srv->control_listen_fd = femu_tcp_listen_loopback(control_port, &srv->bound_http_port);
-  if (srv->control_listen_fd < 0 ||
-      !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
-    femu_server_destroy(srv);
-    return false;
-  }
   if (!cfg->firestore_disabled) {
     srv->firestore_listen_fd = femu_tcp_listen_loopback(cfg->firestore_port, &srv->bound_firestore_port);
     if (srv->firestore_listen_fd < 0 ||
@@ -4443,6 +4437,18 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
+  }
+
+  uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
+      cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
+  srv->control_listen_fd = femu_choose_control_listener(
+      cfg->auth_disabled, cfg->http_port, configured, sizeof(configured) / sizeof(configured[0]),
+      &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
+  if (srv->control_listen_fd < 0 ||
+      !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
+    femu_server_destroy(srv);
+    return false;
   }
 
   if (!init_product_ports(srv, cfg)) {

@@ -71,7 +71,7 @@ void femu_product_port_request_set(femu_product_port_request_t *r, bool has_port
 bool femu_product_starts(const femu_product_selection_t *sel, femu_product_id_t id, const femu_product_port_request_t *r);
 
 /* Fills `cfg->product_ports[id]` for each product that starts (enabled, the port, the ops and the `ready.json`
- * variable) and clears the others. */
+ * variable). Keep the configured port in disabled slots for automatic control port allocation. */
 void femu_product_ports_apply(femu_server_config_t *cfg, const femu_product_selection_t *sel,
                               const femu_product_port_request_t requests[FEMU_PRODUCT_COUNT]);
 
