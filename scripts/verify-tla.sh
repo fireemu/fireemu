@@ -302,6 +302,12 @@ schedule_tlc_violation AuthEmailCase width Lookup
 schedule_tlc AuthBatchPriority "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchPriority late Priority
 schedule_tlc_violation AuthBatchPriority skip Rejected
+schedule_tlc PubSubTransport "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubSubTransport leak ClosedBeforeStop
+schedule_tlc_violation PubSubTransport retry NoRetry
+schedule_tlc_violation PubSubTransport fresh Reuse
+schedule_tlc StorageUploadMetadata "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageUploadMetadata unchecked Admission
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"

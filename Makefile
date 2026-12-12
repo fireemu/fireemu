@@ -283,6 +283,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/test_auth_batch_transport.py; \
+	python3 -B test/differential/test_pubsub_unsigned_transport.py; \
 	python3 -B test/differential/auth_mfa_import_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
