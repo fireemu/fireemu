@@ -269,14 +269,18 @@ static bool show_appcheck(const femu_appcheck_t *ac, void *context) {
   return !out->oom;
 }
 
-static bool show_explicit(const femu_json_val_t *document, const char *key) {
+static const femu_json_val_t *show_setting(const femu_json_val_t *document, const char *key) {
   const char *separator;
   while ((separator = strchr(key, '.')) != NULL) {
     document = femu_json_object_get(document, femu_slice_from_bytes((const uint8_t *)key, (size_t)(separator - key)));
-    if (document == NULL) return false;
+    if (document == NULL) return NULL;
     key = separator + 1;
   }
-  return show_member(document, key) != NULL;
+  return show_member(document, key);
+}
+
+static bool show_explicit(const femu_json_val_t *document, const char *key) {
+  return show_setting(document, key) != NULL;
 }
 
 typedef struct {
@@ -299,6 +303,56 @@ static void show_priority_row(show_document_t view, const char *key, const char 
   show_row(view.out, view.path, key, show_description(key), source);
   show_value(view, value);
   (void)femu_sbuf_put_byte(view.out, '}');
+}
+
+/* These settings are accepted for compatibility but do not acquire runtime defaults. */
+static void show_ignored_settings(show_document_t view) {
+  static const struct { const char *key; const char *description; } settings[] = {
+      {"bind", "Currently has no effect. The daemon binds the loopback address; emulators.<name>.host in firebase.json sets a host per service."},
+      {"limits.catalog", NULL},
+      {"limits.queryCatalog", NULL},
+      {"limits.rulesCatalog", NULL},
+      {"limits.enforcement", NULL},
+      {"firestore.rules", "Deprecated, and never read: the Firestore rules file is rules.source in this file or firestore.rules in firebase.json. Kept so that configuration files written with this key keep loading; the daemon says at start-up that it has no effect."},
+      {"firestore.explain", NULL},
+      {"firestore.pipeline.enabled", NULL},
+      {"firestore.pipeline.executionMode", NULL},
+      {"firestore.textSearch.fidelity", NULL},
+      {"firestore.textSearch.analyzer", NULL},
+      {"firestore.textSearch.scorePrecision", NULL},
+      {"firestore.textSearch.multipleIndexPolicy", NULL},
+      {"firestore.textSearch.indexBuildPolicy", NULL},
+      {"firestore.textSearch.visibilityPolicy", NULL},
+      {"firestore.textSearch.visibilityLag", NULL},
+      {"firestore.textSearch.queryLanguagePolicy", NULL},
+      {"firestore.textSearch.backendDefaultLanguageOverride", NULL},
+      {"firestore.textSearch.snapshotPolicy", NULL},
+      {"firestore.textSearch.warnings.broadCandidateCount", NULL},
+      {"firestore.textSearch.warnings.scoreCandidateCount", NULL},
+      {"firestore.textSearch.warnings.warningsAsErrors", NULL},
+      {"rules.staticLimitChecks", NULL},
+      {"rules.runtimeBudgets", NULL},
+      {"rules.compiledSize.mode", NULL},
+      {"rules.compiledSize.oracle", NULL},
+      {"rules.diagnostics.format", NULL},
+      {"rules.diagnostics.largestContributors", NULL},
+      {"auth.enabled", NULL},
+      {"auth.projectIssuer", NULL},
+      {"auth.secretMaterialization", NULL},
+      {"storage.persistence", NULL},
+      {"trace.enabled", NULL},
+      {"trace.canonical", NULL},
+  };
+  for (size_t i = 0U; i < sizeof(settings) / sizeof(settings[0]); i++) {
+    const char *key = settings[i].key;
+    const femu_json_val_t *value = show_setting(view.document, key);
+    const char *description = settings[i].description;
+    (void)femu_sbuf_put_byte(view.out, ',');
+    show_row(view.out, view.path, key, description != NULL ? description : "Currently has no effect.", "accepted, no effect");
+    if (value == NULL) (void)femu_sbuf_puts(view.out, "null");
+    else show_value(view, *value);
+    (void)femu_sbuf_put_byte(view.out, '}');
+  }
 }
 
 static void show_priority_text(show_document_t view, const char *key, const char *source, const char *text) {
@@ -626,6 +680,7 @@ int femu_cli_config_show(int argc, char **argv) {
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
+    show_ignored_settings(view);
     ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") &&
          (explicit_only || changed ? show_filtered(&output, &arena, explicit_only)
                                    : fwrite(output.buf, 1U, output.len, stdout) == output.len) && fflush(stdout) == 0;
