@@ -4836,7 +4836,10 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
   femu_fn_activity_t activity = femu_fn_active_records(&rt->outbox);
-  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"history.records\",\"measure\":\"logical\","
+  /* Source writes close their staged reservations within the same reactor turn. */
+  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"outbox.records\",\"measure\":\"logical\","
+                     "\"unit\":\"count\",\"current\":%u,\"limit\":%u,\"reclaimable\":0},"
+                     "{\"id\":\"history.records\",\"measure\":\"logical\","
                      "\"unit\":\"count\",\"current\":%zu,\"limit\":%u,\"reclaimable\":0},"
                      "{\"id\":\"dead_letters.records\",\"measure\":\"logical\",\"unit\":\"count\","
                      "\"current\":%zu,\"limit\":%u,\"reclaimable\":0},{\"id\":\"invocations.running\","
@@ -4844,6 +4847,7 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
                      "{\"id\":\"tasks.in_flight\",\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,"
                      "\"limit\":null,\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
+               femu_fn_outbox_event_count(rt->outbox.active_count, activity.tasks_in_flight), FEMU_FN_MAX_ACTIVE_RECORDS,
                rt->ui_history.count, FEMU_UI_HISTORY_LIMIT, rt->ui_dead_letters.count, FEMU_UI_DEAD_LETTER_LIMIT,
                rt_running_worker_count(rt), rt->srv->functions_max_running,
                activity.tasks_in_flight, rt->schedule_overlap_rejected);
