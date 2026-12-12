@@ -30,6 +30,7 @@
   X(test_strict_auth_5_mfa_import_generated_id_pict) \
   X(test_strict_auth_5_mfa_import_long_id_pict) \
   X(test_strict_auth_5_mfa_import_totp) \
+  X(test_strict_auth_5_cli_phone_owners) \
   X(test_strict_auth_5_cli_multi_atomic) \
   X(test_strict_auth_5_wipe_starts_epoch) \
   X(test_strict_auth_5_disabled_tenant_admin_lookup) \
@@ -3175,6 +3176,35 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
 }
 
 /* A failed multi-user artifact load leaves every live account and the issuance sequence intact. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_phone_owners(void) {
+  static const char doc[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"zulu\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
+      "{\"localId\":\"alpha\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
+      "{\"localId\":\"middle\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"}]}";
+  static const char *const drop[] = {"middle", "alpha", "zulu"};
+  static const char *const owner[] = {"alpha", "alpha", "zulu"};
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena) == NULL);
+  static const char invalid[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"aaa\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
+      "{\"localId\":\"bad\",\"phoneNumber\":\"1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"}]}";
+  uint64_t version = e.svc.next_token_version;
+  CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(invalid), &e.arena) != NULL);
+  CHECK(e.svc.next_token_version == version);
+  femu_slice_t discarded;
+  CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/aaa"), &discarded));
+  for (size_t i = 0; i < 3; i++) {
+    femu_slice_t index;
+    CHECK(femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("phone/+1234567"), &index));
+    CHECK(femu_slice_eq(index, femu_slice_from_cstr(owner[i])));
+    CHECK(sa5_ok(&e, sac_owner_post(&e, "/v1/projects/p1/accounts:delete", sa5_fmt(&e, "{\"localId\":\"%s\"}", drop[i]))));
+  }
+  femu_slice_t remaining;
+  CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("phone/+1234567"), &remaining));
+  sac_close(&e);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_multi_atomic(void) {
   static const char document[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"zulu\",\"email\":\"zulu@example.test\",\"createdAt\":\"100000\",\"validSince\":\"100\"},"

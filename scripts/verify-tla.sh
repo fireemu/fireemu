@@ -512,6 +512,8 @@ schedule_tlc_violation AuthImportLastRefresh outside OutsideValuePresent
 schedule_tlc CliAuthEffectiveSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthEffectiveSettings drop_named NamedKeepsInitialValues
 schedule_tlc_violation CliAuthEffectiveSettings drop_reset ResetKeepsLiveConfig
+schedule_tlc CliAuthPhoneOwners "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliAuthPhoneOwners no-promotion OwnersAgree
 schedule_tlc CliAuthMultipleAccounts "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthMultipleAccounts partial NoPartialPublication
 schedule_tlc CliAuthMfaArtifact "$TLC_WORKERS_LIGHT"

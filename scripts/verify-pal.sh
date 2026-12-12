@@ -182,6 +182,8 @@ verify_kernel "femu_services" "native/services/femu_services.c" \
   femu_storage_boundary_len_valid femu_storage_rules_list_version_ok femu_storage_fb_prefix_valid femu_storage_next_metageneration femu_auth_query_slice_window \
   femu_storage_first_unfolded_index femu_storage_patch_blank_position femu_storage_replay_prefix
 
+verify_kernel "femu_auth_phone_digits" "native/services/femu_services.c" femu_auth_phone_digits
+
 verify_kernel "femu_storage_spill_bounds" "native/services/femu_services.c" \
   femu_storage_spill_range_ok femu_storage_spill_budget_admits
 
