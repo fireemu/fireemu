@@ -4836,11 +4836,15 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
   femu_fn_activity_t activity = femu_fn_active_records(&rt->outbox);
-  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"invocations.running\","
+  fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"history.records\",\"measure\":\"logical\","
+                     "\"unit\":\"count\",\"current\":%zu,\"limit\":%u,\"reclaimable\":0},"
+                     "{\"id\":\"dead_letters.records\",\"measure\":\"logical\",\"unit\":\"count\","
+                     "\"current\":%zu,\"limit\":%u,\"reclaimable\":0},{\"id\":\"invocations.running\","
                      "\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,\"limit\":%" PRIu64 ",\"reclaimable\":0},"
                      "{\"id\":\"tasks.in_flight\",\"measure\":\"logical\",\"unit\":\"count\",\"current\":%u,"
                      "\"limit\":null,\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
+               rt->ui_history.count, FEMU_UI_HISTORY_LIMIT, rt->ui_dead_letters.count, FEMU_UI_DEAD_LETTER_LIMIT,
                rt_running_worker_count(rt), rt->srv->functions_max_running,
                activity.tasks_in_flight, rt->schedule_overlap_rejected);
   if (rt->auth_deferred_total != 0U) {
