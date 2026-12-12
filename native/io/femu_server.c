@@ -1139,6 +1139,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
   static const char k_session_prefix[] = "/v1/sessions/";
+  static const char remote_publish[] = "/functions/remoteConfig:publish";
+  bool remote = p.len >= sizeof(k_session_prefix) - 1U &&
+                memcmp(p.ptr, k_session_prefix, sizeof(k_session_prefix) - 1U) == 0 &&
+                femu_control_diagnostic_ends_with(p, remote_publish, sizeof(remote_publish) - 1U);
   static const char k_resources_suffix[] = "/resources";
   const size_t prefix_len = sizeof(k_session_prefix) - 1U;
   const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
@@ -1181,11 +1185,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   const char *browser_error = post_error == CONTROL_POST_ERROR_DEFAULT && !diagnostic
                                   ? k_browser_token_error : k_minimal_browser_token_error;
   const bool no_store = diagnostic || post_error == CONTROL_POST_ERROR_OBSERVATIONS;
-  if (!enforce_admission_with_headers(srv, c, req, !is_health && srv->require_control_auth, is_privileged,
+  if (!enforce_admission_with_headers(srv, c, req, !is_health && !remote && srv->require_control_auth, is_privileged,
                                       browser_error, no_store ? k_no_store : NULL, no_store ? 1U : 0U)) {
     return;
   }
 
+  if (remote && !request_token_matches(srv, req)) {
+    send_http1_json(srv, c, 403U, "Forbidden",
+                    "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : Remote Config injection requires the control capability\"}}", ka);
+    return;
+  }
   if (femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/health/live"))) {
     send_http1_json(srv, c, 200U, "OK", "{\"status\":\"ok\"}", ka);

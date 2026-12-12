@@ -441,6 +441,7 @@ typedef struct {
   size_t event_json_len;
   char *params_json; /* Firestore path captures `{"docId":"..."}` */
   size_t params_json_len;
+  uint64_t retained_metadata_bytes; /* Charged until the delivery leaves the active queue. */
   char last_error[FEMU_FN_REC_ERR_CAP];
 } femu_fn_event_record_t;
 

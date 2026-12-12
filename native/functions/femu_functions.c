@@ -3183,7 +3183,7 @@ void femu_fn_outbox_stage_commit(femu_fn_outbox_t *ob, femu_fn_outbox_tx_t *tx) 
     if (rec->event_id[0] == '\0') {
       fn_copy_cstr(rec->event_id, sizeof(rec->event_id), rec->invocation_id, strlen(rec->invocation_id));
     }
-    uint64_t payload_bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len;
+    uint64_t payload_bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len + rec->retained_metadata_bytes;
     ob->active_bytes += payload_bytes;
     ob->pending_count++;
     fn_outbox_check_loop_rate(ob, rec->function_name, rec->created_ms);
@@ -3244,7 +3244,7 @@ static uint64_t fn_outbox_saturating_time(uint64_t base, uint64_t offset) {
 
 static void fn_outbox_retire_active_at(femu_fn_outbox_t *ob, uint32_t idx) {
   femu_fn_event_record_t *rec = &ob->active[idx];
-  uint64_t bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len;
+  uint64_t bytes = (uint64_t)rec->event_json_len + (uint64_t)rec->params_json_len + rec->retained_metadata_bytes;
   bytes += rec->task_emulator_key.len;
   if (rec->task_extended_id != NULL) bytes += (uint64_t)strlen(rec->task_extended_id) + 1U;
   if (ob->active_bytes >= bytes) ob->active_bytes -= bytes;

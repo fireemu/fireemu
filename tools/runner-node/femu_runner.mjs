@@ -1218,7 +1218,7 @@ function describeFunction(name, entryPoint, fn) {
         };
       }
       if (et.channel === undefined && evType === "google.firebase.remoteconfig.remoteConfig.v1.updated") {
-        return { ...base, trigger: { type: "remoteConfig" } };
+        return { ...base, retry, trigger: { type: "remoteConfig" } };
       }
       if (et.channel === undefined && !evType.includes("firebasealerts")) {
         return unservedEvent(base, evType, "v2");
