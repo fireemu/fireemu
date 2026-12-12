@@ -19,6 +19,12 @@ def client(address, method, payload):
     return http_json(address, "POST", path, payload, {"Content-Type": "application/json"})
 
 
+def fixture_provider(address, index, email):
+    claims = {"sub": f"fixture-{index}", "email": email, "email_verified": False}
+    post = urlencode({"providerId": "google.com", "id_token": json.dumps(claims)})
+    return client(address, "signInWithIdp", {"requestUri": "http://localhost", "postBody": post})
+
+
 def lookup(address, uid, spelling):
     status, body = request(address, ":lookup", {"email": [spelling]})
     assert status == 200 and len(body.get("users", [])) == 1, (spelling, status)
@@ -34,16 +40,18 @@ def trial(address, index, route, spelling, pair):
     entered = raw if spelling.endswith("Raw") else lower
     history = []
     uid = None
-    if route in ("Signup", "Provider"):
-        if route == "Signup":
+    if route in ("Signup", "Provider", "Confirm"):
+        if route in ("Signup", "Confirm"):
             status, created = sign_up(address, {"email": raw, "password": "fixture-password"})
         else:
-            claims = {"sub": f"fixture-{index}", "email": raw, "email_verified": False}
-            post = urlencode({"providerId": "google.com", "id_token": json.dumps(claims)})
-            status, created = client(address, "signInWithIdp", {"requestUri": "http://localhost", "postBody": post})
+            status, created = fixture_provider(address, index, raw)
         assert status == 200, (index, route, created.get("error"))
         uid = created["localId"]
         history.append((created["email"], lookup(address, uid, lower)))
+        if route == "Confirm":
+            status, result = fixture_provider(address, index, raw)
+            assert status == 200 and result.get("needConfirmation") is True, (index, status, result.get("error"))
+            history.append((result["email"], lookup(address, uid, lower)))
 
     status, delivery = request(address, ":sendOobCode", {
         "requestType": "EMAIL_SIGNIN", "returnOobLink": True, "email": sent, "continueUrl": "http://localhost/finish"})
