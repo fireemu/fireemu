@@ -1,16 +1,19 @@
-Profile	Filter	Apps
-strict	explicit	registered
-strict	changed	enabled
-exact	both	absent
-emulator	reversed	registered
-exact	changed	registered
-strict	both	absent
-emulator	reversed	absent
-emulator	changed	enabled
-exact	explicit	absent
-emulator	both	registered
-emulator	changed	absent
-exact	both	enabled
-emulator	explicit	enabled
-exact	reversed	enabled
-strict	reversed	enabled
+Profile	Filter	Apps	Ignored
+strict	explicit	registered	unset
+strict	changed	enabled	auth
+exact	both	absent	trace
+emulator	reversed	registered	nested
+emulator	explicit	enabled	trace
+emulator	explicit	absent	auth
+strict	reversed	absent	unset
+exact	both	enabled	unset
+exact	both	registered	auth
+emulator	changed	registered	trace
+strict	both	absent	nested
+exact	changed	enabled	nested
+exact	explicit	absent	nested
+emulator	changed	absent	unset
+exact	reversed	enabled	trace
+strict	explicit	enabled	trace
+emulator	both	enabled	trace
+emulator	reversed	registered	auth

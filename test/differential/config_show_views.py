@@ -17,6 +17,10 @@ def app(rows):
     return [row for row in rows if row["key"].startswith("appCheck.")]
 
 
+def ignored(rows):
+    return [row for row in rows if row["source"] == "accepted, no effect"]
+
+
 def keep(row, explicit):
     source = row["source"]
     if source == "accepted, no effect":
@@ -41,13 +45,21 @@ def main(native, rust):
                 config["appCheck"] = {"enabled": True}
             if case["Apps"] == "registered":
                 config["appCheck"]["apps"] = [{"appId": "1:123:web:a", "projectId": "demo-a", "projectNumber": "123"}]
+            config.update({"unset": {}, "auth": {"auth": {"enabled": True}}, "trace": {"trace": {"enabled": False}},
+                           "nested": {"firestore": {"pipeline": {"enabled": True}}}}[case["Ignored"]])
             path.write_text(json.dumps(config))
             flags = {"both": ["--explicit", "--changed"], "reversed": ["--changed", "--explicit"]}.get(
                 case["Filter"], ["--" + case["Filter"]])
             expected = show(rust, path, flags)
             actual = show(native, path, flags)
             assert app(expected) == app(actual), case
-            assert actual == [r for r in show(native, path, []) if keep(r, "--explicit" in flags)], case
+            assert ignored(expected) == ignored(actual), case
+            full = show(native, path, [])
+            assert ignored(show(rust, path, [])) == ignored(full), case
+            assert actual == [r for r in full if keep(r, "--explicit" in flags)], case
+        for cli in (native, rust):
+            error = subprocess.run([cli, "config", "show", "--config", path, "--json", "--unknown"], capture_output=True)
+            assert error.returncode != 0 and not error.stdout
     print(f"{len(cases)} App Check configuration views match")
 
 

@@ -1,3 +1,4 @@
 Profile: strict, emulator, exact
 Filter: explicit, changed, both, reversed
 Apps: absent, enabled, registered
+Ignored: unset, auth, trace, nested
