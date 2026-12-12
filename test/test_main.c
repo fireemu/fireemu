@@ -12202,9 +12202,22 @@ static void check_task_pending_get(femu_server_t *srv, uint16_t port) {
   srv->functions_task_name_hold_configured = saved_configured;
 }
 
+static void check_task_idle_response(const uint8_t *response, size_t received) {
+  const char *wire = (const char *)response;
+  CHECK(received > 0U && strstr(wire, "200 OK") != NULL);
+  const char *header = strstr(wire, "\r\nContent-Length: ");
+  const char *end = strstr(wire, "\r\n\r\n");
+  CHECK(header != NULL && end != NULL && header < end);
+  size_t length = 0U;
+  CHECK(sscanf(header, "\r\nContent-Length: %zu", &length) == 1);
+  const char *body = end + 4;
+  CHECK(received - (size_t)(body - wire) == length);
+  CHECK(strstr(body, "\"idle\":true") && strstr(body, "\"status\":{") && strstr(body, "\"tasks\":{"));
+}
+
 static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16_t control_port, bool strict) {
   char req[1024], body[512];
-  uint8_t response[16384];
+  uint8_t response[65536];
   static const char stats[] = "GET /queueStats/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   static const char idle[] = "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
                              "Content-Length: 20\r\nConnection: close\r\n\r\n{\"scope\":\"runnable\"}";
@@ -12273,7 +12286,7 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
       got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
       CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
       got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
-      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      check_task_idle_response(response, got);
       got = loopback_exchange_eof(srv, task_port, (const uint8_t *)stats, sizeof(stats) - 1U, response, sizeof(response));
       const char *queue_stats = strstr((const char *)response, stats_key);
       CHECK(got > 0U && queue_stats != NULL);
@@ -12328,7 +12341,7 @@ static void check_task_management(femu_server_t *srv, uint16_t task_port, uint16
       got = loopback_exchange_eof(srv, task_port, (const uint8_t *)req, (size_t)n, response, sizeof(response));
       CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
       got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
-      CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+      check_task_idle_response(response, got);
       got = loopback_exchange_eof(srv, task_port, (const uint8_t *)delete_immediate,
                                   sizeof(delete_immediate) - 1U, response, sizeof(response));
       CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
@@ -12346,7 +12359,7 @@ static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, 
   static const char initial_queue[] = "/projects/demo-m7/locations/us-central1/queues/taskRestartQueue";
   static const char changed_queue[] = "/projects/demo-m7/locations/europe-west1/queues/taskRestartQueue";
   char request[1024], body[512];
-  uint8_t response[16384];
+  uint8_t response[65536];
   femu_i128_t future;
   CHECK(femu_i128_checked_add(femu_vclock_sample(&srv->clock, femu_i128_zero()),
                               femu_i128_from_sec_nanos(2, 0U), &future));
@@ -12403,7 +12416,7 @@ static void check_task_restart_identity(femu_server_t *srv, uint16_t task_port, 
       "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
       "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
   got = loopback_exchange_eof(srv, control_port, (const uint8_t *)idle, sizeof(idle) - 1U, response, sizeof(response));
-  CHECK(got > 0U && strstr((const char *)response, "200 OK") != NULL);
+  check_task_idle_response(response, got);
   got = loopback_exchange_eof(srv, function_port, (const uint8_t *)probe, sizeof(probe) - 1U, response, sizeof(response));
   CHECK(got > 0U && strstr((const char *)response, "\"workerRegion\":\"europe-west1\",\"deliveries\":0") != NULL);
   length = snprintf(request, sizeof(request),
