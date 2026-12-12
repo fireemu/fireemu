@@ -1574,7 +1574,50 @@ static size_t rt5_hex_bytes(const char *hex, uint8_t *out, size_t cap) {
   return n;
 }
 
+/* Reproduce the Rust shallow page and first duplicate diagnostic across the former 64-name boundary. */
+static void rt5_parameter_counts(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  CHECK(rt5_do(db, "PUT", "/items.json", NULL, "{\"a\":1,\"b\":2}") == 200U);
+  FILE *rows = fopen("verification/pict/rtdb_params.tsv", "r");
+  char line[128];
+  CHECK(rows != NULL && fgets(line, sizeof(line), rows) != NULL);
+  size_t tested = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    line[strcspn(line, "\r\n")] = '\0';
+    char *cols[3];
+    CHECK(rt5_split(line, cols, 3U) == 3U);
+    size_t count = (size_t)strtoul(cols[0], NULL, 10);
+    CHECK(count > 0U && count <= 127U);
+    char meta[1024], target[1200];
+    size_t used = 0U;
+    for (size_t i = 0U; i < count; i++) {
+      int n = snprintf(meta + used, sizeof(meta) - used, "%sm%zu=x", i == 0U ? "" : "&", i);
+      CHECK(n > 0 && (size_t)n < sizeof(meta) - used);
+      used += (size_t)n;
+    }
+    bool before = strcmp(cols[1], "before") == 0, after = strcmp(cols[1], "after") == 0;
+    bool duplicate_meta = strcmp(cols[2], "metadata") == 0 || strcmp(cols[2], "both") == 0;
+    bool duplicate_limit = strcmp(cols[2], "limit") == 0 || strcmp(cols[2], "both") == 0;
+    int n = snprintf(target, sizeof(target), "/items.json?%s&%s&%s%s%s", before ? meta : "shallow=true",
+                     before ? "shallow=true" : after ? "limitToFirst=1" : meta, after ? meta : "limitToFirst=1",
+                     duplicate_meta ? "&%6D0=y" : "", duplicate_limit ? "&limitTo%46irst=2" : "");
+    CHECK(n > 0 && (size_t)n < sizeof(target));
+    unsigned status = rt5_do(db, "GET", target, NULL, NULL);
+    if (duplicate_meta) {
+      CHECK(rt5_refused(status, 400U, "Ambiguous request: the query parameter 'm0' is given more than once."));
+    } else if (duplicate_limit) {
+      CHECK(rt5_refused(status, 400U, "Ambiguous request: the query parameter 'limitToFirst' is given more than once."));
+    } else {
+      CHECK(status == 200U && rt5_body_is("{\"a\":true}"));
+    }
+    tested++;
+  }
+  CHECK(fclose(rows) == 0 && tested >= 6U);
+  rt5_end(db);
+}
+
 static FEMU_TEST_NOINLINE void test_rtdb_5_request_table(void) {
+  rt5_parameter_counts();
   FILE *fp = rt1_open_corpus("request-table.tsv");
   static char line[4096];
   static uint8_t in[1024], want[1024];
