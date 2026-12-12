@@ -1,0 +1,6 @@
+Profile	Order	Cursor	Arity
+strict	implicit	startAt	1
+emulator	implicit	endAt	1
+strict	ASCENDING	startAt	1
+strict	ASCENDING	endAt	2
+emulator	implicit	startAt	0
