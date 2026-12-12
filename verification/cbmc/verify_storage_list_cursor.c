@@ -18,6 +18,10 @@ void proof_storage_list_cursor(bool parsed, uint64_t value, size_t first, size_t
   const bool folded[] = {nondet_bool(), nondet_bool(), nondet_bool()};
   size_t start = femu_storage_empty_start(names, folded, 3U, femu_slice_from_bytes(&token, 1U));
   size_t expected = !folded[0] ? 0U : !folded[1] ? 1U : !folded[2] ? 2U : 3U;
+  const femu_slice_t empty = femu_slice_from_bytes(NULL, 0U);
+  assert(femu_storage_empty_start(NULL, NULL, 0U, empty) == 0U);
+  assert(femu_storage_empty_start(names, folded, 1U, empty) == (folded[0] ? 1U : 0U));
+  assert(femu_storage_empty_start(names, folded, 3U, empty) == expected);
   if (token == b && !folded[1]) expected = 1U;
   if (token == c && !folded[2]) expected = 2U;
   assert(start == expected);
