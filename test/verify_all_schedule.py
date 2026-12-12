@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+PROOFS = ["pict", "tla", "smt", "fstar", "pal", "cbmc"]
+PROGRAM = "test-cbmc-program"
 CHAIN = ["test", "test-asan", "test-leaks", "fuzz-replay"]
 OUTPUTS = {"tree": "FEMU_RTDB_GOLDEN_OUT", "query": "FEMU_RTDB_QUERY_GOLDEN_OUT",
            "json": "FEMU_RTDB_JSON_GOLDEN_OUT", "regex": "FEMU_RTDB_REGEX_GOLDEN_OUT"}
@@ -17,6 +19,27 @@ if [ "$1" = -q ]; then
   case "$Cli" in current) exit 0;; stale) exit 1;; *) exit 2;; esac
 fi
 echo "$1" >> called
+meet() {
+  touch "$1.started"
+  n=0
+  while [ ! -e "$2.started" ]; do
+    n=$((n+1))
+    if [ "$n" -gt 100 ]; then echo "$1" > stalled; exit 5; fi
+    sleep 0.02
+  done
+}
+case "$1" in
+  test) meet test test-cbmc-program ;;
+  test-cbmc-program)
+    meet test-cbmc-program test
+    if [ "$Fail" = test ]; then
+      # Finish last even when the build chain aborts at its first step.
+      sleep 0.25
+      touch program-joined
+    fi
+    if [ "$Program" = fail ]; then echo "program diagnostic" >&2; exit 7; fi
+    exit 0 ;;
+esac
 if [ "$ExpectOverlap" = yes ]; then
   case "$1" in
     test-asan) other=diff-test ;;
@@ -25,13 +48,7 @@ if [ "$ExpectOverlap" = yes ]; then
   esac
   if [ -n "$other" ]; then
     test -e test.done || exit 4
-    touch "$1.started"
-    n=0
-    while [ ! -e "$other.started" ]; do
-      n=$((n+1))
-      if [ "$n" -gt 100 ]; then echo "$1" > stalled; exit 5; fi
-      sleep 0.02
-    done
+    meet "$1" "$other"
   fi
 fi
 if [ "$1" = diff-test ]; then
@@ -48,13 +65,13 @@ touch "$1.done"
 """
 
 
-def run(case):
+def run(case, via_make=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         scripts = root / "scripts"
         scripts.mkdir()
         shutil.copyfile(ROOT / "scripts/verify-all.sh", scripts / "verify-all.sh")
-        for layer in ["pict", "smt", "tla", "cbmc", "fstar", "pal"]:
+        for layer in PROOFS:
             (scripts / f"verify-{layer}.sh").write_text(
                 'test "$Fail" != proof\n' if layer == "pal" else "exit 0\n")
         make = root / "make"
@@ -71,8 +88,14 @@ def run(case):
             env[OUTPUTS[case["Golden"]]] = "" if case["Golden"] == "json" else "golden.tsv"
         overlap = case["Mode"] == "overlap" and case["Cli"] == "current" and case["Golden"] == "none"
         env["ExpectOverlap"] = "yes" if overlap else "no"
-        result = subprocess.run(["sh", "scripts/verify-all.sh"], cwd=root, env=env,
+        command = ["sh", "scripts/verify-all.sh"]
+        if via_make:
+            # Only the outer make is real. A serial prerequisite would run outside the driver.
+            shutil.copyfile(ROOT / "Makefile", root / "Makefile")
+            command = [shutil.which("make"), "verify-all"]
+        result = subprocess.run(command, cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
+        assert (root / "called").exists(), (case, result)
         failure = case["Fail"]
         expected = CHAIN[:CHAIN.index(failure)+1] if failure in CHAIN else CHAIN.copy()
         diff = failure not in CHAIN or (overlap and failure != "test")
@@ -80,6 +103,10 @@ def run(case):
             expected.append("diff-test")
         called = (root / "called").read_text().splitlines()
         assert not (root / "stalled").exists(), (case, "no overlap", called)
+        assert called.count(PROGRAM) == 1, (case, called)
+        called.remove(PROGRAM)
+        if failure == "test":
+            assert (root / "program-joined").exists(), (case, "program check left running")
         if overlap and failure == "test-asan":
             assert (root / "joined").exists(), (case, "oracle left running")
         assert sorted(called) == sorted(expected), (case, called, expected)
@@ -88,12 +115,19 @@ def run(case):
             assert called == expected, (case, called)
         statuses = dict(line.split()[:2] for line in result.stdout.splitlines()
                         if line.startswith((*CHAIN, "diff-test", "verify-")) and not line.startswith("verify-all"))
-        assert len(statuses) == 11, (case, result)
+        assert list(statuses) == [f"verify-{p}" for p in PROOFS] + [PROGRAM, *CHAIN, "diff-test"], (case, result)
+        for layer in PROOFS:
+            wanted = "FAILED" if layer == "pal" and failure == "proof" else "ok"
+            assert statuses[f"verify-{layer}"] == wanted, (case, layer, result)
+        program_failed = case["Program"] == "fail"
+        assert statuses[PROGRAM] == ("FAILED" if program_failed else "ok"), (case, result)
+        assert result.stdout.count("program diagnostic") == int(program_failed), (case, result)
         for layer in CHAIN + ["diff-test"]:
             failed = layer == failure or (layer == "diff-test" and case["Diff"] == "fail")
             wanted = "SKIPPED" if layer not in expected else "FAILED" if failed else "ok"
             assert statuses[layer] == wanted, (case, layer, result)
-        assert result.returncode == int(failure != "none" or case["Diff"] == "fail"), (case, result)
+        failed = failure != "none" or case["Diff"] == "fail" or program_failed
+        assert result.returncode == int(failed), (case, result)
         assert not list((root / "build").iterdir())
 
 
@@ -102,4 +136,5 @@ if __name__ == "__main__":
         cases = list(csv.DictReader(table, delimiter="\t"))
     for case in cases:
         run(case)
+    run(cases[0], via_make=True)
     print(f"All {len(cases)} verification schedules passed.")

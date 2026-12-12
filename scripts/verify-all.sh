@@ -7,7 +7,7 @@
 # 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
 # The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 pass_args=""
 for arg in "$@"; do
@@ -96,6 +96,9 @@ for layer in tla smt fstar pal cbmc; do
   run_layer "verify-$layer" sh "scripts/verify-$layer.sh" $pass_args &
   pids="$pids $!"
 done
+# The program tests use private temporary directories and only read the checked-in inputs.
+run_layer test-cbmc-program make test-cbmc-program &
+pids="$pids $!"
 run_make_chain &
 pids="$pids $!"
 for pid in $pids; do
@@ -104,7 +107,7 @@ done
 pids=""
 
 failed=0
-for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan test-leaks fuzz-replay diff-test; do
+for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test-cbmc-program test test-asan test-leaks fuzz-replay diff-test; do
   if [ ! -f "$logs/$name.status" ]; then
     printf '%-14s SKIPPED (an earlier build step failed)\n' "$name"
     failed=1

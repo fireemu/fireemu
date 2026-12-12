@@ -408,7 +408,7 @@ test-cbmc-program:
 	python3 -B test/cbmc_program_scan.py
 	python3 -B test/cbmc_program_cache.py
 
-verify-all: test-cbmc-program
+verify-all:
 	sh scripts/verify-all.sh $(VERIFY_ARGS)
 
 # The same gates one after another (plain make dependencies; useful when debugging a single failing layer).
