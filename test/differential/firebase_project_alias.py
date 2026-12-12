@@ -39,7 +39,14 @@ def settings(root, row, custom=None):
     cfg.write_text(json.dumps(canonical))
     args = [] if row["Source"] in ("solo", "bare") else ["--config", cfg]
     if not local and row["Source"] != "linked":
-        args.extend(["--firebase-json", project])
+        supplied = project
+        if "RcPathBytes" in row:
+            # Keep the on-disk fixture short while sending a long path to both CLIs.
+            project = folder / "x"
+            suffix = folder.name + "/"
+            separators = row["RcPathBytes"] - len("." + suffix + ".firebaserc")
+            supplied = "." + "/" * separators + suffix + project.name
+        args.extend(["--firebase-json", supplied])
     requested = FLAGS.get(row["Project"])
     if requested is not None:
         args.extend(["--project", requested])
@@ -96,6 +103,8 @@ def observe(binary, reference, row, custom=None):
                                     "must be a string", "does not parse",
                                     "no .firebaserc", "storage is required"):
                             if key in error:
+                                if key == "does not parse" and row["Source"] in ("bare", "configOnly"):
+                                    return ("rejected", error.partition(" does not parse")[0])
                                 return ("rejected", key)
                         return ("rejected", "other")
                     assert time.monotonic() < deadline, (binary, row)
@@ -148,6 +157,11 @@ def main(native, reference):
             expected = ("started", PROJECTS.get(FLAGS.get(row["Project"], "default"), "demo-literal"))
         compare(row, expected=expected)
     alias = {"Mapping": "valid", "Source": "flag", "Project": "named", "Service": "auth", "Canonical": "set"}
+    # A short Firebase file name leaves less space for its sibling than the sibling name needs.
+    for length in (1023, 1024, 1033):
+        compare({**alias, "RcPathBytes": length})
+    for source in ("bare", "configOnly"):
+        compare({**alias, "Source": source, "Mapping": "malformed"}, expected=("rejected", "error: ./.firebaserc"))
     for bad in ["", "p" * 64, "demo-x\x00extra", "demo-x\n", "-head", "tail-", "Capital"]:
         compare(alias, ({"projects": {"staging": bad}}, {}), ("rejected", "invalid project"))
     compare(alias, ('{"a":1}\x00', {}), ("rejected", "does not parse"))
