@@ -140,7 +140,7 @@ jobs:
         with:
           name: benchmark-latest-resolved
           path: resolved-bundle
-      - uses: pnpm/action-setup@v4.3.0
+      - uses: pnpm/action-setup@v6.1.1
         with:
           version: ${{ env.PNPM_VERSION }}
       - uses: actions/setup-node@v4.4.0
