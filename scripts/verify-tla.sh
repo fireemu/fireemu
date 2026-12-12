@@ -308,6 +308,13 @@ schedule_tlc_violation PubSubTransport retry NoRetry
 schedule_tlc_violation PubSubTransport fresh Reuse
 schedule_tlc StorageUploadMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadMetadata unchecked Admission
+schedule_tlc ListenFilter "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenFilter widen Matching
+schedule_tlc AuthAdminQuery "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthAdminQuery paging Complete
+schedule_tlc_violation AuthAdminQuery expression Rejected
+schedule_tlc AppCheckConfigText "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckConfigText truncate CompleteMessage
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"

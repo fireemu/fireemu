@@ -764,3 +764,11 @@ Both Auth profiles apply valid import options and preserve supported creation an
 The SAML atomic-create harness calls the same store helper as the service, with a store pointer in place of the full service record. The proof covers the provider and sequence writes together. Its scope excludes HTTP parsing and unused service callbacks. The dependency change preserved all 2,697 reachable properties and 76,668 expanded assertions after normalization of object names, type labels and source positions.
 
 Storage checks the effective content type after the GCS JSON and upload header selection. PAL checks the ASCII byte predicate and CBMC compares header acceptance and metadata validation through eight bytes. StorageUploadMetadata checks admission before a URL can be issued. PubSubTransport models sequential requests on two connections, closure before process exit and the absence of automatic retry.
+
+## Filtered listeners, account queries and configuration diagnostics
+
+WebChannel passes a single field filter to the shared Listen engine. PAL and CBMC verify field presence, operator range and value presence. ListenFilter checks the membership transitions of a filtered listener. The Rust CLI comparison covers initial documents for ten operators and updates, exclusion, reentry and deletion for equality on WebChannel and gRPC. This coverage does not establish support for arbitrary compound queries.
+
+The emulator profile of the two Auth administrative query routes rejects nonempty expressions and returns the complete result in UID order. PAL verifies mode selection. CBMC compares JSON field types, array lengths and ordering strings of at most five bytes. AuthAdminQuery models expression rejection and complete enumeration. The Rust comparison covers the HTTP and store behavior, including strict and exact profiles. The email-link and fixture provider comparisons also check case expansion and the persisted address.
+
+App Check configuration diagnostics preserve long keys and escape control and formatting characters. PAL checks scalar classification. The bounded formatter harness and AppCheckConfigText model cover the construction of a complete diagnostic. CLI tests compare the output with the reference implementation.
