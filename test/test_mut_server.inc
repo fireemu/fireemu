@@ -1072,6 +1072,7 @@ static FEMU_TEST_NOINLINE void test_mut_server_listen_backlog(void) {
   CHECK(femu_listen_backlog_take(&q, &used, 7U, &data, &len));
   CHECK(len == 7U && memcmp(data, two, len) == 0 && q && !q->waiting && q->start == 7U);
   free(data);
+  CHECK(fseek(q->file, 0L, SEEK_SET) == 0);
   CHECK(femu_listen_backlog_put(&q, &used, last, sizeof(last), ms_listen_file_failure));
   CHECK(q->start == 7U && q->end == 18U && used == 27U);
   CHECK(femu_listen_backlog_take(&q, &used, 5U, &data, &len));
@@ -1082,14 +1083,30 @@ static FEMU_TEST_NOINLINE void test_mut_server_listen_backlog(void) {
   free(data);
   femu_listen_backlog_drop(&q, &used);
   CHECK(used == 9U);
-  static const uint8_t invalid[][5] = {{0, 0, 0, 0, 1}, {1, 0, 0, 0, 0}, {0, 255, 255, 255, 255}};
-  for (size_t i = 0U; i < 3U; i++) {
+  static const uint8_t invalid[][5] = {
+      {0, 0, 0, 0, 1}, {1, 0, 0, 0, 0}, {0, 255, 255, 255, 255},
+      {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}};
+  for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
     CHECK(femu_listen_backlog_put(&q, &used, invalid[i], 5U, tmpfile));
     CHECK(!femu_listen_backlog_take(&q, &used, SIZE_MAX, &data, &len));
     CHECK(!data && !len && used == 14U && q && q->start == 0U);
     femu_listen_backlog_drop(&q, &used);
     CHECK(!q && used == 9U);
   }
+  for (size_t n = 256U; n <= 65536U; n *= 256U) {
+    uint8_t *frame = (uint8_t *)calloc(n + 5U, 1U);
+    CHECK(frame);
+    frame[n == 256U ? 3U : 2U] = 1U;
+    frame[n + 4U] = 155U;
+    CHECK(femu_listen_backlog_put(&q, &used, frame, n + 5U, tmpfile));
+    CHECK(femu_listen_backlog_take(&q, &used, n + 5U, &data, &len));
+    CHECK(!q && len == n + 5U && used == 9U && memcmp(frame, data, len) == 0);
+    free(frame);
+    free(data);
+  }
+  CHECK(femu_listen_backlog_put(&q, &used, two, sizeof(two), tmpfile));
+  femu_listen_backlog_drop(&q, NULL);
+  CHECK(!q);
   used = FEMU_LISTEN_FILE_BUDGET - sizeof(last);
   CHECK(femu_listen_backlog_put(&q, &used, last, sizeof(last), tmpfile));
   CHECK(used == FEMU_LISTEN_FILE_BUDGET && !femu_listen_backlog_put(&q, &used, last, sizeof(last), tmpfile));

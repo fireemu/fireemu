@@ -20,8 +20,17 @@ static inline bool femu_listen_record_fits(uint64_t used, uint64_t payload, uint
   return payload >= 5U && payload <= 16777216U && payload <= limit && used <= limit - payload;
 }
 
+/* Never recalculate a snapshot while it still has unsent data. */
+static inline bool femu_listen_defer_refresh(size_t sent, size_t buffered, bool stored)
+  _requires(sent <= buffered)
+  _ensures(return == (stored || buffered - sent > 0))
+{
+  return stored || sent < buffered;
+}
+
 #ifndef C2PULSE
 #include <stdio.h>
+#include "FemuWireSpec.h"
 #include <stdlib.h>
 
 #define FEMU_LISTEN_BLOCK_BYTES (16U * 1024U * 1024U)
@@ -76,9 +85,11 @@ static inline bool femu_listen_backlog_take(femu_listen_backlog_t **owner, uint6
   *len = 0U;
   if (!q || fseek(q->file, (long)q->start, SEEK_SET) != 0 ||
       fread(header, 1U, sizeof(header), q->file) != sizeof(header) || header[0] != 0U) return false;
-  uint64_t size = 5ULL + ((uint64_t)header[1] << 24U) + ((uint64_t)header[2] << 16U) +
-                  ((uint64_t)header[3] << 8U) + header[4];
-  if (!femu_listen_record_fits(q->start, size, q->end) || size > SIZE_MAX) return false;
+  uint64_t size = 5ULL + FemuWireSpec_pack_be32(header[1], header[2], header[3], header[4]);
+  if (!femu_listen_record_fits(q->start, size, q->end)) return false;
+#if SIZE_MAX < FEMU_LISTEN_BLOCK_BYTES
+  if (size > SIZE_MAX) return false;
+#endif
   q->waiting = size > available ? (size_t)size : 0U;
   if (q->waiting) return true;
   uint8_t *block = (uint8_t *)malloc((size_t)size);

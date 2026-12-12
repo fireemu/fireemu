@@ -286,6 +286,10 @@ schedule_tlc ListenRefresh "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenRefresh Overbook Credit
 schedule_tlc_violation ListenRefresh Reorder Ordered
 schedule_tlc_violation ListenRefresh Leak Retained
+schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenCoalescing Forget FinalValue
+schedule_tlc_violation ListenCoalescing Mix Snapshot
+schedule_tlc_violation ListenCoalescing Revive Cancelled
 schedule_tlc StorageUploadType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadType late RuleInput
 schedule_tlc_violation StorageUploadType stale FinalizedType
