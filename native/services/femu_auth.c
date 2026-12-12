@@ -1,6 +1,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
 #include "femu_auth_accounts_document.h"
+#include "femu_auth_factor_year.h"
 #include "femu_auth_artifact_providers.h"
 #include "femu_auth_stored_json.h"
 #include "femu_json_attributes.h"
@@ -806,6 +807,29 @@ static void auth_mfa_display_order(size_t count, const femu_i128_t *times, const
   }
 }
 
+/* The public date can be empty at either end of the four-digit UTC range. */
+static bool auth_factor_instant(const femu_json_val_t *factor, femu_i128_t *when) {
+  femu_slice_t text = auth_json_str_member(factor, "enrolledAt");
+  if (text.len != 0U) return femu_parse_rfc3339(text, when, NULL) == FEMU_CLOCK_OK;
+  int64_t sec, nanos;
+  if (!auth_json_int_member(factor, "utcSeconds", &sec) || femu_auth_factor_edge(sec) == 0U ||
+      !auth_json_int_member(factor, "utcNanos", &nanos) || nanos < 0 || nanos >= 1000000000LL) return false;
+  *when = femu_i128_from_sec_nanos(sec, (uint32_t)nanos);
+  return true;
+}
+
+static size_t auth_factor_export_time(femu_i128_t when, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(when);
+  uint32_t edge = femu_auth_factor_edge(ts.seconds);
+  if (edge == 0U) return auth_format_millis_rfc3339(auth_timestamp_millis(ts), false, out);
+  int64_t midnight = edge == 1U ? -62167305600LL : 253402300800LL;
+  unsigned seconds = (unsigned)(ts.seconds - midnight);
+  int n = snprintf(out, FEMU_RFC3339_MAX_BYTES + 8U, "%sT%02u:%02u:%02u.%03uZ",
+                   edge == 1U ? "-001-12-31" : "10000-01-01", seconds / 3600U, seconds / 60U % 60U,
+                   seconds % 60U, (unsigned)(ts.nanos / 1000000U));
+  return n > 0 && (size_t)n < FEMU_RFC3339_MAX_BYTES + 8U ? (size_t)n : 0U;
+}
+
 /* Rust collects TOTP before phone factors, then performs a stable sort by enrollment instant. */
 static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bool redacted) {
   size_t count = factors != NULL ? factors->u.array_val.count : 0U;
@@ -817,7 +841,7 @@ static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bo
   if (sortable) {
     for (size_t i = 0U; i < count; i++) {
       const femu_json_val_t *f = &factors->u.array_val.items[i];
-      valid[i] = femu_parse_rfc3339(auth_json_str_member(f, "enrolledAt"), &times[i], NULL) == FEMU_CLOCK_OK;
+      valid[i] = auth_factor_instant(f, &times[i]);
       phone[i] = auth_json_str_member(f, "phoneInfo").ptr != NULL;
     }
     auth_mfa_display_order(count, times, valid, phone, order);
@@ -859,8 +883,8 @@ static bool auth_put_artifact_mfa_info(femu_sbuf_t *b, const femu_json_val_t *fa
       if ((phone.ptr == NULL) != (pass == 1U)) continue;
       femu_i128_t when;
       char text[FEMU_RFC3339_MAX_BYTES + 8U];
-      if (femu_parse_rfc3339(auth_json_str_member(factor, "enrolledAt"), &when, NULL) != FEMU_CLOCK_OK) return false;
-      size_t len = auth_format_millis_rfc3339(auth_instant_millis(when), false, text);
+      if (!auth_factor_instant(factor, &when)) return false;
+      size_t len = auth_factor_export_time(when, text);
       if (len == 0U) return false;
       if (comma) (void)femu_sbuf_put_byte(b, ',');
       comma = true;
@@ -4863,6 +4887,14 @@ static void auth_put_stored_phone_factor(femu_sbuf_t *b,
   }
   (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes((const uint8_t *)when, when_len));
+  if (when_len == 0U) {
+    femu_timestamp_t ts = femu_services_i128_to_ts(enrolled_at);
+    if (femu_auth_factor_edge(ts.seconds) != 0U) {
+      char parts[96];
+      (void)snprintf(parts, sizeof(parts), ",\"utcSeconds\":%" PRId64 ",\"utcNanos\":%u", ts.seconds, (unsigned)ts.nanos);
+      (void)femu_sbuf_puts(b, parts);
+    }
+  }
   (void)femu_sbuf_puts(b, ",\"phoneInfo\":");
   (void)femu_sbuf_put_json_str(b, phone);
   (void)femu_sbuf_put_byte(b, '}');
