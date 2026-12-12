@@ -1,11 +1,16 @@
 #include "femu_firebase_json.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include "femu_fs_rest_json_syntax.h"
 #include "femu_json.h"
 #include "femu_config_port_source.h"
 #include "femu_project_selection.h"
@@ -280,7 +285,59 @@ static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const
   return true;
 }
 
-bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb,
+/* The general discovery pass skips a writable working directory before looking for configuration files.
+ * The separate alias lookup then reports its own refusal if a regular .firebaserc exists. */
+static void fbj_discovery_warning(const char *directory, uint32_t action) {
+  bool alias = action != FEMU_PROJECT_FILE_ABSENT;
+  const char *suffix = alias ? (strcmp(directory, "/") == 0 ? ".firebaserc" : "/.firebaserc") : "";
+  fprintf(stderr, "warning: config discovery skipped %s%s: it ", directory, suffix);
+  if (!alias) fputs("can be written by any user, so it is not searched", stderr);
+  else if (action == FEMU_PROJECT_DIRECTORY_UNKNOWN) fputs("is in a directory that cannot be inspected", stderr);
+  else if (action == FEMU_PROJECT_DIRECTORY_WRITABLE) fprintf(stderr, "is in %s, which can be written by any user", directory);
+  else fputs("can be written by any user", stderr);
+  const char *instead = alias ? "the project is not taken from it (pass --project)" : "the built-in defaults apply";
+  fprintf(stderr, ", so it may have been put there by someone else; %s. Load a file explicitly with --config or --firebase-json, or pass --no-config-discovery to silence this warning\n", instead);
+}
+
+/* Match config_discovery::open. Follow ordinary links, inspect the opened handle and keep it for the read. */
+static FILE *fbj_open_project_file(const char *path, bool discovered) {
+  char cwd[PATH_MAX];
+  struct stat directory, file;
+  bool inspected = discovered && stat(".", &directory) == 0;
+  bool writable = inspected && (directory.st_mode & S_IWOTH) != 0;
+  if (discovered && (getcwd(cwd, sizeof(cwd)) == NULL || femu_utf8_has_control_char(femu_slice_from_cstr(cwd)))) {
+    strcpy(cwd, ".");
+  }
+  if (writable) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) return NULL;
+  bool regular = fstat(fd, &file) == 0 && S_ISREG(file.st_mode);
+  uint32_t action = femu_project_file_action(regular, discovered, inspected, writable, regular && (file.st_mode & S_IWOTH) != 0);
+  FILE *fp = NULL;
+  if (action == FEMU_PROJECT_FILE_READ) fp = fdopen(fd, "rb");
+  else if (action != FEMU_PROJECT_FILE_ABSENT) fbj_discovery_warning(cwd, action);
+  if (fp == NULL) close(fd);
+  return fp;
+}
+
+/* Rust reports the first invalid scalar, distinguishing an unfinished final sequence from a bad byte. */
+static bool fbj_discovered_utf8_error(fbj_ctx_t *c, const char *path, const uint8_t *text, size_t n) {
+  size_t at = 0U;
+  while (at < n) {
+    size_t width = femu_utf8_step(text, n, at);
+    if (width == 0U) {
+      size_t bytes = femu_fs_json_invalid_utf8_prefix(text, n, at);
+      if (bytes == n - at && text[at] >= 0xc2U && text[at] <= 0xf4U) {
+        return fbj_fail(c, "cannot read %s: incomplete utf-8 byte sequence from index %zu", path, at);
+      }
+      return fbj_fail(c, "cannot read %s: invalid utf-8 sequence of %zu bytes from index %zu", path, bytes, at);
+    }
+    at += width;
+  }
+  return fbj_fail(c, "cannot read %s: invalid utf-8", path);
+}
+
+bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap) {
   fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
@@ -291,8 +348,7 @@ bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_fi
   if (!femu_firebase_json_join(firebase_path != NULL ? firebase_path : ".", rc_name, path, sizeof(path))) {
     return fbj_fail(&c, "the .firebaserc path is too long");
   }
-  /* Like read_firebaserc, treat unreadable or non-UTF-8 files as absent. Invalid JSON is a startup error. */
-  FILE *fp = fopen(path, "rb");
+  FILE *fp = fbj_open_project_file(path, discovered);
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) {
     if (fp != NULL) fclose(fp);
@@ -302,13 +358,20 @@ bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_fi
   const femu_json_val_t *root = NULL;
   bool ok = true;
   if (fp != NULL) {
-    uint8_t *text = (uint8_t *)femu_arena_alloc(&arena, FEMU_FIREBASE_JSON_MAX_BYTES + 1U);
-    size_t n = text == NULL ? 0U : fread(text, 1U, FEMU_FIREBASE_JSON_MAX_BYTES + 1U, fp);
-    bool readable = !ferror(fp);
+    const size_t limit = discovered ? 16U * 1024U * 1024U : FEMU_FIREBASE_JSON_MAX_BYTES;
+    uint8_t *text = (uint8_t *)femu_arena_alloc(&arena, limit + 1U);
+    size_t n = text == NULL ? 0U : fread(text, 1U, limit + 1U, fp);
+    int read_error = ferror(fp) ? errno : 0;
     fclose(fp);
     if (text == NULL) ok = fbj_fail(&c, ".firebaserc: out of memory");
-    else if (n > FEMU_FIREBASE_JSON_MAX_BYTES) ok = fbj_fail(&c, ".firebaserc is larger than %u bytes", FEMU_FIREBASE_JSON_MAX_BYTES);
-    else if (readable && femu_utf8_validate(text, n)) {
+    else if (read_error != 0) {
+      if (discovered) ok = fbj_fail(&c, "cannot read %s: %s (os error %d)", path, strerror(read_error), read_error);
+    } else if (n > limit) {
+      if (discovered) ok = fbj_fail(&c, "cannot read %s: it is larger than 16 MiB, the most a discovered configuration file may hold", path);
+      else ok = fbj_fail(&c, ".firebaserc is larger than %u bytes", FEMU_FIREBASE_JSON_MAX_BYTES);
+    } else if (!femu_utf8_validate(text, n)) {
+      if (discovered) ok = fbj_discovered_utf8_error(&c, path, text, n);
+    } else {
       femu_slice_t json = femu_slice_from_bytes(text, n);
       if (femu_json_parse_unsigned(json, &arena, (femu_json_parse_opts_t){127U, false}, &document) != FEMU_JSON_OK) {
         ok = fbj_fail(&c, "%s does not parse", path);
