@@ -21,6 +21,7 @@ FUTURE = "2026-02-01T10:00:00Z"
 FIXTURE = """
 const {appendFileSync, existsSync} = require("node:fs");
 const {onTaskDispatched} = require("firebase-functions/v2/tasks");
+const {onSchedule} = require("firebase-functions/v2/scheduler");
 const wake = new Int32Array(new SharedArrayBuffer(4));
 exports.mQueue = onTaskDispatched({
   rateLimits: {maxConcurrentDispatches: 1, maxDispatchesPerSecond: 500},
@@ -31,6 +32,9 @@ exports.mQueue = onTaskDispatched({
     while (!existsSync(state + "/release")) await Atomics.waitAsync(wake, 0, 0, 10).value;
     throw new Error("retry once");
   }
+});
+exports.scheduled = onSchedule({schedule: "0 0 1 1 *", timeZone: "UTC"}, () => {
+  appendFileSync(state + "/scheduled", "1");
 });
 exports.peer = onTaskDispatched({rateLimits: {maxDispatchesPerSecond: 2}}, () => {
   appendFileSync(state + "/peer", "1");
@@ -80,12 +84,12 @@ def exercise(descriptor, read, root, profile, rows):
         assert entry["pendingTaskCount"] == len(entry["pendingTasks"])
         return entry["pendingTasks"]
 
-    def enqueue(queue, task_id):
+    def enqueue(queue, task_id, due=FUTURE):
         path = PREFIX + queue + "/tasks"
         name = path + "/" + task_id
         encoded = base64.b64encode(json.dumps({"data": {"id": task_id}}).encode()).decode()
         status, _, body = call(tasks, "/" + path, None, method="POST", payload={"task": {
-            "name": name, "scheduleTime": FUTURE, "httpRequest": {"body": encoded},
+            "name": name, "scheduleTime": due, "httpRequest": {"body": encoded},
         }})
         assert status == 200, body
         return {"id": task_id, "name": name, "scheduleTime": body.get("task", body)["scheduleTime"], "runNow": False}
@@ -101,13 +105,17 @@ def exercise(descriptor, read, root, profile, rows):
 
     # The inventory helper enqueues two tasks at different future instants before calling us.
     first, second = pending("mQueue")
+    assert command("/functions/scheduled:run", {}) == {"function": "scheduled", "enqueued": True}
+    wait_for((root / "scheduled").exists, "manual schedule alongside queue functions")
     foreign = enqueue("peer", first["id"])
     rate_limited = enqueue("peer", "throttled")
+    due = enqueue("peer", "at-boundary", "2026-02-01T08:00:01Z")
     run({"task": "throttled"}, 1, "peer")
-    assert pending("peer") == [foreign, {**rate_limited, "runNow": True}]
+    assert pending("peer") == [foreign, {**rate_limited, "runNow": True}, due]
     assert not (root / "peer").exists()
     command("/clock:advance", {"seconds": 1})
-    wait_for((root / "peer").exists, "rate token refill")
+    wait_for(lambda: (root / "peer").exists() and (root / "peer").read_text() == "11",
+             "rate token refill and ordinary dispatch at exact scheduleTime")
     assert pending("peer") == [foreign]
 
     run(b'{"task":', error="malformed")
@@ -119,7 +127,10 @@ def exercise(descriptor, read, root, profile, rows):
         assert task["scheduleTime"] == task["lastAttempt"]["scheduleTime"] == first["scheduleTime"]
         results.append(task["firstAttempt"])
 
-    waiting = [second]
+    single = enqueue("mQueue", "x")
+    run({"task": single["name"][:-1]}, error="missing")
+    run({"task": single["name"]}, 1)
+    waiting = [second, {**single, "runNow": True}]
     for row in rows:
         task_id = f"r{rng.getrandbits(32):08x}"
         if row["Length"] == "max":
@@ -150,12 +161,15 @@ def exercise(descriptor, read, root, profile, rows):
             assert task["scheduleTime"] == record["scheduleTime"] and "dispatchCount" not in task
         results.append(actual)
 
+    # Fill the initial 32 outbox slots, including the held callback and the other queue's task.
+    while len(waiting) < 30:
+        waiting.append(enqueue("mQueue", f"tail-{len(waiting)}"))
     run({}, sum(not item["runNow"] for item in waiting))
     run({"task": None}, 0)
     run(b"", 0)
     assert runs() == [["z-job", 0]]
     (root / "release").touch()
-    wait_for(lambda: len(read()[1]["history"]) >= 2, "first failure and peer completion")
+    wait_for(lambda: any(entry["function"] == "mQueue" for entry in read()[1]["history"]), "first failure")
     run({"task": "z-job"}, error="missing")
     run({}, 0)
     command("/clock:advance", {"seconds": 1})
@@ -167,7 +181,8 @@ def exercise(descriptor, read, root, profile, rows):
     assert callbacks[:2] == [["z-job", 0], ["z-job", 1]]
     assert callbacks[2:] == [[item["id"], 0] for item in waiting]
     assert pending("mQueue") == [] and pending("peer") == [foreign]
-    assert (root / "peer").read_text() == "1"
+    assert (root / "peer").read_text() == "11"
+    assert (root / "scheduled").read_text() == "1"
     return results + [callbacks]
 
 
