@@ -14,6 +14,7 @@
 #include "femu_listen_filter.h"
 #include "femu_listen_backlog.h"
 #include "femu_fs_sum_pal.h"
+#include "femu_fs_aggregation_order.h"
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
@@ -4372,6 +4373,12 @@ static int cmp_query_cand(const void *a, const void *b) {
   return femu_slice_cmp(ca->composite_sort_key, cb->composite_sort_key);
 }
 
+static int cmp_query_path(const void *a, const void *b) {
+  const query_cand_t *ca = (const query_cand_t *)a;
+  const query_cand_t *cb = (const query_cand_t *)b;
+  return femu_fs_path_order(ca->doc.name, cb->doc.name);
+}
+
 static bool cursor_allows_key(femu_slice_t doc_skey,
                               femu_slice_t cur_skey,
                               bool is_start,
@@ -5647,20 +5654,21 @@ static femu_svc_err_t fs_prepare_query_order(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
-                                           femu_slice_t project_id,
-                                           femu_slice_t database_id,
-                                           const femu_structured_query_t *query,
-                                           const femu_cow_btree_t *read_tree_override,
-                                           bool apply_select,
-                                           bool rest_run_query,
-                                           const femu_cel_auth_t *auth,
-                                           bool bypass_rules,
-                                           femu_i128_t now,
-                                           femu_arena_t *arena,
-                                           femu_fs_doc_t **out_docs,
-                                           size_t *out_count,
-                                           size_t *out_skipped) {
+static femu_svc_err_t fs_consume_query(femu_services_t *svc,
+                                       femu_slice_t project_id,
+                                       femu_slice_t database_id,
+                                       const femu_structured_query_t *query,
+                                       const femu_cow_btree_t *read_tree_override,
+                                       bool apply_select,
+                                       bool rest_run_query,
+                                       const femu_cel_auth_t *auth,
+                                       bool bypass_rules,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena,
+                                       femu_fs_doc_t **out_docs,
+                                       size_t *out_count,
+                                       size_t *out_skipped,
+                                       bool aggregate) {
   if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
@@ -5765,7 +5773,12 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
   }
 
   if (sctx.count > 1U) {
-    qsort(sctx.cands, sctx.count, sizeof(query_cand_t), cmp_query_cand);
+    if (!femu_fs_fold_scan_order(aggregate, query->find_nearest.present, query->has_limit, query->offset)) {
+      qsort(sctx.cands, sctx.count, sizeof(query_cand_t), cmp_query_cand);
+    } else if (query->all_descendants || query->collection_id.len == 0U) {
+      /* Different parents can sort differently as path components and as slash-delimited keys. */
+      qsort(sctx.cands, sctx.count, sizeof(query_cand_t), cmp_query_path);
+    }
   }
 
   femu_fs_doc_t *stage_arr = NULL;
@@ -5979,6 +5992,24 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
+                                           femu_slice_t project_id,
+                                           femu_slice_t database_id,
+                                           const femu_structured_query_t *query,
+                                           const femu_cow_btree_t *read_tree_override,
+                                           bool apply_select,
+                                           bool rest_run_query,
+                                           const femu_cel_auth_t *auth,
+                                           bool bypass_rules,
+                                           femu_i128_t now,
+                                           femu_arena_t *arena,
+                                           femu_fs_doc_t **out_docs,
+                                           size_t *out_count,
+                                           size_t *out_skipped) {
+  return fs_consume_query(svc, project_id, database_id, query, read_tree_override, apply_select, rest_run_query,
+                          auth, bypass_rules, now, arena, out_docs, out_count, out_skipped, false);
+}
+
 femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
                                  femu_slice_t project_id,
                                  femu_slice_t database_id,
@@ -6077,16 +6108,10 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
   }
 
   /* Validate cursor arity against explicit `order_by` BEFORE appending aggregation fields (`store.rs:387-395`) */
-  if (query->order_count > 0U) {
-    if ((query->start_at.present && query->start_at.value_count > query->order_count) ||
-        (query->end_at.present && query->end_at.value_count > query->order_count)) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
-  } else {
-    if ((query->start_at.present && query->start_at.value_count > 1U) ||
-        (query->end_at.present && query->end_at.value_count > 1U)) {
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
+  if (!femu_fs_aggregate_cursor_fits(query->order_count,
+                                     query->start_at.present ? query->start_at.value_count : 0U,
+                                     query->end_at.present ? query->end_at.value_count : 0U)) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cursor has too many values.");
   }
 
   *out_norm_q = *query;
@@ -6142,7 +6167,7 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
     for (size_t k = 0U; k < n_ord; k++) {
       if (femu_slice_eq(norm_orders[k].field_path, femu_slice_from_cstr("__name__")) &&
           k + 1U < n_ord) {
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "order by clause cannot contain more fields after the key");
       }
     }
     out_norm_q->order_by = norm_orders;
@@ -6898,9 +6923,9 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   bool zero_count = fs_all_counts_capped_at_zero(aggs, agg_count);
-  femu_svc_err_t qerr = femu_fs_run_query_ex(
+  femu_svc_err_t qerr = fs_consume_query(
       svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, false, auth, bypass_rules,
-      now, arena, zero_count ? NULL : &docs, &dcnt, NULL);
+      now, arena, zero_count ? NULL : &docs, &dcnt, NULL, true);
   if (qerr != FEMU_SVC_OK) return qerr;
 
   femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, agg_count * sizeof(femu_map_entry_t));

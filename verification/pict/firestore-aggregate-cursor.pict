@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Order: implicit, ASCENDING
+Cursor: startAt, endAt
+Arity: 0, 1, 2

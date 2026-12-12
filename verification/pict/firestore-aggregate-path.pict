@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Values: Cancel, Tail, Reverse
+Order: implicit, ASCENDING, DESCENDING, name, last
+Window: all, zero, limit, offset
+Scope: direct, group
+IF [Profile] = "strict" THEN [Scope] = "direct";

@@ -9,6 +9,9 @@ from firestore_create_collection_id import DOCS, RESOURCE, request, server
 MAX = 2**63 - 1
 MIN = -(2**63)
 VALUES = {
+    "Cancel": (1e16, -1e16, 1.0),
+    "Tail": (1.0, 1e16, -1e16),
+    "Reverse": (-1e16, 1e16, 1.0),
     "PositiveCancel": (MAX, 1, -MAX),
     "NegativeCancel": (MIN, -1, MAX),
     "FinalTie": (MAX, 1025),
@@ -34,8 +37,11 @@ def run(binary, profile, reference, rows):
         for number, row in enumerate(rows):
             collection = f"sumcases{number}"
             values = VALUES[row["Values"]]
+            group = row.get("Scope") == "group"
+            paths = [f"parent/{part}/{collection}/k" for part in ("0", "a", "a-")] if group else [
+                f"{collection}/{index}" for index in range(len(values))]
             if values:
-                writes = [{"update": {"name": f"{RESOURCE}/{collection}/{index}",
+                writes = [{"update": {"name": f"{RESOURCE}/{paths[index]}",
                                       "fields": {"x": encode(value)}}}
                           for index, value in enumerate(values)]
                 status, response = request(host, "POST", DOCS + ":commit", {"writes": writes})
@@ -45,7 +51,7 @@ def run(binary, profile, reference, rows):
                     "structuredQuery": {
                         "from": [{"collectionId": collection}],
                         "orderBy": [{"field": {"fieldPath": "x"}, "direction": row["Order"]}],
-                        "limit": 4,
+                        "limit": row.get("Take", 4),
                     },
                     "aggregations": [
                         {"alias": "s", "sum": {"field": {"fieldPath": "x"}}},
@@ -53,7 +59,31 @@ def run(binary, profile, reference, rows):
                     ],
                 },
             }
+            if "Window" in row:
+                query = body["structuredAggregationQuery"]["structuredQuery"]
+                if group:
+                    query["from"][0]["allDescendants"] = True
+                if row["Order"] == "last":
+                    query["orderBy"] = [{"field": {"fieldPath": key}, "direction": "ASCENDING"} for key in ("x", "__name__")]
+                elif row["Order"] == "implicit":
+                    del query["orderBy"]
+                elif row["Order"] == "name":
+                    query["orderBy"] = [{"field": {"fieldPath": "__name__"}, "direction": "DESCENDING"}]
+                if row["Window"] != "limit":
+                    del query["limit"]
+                if row["Window"] in ("offset", "zero"):
+                    query["offset"] = int(row["Window"] == "offset")
+            if "Cursor" in row:
+                query[row["Cursor"]] = {"values": [encode(1)] * int(row["Arity"]), "before": True}
             status, response = request(host, "POST", DOCS + ":runAggregationQuery", body)
+            if "Cursor" in row:
+                assert status in (200, 400), (row, status, response)
+                outputs.append((status, response if status == 400 else response[0]["result"]["aggregateFields"]))
+                continue
+            if row["Order"] == "name":
+                assert status == 400, (profile, row, status, response)
+                outputs.append(response)
+                continue
             assert status == 200, (profile, row, status, response)
             outputs.append(response[0]["result"]["aggregateFields"])
     return outputs
@@ -67,6 +97,11 @@ def main():
     table = Path(__file__).resolve().parents[2] / "verification/pict/firestore-exact-sum.tsv"
     with table.open(newline="") as source:
         rows = list(csv.DictReader(source, delimiter="\t"))
+    with table.with_name("firestore-aggregate-path.tsv").open(newline="") as source:
+        rows.extend(csv.DictReader(source, delimiter="\t"))
+    rows.append(dict(Profile="strict", Values="FinalOverflow", Order="ASCENDING", Window="limit", Take=1))
+    with table.with_name("firestore-aggregate-cursor.tsv").open(newline="") as source:
+        rows.extend(dict(row, Values="Cancel", Window="all") for row in csv.DictReader(source, delimiter="\t"))
     differences = []
     for profile in ("strict", "emulator"):
         selected = [row for row in rows if row["Profile"] == profile]
