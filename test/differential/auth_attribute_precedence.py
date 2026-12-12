@@ -9,6 +9,11 @@ from auth_attributes_text import exercise
 from cli_auth_file_roundtrip import ROOT
 
 TEXT = {
+    "Overflow": '1e400',
+    "DeepOk": '{"k":' + '[' * 63 + '1' + ']' * 63 + '}',
+    "Deep": '{"k":' + '[' * 64 + '1' + ']' * 64 + '}',
+    "Depth127": '[' * 127 + '1' + ']' * 127,
+    "Depth128": '[' * 128 + '1' + ']' * 128,
     "Valid": ' { "new" : 2 } ',
     "EmptyName": '{"":1}',
     "ObjectOverflow": '{"amount":1e400}',
