@@ -4,11 +4,14 @@ import argparse
 import csv
 from pathlib import Path
 import random
+import re
+import struct
+import subprocess
 from tempfile import TemporaryDirectory
+from urllib.parse import unquote
 
 from firestore_create_collection_id import RESOURCE, server
 from firestore_grpc_kindless_list import lf, vf
-from firestore_map_content import grpc
 
 
 TABLES = Path(__file__).resolve().parents[2] / "verification/pict"
@@ -71,9 +74,37 @@ def boundary_cases():
     yield "long field", lf(3, unary("f" * 1025))
 
 
+def requests(host, inputs, folder):
+    # Keep each CLI's connection open. Fail on the first transfer error even if a later call would succeed.
+    cmd = ["curl", "-q", "--fail-early"]
+    for i, payload in enumerate(inputs):
+        if i:
+            cmd.append("--next")
+        (folder / f"request{i}").write_bytes(struct.pack(">BI", 0, len(payload)) + payload)
+        cmd.extend(["-sS", "--max-time", "10", "--http2-prior-knowledge", "--noproxy", "*",
+                    "-H", "te: trailers", "-H", "authorization: Bearer owner", "-H", "content-type: application/grpc",
+                    "-D", f"headers{i}", "-o", f"body{i}", "--data-binary", f"@request{i}",
+                    f"http://{host}/google.firestore.v1.Firestore/PartitionQuery"])
+    subprocess.run(cmd, cwd=folder, check=True)
+    results = []
+    for i in range(len(inputs)):
+        metadata = (folder / f"headers{i}").read_text()
+        codes = re.findall(r"^grpc-status:[ \t]*(\d+)[ \t]*$", metadata, re.I | re.M)
+        messages = re.findall(r"^grpc-message:[ \t]*(.*)$", metadata, re.I | re.M)
+        assert len(codes) == 1 and len(messages) <= 1, metadata
+        frame = (folder / f"body{i}").read_bytes()
+        status = int(codes[0])
+        if status == 0:
+            assert len(frame) >= 5 and struct.unpack_from(">BI", frame) == (0, len(frame) - 5), frame
+        else:
+            assert not frame, frame
+        results.append((status, unquote(messages[0]) if messages else "", frame))
+    return results
+
+
 def observe(binary, profile, reference, inputs):
     with TemporaryDirectory() as folder, server(binary, profile, reference) as host:
-        return [grpc(host, "PartitionQuery", request, Path(folder)) for request in inputs]
+        return requests(host, inputs, Path(folder))
 
 
 def main():
@@ -109,7 +140,7 @@ def main():
             assert "?create_exemption=" in first[1]
         else:
             assert first[0] == 0 and token[0] == 3, (first, token)
-        assert expected[inputs.index(query(order="key"))] == (0, "", [[]])
+        assert expected[inputs.index(query(order="key"))] == (0, "", bytes(5))
         total += len(cases)
         for case, want, got in zip(cases, expected, actual):
             if want != got:
