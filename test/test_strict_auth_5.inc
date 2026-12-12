@@ -3176,7 +3176,42 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_import_generated_id_pict(v
 }
 
 /* A failed multi-user artifact load leaves every live account and the issuance sequence intact. */
+static void sa5_cli_phone_provider_artifacts(void) {
+  static const char row[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"%s\",\"phoneNumber\":\"+15550100101\",\"createdAt\":\"0\",\"validSince\":\"0\",\"providerUserInfo\":%s}]}";
+  static const char metadata[] = "[{\"providerId\":\"phone\",\"rawId\":\"+15550100202\",\"phoneNumber\":\"+15550100202\"}]";
+  static const char *const invalid[] = {
+      "{}", "[null]", "[{\"providerId\":\"phone\"},{\"providerId\":\"phone\",\"rawId\":null}]",
+      "[{\"providerId\":\"phone\",\"rawId\":123}]", "[{\"providerId\":\"phone\",\"rawId\":\"bad\\ntext\"}]"};
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  const char *input = sa5_fmt(&e, row, "phone-user", metadata);
+  CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(input), &e.arena) == NULL);
+  femu_slice_t published;
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &published) == NULL);
+  CHECK(fsc_has(published, "\"providerUserInfo\":[{\"providerId\":\"phone\",\"rawId\":\"+15550100101\",\"phoneNumber\":\"+15550100101\"}]"));
+  CHECK(!fsc_has(published, "+15550100202"));
+
+  sac_env_t restored;
+  sac_open(&restored, SAC_STRICT);
+  CHECK(femu_auth_artifact_import_accounts(&restored.svc, published, &restored.arena) == NULL);
+  uint64_t version = restored.svc.next_token_version;
+  femu_slice_t output;
+  CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+  CHECK(femu_slice_eq(output, published));
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    const char *bad = sa5_fmt(&restored, row, "invalid-user", invalid[i]);
+    CHECK(femu_auth_artifact_import_accounts(&restored.svc, femu_slice_from_cstr(bad), &restored.arena) != NULL);
+    CHECK(restored.svc.next_token_version == version);
+    CHECK(femu_auth_artifact_export_accounts(&restored.svc, &restored.arena, &output) == NULL);
+    CHECK(femu_slice_eq(output, published));
+  }
+  sac_close(&restored);
+  sac_close(&e);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_phone_owners(void) {
+  sa5_cli_phone_provider_artifacts();
   static const char doc[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"zulu\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
       "{\"localId\":\"alpha\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
