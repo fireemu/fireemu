@@ -3,6 +3,7 @@
 import csv
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -59,10 +60,14 @@ exit 13
     binary.chmod(0o700)
 
 
+def environment(root, mode, jobs="1", **settings):
+    return dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CBMC_PROG_JOBS=jobs,
+                FEMU_CBMC_PROG_CACHE="0" if mode == "Default" else "1",
+                FEMU_VERIFY_NOCACHE="1" if mode == "Bypass" else "0", **settings)
+
+
 def run(root, mode="Cached", status=0, **settings):
-    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CBMC_PROG_JOBS="1",
-               FEMU_CBMC_PROG_CACHE="0" if mode == "Default" else "1",
-               FEMU_VERIFY_NOCACHE="1" if mode == "Bypass" else "0", **settings)
+    env = environment(root, mode, **settings)
     (root / "trace").write_text("")
     result = subprocess.run(["bash", TOOLS / "run_prog.sh", root / "output"], cwd=root, env=env,
                             text=True, capture_output=True)
@@ -165,6 +170,51 @@ def check_findings(root):
         assert reports(root) == cached
 
 
+def check_output_lock(root):
+    table = ROOT / "verification/pict/cbmc-program-output.tsv"
+    for number, (owner, contender, outcome) in enumerate(csv.reader(table.read_text().splitlines()[1:], delimiter="\t")):
+        case = root / str(number)
+        install(case, JOBS[1:2])
+        scanner = case / TOOLS / "scan2.py"
+        scanner.write_text("""from pathlib import Path
+import sys, time
+if not Path("release").exists():
+    print("scanning", file=sys.stderr, flush=True)
+    while not Path("release").exists():
+        time.sleep(.02)
+    if Path("fail").exists():
+        sys.exit(4)
+""" + scanner.read_text())
+        failed = outcome == "ScannerFailure"
+        if failed:
+            (case / "fail").touch()
+        out = case / "output"
+        with subprocess.Popen(["bash", TOOLS / "run_prog.sh", out], cwd=case, env=environment(case, owner),
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            try:
+                assert select.select([first.stderr], [], [], 15)[0]
+                assert first.stderr.readline() == "scanning\n"
+                before = (out / "prog/proof_m.ssa").read_bytes()
+                (case / "m.c.h").write_text(DIRECT)
+                (case / "bad-program").touch()
+                (case / "alias").symlink_to(out)
+                second = subprocess.run(["bash", TOOLS / "run_prog.sh", case / "alias"], cwd=case,
+                                        env=environment(case, contender), text=True, capture_output=True, timeout=15)
+                assert second.returncode == 2 and "output directory is busy" in second.stderr, second
+                independent = subprocess.run(["bash", TOOLS / "run_prog.sh", case / "other"], cwd=case,
+                                             env=environment(case, contender), text=True, capture_output=True, timeout=15)
+                assert independent.returncode == 1 and "rc=7" in independent.stdout, independent
+                assert (out / "prog/proof_m.ssa").read_bytes() == before
+                (case / "m.c.h").write_text(BENIGN)
+                (case / "bad-program").unlink()
+            finally:
+                (case / "release").touch()
+                _, errors = first.communicate(timeout=15)
+        assert first.returncode == (2 if failed else 0), errors
+        assert bool(list((case / CACHE).glob("*.ok"))) == (owner == "Cached" and not failed)
+        assert len(run(case, contender, jobs="0")[1]) == 1
+
+
 def load_cache():
     sys.path.insert(0, str(ROOT))
     try:
@@ -228,6 +278,7 @@ if __name__ == "__main__":
         base = Path(directory)
         test_input_key()
         test_receipts(base)
+        check_output_lock(base / "shared")
         check_mixed(base / "mixed")
         check_matrix(base / "matrix")
         check_failures(base / "failure")

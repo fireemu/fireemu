@@ -114,7 +114,7 @@ def scan(out, ordered, missing, cached):
     return first
 
 
-def run(out, cache):
+def run(out, cache, lock_fd):
     jobs = commands(out)
     identity = environment() if cache is not None else None
     keys = {}
@@ -130,12 +130,14 @@ def run(out, cache):
                 sizes[name], cached[name] = receipt
                 return 0
         with (out / "prog" / name).open("wb+") as stream:
-            status = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT).returncode
+            status = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, pass_fds=(lock_fd,)).returncode
             stream.seek(0)
             sizes[name] = subprocess.check_output(["wc", "-c"], stdin=stream).rstrip()
         return status
 
-    with ThreadPoolExecutor(max_workers=int(os.getenv("CBMC_PROG_JOBS") or "4")) as pool:
+    workers = int(os.getenv("CBMC_PROG_JOBS") or "4")
+    # xargs -P 0 in the uncached path allows every harness to run concurrently.
+    with ThreadPoolExecutor(max_workers=workers or len(jobs)) as pool:
         statuses = dict(zip(jobs, pool.map(check, jobs)))
         log = "".join(f"{name[:-4]} rc={rc} {sizes[name].decode()}B\n" for name, rc in statuses.items())
         (out / "jobs.log").write_text(log)
@@ -169,7 +171,7 @@ def run(out, cache):
 if __name__ == "__main__":
     directory = open_cache()
     try:
-        sys.exit(run(Path(sys.argv[1]), directory))
+        sys.exit(run(Path(sys.argv[1]), directory, int(sys.argv[2])))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"run_prog: {exc}")
     finally:

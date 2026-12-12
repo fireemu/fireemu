@@ -6,9 +6,18 @@
 set -u
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 out=${1:-$(mktemp -d "${TMPDIR:-/tmp}/cbmc-prog.XXXXXX")}
-mkdir -p "$out/prog"
+mkdir -p "$out/prog" || exit 2
 cd "$repo" || exit 2
 [ -x /usr/bin/clang ] && export PATH="/usr/bin:$PATH"
+# Hold the directory lock through generation, both scans and final reporting. Aliases share the same inode.
+exec 9< "$out" || exit 2
+python3 -I -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("run_prog: output directory is busy")
+' || exit 2
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated -Inative/pubsub -Inative/rtdb"
 LIST=$out/jobs.txt
@@ -30,7 +39,7 @@ run_one() {
 }
 if [ "${FEMU_CBMC_PROG_CACHE:-0}" = 1 ] && [ "${FEMU_VERIFY_NOCACHE:-0}" = 0 ]; then
   while IFS= read -r row; do run_one "$row" emit; done < "$LIST" |
-    python3 -I "$repo/verification/cbmc/tools/prog_cache.py" "$out" || exit $?
+    python3 -I "$repo/verification/cbmc/tools/prog_cache.py" "$out" 9 || exit $?
 else
   export -f run_one
   export out COMMON_FLAGS INC_FLAGS PATH
