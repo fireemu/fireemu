@@ -21,8 +21,8 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 
 #ifndef C2PULSE
 #include "femu_auth_internal.h"
+#include "femu_auth_saml_store.h"
 #include "femu_rtdb_rest.h"
-#include "femu_tx_pal.h"
 
 /* Management configuration only. Certificates are stored as text, as in Rust's parse_saml and patch_saml. */
 #define SAML_MAX_CONFIGS 1000U
@@ -31,7 +31,6 @@ static bool saml_certificate_text_ok(_array const uint8_t *bytes, size_t len)
 
 static const char kSamlPrefix[] = "saml/";
 static const char kSamlEnd[] = "saml0";
-static const char kSamlSequence[] = "samlseq";
 
 typedef struct {
   femu_slice_t display_name;
@@ -446,25 +445,6 @@ static bool saml_response(const femu_services_t *svc, femu_slice_t project, cons
   return femu_sbuf_finish_arena(&b, out);
 }
 
-static bool saml_commit(femu_services_t *svc, femu_slice_t key, femu_slice_t value, bool creating, uint64_t sequence) {
-  femu_cow_btree_t staged;
-  femu_btree_fork_view(&svc->auth_store, &staged);
-  bool ok;
-  if (value.ptr == NULL) {
-    ok = femu_btree_remove(&staged, key, NULL) == FEMU_STORE_OK;
-  } else {
-    ok = femu_btree_upsert(&staged, key, value, NULL) == FEMU_STORE_OK;
-    if (ok && creating) {
-      uint8_t stamp[8];
-      femu_tx_pack_u64_be(stamp, sequence);
-      ok = femu_btree_upsert(&staged, femu_slice_from_cstr(kSamlSequence), femu_slice_from_bytes(stamp, sizeof(stamp)), NULL) == FEMU_STORE_OK;
-    }
-  }
-  if (ok) femu_btree_adopt_fork(&svc->auth_store, &staged);
-  else femu_btree_destroy(&staged);
-  return ok;
-}
-
 bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, femu_slice_t project, bool has_id,
                              femu_slice_t id, femu_arena_t *arena, uint16_t *out_status,
                              const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
@@ -486,7 +466,7 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
   bool found = femu_btree_get(&svc->auth_store, key, &current);
   if (!creating && !found) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (saml_eq(req->method, "DELETE")) {
-    if (!saml_commit(svc, key, absent, false, 0U)) return auth_reply_oom(arena, AUTH_OUT);
+    if (!saml_commit(&svc->auth_store, key, absent, false, 0U)) return auth_reply_oom(arena, AUTH_OUT);
     *out_body = femu_slice_from_cstr("{}");
     return saml_reply(out_status, out_reason, out_content_type);
   }
@@ -536,7 +516,7 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
   }
   femu_slice_t next;
   if (!saml_write_config(&config, sequence, arena, &next) || !saml_read_row(id, next, &row) ||
-      !saml_response(svc, project, &row, arena, out_body) || !saml_commit(svc, key, next, creating, sequence)) {
+      !saml_response(svc, project, &row, arena, out_body) || !saml_commit(&svc->auth_store, key, next, creating, sequence)) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
   return saml_reply(out_status, out_reason, out_content_type);
