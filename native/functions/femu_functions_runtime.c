@@ -6131,10 +6131,13 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     fn_db_init(&jb, 1024U);
     fn_db_printf(&jb,
                  "{\"functionsPort\":%u,\"workerReady\":%s,\"epoch\":%" PRIu64
+                 ",\"deadLettered\":%" PRIu64 ",\"tasks\":{\"failedTotal\":%" PRIu64 "}"
                  ",\"backgroundTriggersEnabled\":%s,\"diagnostics\":",
                  (unsigned)rt->srv->bound_functions_port,
                  rt->hello_received ? "true" : "false",
                  rt->outbox.epoch,
+                 rt->outbox.dead_lettered_events_total,
+                 rt->outbox.failed_tasks_total,
                  rt->outbox.background_triggers_enabled ? "true" : "false");
     rt_format_diagnostics_json(rt, &jb);
     fn_db_puts(&jb, ",\"functions\":[");
