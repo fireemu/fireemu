@@ -1,49 +1,109 @@
-Profile	Enabled	Service	Mode	Other
-default	absent	database	off	none
-default	absent	auth	off	none
-emulator	no	firestore	off	none
-strict	yes	storage	enforced	none
-strict	yes	auth	enforced	none
-emulator	yes	firestore	unenforced	none
-strict	absent	auth	enforced	none
-emulator	no	storage	unenforced	none
-emulator	absent	firestore	enforced	none
-emulator	no	firestore	unenforced	anotherService
-strict	no	storage	enforced	anotherService
-strict	no	auth	enforced	anotherService
-emulator	absent	auth	enforced	lastUnknown
-strict	yes	firestore	typo	firstUnknown
-strict	no	auth	typo	lastUnknown
-default	absent	database	typo	none
-strict	yes	auth	null	none
-default	absent	storage	empty	none
-default	yes	storage	number	none
-strict	yes	auth	bool	none
-strict	yes	firestore	object	none
-default	absent	firestore	array	none
-emulator	no	database	number	firstUnknown
-strict	yes	database	array	anotherService
-default	yes	storage	off	lastUnknown
-default	absent	storage	null	anotherService
-default	absent	database	enforced	firstUnknown
-emulator	no	firestore	empty	lastUnknown
-default	no	storage	typo	anotherService
-strict	absent	storage	off	anotherService
-emulator	no	storage	array	firstUnknown
-emulator	absent	storage	bool	anotherService
-emulator	absent	auth	object	firstUnknown
-default	no	database	bool	lastUnknown
-strict	absent	database	unenforced	firstUnknown
-emulator	no	firestore	null	lastUnknown
-emulator	yes	database	off	firstUnknown
-strict	absent	firestore	bool	firstUnknown
-default	no	storage	object	lastUnknown
-strict	absent	auth	number	lastUnknown
-default	yes	database	object	anotherService
-emulator	absent	auth	array	lastUnknown
-emulator	no	firestore	number	anotherService
-default	no	auth	unenforced	lastUnknown
-default	absent	database	null	firstUnknown
-strict	yes	database	empty	firstUnknown
-default	absent	auth	empty	anotherService
-emulator	absent	database	typo	none
+Profile	Enabled	Service	Mode	Other	StorageRequests
+default	absent	database	off	none	absent
+default	absent	auth	off	none	absent
+emulator	no	firestore	off	none	absent
+strict	yes	storage	enforced	none	absent
+strict	yes	auth	enforced	none	absent
+emulator	yes	firestore	unenforced	none	absent
+strict	absent	auth	enforced	none	absent
+emulator	no	storage	unenforced	none	absent
+emulator	absent	firestore	enforced	none	absent
+emulator	no	firestore	unenforced	anotherService	absent
+strict	no	storage	enforced	anotherService	absent
+strict	no	auth	enforced	anotherService	absent
+emulator	absent	auth	enforced	lastUnknown	absent
+strict	yes	firestore	typo	firstUnknown	absent
+strict	no	auth	typo	lastUnknown	absent
+default	absent	database	typo	none	absent
+strict	yes	auth	null	none	absent
+default	absent	storage	empty	none	absent
+default	yes	storage	number	none	absent
+strict	yes	auth	bool	none	absent
+strict	yes	firestore	object	none	absent
+default	absent	firestore	array	none	absent
+emulator	no	database	number	firstUnknown	absent
+strict	yes	database	array	anotherService	absent
+default	yes	storage	off	lastUnknown	absent
+default	absent	storage	null	anotherService	absent
+default	absent	database	enforced	firstUnknown	absent
+emulator	no	firestore	empty	lastUnknown	absent
+default	no	storage	typo	anotherService	absent
+strict	absent	storage	off	anotherService	absent
+emulator	no	storage	array	firstUnknown	absent
+emulator	absent	storage	bool	anotherService	absent
+emulator	absent	auth	object	firstUnknown	absent
+default	no	database	bool	lastUnknown	absent
+strict	absent	database	unenforced	firstUnknown	absent
+emulator	no	firestore	null	lastUnknown	absent
+emulator	yes	database	off	firstUnknown	absent
+strict	absent	firestore	bool	firstUnknown	absent
+default	no	storage	object	lastUnknown	absent
+strict	absent	auth	number	lastUnknown	absent
+default	yes	database	object	anotherService	absent
+emulator	absent	auth	array	lastUnknown	absent
+emulator	no	firestore	number	anotherService	absent
+default	no	auth	unenforced	lastUnknown	absent
+default	absent	database	null	firstUnknown	absent
+strict	yes	database	empty	firstUnknown	absent
+default	absent	auth	empty	anotherService	absent
+emulator	absent	database	typo	none	absent
+strict	yes	firestore	off	none	loopback
+emulator	yes	storage	enforced	none	capability
+strict	no	auth	off	none	typo
+default	absent	auth	off	none	null
+strict	yes	database	unenforced	none	typo
+emulator	no	storage	enforced	none	array
+strict	yes	auth	number	none	number
+default	no	database	typo	firstUnknown	capability
+emulator	absent	storage	typo	lastUnknown	typo
+strict	yes	storage	enforced	anotherService	null
+strict	yes	firestore	number	anotherService	array
+emulator	no	storage	bool	firstUnknown	loopback
+default	absent	database	array	lastUnknown	array
+strict	absent	firestore	bool	anotherService	capability
+strict	yes	auth	off	lastUnknown	capability
+default	yes	firestore	bool	firstUnknown	typo
+emulator	no	database	number	firstUnknown	null
+emulator	yes	auth	unenforced	firstUnknown	array
+default	yes	firestore	array	none	capability
+emulator	absent	auth	object	anotherService	typo
+strict	no	auth	empty	firstUnknown	typo
+default	no	database	off	firstUnknown	number
+emulator	absent	firestore	null	lastUnknown	number
+default	no	firestore	unenforced	none	capability
+default	yes	database	enforced	anotherService	typo
+emulator	no	storage	enforced	anotherService	number
+default	no	firestore	unenforced	lastUnknown	null
+default	absent	auth	typo	anotherService	loopback
+strict	yes	database	number	lastUnknown	loopback
+default	absent	auth	object	anotherService	array
+default	no	database	object	none	null
+emulator	yes	database	empty	lastUnknown	capability
+default	no	storage	empty	firstUnknown	loopback
+strict	yes	firestore	empty	anotherService	null
+default	no	database	unenforced	none	loopback
+strict	absent	firestore	typo	lastUnknown	array
+strict	no	storage	empty	lastUnknown	array
+emulator	absent	database	object	none	capability
+default	absent	storage	bool	none	array
+emulator	no	auth	unenforced	lastUnknown	number
+default	no	database	empty	none	number
+default	absent	storage	null	none	capability
+emulator	no	firestore	off	none	array
+emulator	yes	firestore	array	lastUnknown	typo
+emulator	yes	auth	number	anotherService	typo
+emulator	absent	database	null	firstUnknown	null
+default	no	auth	number	anotherService	capability
+default	yes	auth	array	firstUnknown	loopback
+default	no	auth	bool	lastUnknown	null
+emulator	absent	firestore	object	anotherService	number
+default	yes	firestore	typo	none	number
+default	yes	firestore	array	none	null
+emulator	absent	database	null	none	typo
+emulator	absent	database	typo	anotherService	null
+strict	absent	database	null	firstUnknown	array
+strict	no	storage	bool	anotherService	number
+emulator	no	storage	null	anotherService	loopback
+emulator	absent	storage	array	lastUnknown	number
+default	yes	auth	object	anotherService	loopback
+emulator	no	database	enforced	firstUnknown	loopback

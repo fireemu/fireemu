@@ -8,7 +8,7 @@ import tempfile
 
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/appcheck-service-fields.tsv"
-KEYS = {"appCheck.services." + service for service in ("auth", "firestore", "storage")}
+KEYS = {"appCheck.services." + service for service in ("auth", "firestore", "storage")} | {"appCheck.storageServerRequests"}
 
 
 def cases():
@@ -25,9 +25,16 @@ def cases():
             block = {"services": services}
             if row["Enabled"] != "absent":
                 block["enabled"] = row["Enabled"] == "yes"
+            requests = row["StorageRequests"]
+            if requests != "absent":
+                block["storageServerRequests"] = values.get(requests, requests)
             yield row["Profile"], block
     for value in (None, False, [], 1, "auth"):
         yield "strict", {"services": value}
+    yield "strict", {"storageServerRequests": "bad", "apps": [{}]}
+    yield "strict", {"storageServerRequests": "bad", "enabled": 1}
+    yield "strict", {"storageServerRequests": "bad", "services": []}
+    yield "strict", {"storageServerRequests": "LOOPBACK"}
     yield "default", {}
     yield "default", {"services": {}}
     yield "strict", {"services": {"Auth": "off"}}

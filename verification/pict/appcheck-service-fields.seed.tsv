@@ -1,23 +1,56 @@
-Profile	Enabled	Service	Mode	Other
-default	absent	database	off	none
-default	absent	auth	off	none
-emulator	no	firestore	off	none
-strict	yes	storage	enforced	none
-strict	yes	auth	enforced	none
-emulator	yes	firestore	unenforced	none
-strict	absent	auth	enforced	none
-emulator	no	storage	unenforced	none
-emulator	absent	firestore	enforced	none
-emulator	no	firestore	unenforced	anotherService
-strict	no	storage	enforced	anotherService
-strict	no	auth	enforced	anotherService
-emulator	absent	auth	enforced	lastUnknown
-strict	yes	firestore	typo	firstUnknown
-strict	no	auth	typo	lastUnknown
-default	absent	database	typo	none
-strict	yes	auth	null	none
-default	absent	storage	empty	none
-default	yes	storage	number	none
-strict	yes	auth	bool	none
-strict	yes	firestore	object	none
-default	absent	firestore	array	none
+Profile	Enabled	Service	Mode	Other	StorageRequests
+default	absent	database	off	none	absent
+default	absent	auth	off	none	absent
+emulator	no	firestore	off	none	absent
+strict	yes	storage	enforced	none	absent
+strict	yes	auth	enforced	none	absent
+emulator	yes	firestore	unenforced	none	absent
+strict	absent	auth	enforced	none	absent
+emulator	no	storage	unenforced	none	absent
+emulator	absent	firestore	enforced	none	absent
+emulator	no	firestore	unenforced	anotherService	absent
+strict	no	storage	enforced	anotherService	absent
+strict	no	auth	enforced	anotherService	absent
+emulator	absent	auth	enforced	lastUnknown	absent
+strict	yes	firestore	typo	firstUnknown	absent
+strict	no	auth	typo	lastUnknown	absent
+default	absent	database	typo	none	absent
+strict	yes	auth	null	none	absent
+default	absent	storage	empty	none	absent
+default	yes	storage	number	none	absent
+strict	yes	auth	bool	none	absent
+strict	yes	firestore	object	none	absent
+default	absent	firestore	array	none	absent
+emulator	no	database	number	firstUnknown	absent
+strict	yes	database	array	anotherService	absent
+default	yes	storage	off	lastUnknown	absent
+default	absent	storage	null	anotherService	absent
+default	absent	database	enforced	firstUnknown	absent
+emulator	no	firestore	empty	lastUnknown	absent
+default	no	storage	typo	anotherService	absent
+strict	absent	storage	off	anotherService	absent
+emulator	no	storage	array	firstUnknown	absent
+emulator	absent	storage	bool	anotherService	absent
+emulator	absent	auth	object	firstUnknown	absent
+default	no	database	bool	lastUnknown	absent
+strict	absent	database	unenforced	firstUnknown	absent
+emulator	no	firestore	null	lastUnknown	absent
+emulator	yes	database	off	firstUnknown	absent
+strict	absent	firestore	bool	firstUnknown	absent
+default	no	storage	object	lastUnknown	absent
+strict	absent	auth	number	lastUnknown	absent
+default	yes	database	object	anotherService	absent
+emulator	absent	auth	array	lastUnknown	absent
+emulator	no	firestore	number	anotherService	absent
+default	no	auth	unenforced	lastUnknown	absent
+default	absent	database	null	firstUnknown	absent
+strict	yes	database	empty	firstUnknown	absent
+default	absent	auth	empty	anotherService	absent
+emulator	absent	database	typo	none	absent
+strict	yes	firestore	off	none	loopback
+emulator	yes	storage	enforced	none	capability
+strict	no	auth	off	none	typo
+default	absent	auth	off	none	null
+strict	yes	database	unenforced	none	typo
+emulator	no	storage	enforced	none	array
+strict	yes	auth	number	none	number
