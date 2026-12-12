@@ -73,6 +73,27 @@ def trial(address, index, case):
     return status, body, found
 
 
+def field_trial(address, index, case):
+    uid = f"field-{index}"
+    provider = {"providerId": "google.com", "rawId": uid}
+    values = {"Null": None, "Bool": False, "Number": 4, "Nul": "a\0b", "Del": "a\x7fb", "C1": "a\x9fb", "Text": "value"}
+    provider[case["Field"]] = values[case["Value"]]
+    if case["Context"] == "Reserved":
+        provider["providerId"] = "phone"
+    providers = [provider] * (2 if case["Context"] == "Repeated" else 1)
+    row = {"localId": uid, "providerUserInfo": providers}
+    if case["Context"] == "WrongTime":
+        row["lastLoginAt"] = "invalid"
+    marker = uid + "-marker"
+    status, body = request(address, ":batchCreate", {"sanityCheck": True, "users": [{"localId": marker}, row]})
+    assert status in (200, 400), (case, status, body)
+    lookup, result = request(address, ":lookup", {"localId": [marker, uid]})
+    assert lookup == 200, result
+    found = sorted(user["localId"] for user in result.get("users", []))
+    assert (marker in found) == (status == 200), (case, found)
+    return status, body, found
+
+
 def owner_trial(address, index, case):
     prefix = f"owner-{index}-"
     ids = [prefix + suffix for suffix in "abc"]
@@ -118,8 +139,10 @@ def bulk(address, size):
 
 def check(engine, reference, config, cases, portctl, boundaries):
     with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
-        result = [(owner_trial if "Action" in case else trial)(address, index, case)
-                  for index, case in enumerate(cases)]
+        result = []
+        for index, case in enumerate(cases):
+            run = field_trial if "Field" in case else owner_trial if "Action" in case else trial
+            result.append(run(address, index, case))
         result.extend(bulk(address, size) for size in boundaries)
         return result
 
@@ -134,9 +157,10 @@ def main():
     with (ROOT / "verification/pict/auth-batch-sanity.tsv").open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             groups[row["Profile"], row["DuplicateEmails"]].append(row)
-    with (ROOT / "verification/pict/auth-batch-sanity-owners.tsv").open() as table:
-        for row in csv.DictReader(table, delimiter="\t"):
-            groups[row["Profile"], "No"].append(row)
+    for suffix in ("owners", "fields"):
+        with (ROOT / f"verification/pict/auth-batch-sanity-{suffix}.tsv").open() as table:
+            for row in csv.DictReader(table, delimiter="\t"):
+                groups[row["Profile"], "No"].append(row)
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
