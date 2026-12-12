@@ -46,6 +46,7 @@ def sample(label):
         "nested-array": lambda: array(array(INTEGER)),
         "array-through-map": lambda: array(mapping(array(INTEGER))),
         "depth-19": lambda: nested_map(19),
+        "depth-20": lambda: nested_map(20),
         "depth-21": lambda: nested_map(21),
         "oversized": lambda: {"stringValue": "x" * 1048600},
     }[label]()
@@ -71,7 +72,7 @@ def collect(binary, reference, profile, cases):
             result = request(host, "POST", DOCS + ":commit", body)
             code, stored = request(host, "GET", DOCS + suffix)
             assert code == 200, (row, stored)
-            accepted = label in ("integer", "array-through-map", "depth-19", "foreign-reference", "geo-boundary")
+            accepted = label in ("integer", "array-through-map", "depth-19", "depth-20", "foreign-reference", "geo-boundary")
             assert stored["fields"] == (fields if accepted else KEEP["fields"]), (row, stored)
             assert result[0] == (200 if accepted else 400), (row, result)
             results.append(result if not accepted else (200, stored["fields"]))
