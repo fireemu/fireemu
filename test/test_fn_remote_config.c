@@ -56,6 +56,8 @@ static void check_fields(void) {
 
 int main(void) {
   check_fields();
+  assert(femu_fn_remote_length(9, 9, 0));
+  assert(!femu_fn_remote_length(0, SIZE_MAX, 1));
   FILE *f = fopen("verification/pict/functions_remote_config_validation.tsv", "r");
   char line[256], json[2048], contexts[32], version[32], details[32];
   assert(f && fgets(line, sizeof line, f));
