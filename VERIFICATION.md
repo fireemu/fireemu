@@ -938,3 +938,7 @@ With only App Check selected, the control API can render positive instants past 
 The session registry resolves a name before sending a clock operation to the shared handler. CalendarDuration checks that absent sessions do not commit a move. Public tests compare the responses and the clock seen by other sessions. An existing C test checks reply ownership across nested dispatch. The control diagnostics harness checks the length of the operation after the clock prefix. It does not prove route parsing or callback ordering.
 
 Storage comparisons cover explicit empty metadata on multipart uploads and subsequent reads and listings. PAL and CBMC check the presence predicate independently of the HTTP adapter.
+
+### Default snapshot restore replies
+
+The server retains the validated checkpoint name in its dispatch frame before flushing outstanding streams. The PAL snapshot validator bounds names at 64 bytes. A successful slot lookup additionally establishes that the name fits the configured checkpoint slot. CBMC checks length and arbitrary byte preservation for the production copy with lengths from 1 through 64. RestoreReply checks the ordering of the copy, scratch reuse, worker restart and response. Its borrowed-name variant fails CorrectName. The model abstracts transport and worker behavior. The live Listen test covers the HTTP response name and gRPC stream termination under ASan.

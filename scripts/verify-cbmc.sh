@@ -243,6 +243,7 @@ harness verification/cbmc/verify_listen_ids.c proof_listen_ids 0 "" "--unwind 6 
 harness verification/cbmc/verify_listen_query.c proof_listen_query 0 "" "--unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_cli_only.c proof_cli_only 0 "-Inative/pubsub" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_control_diagnostics.c proof_control_diagnostics 0 "" "--drop-unused-functions --slice-formula --unwind 20 --unsigned-overflow-check --memory-leak-check"
+harness verification/cbmc/verify_restore_reply.c proof_restore_reply 0 "" "--drop-unused-functions --slice-formula --unwind 65 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_service_fields.c proof_appcheck_service_fields 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_task_lookup.c proof_functions_task_lookup 0 "" "--object-bits 12 --unwind 8 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions_task_route.c proof_functions_task_route 0 "" "--unwind 9 --unsigned-overflow-check"

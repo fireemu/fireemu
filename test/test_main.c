@@ -7750,6 +7750,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                srv.control_token);
   rlen = loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"name\":\"snap_live\",\"restored\":true") != NULL);
 
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &lcol);
   CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_ABORTED);
