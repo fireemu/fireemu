@@ -1700,6 +1700,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
   /* A prefix that vanished is skipped, not restarted. */
   s3_open(&s);
   s3_put_names(&s, k_s3_trailing, 4U);
+  /* A glob resumes at the original name before folding. A skipped marker must not appear as an item. */
+  const char *glob = "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**&includeTrailingDelimiter=true&maxResults=1";
+  CHECK(s3_list(&s, glob, "tl%2Fd1%2Fa.txt") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "tl/d1/") && !s3_has(&s, "items") && strcmp(s3_token(&s), "tl/d2/") == 0);
+  CHECK(s3_list(&s, glob, "zz") == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=", "tl%2Fd1%2Fa.txt") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "tl/d2/") && s3_names_are(&s, "items", "tl/f.txt"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1", "") == 200U);
   CHECK(s3_names_are(&s, "prefixes", "tl/d1/"));
   snprintf(token, sizeof(token), "%s", s3_token(&s));

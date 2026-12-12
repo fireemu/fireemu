@@ -2,12 +2,13 @@
 
 import csv
 import json
+import random
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from storage_gcs_cancel_id import request
 from storage_max_object_bytes import BUCKET, launch_command
@@ -73,7 +74,27 @@ def firebase_pages(host, profile, cases, queries):
     return results + list_query_cases(host, bucket, queries)
 
 
-def observe(binary, reference, profile, rows, cases, queries):
+def glob_queries(rows):
+    tokens = {"absent": None, "before": "a", "marker": "gc/d/", "inside": "gc/d/x", "missing": "gc/d/w", "after": "z"}
+    offsets = {"none": None, "lower": "gc/a", "higher": "gc/e"}
+    for row in rows:
+        params = {"prefix": "gc/", "maxResults": 1}
+        if row["Glob"] != "absent":
+            params["matchGlob"] = "gc/**" if row["Glob"] == "active" else ""
+        if row["Delimiter"] != "none":
+            params["delimiter"] = "/"
+        if row["Delimiter"] == "trailing":
+            params["includeTrailingDelimiter"] = "true"
+        if start := offsets[row["Offset"]]:
+            params["startOffset"] = start
+        yield urlencode(params), tokens[row["Token"]]
+    rng = random.Random(793)
+    for _ in range(12):
+        token = "gc/d/" + rng.choice("abcdefghijklmnopqrstuvwxy")
+        yield "prefix=gc/&delimiter=/&matchGlob=gc/**&maxResults=1", token
+
+
+def observe(binary, reference, profile, rows, cases, queries, glob_cases):
     with tempfile.TemporaryDirectory() as directory:
         config, ready = Path(directory) / "config.json", Path(directory) / "ready.json"
         config.write_text(json.dumps({"schemaVersion": 1, "profile": profile}))
@@ -130,6 +151,11 @@ def observe(binary, reference, profile, rows, cases, queries):
                         raise AssertionError("listing did not terminate")
                     results.append(pages)
                 if profile == "strict":
+                    for name in ("gc/a", "gc/d/", "gc/d/x", "gc/e", "gc/f"):
+                        upload(name)
+                    for query, token in glob_cases:
+                        page, _ = read_page(query, token)
+                        results.append((query, token, page))
                     changes = (("ab/", "xy", "/"), ("ab/dir/", "xy", "/dir/"), ("ab/", "é", "/"),
                                ("aé/", "xy", "/"), ("é/", "字字", "/"), ("ab/", "xyz", "/"))
                     for i, (old, new, suffix) in enumerate(changes):
@@ -163,19 +189,21 @@ def main():
         cursors = list(csv.DictReader(stream, delimiter="\t"))
     with table.with_name("storage-list-query.tsv").open(newline="") as stream:
         queries = list(csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("storage_glob_cursor.tsv").open(newline="") as stream:
+        glob_cases = list(glob_queries(csv.DictReader(stream, delimiter="\t")))
     for profile in ("emulator", "strict"):
         selected = [row for row in rows if row["Profile"] == profile]
         cases = [row for row in cursors if row["Profile"] == profile]
         profile_queries = [row for row in queries if row["Profile"] == profile]
-        expected, rust_pages = observe(rust, True, profile, selected, cases, profile_queries)
-        actual, native_pages = observe(native, False, profile, selected, cases, profile_queries)
+        expected, rust_pages = observe(rust, True, profile, selected, cases, profile_queries, glob_cases)
+        actual, native_pages = observe(native, False, profile, selected, cases, profile_queries, glob_cases)
         assert len(rust_pages) == len(native_pages) == len(cases) + len(profile_queries)
         for left, right in zip(rust_pages, native_pages):
             assert left == right, (profile, left, right)
         assert len(expected) == len(actual)
         for i, (left, right) in enumerate(zip(expected, actual)):
             assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
-    print(f"{len(rows)} GCS listing cases with 12 cursor changes and {len(cursors)} Firebase cases and {len(queries)} list queries match")
+    print(f"{len(rows)} GCS listing cases with {len(glob_cases)} glob cursor cases, 12 cursor changes and {len(cursors)} Firebase cases and {len(queries)} list queries match")
 
 
 if __name__ == "__main__":
