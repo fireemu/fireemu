@@ -8,6 +8,7 @@
 #include "femu_functions.h"
 #include "femu_fn_clock.h"
 #include "femu_fn_message_data.h"
+#include "FemuCrypto.h"
 #include "femu_fn_await_options.h"
 #include "femu_fn_await.h"
 #include "femu_functions_control_test.h"
@@ -6631,6 +6632,34 @@ void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu
   femu_server_sync_conn_events(srv, client_conn);
 }
 
+static const char *rt_publish_message_error(const femu_json_val_t *message) {
+  if (message->kind != FEMU_JSON_OBJECT) return "each message must be an object";
+  const femu_json_val_t *data = femu_json_object_get(message, femu_slice_from_cstr("data"));
+  if (data != NULL && data->kind != FEMU_JSON_NULL) {
+    if (data->kind != FEMU_JSON_STRING) return "data must be a base64 string";
+    femu_slice_t value = data->u.str_val;
+    size_t body = value.len;
+    while (body != 0U && value.ptr[body - 1U] == '=') body--;
+    if (!femu_fn_data_length(value.len, value.len - body)) return "data must be base64";
+    for (size_t i = 0U; i < body; i++) {
+      if (FemuCrypto_b64std_decode_byte(value.ptr[i]) == 255U) return "data must be base64";
+    }
+  }
+  const femu_json_val_t *key = femu_json_object_get(message, femu_slice_from_cstr("orderingKey"));
+  if (key != NULL && key->kind != FEMU_JSON_NULL &&
+      !femu_fn_order_key(key->kind == FEMU_JSON_STRING, key->kind == FEMU_JSON_STRING ? key->u.str_val.len : 0U))
+    return "orderingKey must be a string of at most 1024 bytes";
+  const femu_json_val_t *attrs = femu_json_object_get(message, femu_slice_from_cstr("attributes"));
+  if (attrs != NULL && attrs->kind != FEMU_JSON_NULL) {
+    if (attrs->kind != FEMU_JSON_OBJECT) return "attributes must be an object of strings";
+    for (size_t i = 0U; i < attrs->u.object_val.count; i++) {
+      if (attrs->u.object_val.members[i].value->kind != FEMU_JSON_STRING)
+        return "attributes must be an object of strings";
+    }
+  }
+  return NULL;
+}
+
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
                                           const femu_http1_req_t *req) {
@@ -6752,51 +6781,33 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_slice_eq(rp.segments[3], femu_slice_from_cstr("pubsub")) &&
       femu_slice_eq(rp.segments[4], femu_slice_from_cstr("topics")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("publish"))) {
-    char topic[128];
-    size_t tl = rp.segments[5].len < 127U ? rp.segments[5].len : 127U;
-    memcpy(topic, rp.segments[5].ptr, tl);
-    topic[tl] = '\0';
-
     femu_json_val_t jb;
-    if (femu_json_parse_preserve_number_kinds(req->body, &arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+    const femu_json_val_t *messages = NULL;
+    if (femu_json_parse_preserve_number_kinds(req->body, &arena, &jb) == FEMU_JSON_OK)
+      messages = femu_json_object_get(&jb, femu_slice_from_cstr("messages"));
+    bool array = messages != NULL && messages->kind == FEMU_JSON_ARRAY;
+    size_t msg_cnt = array ? messages->u.array_val.count : 0U;
+    const femu_json_val_t *single_arr = array ? messages->u.array_val.items : NULL;
+    const char *error = array ? NULL : "messages must be an array";
+    for (size_t mi = 0U; mi < msg_cnt && error == NULL; mi++)
+      error = rt_publish_message_error(&single_arr[mi]);
+    femu_slice_t topic = rp.segments[5];
+    if (error == NULL && (topic.len == 0U || topic.len > 255U)) error = "topic must be 1..=255 characters";
+    if (error != NULL) {
+      char reply[192];
+      (void)snprintf(reply, sizeof(reply), "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : %s\"}}", error);
       femu_arena_destroy(&arena);
-      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                 "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request", reply, ka);
       return true;
     }
-    const femu_json_val_t *jmsgs = femu_json_object_get(&jb, femu_slice_from_cstr("messages"));
-    const femu_json_val_t *single_arr = NULL;
-    size_t msg_cnt = 0U;
-    if (jmsgs && jmsgs->kind == FEMU_JSON_ARRAY) {
-      single_arr = jmsgs->u.array_val.items;
-      msg_cnt = jmsgs->u.array_val.count;
-    } else if (!jmsgs) {
-      single_arr = &jb;
-      msg_cnt = 1U;
-    } else {
+    if (msg_cnt == 0U) {
       femu_arena_destroy(&arena);
-      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                 "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+      femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", "{\"messageIds\":[]}", ka);
       return true;
-    }
-    if (msg_cnt == 0U || msg_cnt > 1000U) {
-      femu_arena_destroy(&arena);
-      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                 "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-      return true;
-    }
-    /* Validate ALL batch elements before assigning any `messageId` or staging Outbox records */
-    for (size_t mi = 0U; mi < msg_cnt; mi++) {
-      if (single_arr[mi].kind != FEMU_JSON_OBJECT) {
-        femu_arena_destroy(&arena);
-        femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                   "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-        return true;
-      }
     }
 
     /* Resolve every message before reserving IDs or staging any event. */
-    femu_slice_t *payloads = femu_arena_alloc(&arena, msg_cnt * sizeof(*payloads));
+    femu_slice_t *payloads = msg_cnt <= SIZE_MAX / sizeof(*payloads) ? femu_arena_alloc(&arena, msg_cnt * sizeof(*payloads)) : NULL;
     bool prepared = payloads != NULL;
     for (size_t mi = 0U; prepared && mi < msg_cnt; mi++) {
       const femu_json_val_t *data = femu_json_object_get(&single_arr[mi], femu_slice_from_cstr("data"));
@@ -6850,11 +6861,11 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
 
       for (uint32_t fi = 0U; fi < rt->registry.count; fi++) {
         const femu_fn_def_t *def = &rt->registry.defs[fi];
-        if (def->kind != FEMU_FN_TRIG_PUBSUB || strcmp(def->pubsub_topic, topic) != 0) continue;
+        if (def->kind != FEMU_FN_TRIG_PUBSUB || !femu_slice_eq(topic, femu_slice_from_cstr(def->pubsub_topic))) continue;
 
         char sub_id[256];
         femu_fn_pubsub_subscription_id(
-            rt->srv->project_id, def->region, def->name, def->generation, topic, sub_id, sizeof(sub_id));
+            rt->srv->project_id, def->region, def->name, def->generation, def->pubsub_topic, sub_id, sizeof(sub_id));
 
         fn_dynbuf_t ce;
         fn_db_init(&ce, data_str.len + attrs_json.len + 512U);
@@ -6865,7 +6876,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                      "\"time\":\"%s\",\"data\":{\"message\":{\"messageId\":\"%s\",\"data\":",
                      msg_id,
                      rt->srv->project_id,
-                     topic,
+                     def->pubsub_topic,
                      pub_time,
                      msg_id);
         fn_db_put_json_str(&ce, (const char *)data_str.ptr, data_str.len);
