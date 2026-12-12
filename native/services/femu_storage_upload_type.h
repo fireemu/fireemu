@@ -68,12 +68,13 @@ static inline bool femu_storage_multipart_typed(bool metadata, bool data)
   return metadata && data;
 }
 
-/* A one-shot data part never enters the fixed-width session field. Its type still needs to fit a printf precision. */
-static inline bool femu_storage_content_type_fits(bool data_part, uint64_t length)
-  _ensures(data_part ==> (return == (length <= 2147483647ULL)))
-  _ensures(!data_part ==> (return == (length <= 255ULL)))
+/* JSON and one-shot part types bypass the fixed-width upload header field. Both still need to fit a printf precision. */
+static inline bool femu_storage_content_type_fits(bool variable_width, uint64_t length)
+  _ensures(variable_width && length <= 65536ULL ==> return)
+  _ensures(variable_width ==> (return == (length <= 2147483647ULL)))
+  _ensures(!variable_width ==> (return == (length <= 255ULL)))
 {
-  return data_part ? length <= 2147483647ULL : length <= 255ULL;
+  return variable_width ? length <= 2147483647ULL : length <= 255ULL;
 }
 
 #endif
