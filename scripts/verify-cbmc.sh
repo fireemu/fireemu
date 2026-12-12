@@ -202,6 +202,8 @@ harness verification/cbmc/verify_listen_backlog.c proof_listen_backlog 0 "" "--u
 harness verification/cbmc/verify_listen_ids.c proof_listen_ids 0 "" "--unwind 6 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_appcheck_service_fields.c proof_appcheck_service_fields 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_task_lookup.c proof_functions_task_lookup 0 "" "--object-bits 12 --unwind 8 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_functions_task_route.c proof_functions_task_route 0 "" "--unwind 9 --unsigned-overflow-check"
+harness verification/cbmc/verify_pubsub_project_reset.c proof_pubsub_project_reset 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4 --unwindset strlen.0:17,memcmp.0:17 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_appcheck_fields.c proof_appcheck_fields 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_upload_type.c proof_storage_upload_type 0 "" "--unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_multipart_type.c proof_storage_multipart_type 0 "-Inative/pubsub -Inative/ui" "--unwind 53 --unwindset parse_multipart_two_parts.0:2,parse_multipart_two_parts.1:53,parse_multipart_two_parts.2:3,parse_multipart_two_parts.3:16,parse_multipart_two_parts.4:16,parse_multipart_two_parts.5:14,parse_multipart_two_parts.6:2,parse_multipart_two_parts.7:3,trim_ascii_ws.0:2,trim_ascii_ws.1:2,ascii_ieq_cstr.0:14 --unsigned-overflow-check"

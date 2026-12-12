@@ -292,6 +292,13 @@ schedule_tlc_violation ListenIds forget Ownership
 schedule_tlc FunctionsTaskLookup "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskLookup alias NameOwnership
 schedule_tlc_violation FunctionsTaskLookup selector Selection
+schedule_tlc FunctionsTaskRoute "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsTaskRoute decode Selection
+schedule_tlc_violation FunctionsTaskRoute parse Precedence
+schedule_tlc PubsubProjectReset "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubProjectReset scope Scope
+schedule_tlc_violation PubsubProjectReset partial Whole
+schedule_tlc_violation PubsubProjectReset links Attachments
 schedule_tlc ListenBoundary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenBoundary EarlyAdd Consistent
 schedule_tlc_violation ListenBoundary LateClose LastVersion
