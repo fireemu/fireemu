@@ -1,4 +1,4 @@
-import argparse, csv, json, pathlib, subprocess, tempfile, time, urllib.request, urllib.error
+import argparse, csv, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
 
 import firestore_enterprise_pipeline_remove as removal
 
@@ -56,6 +56,25 @@ def case(binary, profile):
                     assert status == 200, (binary, row, status, body)
                     result["_".join(row.values())] = body
                 assert run([]) == original
+                rng = random.Random(793)
+                for i in range(8):
+                    key = f"x{rng.getrandbits(32)}"
+                    value = {"integerValue": str(rng.randint(-(1 << 63), (1 << 63) - 1))}
+                    fields = {"v": {"mapValue": {"fields": {key: value, "keep": value}}}, "keep": value}
+                    code, _ = request(host, "PATCH", path + "/items/b", {"fields": fields})
+                    assert code == 200
+                    remove = {"name": "remove_fields", "args": [{"fieldReferenceValue": "v." + key}]}
+                    status, body = run([limit, remove])
+                    assert status == 200
+                    assert body[0]["results"][0]["fields"] == {"v": {"mapValue": {"fields": {"keep": value}}}, "keep": value}
+                    result[f"siblings_{i}"] = body
+                result["sort_first"] = run([sort, remove])
+                assert result["sort_first"][0] == 200
+                if binary == BINARIES[1]:
+                    for invalid in ([], [{"integerValue": "1"}], [{"fieldReferenceValue": ".".join(["v"] * 32)}]):
+                        assert run([empty, {"name": "remove_fields", "args": invalid}])[0] == 501
+                    for unsupported in ([remove, select], [select, remove], [remove, sort], [remove, remove]):
+                        assert run(unsupported)[0] == 501
                 return result
             if cli_args.sort_name_only:
                 for name, n in [("aa", 4), ("z", 3)]:

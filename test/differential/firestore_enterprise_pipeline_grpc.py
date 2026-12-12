@@ -8,6 +8,8 @@ import tempfile
 import time
 import urllib.request
 
+import firestore_enterprise_pipeline_remove as removal
+
 
 def varint(n):
     out = bytearray()
@@ -118,8 +120,6 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
             try: child.wait(5)
             except subprocess.TimeoutExpired: child.terminate(); child.wait(5)
 
-
-import firestore_enterprise_pipeline_remove as removal
 
 parser = argparse.ArgumentParser()
 parser.add_argument('native', type=pathlib.Path)
