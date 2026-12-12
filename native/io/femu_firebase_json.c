@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "femu_json.h"
+#include "femu_config_port_source.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `FIRESTORE_ENTRY_KEYS` (3227), `apply_firebase_json` (3956),
  * `apply_firestore` (4172), `apply_functions` (4543); `main.rs` `firebase_json_document` (2340) and `project_dir`
@@ -379,10 +380,8 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
 
 void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,
                                      bool *dedicated, uint16_t *port) {
-  if (has_flag || fb->has_storage_port) {
-    *dedicated = true;
-    *port = has_flag ? flag : fb->storage_port;
-  }
+  *port = femu_storage_configured_port(*dedicated, *port, fb->has_storage_port, fb->storage_port, has_flag, flag);
+  *dedicated = true;
 }
 
 bool femu_firebase_json_parse(femu_slice_t text,

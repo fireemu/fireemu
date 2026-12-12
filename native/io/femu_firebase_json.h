@@ -65,7 +65,7 @@ typedef struct {
   uint16_t database_port, pubsub_port, tasks_port, storage_port;
 } femu_firebase_json_t;
 
-/* Overlay a Firebase Storage port and the final CLI flag on the canonical configuration's listener choice. */
+/* Resolve CLI Storage settings, including the dedicated listener default. Product selection controls binding. */
 void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,
                                      bool *dedicated, uint16_t *port);
 
