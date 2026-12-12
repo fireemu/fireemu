@@ -21,6 +21,13 @@ def perform(host, row):
         "before": "2026-02-01T07:59:59.999999Z",
     }[row["Time"]]
     method, variant = row["Method"], row["Request"]
+    transaction = {
+        "badTransaction": "AQ==",
+        "emptyTransaction": "",
+        "badBase64": "!",
+        "badMacTransaction": "A" * 43 + "=",
+        "badOrderAndTransaction": "AQ==",
+    }.get(variant)
     if method in {"get", "list"}:
         suffix = {"get": "/items/.." if variant == "invalidPath" else "/items/one", "list": "/items"}[method]
         params = {
@@ -28,9 +35,12 @@ def perform(host, row):
             "showMissingOrder": {"showMissing": "true", "orderBy": "v"},
             "malformedToken": {"pageToken": "garbage"},
             "invalidOrder": {"orderBy": "v garbage"},
+            "badOrderAndTransaction": {"orderBy": "v garbage"},
         }.get(variant, {})
         if stamp:
             params["readTime"] = stamp
+        if transaction is not None:
+            params["transaction"] = transaction
         return request(host, "GET", root + suffix + ("?" + urlencode(params) if params else ""))
 
     query = {"from": [{"collectionId": "bad/id" if variant == "invalidCollection" else "items"}]}
@@ -46,6 +56,8 @@ def perform(host, row):
         payload["readTime"] = stamp
     if variant == "newTransaction":
         payload["newTransaction"] = {"readOnly": {}}
+    if transaction is not None:
+        payload["transaction"] = transaction
     return request(host, "POST", root + ":" + method, payload)
 
 
@@ -65,31 +77,70 @@ def partition_pages(binary, profile, reference):
         root = "/v1/" + DATABASE + "/documents"
         samples = ["item1197", "item613", "é900"]
         writes = [{"update": {"name": f"{DATABASE}/documents/items/{name}", "fields": {}}} for name in samples]
-        status, body = request(host, "POST", root + ":commit", {"writes": writes})
-        assert status == 200, body
-
         query = {
             "structuredQuery": {"from": [{"collectionId": "items", "allDescendants": True}],
                                 "orderBy": [{"field": {"fieldPath": "__name__"}}]},
             "partitionCount": "3",
         }
-        status, first = request(host, "POST", root + ":partitionQuery", dict(query, pageSize=1))
-        assert status == 200 and "nextPageToken" in first, first
-
+        future = "2999-01-01T00:00:00Z"
+        pre_epoch = "1969-12-31T23:59:59.999999999Z"
         control = urlsplit(ready["controlUrl"]).netloc
-        status, _, body = raw_request(control, "POST", "/v1/sessions/default/clock:advance",
-                                      json.dumps({"seconds": 3601}), ready["controlToken"])
+
+        def partition(**params):
+            return request(host, "POST", root + ":partitionQuery", dict(query, **params))
+
+        def advance(seconds):
+            status, _, body = raw_request(control, "POST", "/v1/sessions/default/clock:advance",
+                                          json.dumps({"seconds": seconds}), ready["controlToken"])
+            assert status == 200, body
+
+        empty_before_epoch = partition(readTime=pre_epoch)
+        empty_latest = partition()
+        status, body = request(host, "POST", root + ":commit", {"writes": writes})
         assert status == 200, body
+        commit_time = body["commitTime"]
+        populated_before_epoch = partition(readTime=pre_epoch)
+
+        advance(1)
+        status, future_first = partition(readTime=future, pageSize=1)
+        assert status == 200 and "nextPageToken" in future_first, future_first
+        status, body = request(host, "DELETE", root + "/items/item613")
+        assert status == 200, body
+        future_continued = partition(readTime=future, pageToken=future_first["nextPageToken"])
+        status, body = request(host, "POST", root + ":commit", {"writes": [writes[1]]})
+        assert status == 200, body
+        status, first = partition(pageSize=1)
+        assert status == 200 and "nextPageToken" in first, first
+        advance(3601)
+        status, body = request(host, "DELETE", root + "/items/item613")
+        assert status == 200, body
+        latest = partition()
+        future_latest = partition(readTime=future)
+        continued = partition(pageToken=first["nextPageToken"])
+        historical = partition(readTime="2026-02-01T08:00:01.000010001Z")
+        ordinary = request(host, "GET", root + "/items/item613?readTime=" + STAMP)
+
+        status, body = request(host, "POST", root + ":commit", {"writes": [writes[1]]})
+        assert status == 200, body
+        advance(1)
+        status, latest_first = partition(pageSize=1)
+        assert status == 200 and "nextPageToken" in latest_first, latest_first
         status, body = request(host, "DELETE", root + "/items/item613")
         assert status == 200, body
 
         return {
+            "empty before epoch": empty_before_epoch,
+            "empty latest": empty_latest,
+            "populated before epoch": populated_before_epoch,
+            "commit after empty partition": commit_time,
             "first": first["partitions"],
-            "continued": request(host, "POST", root + ":partitionQuery", dict(query, pageToken=first["nextPageToken"])),
-            "historical": request(host, "POST", root + ":partitionQuery", dict(query, readTime="2026-02-01T08:00:00.000000001Z")),
-            "latest": request(host, "POST", root + ":partitionQuery", query),
-            "future": request(host, "POST", root + ":partitionQuery", dict(query, readTime="2999-01-01T00:00:00Z")),
-            "ordinary": request(host, "GET", root + "/items/item613?readTime=" + STAMP),
+            "continued": continued,
+            "future continued": future_continued,
+            "latest continued": partition(pageToken=latest_first["nextPageToken"]),
+            "historical": historical,
+            "latest": latest,
+            "future": future_latest,
+            "ordinary": ordinary,
         }
 
 
@@ -112,6 +163,9 @@ def main():
         expected = partition_pages(args.reference.resolve(), profile, True)
         actual = partition_pages(args.native.resolve(), profile, False)
         assert expected["continued"][0] == expected["historical"][0] == expected["latest"][0] == 200, expected
+        for key in ("empty before epoch", "empty latest", "populated before epoch"):
+            assert expected[key] == (200, {}), expected
+        assert expected["latest continued"] == expected["future continued"] == expected["continued"], expected
         assert expected["future"] == expected["latest"], expected
         assert expected["continued"][1]["partitions"] != expected["latest"][1]["partitions"], expected
         assert expected["ordinary"][0] == 400, expected
