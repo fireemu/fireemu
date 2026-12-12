@@ -19,6 +19,7 @@
  * Nothing here recurses: the nesting of a literal is bounded only by the size of the rules file. */
 
 #include "pal.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 static uint64_t femu_rtdb_rules_regex_optional_subsets(uint32_t copies)
@@ -27,10 +28,13 @@ static uint64_t femu_rtdb_rules_regex_optional_subsets(uint32_t copies)
   return (uint64_t)copies + 2U;
 }
 
-/* Every prefix of the longest word reaches a distinct subset. One more unit reaches a dead subset. */
-static uint64_t femu_rtdb_rules_regex_finite_subsets(uint32_t width, uint32_t copies)
-  _ensures(return == (uint64_t)width * (uint64_t)copies + 2)
+/* A zero factor leaves the guard inactive. A nullable unbounded repetition has no indexed prefix. */
+static uint64_t femu_rtdb_rules_regex_finite_subsets(uint32_t width, uint32_t min, uint32_t max, bool unbounded, bool nullable)
+  _ensures(!unbounded ==> return == (uint64_t)width * (uint64_t)max + 2)
+  _ensures((unbounded && !nullable) ==> return == (uint64_t)width * (uint64_t)min + 2)
+  _ensures((unbounded && nullable) ==> return == 2)
 {
+  uint32_t copies = unbounded ? (nullable ? 0U : min) : max;
   return (uint64_t)width * copies + 2U;
 }
 
@@ -1594,20 +1598,23 @@ static uint32_t graph_chain_width(const graph_t *child, const u32s_t *reachable)
   return (uint32_t)last;
 }
 
-static bool graph_counted_shape(ctx_t *ctx, const graph_t *child, bool unbounded, bool *no_word, uint32_t *width) {
+static bool graph_counted_shape(ctx_t *ctx, const graph_t *child, bool *no_word, uint32_t *width) {
   u32s_t reachable = {NULL, 0U, 0U};
   if (!graph_reachable(ctx, child, &reachable)) return false;
   *no_word = !graph_has_word(child, &reachable);
-  *width = unbounded ? 0U : graph_chain_width(child, &reachable);
+  *width = graph_chain_width(child, &reachable);
   u32s_free(ctx, &reachable);
   return true;
 }
 
 /* After the constructor shortcuts, every prefix of a shortest or longest word reaches a distinct subset. A repeated state would let us cut out a loop or repeat it.
- * For a nonnullable child every required copy consumes at least one unit. A bounded chain has a longest word of exactly width * max units, even if nullable. */
-static bool counted_guard(ctx_t *ctx, bool no_word, bool nullable, uint32_t width, uint32_t min, uint32_t max) {
+ * For a nonnullable child every required copy consumes at least one unit. A bounded chain has a longest word of exactly width * max units, even if nullable.
+ * For an unbounded repetition of a nonnullable chain, follow a longest word once per required copy. In counted_next every indexed pair gains at least one in
+ * rank (copy * width + depth) per unit. This path gains exactly one, even when shorter prefixes accept. One further unit empties the indexed part.
+ * The tail never adds indexed pairs, so these width * min + 2 keys are distinct before minimization (minimum.rs, Prefix::Indexed). */
+static bool counted_guard(ctx_t *ctx, bool no_word, bool nullable, bool unbounded, uint32_t width, uint32_t min, uint32_t max) {
   if (!no_word && !nullable && !guard(ctx, (uint64_t)min + 1U)) return false;
-  return guard(ctx, femu_rtdb_rules_regex_finite_subsets(width, max));
+  return guard(ctx, femu_rtdb_rules_regex_finite_subsets(width, min, max, unbounded, nullable));
 }
 
 /* `item{min,max}` (or `item{min,}` when `unbounded`), minimized. `child` is the item's graph, taken over. */
@@ -1617,7 +1624,7 @@ static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32
   if (!child->deterministic) return fail(ctx, F_INCONCLUSIVE);
   bool no_word;
   uint32_t width;
-  if (!graph_counted_shape(ctx, child, unbounded, &no_word, &width)) return false;
+  if (!graph_counted_shape(ctx, child, &no_word, &width)) return false;
   if (unbounded) {
     if (min > 0U && no_word) return graph_init_empty(ctx, &out->graph);
   } else {
@@ -1630,7 +1637,7 @@ static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32
     }
     if (min > 1U && min == max && no_word) return graph_init_empty(ctx, &out->graph);
   }
-  if (!counted_guard(ctx, no_word, child->states[child->initial].accept, width, min, max)) return false;
+  if (!counted_guard(ctx, no_word, child->states[child->initial].accept, unbounded, width, min, max)) return false;
   counted_t c;
   memset(&c, 0, sizeof(c));
   c.child = child;
