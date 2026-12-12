@@ -1,0 +1,10 @@
+# pict-order: 6
+Selection: implicit, only
+Auth: on, off
+Firestore: on, off
+Storage: on, off
+Database: off, on
+PubSub: off, on
+
+IF [Selection] = "implicit" THEN [Auth] = "on" AND [Firestore] = "on" AND [Storage] = "on";
+IF [Auth] = "off" AND [Firestore] = "off" AND [Storage] = "off" AND [Database] = "off" THEN [PubSub] = "on";
