@@ -206,6 +206,7 @@ harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--un
 harness verification/cbmc/verify_storage_copy_empty.c proof_storage_copy_empty 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_text 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_ps_provision.c proof_ps_provision 0 "-Inative/pubsub" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_mask.c proof_fn_mask 0 "" "--unwind 7 --unsigned-overflow-check"
 harness verification/cbmc/verify_fn_event_format.c proof_fn_event_format 0 "" "--unwind 7 --unsigned-overflow-check"
 harness verification/cbmc/verify_fn_mask_point.c proof_fn_mask_point 0 "" "--object-bits 16 --unwind 3 --unsigned-overflow-check"

@@ -902,3 +902,7 @@ PAL and CBMC verify the optional Storage text predicate and the generation selec
 ### Firestore trigger masks and payload formats
 
 PAL verifies the byte escape predicate and selection of binary delivery for second-generation functions. CBMC checks segment classification and quoting through five bytes, the delivery decision and coordinate equality on symbolic doubles. Differential tests observe path order, nested values, signed zero and masks through 257 fields. In the emulator profile the Node runner converts written events to protobuf at delivery. Queue capacity, the SDK codec, sorting, recursive stored equality and the full mask collector are outside these proofs.
+
+### Functions startup and Pub/Sub provisioning
+
+PAL and CBMC check the provisioning decision for Functions triggers. TLC models startup with a finite set of topics and subscriptions. Differential tests compare public lists and startup outcomes. Reset, scheduled functions and delivery are outside this startup model.
