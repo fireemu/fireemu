@@ -1018,6 +1018,19 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
     CHECK(fsc_has(fraction, installed) && fsc_has(equal, installed));
     CHECK(fsc_has(fraction, "\"tokensRevoked\":true") && fsc_has(earlier, "\"tokensRevoked\":true"));
     CHECK(fsc_has(later, "\"tokensRevoked\":true") && !fsc_has(equal, "\"tokensRevoked\":true"));
+    /* A store-only import has no server clock override. */
+    static const char more[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+        "{\"localId\":\"whole\",\"createdAt\":\"1000\"},"
+        "{\"localId\":\"negative\",\"createdAt\":\"-1001\"},"
+        "{\"localId\":\"specified\",\"createdAt\":\"1000\",\"validSince\":\"21\"}]}";
+    CHECK(femu_auth_artifact_import_accounts(&srv.services, femu_slice_from_cstr(more), &srv.scratch_arena) == NULL);
+    femu_slice_t whole, negative, specified;
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/whole"), &whole));
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/negative"), &negative));
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/specified"), &specified));
+    CHECK(!fsc_has(whole, "\"tokensRevoked\":true") && fsc_has(whole, "\"emulatorValidSince\":1,"));
+    CHECK(fsc_has(negative, "\"emulatorValidSince\":-2,") && fsc_has(negative, "\"validSince\":\"-1\""));
+    CHECK(fsc_has(specified, "\"emulatorValidSince\":21,"));
     femu_server_destroy(&srv);
   }
   s3_config(&cfg, false, false);
