@@ -24,6 +24,12 @@ static inline bool femu_fn_timer_budget(int64_t budget)
   return budget > 0 && budget < 10001;
 }
 
+static inline bool femu_fn_timer_success(bool oom, bool empty, bool failed)
+  _ensures(return == (!oom && !empty && !failed))
+{
+  return !(oom || empty || failed);
+}
+
 static inline bool femu_fn_unserved_refused(bool report, bool unsupported)
   _ensures(return == (!report && !unsupported))
 {

@@ -6823,13 +6823,13 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     }
     rt->waiting_clock_ran = false;
     rt->clock_report = NULL;
-    if (report.oom || report.len == 0U) {
+    if (femu_fn_timer_success(report.oom, report.len == 0U, rt->clock_failed)) {
+      femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", report.buf, ka);
+    } else if (report.oom || report.len == 0U) {
       femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
           "{\"error\":{\"code\":503,\"message\":\"application timer drain failed\"}}", ka);
-    } else if (rt->clock_failed) {
-      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable", report.buf, ka);
     } else {
-      femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", report.buf, ka);
+      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable", report.buf, ka);
     }
     fn_db_free(&report);
     return true;
