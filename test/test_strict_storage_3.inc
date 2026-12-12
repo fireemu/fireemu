@@ -1632,9 +1632,28 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_trailing_delimiter(void) {
   CHECK(s3_names_are(&s, "items", "tl/f.txt"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&matchGlob=tl%2F*%2F%3F*", "") == 200U);
   CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
-  /* In a versions listing the flag lists no placeholder item. */
+  /* A strict versions listing also includes the marker generation. */
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&versions=true", "") == 200U);
-  CHECK(s3_names_are(&s, "items", "tl/f.txt"));
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt"));
+  s2_close(&s);
+
+  /* A marker's later generations occupy separate slots without repeating its prefix. */
+  s3_open(&s);
+  s3_set_versioning(&s, true);
+  uint64_t marker1 = s3_upload(&s, "dir%2F", "1");
+  uint64_t marker2 = s3_upload(&s, "dir%2F", "2");
+  (void)s3_upload(&s, "dir%2Fx", "3");
+  const char *vq = "versions=true&delimiter=%2F&includeTrailingDelimiter=true&maxResults=1";
+  CHECK(s3_list(&s, vq, "") == 200U);
+  CHECK(s3_names_are(&s, "prefixes", "dir/") && s3_gen_of(s3_at(s3_body(&s), "items.0")) == marker1);
+  char marker_token[128];
+  snprintf(marker_token, sizeof(marker_token), "i%%3A%" PRIu64 "%%3Adir%%2F", marker2);
+  char expected_token[128];
+  snprintf(expected_token, sizeof(expected_token), "i:%" PRIu64 ":dir/", marker2);
+  CHECK(s3_str_is(&s, "nextPageToken", expected_token));
+  CHECK(s3_list(&s, vq, marker_token) == 200U);
+  CHECK(!s3_has(&s, "prefixes") && !s3_has(&s, "nextPageToken"));
+  CHECK(s3_gen_of(s3_at(s3_body(&s), "items.0")) == marker2);
   s2_close(&s);
 
   /* The emulator profile ignores the flag, whatever its value. */
@@ -2385,8 +2404,10 @@ static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][
         pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%s", pat > 0U ? "," : "", folded);
         snprintf(last, sizeof(last), "%s", folded);
       }
-      if (row->trailing && !row->versions && strcmp(folded, name) == 0) {
-        at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][count - 1U]);
+      if (row->trailing && strcmp(folded, name) == 0) {
+        for (unsigned g = first; g < count; g++) {
+          at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][g]);
+        }
       }
       continue;
     }

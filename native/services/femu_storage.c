@@ -6046,6 +6046,8 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   se_gcs_scan_entry_t *entries = (se_gcs_scan_entry_t *)femu_arena_alloc(c->arena, (total + 1U) * sizeof(*entries));
   if (entries == NULL) return se_oom(c);
   size_t count = 0U, li = 0U, oi = 0U;
+  femu_slice_t last_prefix = femu_slice_from_bytes(NULL, 0U);
+  if (versions && trailing && has_token && !cursor.prefix) last_prefix = se_fold(cursor.name, prefix, delimiter);
   bool resume = has_token && !versions && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
   while (li < live.count || oi < old.count) {
     se_found_t f;
@@ -6063,12 +6065,13 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
     }
     if (versions && has_token && se_before_cursor(&f, &cursor)) continue;
     femu_slice_t folded = se_fold(f.name, prefix, delimiter);
-    se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, folded.ptr != NULL, false, f.generation, f.noncurrent};
+    bool marker = trailing && folded.ptr != NULL && femu_slice_eq(f.name, folded);
+    bool seen_prefix = folded.ptr != NULL && last_prefix.ptr != NULL && femu_slice_eq(last_prefix, folded);
+    if (folded.ptr != NULL && !marker && seen_prefix) continue;
+    se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, folded.ptr != NULL && !seen_prefix,
+                             marker, f.generation, f.noncurrent};
     if (resume && femu_slice_cmp(e.key, token) < 0) continue;
-    if (e.is_prefix && count > 0U && entries[count - 1U].is_prefix && femu_slice_eq(entries[count - 1U].key, e.key)) {
-      continue;
-    }
-    e.trailing_item = e.is_prefix && trailing && !versions && femu_slice_eq(f.name, folded);
+    last_prefix = folded;
     entries[count++] = e;
     if ((uint64_t)count > max) break;
   }

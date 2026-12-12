@@ -1,0 +1,5 @@
+Profile	Versions	Trailing	Markers	Page
+strict	yes	yes	two	one
+strict	yes	yes	two	all
+strict	no	yes	one	one
+emulator	yes	yes	two	one
