@@ -42,6 +42,8 @@ static FEMU_TEST_NOINLINE void test_mut_server_listen_backlog(void) {
       {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}};
   for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
     CHECK(femu_listen_backlog_put(&q, &used, invalid[i], 5U, tmpfile));
+    CHECK(!femu_listen_backlog_take(&q, &used, 0U, &data, &len));
+    CHECK(q && !q->waiting && !data && !len);
     CHECK(!femu_listen_backlog_take(&q, &used, SIZE_MAX, &data, &len));
     CHECK(!data && !len && used == 14U && q && q->start == 0U);
     femu_listen_backlog_drop(&q, &used);
