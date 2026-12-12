@@ -10,6 +10,10 @@ strict	descending	overflow	small	overlap
 emulator	ascending	overflow	normal	cancel
 emulator	ascending	full	small	burst
 strict	descending	full	small	burst
+emulator	ascending	overflow	small	attach
+strict	descending	overflow	small	attach
+emulator	ascending	overflow	small	finish
+strict	descending	overflow	small	finish
 strict	descending	oldLimit	small	drain
 strict	ascending	full	normal	overlap
 emulator	descending	full	small	overlap
