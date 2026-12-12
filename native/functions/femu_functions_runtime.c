@@ -4229,17 +4229,12 @@ bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all) {
   if (rt->late_event_count != 0U || rt->auth_pending_count != 0U) return false;
   femu_fn_outbox_t ready = {.pending_count = rt->outbox.pending_count, .leased_count = rt->outbox.leased_count,
                             .running_count = rt->outbox.running_count, .retry_waiting_count = rt->outbox.retry_waiting_count};
-  if (femu_fn_filter_future_tasks(scope_all, ready.pending_count)) {
+  if (femu_fn_filter_future_tasks(scope_all, ready.pending_count | ready.retry_waiting_count)) {
     femu_i128_t instant = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
-    for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-      const femu_fn_event_record_t *rec = &rt->outbox.active[i];
-      if (rec->state == FEMU_FN_EV_PENDING && femu_fn_event_waiting_for_schedule(rec, instant)) {
-        ready.pending_count--;
-      }
-    }
+    femu_fn_exclude_future_tasks(&rt->outbox, &ready, instant, rt_task_now_ms(rt));
   }
-  if (!femu_fn_outbox_is_quiescent(
-          &ready, scope_all, rt->active_http_count + rt->active_blocking_count)) {
+  /* The scope is already applied. Every remaining retry blocks settlement. */
+  if (!femu_fn_outbox_is_quiescent(&ready, true, rt->active_http_count + rt->active_blocking_count)) {
     return false;
   }
   return !rt_has_due_unscheduled_runs(rt);

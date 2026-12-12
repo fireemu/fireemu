@@ -59,10 +59,16 @@ static inline bool femu_fn_trigger_enabled(bool background, bool task, bool sche
   return background || task || schedule;
 }
 
-static inline bool femu_fn_filter_future_tasks(bool scope_all, uint32_t pending)
-  _ensures(return == (!scope_all && pending != 0U))
+static inline bool femu_fn_filter_future_tasks(bool scope_all, uint32_t candidates)
+  _ensures(return == (!scope_all && candidates != 0U))
 {
-  return !scope_all && pending != 0U;
+  return !scope_all && candidates != 0U;
+}
+
+static inline bool femu_fn_task_retry_deferred(bool task, uint64_t now_ms, uint64_t due_ms)
+  _ensures(return == (task && now_ms < due_ms))
+{
+  return task && now_ms < due_ms;
 }
 
 /* The ordinary outbox gets first use of a free worker. Retrying tasks already own their queue slots. */
