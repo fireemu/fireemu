@@ -22,3 +22,10 @@ disjoint	at	off
 word	zero	off
 word	reverse	off
 literal	max	off
+wide	open-at	off
+wide	open-past	off
+literal	open-at	off
+word	open-past	on
+prefix	open-past	off
+prefix	open-zero	on
+optional	open-past	off

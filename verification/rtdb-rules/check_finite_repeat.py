@@ -15,13 +15,16 @@ CHILD = {
 }
 REPEAT = {
     "zero": "0", "noop": "1", "reverse": "6,2", "few": "0,5", "positive": "3,7",
-    "open": "2,", "open-large": "5001,", "max": "2147483647",
+    "open": "2,", "open-zero": "0,", "open-large": "5001,", "max": "2147483647",
 }
 
 
 def pattern(row):
-    count = 2499 if row["Child"] == "word" else 4999
-    repeat = {"at": str(count), "past": str(count + 1), **REPEAT}[row["Repeat"]]
+    count = 2499 if row["Child"] in ("word", "prefix") else 4999
+    repeat = {
+        "at": str(count), "past": str(count + 1),
+        "open-at": f"{count},", "open-past": f"{count + 1},", **REPEAT,
+    }[row["Repeat"]]
     return CHILD[row["Child"]], repeat, row["Fold"] == "on"
 
 
@@ -53,6 +56,10 @@ def main():
         choices = ["".join(rng.choices("abc", k=rng.randrange(1, 6))) for _ in range(rng.randrange(1, 4))]
         low, high = sorted(rng.sample(range(8), 2))
         cases.append(("(" + "|".join(choices) + ")", f"{low},{high}", rng.choice([True, False])))
+    for _ in range(64):
+        low, high = sorted(rng.sample(range(8), 2))
+        child = rng.choice([".", "[ab]", "(ab)"]) + f"{{{low},{high}}}"
+        cases.append((child, f"{rng.randrange(8)},", rng.choice([True, False])))
     rust = ask([args.oracle, "rtdb-rules-answers"], cases, "")
     native = ask([args.cli, "diff-rtdb"], cases, "!")
     for case, expected, got in zip(cases, rust, native):
