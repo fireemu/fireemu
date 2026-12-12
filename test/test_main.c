@@ -28362,6 +28362,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_ps_4.inc"
 #include "test_ps_5.inc"
 #include "test_ps_6.inc"
+#include "test_ps_scope_registry.inc"
 #include "test_ps_scope_clone.inc"
 #include "test_ps_7.inc"
 #include "test_rtdb_1.inc"
@@ -28658,6 +28659,7 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   FEMU_TEST_SUITES_PS_4(X) \
   FEMU_TEST_SUITES_PS_5(X) \
   FEMU_TEST_SUITES_PS_6(X) \
+  FEMU_TEST_SUITES_PS_SCOPE_REGISTRY(X) \
   FEMU_TEST_SUITES_PS_SCOPE_CLONE(X) \
   FEMU_TEST_SUITES_PS_7(X) \
   FEMU_TEST_SUITES_RTDB_1(X) \

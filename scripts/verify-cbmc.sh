@@ -280,6 +280,8 @@ harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_clock 0 "-Inati
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 # Pub/Sub dead-letter forwarding: the attempt limit and the project number check against the reference's rule (the fraction digits have a complete PAL contract).
+harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_capture 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --memory-leak-check"
+harness verification/cbmc/verify_ps_scope_registry.c proof_ps_scope_registry_merge 0 "-Inative/pubsub" "--object-bits 12 --unwind 12 --memory-leak-check"
 harness verification/cbmc/verify_ps_scope_clone.c proof_ps_scope_clone 0 "-Inative/pubsub" "--object-bits 12 --unwind 10 --memory-leak-check"
 harness verification/cbmc/verify_ps_rest_unsigned.c proof_ps_rest_unsigned_admission 0 "-Inative/pubsub" "--object-bits 12 --unwind 8 --unwindset strlen.0:40 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_attempt_limit 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
@@ -336,6 +338,7 @@ harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "
 harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_queue 0 "" "--unwind 4 --unsigned-overflow-check --memory-leak-check"
 
 # Identity Platform tenant page size as a signed decimal at both the small and i64 boundaries.
+harness verification/cbmc/verify_auth_provider_display_types.c proof_auth_provider_display_types 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 56"
 harness verification/cbmc/verify_auth_provider_display.c proof_auth_provider_display 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_auth_batch_primary_phones.c proof_auth_batch_primary_phone_uid_policy 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 20"
 harness verification/cbmc/verify_auth_lookup_string_selectors.c proof_auth_lookup_string_selectors 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
@@ -426,6 +429,7 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "-In
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
 harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_wc_listen_policy.c proof_wc_backchannel_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
 # femu-registry-end

@@ -316,6 +316,10 @@ schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 # FirestoreのWebChannelのセッション（native/services/femu_fs_webchannel.c）。古いmap・終了後の書き込み・置き換えられた後方チャネル・未commitのAIDを受け入れると破れる。
 schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
+schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannelDocument keepData NoOldData
+schedule_tlc FsWebChannelAppCheck "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannelAppCheck keepData NoForeignData
 schedule_tlc FsWebChannelResume "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelResume immediate LaterTurn
 schedule_tlc_violation FsWebChannelResume stale SameGeneration
@@ -483,6 +487,12 @@ schedule_tlc_violation PubsubPush no_cap WorkerCap
 schedule_tlc_violation PubsubPush keep_rest NoStrandedLease
 schedule_tlc_violation PubsubPush ignore_backoff NoSendWhileHeld
 schedule_tlc_violation PubsubPush by_address NoStaleSend
+schedule_tlc PubsubRegistryCapture "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubRegistryCapture foreign Scoped
+schedule_tlc_violation PubsubRegistryCapture rollback OwnsReferences
+schedule_tlc PubsubRegistryRestore "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubRegistryRestore incoming PreserveAttachments
+schedule_tlc_violation PubsubRegistryRestore foreign PreserveForeign
 schedule_tlc PubsubScopeClone "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubScopeClone alias Independent
 schedule_tlc_violation PubsubScopeClone rollback Ownership
@@ -533,6 +543,8 @@ schedule_tlc_violation AuthImportLastRefresh outside OutsideValuePresent
 schedule_tlc CliAuthEffectiveSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthEffectiveSettings drop_named NamedKeepsInitialValues
 schedule_tlc_violation CliAuthEffectiveSettings drop_reset ResetKeepsLiveConfig
+schedule_tlc AuthProviderDisplayTypes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthProviderDisplayTypes accept-invalid RowsAgree
 schedule_tlc AuthProviderDisplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthProviderDisplay drop-empty DisplayAgrees
 schedule_tlc AuthBatchPrimaryPhones "$TLC_WORKERS_LIGHT"

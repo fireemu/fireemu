@@ -111,6 +111,7 @@ verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take
 
+verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
 
