@@ -1801,7 +1801,8 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
     if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
       ok = cfg_fail(c, "config is not UTF-8");
     } else {
-      ok = femu_config_toml_to_json(text, label, arena, &json, c->err, c->err_cap);
+      /* The CLI prints its escaped path once, followed immediately by a source position when present. */
+      ok = femu_config_toml_to_json(text, c->detail != NULL ? "" : label, arena, &json, c->err, c->err_cap);
     }
   }
   femu_json_val_t root;
@@ -1887,7 +1888,8 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
   if (!ok) {
     char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
-    fprintf(stderr, "error: %s: %s\n", label == NULL ? "" : label, message);
+    const char *separator = message == err && err[0] == ':' ? "" : ": ";
+    fprintf(stderr, "error: %s%s%s\n", label == NULL ? "" : label, separator, message);
     free(label);
   }
   femu_ps_buf_free(&detail);
@@ -1895,6 +1897,8 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
 }
 
 /* --- TOML subset --- */
+
+#include "femu_toml_number.h"
 
 #define TOML_MAX_DEPTH 32U
 
@@ -1966,6 +1970,7 @@ typedef struct {
   size_t err_cap;
   femu_arena_t *arena;
   bool failed;
+  bool nonfinite;
 } toml_t;
 
 static bool toml_fail_at(toml_t *t, size_t at, const char *fmt, ...) {
@@ -1976,7 +1981,7 @@ static bool toml_fail_at(toml_t *t, size_t at, const char *fmt, ...) {
     if (t->s[i] == '\n') {
       line++;
       col = 1U;
-    } else {
+    } else if ((t->s[i] & 0xc0U) != 0x80U) {
       col++;
     }
   }
@@ -2302,6 +2307,120 @@ static bool is_token_char(int ch) {
   return is_bare_key_char(ch) || ch == '+' || ch == '.' || ch == ':';
 }
 
+static bool toml_separator_error(toml_t *t, size_t at) {
+  return toml_fail_at(t, at, "`_` may only go between digits, expected nothing");
+}
+
+/* The reference distinguishes a rejected i128/u128 value from a token too wide even for the TOML parser. */
+static bool toml_wide_integer(toml_t *t, size_t at, size_t first, uint32_t radix, bool negative) {
+  const unsigned __int128 sign = (unsigned __int128)1U << 127U;
+  const unsigned __int128 limit = negative ? sign : (unsigned __int128)-1;
+  unsigned __int128 n = 0;
+  for (size_t i = first; i < t->pos; ++i) {
+    if (t->s[i] == '_') continue;
+    uint32_t digit = femu_toml_digit(t->s[i]);
+    if (n > (limit - digit) / radix) return toml_fail_at(t, at, "integer number overflowed");
+    n = n * radix + digit;
+  }
+  const char *kind = !negative && n >= sign ? "u128" : "i128";
+  char digits[40];
+  size_t pos = sizeof(digits) - 1U;
+  digits[pos] = '\0';
+  do {
+    digits[--pos] = (char)('0' + n % 10U);
+    n /= 10U;
+  } while (n != 0);
+  return toml_fail_at(t, at, "invalid type: integer `%s%s` as %s, expected any valid TOML value",
+                      negative ? "-" : "", digits + pos, kind);
+}
+
+static bool toml_integer(toml_t *t, toml_buf_t *out, size_t at, size_t first, uint32_t radix, bool negative) {
+  uint64_t n = 0;
+  for (size_t i = first; i < t->pos; ++i) {
+    if (t->s[i] == '_') continue;
+    if (!femu_toml_append(n, radix, femu_toml_digit(t->s[i]), &n)) return toml_wide_integer(t, at, first, radix, negative);
+  }
+  if (negative && n > (uint64_t)INT64_MAX + 1U) return toml_wide_integer(t, at, first, radix, true);
+  if (!negative && n > INT64_MAX) return toml_fail_at(t, at, "u64 value was too large");
+  char num[24];
+  (void)snprintf(num, sizeof(num), "%s%" PRIu64, negative && n > 0U ? "-" : "", n);
+  tb_puts(out, num);
+  return true;
+}
+
+/* A fraction or exponent always denotes a float. Preserve that lexical marker, including on negative zero. */
+static bool toml_float(toml_t *t, toml_buf_t *out, size_t at, size_t i) {
+  if (t->s[i] == '.') {
+    size_t first = ++i;
+    i = femu_toml_digits_end(t->s, t->pos, first, 10U);
+    if (i < t->pos && t->s[i] == '_') return toml_separator_error(t, i);
+    if (i == first) return toml_fail_at(t, i, "invalid fraction, expected digits");
+  }
+  if (i < t->pos && (t->s[i] == 'e' || t->s[i] == 'E')) {
+    ++i;
+    if (i < t->pos && (t->s[i] == '+' || t->s[i] == '-')) ++i;
+    size_t first = i;
+    i = femu_toml_digits_end(t->s, t->pos, first, 10U);
+    if (i < t->pos && t->s[i] == '_') return toml_separator_error(t, i);
+    if (i == first) return toml_fail_at(t, i, "invalid exponent, expected digits");
+  }
+  if (i != t->pos) return toml_fail_at(t, i, "invalid float, expected nothing");
+  size_t offset = out->len;
+  for (size_t k = at + (t->s[at] == '+'); k < t->pos; ++k) {
+    if (t->s[k] != '_') tb_put(out, t->s + k, 1U);
+  }
+  if (out->oom) return toml_fail_at(t, at, "out of memory");
+  femu_slice_t token = femu_slice_from_bytes((const uint8_t *)out->buf + offset, out->len - offset);
+  femu_json_val_t value;
+  femu_json_err_t status = femu_json_parse_preserve_number_kinds(token, t->arena, &value);
+  if (status == FEMU_JSON_ERR_NUMBER_RANGE) return toml_fail_at(t, at, "floating-point number overflowed");
+  if (status != FEMU_JSON_OK) return toml_fail_at(t, at, "out of memory");
+  return true;
+}
+
+static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
+  const uint8_t *s = t->s;
+  size_t end = t->pos;
+  bool negative = at < end && s[at] == '-';
+  size_t first = at;
+  if (first < end && (negative || s[first] == '+')) ++first;
+  if (end - first == 3U && (memcmp(s + first, "nan", 3U) == 0 || memcmp(s + first, "inf", 3U) == 0)) {
+    /* TOML has no null. A temporary marker lets us report the full key after parsing all tables. */
+    t->nonfinite = true;
+    tb_puts(out, "null");
+    return true;
+  }
+  if (first == end) return toml_fail_at(t, at, "string values must be quoted, expected literal string");
+  if (s[first] == '.') return toml_fail_at(t, at, "invalid mantissa, expected digits");
+  uint32_t radix = 10U;
+  if (s[first] == '0' && end - first >= 2U) {
+    uint8_t next = s[first + 1U];
+    switch (next) {
+      case 'X': case 'x': radix = 16U; break;
+      case 'O': case 'o': radix = 8U; break;
+      case 'B': case 'b': radix = 2U; break;
+      default: break;
+    }
+    if (radix != 10U) {
+      if (first != at) return toml_fail_at(t, at, "integers with a radix cannot be signed, expected nothing");
+      if (next < 'a') return toml_fail_at(t, at, "radix must be lowercase, expected `0%c`", next + ('a' - 'A'));
+      first += 2U;
+      if (first == end) return toml_fail_at(t, at, "integer number overflowed");
+    } else if (next == '_' || femu_toml_digit(next) < 10U) {
+      return toml_fail_at(t, first, "unexpected leading zero, expected nothing");
+    }
+  }
+  size_t i = femu_toml_digits_end(s, end, first, radix);
+  if (i == end) return toml_integer(t, out, at, first, radix, negative);
+  if (s[i] == '_') return toml_separator_error(t, i);
+  if (radix != 10U) {
+    if (s[i] == '+' || s[i] == '-') return toml_fail_at(t, i, "unexpected sign, expected nothing");
+    return toml_fail_at(t, i, "invalid %s number", radix == 2U ? "binary" : radix == 8U ? "octal" : "hexadecimal");
+  }
+  if (i > first && (s[i] == '.' || s[i] == 'e' || s[i] == 'E')) return toml_float(t, out, at, i);
+  return toml_fail_at(t, at, "unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)");
+}
+
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
   size_t start = t->pos;
   int ch = toml_peek(t, 0U);
@@ -2321,35 +2440,7 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
     tb_put(out, tok.ptr, tok.len);
     return true;
   }
-  /* A decimal integer: an optional sign, no leading zero, `_` only between digits. */
-  size_t i = 0U;
-  bool negative = false;
-  if (i < tok.len && (tok.ptr[i] == '+' || tok.ptr[i] == '-')) negative = tok.ptr[i++] == '-';
-  bool integer = i < tok.len && !(tok.ptr[i] == '0' && i + 1U < tok.len);
-  uint64_t magnitude = 0U;
-  bool overflow = false;
-  for (size_t k = i; integer && k < tok.len; k++) {
-    uint8_t d = tok.ptr[k];
-    if (d == '_' && k > i && k + 1U < tok.len && tok.ptr[k - 1U] != '_' && tok.ptr[k + 1U] != '_') continue;
-    if (d < '0' || d > '9') {
-      integer = false;
-    } else if (magnitude > (UINT64_MAX - (uint64_t)(d - '0')) / 10U) {
-      overflow = true;
-    } else {
-      magnitude = magnitude * 10U + (uint64_t)(d - '0');
-    }
-  }
-  if (!integer) {
-    return toml_fail_at(t, start,
-                        "unsupported value (femu_cli reads strings, integers, booleans, arrays and inline tables)");
-  }
-  if (overflow || magnitude > (negative ? (uint64_t)INT64_MAX + 1U : (uint64_t)INT64_MAX)) {
-    return toml_fail_at(t, start, "integer out of range");
-  }
-  char num[24];
-  (void)snprintf(num, sizeof(num), "%s%llu", negative && magnitude > 0U ? "-" : "", (unsigned long long)magnitude);
-  tb_puts(out, num);
-  return true;
+  return toml_number(t, out, start);
 }
 
 static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
@@ -2419,13 +2510,57 @@ static bool toml_key_value(toml_t *t, toml_node_t *current) {
   return ok && toml_end_of_line(t);
 }
 
+/* Match the reference's stack traversal of sorted tables and arrays. */
+static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) {
+  if (value->kind == FEMU_JSON_NULL) return true;
+  size_t length = path->len;
+  if (value->kind == FEMU_JSON_OBJECT) {
+    for (size_t i = value->u.object_val.count; i > 0U; --i) {
+      const femu_json_member_t *entry = &value->u.object_val.members[i - 1U];
+      if (length != 0U) tb_puts(path, ".");
+      bool bare = entry->key.len != 0U;
+      for (size_t k = 0; k < entry->key.len && bare; ++k) bare = is_bare_key_char(entry->key.ptr[k]);
+      if (bare) tb_put(path, entry->key.ptr, entry->key.len);
+      else tb_put_json_string(path, entry->key);
+      if (toml_nonfinite_path(entry->value, path)) return true;
+      path->len = length;
+    }
+  } else if (value->kind == FEMU_JSON_ARRAY) {
+    for (size_t i = value->u.array_val.count; i > 0U; --i) {
+      char index[24];
+      (void)snprintf(index, sizeof(index), "[%zu]", i - 1U);
+      tb_puts(path, index);
+      if (toml_nonfinite_path(&value->u.array_val.items[i - 1U], path)) return true;
+      path->len = length;
+    }
+  }
+  return false;
+}
+
+static bool toml_nonfinite_error(toml_t *t, femu_slice_t json) {
+  femu_json_val_t root;
+  if (femu_json_parse(json, t->arena, &root) != FEMU_JSON_OK) return toml_fail_at(t, t->pos, "config does not parse");
+  toml_buf_t path = {0};
+  bool found = toml_nonfinite_path(&root, &path);
+  if (t->err != NULL && t->err_cap != 0U) {
+    if (!found || path.oom) (void)snprintf(t->err, t->err_cap, "out of memory");
+    else if (member(&root, "schemaVersion") == NULL) {
+      (void)snprintf(t->err, t->err_cap, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
+    } else {
+      (void)snprintf(t->err, t->err_cap, "%s: non-finite TOML numbers are not supported", path.buf);
+    }
+  }
+  free(path.buf);
+  return false;
+}
+
 bool femu_config_toml_to_json(femu_slice_t text,
                               const char *label,
                               femu_arena_t *arena,
                               femu_slice_t *out_json,
                               char *err,
                               size_t err_cap) {
-  toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false};
+  toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false, false};
   toml_node_t *root = node_new(&t, femu_slice_from_bytes(NULL, 0U), true);
   if (root == NULL) return toml_fail_at(&t, 0U, "out of memory");
   toml_node_t *current = root;
@@ -2452,7 +2587,9 @@ bool femu_config_toml_to_json(femu_slice_t text,
   memcpy(dst, out.buf, out.len);
   dst[out.len] = '\0';
   free(out.buf);
-  *out_json = femu_slice_from_bytes(dst, out.len);
+  femu_slice_t json = femu_slice_from_bytes(dst, out.len);
+  if (t.nonfinite) return toml_nonfinite_error(&t, json);
+  *out_json = json;
   return true;
 }
 
