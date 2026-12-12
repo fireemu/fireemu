@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdlib.h>
 #include "../../native/io/femu_control_diagnostics.h"
 
 size_t nondet_size(void);
@@ -13,6 +14,15 @@ void proof_control_diagnostics(void) {
   size_t offset = femu_control_suffix_offset(n, k);
   assert(offset <= n);
   assert(k <= n ? n - offset == k : offset == n);
+
+  /* A logical prefix must not borrow even one byte past its allocation. */
+  size_t short_len = nondet_size();
+  __CPROVER_assume(short_len <= 14U);
+  uint8_t *tiny = malloc(short_len);
+  if (tiny != NULL) {
+    assert(!femu_control_function_diagnostic(femu_slice_from_bytes(tiny, short_len)));
+    free(tiny);
+  }
 
   /* An arbitrary byte string up to the length of a default-session history path, plus a delimiter. */
   uint8_t bytes[39];
