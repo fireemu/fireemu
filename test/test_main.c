@@ -20496,6 +20496,46 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   femu_arena_destroy(&arena);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_rest_write_preconditions(void) {
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  for (unsigned strict = 0U; strict < 2U; strict++) {
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    femu_slice_t body;
+    const char *before = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
+    const char *after = "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}";
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/docs/old", "", "owner", before, &body) == 200U);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/docs", "documentId=old", "owner", after, &body) == 409U);
+    CHECK(fsc_has(body, "Document already exists: projects/p1/databases/(default)/documents/docs/old"));
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/docs/missing", "currentDocument.exists=true&updateMask.fieldPaths=v",
+                  "owner", after, &body) == 404U);
+    CHECK(fsc_has(body, "Document \\\"projects/p1/databases/(default)/documents/docs/missing\\\" not found."));
+    CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/docs/missing", "currentDocument.exists=true",
+                  "owner", NULL, &body) == 404U);
+    CHECK(fsc_has(body, "Document \\\"projects/p1/databases/(default)/documents/docs/missing\\\" not found."));
+    CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/docs/old", "currentDocument.updateTime=2000-01-01T00%3A00%3A00Z",
+                  "owner", NULL, &body) == 400U);
+    CHECK(fsc_has(body, "update time precondition failed for projects/p1/databases/(default)/documents/docs/old"));
+    const char *atomic =
+        "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/docs/new\",\"fields\":{}}},"
+        "{\"verify\":\"projects/p1/databases/(default)/documents/docs/missing\",\"currentDocument\":{\"exists\":true}}]}";
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", atomic, &body) == 404U);
+    CHECK(fsc_has(body, "No document to update: projects/p1/databases/(default)/documents/docs/missing"));
+    CHECK(!fsc_has(body, "/docs/new"));
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/docs/new", "", "owner", NULL, &body) == 404U);
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/docs/old", "", "owner", NULL, &body) == 200U);
+    CHECK(fsc_has(body, "\"integerValue\":\"1\""));
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+  }
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -28531,6 +28571,7 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   X(test_fs_map_key_admission) \
   X(test_fs_create_document_diagnostic_oom) \
   X(test_fs_rest_value_errors) \
+  X(test_fs_rest_write_preconditions) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \

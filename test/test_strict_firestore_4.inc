@@ -1955,10 +1955,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_rules_before_precondition
     got = sf4_commit(&c, alice, "own/bob/docs/y", NULL, "own/alice/docs/x", kAbsent, &rb);
     CHECK(got == (strict ? 403U : 409U));
 
-    /* Allowed by the rules: the precondition answers, and names the document under the strict profile. */
+    /* Once the rules allow the write, a failed precondition names the document in both profiles. */
     CHECK(sf4_commit(&c, alice, "own/alice/docs/x", kAbsent, NULL, NULL, &rb) == 409U);
     CHECK(fsc_has(rb, "ALREADY_EXISTS"));
-    CHECK(fsc_has(rb, strict ? "\"Document already exists: " SF4_NAME "own/alice/docs/x\"" : "\"Document already exists\""));
+    CHECK(fsc_has(rb, "\"Document already exists: " SF4_NAME "own/alice/docs/x\""));
     CHECK(sf4_commit(&c, alice, "own/alice/docs/missing", kPresent, NULL, NULL, &rb) == 404U);
     CHECK(sf4_commit(&c, alice, "own/alice/docs/x", kStale, NULL, NULL, &rb) == 400U);
     CHECK(fsc_has(rb, "FAILED_PRECONDITION"));
@@ -2588,9 +2588,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_batch_write_texts(void) {
     CHECK(fsc_has(rb, "{\"code\":6,\"message\":\"Document already exists: " SF4_NAME "b/first\"}"));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/b/last", "", "owner", NULL, &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/b/missing", "", "owner", NULL, &rb) == 404U);
-    /* Commit keeps its profile-specific text. */
+    /* Atomic Commit reports the refused document at the request level. */
     CHECK(sf4_commit(&c, "owner", "b/missing", "{\"exists\":true}", NULL, NULL, &rb) == 404U);
-    CHECK(fsc_has(rb, strict ? "\"No document to update: " SF4_NAME "b/missing\"" : "\"Document not found\""));
+    CHECK(fsc_has(rb, "\"No document to update: " SF4_NAME "b/missing\""));
     sf_close(&c);
   }
 }

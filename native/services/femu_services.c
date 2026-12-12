@@ -9,6 +9,7 @@
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
 #include "femu_fs_reference_diagnostic.h"
+#include "femu_fs_rest_precondition.h"
 #include "femu_fs_json_container.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_create_collection_path.h"
@@ -3556,6 +3557,30 @@ static femu_svc_err_t check_precond(const femu_fs_precond_t *pc,
   return FEMU_SVC_OK;
 }
 
+static const char *fs_precond_message(femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena);
+static const char *fs_doc_not_found_msg(femu_arena_t *arena, femu_slice_t doc_name);
+
+static femu_svc_err_t fs_rest_write_precond_refusal(femu_services_t *svc, femu_svc_err_t error, femu_slice_t doc_name,
+                                                   bool document_route, femu_arena_t *arena) {
+  const char *message;
+  switch (femu_fs_rest_precondition_kind(error == FEMU_SVC_ERR_ALREADY_EXISTS, error == FEMU_SVC_ERR_NOT_FOUND,
+                                         error == FEMU_SVC_ERR_FAILED_PRECONDITION, document_route)) {
+    case 1U:
+    case 2U:
+      message = fs_precond_message(error, doc_name, arena);
+      break;
+    case 3U:
+      message = fs_doc_not_found_msg(arena, doc_name);
+      break;
+    case 4U:
+      message = fs_fmt(arena, "update time precondition failed for %.*s", (int)doc_name.len, (const char *)doc_name.ptr);
+      break;
+    default:
+      return error;
+  }
+  return message ? fs_record_error(svc, error, message) : error;
+}
+
 /* --- Programmatic Firestore CRUD --- */
 
 femu_svc_err_t femu_fs_get_doc(femu_services_t *svc,
@@ -3695,7 +3720,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
 
 static bool stored_values_exact_eq(const femu_value_t *a, const femu_value_t *b);
 
-femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
+static femu_svc_err_t fs_update_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_value_t *fields_map,
                                   const femu_fs_mask_t *update_mask,
@@ -3704,7 +3729,8 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
                                   bool bypass_rules,
                                   femu_i128_t now,
                                   femu_arena_t *arena,
-                                  femu_fs_doc_t *out_doc) {
+                                  femu_fs_doc_t *out_doc,
+                                  bool rest_precondition) {
   femu_doc_path_view_t vw;
   if (fields_map == NULL || fields_map->kind != FEMU_VAL_MAP ||
       fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK ||
@@ -3806,7 +3832,7 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
   femu_svc_err_t perr = check_precond(precond, exists, cur.update_time, true, false);
   if (perr != FEMU_SVC_OK) {
     femu_btree_destroy(&staged_tree);
-    return perr;
+    return rest_precondition ? fs_rest_write_precond_refusal(svc, perr, doc_name, true, arena) : perr;
   }
   /* A write that leaves the stored fields identical is not a change: the document keeps its update time,
    * no commit is recorded and no trigger event is staged (`store.rs` commit staging, `stored_fields_eq`). */
@@ -3836,13 +3862,27 @@ femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
+femu_svc_err_t femu_fs_update_doc(femu_services_t *svc,
+                                  femu_slice_t doc_name,
+                                  const femu_value_t *fields_map,
+                                  const femu_fs_mask_t *update_mask,
+                                  const femu_fs_precond_t *precond,
+                                  const femu_cel_auth_t *auth,
+                                  bool bypass_rules,
+                                  femu_i128_t now,
+                                  femu_arena_t *arena,
+                                  femu_fs_doc_t *out_doc) {
+  return fs_update_doc(svc, doc_name, fields_map, update_mask, precond, auth, bypass_rules, now, arena, out_doc, false);
+}
+
+static femu_svc_err_t fs_delete_doc(femu_services_t *svc,
                                   femu_slice_t doc_name,
                                   const femu_fs_precond_t *precond,
                                   const femu_cel_auth_t *auth,
                                   bool bypass_rules,
                                   femu_i128_t now,
-                                  femu_arena_t *arena) {
+                                  femu_arena_t *arena,
+                                  bool rest_precondition) {
   femu_doc_path_view_t vw;
   if (fs_parse_doc_name(arena, doc_name, &vw) != FEMU_PATH_OK) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -3886,6 +3926,9 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
   }
 
   femu_svc_err_t perr = check_precond(precond, exists, cur.update_time, false, true);
+  if (perr != FEMU_SVC_OK && rest_precondition) {
+    (void)fs_rest_write_precond_refusal(svc, perr, doc_name, true, arena);
+  }
   if (perr == FEMU_SVC_OK && exists) {
     /* A delete is priced per route (reference `store.rs`, `delete_transaction_check`): this is DeleteDocument. */
     perr = fs_delete_charge(svc, doc_name, &cur.fields_map, FEMU_FS_ROUTE_DELETE_DOCUMENT, now, arena);
@@ -3914,6 +3957,16 @@ femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
     svc->on_trigger_batch_commit(svc->trigger_ctx);
   }
   return FEMU_SVC_OK;
+}
+
+femu_svc_err_t femu_fs_delete_doc(femu_services_t *svc,
+                                  femu_slice_t doc_name,
+                                  const femu_fs_precond_t *precond,
+                                  const femu_cel_auth_t *auth,
+                                  bool bypass_rules,
+                                  femu_i128_t now,
+                                  femu_arena_t *arena) {
+  return fs_delete_doc(svc, doc_name, precond, auth, bypass_rules, now, arena, false);
 }
 
 /* --- `StructuredQuery` Evaluator (Memcomparable Order Keys + Composite Filters + Cursors) --- */
@@ -9527,7 +9580,12 @@ static const char *fs_precond_message(femu_svc_err_t err, femu_slice_t doc_name,
   return NULL;
 }
 
-static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name, femu_arena_t *arena) {
+static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t err, femu_slice_t doc_name,
+                                         femu_arena_t *arena, femu_slice_t *out_rest_precond_target) {
+  if (out_rest_precond_target) {
+    *out_rest_precond_target = doc_name;
+    return err;
+  }
   const char *msg = fs_precond_message(err, doc_name, arena);
   return msg ? fs_fail(svc, err, msg) : err;
 }
@@ -9550,7 +9608,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                         fs_staged_write_t **out_staged,
                                         femu_i128_t *out_commit_ns,
                                         bool *out_has_mutation,
-                                        femu_tx_entry_t **out_tx) {
+                                        femu_tx_entry_t **out_tx,
+                                        femu_slice_t *out_rest_precond_target) {
   *out_staged = NULL;
   *out_has_mutation = false;
   *out_tx = NULL;
@@ -9717,7 +9776,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     } else if (perr != FEMU_SVC_OK) {
       femu_btree_destroy(out_final_tree);
       if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-      return fs_precond_refusal(svc, perr, op->doc_name, arena);
+      return fs_precond_refusal(svc, perr, op->doc_name, arena, out_rest_precond_target);
     }
 
     if (op->kind == FEMU_WOP_DELETE) {
@@ -9895,7 +9954,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   if (held_precond != FEMU_SVC_OK) {
     femu_btree_destroy(out_final_tree);
     if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-    return fs_precond_refusal(svc, held_precond, held_precond_doc, arena);
+    return fs_precond_refusal(svc, held_precond, held_precond_doc, arena, out_rest_precond_target);
   }
 
   /* Another active read-write transaction's locks: the write waits or is refused, and changes
@@ -11778,7 +11837,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_tx_entry_t *matched_tx = NULL;
     femu_svc_err_t werr = stage_write_batch(svc, FEMU_FS_ROUTE_BATCH_WRITE, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
-                                            &has_mut, &matched_tx);
+                                            &has_mut, &matched_tx, NULL);
     /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
      * status (reference `local.rs` batch_write). */
     svc->tx_wait_contended = false;
@@ -14487,6 +14546,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_i128_t commit_ns = now;
       bool has_mut = false;
       femu_tx_entry_t *matched_tx = NULL;
+      femu_slice_t precond_target = {0};
       femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT,
                                               proj,
                                               db,
@@ -14502,8 +14562,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                               &staged,
                                               &commit_ns,
                                               &has_mut,
-                                              &matched_tx);
+                                              &matched_tx,
+                                              has_tx ? NULL : &precond_target);
       if (serr != FEMU_SVC_OK) {
+        if (precond_target.ptr) (void)fs_rest_write_precond_refusal(svc, serr, precond_target, false, arena);
         return reply_svc_err(svc, serr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
@@ -14608,6 +14670,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_svc_err_t cerr = femu_fs_create_doc(
             svc, doc_name, &fields, &auth, admin_bypass, now, arena, &created);
         if (cerr != FEMU_SVC_OK) {
+          if (cerr == FEMU_SVC_ERR_ALREADY_EXISTS)
+            (void)fs_rest_write_precond_refusal(svc, cerr, doc_name, true, arena);
           return reply_svc_err(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!femu_fs_doc_to_json(&created, NULL, arena, out_body)) {
@@ -14739,7 +14803,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_fs_doc_t updated;
-        femu_svc_err_t uerr = femu_fs_update_doc(
+        femu_svc_err_t uerr = fs_update_doc(
             svc,
             doc_name,
             &fields,
@@ -14749,7 +14813,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             admin_bypass,
             now,
             arena,
-            &updated);
+            &updated,
+            true);
         if (uerr != FEMU_SVC_OK) {
           return reply_svc_err(svc, uerr, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -14768,14 +14833,15 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &unused_m, &pc)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
-        femu_svc_err_t derr = femu_fs_delete_doc(
+        femu_svc_err_t derr = fs_delete_doc(
             svc,
             doc_name,
             (pc.has_exists || pc.has_update_time) ? &pc : NULL,
             &auth,
             admin_bypass,
             now,
-            arena);
+            arena,
+            true);
         if (derr != FEMU_SVC_OK) {
           return reply_svc_err(svc, derr, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -17594,7 +17660,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                             &staged,
                                             &commit_ns,
                                             &has_mut,
-                                            &matched_tx);
+                                            &matched_tx, NULL);
     if (serr != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, serr, out_grpc_msg);
       return true;
@@ -18663,7 +18729,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
                                             &staged,
                                             &commit_ns,
                                             &has_mut,
-                                            &unused_tx);
+                                            &unused_tx, NULL);
     if (serr != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, serr, out_grpc_msg);
       return true;
