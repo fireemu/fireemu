@@ -19,6 +19,34 @@ exports.probe = onRequest((req, res) => {
     setTimeout(() => res.json({clockPinned: Date.now() === 1769932800000}), 10);
     return;
   }
+  if (req.query.method) {
+    const timers = require("node:timers");
+    const promises = require("node:timers/promises");
+    const {promisify} = require("node:util");
+    const abort = new AbortController();
+    const options = {signal: abort.signal};
+    if (req.query.ref !== "default") options.ref = {on: true, off: false, invalid: 1}[req.query.ref];
+    if (req.query.cancel === "before") abort.abort("early");
+    const work = async () => {
+      if (req.query.method === "interval") {
+        let count = 0;
+        for await (const tick of promises.setInterval(500, "tick", options)) {
+          seen.push(tick);
+          if (++count === 2) break;
+        }
+      } else {
+        const wait = req.query.method === "timeout" ? promises.setTimeout : promisify(timers.setTimeout);
+        seen.push(await wait(500, "resolved", options));
+      }
+    };
+    work().catch(error => seen.push(error.name, error.message, error.cause ?? null));
+    if (req.query.cancel === "waiting") abort.abort("waiting");
+    timers.setTimeout(() => seen.push("module"), 750);
+    const interval = timers.setInterval(() => {
+      seen.push("module interval");
+      timers.clearInterval(interval);
+    }, 250);
+  }
   if (req.query.kind) {
     const interval = req.query.kind === "interval";
     const delay = {one: 1, fractional: 1.9, max: 2147483647, overflow: 2147483648}[req.query.delay];
@@ -126,6 +154,13 @@ def observe(info, root, virtual):
                 post("advance", {"millis": 3})
                 post("runDue", {})
                 invoke("?cleanup=1")
+        with (ROOT / "verification/pict/functions-promise.tsv").open() as stream:
+            for row in csv.DictReader(stream, delimiter="\t"):
+                invoke("?method={Method}&cancel={Cancel}&ref={Ref}".format(**row))
+                post("runDue", {})
+                post("advance", {"seconds": 1})
+                post("runDue", {})
+                invoke()
     else:
         invoke("?real=1")
     return results

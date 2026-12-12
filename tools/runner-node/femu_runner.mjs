@@ -9,11 +9,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { createServer, request as localHttpRequest } from "node:http";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import timers from "node:timers";
+import timerPromises from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { TextDecoder, format as utilFormat } from "node:util";
+import { TextDecoder, format as utilFormat, promisify } from "node:util";
 
 import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_check.mjs";
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
@@ -26,6 +27,7 @@ const {
   setInterval: nativeSetInterval,
   clearInterval: nativeClearInterval,
 } = timers;
+const { setTimeout: nativePromiseTimeout, setInterval: nativePromiseInterval } = timerPromises;
 const NativeDate = Date;
 
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -529,6 +531,72 @@ function createVirtualClock() {
     else nativeClear(value);
   }
 
+  function validateTimerOptions(options) {
+    if (!options || typeof options !== "object") throw new TypeError("timer options must be an object");
+    if (options.signal !== undefined && !(options.signal instanceof AbortSignal)) throw new TypeError("invalid AbortSignal");
+    if (options.ref !== undefined && typeof options.ref !== "boolean") throw new TypeError("timer ref must be boolean");
+    if (options.signal?.aborted) throw timerAbort(options.signal);
+  }
+
+  function timerAbort(signal) {
+    const error = new Error("The operation was aborted", { cause: signal.reason });
+    error.name = "AbortError";
+    return error;
+  }
+
+  function waitForTimeout(ms, value, options = {}) {
+    if (following || isTransportStack()) return nativePromiseTimeout(ms, value, options);
+    return new Promise((resolve, reject) => {
+      validateTimerOptions(options);
+      const { signal } = options;
+      const handle = new VirtualTimer(() => {
+        signal?.removeEventListener("abort", cancel);
+        resolve(value);
+      }, ms, [], false);
+      function cancel() {
+        handle.close();
+        reject(timerAbort(signal));
+      }
+      if (options.ref === false) handle.unref();
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
+  function waitForInterval(ms, value, options = {}) {
+    if (following || isTransportStack()) return nativePromiseInterval(ms, value, options);
+    return ticks(ms, value, options);
+  }
+
+  async function* ticks(ms, value, options) {
+    validateTimerOptions(options);
+    const { signal } = options;
+    let pending = 0;
+    let notify;
+    const handle = new VirtualTimer(() => {
+      pending++;
+      notify?.();
+    }, ms, [], true);
+    if (options.ref === false) handle.unref();
+    function cancel() {
+      handle.close();
+      notify?.();
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      while (!signal?.aborted) {
+        if (!pending) await new Promise(resolve => { notify = resolve; });
+        notify = undefined;
+        if (signal?.aborted) break;
+        pending--;
+        yield value;
+      }
+      throw timerAbort(signal);
+    } finally {
+      handle.close();
+      signal?.removeEventListener("abort", cancel);
+    }
+  }
+
   function install() {
     if (mode !== "virtual") return;
     function VirtualDate(...args) {
@@ -563,6 +631,11 @@ function createVirtualClock() {
       return new VirtualTimer(cb, ms, args, true);
     };
     globalThis.clearInterval = (handle) => clearTimer(handle, nativeClearInterval);
+    Object.defineProperty(globalThis.setTimeout, promisify.custom, { value: waitForTimeout });
+    for (const name of ["setTimeout", "setInterval", "clearTimeout", "clearInterval"]) timers[name] = globalThis[name];
+    timerPromises.setTimeout = waitForTimeout;
+    timerPromises.setInterval = waitForInterval;
+    syncBuiltinESMExports();
   }
 
   function setClock(msg) {

@@ -1,0 +1,14 @@
+Method	Cancel	Ref
+timeout	none	default
+interval	none	off
+interval	waiting	on
+promisify	before	default
+timeout	before	invalid
+promisify	waiting	off
+promisify	waiting	invalid
+promisify	none	on
+timeout	waiting	on
+interval	waiting	default
+interval	before	on
+interval	none	invalid
+timeout	before	off
