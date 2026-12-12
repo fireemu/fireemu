@@ -4795,7 +4795,7 @@ static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, c
     fn_db_free(&name);
     fn_db_puts(out, ",\"scheduleTime\":");
     rt_ui_task_schedule(out, rec);
-    fn_db_puts(out, ",\"runNow\":false}");
+    fn_db_printf(out, ",\"runNow\":%s}", rec->task_run_now ? "true" : "false");
   }
   fn_db_puts(out, "]");
 }
@@ -6034,6 +6034,56 @@ const femu_product_ops_t femu_tasks_product_ops = {
     .on_request = rt_tasks_request,
 };
 
+static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t *conn,
+                             const femu_http1_req_t *req, femu_arena_t *arena) {
+  const femu_fn_def_t *queue = &rt->task_definitions[index];
+  femu_json_val_t body = {0};
+  if (req->body.len != 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
+    femu_server_send_conn_json(rt->srv, conn, 400U, "Bad Request",
+        "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", req->keep_alive);
+    return;
+  }
+  const femu_json_val_t *task = rt_task_field(&body, "task");
+  femu_slice_t id = {0};
+  if (task != NULL && task->kind != FEMU_JSON_NULL) {
+    if (task->kind != FEMU_JSON_STRING || task->u.str_val.len == 0U) {
+      femu_server_send_conn_json(rt->srv, conn, 400U, "Bad Request",
+          "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : task must be a non-empty string\"}}", req->keep_alive);
+      return;
+    }
+    id = task->u.str_val;
+    /* Enqueue forbids slashes in IDs. Strip only the exact prefix accepted for this queue. */
+    char prefix[512];
+    int length = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
+                          rt->srv->project_id, queue->region, queue->name);
+    if (length > 0 && (size_t)length < sizeof(prefix) && id.len > (size_t)length &&
+        memcmp(id.ptr, prefix, (size_t)length) == 0) {
+      id.ptr += length;
+      id.len -= (size_t)length;
+    }
+  }
+
+  fn_dynbuf_t response;
+  fn_db_init(&response, 6U * sizeof(queue->name) + 64U);
+  if (response.oom) {
+    femu_server_send_conn_json(rt->srv, conn, 503U, "Service Unavailable",
+        "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", req->keep_alive);
+    return;
+  }
+  uint32_t released = femu_fn_outbox_run_tasks_now(&rt->outbox, index, id);
+  if (released == 0U && id.ptr != NULL) {
+    femu_server_send_conn_json(rt->srv, conn, 404U, "Not Found",
+        "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no pending task with that id\"}}", req->keep_alive);
+  } else {
+    fn_db_printf(&response, "{\"released\":%u,\"function\":", released);
+    fn_db_put_json_str(&response, queue->name, strlen(queue->name));
+    fn_db_puts(&response, "}");
+    if (released != 0U) femu_fn_runtime_tick(rt);
+    femu_server_send_conn_json(rt->srv, conn, 200U, "OK", response.buf, req->keep_alive);
+  }
+  fn_db_free(&response);
+}
+
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
                                           const femu_http1_req_t *req) {
@@ -6314,13 +6364,20 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     return true;
   }
 
-  /* 7. `POST /v1/sessions/default/functions/{name}:run` (manual schedule run) */
+  /* 7. `POST /v1/sessions/default/functions/{name}:run` (manual schedule or task queue run) */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && rp.segment_count == 5U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
       femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
       femu_slice_eq(rp.segments[3], femu_slice_from_cstr("functions")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("run"))) {
+    for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+      if (rt_slice_eq_cstr(rp.segments[4], rt->task_definitions[i].name)) {
+        rt_run_tasks_now(rt, i, client_conn, req, &arena);
+        femu_arena_destroy(&arena);
+        return true;
+      }
+    }
     char fname[128];
     size_t fl = rp.segments[4].len < 127U ? rp.segments[4].len : 127U;
     memcpy(fname, rp.segments[4].ptr, fl);

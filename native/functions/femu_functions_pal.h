@@ -38,6 +38,20 @@ static inline bool femu_fn_outbox_can_admit(uint32_t active_records,
   return true;
 }
 
+/* A retried task may be pending again, but it already owns its dispatch slot. */
+static inline bool femu_fn_task_can_release(bool task, bool pending, uint32_t attempt, bool released,
+                                             uint32_t queue, uint32_t selected)
+  _ensures(return == (task && pending && attempt == 0U && !released && queue == selected))
+{
+  return task && pending && attempt == 0U && !released && queue == selected;
+}
+
+static inline bool femu_fn_task_waits_for_schedule(uint32_t attempt, bool released, bool future)
+  _ensures(return == (attempt == 0U && !released && future))
+{
+  return attempt == 0U && !released && future;
+}
+
 /* 2. Firestore Trigger Document Pattern Arity (`fireemu_core_functions::pattern::PathPattern::is_document_pattern`):
  *    Addresses documents (not a collection) iff `seg_count >= 1` and either the pattern ends with a
  *    multi-segment wildcard (`**` or `{name=**}`) or `seg_count` is even (`seg_count % 2 == 0`). */

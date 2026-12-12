@@ -404,6 +404,7 @@ typedef struct {
   bool task_strict;
   bool task_name_released;
   bool task_has_schedule;
+  bool task_run_now;
   uint16_t task_previous_response;
   uint32_t task_execution_count;
   uint32_t task_dispatch_count;
@@ -579,6 +580,8 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next_at(femu_fn_outbox_t *ob,
                                                                   uint64_t now_ms, femu_i128_t instant,
                                                                   uint64_t task_now_ms);
+/* A null ID pointer selects every pending first attempt in the queue. */
+uint32_t femu_fn_outbox_run_tasks_now(femu_fn_outbox_t *ob, uint32_t queue, femu_slice_t id);
 bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, uint64_t now_ms,
                                            uint64_t task_now_ms, bool release_name);
 bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, const char *err_msg,

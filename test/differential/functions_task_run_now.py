@@ -2,11 +2,13 @@
 
 import base64
 import csv
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 import random
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from functions_admin_list import inventory
 from functions_outbox_records import ROOT, SESSION, wait_for
@@ -48,11 +50,23 @@ def exercise(descriptor, read, root, profile, rows):
         assert status == 200, (path, status, body)
         return body
 
-    def run(payload, released, queue="mQueue"):
-        status, _, body = call(control, SESSION + f"/functions/{queue}:run", token, method="POST", payload=payload)
-        if released == 400:
+    def run(payload, released=None, queue="mQueue", *, error=None):
+        path = SESSION + f"/functions/{queue}:run"
+        if isinstance(payload, bytes):
+            client = HTTPConnection(urlsplit(control).netloc, timeout=5)
+            try:
+                client.request("POST", path, payload, {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+                response = client.getresponse()
+                status, body = response.status, json.load(response)
+            finally:
+                client.close()
+        else:
+            status, _, body = call(control, path, token, method="POST", payload=payload)
+        if error == "malformed":
+            expected = 400, {"error": {"code": 400, "message": "INVALID_JSON_PAYLOAD"}}
+        elif error == "invalid":
             expected = 400, {"error": {"code": 400, "message": "INVALID_ARGUMENT : task must be a non-empty string"}}
-        elif released == 404:
+        elif error == "missing":
             expected = 404, {"error": {"code": 404, "message": "NOT_FOUND : no pending task with that id"}}
         else:
             expected = 200, {"released": released, "function": queue}
@@ -96,9 +110,10 @@ def exercise(descriptor, read, root, profile, rows):
     wait_for((root / "peer").exists, "rate token refill")
     assert pending("peer") == [foreign]
 
+    run(b'{"task":', error="malformed")
     run({"task": first["id"]}, 1)
     wait_for(lambda: runs() == [["z-job", 0]], "first invocation before scheduleTime")
-    run({"task": first["name"]}, 404)
+    run({"task": first["name"]}, error="missing")
     if profile == "strict":
         task = lookup(first["id"])
         assert task["scheduleTime"] == task["lastAttempt"]["scheduleTime"] == first["scheduleTime"]
@@ -124,9 +139,9 @@ def exercise(descriptor, read, root, profile, rows):
             run({"task": selector[mode]}, 1)
             record["runNow"] = True
             if mode == "repeated":
-                run({"task": task_id}, 404)
+                run({"task": task_id}, error="missing")
         else:
-            run({"task": selector[mode]}, 400 if mode in ("empty", "number") else 404)
+            run({"task": selector[mode]}, error="invalid" if mode in ("empty", "number") else "missing")
         actual = pending("mQueue")
         assert actual == waiting, (row, actual, waiting)
         assert pending("peer") == [foreign]
@@ -137,10 +152,11 @@ def exercise(descriptor, read, root, profile, rows):
 
     run({}, sum(not item["runNow"] for item in waiting))
     run({"task": None}, 0)
+    run(b"", 0)
     assert runs() == [["z-job", 0]]
     (root / "release").touch()
     wait_for(lambda: len(read()[1]["history"]) >= 2, "first failure and peer completion")
-    run({"task": "z-job"}, 404)
+    run({"task": "z-job"}, error="missing")
     run({}, 0)
     command("/clock:advance", {"seconds": 1})
     assert runs() == [["z-job", 0]]
@@ -149,10 +165,10 @@ def exercise(descriptor, read, root, profile, rows):
     assert command(":awaitIdle", {"scope": "runnable"})["idle"]
     callbacks = runs()
     assert callbacks[:2] == [["z-job", 0], ["z-job", 1]]
-    assert sorted(callbacks[2:]) == sorted([item["id"], 0] for item in waiting)
+    assert callbacks[2:] == [[item["id"], 0] for item in waiting]
     assert pending("mQueue") == [] and pending("peer") == [foreign]
     assert (root / "peer").read_text() == "1"
-    return results + [sorted(callbacks)]
+    return results + [callbacks]
 
 
 def sample(binary, reference, root, profile, sdk, rows):
