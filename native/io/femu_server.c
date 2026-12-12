@@ -746,6 +746,7 @@ static bool enforce_admission_with_headers(femu_server_t *srv,
                                            const femu_http1_req_t *req,
                                            bool require_token_for_process,
                                            bool is_privileged,
+                                           const char *browser_token_error,
                                            const femu_http_header_t *headers,
                                            size_t header_count) {
   route_admission_t adm = check_route_admission(srv, req, require_token_for_process, is_privileged);
@@ -760,7 +761,7 @@ static bool enforce_admission_with_headers(femu_server_t *srv,
   } else if (adm == ADMIT_BROWSER_TOKEN_REQUIRED_403) {
     status = 403U;
     reason = "Forbidden";
-    body = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need Authorization: Bearer <control token>\"}}";
+    body = browser_token_error;
   } else {
     status = 401U;
     reason = "Unauthorized";
@@ -776,7 +777,11 @@ static bool enforce_admission_or_reply(femu_server_t *srv,
                                        const femu_http1_req_t *req,
                                        bool require_token_for_process,
                                        bool is_privileged) {
-  return enforce_admission_with_headers(srv, c, req, require_token_for_process, is_privileged, NULL, 0U);
+  static const char k_browser_token_error[] =
+      "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : "
+      "browser requests need Authorization: Bearer <control token>\"}}";
+  return enforce_admission_with_headers(srv, c, req, require_token_for_process, is_privileged, k_browser_token_error,
+                                        NULL, 0U);
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
@@ -1060,9 +1065,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
   if (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
       memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0) {
+    static const char k_browser_token_error[] =
+        "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : "
+        "browser requests need Authorization: Bearer <control token>\"}}";
     static const femu_http_header_t k_no_store[] = {
         {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
-    if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_no_store, 1U)) return;
+    if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_browser_token_error, k_no_store,
+                                        1U)) return;
 
     /* Session names are matched as written, as on the other session control routes. */
     const uint8_t *rest = p.ptr + prefix_len;

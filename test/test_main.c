@@ -3410,6 +3410,18 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
         strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED") != NULL);
 
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default/resources?detail=1 HTTP/1.1\r\nHost: localhost\r\n"
+               "Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n");
+  (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  static const char k_resources_browser_error[] =
+      "\r\n\r\n{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need "
+      "Authorization: Bearer <control token>\"}}";
+  const char *resource_body = strstr((const char *)resp, "\r\n\r\n");
+  CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "Cache-Control: no-store\r\n") != NULL &&
+        resource_body != NULL && strcmp(resource_body, k_resources_browser_error) == 0);
+
   /* Pipelined 2-request burst in ONE `write()` + immediate `shutdown(SHUT_WR)` half-close:
      Req 1 (Node `Sec-Fetch-Mode: cors`) creates snapshot `snap_pipe` at `12:00:00Z`;
      Req 2 (Browser `Origin: http://127.0.0.1:4000` + valid Bearer) advances clock by `+5000ms`! */

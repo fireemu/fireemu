@@ -112,7 +112,7 @@ def project_resources(result, enabled, session, caller, reference):
     assert cache == "no-store", result
     if caller == "browserWithoutToken":
         assert status == 403, result
-        return status, cache
+        return status, cache, document
     if session in {"unknown", "encoded", "deleted", "longUnknown"}:
         assert status == 404, result
         return status, cache, document
