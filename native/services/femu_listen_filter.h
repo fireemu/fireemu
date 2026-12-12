@@ -37,4 +37,16 @@ static inline uint32_t femu_listen_unary_operator(bool operand, bool valid_path,
   return FEMU_FILTER_READY;
 }
 
+/* Strict ProtoJSON drops nulls and processes a non-null snake_case alias after the JSON name.
+ * The emulator sees only the original JSON member, including explicit null. */
+static inline uint32_t femu_rest_unary_member(bool strict, bool present, bool is_null, bool alias_value)
+  _ensures((return == 2) == (strict && alias_value))
+  _ensures((return == 1) == (present && (!strict || (!is_null && !alias_value))))
+  _ensures(return <= 2)
+{
+  if (strict && alias_value) return 2U;
+  if (!present || (strict && is_null)) return 0U;
+  return 1U;
+}
+
 #endif
