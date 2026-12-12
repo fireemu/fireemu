@@ -1301,6 +1301,10 @@ static bool read_appcheck_apps(cfg_ctx_t *c, const femu_json_val_t *apps) {
   return true;
 }
 
+static bool appcheck_storage_requests_valid(const femu_json_val_t *value) {
+  return value == NULL || two_way(value, "loopback", "capability") != 2U;
+}
+
 /* JSON object keys are sorted. The first non-off service is therefore auth, firestore or storage in that order. */
 static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services, bool enabled) {
   if (services == NULL) return true;
@@ -1350,6 +1354,9 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       return cfg_fail(c, "appCheck.debugTokens must be \"any\" or \"registered\"");
     }
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS;
+  }
+  if (!appcheck_storage_requests_valid(member(ac, "storageServerRequests"))) {
+    return cfg_fail(c, "appCheck.storageServerRequests must be \"loopback\" or \"capability\"");
   }
   if (!read_appcheck_apps(c, member(ac, "apps"))) return false;
   if (!read_appcheck_services(c, member(ac, "services"), enabled != NULL && enabled->u.bool_val)) return false;
