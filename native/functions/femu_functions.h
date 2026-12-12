@@ -410,6 +410,7 @@ typedef struct {
   uint32_t task_queue_index;
   uint64_t watchdog_mono_ms;
   bool task_strict;
+  bool task_production_gaps;
   bool task_name_released;
   bool task_has_schedule;
   bool task_run_now;

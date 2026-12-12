@@ -6000,6 +6000,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     record->task_queue_index = (uint32_t)queue_index;
     (void)femu_fn_task_stat_record(&rt->task_statistics[queue_index].added, rt_task_stats_now(rt), RT_TASK_STATS_ADDED_NS);
     record->task_strict = strict;
+    record->task_production_gaps = strict && rt->srv->services.profile.functions_task_retry_backoff_production;
     record->task_deadline_seconds = deadline_seconds;
     record->task_attempt_limit = attempts;
     record->task_retry_budget_ms = retry_budget;

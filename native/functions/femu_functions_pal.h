@@ -18,6 +18,18 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+static inline uint64_t femu_fn_task_retry_gap(bool production, uint32_t gap, uint64_t declared)
+  _ensures(return >= declared)
+  _ensures(!production || gap < 12 ==> return == declared)
+  _ensures(production && gap >= 12 && gap < 15 ==> return == (declared < 4000 ? 4000 : declared))
+  _ensures(production && gap >= 15 && gap < 17 ==> return == (declared < 8000 ? 8000 : declared))
+  _ensures(production && gap >= 17 ==> return == (declared < 10000 ? 10000 : declared))
+{
+  if (!production || gap < 12U) return declared;
+  uint64_t floor_ms = gap < 15U ? 4000U : gap < 17U ? 8000U : 10000U;
+  return declared < floor_ms ? floor_ms : declared;
+}
+
 static inline uint32_t femu_fn_task_attempts(bool production, bool specified, uint32_t parsed)
   _ensures(specified ==> return == parsed)
   _ensures(!specified && production ==> return == 100)

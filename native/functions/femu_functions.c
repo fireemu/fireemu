@@ -3509,6 +3509,7 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     } else {
       uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - (rec->task_strict ? 1U : 0U))
                                             : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
+      if (rec->task_dispatch) backoff = femu_fn_task_retry_gap(rec->task_production_gaps, rec->attempt, backoff);
       uint64_t current = rec->task_dispatch ? task_now_ms : now_ms;
       uint64_t due = fn_outbox_saturating_time(current, backoff);
       rec->next_due_ms = extended_task_retry && rec->task_retry_expiry_ms < due ? rec->task_retry_expiry_ms : due;

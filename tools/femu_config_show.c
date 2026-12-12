@@ -720,6 +720,16 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
     if (!field->base) continue;
     const char *key = field->key;
     const femu_json_val_t *value = show_setting(view.document, key);
+    if (strcmp(key, "functions.taskRetryDefaults") == 0 || strcmp(key, "functions.taskRetryBackoff") == 0) {
+      femu_devdef_key_t option = strcmp(key, "functions.taskRetryDefaults") == 0
+          ? FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS : FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF;
+      char scratch[16];
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_row(view.out, view.path, key, field->description, femu_profile_development_default_source(profile, option));
+      show_string(view.out, femu_profile_development_default_value(profile, option, scratch));
+      (void)femu_sbuf_put_byte(view.out, '}');
+      continue;
+    }
     const char *fallback = profile->kind == FEMU_PROFILE_STRICT && field->strict ? field->strict : field->base;
     const char *source;
     if (femu_config_show_exact(value != NULL, profile->production_exact, field->exact != NULL)) {
