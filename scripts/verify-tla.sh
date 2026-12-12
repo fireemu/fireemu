@@ -315,6 +315,10 @@ schedule_tlc_violation AuthAdminQuery paging Complete
 schedule_tlc_violation AuthAdminQuery expression Rejected
 schedule_tlc AppCheckConfigText "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckConfigText truncate CompleteMessage
+schedule_tlc AuthEmailLinks "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthEmailLinks raw StoredLink
+schedule_tlc_violation AuthEmailLinks match Match
+schedule_tlc_violation AuthEmailLinks provider StoredProvider
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"

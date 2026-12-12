@@ -214,6 +214,7 @@ harness verification/cbmc/verify_functions_task_lookup.c proof_functions_task_lo
 harness verification/cbmc/verify_functions_task_route.c proof_functions_task_route 0 "" "--unwind 9 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_control_view.c proof_functions_control_view 0 "" "--unwind 10 --unsigned-overflow-check"
 harness verification/cbmc/verify_auth_email_case.c proof_auth_email_case 0 "-Inative/pubsub" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 16"
+harness verification/cbmc/verify_auth_email_links.c proof_auth_email_links 0 "-Inative/pubsub" "--drop-unused-functions --slice-formula --object-bits 12 --unwind 16"
 harness verification/cbmc/verify_storage_metadata.c proof_storage_metadata_header 0 "" "--unwind 10 --unsigned-overflow-check"
 harness verification/cbmc/verify_listen_filter.c proof_listen_filter 0 "" "--unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_auth_admin_query.c proof_auth_admin_query 0 "" "--unwind 8"
