@@ -1,0 +1,15 @@
+Field	Token	Layout
+httpPort	decimal	table
+httpPort	hex	table
+httpPort	octal	table
+httpPort	binary	table
+httpPort	wholeFloat	table
+httpPort	exponent	dotted
+httpPort	signed	inline
+httpPort	signedHex	table
+httpPort	negativeZero	table
+httpPort	misplaced	table
+maxStoredBytes	signedMin	table
+maxStoredBytes	signedMax	table
+maxStoredBytes	tooLarge	table
+maxGlobalConcurrency	infinity	inline

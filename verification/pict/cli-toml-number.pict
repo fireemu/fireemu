@@ -1,0 +1,3 @@
+Field: httpPort, maxGlobalConcurrency, maxStoredBytes, deletedDatabaseIdCooldownSeconds
+Token: decimal, hex, octal, binary, signed, negativeZero, fraction, wholeFloat, exponent, subnormal, signedMin, signedMax, tooLarge, signedHex, misplaced, infinity, nan
+Layout: table, dotted, inline
