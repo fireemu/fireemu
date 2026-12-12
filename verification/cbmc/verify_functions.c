@@ -49,6 +49,13 @@ void proof_functions_dotenv_space_width(void) {
 }
 
 void proof_functions_outbox_and_pal_kernels(void) {
+  /* The console must distinguish implicit UTC from an explicit UTC declaration. */
+  const bool declared = nondet_bool();
+  const femu_fn_def_t job = {.schedule_tz = "UTC", .has_schedule_tz = declared};
+  const char *zone = femu_fn_declared_schedule_zone(&job);
+  if (declared) assert(zone == job.schedule_tz);
+  else assert(zone == NULL);
+
   /* 1. `INV-EVENT-001` Event State Machine: terminal states (`4..=7`) never regress under any action */
   uint8_t st0 = nondet_u8();
   uint32_t att0 = nondet_u32(), max_att = nondet_u32();

@@ -12,6 +12,7 @@ FIXTURE = """
 const v1 = require("firebase-functions/v1");
 exports.implicit = v1.pubsub.schedule("every 5 minutes").onRun(context => {});
 exports.absent = v1.runWith({preserveExternalChanges: true}).pubsub.schedule("every 5 minutes").onRun(context => {});
+exports.utc = v1.pubsub.schedule("every 5 minutes").timeZone("UTC").onRun(context => {});
 exports.named = v1.pubsub.schedule("every 5 minutes").timeZone("Asia/Tokyo").onRun(context => {});
 """
 
@@ -36,12 +37,12 @@ def main():
         }))
         rust = schedules(reference, True, root)
         actual = schedules(native, False, root)
-        assert set(actual) == set(rust) == {"implicit", "absent", "named"}, (actual, rust)
+        zones = {"implicit": None, "absent": None, "utc": "UTC", "named": "Asia/Tokyo"}
+        assert actual.keys() == rust.keys() == zones.keys(), (actual, rust)
         for name in rust:
             assert actual[name]["kind"] == rust[name]["kind"] == "schedule"
             assert actual[name]["schedule"] == rust[name]["schedule"] == "every 5 minutes"
-        # The native inventory exposes the effective default for an omitted zone.
-        assert actual["named"]["timeZone"] == rust["named"]["timeZone"] == "Asia/Tokyo", (actual, rust)
+            assert actual[name]["timeZone"] == rust[name]["timeZone"] == zones[name], (name, actual, rust)
         print("v1 schedule discovery passed for omitted and named time zones")
 
 
