@@ -55,12 +55,14 @@ def exercise(binary, fixture, output, is_rust):
                          "httpRequest":{"body":base64.b64encode(json.dumps(envelope).encode()).decode()}}}
                 if future: command["task"]["scheduleTime"]=future
                 return request(tp,"POST",resource+"/tasks",json.dumps(command))
-            def check_resources(running, in_flight):
+            def check_resources(running, in_flight, history):
                 status, text = request(cp, "GET", "/v1/sessions/default/resources", headers=auth)
                 assert status == 200, text
                 service = next(s for s in json.loads(text)["services"] if s["service"] == "functions")
                 for gauge_id, current, limit in (("invocations.running", running, 3),
-                                                 ("tasks.in_flight", in_flight, None)):
+                                                 ("tasks.in_flight", in_flight, None),
+                                                 ("history.records", history, 1000),
+                                                 ("dead_letters.records", 0, 500)):
                     matches = [g for g in service["gauges"] if g["id"] == gauge_id]
                     assert matches == [{"id": gauge_id, "measure": "logical", "unit": "count",
                                         "current": current, "limit": limit, "reclaimable": 0}], (gauge_id, matches)
@@ -68,11 +70,11 @@ def exercise(binary, fixture, output, is_rust):
                 return request(cp,"POST","/v1/sessions/default:awaitIdle",'{}',auth)
             def advance(seconds):
                 return request(cp,"POST","/v1/sessions/default/clock:advance",json.dumps({"seconds":seconds}),auth)
-            check_resources(0, 0)
+            check_resources(0, 0, 0)
             assert enqueue("one",future="2026-02-01T08:00:01Z")[0]==200
-            check_resources(0, 1)
+            check_resources(0, 1, 0)
             assert enqueue("two", future="2026-02-01T10:00:00Z")[0] == 200
-            check_resources(0, 2)
+            check_resources(0, 2, 0)
             target=resource+"/tasks/one"
             assert advance(1)[0]==200
             def wait_marker(name):
@@ -87,9 +89,9 @@ def exercise(binary, fixture, output, is_rust):
                     body["httpRequest"]["url"]=re.sub(r"127\.0\.0\.1:[0-9]+","127.0.0.1:PORT",body["httpRequest"]["url"])
                 return code,body
             wait_marker("attempt-0")
-            check_resources(1, 2)
+            check_resources(1, 2, 0)
             assert request(tp, "DELETE", resource + "/tasks/two")[0] == 200
-            check_resources(1, 1)
+            check_resources(1, 1, 0)
             running=[get(), get("FULL")]
             (fixture/"release-0").touch()
             end=time.monotonic()+1
@@ -97,10 +99,10 @@ def exercise(binary, fixture, output, is_rust):
                 waiting=get()
                 if isinstance(waiting[1],dict) and waiting[1].get("responseCount")==1: break
                 time.sleep(.02)
-            check_resources(0, 1)
+            check_resources(0, 1, 1)
             assert advance(1)[0]==200
             wait_marker("attempt-1")
-            check_resources(1, 1)
+            check_resources(1, 1, 1)
             second=[get(), get("FULL")]
             status, text = request(cp, "POST", "/v1/sessions",
                                    json.dumps({"name":"clock-peer", "project":"demo-clock-peer"}), auth)
@@ -121,16 +123,16 @@ def exercise(binary, fixture, output, is_rust):
             finally:
                 waiter.close()
             assert idle()[0]==200
-            check_resources(0, 0)
+            check_resources(0, 0, 2)
             finished=get()
             assert "existed recently" in finished[1]["error"]["message"]
             assert enqueue("one", future="2026-02-01T10:00:00Z")[0]==200
-            check_resources(0, 1)
+            check_resources(0, 1, 2)
             recreated=get()
             assert recreated[0]==200 and "dispatchCount" not in recreated[1]
             assert advance(1)[0]==200
             assert request(tp,"DELETE",target)[0]==200
-            check_resources(0, 0)
+            check_resources(0, 0, 2)
             assert advance(3599)[0]==200
             latest=get()
             assert "existed recently" in latest[1]["error"]["message"]

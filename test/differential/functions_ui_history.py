@@ -43,21 +43,42 @@ def complete_calls(descriptor, read):
         with urlopen(request, timeout=10) as response:
             return json.load(response)
 
-    address = read()[1]["functionsAddr"]
+    def read_with_gauges():
+        snapshot = read()
+        request = Request(control + "/v1/sessions/default/resources", headers=auth)
+        with urlopen(request, timeout=5) as response:
+            service = next(s for s in json.load(response)["services"] if s["service"] == "functions")
+        for gauge_id, key, limit in (("history.records", "history", 1000),
+                                     ("dead_letters.records", "deadLetters", 500)):
+            actual = [g for g in service["gauges"] if g["id"] == gauge_id]
+            expected = {"id": gauge_id, "measure": "logical", "unit": "count",
+                        "current": len(snapshot[1][key]), "limit": limit, "reclaimable": 0}
+            assert actual == [expected], (actual, expected)
+        return snapshot
+
+    address = read_with_gauges()[1]["functionsAddr"]
     with urlopen(f"http://{address}/demo-app/us-central1/probe", timeout=5) as response:
         assert response.status == 200
-    results = [read()]
+    results = [read_with_gauges()]
     for seconds in (31, 30, 60, 60):
         post("/clock:advance", {"seconds": seconds})
         assert post(":awaitIdle", {"scope": "runnable"})["idle"]
-        results.append(read())
+        results.append(read_with_gauges())
     post("/reset", {"waitForFunctions": True})
     deadline = time.monotonic() + 10
-    snapshot = read()
+    snapshot = read_with_gauges()
     while not snapshot[1]["status"]["runnerAlive"]:
         assert time.monotonic() < deadline, "Functions worker did not recover after reset"
         time.sleep(0.02)
-        snapshot = read()
+        snapshot = read_with_gauges()
+    # Each day completes one successful and one terminally failed scheduled invocation.
+    boundary_counts = {497: (999, 498), 498: (1000, 499), 499: (1000, 500), 500: (1000, 500)}
+    for day in range(1, 501):
+        post("/clock:advance", {"seconds": 86400})
+        assert post(":awaitIdle", {"scope": "runnable"})["idle"]
+        if day in boundary_counts:
+            _, observed = read_with_gauges()
+            assert (len(observed["history"]), len(observed["deadLetters"])) == boundary_counts[day]
     return results + [snapshot]
 
 
