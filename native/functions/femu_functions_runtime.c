@@ -107,6 +107,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_config_port_source.h"
 #include "femu_crypto.h"
 #include "femu_fn_message_ids.h"
+#include "femu_fn_subscription.h"
 #include "femu_ps_delivery.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
@@ -7056,8 +7057,9 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
         if (def->kind != FEMU_FN_TRIG_PUBSUB || !femu_slice_eq(topic, femu_slice_from_cstr(def->pubsub_topic))) continue;
 
         char sub_id[256];
+        uint8_t naming = femu_fn_subscription_generation(rt_strict(rt), def->generation);
         femu_fn_pubsub_subscription_id(
-            rt->srv->project_id, def->region, def->name, def->generation, def->pubsub_topic, sub_id, sizeof(sub_id));
+            rt->srv->project_id, def->region, def->name, naming, def->pubsub_topic, sub_id, sizeof(sub_id));
 
         fn_dynbuf_t ce;
         fn_db_init(&ce, data_str.len + attrs_json.len + 512U);
