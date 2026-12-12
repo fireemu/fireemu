@@ -3799,7 +3799,9 @@ static bool rt_cb_st_stage_event(void *ctx,
           ? time_created_ns
           : ((kind == FEMU_FN_ST_ARCHIVED && has_time_deleted) ? time_deleted_ns : admitted_ns);
   char ce_time[40];
-  rt_format_rfc3339_short_frac(ce_inst, gcs_upload ? 6U : 9U, ce_time);
+  /* Firebase and GCS use the same precision for Storage notifications. */
+  (void)gcs_upload;
+  rt_format_rfc3339_short_frac(ce_inst, 6U, ce_time);
   uint64_t now_ms = rt_now_virtual_ms(rt);
   rt_ensure_staged_tx(rt);
 
@@ -3841,7 +3843,7 @@ static bool rt_cb_st_stage_event(void *ctx,
     }
     char admitted_time[40];
     const char *time = ce_time;
-    if (gcs_upload && def->generation == 1U) {
+    if (def->generation == 1U) {
       rt_format_rfc3339_ms_cut(admitted_ns, admitted_time);
       time = admitted_time;
     }

@@ -1,0 +1,7 @@
+Profile	Upload	Disposition	Name
+strict	media	absent	plain
+emulator	media	absent	path
+strict	multipart	attachment	path
+strict	multipart	empty	plain
+emulator	resumable	absent	unicode
+strict	split	absent	path

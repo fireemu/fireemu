@@ -1,0 +1,27 @@
+#ifndef FEMU_STORAGE_EVENT_H
+#define FEMU_STORAGE_EVENT_H
+
+#include "pal.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* An overwrite must keep the previous generation if versioned, even without a subscriber.
+ * Otherwise it only needs the old metadata for a Deleted event. Zero means no work. */
+static inline uint8_t femu_storage_event_previous(bool versioned, bool subscribed)
+  _ensures((return == 3) == versioned)
+  _ensures((return == 1) == (!versioned && subscribed))
+  _ensures((return == 0) == (!versioned && !subscribed))
+{
+  if (versioned) return 3U;
+  return subscribed ? 1U : 0U;
+}
+
+/* Only a missing Firebase disposition receives the inline filename after authorization. */
+static inline bool femu_storage_event_default_disposition(bool explicit_empty, size_t length)
+  _ensures(return == (!explicit_empty && length == 0))
+{
+  return !explicit_empty && length == 0U;
+}
+
+#endif

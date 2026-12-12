@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Upload: media, multipart, resumable, split
+Disposition: absent, attachment, empty
+Name: plain, path, unicode
+IF [Upload] = "media" THEN [Disposition] = "absent";

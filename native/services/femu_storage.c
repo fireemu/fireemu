@@ -14,6 +14,7 @@
 #include "femu_storage_pal.h"
 #include "femu_storage_marker_pal.h"
 #include "femu_storage_upload_type.h"
+#include "femu_storage_event.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -251,7 +252,7 @@ typedef struct {
   uint64_t size;
   femu_slice_t content_type;
   femu_slice_t content_disposition;
-  bool gcs_empty_content_disposition;
+  bool empty_content_disposition;
   femu_slice_t content_encoding;
   femu_slice_t content_language;
   femu_slice_t cache_control;
@@ -292,7 +293,7 @@ static void extract_stored_obj_meta(femu_slice_t bucket,
   v = femu_json_object_get(jobj, femu_slice_from_cstr("contentDisposition"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->content_disposition = v->u.str_val;
   v = femu_json_object_get(jobj, femu_slice_from_cstr("gcsEmptyContentDisposition"));
-  out->gcs_empty_content_disposition = v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
+  out->empty_content_disposition = v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
   v = femu_json_object_get(jobj, femu_slice_from_cstr("contentEncoding"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->content_encoding = v->u.str_val;
   v = femu_json_object_get(jobj, femu_slice_from_cstr("contentLanguage"));
@@ -582,36 +583,9 @@ static void st_sbuf_put_pct_enc(femu_sbuf_t *b, femu_slice_t s) {
   }
 }
 
-static void st_format_obj_time_ms(femu_slice_t ts, char out[40]) {
-  femu_i128_t inst = femu_i128_zero();
-  if (ts.len == 0U || !femu_parse_rfc3339(ts, &inst, NULL)) {
-    strcpy(out, "1970-01-01T00:00:00.000Z");
-    return;
-  }
-  char full[40];
-  size_t n = 0U;
-  if (femu_format_rfc3339(inst, false, full, &n) != FEMU_CLOCK_OK || n == 0U) {
-    strcpy(out, "1970-01-01T00:00:00.000Z");
-    return;
-  }
-  full[n] = '\0';
-  char *dot = strchr(full, '.');
-  if (!dot) {
-    if (n >= 1U && full[n - 1U] == 'Z') full[n - 1U] = '\0';
-    snprintf(out, 40U, "%.34s.000Z", full);
-    return;
-  }
-  *dot = '\0';
-  const char *frac = dot + 1;
-  char f3[4] = {'0', '0', '0', '\0'};
-  for (int i = 0; i < 3 && frac[i] != '\0' && frac[i] != 'Z'; i++) f3[i] = frac[i];
-  snprintf(out, 40U, "%.34s.%sZ", full, f3);
-}
-
 static void se_time_ms(femu_slice_t ts, char out[40]);
 
 static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
-                                             bool gcs_upload,
                                              femu_slice_t md5_b64,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
@@ -629,13 +603,10 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
 
   char tc_ms[40], up_ms[40], gen_buf[32], mgen_buf[32], sz_buf[32];
   femu_slice_t updated = m->updated.len > 0U ? m->updated : m->time_created;
-  if (gcs_upload) {
-    se_time_ms(m->time_created, tc_ms);
-    se_time_ms(updated, up_ms);
-  } else {
-    st_format_obj_time_ms(m->time_created, tc_ms);
-    st_format_obj_time_ms(updated, up_ms);
-  }
+  se_time_ms(m->time_created, tc_ms);
+  se_time_ms(updated, up_ms);
+  char etag[40];
+  size_t etag_len = femu_storage_production_etag(m->generation, m->metageneration, etag, sizeof(etag));
   snprintf(gen_buf, sizeof(gen_buf), "%" PRIu64, m->generation);
   snprintf(mgen_buf, sizeof(mgen_buf), "%" PRIu64, m->metageneration);
   snprintf(sz_buf, sizeof(sz_buf), "%" PRIu64, m->size);
@@ -694,7 +665,7 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
   (void)femu_sbuf_puts(&b, ",\"crc32c\":");
   (void)femu_sbuf_put_json_str(&b, m->crc32c_b64);
   (void)femu_sbuf_puts(&b, ",\"etag\":");
-  (void)femu_sbuf_put_json_str(&b, m->etag);
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_bytes((const uint8_t *)etag, etag_len));
   (void)femu_sbuf_puts(&b, ",\"timeCreated\":\"");
   (void)femu_sbuf_puts(&b, tc_ms);
   (void)femu_sbuf_puts(&b, "\",\"updated\":\"");
@@ -733,7 +704,7 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
     (void)femu_sbuf_puts(&b, ",\"cacheControl\":");
     (void)femu_sbuf_put_json_str(&b, m->cache_control);
   }
-  if (m->content_disposition.len > 0U || (gcs_upload && m->gcs_empty_content_disposition)) {
+  if (m->content_disposition.len > 0U || m->empty_content_disposition) {
     (void)femu_sbuf_puts(&b, ",\"contentDisposition\":");
     (void)femu_sbuf_put_json_str(&b, m->content_disposition);
   }
@@ -1232,7 +1203,7 @@ static bool commit_storage_object(femu_services_t *svc,
 
   femu_slice_t ex_event_json = femu_slice_from_bytes(NULL, 0U);
   if (ex_found && svc->on_st_stage_event != NULL &&
-      !serialize_storage_event_obj_json(&ex_meta, false, femu_slice_from_bytes(NULL, 0U), arena, &ex_event_json)) {
+      !serialize_storage_event_obj_json(&ex_meta, femu_slice_from_bytes(NULL, 0U), arena, &ex_event_json)) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
 
@@ -1240,7 +1211,7 @@ static bool commit_storage_object(femu_services_t *svc,
   if (!serialize_storage_obj_json(&next_m, true, false, arena, &stored_json) ||
       !serialize_storage_obj_json(&next_m, false, is_gcs, arena, &pub_json) ||
       (svc->on_st_stage_event != NULL &&
-       !serialize_storage_event_obj_json(&next_m, false, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
+       !serialize_storage_event_obj_json(&next_m, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
   }
 
@@ -3024,7 +2995,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     if (!serialize_storage_obj_json(&patched, true, false, arena, &stored_json) ||
         !serialize_storage_obj_json(&patched, false, is_gcs, arena, &pub_json) ||
         (svc->on_st_stage_event != NULL &&
-         !serialize_storage_event_obj_json(&patched, false, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
+         !serialize_storage_event_obj_json(&patched, femu_slice_from_bytes(NULL, 0U), arena, &ev_pub_json))) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
     if (svc->on_st_stage_event != NULL) {
@@ -3178,7 +3149,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     femu_slice_t del_ev_json = femu_slice_from_bytes(NULL, 0U);
     if (svc->on_st_stage_event != NULL) {
-      if (!serialize_storage_event_obj_json(&ex_meta, false, femu_slice_from_bytes(NULL, 0U), arena, &del_ev_json)) {
+      if (!serialize_storage_event_obj_json(&ex_meta, femu_slice_from_bytes(NULL, 0U), arena, &del_ev_json)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       femu_i128_t tc_ns = now;
@@ -3686,7 +3657,7 @@ typedef struct {
   uint64_t size;
   femu_slice_t content_type;
   femu_slice_t content_disposition;
-  bool gcs_empty_content_disposition;
+  bool empty_content_disposition;
   femu_slice_t content_encoding;
   femu_slice_t content_language;
   femu_slice_t cache_control;
@@ -3848,7 +3819,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   se_load_str(jobj, "contentEncoding", &out->content_encoding);
   se_load_str(jobj, "contentLanguage", &out->content_language);
   se_load_str(jobj, "cacheControl", &out->cache_control);
-  out->gcs_empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
+  out->empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
   out->gcs_empty_cache_control = se_load_flag(jobj, "gcsEmptyCacheControl");
   se_load_str(jobj, "crc32c", &out->crc32c_b64);
   se_load_str(jobj, "md5Hash", &out->md5_b64);
@@ -3954,7 +3925,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_opt_field(&b, "cacheControl", m->cache_control);
   /* Keep the historical marker name so old snapshots and newly written records have the same format. */
   if (m->content_type.len == 0U) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
-  if (m->gcs_empty_content_disposition) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentDisposition\":true");
+  if (m->empty_content_disposition) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentDisposition\":true");
   if (m->gcs_empty_cache_control) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
   se_put_field(&b, "timeCreated", m->time_created);
   se_put_field(&b, "updated", m->updated);
@@ -3995,7 +3966,7 @@ static bool se_firebase_json(const se_obj_meta_t *m, femu_arena_t *arena, femu_s
   se_put_opt_field(&b, "downloadTokens", m->download_tokens);
   se_put_custom(&b, m, false);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
-  se_put_opt_field(&b, "contentDisposition", m->content_disposition);
+  if (m->empty_content_disposition || m->content_disposition.len > 0U) se_put_field(&b, "contentDisposition", m->content_disposition);
   se_put_opt_field(&b, "contentLanguage", m->content_language);
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
@@ -4083,7 +4054,7 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   if (m->time_deleted.len > 0U) se_put_time_field(&b, "timeDeleted", m->time_deleted);
   se_put_custom(&b, m, true);
   if (m->gcs_empty_cache_control || m->cache_control.len > 0U) se_put_field(&b, "cacheControl", m->cache_control);
-  se_put_opt_field(&b, "contentDisposition", m->content_disposition);
+  if (m->empty_content_disposition || m->content_disposition.len > 0U) se_put_field(&b, "contentDisposition", m->content_disposition);
   se_put_opt_field(&b, "contentEncoding", m->content_encoding);
   se_put_opt_field(&b, "contentLanguage", m->content_language);
   (void)femu_sbuf_put_byte(&b, '}');
@@ -4311,7 +4282,7 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   bool ok = copy.ptr != NULL && femu_json_parse(copy, c->arena, &root) == FEMU_JSON_OK;
   if (ok) {
     extract_stored_obj_meta(m->bucket, m->name, &root, &legacy);
-    ok = serialize_storage_event_obj_json(&legacy, c->gcs_upload_event, m->md5_b64, c->arena, &ev_json);
+    ok = serialize_storage_event_obj_json(&legacy, m->md5_b64, c->arena, &ev_json);
   }
   femu_i128_t created = c->now;
   (void)femu_parse_rfc3339(m->time_created, &created, NULL);
@@ -4326,8 +4297,6 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   return true;
 }
 
-/* Writes `m` and stages its event, whose payload shows `event_view` when one is given. On failure
- * the 500 is written. */
 static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf_t *conf);
 
 static bool se_spill_refusal(se_ctx_t *c) {
@@ -4415,19 +4384,19 @@ static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_
   return true;
 }
 
-static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
+/* Firebase has already loaded the previous generation for authorization. Reuse it for the event batch. */
+static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *previous) {
   femu_services_t *svc = c->svc;
-  femu_slice_t key, stored, event_stored;
+  femu_slice_t key, stored;
   if (!build_storage_key(m->bucket, m->name, c->arena, &key) || !se_serialize_stored(m, c->arena, &stored)) {
     (void)se_oom(c);
     return false;
   }
   /* A new generation over a live object of a versioned bucket keeps the replaced one as noncurrent, announced after
    * the new one (reference `StorageState::put` with versioning: Finalized, then Archived). */
-  se_obj_meta_t replaced;
-  bool versioned = false;
+  se_obj_meta_t loaded;
+  uint8_t action = 0U;
   femu_slice_t ref;
-  bool replacing = false;
   femu_btree_attachment_t *attachment;
   if (kind == SE_EV_FINALIZE && femu_btree_get_attached(&svc->storage_store, key, &ref, &attachment)) {
     femu_st_bucket_conf_t conf;
@@ -4435,35 +4404,33 @@ static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t 
       (void)se_oom(c);
       return false;
     }
-    versioned = conf.versioning > 0;
-    if (versioned || (c->gcs_upload_event && svc->on_st_stage_event != NULL)) {
-      femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
-      femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
-      if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
-          !se_extract_stored_meta(m->bucket, m->name, root, c->arena, &replaced)) {
-        (void)se_oom(c);
-        return false;
+    action = femu_storage_event_previous(conf.versioning > 0, svc->on_st_stage_event != NULL);
+    if (action != 0U) {
+      if (previous == NULL) {
+        femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
+        femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
+        if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
+            !se_extract_stored_meta(m->bucket, m->name, root, c->arena, &loaded)) {
+          (void)se_oom(c);
+          return false;
+        }
+        loaded.blob = (se_blob_t *)attachment;
+        previous = &loaded;
       }
-      replaced.blob = (se_blob_t *)attachment;
-      replacing = replaced.generation != m->generation;
+      if (previous->generation == m->generation) action = 0U;
     }
   }
-  bool archive = replacing && versioned;
+  bool archive = action == SE_EV_ARCHIVE;
   /* A new generation is held to the bound before anything is announced or written. */
   if (kind == SE_EV_FINALIZE && !se_stored_bytes_admit(c, key, m->size, archive)) return false;
-  event_stored = stored;
-  if (event_view != NULL && kind != SE_EV_NONE && !se_serialize_stored(event_view, c->arena, &event_stored)) {
-    (void)se_oom(c);
-    return false;
-  }
   se_obj_meta_t archived;
   femu_slice_t version_key, version_record;
-  if (archive && !se_prepare_archive(c, &replaced, &archived, &version_key, &version_record)) {
+  if (archive && !se_prepare_archive(c, previous, &archived, &version_key, &version_record)) {
     (void)se_oom(c);
     return false;
   }
-  if ((replacing && !versioned && !se_stage_event(c, SE_EV_DELETE, &replaced, ref)) ||
-      !se_stage_event(c, kind, m, event_stored) ||
+  if ((action == SE_EV_DELETE && !se_stage_event(c, SE_EV_DELETE, previous, ref)) ||
+      !se_stage_event(c, kind, m, stored) ||
       (archive && !se_stage_event(c, SE_EV_ARCHIVE, &archived, version_record))) {
     (void)se_oom(c);
     return false;
@@ -4481,15 +4448,15 @@ static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t 
   return true;
 }
 
-static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *event_view) {
-  if (m->spill_bytes.len == 0U) return se_put_materialized(c, m, kind, event_view);
+static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *previous) {
+  if (m->spill_bytes.len == 0U) return se_put_materialized(c, m, kind, previous);
   se_obj_meta_t stored = *m;
   stored.blob = se_blob_write(m->spill_bytes);
   if (stored.blob == NULL) {
     (void)se_oom(c);
     return false;
   }
-  bool ok = se_put_materialized(c, &stored, kind, event_view);
+  bool ok = se_put_materialized(c, &stored, kind, previous);
   se_blob_release(&stored.blob->attachment);
   return ok;
 }
@@ -5356,7 +5323,7 @@ static const femu_json_val_t *se_patch_text(const femu_json_val_t *obj, const ch
 }
 
 typedef enum {
-  SE_PATCH_MERGE, SE_PATCH_REPLACE, SE_PATCH_COPY, SE_PATCH_GCS, SE_PATCH_GCS_UPLOAD
+  SE_PATCH_MERGE, SE_PATCH_REPLACE, SE_PATCH_COPY, SE_PATCH_GCS, SE_PATCH_UPLOAD
 } se_patch_kind_t;
 
 /* Applies metadata to `m`. A PUT clears omitted optional headers, and a copy swaps the custom map when it names one. */
@@ -5373,7 +5340,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   }
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
-    m->gcs_empty_content_disposition = kind == SE_PATCH_GCS_UPLOAD && disposition != NULL &&
+    m->empty_content_disposition = kind == SE_PATCH_UPLOAD && disposition != NULL &&
                                        disposition->kind == FEMU_JSON_STRING && disposition->u.str_val.len == 0U;
   }
   se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
@@ -6315,9 +6282,14 @@ static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t byte
     if (*c->status == 403U) se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("final"));
     return *c->status == 403U ? SE_COMMIT_DENIED : SE_COMMIT_FAILED;
   }
-  se_obj_meta_t as_uploaded = *m;
-  if (m->content_disposition.len == 0U) m->content_disposition = se_default_disposition(c, m->name);
-  if (!se_put(c, m, SE_EV_FINALIZE, &as_uploaded)) return SE_COMMIT_FAILED;
+  if (femu_storage_event_default_disposition(m->empty_content_disposition, m->content_disposition.len)) {
+    m->content_disposition = se_default_disposition(c, m->name);
+    if (m->content_disposition.len == 0U) {
+      (void)se_oom(c);
+      return SE_COMMIT_FAILED;
+    }
+  }
+  if (!se_put(c, m, SE_EV_FINALIZE, found ? &existing : NULL)) return SE_COMMIT_FAILED;
   (void)se_reply_firebase_object(c, m, false);
   return SE_COMMIT_OK;
 }
@@ -6451,7 +6423,7 @@ static bool se_session_meta(se_ctx_t *c, const femu_storage_upload_t *u, se_obj_
   const femu_json_val_t *doc = NULL;
   if (u->meta_json_len > 0U &&
       (!se_parse_body_json(c, femu_slice_from_bytes((const uint8_t *)u->meta_json, u->meta_json_len), &doc) ||
-       se_apply_patch(c, m, doc, u->is_gcs ? SE_PATCH_GCS_UPLOAD : SE_PATCH_MERGE) != NULL)) {
+       se_apply_patch(c, m, doc, SE_PATCH_UPLOAD) != NULL)) {
     return false;
   }
   if (ct.len > 0U) m->content_type = ct;
@@ -6756,7 +6728,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
       }
       return se_html_text(c, 400U, femu_slice_from_cstr("Unexpected number of parts in request body"));
     }
-    const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_MERGE);
+    const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_UPLOAD);
     if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
     /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
@@ -8239,7 +8211,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     return se_plain_text(c, 200U, "");
   }
   se_new_meta(&m, bucket, name);
-  const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_GCS_UPLOAD);
+  const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_UPLOAD);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (content_type.len > 0U || from_data_part) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;
