@@ -15,4 +15,13 @@ static inline int64_t femu_auth_artifact_since(bool supplied, int64_t seconds, i
   return supplied ? seconds : created_ms / 1000LL;
 }
 
+/* Without an explicit validity time, the full creation instant is compared to its floor. */
+static inline bool femu_auth_artifact_after_creation(bool supplied, int64_t seconds, int64_t floor_sec, bool fractional)
+  _ensures(supplied ==> return == (seconds > floor_sec))
+  _ensures(!supplied ==> return == fractional)
+{
+  if (supplied) return seconds > floor_sec;
+  return fractional;
+}
+
 #endif
