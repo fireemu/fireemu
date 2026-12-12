@@ -1,4 +1,5 @@
 #include "femu_wc_document_resume_policy.h"
+#include "femu_wc_target_order.h"
 #include "femu_tx_pal.h"
 #include "femu_fs_rest_transaction.h"
 #include "femu_pipeline_pal.h"
@@ -385,6 +386,7 @@ struct femu_fs_timeline {
   femu_slice_t database;
   bool has_commit;
   bool has_read;
+  uint64_t wc_version;
   femu_i128_t commit_ns;
   femu_i128_t read_ns;
   size_t history_head;
@@ -473,10 +475,13 @@ static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc,
   return item;
 }
 
-static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *item, femu_i128_t commit_ns) {
+static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *item, femu_i128_t commit_ns,
+                                    bool changed) {
   item->commit_ns = commit_ns;
   item->has_commit = true;
   svc->mutation_seq++;
+  /* A missing-document delete advances the commit clock without notifying listeners. */
+  if (changed) item->wc_version = svc->mutation_seq;
   fs_timeline_add_history(item, svc->firestore_store, commit_ns);
 }
 
@@ -484,6 +489,7 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
   femu_fs_timeline_t *copy = fs_timeline_alloc(source->project, source->database);
   if (copy == NULL) return NULL;
   copy->has_commit = source->has_commit;
+  copy->wc_version = source->wc_version;
   copy->has_read = retain_history && source->has_read;
   copy->commit_ns = source->commit_ns;
   copy->read_ns = source->read_ns;
@@ -3738,7 +3744,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
-  record_firestore_commit(svc, timeline, commit_ns);
+  record_firestore_commit(svc, timeline, commit_ns, true);
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   if (out_doc != NULL) *out_doc = ndoc;
   return FEMU_SVC_OK;
@@ -3882,7 +3888,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
-  record_firestore_commit(svc, timeline, commit_ns);
+  record_firestore_commit(svc, timeline, commit_ns, true);
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
   if (out_doc != NULL) *out_doc = ndoc;
   return FEMU_SVC_OK;
@@ -3978,7 +3984,7 @@ static femu_svc_err_t fs_delete_doc(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
-  record_firestore_commit(svc, timeline, commit_ns);
+  record_firestore_commit(svc, timeline, commit_ns, exists);
   if (exists && svc->on_trigger_batch_commit != NULL) {
     svc->on_trigger_batch_commit(svc->trigger_ctx);
   }
@@ -8572,17 +8578,20 @@ static bool reply_svc_err_stream(const femu_services_t *svc,
 
 /* --- MVCC Transaction Manager & Shared Atomic Write Batch Engine --- */
 
-static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
-  const femu_fs_timeline_t *item = fs_timeline_lookup(svc, proj, db);
+static femu_i128_t fs_timeline_now(const femu_fs_timeline_t *item, femu_i128_t now) {
   if (item != NULL && item->has_commit && femu_i128_cmp(item->commit_ns, now) > 0) return item->commit_ns;
   return now;
+}
+
+static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
+  return fs_timeline_now(fs_timeline_lookup(svc, proj, db), now);
 }
 
 static femu_svc_err_t observe_firestore_read_ns(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                                femu_i128_t now, femu_i128_t *out) {
   femu_fs_timeline_t *item = fs_timeline_get(svc, proj, db);
   if (item == NULL) return FEMU_SVC_ERR_OOM;
-  *out = item->has_commit && femu_i128_cmp(item->commit_ns, now) > 0 ? item->commit_ns : now;
+  *out = fs_timeline_now(item, now);
   if (!item->has_read || femu_i128_cmp(*out, item->read_ns) > 0) {
     item->read_ns = *out;
     item->has_read = true;
@@ -10212,7 +10221,7 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
       }
     }
     femu_btree_adopt_fork(svc->firestore_store, final_tree);
-    record_firestore_commit(svc, timeline, commit_ns);
+    record_firestore_commit(svc, timeline, commit_ns, true);
     if (svc->on_trigger_batch_commit != NULL) {
       svc->on_trigger_batch_commit(svc->trigger_ctx);
     }
@@ -19318,6 +19327,7 @@ struct femu_grpc_listen_stream {
   femu_grpc_appcheck_context_t *appcheck;
   bool webchannel;
   uint8_t wc_database_tag[8];
+  uint64_t wc_seen_version;
   bool bound_db;
   uint64_t incarnation;
   char *project_id;
@@ -19388,10 +19398,10 @@ static void wc_listen_token_mac(const femu_services_t *svc, const uint8_t *body,
   femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(signed_data, sizeof(signed_data)), mac);
 }
 
-static bool wc_listen_token_issue(const femu_services_t *svc, const uint8_t scope[8],
+static bool wc_listen_token_issue(const femu_services_t *svc, uint64_t version, const uint8_t scope[8],
                                   femu_timestamp_t read_time, uint8_t out[WC_TOKEN_BYTES]) {
   memset(out, 0, WC_TOKEN_BODY);
-  femu_tx_pack_u64_be(out, svc->mutation_seq);
+  femu_tx_pack_u64_be(out, version);
   if (svc->profile.enforce_limits) {
     femu_tx_pack_u64_be(out + 8U, (uint64_t)read_time.seconds);
     femu_tx_pack_u64_be(out + 16U, (uint64_t)read_time.nanos);
@@ -19675,6 +19685,21 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
   *out_snaps = snaps;
   *out_cnt = dcnt;
   return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t listen_snapshot(femu_services_t *svc, const femu_grpc_listen_stream_t *ls,
+                                      femu_i128_t now, uint64_t *version, femu_i128_t *read_ns) {
+  femu_slice_t project = femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len);
+  femu_slice_t database = femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len);
+  if (ls->webchannel) {
+    /* A WebChannel snapshot reads the database clock without advancing the next commit's floor. */
+    const femu_fs_timeline_t *timeline = fs_timeline_lookup(svc, project, database);
+    *version = timeline ? timeline->wc_version : 0U;
+    *read_ns = fs_timeline_now(timeline, now);
+    return FEMU_SVC_OK;
+  }
+  *version = svc->mutation_seq;
+  return observe_firestore_read_ns(svc, project, database, now, read_ns);
 }
 
 bool femu_services_listen_stream_step(femu_services_t *svc,
@@ -20279,16 +20304,15 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
     }
 
     femu_i128_t read_ns;
-    femu_svc_err_t clock_error = observe_firestore_read_ns(
-        svc, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len),
-        femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len), now, &read_ns);
+    uint64_t snapshot_version;
+    femu_svc_err_t clock_error = listen_snapshot(svc, ls, now, &snapshot_version, &read_ns);
     if (clock_error != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, clock_error, out_grpc_msg);
       return true;
     }
     femu_timestamp_t read_ts = i128_to_ts(read_ns);
     uint8_t rtok_buf[16];
-    femu_tx_pack_u64_be(rtok_buf, svc->mutation_seq);
+    femu_tx_pack_u64_be(rtok_buf, snapshot_version);
     memcpy(rtok_buf + 8U, slot->target_tag8, 8U);
     femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
@@ -20305,7 +20329,7 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
         bool valid = wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
             (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8));
         uint64_t version = valid ? femu_tx_unpack_u64_be(resume_tok_sl.ptr) : 0U;
-        uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, svc->mutation_seq);
+        uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, snapshot_version);
         if (action == FEMU_WC_RESUME_REFUSE) {
           listen_target_clear(slot);
           if (!encode_listen_target_change_frame(&wire, arena, 2U /* REMOVE */, &tid, 1U, true,
@@ -20328,14 +20352,15 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
           resume_time.nanos = (int32_t)femu_tx_unpack_u64_be(resume_tok_sl.ptr + 16U);
         }
       }
-      if (!wc_listen_token_issue(svc, ls->wc_database_tag, read_ts, wc_global_buf) ||
-          (!strict && !wc_listen_token_issue(svc, slot->target_tag8, read_ts, wc_current_buf))) {
+      if (!wc_listen_token_issue(svc, snapshot_version, ls->wc_database_tag, read_ts, wc_global_buf) ||
+          (!strict && !wc_listen_token_issue(svc, snapshot_version, slot->target_tag8, read_ts, wc_current_buf))) {
         listen_target_clear(slot);
         sbuf_free(&wire);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Could not issue Listen token";
         return true;
       }
+      ls->wc_seen_version = snapshot_version;
       global_token = femu_slice_from_bytes(wc_global_buf, sizeof(wc_global_buf));
       current_token = strict ? global_token : femu_slice_from_bytes(wc_current_buf, sizeof(wc_current_buf));
     } else if (has_resume_tok) {
@@ -20442,31 +20467,43 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
   }
 
   femu_i128_t read_ns;
-  femu_svc_err_t clock_error = observe_firestore_read_ns(
-      svc, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len),
-      femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len), now, &read_ns);
+  uint64_t snapshot_version;
+  femu_svc_err_t clock_error = listen_snapshot(svc, ls, now, &snapshot_version, &read_ns);
   if (clock_error != FEMU_SVC_OK) {
     *out_grpc_status = svc_err_to_grpc_code(svc, clock_error, out_grpc_msg);
     return true;
   }
+  if (ls->webchannel && ls->wc_seen_version == snapshot_version) {
+    *out_grpc_status = FEMU_GRPC_OK;
+    *out_grpc_msg = "";
+    return true;
+  }
   femu_timestamp_t read_ts = i128_to_ts(read_ns);
   uint8_t rtok_buf[16];
-  femu_tx_pack_u64_be(rtok_buf, svc->mutation_seq);
+  femu_tx_pack_u64_be(rtok_buf, snapshot_version);
   memset(rtok_buf + 8U, 0, 8U);
-  for (size_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
-    if (ls->targets[i].active) {
+  uint32_t ids[FEMU_MAX_LISTEN_TARGETS] = {0};
+  uint32_t slots[FEMU_MAX_LISTEN_TARGETS] = {0};
+  size_t count = 0U;
+  for (uint32_t i = 0U; i < FEMU_MAX_LISTEN_TARGETS; i++) {
+    if (!ls->targets[i].active) continue;
+    if (ls->webchannel) {
+      (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);
+    } else {
+      slots[count] = i;
       for (size_t b = 0U; b < 8U; b++) rtok_buf[8U + b] ^= ls->targets[i].target_tag8[b];
     }
+    count++;
   }
   femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
   svc_buf_t wire;
   sbuf_init(&wire, arena, 128U);
   bool emitted_any = false;
+  bool has_targets = false;
 
-  for (size_t t_idx = 0U; t_idx < FEMU_MAX_LISTEN_TARGETS; t_idx++) {
-    listen_target_t *t = &ls->targets[t_idx];
-    if (!t->active) continue;
+  for (size_t i = 0U; i < count; i++) {
+    listen_target_t *t = &ls->targets[slots[i]];
 
     femu_fs_doc_t *new_docs = NULL;
     listen_doc_snap_t *new_snaps = NULL;
@@ -20504,6 +20541,7 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
       continue;
     }
 
+    has_targets = true;
     int32_t tid = t->target_id;
     /* 1. Emit `DocumentChange` for newly matched or modified documents */
     for (size_t ni = 0U; ni < new_cnt; ni++) {
@@ -20631,10 +20669,10 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
     t->view_count = new_cnt;
   }
 
-  if (emitted_any) {
+  if (femu_wc_refresh_boundary(ls->webchannel, has_targets, emitted_any)) {
     uint8_t wc_global_buf[WC_TOKEN_BYTES];
     if (ls->webchannel) {
-      if (!wc_listen_token_issue(svc, ls->wc_database_tag, read_ts, wc_global_buf)) {
+      if (!wc_listen_token_issue(svc, snapshot_version, ls->wc_database_tag, read_ts, wc_global_buf)) {
         sbuf_free(&wire);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Could not issue Listen token";
@@ -20656,6 +20694,7 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
     *out_grpc_msg = "Out of memory";
     return true;
   }
+  if (ls->webchannel) ls->wc_seen_version = snapshot_version;
   *out_grpc_status = FEMU_GRPC_OK;
   *out_grpc_msg = "";
   return true;
