@@ -78,7 +78,40 @@ let finite_subsets (length count:nat)
   : k:nat{k == length * count + 2} =
   length * count + 2
 
-let finite_guard (d:dfa) (w:word) (count:nat)
-  : Lemma (requires longest d (copies w count))
-          (ensures finite_subsets (width w) count == width (copies w count) + 2) =
-  copies_width d w count
+// A repetition accepts concatenations of child words. Bound any such decomposition, independent of the choice of words or of ambiguity.
+let rec concatenate (pieces:list word) : word =
+  match pieces with
+  | [] -> []
+  | w::rest -> join w (concatenate rest)
+
+let rec piece_count (pieces:list word) : nat =
+  match pieces with
+  | [] -> 0
+  | _::rest -> 1 + piece_count rest
+
+let rec within (lo hi:nat) (pieces:list word) : prop =
+  match pieces with
+  | [] -> True
+  | w::rest -> lo <= width w /\ width w <= hi /\ within lo hi rest
+
+let rec length_bounds (d:dfa) (lo hi:nat) (pieces:list word)
+  : Lemma (requires within lo hi pieces)
+          (ensures lo * piece_count pieces <= width (concatenate pieces) /\ width (concatenate pieces) <= hi * piece_count pieces)
+          (decreases pieces) =
+  match pieces with
+  | [] -> ()
+  | w::rest ->
+    length_bounds d lo hi rest;
+    append_run d d.start w (concatenate rest)
+
+let finite_guard (d:dfa) (w:word) (count:nat) (pieces:list word)
+  : Lemma (requires within 0 (width w) pieces /\ piece_count pieces <= count)
+          (ensures width (concatenate pieces) <= width (copies w count) /\ finite_subsets (width w) count == width (copies w count) + 2) =
+  copies_width d w count;
+  length_bounds d 0 (width w) pieces
+
+// The upper bound may be the largest component of this one decomposition, even if the child language is infinite.
+let nonempty_guard (d:dfa) (min_count hi:nat) (pieces:list word)
+  : Lemma (requires within 1 hi pieces /\ piece_count pieces >= min_count)
+          (ensures width (concatenate pieces) + 1 >= min_count + 1) =
+  length_bounds d 1 hi pieces
