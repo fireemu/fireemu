@@ -898,3 +898,7 @@ PAL proves the number of content quotes for a closing delimiter and the conditio
 ### Optional Storage metadata and Pub/Sub event names
 
 PAL and CBMC verify the optional Storage text predicate and the generation selector for Pub/Sub subscription names. TLC checks optional text updates and reads in a finite model. Collapsing an explicit empty value violates ReadsMatch. Rust comparisons exercise language and encoding on the Storage APIs and the subscription string delivered to Functions. These checks do not prove the serializers or event transport.
+
+### Firestore trigger masks and payload formats
+
+PAL verifies the byte escape predicate and selection of binary delivery for second-generation functions. CBMC checks segment classification and quoting through five bytes, the delivery decision and coordinate equality on symbolic doubles. Differential tests observe path order, nested values, signed zero and masks through 257 fields. In the emulator profile the Node runner converts written events to protobuf at delivery. Queue capacity, the SDK codec, sorting, recursive stored equality and the full mask collector are outside these proofs.
