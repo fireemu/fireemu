@@ -8,10 +8,16 @@
 
 #include "../../native/pubsub/femu_ps_registry.c"
 
+#define fail_oom snapshot_fail_oom
+#define slice_eq snapshot_slice_eq
+#include "../../native/pubsub/femu_ps_snapshot.c"
+#undef slice_eq
+#undef fail_oom
+
 bool nondet_bool(void);
 uint64_t nondet_u64(void);
 
-/* The broker and seek-store models cover an empty store, as this fixture contains no subscriptions or snapshots. */
+/* The broker model covers an empty registry, as this fixture contains no subscriptions or snapshots. */
 void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed) {
   assert(seed == 0U);
   *broker = (femu_ps_broker_t){0};
@@ -19,8 +25,6 @@ void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed) {
 
 void femu_ps_broker_reset(femu_ps_broker_t *broker) { assert(broker->project_numbers == NULL); }
 void femu_ps_broker_free(femu_ps_broker_t *broker) { assert(broker->project_numbers == NULL); }
-void femu_ps_snap_store_init(femu_ps_snap_store_t *store) { *store = (femu_ps_snap_store_t){0}; }
-void femu_ps_snap_store_clear(femu_ps_snap_store_t *store) { assert(store->refs.count == 0U); }
 
 bool femu_ps_fail(femu_ps_error_t *err, femu_ps_code_t code, const char *message) {
   (void)message;
@@ -51,6 +55,7 @@ void proof_ps_scope_registry_capture(void) {
   assert(error.code == FEMU_PS_OK && !error.out_of_memory);
   assert(capture->registry != &source);
   assert(capture->registry->topics.count == (selected ? 1U : 0U));
+  assert(femu_ps_scope_snapshot_retained_bytes(capture) == (selected ? 311U : 0U));
   if (selected) {
     topic_entry_t *saved = capture->registry->topics.items[0];
     assert(saved != &topic && saved->view.name.ptr != name);
