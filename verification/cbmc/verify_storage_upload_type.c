@@ -30,4 +30,8 @@ void proof_storage_upload_type(void) {
   size_t observed = femu_storage_upload_name_end(name, len);
   assert(observed == end);
   assert(femu_storage_upload_txt(name, observed) == text);
+
+  size_t length = nondet_size();
+  assert(!femu_storage_default_content_type(true, length));
+  assert(femu_storage_default_content_type(false, length) == (length == 0));
 }

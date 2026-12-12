@@ -4,7 +4,7 @@ VARIABLES phase, request, observed, persisted, event
 vars == <<phase, request, observed, persisted, event>>
 
 Requests == [strict : BOOLEAN, route : {"media", "multipart", "resumable", "gcs"},
-             declared : {"generic", "custom"}, txt : BOOLEAN, allow : BOOLEAN]
+             declared : {"generic", "custom", "empty"}, txt : BOOLEAN, allow : BOOLEAN]
 
 Infer == request.strict /\ request.route \in {"media", "multipart"}
          /\ request.declared = "generic" /\ request.txt
@@ -13,6 +13,7 @@ Resolved == IF Infer THEN "text" ELSE request.declared
 Init ==
   /\ phase = "received"
   /\ request \in Requests
+  /\ (request.declared = "empty" => request.route # "media")
   /\ observed = "unset"
   /\ persisted = "previous"
   /\ event = "none"
@@ -26,7 +27,7 @@ Check ==
 Commit ==
   /\ phase = "checked"
   /\ IF request.allow
-     THEN /\ persisted' = Resolved
+     THEN /\ persisted' = IF Mode = "lost" /\ Resolved = "empty" THEN "generic" ELSE Resolved
           /\ event' = IF Mode = "stale" THEN request.declared ELSE persisted'
      ELSE UNCHANGED <<persisted, event>>
   /\ phase' = "finished"
