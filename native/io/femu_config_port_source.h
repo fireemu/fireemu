@@ -24,6 +24,12 @@ static inline uint32_t femu_config_port_source(bool canonical, bool firebase)
   return FEMU_PORT_DEFAULT;
 }
 
+static inline uint16_t femu_config_overlay_port(uint16_t current, bool present, uint16_t replacement)
+  _ensures(return == (present ? replacement : current))
+{
+  return present ? replacement : current;
+}
+
 /* Resolve the configured listener before --only decides whether to bind it. */
 static inline uint16_t femu_storage_configured_port(bool canonical, uint16_t port, bool overlay, uint16_t replacement,
                                                    bool flag, uint16_t requested)

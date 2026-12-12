@@ -341,6 +341,12 @@ static void show_port(show_document_t view, const char *path, const char *key, c
 
 static void show_product_ports(show_document_t view, const femu_config_t *cfg, const char *path,
                                const femu_firebase_json_t *fb) {
+  show_port(view, path, "daemon.httpPort", "emulators.auth.port", cfg->has_http_port, cfg->http_port,
+            fb && fb->has_http_port, fb ? fb->http_port : 0U, FEMU_SERVER_DEFAULT_HTTP_PORT);
+  show_port(view, path, "daemon.firestorePort", "emulators.firestore.port", cfg->has_firestore_port, cfg->firestore_port,
+            fb && fb->has_firestore_port, fb ? fb->firestore_port : 0U, FEMU_SERVER_DEFAULT_FIRESTORE_PORT);
+  show_port(view, path, "daemon.functionsPort", "emulators.functions.port", cfg->has_functions_port, cfg->functions_port,
+            fb && fb->has_functions_port, fb ? fb->functions_port : 0U, FEMU_SERVER_DEFAULT_FUNCTIONS_PORT);
   show_port(view, path, "daemon.storagePort", "emulators.storage.port", cfg->has_storage_port, cfg->storage_port,
             fb && fb->has_storage_port, fb ? fb->storage_port : 0U, FEMU_STORAGE_DEFAULT_PORT);
   show_port(view, path, "daemon.databasePort", "emulators.database.port", cfg->has_database_port, cfg->database_port,
@@ -443,15 +449,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
 
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
-  /* The Firebase adapter does not yet resolve overrides for HTTP, Firestore or Functions. */
-  if (cfg->firebase_json[0] == '\0') {
-    show_priority_number(view, "daemon.httpPort", NULL, cfg->has_http_port ? cfg->http_port : FEMU_SERVER_DEFAULT_HTTP_PORT);
-    show_priority_number(view, "daemon.firestorePort", NULL,
-                         cfg->has_firestore_port ? cfg->firestore_port : FEMU_SERVER_DEFAULT_FIRESTORE_PORT);
-    show_priority_number(view, "daemon.functionsPort", NULL,
-                         cfg->has_functions_port ? cfg->functions_port : FEMU_SERVER_DEFAULT_FUNCTIONS_PORT);
-    show_product_ports(view, cfg, NULL, NULL);
-  }
+  if (cfg->firebase_json[0] == '\0') show_product_ports(view, cfg, NULL, NULL);
 
   show_priority_text(view, "firestore.edition", NULL, p->firestore_enterprise ? "enterprise" : "standard");
   show_priority_time(view, "firestore.databaseCreateTime", cfg->has_firestore_create_time, cfg->firestore_create_time);

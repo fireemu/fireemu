@@ -280,6 +280,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/rtdb_filtered_events.py "$$rust" build/femu_cli; \
 	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli; \
 	python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

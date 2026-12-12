@@ -342,7 +342,7 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
     *has_port = true;
     *port = (uint16_t)p->u.int64_val;
   }
-  *has = true;
+  if (has != NULL) *has = true;
   return true;
 }
 
@@ -352,7 +352,13 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
-    if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
+    if (femu_slice_eq(key, femu_slice_from_cstr("auth"))) {
+      if (!fbj_emulator_port(c, entry, "auth", NULL, &c->out->has_http_port, &c->out->http_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
+      if (!fbj_emulator_port(c, entry, "firestore", NULL, &c->out->has_firestore_port, &c->out->firestore_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
+      if (!fbj_emulator_port(c, entry, "functions", NULL, &c->out->has_functions_port, &c->out->functions_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
       if (!fbj_emulator_port(c, entry, "database", &c->out->has_database, &c->out->has_database_port,
                              &c->out->database_port)) {
         return false;

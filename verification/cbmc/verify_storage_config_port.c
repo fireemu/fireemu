@@ -17,6 +17,11 @@ void proof_storage_config_port(void) {
   uint16_t selected = canonical_port;
   femu_firebase_json_storage_port(&fb, false, 0U, &enabled, &selected);
   uint32_t source = femu_config_port_source(canonical, fb.has_storage_port);
+  uint16_t fallback = nondet_port();
+  uint16_t before = canonical ? canonical_port : fallback;
+  uint16_t overlaid = femu_config_overlay_port(before, fb.has_storage_port, fb.storage_port);
+  assert(overlaid == (source == FEMU_PORT_CANONICAL ? canonical_port :
+                      source == FEMU_PORT_DEFAULT ? fallback : fb.storage_port));
   assert(enabled);
   assert((source == FEMU_PORT_DEFAULT) == (!canonical && !fb.has_storage_port));
   assert((source == FEMU_PORT_CANONICAL) == (canonical && !fb.has_storage_port));
