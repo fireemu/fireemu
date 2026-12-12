@@ -1,4 +1,5 @@
 """Compare the exec child's service routing with each daemon's own ready file."""
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from http.client import HTTPConnection
 import json
@@ -119,7 +120,7 @@ def run(native, rust, row, missing_rules=False):
                 raise
         assert not ready.exists()
         if missing_rules:
-            assert code > 0 and not result.exists()
+            assert code > 0 and not result.exists() and b"test.rules" in (root / "log").read_bytes()
             return
         if code != 0 or not result.is_file():
             return f"exec exit {code}"
@@ -138,13 +139,15 @@ def run(native, rust, row, missing_rules=False):
 def main(native, rust):
     with TABLE.open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
-    errors = []
-    for row in rows:
+
+    def compare(row):
         reference = run(native, rust, row)
         assert reference == sorted(selected(row)), (row, reference)
-        actual = run(native, None, row)
-        if actual != reference:
-            errors.append((row, actual, reference))
+        return row, run(native, None, row), reference
+
+    # Each row has private directories and OS-assigned ports. Preserve the table order in diagnostics.
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        errors = [case for case in pool.map(compare, rows) if case[1] != case[2]]
     assert not errors, (len(errors), errors[:5])
     only_firestore = next(row for row in rows if row["Only"] == "firestore" and row["Rules"] == "present")
     run(native, None, only_firestore, missing_rules=True)
