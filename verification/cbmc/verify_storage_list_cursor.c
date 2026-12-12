@@ -25,4 +25,10 @@ void proof_storage_list_cursor(bool parsed, uint64_t value, size_t first, size_t
   if (token == b && !folded[1]) expected = 1U;
   if (token == c && !folded[2]) expected = 2U;
   assert(start == expected);
+
+  const femu_slice_t keys[] = {{&a, 1U}, {&b, 1U}, {&a, 1U}};
+  assert(femu_storage_list_last(keys, 3U, femu_slice_from_bytes(&token, 1U)) ==
+         (token == a ? 2U : token == b ? 1U : 3U));
+  assert(femu_storage_list_last(keys, 2U, femu_slice_from_bytes(&a, 1U)) == 0U);
+  assert(femu_storage_list_last(NULL, 0U, empty) == 0U);
 }

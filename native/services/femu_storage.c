@@ -5701,11 +5701,38 @@ static bool se_collect_listing(se_ctx_t *c,
   return true;
 }
 
-static uint64_t se_page_size(const se_ctx_t *c) {
+typedef struct {
+  const femu_slice_t *names;
+  const femu_slice_t *values;
+  size_t count;
+} se_list_query_t;
+
+static bool se_list_query(const se_ctx_t *c, se_list_query_t *out) {
+  /* Reuse the request parameters unless they may be truncated or a malformed escape may need the form fallback. */
+  femu_slice_t raw = c->req->query_raw;
+  if (c->qp->count < sizeof(c->qp->keys) / sizeof(c->qp->keys[0]) &&
+      (raw.len == 0U || memchr(raw.ptr, '+', raw.len) == NULL)) {
+    *out = (se_list_query_t){c->qp->keys, c->qp->vals, c->qp->count};
+    return true;
+  }
+  femu_st_query_t all;
+  if (!femu_storage_query_occurrences(raw, c->arena, &all)) return false;
+  *out = (se_list_query_t){all.names, all.values, all.count};
+  return true;
+}
+
+static bool se_list_param(const se_list_query_t *q, const char *name, femu_slice_t *value) {
+  size_t at = femu_storage_list_last(q->names, q->count, femu_slice_from_cstr(name));
+  if (at == q->count) return false;
+  *value = q->values[at];
+  return true;
+}
+
+static uint64_t se_page_size(const se_list_query_t *q) {
   femu_slice_t raw;
-  uint64_t max = 1000ULL;
-  if (se_q(c, "maxResults", &raw) && femu_svc_parse_u64_strict(raw, &max) && max > 1000ULL) max = 1000ULL;
-  return max;
+  uint64_t max = 0U;
+  bool parsed = se_list_param(q, "maxResults", &raw) && se_parse_usize(raw, &max);
+  return femu_storage_page_limit(parsed, max);
 }
 
 static void se_put_json_string_list(femu_sbuf_t *b, const se_listing_t *l, size_t from, size_t to, bool prefixes) {
@@ -5747,9 +5774,11 @@ static femu_crypto_err_t se_fb_decode_token(se_ctx_t *c, femu_slice_t token, fem
 }
 
 static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
+  se_list_query_t query;
+  if (!se_list_query(c, &query)) return se_oom(c);
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
-  (void)se_q(c, "prefix", &prefix);
-  (void)se_q(c, "delimiter", &delimiter);
+  (void)se_list_param(&query, "prefix", &prefix);
+  (void)se_list_param(&query, "delimiter", &delimiter);
   if (prefix.len > 0U && prefix.ptr[prefix.len - 1U] != '/') {
     return se_fb_err(c, 400U,
                      femu_slice_from_cstr(
@@ -5764,12 +5793,12 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
    * from the first page (reference `fb_list`), and production's `maxResults=0` after the rules. */
   femu_slice_t raw_max;
   uint64_t parsed_max = 0ULL;
-  bool has_max = se_q(c, "maxResults", &raw_max);
+  bool has_max = se_list_param(&query, "maxResults", &raw_max);
   bool max_ok = has_max && se_parse_usize(raw_max, &parsed_max);
   static const char k_positive[] = "Expect maxResults to be a positive number.";
   if (c->strict && has_max && !max_ok) return se_prod_err(c, 400U, k_positive);
   uint64_t max = femu_storage_page_limit(max_ok, parsed_max);
-  bool has_token = se_q(c, "pageToken", &token) && token.len > 0U;
+  bool has_token = se_list_param(&query, "pageToken", &token) && token.len > 0U;
   femu_slice_t after = femu_slice_from_cstr("");
   if (has_token && (c->strict || max != 0U)) {
     femu_crypto_err_t err = se_fb_decode_token(c, token, &after);
@@ -5942,10 +5971,11 @@ static bool se_before_cursor(const se_found_t *f, const femu_st_version_cursor_t
 }
 
 /* `includeTrailingDelimiter` and `matchGlob` (`strict_list_options`): `false` after the 400. */
-static bool se_strict_list_options(se_ctx_t *c, femu_slice_t delimiter, bool *trailing, femu_slice_t *glob) {
+static bool se_strict_list_options(se_ctx_t *c, const se_list_query_t *q, femu_slice_t delimiter,
+                                   bool *trailing, femu_slice_t *glob) {
   femu_slice_t raw;
   *trailing = false;
-  if (se_q(c, "includeTrailingDelimiter", &raw) && !se_is(raw, "false")) {
+  if (se_list_param(q, "includeTrailingDelimiter", &raw) && !se_is(raw, "false")) {
     if (!se_is(raw, "true")) {
       (void)se_gcs_err(c, 400U, femu_slice_from_cstr("unsupported JSON API list parameter: includeTrailingDelimiter"),
                        "invalid");
@@ -5960,7 +5990,7 @@ static bool se_strict_list_options(se_ctx_t *c, femu_slice_t delimiter, bool *tr
     *trailing = true;
   }
   *glob = femu_slice_from_bytes(NULL, 0U);
-  if (se_q(c, "matchGlob", &raw) && raw.len > 0U) {
+  if (se_list_param(q, "matchGlob", &raw) && raw.len > 0U) {
     char msg[160];
     if (femu_st_glob_refusal(raw, msg, sizeof(msg))) {
       (void)se_gcs_err(c, 400U, femu_slice_from_cstr(msg), "invalid");
@@ -5985,22 +6015,19 @@ static bool se_listed_json(se_ctx_t *c, femu_slice_t bucket, const se_gcs_scan_e
 
 /* A versions listing in either profile orders entries by name then generation and uses typed cursor tokens.
  * Strict filters names by offsets and glob before folding. A trailing delimiter marker shares the first slot with its prefix. */
-static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
-  femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), raw, token, pattern;
-  (void)se_q(c, "prefix", &prefix);
-  (void)se_q(c, "delimiter", &delimiter);
+static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, const se_list_query_t *q) {
+  femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token, pattern;
+  (void)se_list_param(q, "prefix", &prefix);
+  (void)se_list_param(q, "delimiter", &delimiter);
   bool trailing = false;
   pattern = femu_slice_from_bytes(NULL, 0U);
-  if (c->strict && !se_strict_list_options(c, delimiter, &trailing, &pattern)) return true;
-  uint64_t max = 1000ULL;
-  if (se_q(c, "maxResults", &raw) && se_parse_usize(raw, &max)) {
-    /* Production's `maxResults=0`: the bare kind. */
-    if (max == 0ULL && c->strict) {
-      return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
-    }
-    if (max > 1000ULL) max = 1000ULL;
+  if (c->strict && !se_strict_list_options(c, q, delimiter, &trailing, &pattern)) return true;
+  uint64_t max = se_page_size(q);
+  /* Production's `maxResults=0`: the bare kind. */
+  if (max == 0ULL && c->strict) {
+    return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
   }
-  bool has_token = se_q(c, "pageToken", &token) && token.len > 0U;
+  bool has_token = se_list_param(q, "pageToken", &token) && token.len > 0U;
   femu_st_version_cursor_t cursor;
   if (versions && has_token && !femu_st_version_cursor_parse(token, &cursor)) {
     return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid pageToken"), "invalid");
@@ -6008,8 +6035,8 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   se_list_filter_t filter;
   memset(&filter, 0, sizeof(filter));
   filter.prefix = prefix;
-  filter.has_start = c->strict && se_q(c, "startOffset", &filter.start);
-  filter.has_end = c->strict && se_q(c, "endOffset", &filter.end);
+  filter.has_start = c->strict && se_list_param(q, "startOffset", &filter.start);
+  filter.has_end = c->strict && se_list_param(q, "endOffset", &filter.end);
   femu_st_glob_t glob;
   if (pattern.len > 0U) {
     if (!femu_st_glob_compile(pattern, c->arena, &glob)) return se_oom(c);
@@ -6098,18 +6125,20 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
 }
 
 static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
+  se_list_query_t query;
+  if (!se_list_query(c, &query)) return se_oom(c);
   femu_slice_t raw;
-  bool versions = se_q(c, "versions", &raw) && se_is(raw, "true");
-  if (c->strict || versions) return se_gcs_list_scan(c, bucket, versions);
+  bool versions = se_list_param(&query, "versions", &raw) && se_is(raw, "true");
+  if (c->strict || versions) return se_gcs_list_scan(c, bucket, versions, &query);
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
-  (void)se_q(c, "prefix", &prefix);
-  (void)se_q(c, "delimiter", &delimiter);
+  (void)se_list_param(&query, "prefix", &prefix);
+  (void)se_list_param(&query, "delimiter", &delimiter);
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, false, &l)) return se_oom(c);
-  uint64_t max = se_page_size(c);
+  uint64_t max = se_page_size(&query);
   bool zero_page = max == 0U;
   size_t from = 0U;
-  if (se_q(c, "pageToken", &token) && token.len > 0U) {
+  if (se_list_param(&query, "pageToken", &token) && token.len > 0U) {
     while (from < l.count && femu_slice_cmp(l.entries[from], token) < 0) from++;
     /* A zero-size page accepts an object cursor. A positive page also accepts a folded prefix. */
     if (from == l.count || !femu_slice_eq(l.entries[from], token) || (zero_page && l.is_prefix[from])) from = 0U;
