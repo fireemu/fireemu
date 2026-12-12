@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Scope: root, nested, group, all, direct
+Initial: empty, single, many
+Order: implicit, ascending
+Expected: absent, zero, wrapper

@@ -327,7 +327,10 @@ def check_unsupported(binary):
         assert status == 200, (status, body)
         subscription = Subscription(host, add_target())
         subscription.forward({"database": DATABASE, "addTarget": {
-            "targetId": 3, "query": {"parent": DATABASE + "/documents", "structuredQuery": {}},
+            "targetId": 3, "query": {"parent": DATABASE + "/documents", "structuredQuery": {
+                "from": [{"collectionId": "items"}],
+                "where": {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "17"}}},
+            }},
         }})
         messages = subscription.poll()
         assert len(messages) == 1 and messages[0]["error"]["status"] == "UNIMPLEMENTED", messages
