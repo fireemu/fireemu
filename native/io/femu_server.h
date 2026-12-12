@@ -379,6 +379,13 @@ void femu_server_send_conn_json(femu_server_t *srv,
                                 const char *reason,
                                 const char *json_cstr,
                                 bool keep_alive);
+/* Diagnostic JSON is never cached, including a reply on a persistent connection. */
+void femu_server_send_conn_diagnostic_json(femu_server_t *srv,
+                                           femu_conn_t *c,
+                                           uint16_t status,
+                                           const char *reason,
+                                           const char *json_cstr,
+                                           bool keep_alive);
 void femu_server_send_conn_json_cors(femu_server_t *srv,
                                      femu_conn_t *c,
                                      uint16_t status,

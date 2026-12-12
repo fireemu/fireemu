@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_http_drain_policy.h"
+#include "femu_control_diagnostics.h"
 #include "femu_server.h"
 #include "femu_config_port_source.h"
 #include "femu_listener_policy.h"
@@ -619,20 +620,23 @@ bool femu_server_send_conn_raw(femu_server_t *srv,
   return ok;
 }
 
-void femu_server_send_conn_json_cors(femu_server_t *srv,
+static const femu_http_header_t k_no_store[1] = {
+      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+
+static void send_conn_json_with_policy(femu_server_t *srv,
                                      femu_conn_t *c,
                                      uint16_t status,
                                      const char *reason,
                                      femu_slice_t origin_opt,
                                      const char *json_cstr,
-                                     bool keep_alive) {
+                                     bool keep_alive, bool no_store) {
   if (srv == NULL || c == NULL || !c->active) return;
   bool valid_origin = origin_opt.len > 0U && origin_opt.len <= 1024U;
   for (size_t i = 0U; valid_origin && i < origin_opt.len; i++) {
     uint8_t ch = origin_opt.ptr[i];
     if (ch < 0x20U || ch == 0x7FU) valid_origin = false;
   }
-  femu_http_header_t cors_hdrs[FEMU_CORS_MAX_HEADERS];
+  femu_http_header_t cors_hdrs[FEMU_CORS_MAX_HEADERS + 1U];
   size_t cors_cnt = conn_cors_headers(c, cors_hdrs);
   if (cors_cnt == 0U && valid_origin) {
     cors_hdrs[0].name = femu_slice_from_cstr("Access-Control-Allow-Origin");
@@ -641,6 +645,7 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
     cors_hdrs[1].value = femu_slice_from_cstr("Origin");
     cors_cnt = 2U;
   }
+  if (no_store) cors_hdrs[cors_cnt++] = k_no_store[0];
   femu_arena_t tmp;
   if (!femu_arena_init(&tmp, strlen(json_cstr) + origin_opt.len + sizeof(c->cors_origin) + 512U)) {
     conn_close(srv, c);
@@ -663,6 +668,25 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
     conn_close(srv, c);
   }
   femu_arena_destroy(&tmp);
+}
+
+void femu_server_send_conn_json_cors(femu_server_t *srv,
+                                     femu_conn_t *c,
+                                     uint16_t status,
+                                     const char *reason,
+                                     femu_slice_t origin_opt,
+                                     const char *json_cstr,
+                                     bool keep_alive) {
+  send_conn_json_with_policy(srv, c, status, reason, origin_opt, json_cstr, keep_alive, false);
+}
+
+void femu_server_send_conn_diagnostic_json(femu_server_t *srv,
+                                           femu_conn_t *c,
+                                           uint16_t status,
+                                           const char *reason,
+                                           const char *json_cstr,
+                                           bool keep_alive) {
+  send_conn_json_with_policy(srv, c, status, reason, femu_slice_from_bytes(NULL, 0U), json_cstr, keep_alive, true);
 }
 
 void femu_server_send_conn_json(femu_server_t *srv,
@@ -814,9 +838,6 @@ static bool project_management_route(femu_slice_t path) {
   return path.len >= sizeof(management) - 1U &&
          memcmp(path.ptr, management, sizeof(management) - 1U) == 0;
 }
-
-static const femu_http_header_t k_no_store[1] = {
-      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
 
 /* App Check lives with the services so every product gate reaches it. It is created even without a configuration:
  * callables verify App Check tokens whatever the product modes are, and the control plane mints test tokens. */
@@ -1135,6 +1156,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  const bool diagnostic = femu_control_function_diagnostic(p);
+  if (diagnostic) is_privileged = true;
   if (!is_privileged && !is_health) {
     /* Functions history and logs require a control token for browser callers. */
     femu_rest_path_t adm_rp;
@@ -1151,9 +1174,9 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   }
 
   const control_post_error_t post_error = control_post_error(m, p);
-  const char *browser_error = post_error == CONTROL_POST_ERROR_DEFAULT ? k_browser_token_error
-                                                                      : k_minimal_browser_token_error;
-  const bool no_store = post_error == CONTROL_POST_ERROR_OBSERVATIONS;
+  const char *browser_error = post_error == CONTROL_POST_ERROR_DEFAULT && !diagnostic
+                                  ? k_browser_token_error : k_minimal_browser_token_error;
+  const bool no_store = diagnostic || post_error == CONTROL_POST_ERROR_OBSERVATIONS;
   if (!enforce_admission_with_headers(srv, c, req, !is_health && srv->require_control_auth, is_privileged,
                                       browser_error, no_store ? k_no_store : NULL, no_store ? 1U : 0U)) {
     return;
@@ -1189,8 +1212,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   {
     femu_server_route_reply_t reply;
     if (run_http1_routes(srv, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
-      send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type, reply.headers, reply.header_count,
-                       reply.body, ka);
+      send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type,
+                       diagnostic ? k_no_store : reply.headers, diagnostic ? 1U : reply.header_count, reply.body, ka);
       if (reply.notify_listeners) notify_active_h2_listen_streams(srv, c);
       return;
     }
