@@ -293,6 +293,9 @@ diff-test-public-rest: build/femu_cli
 	done; \
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \
 	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --offset-only; \
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --sort-name-only; \
+	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --sort-name-only; \
+	python3 -B test/differential/auth_mfa_config_show.py build/femu_cli "$$rust" --show-only; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
 	python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
 	python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
