@@ -37,12 +37,25 @@ def run_pattern(row):
     return body, count, row["Fold"] == "on", row["Search"]
 
 
+def tail_pattern(row):
+    # Allowing the child to accept the empty word moves the last admitted length by one.
+    last = 4997 if row["Child"] == "nonempty" else 4998
+    count = {"small": 5, "before": 2046, "at": 2047, "last": last, "past": last + 1}[row["Width"]]
+    child = {
+        "nonempty": f"(a{{2,{count}}})",
+        "nullable": f"(a{{0,{count}}})",
+        "alternative": f"(Z?*b{{0,{count}}}.b?|a*)",
+    }[row["Child"]]
+    return child, "+" if row["Quantifier"] == "plus" else "1,", row["Fold"] == "on"
+
+
 def rules(child, repeat, fold, search=None):
     flags = "i" if fold else ""
     start = "" if search in ("leading", "both") else "^"
     end = "" if search in ("trailing", "both") else "$"
     suffix = "c" if search else ""
-    expr = f"'x'.matches(/{start}{child}{{{repeat}}}{suffix}{end}/{flags})"
+    quantifier = "+" if repeat == "+" else f"{{{repeat}}}"
+    expr = f"'x'.matches(/{start}{child}{quantifier}{suffix}{end}/{flags})"
     return json.dumps({"rules": {".read": expr}}, separators=(",", ":")).encode().hex()
 
 
@@ -64,6 +77,8 @@ def main():
         cases = [pattern(row) for row in csv.DictReader(stream, delimiter="\t")]
     with table.with_name("rtdb-rules-runs.tsv").open() as stream:
         cases.extend(run_pattern(row) for row in csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("rtdb-rules-tail.tsv").open() as stream:
+        cases.extend(tail_pattern(row) for row in csv.DictReader(stream, delimiter="\t"))
     fixed = len(cases)
     rng = random.Random(793)
     for _ in range(64):
@@ -78,6 +93,10 @@ def main():
         body = rng.choice(["a", "[a-c]", "[ac]", ".", "(ab)"])
         count = rng.randrange(2040, 2057)
         cases.append((body, count, rng.choice([True, False]), rng.choice(["exact", "trailing"])))
+    for _ in range(12):
+        low = rng.choice([0, 1, 2, 4])
+        count = rng.randrange(2046, 2051)
+        cases.append((f"(a{{{low},{count}}})", rng.choice(["+", "1,"]), rng.choice([True, False])))
     rust = ask([args.oracle, "rtdb-rules-answers"], cases, "")
     native = ask([args.cli, "diff-rtdb"], cases, "!")
     for case, expected, got in zip(cases, rust, native):

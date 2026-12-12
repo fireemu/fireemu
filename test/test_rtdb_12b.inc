@@ -1008,6 +1008,6 @@ static FEMU_TEST_NOINLINE void test_rtdb_12b_product_regressions(void) {
     rows++;
   }
   fclose(fp);
-  CHECK(rows == 7U);
+  CHECK(rows == 9U);
   CHECK(rx_failures == 0U);
 }

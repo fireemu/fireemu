@@ -54,6 +54,15 @@ static bool femu_rtdb_rules_regex_run_aligned(uint32_t row, uint32_t previous, u
   return previous == row ? current == row + 1U : current != row + 1U && current == previous;
 }
 
+/* A nullable child starts at a distinct root. The empty prefix uses UINT32_MAX, outside the child and its root. */
+static uint32_t femu_rtdb_rules_regex_tail_source(uint32_t prefix, uint32_t count, uint32_t initial)
+  _requires(initial < count && count < 4294967295 && (prefix <= count || prefix == 4294967295))
+  _ensures(return == (prefix == count ? initial : prefix))
+  _ensures(return < count || return == 4294967295)
+{
+  return prefix == count ? initial : prefix;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -770,6 +779,7 @@ static void events_sort(ctx_t *ctx, event_t **events, size_t *event_cap, event_t
   (void)spend(ctx, (work + 7U) / 8U);
 }
 
+static uint32_t graph_target(const graph_t *g, uint32_t state, uint32_t unit);
 static int compare_pair(const void *a, const void *b);
 static bool pairs_push(ctx_t *ctx, u32s_t *pairs, uint32_t a, uint32_t b);
 static bool graph_points(ctx_t *ctx, const graph_t *g, const uint32_t *sources, size_t count, u32s_t *out);
@@ -841,12 +851,43 @@ static bool graph_run_targets(ctx_t *ctx, const graph_t *g, const uint32_t *star
   return true;
 }
 
-static bool graph_determinize_runs(ctx_t *ctx, graph_t *g, const uint32_t *starts, size_t runs) {
+/* minimum.rs uses the first matching edge. To project all matching edges, require disjoint ordered labels on every run. */
+static bool graph_run_labels_disjoint(const graph_t *g, const uint32_t *starts, size_t runs) {
+  for (size_t i = 0U; i < runs; i++) {
+    const state_t *row = &g->states[starts[i]];
+    for (uint32_t j = 0U; j < row->count; j++) {
+      edge_t edge = row->edges[j];
+      if (edge.lo > edge.hi || (j != 0U && row->edges[j - 1U].hi >= edge.lo)) return false;
+    }
+  }
+  return true;
+}
+
+/* In a minimum-one repetition the prefix contains at most one child state, always in copy zero. Restarts enter only the tail.
+ * Its intervals were advanced by graph_run_targets. Add the initial transition once if either part accepts, including at a nullable root. */
+static bool graph_tail_step(ctx_t *ctx, const graph_t *g, uint32_t prefix, uint32_t unit, u32s_t *next,
+                            bool *accept, uint32_t *successor) {
+  uint32_t source = femu_rtdb_rules_regex_tail_source(prefix, (uint32_t)g->count, g->initial);
+  *successor = UINT32_MAX;
+  if (source != UINT32_MAX) {
+    if (!spend(ctx, 1U + g->states[source].count)) return false;
+    *accept = *accept || g->states[source].accept;
+    *successor = graph_target(g, source, unit);
+  }
+  if (!*accept) return true;
+  if (!spend(ctx, 1U + g->states[g->initial].count)) return false;
+  uint32_t restart = graph_target(g, g->initial, unit);
+  return restart == UINT32_MAX || pairs_push(ctx, next, restart, restart);
+}
+
+static bool graph_determinize_runs(ctx_t *ctx, graph_t *g, const uint32_t *starts, size_t runs, bool plus) {
   walk_t walk = {0};
   u32s_t points = {0}, next = {0};
   uint32_t first[2] = {g->initial, g->initial};
+  /* For a plus key the last entry is the prefix, following zero or more intervals of tail states. */
+  if (plus && g->states[g->initial].accept) first[0] = (uint32_t)g->count;
   /* Global endpoints may repeat a successor over several adjacent atoms. walk_edge joins those edges. */
-  bool ok = graph_points(ctx, g, starts, runs, &points) && walk_subset(ctx, &walk, first, 2U) != UINT32_MAX;
+  bool ok = graph_points(ctx, g, starts, runs, &points) && walk_subset(ctx, &walk, first, plus ? 1U : 2U) != UINT32_MAX;
   for (uint32_t cursor = 0U; ok && cursor < walk.subsets.count; cursor++) {
     for (size_t i = 0U; ok && i < points.count; i++) {
       uint32_t lo = points.items[i];
@@ -854,7 +895,11 @@ static bool graph_determinize_runs(ctx_t *ctx, graph_t *g, const uint32_t *start
       /* walk_subset can move both the interner pool and the output states. */
       size_t len;
       const uint32_t *key = interner_key(&walk.subsets, cursor, &len);
-      ok = graph_run_targets(ctx, g, starts, key, len, lo, &next, &walk.out.states[cursor].accept);
+      bool *accept = &walk.out.states[cursor].accept;
+      uint32_t successor = UINT32_MAX;
+      size_t tail_len = plus ? len - 1U : len;
+      ok = graph_run_targets(ctx, g, starts, key, tail_len, lo, &next, accept);
+      if (ok && plus) ok = graph_tail_step(ctx, g, key[tail_len], lo, &next, accept, &successor);
       if (!ok || !spend(ctx, runs + 1U + 4U * next.count)) {
         ok = false;
         break;
@@ -864,8 +909,12 @@ static bool graph_determinize_runs(ctx_t *ctx, graph_t *g, const uint32_t *start
         ok = false;
         break;
       }
-      size_t kept = graph_merge_runs(next.items, next.count);
-      uint32_t to = walk_subset(ctx, &walk, next.items, kept);
+      next.count = graph_merge_runs(next.items, next.count);
+      if (plus && !u32s_push(ctx, &next, successor)) {
+        ok = false;
+        break;
+      }
+      uint32_t to = walk_subset(ctx, &walk, next.items, next.count);
       ok = to != UINT32_MAX && walk_edge(ctx, &walk, cursor, lo, hi, to);
     }
   }
@@ -893,7 +942,7 @@ static bool graph_determinize(ctx_t *ctx, graph_t *g) {
     if (!spend(ctx, g->count + g->edge_count)) return false;
     uint32_t starts[RUN_ROWS + 1U];
     size_t runs = graph_run_starts(g, starts);
-    if (runs != 0U) return graph_determinize_runs(ctx, g, starts, runs);
+    if (runs != 0U) return graph_determinize_runs(ctx, g, starts, runs, false);
   }
   walk_t walk;
   memset(&walk, 0, sizeof(walk));
@@ -1775,6 +1824,16 @@ static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32
     if (min > 1U && min == max && no_word) return graph_init_empty(ctx, &out->graph);
   }
   if (!counted_guard(ctx, no_word, child->states[child->initial].accept, unbounded, width, min, max)) return false;
+  if (unbounded && min == 1U && child->count >= 2048U) {
+    if (!spend(ctx, child->count + child->edge_count)) return false;
+    uint32_t starts[RUN_ROWS + 1U];
+    size_t runs = graph_run_starts(child, starts);
+    if (runs != 0U && graph_run_labels_disjoint(child, starts, runs)) {
+      out->graph = *child;
+      memset(child, 0, sizeof(*child));
+      return graph_determinize_runs(ctx, &out->graph, starts, runs, true) && graph_refine(ctx, &out->graph);
+    }
+  }
   counted_t c;
   memset(&c, 0, sizeof(c));
   c.child = child;
