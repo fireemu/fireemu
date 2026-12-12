@@ -29,7 +29,10 @@ def stage(name, args):
 def request_bytes(kind, row=None):
     collection = stage('collection', [field(5, b'/wide' if kind.startswith('Width') else b'/items')])
     stages = [collection]
-    if row is not None:
+    if kind == "Remove":
+        remove = stage("remove_fields", [field(19, k.encode()) for k in removal.paths(row)])
+        stages.extend(removal.plan(row, remove, stage("offset", [b"\x10\x01"]), stage("offset", [b"\x10\x02"])))
+    elif row is not None:
         def entry(key, value):
             return field(1, field(1, key) + field(2, value))
         name = {"plain": b"__name__", "quoted": b"`__name__`", "ordinary": b"v"}[row["Field"]]
@@ -85,11 +88,13 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                 time.sleep(.02)
             host = json.loads(ready.read_text())['environment']['FIRESTORE_EMULATOR_HOST']
             documents = ([] if collection == 'Empty' else [('a', 2)] if collection == 'One' else [('a', 2), ('b', 1)])
-            if row is not None:
+            if kind == "SortName":
                 documents.extend([("aa", 4), ("z", 3)])
             for name, n in documents:
                 url = 'http://' + host + '/v1/projects/demo-pipeline/databases/(default)/documents/items/' + name
-                if 'Depth' in kind:
+                if kind == "Remove":
+                    doc = removal.document(n)
+                elif 'Depth' in kind:
                     depth = int(kind.split('Depth')[1])
                     nested = {'stringValue': 'leaf'}
                     for _ in range(depth): nested = {'mapValue': {'fields': {'x': nested}}}
@@ -114,12 +119,22 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
             except subprocess.TimeoutExpired: child.terminate(); child.wait(5)
 
 
+import firestore_enterprise_pipeline_remove as removal
+
 parser = argparse.ArgumentParser()
 parser.add_argument('native', type=pathlib.Path)
 parser.add_argument('reference', type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
+parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
 args = parser.parse_args()
+if args.remove_only:
+    for row in removal.cases():
+        ref = run(args.reference.resolve(), True, row["Profile"], "Remove", "Many", "Owner", row=row)
+        got = run(args.native.resolve(), False, row["Profile"], "Remove", "Many", "Owner", row=row)
+        assert ref[0][0] == "0" and ref == got, (row, ref, got)
+        print(row, "match")
+    raise SystemExit(0)
 if args.sort_name_only:
     table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-sort-name.tsv"
     with table.open() as handle:

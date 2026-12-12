@@ -1,9 +1,12 @@
 import argparse, csv, json, pathlib, subprocess, tempfile, time, urllib.request, urllib.error
 
+import firestore_enterprise_pipeline_remove as removal
+
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
+parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
 cli_args = parser.parse_args()
 BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
@@ -30,7 +33,8 @@ def case(binary, profile):
             host = json.loads(ready.read_text())['environment']['FIRESTORE_EMULATOR_HOST']
             path='/v1/projects/demo-pipeline/databases/(default)/documents'
             for name, n in [('a',2),('b',1)]:
-                code, _ = request(host,'PATCH',path+'/items/'+name,{'fields':{'v':{'integerValue':str(n)}}})
+                doc = removal.document(n) if cli_args.remove_only else {'fields':{'v':{'integerValue':str(n)}}}
+                code, _ = request(host,'PATCH',path+'/items/'+name,doc)
                 assert code == 200, (binary, code)
             collection={'name':'collection','args':[{'referenceValue':'/items'}]}
             def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
@@ -40,6 +44,19 @@ def case(binary, profile):
             select={'name':'select','args':[{'mapValue':{'fields':{'nested.value':{'fieldReferenceValue':'absent'}}}}]}
             empty={'name':'select','args':[{'mapValue':{'fields':{}}}]}
             result = {}
+            if cli_args.remove_only:
+                offset = {"name": "offset", "args": [{"integerValue": "1"}]}
+                empty = {"name": "offset", "args": [{"integerValue": "2"}]}
+                original = run([])
+                for row in removal.cases():
+                    if row["Profile"] != profile:
+                        continue
+                    remove = {"name": "remove_fields", "args": [{"fieldReferenceValue": k} for k in removal.paths(row)]}
+                    status, body = run(removal.plan(row, remove, offset, empty))
+                    assert status == 200, (binary, row, status, body)
+                    result["_".join(row.values())] = body
+                assert run([]) == original
+                return result
             if cli_args.sort_name_only:
                 for name, n in [("aa", 4), ("z", 3)]:
                     code, _ = request(host, "PATCH", path + "/items/" + name, {"fields": {"v": {"integerValue": str(n)}}})

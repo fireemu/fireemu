@@ -1,0 +1,27 @@
+"""Shared inputs for Enterprise remove_fields wire comparisons."""
+import csv
+import pathlib
+
+
+def cases():
+    table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-remove.tsv"
+    with table.open() as handle:
+        yield from csv.DictReader(handle, delimiter="\t")
+
+
+def paths(row):
+    key = row["Paths"]
+    return {"quoted": ["`__name__`"], "multiple": ["__name__", "v.x", "missing"],
+            "duplicate": ["v", "v"]}.get(key, [key])
+
+
+def document(n):
+    value = {"integerValue": str(n)}
+    if n == 2:
+        value = {"mapValue": {"fields": {"x": value}}}
+    return {"fields": {"v": value}}
+
+
+def plan(row, remove, offset, empty):
+    return {"full": [remove], "before": [offset, remove], "after": [remove, offset],
+            "empty": [remove, empty]}[row["Plan"]]

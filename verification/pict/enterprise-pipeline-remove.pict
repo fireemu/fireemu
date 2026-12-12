@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Paths: v, missing, v.x, v.missing, __name__, quoted, multiple, duplicate
+Plan: full, before, after, empty
