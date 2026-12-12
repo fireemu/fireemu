@@ -1,0 +1,11 @@
+Only	AppCheck	Port	Parent	Rules	Profile
+default	implicit	http	clean	absent	strict
+storage	off	http	clean	present	emulator
+auth	enabled	http	clean	present	emulator
+firestore	firestore	http	clean	present	emulator
+appcheck	enabled	http	clean	absent	emulator
+storage_appcheck	implicit	auth	inherited	absent	strict
+firestore_appcheck	enabled	auth	inherited	present	emulator
+auth_storage	enabled	http	inherited	present	emulator
+appcheck	off	http	clean	absent	emulator
+default	implicit	http	clean	absent	emulator
