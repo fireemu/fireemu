@@ -3403,24 +3403,44 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
         strstr((const char *)resp, "\r\n\r\nforbidden origin") != NULL);
 
+  static const char k_control_browser_error[] =
+      "\r\n\r\n{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need "
+      "Authorization: Bearer <control token>\"}}";
+  static const struct {
+    const char *path;
+    bool no_store;
+  } k_browser_posts[] = {
+      {"default/snapshots", false},
+      {"default/snapshots/missing:restore", false},
+      {"default/appCheck/observations", true},
+      {"default/nested/appCheck/observations", true},
+  };
+  for (size_t i = 0U; i < sizeof(k_browser_posts) / sizeof(k_browser_posts[0]); i++) {
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/sessions/%s?detail=1 HTTP/1.1\r\nHost: localhost\r\n"
+                 "Sec-Fetch-Site: same-origin\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                 k_browser_posts[i].path);
+    (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
+          strstr((const char *)resp, k_control_browser_error) != NULL);
+    CHECK((strstr((const char *)resp, "Cache-Control: no-store\r\n") != NULL) == k_browser_posts[i].no_store);
+  }
+
   n = snprintf(req, sizeof(req),
-               "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
-               "Sec-Fetch-Site: same-origin\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"name\":\"s_bg\"}");
+               "POST /v1/sessions/default/reset HTTP/1.1\r\nHost: localhost\r\n"
+               "Sec-Fetch-Site: same-origin\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
   (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
-        strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED") != NULL);
+        strstr((const char *)resp, "\"status\":\"PERMISSION_DENIED\"") != NULL);
 
   n = snprintf(req, sizeof(req),
                "GET /v1/sessions/default/resources?detail=1 HTTP/1.1\r\nHost: localhost\r\n"
                "Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n");
   (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  static const char k_resources_browser_error[] =
-      "\r\n\r\n{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : browser requests need "
-      "Authorization: Bearer <control token>\"}}";
   const char *resource_body = strstr((const char *)resp, "\r\n\r\n");
   CHECK(strstr((const char *)resp, "403 Forbidden") != NULL &&
         strstr((const char *)resp, "Cache-Control: no-store\r\n") != NULL &&
-        resource_body != NULL && strcmp(resource_body, k_resources_browser_error) == 0);
+        resource_body != NULL && strcmp(resource_body, k_control_browser_error) == 0);
 
   /* Pipelined 2-request burst in ONE `write()` + immediate `shutdown(SHUT_WR)` half-close:
      Req 1 (Node `Sec-Fetch-Mode: cors`) creates snapshot `snap_pipe` at `12:00:00Z`;

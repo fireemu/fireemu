@@ -700,6 +700,13 @@ typedef enum {
   ADMIT_BROWSER_TOKEN_REQUIRED_403
 } route_admission_t;
 
+static const char k_browser_token_error[] =
+    "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : "
+    "browser requests need Authorization: Bearer <control token>\"}}";
+static const char k_minimal_browser_token_error[] =
+    "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : "
+    "browser requests need Authorization: Bearer <control token>\"}}";
+
 /* Reference `fireemu` browser & token admission (`loopback.rs:110-160`, `control.rs:3604-3654`):
  * `BROWSER_METADATA_HEADERS` (`origin`, `sec-fetch-site`, `sec-fetch-dest`, `referer`, `cookie`;
  * deliberately excluding `sec-fetch-mode` for Node `undici` compatibility) classify web-page
@@ -777,9 +784,6 @@ static bool enforce_admission_or_reply(femu_server_t *srv,
                                        const femu_http1_req_t *req,
                                        bool require_token_for_process,
                                        bool is_privileged) {
-  static const char k_browser_token_error[] =
-      "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"CONTROL_TOKEN_REQUIRED : "
-      "browser requests need Authorization: Bearer <control token>\"}}";
   return enforce_admission_with_headers(srv, c, req, require_token_for_process, is_privileged, k_browser_token_error,
                                         NULL, 0U);
 }
@@ -1052,6 +1056,45 @@ static bool run_http1_routes(femu_server_t *srv,
 
 /* --- Control Plane HTTP/1.1 Dispatcher (`TestWorld` parity) --- */
 
+typedef enum {
+  CONTROL_POST_ERROR_DEFAULT,
+  CONTROL_POST_ERROR_OBSERVATIONS,
+  CONTROL_POST_ERROR_SNAPSHOTS,
+} control_post_error_t;
+
+/* Select the browser refusal format from the same raw path spelling the control routes receive. */
+static control_post_error_t control_post_error(femu_slice_t method, femu_slice_t path) {
+  static const char k_sessions[] = "/v1/sessions/";
+  static const char k_observations[] = "/appCheck/observations";
+  static const char k_snapshot_item[] = "/snapshots/";
+  static const char k_restore[] = ":restore";
+  const size_t sessions_len = sizeof(k_sessions) - 1U;
+  const size_t observations_len = sizeof(k_observations) - 1U;
+  const size_t item_len = sizeof(k_snapshot_item) - 1U;
+  const size_t restore_len = sizeof(k_restore) - 1U;
+  if (!femu_slice_eq(method, femu_slice_from_cstr("POST")) || path.len <= sessions_len ||
+      memcmp(path.ptr, k_sessions, sessions_len) != 0) {
+    return CONTROL_POST_ERROR_DEFAULT;
+  }
+  if (path.len >= sessions_len + observations_len &&
+      memcmp(path.ptr + path.len - observations_len, k_observations, observations_len) == 0) {
+    return CONTROL_POST_ERROR_OBSERVATIONS;
+  }
+  const uint8_t *name = path.ptr + sessions_len;
+  const uint8_t *action = memchr(name, '/', path.len - sessions_len);
+  if (action == NULL || action == name) return CONTROL_POST_ERROR_DEFAULT;
+  const size_t action_len = path.len - (size_t)(action - path.ptr);
+  if (femu_slice_eq(femu_slice_from_bytes(action, action_len), femu_slice_from_cstr("/snapshots"))) {
+    return CONTROL_POST_ERROR_SNAPSHOTS;
+  }
+  if (action_len > item_len + restore_len && memcmp(action, k_snapshot_item, item_len) == 0 &&
+      memcmp(action + action_len - restore_len, k_restore, restore_len) == 0 &&
+      memchr(action + item_len, '/', action_len - item_len - restore_len) == NULL) {
+    return CONTROL_POST_ERROR_SNAPSHOTS;
+  }
+  return CONTROL_POST_ERROR_DEFAULT;
+}
+
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
   femu_slice_t m = req->method;
@@ -1065,13 +1108,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
   if (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
       memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0) {
-    static const char k_browser_token_error[] =
-        "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : "
-        "browser requests need Authorization: Bearer <control token>\"}}";
     static const femu_http_header_t k_no_store[] = {
         {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
-    if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_browser_token_error, k_no_store,
-                                        1U)) return;
+    if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_minimal_browser_token_error,
+                                        k_no_store, 1U)) return;
 
     /* Session names are matched as written, as on the other session control routes. */
     const uint8_t *rest = p.ptr + prefix_len;
@@ -1099,8 +1139,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
 
-  if (!enforce_admission_or_reply(
-          srv, c, req, !is_health && srv->require_control_auth, is_privileged)) {
+  const control_post_error_t post_error = control_post_error(m, p);
+  const char *browser_error = post_error == CONTROL_POST_ERROR_DEFAULT ? k_browser_token_error
+                                                                      : k_minimal_browser_token_error;
+  const bool no_store = post_error == CONTROL_POST_ERROR_OBSERVATIONS;
+  if (!enforce_admission_with_headers(srv, c, req, !is_health && srv->require_control_auth, is_privileged,
+                                      browser_error, no_store ? k_no_store : NULL, no_store ? 1U : 0U)) {
     return;
   }
 
