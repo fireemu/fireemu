@@ -1260,6 +1260,10 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
            "\"localId\":\"%s\",\"email\":\"m3@example.com\",\"emailVerified\":true,\"mfaInfo\":[{\"phoneInfo\":\"+15555550144\"}]", a);
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
 
+  /* An enrolled factor alone creates neither a primary number nor an empty-number index. */
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"phoneNumber\":[\"\",\"+15555550144\"]}") == 200U);
+  CHECK(mauth_array_len(m, "users") == 0U);
+
   /* E.164: `+` and 7 to 15 digits. */
   static const struct {
     const char *phone;
