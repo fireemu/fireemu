@@ -126,7 +126,7 @@ verify_kernel "femu_arena" "native/base/femu_arena.c" \
 
 # 2. femu_slice.h + femu_utf8.c (4 kernels)
 verify_kernel "femu_utf8" "native/base/femu_utf8.c" \
-  femu_utf8_step femu_utf8_validate femu_utf8_utf16_units femu_is_dunder_reserved
+  femu_utf8_step femu_utf8_validate femu_utf8_count_utf16_units femu_utf8_utf16_units femu_is_dunder_reserved
 
 # 3. femu_order_key.{h,c} (6 kernels)
 verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \
@@ -180,6 +180,7 @@ verify_kernel "femu_fs_batch_write" "native/services/femu_fs_batch_write.h" femu
 verify_kernel "femu_fs_map_key_policy" "native/codec/femu_map_key_policy.h" femu_fs_map_key_case
 verify_kernel "femu_fs_query_cardinality" "native/services/femu_fs_query_cardinality.h" femu_fs_query_cardinality_error
 verify_kernel "femu_fs_rest_mask" "native/services/femu_fs_rest_mask.h" femu_fs_rest_mask_length_allowed femu_fs_field_control_byte
+verify_kernel "femu_fs_rest_write_shape" "native/services/femu_fs_rest_write_shape.h" femu_fs_rest_oneof_count
 verify_kernel "femu_fs_rest_precondition" "native/services/femu_fs_rest_precondition.h" femu_fs_rest_precondition_kind
 verify_kernel "femu_fs_json_container" "native/services/femu_fs_json_container.h" femu_fs_json_container_keys
 verify_kernel "femu_fs_reference_diagnostic" "native/services/femu_fs_reference_diagnostic.h" femu_fs_reference_error_kind
