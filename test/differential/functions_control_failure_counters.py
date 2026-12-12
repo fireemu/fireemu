@@ -35,7 +35,7 @@ def sample(binary, reference, root, modules, profile):
     }))
     ready = root / "ready.json"
     command = [str(binary), "up", "--config", "settings.json", "--only", "functions", "--project", "demo-app",
-               "--http-port", "0", "--firestore-port", "0", "--functions-port", "0", "--tasks-port", "0",
+               "--http-port", "0", "--firestore-port", "0", "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto",
                "--owner-stdin", "--ready-file", str(ready)]
     if reference:
         command += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
