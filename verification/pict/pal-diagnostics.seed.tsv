@@ -1,0 +1,14 @@
+Diagnostics	Body	Cache
+Clean	Verified	Cold
+Clean	Verified	Warm
+Warning	Verified	Warm
+Error	Verified	Cold
+Error	Verified	Warm
+Malformed	Verified	Warm
+Missing	Verified	Warm
+InvalidEntry	Verified	Cold
+Clean	Admit	Warm
+Clean	Assume	Warm
+Clean	Magic	Cold
+Clean	Dropped	Warm
+Clean	Missing	Cold
