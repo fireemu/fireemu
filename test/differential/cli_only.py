@@ -34,6 +34,7 @@ def cases():
             yield command, ["--only", value]
     yield "show", ["--only", "auth\xa0"]
     yield "show", ["--only", "storage\u3000"]
+    yield "up", ["--only", "auth", "--ready-file", "--only"]
     yield "up", ["--config", "missing.json", "--only", "bogus"]
     yield "up", ["--only", "tasks", "--tasks-port", "0"]
     rng = random.Random(793)
@@ -52,11 +53,13 @@ def display(binary, root, flags):
 
 
 def start(binary, root, flags, reference):
-    ready = root / "ready.json"
+    ready = root / (flags[flags.index("--ready-file") + 1] if "--ready-file" in flags else "ready.json")
     ready.unlink(missing_ok=True)
-    args = [binary, "up", "--owner-stdin", "--ready-file", ready, "--project", "demo-cli-only", "--http-port", "0",
+    args = [binary, "up", "--owner-stdin", "--project", "demo-cli-only", "--http-port", "0",
             "--storage-port", "0", "--firestore-port", "0", "--functions-port", "0", "--database-port", "0",
             "--pubsub-port", "0", "--ui-port", "0"]
+    if "--ready-file" not in flags:
+        args += ["--ready-file", ready]
     if reference:
         args += ["--hub-port", "0", "--logging-port", "0"]
     with subprocess.Popen(args + flags, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:

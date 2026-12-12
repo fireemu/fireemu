@@ -1383,6 +1383,12 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       config_path = argv[++i];
+    } else if (strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
+      continue;
+    } else if (i + 1 < argc) {
+      /* A required value may itself be named --only, for example the path after --ready-file. */
+      if (strcmp(argv[i], "--export-on-exit") == 0 && argv[i + 1][0] == '-') continue;
+      ++i;
     }
   }
   if (config_path != NULL && !apply_up_config(config_path, &cfg, &owned)) {
