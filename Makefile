@@ -271,6 +271,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
 	python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
 	python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
+	python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"

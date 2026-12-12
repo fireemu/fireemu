@@ -326,6 +326,7 @@ harness verification/cbmc/verify_product_keepalive.c proof_product_keepalive 0 "
 harness verification/cbmc/verify_product_stream_queue.c proof_product_stream_queue 0 "" "--unwind 4 --unsigned-overflow-check --memory-leak-check"
 
 # Identity Platform tenant page size as a signed decimal at both the small and i64 boundaries.
+harness verification/cbmc/verify_auth_lookup_string_selectors.c proof_auth_lookup_string_selectors 0 "-Inative/rtdb -Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_auth_tenant_page_size.c proof_auth_tenant_page_size_short 0 "-Inative/rtdb" \
   "--drop-unused-functions --slice-formula --unwind 6"
 harness verification/cbmc/verify_auth_tenant_page_size.c proof_auth_tenant_page_size_boundaries 0 "-Inative/rtdb" \
