@@ -20,6 +20,10 @@ PROJECT = "demo-storage-events"
 BUCKET = PROJECT + ".appspot.com"
 OBJECTS = f"/v0/b/{BUCKET}/o"
 TABLE = ROOT / "verification/pict/storage-event-data.tsv"
+FINAL = ("google.storage.object.finalize", "google.cloud.storage.object.v1.finalized")
+DELETE = ("google.storage.object.delete", "google.cloud.storage.object.v1.deleted")
+ARCHIVE = ("google.storage.object.archive", "google.cloud.storage.object.v1.archived")
+METADATA = ("google.storage.object.metadataUpdate", "google.cloud.storage.object.v1.metadataUpdated")
 FIXTURE = r"""
 const {appendFileSync} = require("node:fs");
 const v1 = require("firebase-functions/v1").storage.bucket(bucket).object();
@@ -75,21 +79,58 @@ def exercise(descriptor, events, rows):
     token = descriptor["controlToken"]
     host = descriptor["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
 
+    previous_id = None
+
     def drain():
+        nonlocal previous_id
         status, _, result = call(control, SESSION + ":awaitIdle", token, method="POST",
                                  payload={"scope": "runnable", "timeoutSeconds": 10})
         assert status == 200 and result["idle"], result
         records = [json.loads(line) for line in events.read_text().splitlines()]
         events.write_text("")
+        # The starting offset belongs to the session. Each delivery advances the same 17-digit sequence.
+        for event in records:
+            event_id = event.pop("id")
+            assert re.fullmatch(r"[1-9][0-9]{16}", event_id)
+            if event["api"] == 2:
+                assert event["context"].pop("eventId") == event_id
+            if previous_id is not None:
+                assert (int(event_id) - previous_id) % 90000000000000000 == 61803398874989483
+            previous_id = int(event_id)
         return records
 
     def advance():
         status, _, result = call(control, SESSION + "/clock:advance", token, method="POST", payload={"seconds": 1})
         assert status == 200, result
 
+    # Media reads leave a tokenless GCS generation unchanged. Its first Firebase metadata read mints a token.
+    gcs = f"/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name=gcs"
+    status, _, body = request(host, "POST", gcs, b"control")
+    assert status == 200, body
+    uploaded = json.loads(body)
+    path = OBJECTS + "/gcs"
+    status, _, body = request(host, "GET", path + "?alt=media")
+    assert (status, body) == (200, b"control")
+    first = drain()
+    advance()
+    status, _, body = request(host, "GET", path)
+    assert status == 200, body
+    minted = json.loads(body)
+    assert minted["metageneration"] == "2" and "contentDisposition" not in minted
+    update = drain()
+    advance()
+    status, _, body = request(host, "GET", path)
+    assert status == 200 and json.loads(body) == minted and not drain()
+    check_pair(first, FINAL, uploaded)
+    check_pair(update, METADATA, minted, "minted")
     outcomes = []
     rng = random.Random(793)
     for row in rows:
+        if row["Profile"] == "strict":
+            policy = {"versioning": {"enabled": row["Versioning"] == "enabled"}}
+            status, _, body = request(host, "PATCH", f"/storage/v1/b/{BUCKET}", json.dumps(policy).encode(),
+                                      {"Content-Type": "application/json"})
+            assert status == 200 and json.loads(body)["versioning"] == policy["versioning"], body
         name = {"plain": "a.txt", "path": "dir/b c.txt", "unicode": "dir/é +.txt"}[row["Name"]]
         old = upload(host, name, "multipart", "attachment", b"old")
         created = drain()
@@ -105,41 +146,42 @@ def exercise(descriptor, events, rows):
         status, _, body = request(host, "DELETE", path)
         assert status == 204 and body == b"", (status, body)
         removed = drain()
-        outcomes.append((old, new, created, replaced, removed))
-    return outcomes
-
-
-def checked(cases, outcomes):
-    # The session-specific starting offset changes, but the production ID stride and event order are observable.
-    previous_id = None
-    for row, (old, new, created, replaced, deleted) in zip(cases, outcomes):
         assert int(old["generation"]) < int(new["generation"]), row
         assert old["downloadTokens"] != new["downloadTokens"], row
-        for resource in (old, new):
-            assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-                                resource["downloadTokens"]), row
-        assert [len(created), len(replaced), len(deleted)] == [2, 4, 2], (row, len(created), len(replaced), len(deleted))
-        final = ("google.storage.object.finalize", "google.cloud.storage.object.v1.finalized")
-        remove = ("google.storage.object.delete", "google.cloud.storage.object.v1.deleted")
-        for pair, types, resource, label in ((created, final, old, "old"), (replaced[:2], remove, old, "old"),
-                                              (replaced[2:], final, new, "new"), (deleted, remove, new, "new")):
-            assert pair[0]["data"] == pair[1]["data"], row
-            for api, event in enumerate(pair, 1):
-                assert (event["api"], event["type"]) == (api, types[api - 1]), (row, event["type"])
-                event_id = event.pop("id")
-                assert re.fullmatch(r"[1-9][0-9]{16}", event_id), row
-                if previous_id is not None:
-                    assert (int(event_id) - previous_id) % 90000000000000000 == 61803398874989483, row
-                previous_id = int(event_id)
-                data = event["data"]
-                if api == 2:
-                    assert event.pop("object") == data and event["context"].pop("eventId") == event_id, row
-                assert data["generation"] == resource["generation"] and data["name"] == resource["name"], row
-                assert data["contentDisposition"] == resource["contentDisposition"], row
-                assert data["metadata"]["firebaseStorageDownloadTokens"] == resource["downloadTokens"], row
-                data["metadata"]["firebaseStorageDownloadTokens"] = label
+        assert len(replaced) == 4, (row, len(replaced))
+        check_pair(created, FINAL, old, "old")
+        if row["Versioning"] == "enabled":
+            check_pair(replaced[:2], FINAL, new, "new")
+            check_pair(replaced[2:], ARCHIVE, old, "old")
+            check_pair(removed, ARCHIVE, new, "new")
+        else:
+            check_pair(replaced[:2], DELETE, old, "old")
+            check_pair(replaced[2:], FINAL, new, "new")
+            check_pair(removed, DELETE, new, "new")
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
-    return outcomes
+        outcomes.append((old, new, created, replaced, removed))
+    minted["downloadTokens"] = "minted"
+    return (minted, first, update), outcomes
+
+
+def check_pair(pair, types, resource, label=None):
+    assert len(pair) == 2 and pair[0]["data"] == pair[1]["data"], (types, len(pair))
+    for api, event in enumerate(pair, 1):
+        assert (event["api"], event["type"]) == (api, types[api - 1]), (types, event["type"])
+        data = event["data"]
+        if api == 2:
+            assert event.pop("object") == data
+        for key in ("name", "generation", "metageneration", "timeCreated", "updated"):
+            assert data[key] == resource[key], (key, data[key], resource[key])
+        if "contentDisposition" in resource:
+            assert data["contentDisposition"] == resource["contentDisposition"]
+        else:
+            assert "contentDisposition" not in data
+        if label is not None:
+            assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                                resource["downloadTokens"])
+            assert data["metadata"]["firebaseStorageDownloadTokens"] == resource["downloadTokens"]
+            data["metadata"]["firebaseStorageDownloadTokens"] = label
 
 
 def sample(root, binary, reference, modules, port, profile, rows):
@@ -195,14 +237,15 @@ def main():
         cases = [row for row in rows if row["Profile"] == profile]
         with tempfile.TemporaryDirectory(prefix="storage-events-") as scratch:
             root = Path(scratch)
-            rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
-                          args.functions_port, profile, cases)
-            native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
-                            args.functions_port, profile, cases)
+            rust_control, rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
+                                        args.functions_port, profile, cases)
+            native_control, native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
+                                            args.functions_port, profile, cases)
+            assert rust_control == native_control, (profile, rust_control, native_control)
             assert len(cases) == len(rust) == len(native) > 0
-            for row, expected, actual in zip(cases, checked(cases, rust), checked(cases, native)):
+            for row, expected, actual in zip(cases, rust, native):
                 assert expected == actual, (row, expected, actual)
-            print(f"{profile} matched {len(cases)} Firebase object lifecycles and {8 * len(cases)} SDK callbacks")
+            print(f"{profile} matched {len(cases)} Firebase object lifecycles and {8 * len(cases) + 4} SDK callbacks")
 
 
 if __name__ == "__main__":

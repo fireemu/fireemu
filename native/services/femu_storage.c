@@ -5341,7 +5341,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
     m->empty_content_disposition = kind == SE_PATCH_UPLOAD && disposition != NULL &&
-                                       disposition->kind == FEMU_JSON_STRING && disposition->u.str_val.len == 0U;
+                                   disposition->kind == FEMU_JSON_STRING && disposition->u.str_val.len == 0U;
   }
   se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   se_patch_text(doc, "contentLanguage", replace, &m->content_language);
@@ -6206,10 +6206,11 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR);
   }
   if (m.download_tokens.len == 0U) {
-    /* The Firebase SDK builds download URLs from this field, so the first read mints a token. */
-    m.metageneration++;
-    if (!se_mint_token(c, &m)) return se_oom(c);
-    if (!se_put(c, &m, SE_EV_NONE, NULL)) return true;
+    /* Minting a token on the first metadata read publishes the same update as an explicit change. */
+    if (!femu_storage_next_metageneration(m.metageneration, &m.metageneration)) return se_oom(c);
+    m.updated = se_now_rfc3339(c);
+    if (m.updated.ptr == NULL || !se_mint_token(c, &m)) return se_oom(c);
+    if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
   }
   return se_reply_firebase_object(c, &m, false);
 }

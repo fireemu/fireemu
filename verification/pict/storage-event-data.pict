@@ -1,5 +1,7 @@
 Profile: strict, emulator
 Upload: media, multipart, resumable, split
-Disposition: absent, attachment, empty
+Disposition: absent, attachment, empty, x
 Name: plain, path, unicode
+Versioning: disabled, enabled
 IF [Upload] = "media" THEN [Disposition] = "absent";
+IF [Versioning] = "enabled" THEN [Profile] = "strict";
