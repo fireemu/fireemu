@@ -1,6 +1,7 @@
 """Compare a single Firestore document subscription over public CI=1 WebChannel."""
 import argparse
 import base64
+import csv
 import http.client
 import json
 import subprocess
@@ -215,6 +216,101 @@ def exercise(binary, profile, reference):
         }
 
 
+def set_value(host, n):
+    status, _, body = request(host, "PATCH", "/v1/" + DOCUMENT,
+                              json.dumps({"fields": {"n": {"integerValue": str(n)}}}))
+    assert status == 200, (status, body)
+
+
+def resume_finished(rows):
+    if any("error" in row for row in rows):
+        return True
+    return any(target_change(row) == ("CURRENT", [2]) for row in rows) and boundary(rows[-1])
+
+
+def exercise_resume(binary, profile, reference, document, source):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        if document == "existing":
+            set_value(host, 1)
+        original = Subscription(host, add_target())
+        initial = original.until(lambda rows: any(boundary(row) for row in rows))
+        if source == "update-global":
+            set_value(host, 2)
+            issued = original.until(lambda rows: any(boundary(row) for row in rows))[-1]["targetChange"]
+        else:
+            issued = initial[-2 if source == "initial-current" else -1]["targetChange"]
+        prior_global = (issued if source == "update-global" else initial[-1]["targetChange"])["resumeToken"]
+        prior_token = issued["resumeToken"]
+        assert base64.b64decode(prior_token, validate=True), issued
+
+        control = urlsplit(ready["controlUrl"])
+        status, _, body = request(control.netloc, "POST", "/v1/sessions/default/clock:advance",
+                                  '{"seconds":2}', token=ready["controlToken"])
+        assert status == 200, (status, body)
+
+        target = add_target()
+        target["addTarget"]["resumeToken"] = prior_token
+        resumed = Subscription(host, target)
+        rows = resumed.until(resume_finished)
+        sequence = event_sequence(rows)
+        assert sequence == [("ADD", [2]), ("NO_CHANGE", []), ("CURRENT", [2]), ("NO_CHANGE", [])], rows
+        opening, current, closing = (row["targetChange"] for row in rows[1:])
+        assert current["readTime"] == closing["readTime"] == "2026-02-01T08:00:02Z", rows
+        if profile == "strict":
+            assert opening["resumeToken"] == prior_token and opening["readTime"] == issued["readTime"], rows
+            assert current["resumeToken"] == closing["resumeToken"] != prior_token, rows
+        else:
+            assert opening["resumeToken"] == closing["resumeToken"] == prior_global, rows
+            assert current["resumeToken"] != closing["resumeToken"], rows
+            assert opening["readTime"] == current["readTime"], rows
+
+        set_value(host, 3)
+        update = resumed.until(lambda messages: any(boundary(row) for row in messages))
+        change, = documents(update, "documentChange")
+        assert change["document"]["name"] == DOCUMENT and change["targetIds"] == [2], update
+        assert value(change["document"]) == "3", update
+        return sequence, event_sequence(update)
+
+
+def check_resume(native, reference):
+    table = Path(__file__).resolve().parents[2] / "verification/pict/fs-webchannel-document-token.tsv"
+    with table.open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            profile, document, source = (row[key] for key in ("Profile", "Document", "Source"))
+            actual = exercise_resume(native, profile, False, document, source)
+            if reference is not None:
+                expected = exercise_resume(reference, profile, True, document, source)
+                assert actual == expected, (row, actual, expected)
+            print(f"{profile} {document} {source}: resume and live update matched")
+
+
+def check_resume_refusals(binary, profile, reference):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        set_value(host, 1)
+        original = Subscription(host, add_target())
+        initial = original.until(lambda rows: any(boundary(row) for row in rows))
+        issued = initial[-1]["targetChange"]["resumeToken"]
+        set_value(host, 2)
+        for token in ("!", "YmFk", "") if reference else ("!", "YmFk", "", issued):
+            target = add_target()
+            target["addTarget"]["resumeToken"] = token
+            resumed = Subscription(host, target)
+            rows = resumed.until(lambda messages: resume_finished(messages) or
+                                 any(target_change(row) == ("REMOVE", [2]) for row in messages))
+            if token == "!":
+                assert len(rows) == 1 and rows[0]["error"]["status"] == "INVALID_ARGUMENT", rows
+            elif profile == "strict" and token == "YmFk":
+                assert event_sequence(rows) == [("REMOVE", [2])], rows
+                assert rows[0]["targetChange"]["cause"]["code"] == 3, rows
+            else:
+                assert event_sequence(rows) == [
+                    ("ADD", [2]), ("RESET", [2]), "documentChange", ("CURRENT", [2]), ("NO_CHANGE", []),
+                ], rows
+                assert value(documents(rows, "documentChange")[0]["document"]) == "2", rows
+
+
 def check_unsupported(binary):
     with daemon(binary, "emulator", False) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
@@ -248,7 +344,11 @@ def main():
             expected = exercise(args.reference.resolve(), profile, True)
             assert actual == expected, (profile, actual, expected)
         print(f"{profile}: {json.dumps(actual, separators=(',', ':'))}")
+        check_resume_refusals(args.native.resolve(), profile, False)
+        if args.reference is not None:
+            check_resume_refusals(args.reference.resolve(), profile, True)
     check_unsupported(args.native.resolve())
+    check_resume(args.native.resolve(), args.reference.resolve() if args.reference is not None else None)
 
 
 if __name__ == "__main__":

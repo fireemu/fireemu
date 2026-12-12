@@ -893,6 +893,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
                                      bool *out_mutated);
 
 femu_grpc_listen_stream_t *femu_services_listen_stream_create(const femu_services_t *svc);
+femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(const femu_services_t *svc);
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls);
 bool femu_services_listen_stream_step(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,
