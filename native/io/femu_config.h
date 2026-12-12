@@ -12,7 +12,7 @@
 #include "femu_slice.h"
 
 /* The canonical configuration file (`fireemu.json` / `fireemu.toml`, reference `config.rs` `RuntimeConfig::from_json`
- * and `main.rs` `parse_config_text`), the part this build reads: `profile`, `productionExact`, the ports and the clock
+ * and `main.rs` `parse_config_text`), the part this build reads: `profile`, `productionExact`, the project ID, ports and clock
  * of `daemon` (the Realtime Database and Pub/Sub ports among them), `rules.source`, `storage.rules`,
  * `storage.undeclaredBuckets`, `functions.source`, `functions.taskNameReuse`, `auth.improvedEmailPrivacy`, the
  * `appCheck` block, `database.defaultAccess`, `pubsub.*` and `projects.requireDemoPrefix`. A key the reference does not know
@@ -37,6 +37,7 @@ typedef struct {
 typedef struct {
   femu_profile_t profile;
 
+  femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */
   bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;
   uint16_t http_port, firestore_port, storage_port, functions_port;
   /* `daemon.databasePort` and `daemon.pubsubPort`: naming one also enables that product (reference `config.rs`

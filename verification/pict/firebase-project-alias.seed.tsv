@@ -1,0 +1,15 @@
+Source	Project	Mapping	Service	Canonical
+flag	omitted	valid	auth	absent
+flag	named	valid	auth	absent
+flag	literal	valid	auth	absent
+linked	omitted	valid	firestore	set
+linked	omitted	empty	auth	set
+flag	omitted	absent	storage	absent
+linked	omitted	absent	auth	nonString
+override	named	valid	authStorage	set
+override	omitted	valid	auth	set
+flag	default	empty	firestore	absent
+linked	named	invalidSelected	auth	set
+flag	omitted	invalidUnused	auth	absent
+override	named	invalidProjects	storage	set
+linked	literal	malformed	auth	absent

@@ -88,11 +88,11 @@ bool femu_firebase_json_parse(femu_slice_t text,
                               char *err,
                               size_t err_cap);
 
-/* Resolves a target array against the project's .firebaserc document. On success the caller can compile the
- * rules by entry index and publish the completed table. A null requested project uses the default alias. */
-bool femu_firebase_json_resolve_storage(const femu_firebase_json_t *fb, femu_slice_t rc, const char *requested,
-                                        char *project, size_t project_cap, femu_storage_targets_t *out,
-                                        char *err, size_t err_cap);
+/* Read the adjacent .firebaserc once. A missing project file path selects only the canonical setting or CLI
+ * literal. When Storage declares targets, pass a table to bind them against the same resolved ID. */
+bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb,
+                                        const char *requested, femu_slice_t configured, char *project, size_t project_cap,
+                                        femu_storage_targets_t *targets, char *err, size_t err_cap);
 
 /* Reads and parses the file at `path`, joining its paths to the file's directory. */
 bool femu_firebase_json_load(const char *path,
