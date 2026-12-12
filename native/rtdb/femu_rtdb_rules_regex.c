@@ -38,6 +38,22 @@ static uint64_t femu_rtdb_rules_regex_finite_subsets(uint32_t width, uint32_t mi
   return (uint64_t)width * copies + 2U;
 }
 
+/* A row run preserves every label and either advances to the next state or jumps to a fixed state. */
+static uint32_t femu_rtdb_rules_regex_run_target(uint32_t first, uint32_t target, uint32_t row)
+  _requires(first < 250000 && row < 250000)
+  _ensures(return == (target == first + 1 ? row + 1 : target))
+{
+  return target == first + 1U ? row + 1U : target;
+}
+
+static bool femu_rtdb_rules_regex_run_aligned(uint32_t row, uint32_t previous, uint32_t current)
+  _requires(row < 250000)
+  _ensures(return == ((previous == row && current == row + 1) ||
+                      (previous != row && current != row + 1 && previous == current)))
+{
+  return previous == row ? current == row + 1U : current != row + 1U && current == previous;
+}
+
 #ifndef C2PULSE
 
 #include "femu_rtdb_rules.h"
@@ -754,10 +770,131 @@ static void events_sort(ctx_t *ctx, event_t **events, size_t *event_cap, event_t
   (void)spend(ctx, (work + 7U) / 8U);
 }
 
+static int compare_pair(const void *a, const void *b);
+static bool pairs_push(ctx_t *ctx, u32s_t *pairs, uint32_t a, uint32_t b);
+static bool graph_points(ctx_t *ctx, const graph_t *g, const uint32_t *sources, size_t count, u32s_t *out);
+
+/* Long repeated classes can hold thousands of consecutive states in every subset. Group adjacent rows with the same acceptance and edge patterns.
+ * These limits only select the representation. Other graphs still use the event sweep. */
+#define RUN_ROWS 16U
+#define RUN_EDGES 64U
+
+static bool graph_rows_aligned(const graph_t *g, uint32_t row) {
+  const state_t *a = &g->states[row - 1U], *b = &g->states[row];
+  if (a->accept != b->accept || a->count != b->count) return false;
+  for (uint32_t i = 0U; i < a->count; i++) {
+    edge_t x = a->edges[i], y = b->edges[i];
+    if (x.lo != y.lo || x.hi != y.hi || !femu_rtdb_rules_regex_run_aligned(row, x.to, y.to)) return false;
+  }
+  return true;
+}
+
+static size_t graph_run_starts(const graph_t *g, uint32_t starts[RUN_ROWS + 1U]) {
+  size_t count = 0U, edges = 0U;
+  for (uint32_t row = 0U; row < g->count; row++) {
+    if (row != 0U && graph_rows_aligned(g, row)) continue;
+    edges += g->states[row].count;
+    if (count == RUN_ROWS || edges > RUN_EDGES) return 0U;
+    starts[count++] = row;
+  }
+  starts[count] = (uint32_t)g->count;
+  return count;
+}
+
+/* Canonical keys contain the maximal disjoint closed intervals in ascending order. Adjacent intervals must merge too. */
+static size_t graph_merge_runs(uint32_t *pairs, size_t len) {
+  size_t kept = 0U;
+  for (size_t i = 0U; i < len; i += 2U) {
+    uint32_t lo = pairs[i], hi = pairs[i + 1U];
+    if (kept > 0U && lo <= pairs[kept - 1U] + 1U) {
+      if (hi > pairs[kept - 1U]) pairs[kept - 1U] = hi;
+    } else {
+      pairs[kept++] = lo;
+      pairs[kept++] = hi;
+    }
+  }
+  return kept;
+}
+
+/* Intersect each source interval with the row runs. A matching edge covers the whole shifted interval or one fixed target.
+ * The final entry of starts is the graph size, strictly above every member. */
+static bool graph_run_targets(ctx_t *ctx, const graph_t *g, const uint32_t *starts, const uint32_t *key, size_t len,
+                              uint32_t unit, u32s_t *next, bool *accept) {
+  size_t run = 0U;
+  next->count = 0U;
+  for (size_t i = 0U; i < len; i += 2U) {
+    uint32_t lo = key[i], end = key[i + 1U];
+    while (lo <= end) {
+      while (starts[run + 1U] <= lo) run++;
+      uint32_t hi = end < starts[run + 1U] ? end : starts[run + 1U] - 1U;
+      const state_t *row = &g->states[lo];
+      *accept = *accept || row->accept;
+      if (!spend(ctx, 2U + row->count)) return false;
+      for (uint32_t j = 0U; j < row->count; j++) {
+        edge_t edge = row->edges[j];
+        if (edge.lo <= unit && unit <= edge.hi &&
+            !pairs_push(ctx, next, edge.to, femu_rtdb_rules_regex_run_target(lo, edge.to, hi))) return false;
+      }
+      lo = hi + 1U;
+    }
+  }
+  return true;
+}
+
+static bool graph_determinize_runs(ctx_t *ctx, graph_t *g, const uint32_t *starts, size_t runs) {
+  walk_t walk = {0};
+  u32s_t points = {0}, next = {0};
+  uint32_t first[2] = {g->initial, g->initial};
+  /* Global endpoints may repeat a successor over several adjacent atoms. walk_edge joins those edges. */
+  bool ok = graph_points(ctx, g, starts, runs, &points) && walk_subset(ctx, &walk, first, 2U) != UINT32_MAX;
+  for (uint32_t cursor = 0U; ok && cursor < walk.subsets.count; cursor++) {
+    for (size_t i = 0U; ok && i < points.count; i++) {
+      uint32_t lo = points.items[i];
+      uint32_t hi = i + 1U < points.count ? points.items[i + 1U] - 1U : 65535U;
+      /* walk_subset can move both the interner pool and the output states. */
+      size_t len;
+      const uint32_t *key = interner_key(&walk.subsets, cursor, &len);
+      ok = graph_run_targets(ctx, g, starts, key, len, lo, &next, &walk.out.states[cursor].accept);
+      if (!ok || !spend(ctx, runs + 1U + 4U * next.count)) {
+        ok = false;
+        break;
+      }
+      ctx_sort(ctx, next.items, next.count / 2U, 2U * sizeof(uint32_t), compare_pair);
+      if (failed(ctx)) {
+        ok = false;
+        break;
+      }
+      size_t kept = graph_merge_runs(next.items, next.count);
+      uint32_t to = walk_subset(ctx, &walk, next.items, kept);
+      ok = to != UINT32_MAX && walk_edge(ctx, &walk, cursor, lo, hi, to);
+    }
+  }
+  u32s_free(ctx, &points);
+  u32s_free(ctx, &next);
+  interner_free(ctx, &walk.subsets);
+  if (!ok) {
+    graph_free(ctx, &walk.out);
+    return false;
+  }
+  graph_free(ctx, g);
+  *g = walk.out;
+  g->deterministic = true;
+  return graph_remove_dead(ctx, g);
+}
+
 /* The subset construction under the guard (`Graph::determinize`); nothing when the graph is flagged
  * deterministic. The subset of no state is a subset like any other, and is dropped afterwards. */
 static bool graph_determinize(ctx_t *ctx, graph_t *g) {
   if (g->deterministic) return true;
+  /* A leading wildcard keeps earlier starts active. Anchored chains usually have tiny subsets and benefit from local endpoints. */
+  const state_t *initial = &g->states[g->initial];
+  if (g->count >= 2048U && initial->count != 0U && initial->edges[0].lo == 0U &&
+      initial->edges[0].hi == 65535U && initial->edges[0].to == g->initial) {
+    if (!spend(ctx, g->count + g->edge_count)) return false;
+    uint32_t starts[RUN_ROWS + 1U];
+    size_t runs = graph_run_starts(g, starts);
+    if (runs != 0U) return graph_determinize_runs(ctx, g, starts, runs);
+  }
   walk_t walk;
   memset(&walk, 0, sizeof(walk));
   event_t *events = NULL, *spare = NULL;
