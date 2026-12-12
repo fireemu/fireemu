@@ -96,6 +96,29 @@ function boundLogMessage(value, maxBytes = MAX_LOG_MESSAGE_BYTES) {
   return `${bytes.subarray(0, end).toString("utf8")}${TRUNCATION_MARKER}`;
 }
 
+// Match the timer failure rendered by Rust's Debug implementation for strings.
+function timerFailure(error) {
+  let text = "Function invocation failed";
+  if (typeof error === "string") {
+    text = error;
+  } else {
+    try {
+      const message = error?.message;
+      if (typeof message === "string") text = message;
+    } catch {
+      // The callback may have thrown an object whose accessors also throw.
+    }
+  }
+  const escapes = { "\0": "\\0", "\n": "\\n", "\t": "\\t", "\r": "\\r", '"': '\\"', "\\": "\\\\" };
+  let detail = "";
+  for (const ch of boundLogMessage(text, 4096)) {
+    if (Object.hasOwn(escapes, ch)) detail += escapes[ch];
+    else if (ch !== " " && /[\p{C}\p{Z}\p{Grapheme_Extend}]/u.test(ch)) detail += "\\u{" + ch.codePointAt(0).toString(16) + "}";
+    else detail += ch;
+  }
+  return 'runner timer batch failed: Failed("' + detail + '")';
+}
+
 function hasUnpairedSurrogate(text) {
   for (let index = 0; index < text.length; index += 1) {
     const unit = text.charCodeAt(index);
@@ -2401,8 +2424,7 @@ async function main() {
       void vclock.runDue(msg.budget ?? 1000).then((timers) => {
         sendFrame({ type: "clock:ran", invocationId: msg.invocationId, timers });
       }, (error) => {
-        const detail = typeof error?.message === "string" ? error.message : String(error);
-        const message = `runner timer batch failed: Failed(${JSON.stringify(detail)})`;
+        const message = timerFailure(error);
         sendFrame({ type: "clock:ran", invocationId: msg.invocationId, error: message });
       });
       return;

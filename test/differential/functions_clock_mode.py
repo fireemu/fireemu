@@ -10,7 +10,7 @@ from urllib.request import urlopen
 
 from functions_retry_idle import ROOT, SESSION, call, sample
 
-FIXTURE = """
+FIXTURE = r"""
 const {onRequest} = require("firebase-functions/v2/https");
 const seen = [];
 exports.probe = onRequest((req, res) => {
@@ -34,7 +34,21 @@ exports.probe = onRequest((req, res) => {
     setTimeout(() => seen.push("single"), 2);
   }
   if (req.query.fail) {
-    setTimeout(() => { throw new Error('fixture failed'); }, 1);
+    const failure = req.query.fail;
+    setTimeout(() => {
+      switch (failure) {
+        case "null": throw null;
+        case "getter": throw {get message() {throw 1;}};
+        case "once": {
+          let reads = 0;
+          throw {get message() {return ++reads === 1 ? "once" : "twice";}};
+        }
+        case "short": throw "x".repeat(4096);
+        case "long": throw "x".repeat(4080) + "青".repeat(6);
+        case "escaped": throw "a\0\x01\b\t\r\n\f\u007f\u200b\ud800'\u0301";
+        default: throw new Error('fixture failed');
+      }
+    }, 1);
     setTimeout(() => seen.push("after"), 1);
   }
   res.json(seen);
@@ -76,12 +90,13 @@ def observe(info, root, virtual):
         invoke()
         post("runDue", {})
         invoke()
-        invoke("?fail=1")
-        post("advance", {"seconds": 1})
-        post("runDue", {})
-        invoke()
-        post("runDue", {})
-        invoke()
+        for failure in ("error", "null", "once", "short", "long", "escaped", "getter"):
+            invoke("?fail=" + failure)
+            post("advance", {"seconds": 1})
+            post("runDue", {})
+            invoke()
+            post("runDue", {})
+            invoke()
     else:
         invoke("?real=1")
     return results
