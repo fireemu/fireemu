@@ -1,0 +1,4 @@
+Mode: default, overlap
+Cli: current, stale, unknown
+Fail: none, test, test-asan, test-leaks, fuzz-replay, proof
+Diff: pass, fail
