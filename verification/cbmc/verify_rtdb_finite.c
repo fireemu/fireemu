@@ -46,3 +46,30 @@ void proof_rtdb_finite_guard(void) {
   assert(ok == ((no_word || nullable || min <= 5000U) && length <= 4999U));
   assert(ctx.failure == (ok ? F_OK : F_RESOURCE));
 }
+
+/* With two reachable states, every list fits its first allocation. Model failures of those allocations. */
+void *femu_rtdb_rules_realloc(void *ptr, size_t size) {
+  assert(ptr == NULL);
+  return malloc(size);
+}
+
+void proof_rtdb_finite_reachable(void) {
+  edge_t edge = {1U, 2U, 0U};
+  state_t states[2] = {
+      {.accept = nondet_bool()},
+      {.edges = &edge, .count = 1U, .accept = nondet_bool()},
+  };
+  graph_t child = {.states = states, .count = 2U, .initial = 1U, .deterministic = true};
+  ctx_t ctx = {0};
+  bool unbounded = nondet_bool(), no_word;
+  uint32_t width;
+  if (graph_counted_shape(&ctx, &child, unbounded, &no_word, &width)) {
+    assert(ctx.failure == F_OK);
+    assert(no_word == (!states[0].accept && !states[1].accept));
+    assert(width == (!unbounded && states[0].accept ? 1U : 0U));
+    assert(ctx.free_count == ctx.block_count);
+  } else {
+    assert(ctx.failure == F_ALLOCATION);
+  }
+  ctx_release(&ctx);
+}
