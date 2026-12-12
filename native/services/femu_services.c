@@ -8592,21 +8592,9 @@ static femu_svc_err_t lookup_read_time_tree(femu_services_t *svc, femu_slice_t p
   return FEMU_SVC_OK;
 }
 
-static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                             femu_i128_t req_read_ns, femu_i128_t now,
-                                             const femu_cow_btree_t **out_tree) {
-  femu_i128_t upper = eff_firestore_now(svc, proj, db, now);
-  if (femu_i128_cmp(req_read_ns, upper) > 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  if (svc->has_grpc_fs_created_ns || svc->has_fs_created_ns) {
-    femu_i128_t created = svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns;
-    if (femu_i128_cmp(req_read_ns, created) < 0) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  }
-  return lookup_read_time_tree(svc, proj, db, req_read_ns, out_tree);
-}
-
-static femu_svc_err_t resolve_grpc_read_time(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                             femu_timestamp_t stamp, femu_i128_t now, femu_i128_t *out_ns,
-                                             const femu_cow_btree_t **out_tree) {
+/* The REST and gRPC selectors share the precision, creation and retention limits. */
+static femu_svc_err_t fs_check_read_time(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                          femu_timestamp_t stamp, femu_i128_t now, femu_i128_t *out_ns) {
   switch (femu_grpc_read_nanos_class(stamp.nanos)) {
     case 1U: return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "read_time: nanos out of range");
     case 2U: return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "timestamp cannot have more than microseconds precision");
@@ -8627,7 +8615,22 @@ static femu_svc_err_t resolve_grpc_read_time(femu_services_t *svc, femu_slice_t 
     return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "The requested 'read_time' is too old.");
   }
   *out_ns = at;
-  return lookup_read_time_tree(svc, proj, db, at, out_tree);
+  return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t resolve_timestamp_read_time(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                             femu_timestamp_t stamp, femu_i128_t now, femu_i128_t *out_ns,
+                                             const femu_cow_btree_t **out_tree) {
+  femu_svc_err_t error = fs_check_read_time(svc, proj, db, stamp, now, out_ns);
+  if (error != FEMU_SVC_OK) return error;
+  return lookup_read_time_tree(svc, proj, db, *out_ns, out_tree);
+}
+
+static femu_svc_err_t resolve_read_time_tree(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                             femu_i128_t req_read_ns, femu_i128_t now,
+                                             const femu_cow_btree_t **out_tree) {
+  femu_i128_t at;
+  return resolve_timestamp_read_time(svc, proj, db, i128_to_ts(req_read_ns), now, &at, out_tree);
 }
 
 static uint64_t tx_compute_db_hash64(femu_slice_t proj, femu_slice_t db) {
@@ -10999,7 +11002,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   } else if (req->has_read_time) {
     femu_i128_t rns;
     femu_svc_err_t rte = req->rest_diagnostics ? resolve_read_time_tree(svc, proj, db, req->read_time, now, &rtree)
-                                              : resolve_grpc_read_time(svc, proj, db, req->grpc_read_time, now, &rns, &rtree);
+                                              : resolve_timestamp_read_time(svc, proj, db, req->grpc_read_time, now, &rns, &rtree);
     if (rte != FEMU_SVC_OK) return rte;
   }
 
@@ -13915,9 +13918,40 @@ static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj,
   if (refusal != FEMU_SVC_OK || live) return refusal;
   if (!fs_database_id_is_valid(db) ||
       (!svc->profile.implicit_database_creation && !fs_database_exists_unprompted(svc, db))) {
-    return fs_fail(svc, FEMU_SVC_ERR_NOT_FOUND, fs_unknown_database_text(arena, proj, db));
+    return fs_record_error(svc, FEMU_SVC_ERR_NOT_FOUND, fs_unknown_database_text(arena, proj, db));
   }
   return FEMU_SVC_OK;
+}
+
+/* A valid database name reaches read-time validation before the reference opens the database.
+ * On this refusal path never open a transaction or turn a missing database into a successful read. */
+static femu_svc_err_t fs_missing_database_read_error(femu_services_t *svc, const femu_http1_req_t *req,
+                                                    const femu_rest_path_t *route, const femu_qparams_t *qp,
+                                                    femu_i128_t now, femu_arena_t *arena) {
+  femu_i128_t at;
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
+    femu_slice_t stamp;
+    if (!femu_svc_get_qparam(qp, "readTime", &stamp) || femu_parse_rfc3339(stamp, &at, NULL) != FEMU_CLOCK_OK) {
+      return FEMU_SVC_ERR_NOT_FOUND;
+    }
+  } else if (femu_slice_eq(route->custom_method, femu_slice_from_cstr("runQuery")) ||
+             femu_slice_eq(route->custom_method, femu_slice_from_cstr("batchGet"))) {
+    femu_json_val_t json;
+    femu_json_err_t parsed = femu_json_parse(req->body, arena, &json);
+    if (parsed == FEMU_JSON_ERR_OOM) return FEMU_SVC_ERR_OOM;
+    fs_json_read_selector_t selector;
+    if (parsed != FEMU_JSON_OK || json.kind != FEMU_JSON_OBJECT ||
+        femu_json_object_get(&json, femu_slice_from_cstr("readTime")) == NULL ||
+        !fs_parse_json_read_selector(&json, arena, &selector) || selector.kind != FS_READ_TIME) {
+      return FEMU_SVC_ERR_NOT_FOUND;
+    }
+    at = selector.read_time;
+  } else {
+    return FEMU_SVC_ERR_NOT_FOUND;
+  }
+  femu_i128_t checked;
+  femu_svc_err_t error = fs_check_read_time(svc, route->segments[2], route->segments[4], i128_to_ts(at), now, &checked);
+  return error == FEMU_SVC_OK ? FEMU_SVC_ERR_NOT_FOUND : error;
 }
 
 /* The project and database of a resource name `projects/{p}/databases/{d}[/...]`; false when it names none. */
@@ -14190,6 +14224,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     bool defer_database = collection_route && femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
                           fs_database_id_is_valid(db);
     femu_svc_err_t admit = defer_database ? FEMU_SVC_OK : fs_admit_database(svc, proj, db, arena);
+    if (admit == FEMU_SVC_ERR_NOT_FOUND && fs_database_id_is_valid(db)) {
+      admit = fs_missing_database_read_error(svc, req, &rp, &qp, now, arena);
+    }
     if (admit != FEMU_SVC_OK) {
       /* A name that cannot be a database id names no database (`decode.rs` `UnknownDatabase`). */
       if (fs_is_streaming_custom_method(rp.custom_method)) {
@@ -16698,7 +16735,7 @@ static femu_svc_err_t pb_resolve_read_consistency(femu_services_t *svc,
                              out_read_ns);
   }
   if (has_read_time) {
-    return resolve_grpc_read_time(svc, proj, db, read_ts_in, now, out_read_ns, out_tree);
+    return resolve_timestamp_read_time(svc, proj, db, read_ts_in, now, out_read_ns, out_tree);
   }
   return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
 }
