@@ -9,7 +9,7 @@ VARIABLES broker, before, reply
 vars == <<broker, before, reply>>
 Profiles == {"Emulator", "Strict"}
 Operations == {"Create", "Patch", "Pull", "Modify"}
-Numbers == {"Missing", "Zero", "Positive", "MaximumU32", "AboveU32", "OnlyU64", "LargeFloat"}
+Numbers == {"Missing", "Zero", "Positive", "MaximumU32", "AboveU32", "OnlyU64", "LargeFloat", "NegativeZero"}
 Generations == 0..2
 
 Init ==
@@ -26,13 +26,16 @@ TypeOK ==
 
 Expected(profile, op, number) ==
   CASE op \in {"Create", "Patch"} -> number \in {"Missing", "Zero", "Positive"}
-    [] op = "Pull" /\ profile = "Emulator" -> number # "LargeFloat"
+    [] op = "Pull" /\ profile = "Emulator" -> number \notin {"LargeFloat", "NegativeZero"}
     [] op = "Pull" -> number \in {"Positive", "MaximumU32", "AboveU32"}
     [] profile = "Emulator" -> number \in {"Zero", "Positive", "MaximumU32"}
     [] OTHER -> number \in {"Missing", "Zero", "Positive"}
 
+Interpreted(number) ==
+  IF Flaw = "NegativeZeroAsInteger" /\ number = "NegativeZero" THEN "Zero" ELSE number
+
 Admitted(profile, op, number) ==
-  Expected(profile, op, number)
+  Expected(profile, op, Interpreted(number))
   \/ (Flaw = "FloatIsInteger" /\ profile = "Emulator" /\ op = "Pull" /\ number = "LargeFloat")
 
 Apply(op, number, token) ==
@@ -49,7 +52,7 @@ Request(profile, op, number, token) ==
   /\ before' = broker
   /\ reply' = [operation |-> op, expected |-> Expected(profile, op, number),
                 accepted |-> Admitted(profile, op, number), stale |-> FALSE]
-  /\ broker' = IF reply'.accepted THEN Apply(op, number, token)
+  /\ broker' = IF reply'.accepted THEN Apply(op, Interpreted(number), token)
                 ELSE IF Flaw = "CommitRejected" THEN Apply(op, "Positive", token) ELSE broker
 
 Publish ==

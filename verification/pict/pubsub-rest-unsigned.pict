@@ -1,4 +1,4 @@
 Profile: Emulator, Strict
 Operation: Create, Patch, CreateDeadLetter, PatchDeadLetter, Modify, Pull
-Number: Missing, Zero, One, MaximumStrictModify, AboveStrictModify, MinimumAttempts, NormalAttempts, MaximumAttempts, AboveAttempts, MaximumU32, AboveU32, MaximumI64, FirstU64, MaximumU64, AboveU64, LargeFraction, LargeExponent, Negative, SmallFraction, Boolean, String, Null
+Number: Missing, Zero, NegativeZero, NegativeFractionZero, One, MaximumStrictModify, AboveStrictModify, MinimumAttempts, NormalAttempts, MaximumAttempts, AboveAttempts, MaximumU32, AboveU32, MaximumI64, FirstU64, MaximumU64, AboveU64, LargeFraction, LargeExponent, Negative, SmallFraction, Boolean, String, Null
 IF [Number] IN {"MinimumAttempts", "NormalAttempts", "MaximumAttempts", "AboveAttempts"} THEN [Operation] IN {"CreateDeadLetter", "PatchDeadLetter"};

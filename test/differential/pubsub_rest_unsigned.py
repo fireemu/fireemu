@@ -18,9 +18,12 @@ TOPIC = ROOT + "/topics/messages"
 DEAD_LETTER_TOPIC = ROOT + "/topics/undelivered"
 CLOCK_START = "2026-02-01T08:00:00Z"
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/pubsub-rest-unsigned.tsv"
+BODY_TABLE = TABLE.with_name("pubsub-rest-number-body.tsv")
 NUMBERS = {
     "Missing": None,
     "Zero": "0",
+    "NegativeZero": "-0",
+    "NegativeFractionZero": "-0.0",
     "Negative": "-1",
     "SmallFraction": "0.0",
     "Boolean": "true",
@@ -43,6 +46,7 @@ NUMBERS = {
     "LargeExponent": "9.223372036854775808e18",
 }
 TOKEN = "number-spelling-placeholder"
+DEPTHS = {"Shallow": 1, "DefaultLimit": 64, "PastDefaultLimit": 65, "PubSubLimit": 127, "AbovePubSubLimit": 128}
 
 
 @contextmanager
@@ -72,7 +76,9 @@ def server(binary, profile, reference):
 
 
 def request(host, method, path, body=None, number=None):
-    raw = json.dumps(body) if body is not None else None
+    raw = body
+    if body is not None and not isinstance(body, str):
+        raw = json.dumps(body)
     if number is not None:
         assert raw.count(f'"{TOKEN}"') == 1
         raw = raw.replace(f'"{TOKEN}"', number)
@@ -121,6 +127,29 @@ def publish(host):
     assert result[0] == 200 and len(result[1]["messageIds"]) == 2, result
 
 
+def pull_body(row):
+    number = NUMBERS[row["Number"]]
+    fields = [f'"maxMessages":{number}']
+    if row["Duplicate"] == "NegativeFirst":
+        fields.insert(0, '"maxMessages":-0')
+    elif row["Duplicate"] == "NegativeLast":
+        fields.append('"maxMessages":-0')
+    nested = DEPTHS[row["Depth"]] - 1
+    fields.extend(('"returnImmediately":true', '"ignored":' + "[" * nested + "null" + "]" * nested))
+    return "{" + ",".join(fields) + "}"
+
+
+def quoted_attribute(host, sub):
+    literal = r'-0 inside a string with a "quote" and a backslash: \ path'
+    body = json.dumps({"messages": [{"data": "QQ==", "attributes": {"literal": literal}}]})
+    result = request(host, "POST", TOPIC + ":publish", body[:-1] + ',"ignored":-0}')
+    assert result[0] == 200, result
+    pulled = pull(host, sub)
+    assert payloads(pulled) == (200, ("QQ==",)), pulled
+    assert pulled[1]["receivedMessages"][0]["message"]["attributes"]["literal"] == literal, pulled
+    return result[0]
+
+
 def exercise(host, sub, operation, number):
     dead_letter = operation.endswith("DeadLetter")
     field = "deadLetterPolicy" if dead_letter else "ackDeadlineSeconds"
@@ -137,7 +166,11 @@ def exercise(host, sub, operation, number):
     if operation.startswith("Patch"):
         response = request(host, "PATCH", sub, {"subscription": options, "updateMask": field}, number)
         return response, request(host, "GET", sub)
+    if operation == "QuotedAttribute":
+        return quoted_attribute(host, sub)
     publish(host)
+    if operation == "PullBody":
+        return payloads(request(host, "POST", sub + ":pull", number)), payloads(pull(host, sub))
     if operation == "Pull":
         return payloads(pull(host, sub, number)), payloads(pull(host, sub))
     initial_pull = pull(host, sub)
@@ -169,6 +202,8 @@ def main():
     args = parser.parse_args()
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    with BODY_TABLE.open(newline="") as stream:
+        body_rows = list(csv.DictReader(stream, delimiter="\t"))
     rng = random.Random(8731)
     differences = 0
     for profile in ("emulator", "strict"):
@@ -176,6 +211,8 @@ def main():
         for operation in ("Pull", "Create", "Patch", "Modify", "CreateDeadLetter", "PatchDeadLetter"):
             value = str(rng.randrange(2**63, 2**64))
             cases.extend(((operation, value), (operation, value + ".0")))
+        cases.extend(("PullBody", pull_body(row)) for row in body_rows if row["Profile"].lower() == profile)
+        cases.extend((("PullBody", "null"), ("QuotedAttribute", None)))
         expected = observe(args.reference.resolve(), profile, True, cases)
         actual = observe(args.native.resolve(), profile, False, cases)
         failed = [(case, rust, native) for case, rust, native in zip(cases, expected, actual)

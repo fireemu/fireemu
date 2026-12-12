@@ -199,6 +199,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_unsigned(void) {
     const char *number;
     const char *error;
   } rejected[] = {{"-1", "number must be a non-negative integer"},
+                  {"-0", "number must be a non-negative integer"},
                   {"0.0", "number must be a non-negative integer"},
                   {"true", "number must be a non-negative integer"},
                   {"9223372036854775808.0", "number must be a non-negative integer"},
