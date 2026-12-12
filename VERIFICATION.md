@@ -906,3 +906,5 @@ PAL verifies the byte escape predicate and selection of binary delivery for seco
 ### Functions startup and Pub/Sub provisioning
 
 PAL and CBMC check the provisioning decision for Functions triggers. TLC models startup with a finite set of topics and subscriptions. Differential tests compare public lists and startup outcomes. Reset, scheduled functions and delivery are outside this startup model.
+
+The RTDB parameter counter has a PAL proof for one nonempty-pair counting step. CBMC compares the required capacity with the production iterator on inputs through six bytes. Allocation and request decoding are covered by tests.

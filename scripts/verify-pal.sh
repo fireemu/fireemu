@@ -278,7 +278,7 @@ verify_kernel "femu_rtdb_json" "native/rtdb/femu_rtdb_json.c" \
 verify_kernel "femu_rtdb_namespace" "native/rtdb/femu_rtdb_namespace.c" \
   femu_rtdb_namespace_byte_ok
 verify_kernel "femu_rtdb_request" "native/rtdb/femu_rtdb_request.c" \
-  femu_rtdb_percent_value femu_rtdb_timeout_class femu_rtdb_limit_clamp
+  femu_rtdb_percent_value femu_rtdb_timeout_class femu_rtdb_limit_clamp param_count_step
 verify_kernel "femu_rtdb_rest" "native/rtdb/femu_rtdb_rest.c" \
   femu_rtdb_access_allowed femu_rtdb_access_administers
 # 19. Realtime Database rules reader: UTF-16 widths, columns, escapes (4 kernels)
