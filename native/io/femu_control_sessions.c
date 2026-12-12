@@ -11,7 +11,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_ps_port.h"
 #include "femu_services.h"
-#include "femu_session_scope.h"
+#include "femu_session_pubsub.h"
 #include "femu_services_internal.h"
 
 /* --- The registry --- */

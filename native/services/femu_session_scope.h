@@ -30,7 +30,6 @@
 #include <stdint.h>
 
 #include "femu_json.h"
-#include "femu_ps_registry.h"
 #include "femu_services.h"
 
 typedef struct femu_session_registry femu_session_registry_t;
@@ -104,17 +103,6 @@ uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_
  * `*out_clock` is the snapshot's clock text (owned by the registry). */
 uint16_t femu_session_scope_restore(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
                                     const char **out_clock);
-
-/* Control-server variants. The caller serializes access to the borrowed Pub/Sub registry through the transition.
- * A NULL registry means the listener is closed. A byte-budget refusal returns its projected total in
- * `*out_projected_bytes`; other outcomes leave it zero. Pub/Sub failures report their details in `ps_error`. */
-uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
-                                               femu_slice_t name, const char *clock, femu_ps_registry_t *pubsub,
-                                               femu_ps_error_t *ps_error, bool *out_replaced, size_t *out_retained,
-                                               uint64_t *out_projected_bytes);
-uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
-                                               femu_slice_t name, femu_ps_registry_t *pubsub, femu_ps_error_t *ps_error,
-                                               const char **out_clock);
 
 /* `DELETE /v1/sessions/{s}/snapshots/{name}`. */
 uint16_t femu_session_scope_drop(femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name, size_t *out_retained);

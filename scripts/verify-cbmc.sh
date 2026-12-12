@@ -431,6 +431,7 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb
 
 harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_listen_policy.c proof_wc_backchannel_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_pubsub_named_control.c proof_pubsub_named_control_budget 0 "-Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_fs_rest_transaction.c proof_fs_rest_transaction 0 "" ""
 harness verification/cbmc/verify_wc_resume_policy.c proof_wc_resume_action 0 "" "--unwind 2"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"

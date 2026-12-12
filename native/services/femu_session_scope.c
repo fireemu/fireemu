@@ -1,4 +1,5 @@
-#include "femu_session_scope.h"
+#include "femu_session_pubsub.h"
+#include "femu_snapshot_bytes.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -424,10 +425,6 @@ static bool pubsub_owns_project(void *ctx, femu_slice_t project) {
   return femu_slice_eq(*(const femu_slice_t *)ctx, project);
 }
 
-static uint64_t snapshot_bytes_add(uint64_t total, uint64_t added) {
-  return added > UINT64_MAX - total ? UINT64_MAX : total + added;
-}
-
 uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
                                                femu_slice_t name, const char *clock, femu_ps_registry_t *pubsub,
                                                femu_ps_error_t *ps_error, bool *out_replaced, size_t *out_retained,
@@ -473,23 +470,23 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
       }
       ok = ok && scope_collect(&snap->trees[t], &sel, &arena, &keys);
     }
-    if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, keys.bytes);
+    if (ok) snap->bytes = scope_bytes_add(snap->bytes, keys.bytes);
   }
   femu_arena_destroy(&arena);
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
-  if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
+  if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
   if (ok && pubsub != NULL) {
     snap->pubsub = femu_ps_registry_capture_scope(pubsub, pubsub_owns_project, &project, ps_error);
     ok = snap->pubsub != NULL;
-    if (ok) snap->bytes = snapshot_bytes_add(snap->bytes, femu_ps_scope_snapshot_retained_bytes(snap->pubsub));
+    if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_ps_scope_snapshot_retained_bytes(snap->pubsub));
   }
   if (!ok) {
     snap_free(snap);
     return 500U;
   }
   uint64_t others = femu_session_snapshots_bytes(snaps) - (found ? snaps->items[at]->bytes : 0U);
-  uint64_t projected = snapshot_bytes_add(others, snap->bytes);
+  uint64_t projected = scope_bytes_add(others, snap->bytes);
   if (projected > FEMU_SESSION_SNAPSHOT_BYTES_MAX) {
     if (out_projected_bytes != NULL) *out_projected_bytes = projected;
     snap_free(snap);

@@ -1,4 +1,5 @@
 #include "femu_ps_registry.h"
+#include "femu_snapshot_bytes.h"
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
@@ -127,14 +128,6 @@ uint8_t femu_ps_base64_char(uint32_t six_bits, bool url_safe)
     return 95U;
   }
   return 47U;
-}
-
-static uint64_t scope_bytes_add(uint64_t total, uint64_t extra)
-  _ensures(extra <= 18446744073709551615ULL - total ==> return == total + extra)
-  _ensures(extra > 18446744073709551615ULL - total ==> return == 18446744073709551615ULL)
-{
-  if (extra > 18446744073709551615ULL - total) return 18446744073709551615ULL;
-  return total + extra;
 }
 
 #ifndef C2PULSE
