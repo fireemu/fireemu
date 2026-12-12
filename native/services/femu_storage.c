@@ -3974,7 +3974,7 @@ static bool se_firebase_json(const se_obj_meta_t *m, femu_arena_t *arena, femu_s
                m->has_content_encoding ? m->content_encoding : femu_slice_from_cstr("identity"));
   se_put_opt_field(&b, "downloadTokens", m->download_tokens);
   se_put_custom(&b, m, false);
-  se_put_opt_field(&b, "cacheControl", m->cache_control);
+  if (m->gcs_empty_cache_control || m->cache_control.len > 0U) se_put_field(&b, "cacheControl", m->cache_control);
   if (m->empty_content_disposition || m->content_disposition.len > 0U) se_put_field(&b, "contentDisposition", m->content_disposition);
   if (m->has_content_language) se_put_field(&b, "contentLanguage", m->content_language);
   (void)femu_sbuf_put_byte(&b, '}');
@@ -5343,7 +5343,8 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
   bool replace = kind == SE_PATCH_REPLACE;
   bool gcs_patch = kind == SE_PATCH_GCS;
-  bool gcs_update = gcs_patch || replace;
+  bool preserve_empty = gcs_patch || kind == SE_PATCH_UPLOAD;
+  bool preserve_header = preserve_empty || replace;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
     m->content_type = ct->kind == FEMU_JSON_STRING ? ct->u.str_val : femu_slice_from_cstr("application/octet-stream");
@@ -5351,21 +5352,21 @@ static const char *se_apply_patch(se_ctx_t *c,
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
     m->empty_content_disposition = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, gcs_update || kind == SE_PATCH_UPLOAD,
+        kind == SE_PATCH_COPY, preserve_header,
         disposition != NULL && disposition->kind == FEMU_JSON_STRING, m->content_disposition.len);
   }
   const femu_json_val_t *encoding = se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   m->has_content_encoding = femu_storage_optional_text(
       m->has_content_encoding, encoding != NULL, encoding != NULL && encoding->kind == FEMU_JSON_STRING,
-      replace, gcs_patch, m->content_encoding.len);
+      replace, preserve_empty, m->content_encoding.len);
   const femu_json_val_t *language = se_patch_text(doc, "contentLanguage", replace, &m->content_language);
   m->has_content_language = femu_storage_optional_text(
       m->has_content_language, language != NULL, language != NULL && language->kind == FEMU_JSON_STRING,
-      replace, gcs_patch, m->content_language.len);
+      replace, preserve_empty, m->content_language.len);
   const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
   if (cache != NULL || replace) {
     m->gcs_empty_cache_control = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, gcs_update, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
+        kind == SE_PATCH_COPY, preserve_header, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
   }
   /* A JSON type stays in the metadata document, including when the document belongs to a resumable upload. */
   if (!femu_storage_content_type_fits(true, m->content_type.len) || !se_header_safe(m->content_type) ||
