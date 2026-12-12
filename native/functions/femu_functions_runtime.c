@@ -4164,6 +4164,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
     record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
     record->causal_at = schedule.at;
+    record->schedule_retry_origin_ms = femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(schedule.at));
     record->ui_event_id = rt_ui_next_event(rt);
     rt_causal_register(rt, record, schedule.manual);
   }

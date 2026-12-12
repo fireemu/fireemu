@@ -416,6 +416,8 @@ typedef struct {
   uint8_t generation;
   uint32_t timeout_ms;
   femu_fn_retry_policy_t retry;
+  uint64_t schedule_retry_window_ms;
+  uint64_t schedule_retry_origin_ms;
   femu_fn_event_state_t state;
   uint32_t attempt;
   uint64_t created_ms;

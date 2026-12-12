@@ -1,0 +1,7 @@
+Profile	Count	Window	Backoff
+strict	0	0	default
+strict	0	5	default
+strict	4	0	linear
+strict	1	6	linear
+emulator	1	0	zeroPair
+strict	4	5	capped
