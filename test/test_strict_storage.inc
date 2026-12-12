@@ -410,11 +410,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage_list_page_size(void) {
       CHECK(sp_text(&e.w, "GET", fb, "pageToken=*", NULL, NULL, NULL) == 400U);
       CHECK(ss_body_is(&e.w, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid pageToken.\"\n  }\n}"));
       /* `/w==` decodes to 0xFF and `Y-_a` to `c` 0xEF 0xDA, which are no UTF-8; `YQ==`, `YQ`, `Pz8-`, `Pz8_`, a
-       * space for `+` and an empty token read. */
+       * percent-encoded plus and an empty token read. A literal plus becomes an invalid space. */
       CHECK(sp_text(&e.w, "GET", fb, "pageToken=%2Fw%3D%3D", NULL, NULL, NULL) == 400U);
       CHECK(sp_text(&e.w, "GET", fb, "pageToken=Y-_a", NULL, NULL, NULL) == 400U);
+      CHECK(sp_text(&e.w, "GET", fb, "pageToken=Pz8+", NULL, NULL, NULL) == 400U);
       static const char *const k_tokens[] = {"pageToken=YQ%3D%3D", "pageToken=YQ", "pageToken=", "pageToken=Pz8-",
-                                             "pageToken=Pz8_",     "pageToken=Pz8+", "pageToken=YQ=*"};
+                                             "pageToken=Pz8_",     "pageToken=Pz8%2B", "pageToken=YQ=*"};
       for (size_t i = 0U; i < sizeof(k_tokens) / sizeof(k_tokens[0]); i++) {
         CHECK(sp_text(&e.w, "GET", fb, k_tokens[i], NULL, NULL, NULL) == 200U);
       }
@@ -434,6 +435,12 @@ static FEMU_TEST_NOINLINE void test_strict_storage_list_page_size(void) {
     }
     CHECK(ss_owner(&e.w, "GET", "/storage/v1/b/" SS_BUCKET "/o", "maxResults=1", NULL, NULL) == 200U);
     CHECK(sp_body_has(&e.w, "l.txt"));
+    CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=z.txt", "text/plain",
+                   "x") == 200U);
+    CHECK(sp_text(&e.w, "GET", fb, "maxResults=%2B1", NULL, NULL, NULL) == 200U);
+    CHECK(sp_body_has(&e.w, "l.txt") && !sp_body_has(&e.w, "z.txt") && sp_body_has(&e.w, "bC50eHQ="));
+    CHECK(sp_text(&e.w, "GET", fb, "pageToken=bC50eHQ=*", NULL, NULL, NULL) == 200U);
+    CHECK(!sp_body_has(&e.w, "l.txt") && sp_body_has(&e.w, "z.txt"));
     ss_close(&e);
   }
 }
