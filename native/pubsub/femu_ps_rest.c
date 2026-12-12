@@ -14,6 +14,7 @@
 #include "femu_ps_pb_resource.h"
 #include "femu_ps_rest_json.h"
 #include "generated/femu_ps_pb_schema.h"
+#include "pal.h"
 
 #define REST_JSON_TYPE "application/json; charset=UTF-8"
 #define TOPIC_MAX 600U
@@ -330,25 +331,37 @@ static bool object_strings(rest_ctx_t *c, jval_t *body, const char *name, femu_p
 
 /* serde_json's `as_u64` of a number: a non-negative integer. A float is never one. Integers at or above 2^63 parse as
  * floats here; they are reported as too large, as `u32::try_from` reports them. */
-static bool parse_u32(rest_ctx_t *c, jval_t *v, uint32_t *out) {
-  if (v->kind == FEMU_JSON_DOUBLE && v->u.double_val >= 9223372036854775808.0 &&
-      v->u.double_val < 18446744073709551616.0 && v->u.double_val == (double)(uint64_t)v->u.double_val) {
-    return fail_invalid(c, "number is too large");
+static bool femu_ps_rest_unsigned_fits(uint64_t number, uint64_t limit)
+  _ensures(return == (number <= limit))
+{
+  return number <= limit;
+}
+
+static bool parse_unsigned(rest_ctx_t *c, const jval_t *v, uint64_t limit, uint64_t *out) {
+  uint64_t number;
+  if (v->kind == FEMU_JSON_UINT64) {
+    number = v->u.uint64_val;
+  } else if (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0) {
+    number = (uint64_t)v->u.int64_val;
+  } else {
+    return fail_invalid(c, "number must be a non-negative integer");
   }
-  if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0) return fail_invalid(c, "number must be a non-negative integer");
-  if (v->u.int64_val > (int64_t)UINT32_MAX) return fail_invalid(c, "number is too large");
-  *out = (uint32_t)v->u.int64_val;
+  if (!femu_ps_rest_unsigned_fits(number, limit)) return fail_invalid(c, "number is too large");
+  *out = number;
+  return true;
+}
+
+static bool parse_u32(rest_ctx_t *c, jval_t *v, uint32_t *out) {
+  uint64_t number;
+  if (!parse_unsigned(c, v, UINT32_MAX, &number)) return false;
+  *out = (uint32_t)number;
   return true;
 }
 
 static bool parse_usize(rest_ctx_t *c, jval_t *v, size_t *out) {
-  if (v->kind == FEMU_JSON_DOUBLE && v->u.double_val >= 9223372036854775808.0 &&
-      v->u.double_val < 18446744073709551616.0 && v->u.double_val == (double)(uint64_t)v->u.double_val) {
-    *out = SIZE_MAX;
-    return true;
-  }
-  if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0) return fail_invalid(c, "number must be a non-negative integer");
-  *out = (size_t)v->u.int64_val;
+  uint64_t number;
+  if (!parse_unsigned(c, v, SIZE_MAX, &number)) return false;
+  *out = (size_t)number;
   return true;
 }
 
@@ -2285,7 +2298,7 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     femu_ps_buf_init(&why);
     bool valid = femu_ps_serde_json_check(request->body, &why);
     femu_json_parse_opts_t opts = {FEMU_PS_SERDE_MAX_DEPTH + 1U, false};
-    femu_json_err_t e = valid ? femu_json_parse_ex(request->body, &c->arena, opts, &body, NULL) : FEMU_JSON_OK;
+    femu_json_err_t e = valid ? femu_json_parse_unsigned(request->body, &c->arena, opts, &body) : FEMU_JSON_OK;
     if (e == FEMU_JSON_ERR_OOM || why.failed) {
       femu_ps_buf_free(&why);
       fail_oom(c);

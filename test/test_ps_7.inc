@@ -6,6 +6,8 @@
    test/data/pubsub/rest-oracle.json holds the reference's answers to fixed request sequences (recorded by
    tools/pubsub-rest-oracle/record.py on a frozen clock), replayed here byte for byte. */
 
+#include <inttypes.h>
+
 #include "femu_product_registry.h"
 #include "femu_ps_grpc.h"
 #include "femu_ps_port.h"
@@ -19,6 +21,7 @@
 
 #define FEMU_TEST_SUITES_PS_7(X)  \
   X(test_ps_7_rest_oracle)        \
+  X(test_ps_7_rest_unsigned)      \
   X(test_ps_7_grpc_oracle)        \
   X(test_ps_7_authenticate)       \
   X(test_ps_7_token_not_logged)   \
@@ -189,6 +192,66 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
   CHECK(total == 372U);
   femu_arena_destroy(&arena);
   free(text);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_7_rest_unsigned(void) {
+  static const struct {
+    const char *number;
+    const char *error;
+  } rejected[] = {{"-1", "number must be a non-negative integer"},
+                  {"0.0", "number must be a non-negative integer"},
+                  {"true", "number must be a non-negative integer"},
+                  {"9223372036854775808.0", "number must be a non-negative integer"},
+                  {"9.223372036854775808e18", "number must be a non-negative integer"},
+                  {"18446744073709551616", "number must be a non-negative integer"}};
+  const femu_slice_t topic = femu_slice_from_cstr("/v1/projects/demo-app/topics/orders");
+  const femu_slice_t sub = femu_slice_from_cstr("/v1/projects/demo-app/subscriptions/receiver");
+  const femu_slice_t publish = femu_slice_from_cstr("/v1/projects/demo-app/topics/orders:publish");
+  const femu_slice_t pull = femu_slice_from_cstr("/v1/projects/demo-app/subscriptions/receiver:pull");
+  femu_ps_service_t svc;
+  ps7_service(&svc, false, NULL);
+  femu_ps_rest_reply_t reply;
+  femu_ps_rest_reply_init(&reply);
+  ps7_call(&svc, "PUT", topic, NULL, 0U, femu_slice_from_cstr("{}"), &reply);
+  CHECK(reply.status == 200U);
+  ps7_call(&svc, "PUT", sub, NULL, 0U,
+           femu_slice_from_cstr("{\"topic\":\"projects/demo-app/topics/orders\",\"ackDeadlineSeconds\":18446744073709551615}"), &reply);
+  CHECK(reply.status == 400U && strstr(reply.body.ptr, "number is too large") != NULL);
+  ps7_call(&svc, "GET", sub, NULL, 0U, femu_slice_from_cstr(""), &reply);
+  CHECK(reply.status == 404U);
+  ps7_call(&svc, "PUT", sub, NULL, 0U,
+           femu_slice_from_cstr("{\"topic\":\"projects/demo-app/topics/orders\",\"ackDeadlineSeconds\":4294967295}"), &reply);
+  CHECK(reply.status == 400U && strstr(reply.body.ptr, "ackDeadlineSeconds must be 1..=600") != NULL);
+  ps7_call(&svc, "PUT", sub, NULL, 0U,
+           femu_slice_from_cstr("{\"topic\":\"projects/demo-app/topics/orders\",\"ackDeadlineSeconds\":4294967296}"), &reply);
+  CHECK(reply.status == 400U && strstr(reply.body.ptr, "number is too large") != NULL);
+  ps7_call(&svc, "PUT", sub, NULL, 0U,
+           femu_slice_from_cstr("{\"topic\":\"projects/demo-app/topics/orders\"}"), &reply);
+  CHECK(reply.status == 200U);
+  ps7_call(&svc, "POST", publish, NULL, 0U,
+           femu_slice_from_cstr("{\"messages\":[{\"data\":\"QQ==\"},{\"data\":\"Qg==\"}]}"), &reply);
+  CHECK(reply.status == 200U);
+  for (size_t i = 0U; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+    char body[80];
+    int length = snprintf(body, sizeof(body), "{\"maxMessages\":%s,\"returnImmediately\":true}", rejected[i].number);
+    CHECK(length > 0 && (size_t)length < sizeof(body));
+    ps7_call(&svc, "POST", pull, NULL, 0U, femu_slice_from_cstr(body), &reply);
+    CHECK(reply.status == 400U && strstr(reply.body.ptr, rejected[i].error) != NULL);
+  }
+  ps7_call(&svc, "POST", pull, NULL, 0U,
+           femu_slice_from_cstr("{\"maxMessages\":0,\"returnImmediately\":true}"), &reply);
+  CHECK(reply.status == 200U && strcmp(reply.body.ptr, "{}") == 0);
+  ps7_call(&svc, "POST", pull, NULL, 0U,
+           femu_slice_from_cstr("{\"maxMessages\":1,\"returnImmediately\":true}"), &reply);
+  CHECK(reply.status == 200U && strstr(reply.body.ptr, "QQ==") != NULL && strstr(reply.body.ptr, "Qg==") == NULL);
+  char max_body[80];
+  int length = snprintf(max_body, sizeof(max_body), "{\"maxMessages\":%" PRIu64 ",\"returnImmediately\":true}",
+                        (uint64_t)SIZE_MAX);
+  CHECK(length > 0 && (size_t)length < sizeof(max_body));
+  ps7_call(&svc, "POST", pull, NULL, 0U, femu_slice_from_cstr(max_body), &reply);
+  CHECK(reply.status == 200U && strstr(reply.body.ptr, "Qg==") != NULL && strstr(reply.body.ptr, "QQ==") == NULL);
+  femu_ps_rest_reply_free(&reply);
+  femu_ps_service_destroy(&svc);
 }
 
 static uint8_t ps7_hex_digit(uint8_t c) {
