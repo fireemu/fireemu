@@ -158,6 +158,8 @@ For repeated scans in one stable, trusted checkout, run `FEMU_CBMC_PROG_CACHE=1 
 
 In a three-worker comparison of 247 harnesses, the original scan took 138.63 seconds, the first cached run took 338.84 seconds under heavier load, and a repeat took 7.50 seconds. CPU times were 341.64, 681.84 and 14.32 seconds. All original and newly generated SSA hashes, both tables and per-harness exit codes and sizes agreed. A fully reused scan avoided generating 3,613,322,235 bytes. Load varied during the measurements.
 
+Completed scans can retain large SSA dumps. For an idle evidence directory, run `COPYFILE_DISABLE=1 tar -cf - prog | zstd -1 -o prog.tar.zst` from its parent directory (the one containing `prog/`). Restore to a separate empty directory with `zstd -dc prog.tar.zst | tar -xf - -C "$scratch"` and compare with `diff -r prog "$scratch/prog"` before removing any redundant dumps. Keep the scan summaries, current caches and active runs intact. In a local archive of 34 completed scans, all 2,080 files matched and their combined size fell from 26.65 GB to 0.56 GB.
+
 ### CBMC solver selection
 
 By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other SAT proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every SAT proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.
