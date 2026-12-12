@@ -1594,11 +1594,20 @@ static uint32_t graph_chain_width(const graph_t *child, const u32s_t *reachable)
   return (uint32_t)last;
 }
 
+static bool graph_counted_shape(ctx_t *ctx, const graph_t *child, bool unbounded, bool *no_word, uint32_t *width) {
+  u32s_t reachable = {NULL, 0U, 0U};
+  if (!graph_reachable(ctx, child, &reachable)) return false;
+  *no_word = !graph_has_word(child, &reachable);
+  *width = unbounded ? 0U : graph_chain_width(child, &reachable);
+  u32s_free(ctx, &reachable);
+  return true;
+}
+
 /* After the constructor shortcuts, every prefix of a shortest or longest word reaches a distinct subset. A repeated state would let us cut out a loop or repeat it.
  * For a nonnullable child every required copy consumes at least one unit. A bounded chain has a longest word of exactly width * max units, even if nullable. */
 static bool counted_guard(ctx_t *ctx, bool no_word, bool nullable, uint32_t width, uint32_t min, uint32_t max) {
   if (!no_word && !nullable && !guard(ctx, (uint64_t)min + 1U)) return false;
-  return width == 0U || guard(ctx, femu_rtdb_rules_regex_finite_subsets(width, max));
+  return guard(ctx, femu_rtdb_rules_regex_finite_subsets(width, max));
 }
 
 /* `item{min,max}` (or `item{min,}` when `unbounded`), minimized. `child` is the item's graph, taken over. */
@@ -1606,11 +1615,9 @@ static bool automaton_counted(ctx_t *ctx, graph_t *child, bool unbounded, uint32
                               automaton_t *out) {
   memset(out, 0, sizeof(*out));
   if (!child->deterministic) return fail(ctx, F_INCONCLUSIVE);
-  u32s_t reachable = {NULL, 0U, 0U};
-  if (!graph_reachable(ctx, child, &reachable)) return false;
-  bool no_word = !graph_has_word(child, &reachable);
-  uint32_t width = unbounded ? 0U : graph_chain_width(child, &reachable);
-  u32s_free(ctx, &reachable);
+  bool no_word;
+  uint32_t width;
+  if (!graph_counted_shape(ctx, child, unbounded, &no_word, &width)) return false;
   if (unbounded) {
     if (min > 0U && no_word) return graph_init_empty(ctx, &out->graph);
   } else {
