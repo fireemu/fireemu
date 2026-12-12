@@ -2502,9 +2502,8 @@ static bool sf4_mask_case(sf_ctx_t *c, const char *label, const char *path, uint
 
 /* Reference `fireemu-adapter-grpc/src/encode.rs` `decode_mask` (158-190): "Production accepts 1,499 decoded
  * field-path bytes in a mask but rejects 1,500; the stored-field path limit is a distinct inclusive boundary." The
- * bytes are those of the decoded segments and one per dot, so backticks and escapes do not count. The strict
- * profile refuses a mask path from 1,500 bytes with production's text; the emulator profile keeps taking 1,500 and
- * its generic text past that. */
+ * bytes are those of the decoded segments and one per dot, so backticks and escapes do not count. Both REST
+ * profiles apply the same exclusive bound. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_update_mask_path_bytes(void) {
   enum { CAP = 4096 };
   char path[CAP];
@@ -2519,36 +2518,36 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_update_mask_path_bytes(vo
     (void)sf4_fill(path, CAP, n, 'i', 748U);
     CHECK(sf4_mask_case(&c, "a", path, 200U, NULL));
     (void)sf4_fill(path, CAP, n, 'i', 749U);
-    CHECK(sf4_mask_case(&c, "b", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "b", path, 400U, kTooLong));
     (void)sf4_fill(path, CAP, n, 'i', 750U);
-    CHECK(sf4_mask_case(&c, "c", path, 400U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "c", path, 400U, kTooLong));
     /* One segment. */
     (void)sf4_fill(path, CAP, 0U, 's', 1499U);
     CHECK(sf4_mask_case(&c, "d", path, 200U, NULL));
     (void)sf4_fill(path, CAP, 0U, 's', 1500U);
-    CHECK(sf4_mask_case(&c, "e", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "e", path, 400U, kTooLong));
     /* A quoted segment counts its decoded bytes: `a b` (3) + 1 + 1,495 = 1,499, and with one more byte 1,500. */
     n = sf4_appendf(path, CAP, 0U, "`a b`.");
     (void)sf4_fill(path, CAP, n, 'x', 1495U);
     CHECK(sf4_mask_case(&c, "f", path, 200U, NULL));
     (void)sf4_fill(path, CAP, n, 'x', 1496U);
-    CHECK(sf4_mask_case(&c, "g", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "g", path, 400U, kTooLong));
     /* An escaped backtick is one byte: `a\`b` (3) + 1 + 1,495 = 1,499. */
     n = sf4_appendf(path, CAP, 0U, "`a\\\\`b`.");
     (void)sf4_fill(path, CAP, n, 'x', 1495U);
     CHECK(sf4_mask_case(&c, "h", path, 200U, NULL));
     (void)sf4_fill(path, CAP, n, 'x', 1496U);
-    CHECK(sf4_mask_case(&c, "i", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "i", path, 400U, kTooLong));
     /* So is an escaped backslash: `a\\b` (3) + 1 + 1,495 = 1,499. */
     n = sf4_appendf(path, CAP, 0U, "`a\\\\\\\\b`.");
     (void)sf4_fill(path, CAP, n, 'x', 1495U);
     CHECK(sf4_mask_case(&c, "j", path, 200U, NULL));
     (void)sf4_fill(path, CAP, n, 'x', 1496U);
-    CHECK(sf4_mask_case(&c, "k", path, strict ? 400U : 200U, strict ? kTooLong : NULL));
+    CHECK(sf4_mask_case(&c, "k", path, 400U, kTooLong));
     /* A refused mask writes nothing. */
     femu_slice_t rb;
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskc0", "", "owner", NULL, &rb) == 404U);
-    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskb0", "", "owner", NULL, &rb) == (strict ? 404U : 200U));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maskb0", "", "owner", NULL, &rb) == 404U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/maska0", "", "owner", NULL, &rb) == 200U);
     sf_close(&c);
   }
