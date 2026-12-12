@@ -876,6 +876,19 @@ static void test_rtdb_12_regex_guard(void) {
   CHECK(strcmp(rt12_admit("^.{5000,}$", false), guard) == 0);
   CHECK(strcmp(rt12_admit("^a{4999,}$", false), guard) == 0);
   CHECK(strcmp(rt12_admit("^(a|aa){0,}$", true), "") == 0);
+  /* Long runs of identical edge labels admit both fixed jumps and edges to the next state. */
+  rt12_expect_error("{\"rules\":{\"$id\":{\"$other\":{\".read\":\"'x'.matches(/Z+{4999}ａ{16,50}$/i)\",\".indexOn\":[\"m\"]}}}}", "1:49: Illegal regular expression, could not determinize efficiently");
+  rt12_expect_error("{\"rules\":{\"$id\":{\".validate\":\"auth.uid.matches(/\\\\^{100,2500}\\\\W[😀]/i)\"}}}", "1:48: Illegal regular expression, could not determinize efficiently");
+  rt12_expect_error("{\"rules\":{\".write\":\"data.val().matches(/(\\\\^{5,4998})[^a-z]/i)\"}}", "1:40: Illegal regular expression, could not determinize efficiently");
+  rt12_expect_error("{\"rules\":{\".read\":\"'x'.matches(/^.*\\\\w{4998}/)\"}}", "1:32: Illegal regular expression, could not determinize efficiently");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^.*\\\\w{4998}(b|c)$/)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^.*a?{4997}/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^.*(a{0,2}){2498}(b|c)$/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/.(a+){4997}c$/i)\"}}", "ok");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/(a|aa){2499}(a|aa){0,}c$/i)\"}}", "ok");
+  rt12_expect_error("{\"rules\":{\".read\":\"'x'.matches(/\\\\w{0,2503}c$/i)\"}}", "1:32: Illegal regular expression, could not determinize efficiently");
+  rt12_expect_error("{\"rules\":{\".read\":\"'x'.matches(/.\\\\w{4998}\\\\w{3,}$/i)\"}}", "1:32: Illegal regular expression, could not determinize efficiently");
+  rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/.(a|aa){2497}c$/i)\"}}", "ok");
   /* A reduced work budget still distinguishes the proof from an expensive subset walk. */
   femu_rtdb_rules_regex_debug_max_work(10000U);
   CHECK(strcmp(rt12_admit("^(a|aa){2500,}$", true), guard) == 0);
