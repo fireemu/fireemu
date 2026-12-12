@@ -59,6 +59,19 @@ static inline size_t femu_config_note_next(_array const uint8_t *bytes, size_t l
   return len;
 }
 
+/* Reject an invalid catch-up mode before reporting an unsupported or unknown clock. */
+static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtual_clock, bool wall_clock)
+  _ensures((return == 0) == (catch_up_ok && virtual_clock))
+  _ensures((return == 1) == !catch_up_ok)
+  _ensures((return == 2) == (catch_up_ok && !virtual_clock && wall_clock))
+  _ensures((return == 3) == (catch_up_ok && !virtual_clock && !wall_clock))
+{
+  if (!catch_up_ok) return 1U;
+  if (virtual_clock) return 0U;
+  if (wall_clock) return 2U;
+  return 3U;
+}
+
 #ifndef C2PULSE
 
 #include <errno.h>
@@ -369,6 +382,23 @@ static bool read_scheduler_zone(cfg_ctx_t *c, const femu_json_val_t *value) {
   return cfg_fail(c, "%s%s", prefix, quoted);
 }
 
+static bool scheduler_mode_matches(const femu_json_val_t *value, const char *mode) {
+  return value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, femu_slice_from_cstr(mode));
+}
+
+static uint8_t scheduler_modes(const femu_json_val_t *catch_up, const femu_json_val_t *clock,
+                               femu_scheduler_config_t *scheduler) {
+  bool valid = true;
+  if (catch_up != NULL) {
+    if (scheduler_mode_matches(catch_up, "all")) scheduler->catch_up = FEMU_SCHED_CATCH_UP_ALL;
+    else if (scheduler_mode_matches(catch_up, "latest")) scheduler->catch_up = FEMU_SCHED_CATCH_UP_LATEST;
+    else if (scheduler_mode_matches(catch_up, "none")) scheduler->catch_up = FEMU_SCHED_CATCH_UP_NONE;
+    else valid = false;
+  }
+  return femu_config_scheduler_refusal(valid, clock == NULL || scheduler_mode_matches(clock, "virtual"),
+                                     clock != NULL && scheduler_mode_matches(clock, "wall"));
+}
+
 static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *section = member(root, "scheduler");
   if (section == NULL) return true;
@@ -390,15 +420,10 @@ static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "scheduler.overlap must be one of allow, skip, queue, reject, skip-in-flight");
     }
   }
-  const femu_json_val_t *catch_up = member(section, "catchUp");
-  if (catch_up != NULL) {
-    static const char *const values[] = {"all", "latest", "none"};
-    size_t i = 0U;
-    for (; catch_up->kind == FEMU_JSON_STRING && i < COUNT_OF(values); i++) {
-      if (femu_slice_eq(catch_up->u.str_val, femu_slice_from_cstr(values[i]))) break;
-    }
-    if (i == COUNT_OF(values)) return cfg_fail(c, "scheduler.catchUp must be one of all, latest, none");
-    scheduler->catch_up = (femu_scheduler_catch_up_t)i;
+  switch (scheduler_modes(member(section, "catchUp"), member(section, "clock"), scheduler)) {
+    case 1: return cfg_fail(c, "scheduler.catchUp must be one of all, latest, none");
+    case 2: return cfg_fail(c, "scheduler.clock \"wall\" is declared but not implemented; use \"virtual\"");
+    case 3: return cfg_fail(c, "scheduler.clock must be \"virtual\" (\"wall\" is declared but not implemented)");
   }
   const femu_json_val_t *cap = member(section, "maxCatchUpRuns");
   if (cap != NULL) {
@@ -408,8 +433,6 @@ static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
     scheduler->max_catch_up_runs = (uint32_t)cap->u.int64_val;
   }
   if (!read_scheduler_zone(c, member(section, "defaultTimeZone"))) return false;
-  static const char *const implemented[] = {"overlap", "catchUp", "maxCatchUpRuns", "defaultTimeZone"};
-  note_unimplemented(c, "scheduler", section, implemented, COUNT_OF(implemented));
   return true;
 }
 
