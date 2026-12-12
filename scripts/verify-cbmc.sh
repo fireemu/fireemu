@@ -301,6 +301,7 @@ harness verification/cbmc/verify_fs_document_name.c proof_fs_document_name 0 "-D
 harness verification/cbmc/verify_fs_batch_write.c proof_fs_batch_write 0 "-DFEMU_SCALAR_SCANS" "--unwind 26 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_ascii_key 0 "-DFEMU_SCALAR_SCANS" "--unwind 10 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_key_policy 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
+harness verification/cbmc/verify_fs_reference_diagnostic.c proof_fs_reference_diagnostic 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_create_bytes.c proof_fs_create_bytes 0 "" "--unwind 67 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_query_cardinality.c proof_fs_query_cardinality 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"

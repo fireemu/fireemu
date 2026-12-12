@@ -8,6 +8,7 @@
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
+#include "femu_fs_reference_diagnostic.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_document_name.h"
@@ -1102,6 +1103,13 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
 
 /* --- Firestore JSON <-> `femu_value_t` Codec --- */
 
+/* 0001-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z (reference `value.rs`) */
+#define FEMU_FS_MIN_TIMESTAMP_SECS (-62135596800LL)
+#define FEMU_FS_MAX_TIMESTAMP_SECS 253402300799LL
+static const char kFsTimestampRange[] = "invalid value: timestamp: SecondsOutOfRange";
+static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s);
+
+
 static bool parse_i64_decimal_slice(femu_slice_t s, int64_t *out) {
   if (s.len == 0U || s.len > 24U) return false;
   size_t i = 0U;
@@ -1126,14 +1134,17 @@ static bool parse_i64_decimal_slice(femu_slice_t s, int64_t *out) {
 
 static bool fs_rust_parse_int(femu_slice_t text, int64_t min, int64_t max, int64_t *out);
 static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static size_t fs_after_first(femu_slice_t hay, size_t from, const char *needle);
 
-/* A JSON conversion error precedes Firestore's map-key rules. Keep the protobuf path as a stack;
- * successful values allocate nothing, and only a refused integer string needs to render the path. */
+/* A JSON conversion error precedes Firestore's map-key rules. Keep the protobuf path
+ * on the stack and allocate only when rendering a diagnostic. */
 typedef struct fs_json_value_path {
   const struct fs_json_value_path *parent;
   const char *prefix;
   size_t index;
   const char *suffix;
+  femu_slice_t property;
+  unsigned depth;
 } fs_json_value_path_t;
 
 static void fs_json_value_path_write(svc_buf_t *buf, const fs_json_value_path_t *path) {
@@ -1143,6 +1154,13 @@ static void fs_json_value_path_write(svc_buf_t *buf, const fs_json_value_path_t 
   (void)sbuf_puts(buf, path->prefix);
   (void)sbuf_puts(buf, index);
   (void)sbuf_puts(buf, path->suffix);
+}
+
+static const char *fs_finish_value_problem(svc_buf_t *buf, bool *out_oom) {
+  femu_slice_t message;
+  if (sbuf_finish_arena(buf, &message)) return (const char *)message.ptr;
+  if (out_oom) *out_oom = true;
+  return NULL;
 }
 
 static const char *fs_json_problem_at(femu_arena_t *arena, const fs_json_value_path_t *path, const char *field_suffix,
@@ -1158,14 +1176,126 @@ static const char *fs_json_problem_at(femu_arena_t *arena, const fs_json_value_p
   }
   (void)sbuf_put_json_str(&buf, text);
   if (!path) (void)sbuf_puts(&buf, " is not an int64");
-  femu_slice_t message;
-  if (sbuf_finish_arena(&buf, &message)) return (const char *)message.ptr;
-  if (out_oom) *out_oom = true;
+  return fs_finish_value_problem(&buf, out_oom);
+}
+
+static const char *fs_json_unknown_value_problem(femu_arena_t *arena, const fs_json_value_path_t *path,
+                                                 femu_slice_t key, bool *out_oom) {
+  svc_buf_t buf;
+  sbuf_init(&buf, arena, 128U);
+  if (path) {
+    (void)sbuf_puts(&buf, "Invalid JSON payload received. Unknown name ");
+    (void)sbuf_put_json_str(&buf, key);
+    (void)sbuf_puts(&buf, " at '");
+    fs_json_value_path_write(&buf, path);
+    (void)sbuf_puts(&buf, "': Cannot find field.");
+  } else {
+    (void)sbuf_puts(&buf, "unknown value key ");
+    fs_put_rust_debug_str(&buf, key);
+  }
+  return fs_finish_value_problem(&buf, out_oom);
+}
+
+static const char *fs_json_timestamp_value_problem(femu_arena_t *arena, const fs_json_value_path_t *path,
+                                                   const femu_json_val_t *value, bool *out_oom) {
+  if (value->kind != FEMU_JSON_STRING) return "timestamp must be an RFC 3339 string";
+  femu_slice_t input = value->u.str_val;
+  femu_i128_t time;
+  size_t offset = 0U;
+  if (femu_parse_rfc3339(input, &time, &offset) == FEMU_CLOCK_OK) {
+    int64_t seconds = i128_to_ts(time).seconds;
+    return seconds < FEMU_FS_MIN_TIMESTAMP_SECS || seconds > FEMU_FS_MAX_TIMESTAMP_SECS ? kFsTimestampRange : NULL;
+  }
+  svc_buf_t buf;
+  sbuf_init(&buf, arena, 128U);
+  if (path && femu_fs_batch_zone_missing(input.ptr, input.len)) {
+    (void)sbuf_puts(&buf, "Invalid value at '");
+    fs_json_value_path_write(&buf, path);
+    (void)sbuf_puts(&buf, ".timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', "
+                         "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.");
+  } else {
+    (void)sbuf_puts(&buf, "invalid timestamp ");
+    fs_put_rust_debug_str(&buf, input);
+    char suffix[96];
+    (void)snprintf(suffix, sizeof(suffix), ": invalid RFC 3339 timestamp at byte %zu: expected %s",
+                   offset, femu_rfc3339_expected(input, offset));
+    (void)sbuf_puts(&buf, suffix);
+  }
+  return fs_finish_value_problem(&buf, out_oom);
+}
+
+static const char *fs_json_geopoint_problem(const femu_json_val_t *value, femu_value_t *out) {
+  if (value->kind != FEMU_JSON_OBJECT) return "geoPointValue must be an object";
+  static const struct {
+    const char *key;
+    const char *type_problem;
+    const char *range_problem;
+    double bound;
+  } coordinates[] = {
+    {"latitude", "geoPointValue.latitude must be a number", "geoPointValue.latitude out of range", 90.0},
+    {"longitude", "geoPointValue.longitude must be a number", "geoPointValue.longitude out of range", 180.0},
+  };
+  double numbers[2] = {0.0, 0.0};
+  for (size_t i = 0U; i < sizeof(coordinates) / sizeof(coordinates[0]); i++) {
+    const femu_json_val_t *item = femu_json_object_get(value, femu_slice_from_cstr(coordinates[i].key));
+    if (!item) continue;
+    double number;
+    if (item->kind == FEMU_JSON_INT64) number = (double)item->u.int64_val;
+    else if (item->kind == FEMU_JSON_DOUBLE) number = item->u.double_val;
+    else return coordinates[i].type_problem;
+    double bound = coordinates[i].bound;
+    if (!isfinite(number) || number < -bound || number > bound) return coordinates[i].range_problem;
+    numbers[i] = number;
+  }
+  if (out) {
+    out->kind = FEMU_VAL_GEOPOINT;
+    out->u.geopoint_val.latitude = numbers[0];
+    out->u.geopoint_val.longitude = numbers[1];
+  }
   return NULL;
 }
 
+typedef struct {
+  femu_slice_t text;
+  uint32_t kind;
+} fs_stored_reference_diagnostic_t;
+
+/* A field value holding a reference is checked after JSON conversion. Remember it while
+ * walking so a malformed value elsewhere in the request keeps its earlier diagnostic. */
+static uint32_t fs_stored_reference_error(femu_slice_t reference) {
+  femu_doc_path_view_t view;
+  femu_path_err_t error = femu_firestore_parse_document_path(reference, &view);
+  bool improper = error == FEMU_PATH_ERR_ODD_SEGMENTS || error == FEMU_PATH_ERR_EMPTY_ID;
+  bool separator = false;
+  if (improper) {
+    size_t database = fs_after_first(reference, 0U, "/databases/");
+    size_t relative = database <= reference.len ? fs_after_first(reference, database, "/documents/") : reference.len;
+    separator = relative < reference.len && memchr(reference.ptr + relative, '/', reference.len - relative) != NULL;
+  }
+  return femu_fs_reference_error_kind(error == FEMU_PATH_ERR_MISSING_PREFIX, improper, separator);
+}
+
+static const char *fs_stored_reference_problem(fs_stored_reference_diagnostic_t error, femu_arena_t *arena, bool *out_oom) {
+  femu_slice_t reference = error.text;
+  if (reference.len > 8192U) return NULL;
+  bool has_pair = error.kind == 2U;
+  svc_buf_t buf;
+  sbuf_init(&buf, arena, 128U);
+  (void)sbuf_puts(&buf, has_pair ? "Document parent name " : "Document name ");
+  fs_put_rust_debug_str(&buf, reference);
+  if (has_pair) {
+    char suffix[64];
+    (void)snprintf(suffix, sizeof(suffix), " lacks \"/\" at index %zu.", reference.len);
+    (void)sbuf_puts(&buf, suffix);
+  } else {
+    (void)sbuf_puts(&buf,
+        " is not a document path: projects/{project}/databases/{database}/documents/{collection}/{document}...");
+  }
+  return fs_finish_value_problem(&buf, out_oom);
+}
+
 static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_json_value_path_t *path,
-                                            femu_arena_t *arena, bool *out_oom) {
+                                            femu_arena_t *arena, bool *out_oom, fs_stored_reference_diagnostic_t *bad_reference) {
   if (v->kind != FEMU_JSON_OBJECT) return "a value must be an object with exactly one *Value key";
   if (v->u.object_val.count != 1U) return "a value must have exactly one *Value key";
   const femu_json_member_t *member = &v->u.object_val.members[0];
@@ -1178,61 +1308,87 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     if (fs_rust_parse_int(payload->u.str_val, INT64_MIN, INT64_MAX, &parsed)) return NULL;
     return fs_json_problem_at(arena, path, ".integer_value' (TYPE_INT64), ", payload->u.str_val, out_oom);
   }
-  if (out_oom && (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
-                  femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value")))) {
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
+      femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value"))) {
     if (payload->kind != FEMU_JSON_STRING) return "bytesValue must be a base64 string";
     if (femu_fs_create_bytes_valid(payload->u.str_val)) return NULL;
+    if (!path) return "invalid base64";
     return fs_json_problem_at(arena, path, ".bytes_value' (TYPE_BYTES), Base64 decoding failed for ",
                               payload->u.str_val, out_oom);
   }
   if (femu_slice_eq(member->key, femu_slice_from_cstr("booleanValue")))
     return payload->kind == FEMU_JSON_BOOL ? NULL : "booleanValue must be a boolean";
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("referenceValue")))
-    return payload->kind == FEMU_JSON_STRING ? NULL : "referenceValue must be a string";
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("referenceValue"))) {
+    if (payload->kind != FEMU_JSON_STRING) return "referenceValue must be a string";
+    if (bad_reference && bad_reference->kind == 0U) {
+      bad_reference->kind = fs_stored_reference_error(payload->u.str_val);
+      if (bad_reference->kind != 0U) bad_reference->text = payload->u.str_val;
+    }
+    return NULL;
+  }
   if (femu_slice_eq(member->key, femu_slice_from_cstr("stringValue")))
     return payload->kind == FEMU_JSON_STRING ? NULL : "stringValue must be a string";
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue")))
+    return fs_json_timestamp_value_problem(arena, path, payload, out_oom);
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("geoPointValue"))) return fs_json_geopoint_problem(payload, NULL);
+  if (femu_slice_eq(member->key, femu_slice_from_cstr("nullValue")) ||
+      femu_slice_eq(member->key, femu_slice_from_cstr("doubleValue"))) return NULL;
   bool map = femu_slice_eq(member->key, femu_slice_from_cstr("mapValue"));
-  if (!map && !femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue"))) return NULL;
+  if (!map && !femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")))
+    return fs_json_unknown_value_problem(arena, path, member->key, out_oom);
   if (payload->kind != FEMU_JSON_OBJECT) return map ? "mapValue must be an object" : "arrayValue must be an object";
   const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr(map ? "fields" : "values"));
   if (payload->u.object_val.count > (items ? 1U : 0U)) return "Payload isn't valid for request.";
+  if (path && path->property.ptr && path->depth >= FEMU_MAX_NESTING_DEPTH) {
+    const char *message = fs_fmt(arena, "FS-LIMIT-NESTED-MAP-ARRAY-DEPTH has maximum %u, got %u; property=%.*s",
+                                 FEMU_MAX_NESTING_DEPTH, path->depth + 1U, (int)path->property.len,
+                                 (const char *)path->property.ptr);
+    if (!message && out_oom) *out_oom = true;
+    return message;
+  }
   if (!items || items->kind == FEMU_JSON_NULL) return NULL;
   if (items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return map ? "fields must be an object" : "arrayValue.values must be an array";
   size_t count = map ? items->u.object_val.count : items->u.array_val.count;
   for (size_t i = 0U; i < count; i++) {
-    fs_json_value_path_t nested = {path, map ? ".map_value.fields" : ".array_value.values", i, map ? ".value" : ""};
+    fs_json_value_path_t nested;
+    if (path) {
+      nested = (fs_json_value_path_t){path, map ? ".map_value.fields" : ".array_value.values", i, map ? ".value" : "",
+                                      path->property, path->depth + 1U};
+    }
     const femu_json_val_t *item = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
-    const char *message = fs_json_value_problem_ex(item, path ? &nested : NULL, arena, out_oom);
+    const char *message = fs_json_value_problem_ex(item, path ? &nested : NULL, arena, out_oom, bad_reference);
     if (message || (out_oom && *out_oom)) return message;
   }
   return NULL;
 }
 
 static const char *fs_json_value_problem(const femu_json_val_t *v, const fs_json_value_path_t *path, femu_arena_t *arena) {
-  return fs_json_value_problem_ex(v, path, arena, NULL);
+  return fs_json_value_problem_ex(v, path, arena, NULL, NULL);
 }
 
 static const char *fs_document_value_problem(const femu_json_val_t *fields, const fs_json_value_path_t *write,
-                                              femu_arena_t *arena, bool *out_oom) {
+                                              femu_arena_t *arena, bool *out_oom, fs_stored_reference_diagnostic_t *bad_reference) {
   if (!fields || fields->kind != FEMU_JSON_OBJECT) return NULL;
   for (size_t i = 0U; i < fields->u.object_val.count; i++) {
-    fs_json_value_path_t field = {write, write ? ".update.fields" : "document.fields", i, ".value"};
-    const char *problem = fs_json_value_problem_ex(fields->u.object_val.members[i].value, &field, arena, out_oom);
+    fs_json_value_path_t field = {write, write ? ".update.fields" : "document.fields", i, ".value",
+                                  fields->u.object_val.members[i].key, 0U};
+    const char *problem = fs_json_value_problem_ex(fields->u.object_val.members[i].value, &field, arena, out_oom, bad_reference);
     if (problem || (out_oom && *out_oom)) return problem;
   }
   return NULL;
 }
 
-static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_arena_t *arena) {
+static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_arena_t *arena, bool *out_oom) {
+  fs_stored_reference_diagnostic_t bad_reference = {0};
   for (size_t i = 0U; i < writes->u.array_val.count; i++) {
     const femu_json_val_t *update = femu_json_object_get(&writes->u.array_val.items[i], femu_slice_from_cstr("update"));
     if (!update) continue;
     const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
-    fs_json_value_path_t write = {NULL, "writes", i, ""};
-    const char *problem = fs_document_value_problem(fields, &write, arena, NULL);
-    if (problem) return problem;
+    fs_json_value_path_t write = {.prefix = "writes", .index = i, .suffix = ""};
+    const char *problem = fs_document_value_problem(fields, &write, arena, out_oom, &bad_reference);
+    if (problem || *out_oom) return problem;
   }
-  return NULL;
+  return bad_reference.kind ? fs_stored_reference_problem(bad_reference, arena, out_oom) : NULL;
 }
 
 /* The dispatcher clears this request-arena diagnostic before each request, including each bidi message. */
@@ -1357,27 +1513,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
     return true;
   }
   if (femu_slice_eq(tag, femu_slice_from_cstr("geoPointValue"))) {
-    if (pay->kind != FEMU_JSON_OBJECT) return false;
-    const femu_json_val_t *jlat = femu_json_object_get(pay, femu_slice_from_cstr("latitude"));
-    const femu_json_val_t *jlng = femu_json_object_get(pay, femu_slice_from_cstr("longitude"));
-    double lat = 0.0, lng = 0.0;
-    if (jlat != NULL) {
-      if (jlat->kind == FEMU_JSON_DOUBLE) lat = jlat->u.double_val;
-      else if (jlat->kind == FEMU_JSON_INT64) lat = (double)jlat->u.int64_val;
-      else return false;
-    }
-    if (jlng != NULL) {
-      if (jlng->kind == FEMU_JSON_DOUBLE) lng = jlng->u.double_val;
-      else if (jlng->kind == FEMU_JSON_INT64) lng = (double)jlng->u.int64_val;
-      else return false;
-    }
-    if (isnan(lat) || isnan(lng) || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
-      return false;
-    }
-    out_val->kind = FEMU_VAL_GEOPOINT;
-    out_val->u.geopoint_val.latitude = lat;
-    out_val->u.geopoint_val.longitude = lng;
-    return true;
+    return fs_json_geopoint_problem(pay, out_val) == NULL;
   }
   if (femu_slice_eq(tag, femu_slice_from_cstr("arrayValue"))) {
     if (depth >= FEMU_MAX_NESTING_DEPTH || pay->kind != FEMU_JSON_OBJECT) return false;
@@ -2358,9 +2494,6 @@ static bool load_stored_doc(const femu_cow_btree_t *store,
   return true;
 }
 
-/* 0001-01-01T00:00:00Z ..= 9999-12-31T23:59:59Z (reference `value.rs`) */
-#define FEMU_FS_MIN_TIMESTAMP_SECS (-62135596800LL)
-#define FEMU_FS_MAX_TIMESTAMP_SECS 253402300799LL
 /* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
 #define FEMU_FS_MAX_VALUE_BYTES 1048487U
 #define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
@@ -2989,13 +3122,17 @@ static bool fs_key_before(femu_slice_t a, femu_slice_t b) {
 static const char *fs_value_refusal(femu_arena_t *arena, const femu_value_t *v, bool production, bool inside_array, const fs_prop_path_t *path,
                                     uint32_t depth) {
   if (v == NULL || depth > FEMU_MAX_NESTING_DEPTH + 2U) return NULL;
-  if (production && (v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES) && v->u.slice_val.len > FEMU_FS_MAX_VALUE_BYTES) {
+  if ((v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES) && v->u.slice_val.len > FEMU_FS_MAX_VALUE_BYTES) {
     if (path->parent != NULL) return fs_invalid_nested_entity(arena, path);
     char name[2U * FEMU_MAX_FIELD_NAME_BYTES + 2U];
     size_t n = fs_prop_format(path, name, sizeof(name), true);
     return fs_fmt(arena, "The value of property \"%.*s\" is longer than %u bytes.", (int)n, name, FEMU_FS_MAX_VALUE_BYTES);
   }
+  if (v->kind == FEMU_VAL_TIMESTAMP &&
+      (v->u.timestamp_val.seconds < FEMU_FS_MIN_TIMESTAMP_SECS || v->u.timestamp_val.seconds > FEMU_FS_MAX_TIMESTAMP_SECS))
+    return kFsTimestampRange;
   if (v->kind == FEMU_VAL_ARRAY) {
+    if (inside_array) return "Nested arrays are not allowed";
     for (size_t i = 0U; i < v->u.array_val.count; i++) {
       const char *text = fs_value_refusal(arena, &v->u.array_val.items[i], production, true, path, depth + 1U);
       if (text != NULL) return text;
@@ -8061,7 +8198,7 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
       if (femu_firestore_validate_field_name(k, false) != FEMU_PATH_OK ||
           !fs_json_to_value_ex(jf->u.object_val.members[i].value, arena, &vs[i], out_oom)) {
         if (create_problem && !*out_oom)
-          *create_problem = fs_document_value_problem(jf, NULL, arena, out_oom);
+          *create_problem = fs_document_value_problem(jf, NULL, arena, out_oom, NULL);
         return false;
       }
       ents[i].key = svc_arena_dup(arena, k);
@@ -10708,7 +10845,6 @@ static bool fs_list_query_scalar(const fs_query_parameters_t *qp, const char *na
 }
 
 static const char *fs_tc_timestamp_problem(femu_slice_t text);
-static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s);
 
 static bool fs_reply_list_diagnostic(svc_buf_t *message,
                                      const char *field,
@@ -11883,8 +12019,10 @@ static const char *fs_rq_field_reference(const femu_json_val_t *v) {
 
 static const char *fs_rq_value(const femu_json_val_t *v, femu_arena_t *arena) {
   femu_value_t decoded;
-  if (femu_fs_json_to_value(v, arena, &decoded)) return NULL;
-  const char *parse_error = fs_json_value_problem(v, NULL, arena);
+  bool oom = false;
+  if (fs_json_to_value_ex(v, arena, &decoded, &oom) && fs_value_timestamps_in_range(&decoded, 0U)) return NULL;
+  const char *parse_error = oom ? NULL : fs_json_value_problem_ex(v, NULL, arena, &oom, NULL);
+  if (oom) return kFsQueryOom;
   if (parse_error) {
     s_fs_map_detail = parse_error;
     return kFsQueryJsonRefused;
@@ -14236,6 +14374,23 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         rp.segment_count == 6U) {
       femu_json_val_t jbody;
       femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
+      if (jerr == FEMU_JSON_ERR_MAX_DEPTH) {
+        /* A Firestore map occupies three JSON levels. Inspect enough of a refused
+         * Commit to name the property crossing the value-depth limit. */
+        enum { DIAGNOSTIC_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U) };
+        _Static_assert(DIAGNOSTIC_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH, "Commit diagnostic stays within the JSON parser limit");
+        femu_json_parse_opts_t diagnostic = {DIAGNOSTIC_DEPTH, false};
+        femu_json_err_t retry = femu_json_parse_ex(req->body, arena, diagnostic, &jbody, NULL);
+        bool oom = retry == FEMU_JSON_ERR_OOM;
+        if (retry == FEMU_JSON_OK && jbody.kind == FEMU_JSON_OBJECT) {
+          const femu_json_val_t *writes = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
+          if (writes && writes->kind == FEMU_JSON_ARRAY) {
+            const char *problem = fs_writes_value_problem(writes, arena, &oom);
+            if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+          }
+        }
+        if (oom) jerr = FEMU_JSON_ERR_OOM;
+      }
       if (jerr == FEMU_JSON_ERR_OOM) {
         return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -14268,7 +14423,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           bool op_oom = false;
           if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom)) {
             if (!op_oom) {
-              const char *problem = fs_writes_value_problem(jwrites, arena);
+              const char *problem = fs_writes_value_problem(jwrites, arena, &op_oom);
               if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
             }
             return reply_svc_err(svc, op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,

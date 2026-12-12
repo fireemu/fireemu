@@ -20357,6 +20357,42 @@ static FEMU_TEST_NOINLINE void test_fs_create_document_diagnostic_oom(void) {
   femu_btree_destroy(&tree);
 }
 
+static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  static const struct { const char *value, *diagnostic; } cases[] = {
+    {"{\"fooValue\":1}", "writes[0].update.fields[0].value': Cannot find field."},
+    {"{\"bytesValue\":\"!!!\"}", "TYPE_BYTES), Base64 decoding failed"},
+    {"{\"timestampValue\":\"not a time\"}", "Illegal timestamp format"},
+    {"{\"timestampValue\":\"0000-01-01T00:00:00Z\"}", "timestamp: SecondsOutOfRange"},
+    {"{\"geoPointValue\":{\"latitude\":91,\"longitude\":181}}", "geoPointValue.latitude out of range"},
+    {"{\"geoPointValue\":{\"latitude\":90,\"longitude\":-181}}", "geoPointValue.longitude out of range"},
+    {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col\"}", "is not a document path"},
+    {"{\"referenceValue\":\"projects/p1/databases/(default)/documents/col/doc/sub\"}", "Document parent name"},
+    {"{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}", "Nested arrays are not allowed"},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char request[512];
+    CHECK(snprintf(request, sizeof(request),
+                   "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\","
+                   "\"fields\":{\"a\":%s}}}]}", cases[i].value) > 0);
+    femu_slice_t response;
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &response) == 400U);
+    CHECK(fsc_has(response, cases[i].diagnostic));
+    femu_arena_reset_state(&arena);
+  }
+  femu_slice_t response;
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/value", "", "owner", NULL, &response) == 404U);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_conformance_rest_routes(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -28391,6 +28427,7 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   X(test_fs_batch_write_admission) \
   X(test_fs_map_key_admission) \
   X(test_fs_create_document_diagnostic_oom) \
+  X(test_fs_rest_value_errors) \
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
