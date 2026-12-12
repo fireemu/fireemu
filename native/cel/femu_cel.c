@@ -342,6 +342,7 @@ typedef struct {
   uint32_t expr_depth;
   femu_cel_err_t err;
   size_t err_offset;
+  femu_cel_diagnostic_t diagnostic;
   femu_cel_ruleset_t *rs;
 } cel_parser_t;
 
@@ -1001,6 +1002,9 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
         me->u.map_v.entries = arr;
         me->u.map_v.count = mcnt;
         return me;
+      }
+      if (femu_cel_primary_is_semicolon(t.text.ptr, t.text.len)) {
+        p->diagnostic = FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION;
       }
       p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
       return NULL;
@@ -2089,8 +2093,19 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
                                      femu_cel_ruleset_t **out_rules,
                                      uint32_t *out_err_line,
                                      uint32_t *out_err_col) {
+  return femu_cel_compile_lone_with_diagnostic(source, lone_surrogates_production, out_rules, out_err_line,
+                                               out_err_col, NULL);
+}
+
+femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
+                                                     bool lone_surrogates_production,
+                                                     femu_cel_ruleset_t **out_rules,
+                                                     uint32_t *out_err_line,
+                                                     uint32_t *out_err_col,
+                                                     femu_cel_diagnostic_t *out_diagnostic) {
   if (out_err_line != NULL) *out_err_line = 1U;
   if (out_err_col != NULL) *out_err_col = 1U;
+  if (out_diagnostic != NULL) *out_diagnostic = FEMU_CEL_DIAGNOSTIC_NONE;
   if (out_rules == NULL) return FEMU_CEL_ERR_SYNTAX;
   *out_rules = NULL;
   if (source.len > 0U && source.ptr == NULL) return FEMU_CEL_ERR_SYNTAX;
@@ -2293,6 +2308,7 @@ fail:
   if (out_err_line != NULL && out_err_col != NULL) {
     compute_line_col(source.ptr, source.len, p.err_offset, out_err_line, out_err_col);
   }
+  if (out_diagnostic != NULL) *out_diagnostic = p.diagnostic;
   femu_cel_err_t ret = p.err != FEMU_CEL_OK ? p.err : FEMU_CEL_ERR_SYNTAX;
   femu_cel_destroy(rs);
   return ret;

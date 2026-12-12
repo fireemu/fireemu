@@ -49,6 +49,19 @@ typedef enum {
 } femu_cel_err_t;
 
 typedef enum {
+  FEMU_CEL_DIAGNOSTIC_NONE = 0,
+  FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION
+} femu_cel_diagnostic_t;
+
+/* A semicolon token in place of a primary expression has a positioned diagnostic. */
+static inline bool femu_cel_primary_is_semicolon(_array const uint8_t *punct, size_t len)
+  _requires(punct._length == len)
+  _ensures(return == (len == 1 && punct[0] == 59))
+{
+  return len == 1U && punct[0] == ';';
+}
+
+typedef enum {
   FEMU_CEL_SERVICE_FIRESTORE = 0,
   FEMU_CEL_SERVICE_STORAGE = 1
 } femu_cel_service_t;
@@ -271,6 +284,14 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
                                      femu_cel_ruleset_t **out_rules,
                                      uint32_t *out_err_line,
                                      uint32_t *out_err_col);
+
+/* Additional parser context for callers that expose the first syntax error. */
+femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
+                                                     bool lone_surrogates_production,
+                                                     femu_cel_ruleset_t **out_rules,
+                                                     uint32_t *out_err_line,
+                                                     uint32_t *out_err_col,
+                                                     femu_cel_diagnostic_t *out_diagnostic);
 
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 
