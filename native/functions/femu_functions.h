@@ -276,6 +276,14 @@ typedef struct {
 } femu_fn_task_queue_options_t;
 
 typedef struct {
+  uint32_t retry_count;
+  uint32_t max_doublings;
+  uint64_t max_retry_seconds;
+  uint64_t max_backoff_seconds;
+  uint64_t min_backoff_seconds;
+} femu_fn_schedule_retry_t;
+
+typedef struct {
   char name[128];        /* flattened export id (`group-fn`) */
   char entry_point[128]; /* dotted export path (`group.fn`) */
   char region[64];       /* default `us-central1` */
@@ -324,6 +332,7 @@ typedef struct {
   char schedule_tz[64];
   bool has_schedule_tz;
   femu_fn_schedule_t schedule;
+  femu_fn_schedule_retry_t schedule_retry;
   bool has_last_scheduled;
   int64_t last_scheduled_ms;
 } femu_fn_def_t;

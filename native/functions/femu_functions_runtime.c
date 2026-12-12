@@ -5026,6 +5026,12 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
       rt_ui_string(out, "schedule", def->schedule_expr);
       if (zone) rt_ui_string(out, "timeZone", zone);
       else fn_db_puts(out, ",\"timeZone\":null");
+      const femu_fn_schedule_retry_t *retry = &def->schedule_retry;
+      fn_db_printf(out, ",\"retryConfig\":{\"retryCount\":%" PRIu32 ",\"maxRetrySeconds\":%" PRIu64
+                        ",\"maxBackoffSeconds\":%" PRIu64 ",\"maxDoublings\":%" PRIu32
+                        ",\"minBackoffSeconds\":%" PRIu64 "}",
+                   retry->retry_count, retry->max_retry_seconds, retry->max_backoff_seconds,
+                   retry->max_doublings, retry->min_backoff_seconds);
       break;
     }
   }

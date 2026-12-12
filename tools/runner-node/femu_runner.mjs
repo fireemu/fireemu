@@ -873,27 +873,36 @@ function isTaskReset(value) {
      (value.constructor?.name === "ResetValue" && typeof value.toJSON === "function" && value.toJSON() === null));
 }
 
-function taskNumbers(input, fields, label) {
+function triggerNumbers(input, fields, label, durations) {
   if (input == null || isTaskReset(input)) return {};
   if (observeAsyncTaskOption(input)) throw new Error(`${label} expression returned an asynchronous value`);
   if (typeof input !== "object" || Array.isArray(input)) throw new Error(`${label} must be an object`);
   const numbers = Object.create(null);
   for (const [key, value] of Object.entries(input)) {
-    if (!fields.includes(key)) {
+    const alias = durations && Object.hasOwn(durations, key) ? durations[key] : undefined;
+    const field = alias ?? key;
+    if (!fields.includes(field)) {
       observeAsyncTaskOption(value);
       throw new Error(`${label}.${key} is not supported`);
     }
     if (value === undefined) continue;
+    if (Object.hasOwn(numbers, field)) throw new Error(`${label}.${field} is specified twice`);
     if (value === null || isTaskReset(value)) {
-      numbers[key] = null;
+      numbers[field] = null;
       continue;
     }
-    const resolved = resolveVal(value);
+    let resolved = resolveVal(value);
     if (observeAsyncTaskOption(resolved)) throw new Error(`${label}.${key} expression returned an asynchronous value`);
+    if (alias) {
+      if (typeof resolved !== "string" || !/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,9})?s$/.test(resolved)) {
+        throw new Error(`${label}.${key} did not resolve to a seconds duration`);
+      }
+      resolved = Number(resolved.slice(0, -1));
+    }
     if (typeof resolved !== "number" || !Number.isFinite(resolved)) {
       throw new Error(`${label}.${key} did not resolve to a finite number`);
     }
-    numbers[key] = resolved;
+    numbers[field] = resolved;
   }
   return numbers;
 }
@@ -902,10 +911,10 @@ function describeTaskQueue(base, queue) {
   if (observeAsyncTaskOption(queue) || typeof queue !== "object" || Array.isArray(queue)) {
     throw new Error("taskQueueTrigger must be an object");
   }
-  const retryConfig = taskNumbers(queue.retryConfig,
+  const retryConfig = triggerNumbers(queue.retryConfig,
     ["maxAttempts", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
     "taskQueueTrigger.retryConfig");
-  const rateLimits = taskNumbers(queue.rateLimits, ["maxConcurrentDispatches", "maxDispatchesPerSecond"],
+  const rateLimits = triggerNumbers(queue.rateLimits, ["maxConcurrentDispatches", "maxDispatchesPerSecond"],
     "taskQueueTrigger.rateLimits");
   return { ...base, trigger: { type: "tasks", retryConfig, rateLimits } };
 }
@@ -935,6 +944,29 @@ function isIdentityEvent(type) {
 function scheduleTimeZone(value) {
   const zone = resolveVal(value);
   return zone && !isEndpointResetValue(zone) ? String(zone) : undefined;
+}
+
+const v1ScheduleDurations = {
+  maxRetryDuration: "maxRetrySeconds",
+  maxBackoffDuration: "maxBackoffSeconds",
+  minBackoffDuration: "minBackoffSeconds",
+};
+
+function describeSchedule(base, input) {
+  const retryConfig = triggerNumbers(input.retryConfig,
+    ["retryCount", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
+    "scheduleTrigger.retryConfig", base.generation === 1 ? v1ScheduleDurations : undefined);
+  const timeZone = scheduleTimeZone(input.timeZone);
+  return {
+    ...base,
+    retry: base.generation !== 1 && (retryConfig.retryCount > 0 || retryConfig.maxRetrySeconds > 0),
+    trigger: {
+      type: "schedule",
+      schedule: String(resolveVal(input.schedule) || ""),
+      ...(timeZone ? { timeZone } : {}),
+      retryConfig,
+    },
+  };
 }
 
 function describeV1Event(base, type, resource, schedule, retry) {
@@ -982,20 +1014,7 @@ function describeV1Event(base, type, resource, schedule, retry) {
       },
     };
   }
-  if (schedule) {
-    const schedStr = String(resolveVal(schedule.schedule) || "");
-    const tzStr = scheduleTimeZone(schedule.timeZone);
-    return {
-      ...base,
-      generation: 1,
-      retry: false,
-      trigger: {
-        type: "schedule",
-        schedule: schedStr,
-        ...(tzStr ? { timeZone: tzStr } : {}),
-      },
-    };
-  }
+  if (schedule) return describeSchedule(base, schedule);
   const authMatch = type.match(/^providers\/firebase\.auth\/eventTypes\/user\.(create|delete)$/);
   if (authMatch) {
     return {
@@ -1153,23 +1172,7 @@ function describeFunction(name, entryPoint, fn) {
         },
       };
     }
-    if (ep.scheduleTrigger) {
-      const st = ep.scheduleTrigger;
-      const rc = st.retryConfig || {};
-      const retry =
-        generation !== 1 &&
-        (Number(resolveVal(rc.retryCount) || 0) > 0 || Number(resolveVal(rc.maxRetrySeconds) || 0) > 0);
-      const tz = scheduleTimeZone(st.timeZone);
-      return {
-        ...base,
-        retry,
-        trigger: {
-          type: "schedule",
-          schedule: String(resolveVal(st.schedule) || ""),
-          ...(tz ? { timeZone: tz } : {}),
-        },
-      };
-    }
+    if (ep.scheduleTrigger) return describeSchedule(base, ep.scheduleTrigger);
     if (ep.eventTrigger) {
       const et = ep.eventTrigger;
       const evType = String(et.eventType || "");

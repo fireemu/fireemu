@@ -503,6 +503,9 @@ void proof_functions_task_option_conversions(void) {
   const uint32_t expected_count[] = {0U, 0U, 1U, 5000U, UINT32_MAX, 42U};
   assert(fn_task_duration_ms(durations[sample]) == expected_ms[sample]);
   assert(fn_task_count(counts[sample]) == expected_count[sample]);
+  const double schedule_seconds[] = {-1.0, 0.0, 0.999, 20.5, 0x1p64, 0x1.fffffffffffffp63};
+  const uint64_t whole[] = {0U, 0U, 0U, 20U, UINT64_MAX, UINT64_MAX - 2047U};
+  assert(fn_schedule_seconds(schedule_seconds[sample]) == whole[sample]);
 }
 #endif
 
