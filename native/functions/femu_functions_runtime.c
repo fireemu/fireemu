@@ -7,6 +7,7 @@
 
 #include "femu_functions.h"
 #include "femu_functions_task_lookup.h"
+#include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
 #include "femu_functions_ui_history.h"
@@ -6108,15 +6109,9 @@ const femu_product_ops_t femu_tasks_product_ops = {
 };
 
 static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t *conn,
-                             const femu_http1_req_t *req, femu_arena_t *arena) {
+                             const femu_http1_req_t *req, const femu_json_val_t *body) {
   const femu_fn_def_t *queue = &rt->task_definitions[index];
-  femu_json_val_t body = {0};
-  if (req->body.len != 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
-    femu_server_send_conn_json(rt->srv, conn, 400U, "Bad Request",
-        "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", req->keep_alive);
-    return;
-  }
-  const femu_json_val_t *task = rt_task_field(&body, "task");
+  const femu_json_val_t *task = rt_task_field(body, "task");
   femu_slice_t id = {0};
   if (task != NULL && task->kind != FEMU_JSON_NULL) {
     if (task->kind != FEMU_JSON_STRING || task->u.str_val.len == 0U) {
@@ -6159,6 +6154,101 @@ static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t 
   fn_db_free(&response);
 }
 
+/* The error text itself quotes the raw name. The enclosing JSON string then quotes that text. */
+static void rt_run_name_refusal(femu_fn_runtime_t *rt, femu_conn_t *conn, bool ka, femu_slice_t name, bool known) {
+  fn_dynbuf_t message, answer;
+  fn_db_init(&message, 0U);
+  fn_db_init(&answer, 0U);
+  fn_db_puts(&message, known ? "INVALID_ARGUMENT : function " : "INVALID_ARGUMENT : unknown function ");
+  fn_db_put_json_str(&message, (const char *)name.ptr, name.len);
+  if (known) fn_db_puts(&message, " is not scheduled");
+  if (!message.oom) {
+    fn_db_puts(&answer, "{\"error\":{\"code\":400,\"message\":");
+    fn_db_put_json_str(&answer, message.buf, message.len);
+    fn_db_puts(&answer, "}}");
+  }
+  if (message.oom || answer.oom) {
+    femu_server_send_conn_json(rt->srv, conn, 503U, "Service Unavailable",
+        "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", ka);
+  } else {
+    femu_server_send_conn_json(rt->srv, conn, 400U, "Bad Request", answer.buf, ka);
+  }
+  fn_db_free(&answer);
+  fn_db_free(&message);
+}
+
+/* Like functions_route, strip the literal suffix without splitting or unescaping the name. */
+static void rt_manual_run(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
+                          const femu_http1_req_t *req, femu_slice_t tail, femu_arena_t *arena) {
+  bool ka = req->keep_alive;
+  femu_json_val_t body = {0};
+  if (req->body.len != 0U && femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK) {
+    femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
+        "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
+    return;
+  }
+  femu_slice_t name = femu_slice_from_bytes(tail.ptr, femu_fn_task_run_name_size(tail.ptr, tail.len));
+  if (name.len == 0U) {
+    femu_server_send_conn_json(rt->srv, client_conn, 404U, "Not Found",
+        "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}", ka);
+    return;
+  }
+  for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
+    if (rt_slice_eq_cstr(name, rt->task_definitions[i].name)) {
+      rt_run_tasks_now(rt, i, client_conn, req, &body);
+      return;
+    }
+  }
+  const femu_fn_def_t *def = NULL;
+  for (uint32_t i = 0U; i < rt->registry.count; i++) {
+    if (rt_slice_eq_cstr(name, rt->registry.defs[i].name)) {
+      def = &rt->registry.defs[i];
+      break;
+    }
+  }
+  if (!def || def->kind != FEMU_FN_TRIG_SCHEDULE) {
+    rt_run_name_refusal(rt, client_conn, ka, name, def != NULL);
+    return;
+  }
+  const char *fname = def->name;
+  femu_scheduler_overlap_t overlap = rt_scheduler_overlap(rt);
+  if (rt_schedule_rejects_overlap(rt, def, overlap)) {
+    fn_dynbuf_t answer;
+    fn_db_init(&answer, 256U);
+    char message[FEMU_FN_REC_NAME_CAP + 96U];
+    (void)snprintf(message, sizeof(message),
+                   "INVALID_ARGUMENT : a run of \"%s\" is already queued or running (scheduler.overlap = %s)",
+                   fname, overlap == FEMU_SCHED_OVERLAP_SKIP ? "Skip" : "Reject");
+    fn_db_puts(&answer, "{\"error\":{\"code\":400,\"message\":");
+    fn_db_put_json_str(&answer, message, strlen(message));
+    fn_db_puts(&answer, "}}");
+    femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request", answer.buf, ka);
+    fn_db_free(&answer);
+    return;
+  }
+  uint64_t now_ms = rt_now_virtual_ms(rt);
+  if (!rt_enqueue_schedule_run(rt, def, (int64_t)now_ms, now_ms)) {
+    femu_server_send_conn_json(
+        rt->srv,
+        client_conn,
+        429U,
+        "Too Many Requests",
+        "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"EventOutbox capacity exhausted\"}}",
+        ka);
+    return;
+  }
+  femu_fn_runtime_tick(rt);
+  fn_dynbuf_t response;
+  fn_db_init(&response, 96U);
+  fn_db_puts(&response, "{\"enqueued\":true,\"function\":");
+  fn_db_put_json_str(&response, fname, strlen(fname));
+  fn_db_puts(&response, "}");
+  femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK",
+                             response.buf ? response.buf : "{\"enqueued\":true}", ka);
+  fn_db_free(&response);
+  return;
+}
+
 bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
                                           const femu_http1_req_t *req) {
@@ -6168,6 +6258,16 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
 
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) return false;
+
+  static const char functions[] = "/v1/sessions/default/functions/";
+  size_t prefix = sizeof(functions) - 1U;
+  if (rt_slice_eq_cstr(m, "POST") && req->path_raw.len >= prefix &&
+      memcmp(req->path_raw.ptr, functions, prefix) == 0) {
+    femu_slice_t tail = femu_slice_from_bytes(req->path_raw.ptr + prefix, req->path_raw.len - prefix);
+    rt_manual_run(rt, client_conn, req, tail, &arena);
+    femu_arena_destroy(&arena);
+    return true;
+  }
 
   femu_rest_path_t rp;
   memset(&rp, 0, sizeof(rp));
@@ -6436,74 +6536,6 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     fn_db_puts(&jb, "]}");
     femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", jb.buf, ka);
     fn_db_free(&jb);
-    return true;
-  }
-
-  /* 7. `POST /v1/sessions/default/functions/{name}:run` (manual schedule or task queue run) */
-  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && rp.segment_count == 5U &&
-      femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
-      femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
-      femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
-      femu_slice_eq(rp.segments[3], femu_slice_from_cstr("functions")) &&
-      femu_slice_eq(rp.custom_method, femu_slice_from_cstr("run"))) {
-    for (uint32_t i = 0U; i < rt->task_definition_count; i++) {
-      if (rt_slice_eq_cstr(rp.segments[4], rt->task_definitions[i].name)) {
-        rt_run_tasks_now(rt, i, client_conn, req, &arena);
-        femu_arena_destroy(&arena);
-        return true;
-      }
-    }
-    char fname[128];
-    size_t fl = rp.segments[4].len < 127U ? rp.segments[4].len : 127U;
-    memcpy(fname, rp.segments[4].ptr, fl);
-    fname[fl] = '\0';
-    femu_arena_destroy(&arena);
-
-    const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fname);
-    if (!def || def->kind != FEMU_FN_TRIG_SCHEDULE) {
-      femu_server_send_conn_json(rt->srv,
-                                 client_conn,
-                                 404U,
-                                 "Not Found",
-                                 "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"Scheduled function not found\"}}",
-                                 ka);
-      return true;
-    }
-    femu_scheduler_overlap_t overlap = rt_scheduler_overlap(rt);
-    if (rt_schedule_rejects_overlap(rt, def, overlap)) {
-      fn_dynbuf_t answer;
-      fn_db_init(&answer, 256U);
-      char message[FEMU_FN_REC_NAME_CAP + 96U];
-      (void)snprintf(message, sizeof(message),
-                     "INVALID_ARGUMENT : a run of \"%s\" is already queued or running (scheduler.overlap = %s)",
-                     fname, overlap == FEMU_SCHED_OVERLAP_SKIP ? "Skip" : "Reject");
-      fn_db_puts(&answer, "{\"error\":{\"code\":400,\"message\":");
-      fn_db_put_json_str(&answer, message, strlen(message));
-      fn_db_puts(&answer, "}}");
-      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request", answer.buf, ka);
-      fn_db_free(&answer);
-      return true;
-    }
-    uint64_t now_ms = rt_now_virtual_ms(rt);
-    if (!rt_enqueue_schedule_run(rt, def, (int64_t)now_ms, now_ms)) {
-      femu_server_send_conn_json(
-          rt->srv,
-          client_conn,
-          429U,
-          "Too Many Requests",
-          "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"EventOutbox capacity exhausted\"}}",
-          ka);
-      return true;
-    }
-    femu_fn_runtime_tick(rt);
-    fn_dynbuf_t response;
-    fn_db_init(&response, 96U);
-    fn_db_puts(&response, "{\"enqueued\":true,\"function\":");
-    fn_db_put_json_str(&response, fname, strlen(fname));
-    fn_db_puts(&response, "}");
-    femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK",
-                               response.buf ? response.buf : "{\"enqueued\":true}", ka);
-    fn_db_free(&response);
     return true;
   }
 
