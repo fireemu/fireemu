@@ -1,0 +1,4 @@
+Auth: off, on, auto
+Slot: auth, firestore, storage, functions, database, pubsub, tasks, ui
+Offer: free, once, twice, fail, after, last, exhaust
+Port: low, high, ordinary

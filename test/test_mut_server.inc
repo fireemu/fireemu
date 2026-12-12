@@ -21,6 +21,7 @@
   X(test_mut_server_fn_origin_join) \
   X(test_mut_server_fn_timeout_log) \
   X(test_mut_server_last_header_fields) \
+  X(test_mut_server_control_port_pick) \
   X(test_mut_server_reentrant_control) \
   X(test_mut_server_fn_startup_admission) \
   X(test_mut_server_fn_callable_verified_headers) \
@@ -1040,6 +1041,73 @@ static FEMU_TEST_NOINLINE void test_mut_server_last_header_fields(void) {
     }
   }
   femu_server_destroy(&srv);
+}
+
+#include "femu_listener_policy.h"
+
+/* A scripted kernel offers a sequence of configured ports and then a free port or an error. */
+static size_t ms_picked, ms_rejected, ms_released;
+static uint16_t ms_forbidden, ms_requested;
+static bool ms_failure, ms_finished;
+
+static int ms_offer_control(uint16_t requested, uint16_t *bound) {
+  CHECK(!ms_finished && requested == ms_requested && ms_released == 0U);
+  ms_picked++;
+  if (ms_picked > ms_rejected) {
+    ms_finished = true;
+    if (ms_failure) return -1;
+    *bound = requested ? requested : 45678U;
+  } else {
+    *bound = ms_forbidden;
+  }
+  return (int)ms_picked;
+}
+
+static void ms_release_control(int *fd) {
+  CHECK(ms_finished || ms_picked == FEMU_CONTROL_PICK_LIMIT);
+  CHECK(*fd > 0 && (size_t)*fd <= ms_rejected);
+  CHECK((size_t)*fd == ms_rejected - ms_released);
+  ms_released++;
+  *fd = -1;
+}
+
+static FEMU_TEST_NOINLINE void test_mut_server_control_port_pick(void) {
+  FILE *table = fopen("verification/pict/control-port-pick.tsv", "r");
+  char row[128], auth[16], slot[16], offer[16], port[16];
+  CHECK(table && fgets(row, sizeof(row), table));
+  size_t rows = 0U;
+  const char *names[] = {"auth", "firestore", "storage", "functions", "database", "pubsub", "tasks", "ui"};
+  while (fgets(row, sizeof(row), table)) {
+    CHECK(sscanf(row, "%15s %15s %15s %15s", auth, slot, offer, port) == 4);
+    bool disabled = strcmp(auth, "off") == 0;
+    uint16_t ports[] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+    size_t index = 0U;
+    while (index < 8U && strcmp(names[index], slot) != 0) index++;
+    CHECK(index < 8U);
+    ms_forbidden = strcmp(port, "low") == 0 ? 1U : strcmp(port, "high") == 0 ? 65535U : 54321U;
+    ports[index] = ms_forbidden;
+    ms_picked = ms_released = 0U;
+    ms_finished = false;
+    ms_failure = strcmp(offer, "fail") == 0 || strcmp(offer, "after") == 0;
+    ms_rejected = strcmp(offer, "free") == 0 || strcmp(offer, "fail") == 0 ? 0U :
+                  strcmp(offer, "twice") == 0 ? 2U : strcmp(offer, "last") == 0 ? 255U :
+                  strcmp(offer, "exhaust") == 0 ? 256U : 1U;
+    uint16_t requested = strcmp(auth, "auto") == 0 ? 0U : ms_forbidden;
+    ms_requested = disabled ? 0U : requested;
+    uint16_t bound = 0U;
+    int fd = femu_choose_control_listener(disabled, requested, ports, 8U, &bound, ms_offer_control, ms_release_control);
+    if (disabled) {
+      CHECK(ms_released == ms_rejected && ms_picked == (ms_rejected == 256U ? 256U : ms_rejected + 1U));
+      if (ms_failure || ms_rejected == 256U) CHECK(fd == -1 && bound == 0U);
+      else CHECK(fd == (int)ms_picked && bound == 45678U);
+    } else {
+      CHECK(ms_picked == 1U && ms_released == 0U);
+      if (ms_failure && ms_rejected == 0U) CHECK(fd == -1 && bound == 0U);
+      else CHECK(fd == 1 && bound == (ms_rejected > 0U || requested ? ms_forbidden : 45678U));
+    }
+    rows++;
+  }
+  CHECK(fclose(table) == 0 && rows == 56U);
 }
 
 /* A blocking function can call Auth on the HTTP port. Control operations must wait for the outer turn. */
