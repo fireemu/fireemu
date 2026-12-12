@@ -52,6 +52,27 @@ static inline bool femu_fn_task_waits_for_schedule(uint32_t attempt, bool releas
   return attempt == 0U && !released && future;
 }
 
+/* The Hub switch suppresses source events. Task submissions and schedule runs are independent. */
+static inline bool femu_fn_trigger_enabled(bool background, bool task, bool schedule)
+  _ensures(return == (background || task || schedule))
+{
+  return background || task || schedule;
+}
+
+static inline bool femu_fn_filter_future_tasks(bool scope_all, uint32_t pending)
+  _ensures(return == (!scope_all && pending != 0U))
+{
+  return !scope_all && pending != 0U;
+}
+
+/* The ordinary outbox gets first use of a free worker. Retrying tasks already own their queue slots. */
+static inline bool femu_fn_dispatch_turn(bool ordinary, bool task, uint32_t attempt, uint32_t queue, uint32_t preferred)
+  _ensures(return == ((ordinary && !task) || (!ordinary && task && (attempt != 0U || queue == preferred))))
+{
+  if (!task) return ordinary;
+  return !ordinary && (attempt != 0U || queue == preferred);
+}
+
 /* 2. Firestore Trigger Document Pattern Arity (`fireemu_core_functions::pattern::PathPattern::is_document_pattern`):
  *    Addresses documents (not a collection) iff `seg_count >= 1` and either the pattern ends with a
  *    multi-segment wildcard (`**` or `{name=**}`) or `seg_count` is even (`seg_count % 2 == 0`). */

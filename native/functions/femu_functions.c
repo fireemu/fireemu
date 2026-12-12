@@ -3108,7 +3108,8 @@ bool femu_fn_outbox_stage_add(femu_fn_outbox_t *ob,
                               size_t params_json_len,
                               uint64_t now_ms) {
   if (!ob || !tx || !def || !trigger_type || !event_json) return false;
-  if (!ob->background_triggers_enabled) return true;
+  if (!femu_fn_trigger_enabled(ob->background_triggers_enabled, def->kind == FEMU_FN_TRIG_TASKS,
+                               def->kind == FEMU_FN_TRIG_SCHEDULE)) return true;
 
   uint64_t payload_bytes = (uint64_t)event_json_len + ((params_json && params_json_len > 0U) ? (uint64_t)params_json_len : 0ULL);
   if (!femu_fn_outbox_can_admit(ob->active_count, tx->count, ob->active_bytes, tx->bytes)) {
@@ -3194,10 +3195,6 @@ bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
                             uint64_t now_ms,
                             uint64_t *out_seq_id) {
   if (!ob || !def || !trigger_type || !event_json) return false;
-  if (!ob->background_triggers_enabled) {
-    if (out_seq_id) *out_seq_id = 0ULL;
-    return true;
-  }
   femu_fn_outbox_tx_t tx;
   femu_fn_outbox_stage_begin(&tx);
   if (!femu_fn_outbox_stage_add(ob,
@@ -3212,6 +3209,10 @@ bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
                                 now_ms)) {
     femu_fn_outbox_stage_abort(&tx);
     return false;
+  }
+  if (tx.count == 0U) {
+    if (out_seq_id) *out_seq_id = 0ULL;
+    return true;
   }
   femu_fn_outbox_stage_commit(ob, &tx);
   if (out_seq_id) *out_seq_id = ob->active[ob->active_count - 1U].seq_id;

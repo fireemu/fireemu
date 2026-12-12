@@ -4107,8 +4107,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
   rt->catch_up_clock_sampled = forward_progress;
   rt->catch_up_clock_ms = now_ms_i64;
   uint32_t limit = cap;
-  if (forward_progress && rt->outbox.background_triggers_enabled &&
-      settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && (settings.max_catch_up_runs != 0U || ordered)) {
+  if (forward_progress && settings.catch_up == FEMU_SCHED_CATCH_UP_ALL && (settings.max_catch_up_runs != 0U || ordered)) {
     uint32_t retained = 0U;
     for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
       if (!rt->outbox.active[i].task_dispatch) retained++;
@@ -4134,7 +4133,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     bool in_flight = overlap == FEMU_SCHED_OVERLAP_SKIP_IN_FLIGHT &&
                      ((completing != NULL && strcmp(completing, def->name) == 0) ||
                       rt_schedule_handler_busy(rt, def, true));
-    if (!rt->outbox.background_triggers_enabled || settings.catch_up == FEMU_SCHED_CATCH_UP_NONE ||
+    if (settings.catch_up == FEMU_SCHED_CATCH_UP_NONE ||
         (in_flight && !tracked_backlog)) {
       def->last_scheduled_ms = now_ms_i64;
       continue;
@@ -4205,7 +4204,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
 }
 
 static bool rt_has_due_unscheduled_runs(const femu_fn_runtime_t *rt) {
-  if (!rt || !rt->srv || !rt->outbox.background_triggers_enabled) {
+  if (!rt || !rt->srv) {
     return false;
   }
   femu_i128_t now_inst = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
@@ -4230,11 +4229,13 @@ bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all) {
   if (rt->late_event_count != 0U || rt->auth_pending_count != 0U) return false;
   femu_fn_outbox_t ready = {.pending_count = rt->outbox.pending_count, .leased_count = rt->outbox.leased_count,
                             .running_count = rt->outbox.running_count, .retry_waiting_count = rt->outbox.retry_waiting_count};
-  femu_i128_t instant = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
-  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-    const femu_fn_event_record_t *rec = &rt->outbox.active[i];
-    if (rec->state == FEMU_FN_EV_PENDING && femu_fn_event_waiting_for_schedule(rec, instant)) {
-      ready.pending_count--;
+  if (femu_fn_filter_future_tasks(scope_all, ready.pending_count)) {
+    femu_i128_t instant = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+    for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+      const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+      if (rec->state == FEMU_FN_EV_PENDING && femu_fn_event_waiting_for_schedule(rec, instant)) {
+        ready.pending_count--;
+      }
     }
   }
   if (!femu_fn_outbox_is_quiescent(
@@ -4312,6 +4313,7 @@ typedef struct {
   uint32_t running_total;
   uint32_t preferred_queue;
   bool ordinary_running;
+  bool ordinary_pass;
 } rt_dispatch_capacity_t;
 
 static bool rt_ordinary_has_owner_capacity(const femu_fn_runtime_t *rt, const char *name) {
@@ -4362,7 +4364,8 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
 
 static bool rt_dispatch_selected(const femu_fn_event_record_t *rec, void *context) {
   const rt_dispatch_capacity_t *capacity = context;
-  return (!rec->task_dispatch || rec->attempt != 0U || rec->task_queue_index == capacity->preferred_queue) &&
+  return femu_fn_dispatch_turn(capacity->ordinary_pass, rec->task_dispatch, rec->attempt,
+                               rec->task_queue_index, capacity->preferred_queue) &&
          rt_dispatch_eligible(rec, context);
 }
 
@@ -4456,15 +4459,23 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
       const femu_fn_event_record_t *active = &rt->outbox.active[i];
       if (!active->task_dispatch && active->state == FEMU_FN_EV_RUNNING) capacity.ordinary_running = true;
+      if (!active->task_dispatch && active->state == FEMU_FN_EV_PENDING) capacity.ordinary_pass = true;
       if (!active->task_dispatch || active->attempt == 0U ||
           active->task_queue_index >= rt->task_definition_count) continue;
       capacity.allocated[active->task_queue_index]++;
       capacity.allocated_total++;
     }
     femu_i128_t schedule_clock = rt_task_schedule_clock(rt, now_inst);
-    capacity.preferred_queue = rt_next_ready_task_queue(&capacity, schedule_clock);
-    femu_fn_event_record_t *rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms,
-        schedule_clock, rt_task_now_ms(rt), rt_dispatch_selected, &capacity);
+    uint64_t task_now = rt_task_now_ms(rt);
+    femu_fn_event_record_t *rec = NULL;
+    if (capacity.ordinary_pass) {
+      rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+    }
+    if (!rec && rt->task_definition_count != 0U) {
+      capacity.ordinary_pass = false;
+      capacity.preferred_queue = rt_next_ready_task_queue(&capacity, schedule_clock);
+      rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+    }
     if (!rec) break;
     char invocation[FEMU_FN_REC_ID_CAP];
     rt_attempt_id(rec, invocation);

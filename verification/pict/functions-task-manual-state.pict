@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Background: enabled, disabled
+First: tasks, schedule
+Release: one, all
