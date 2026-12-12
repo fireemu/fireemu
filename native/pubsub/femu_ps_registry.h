@@ -63,6 +63,11 @@ typedef struct {
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
+/* Project reset keeps (0), removes (1), or detaches (2) a subscription. */
+uint32_t femu_ps_reset_action(bool owned, bool loses_topic)
+  _ensures(owned ==> return == 1)
+  _ensures((!owned && loses_topic) ==> return == 2)
+  _ensures((!owned && !loses_topic) ==> return == 0);
 /* Whether `page_size` is admitted: strict takes 0..=1000, the emulator anything (pagination.rs:43-61). */
 bool femu_ps_page_size_ok(bool strict, int32_t page_size)
   _ensures(return == (!strict || (page_size >= 0 && page_size <= 1000)));
@@ -286,7 +291,7 @@ void femu_ps_names_free(femu_ps_names_t *names);
 void femu_ps_registry_clear(femu_ps_registry_t *reg);
 void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t project);
 typedef bool (*femu_ps_project_pred_t)(void *ctx, femu_slice_t project);
-/* False (nothing cleared) when memory runs out while collecting the project names. */
+/* The predicate must be stable for the duration of the call. The sweep now allocates nothing and always succeeds. */
 bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx);
 
 typedef struct femu_ps_scope_snapshot femu_ps_scope_snapshot_t;

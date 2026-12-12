@@ -616,6 +616,7 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   char message[512];
   uint16_t status = sessions_add(reg, &request, &srv->services, message, sizeof(message));
   if (status != 200U) return route_error(srv, reply, status, message);
+  femu_ps_port_reset_scope(srv, &request.project);
   /* The answer repeats `buckets` as they were sent (order and repeats), the registry keeps the set. */
   size_t cap = 96U + 2U * (FEMU_SESSION_ID_MAX + 1U);
   for (size_t i = 0U; i < request.bucket_count; i++) cap += request.buckets[i].len + 3U;
@@ -786,6 +787,8 @@ static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *r
                                 femu_slice_t session, const char *project) {
   uint16_t st = femu_session_scope_reset(&srv->services, reg, session);
   if (st != 200U) return route_error(srv, reply, st, st == 404U ? "NOT_FOUND" : "INTERNAL");
+  femu_slice_t owner = femu_slice_from_cstr(project);
+  femu_ps_port_reset_scope(srv, &owner);
   char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
   (void)snprintf(body, sizeof(body), "{\"project\":\"%s\",\"reset\":true,\"scope\":\"project\",\"session\":\"%.*s\"}", project,
                  (int)session.len, (const char *)session.ptr);
@@ -1096,6 +1099,8 @@ bool femu_control_sessions_route(femu_server_t *srv,
     /* What the session owns goes with it (sessions.rs `remove`). */
     uint16_t status = femu_session_scope_remove(&srv->services, reg, session);
     if (status != 200U) return route_error(srv, reply, status, "INTERNAL");
+    femu_slice_t owner = femu_slice_from_cstr(project_copy);
+    femu_ps_port_reset_scope(srv, &owner);
     out_t o;
     (void)out_init(&o, &srv->scratch_arena, sizeof(body));
     (void)snprintf(body, sizeof(body), "{\"deleted\":true,\"project\":\"%s\",\"session\":\"%.*s\"}", project_copy,

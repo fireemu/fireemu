@@ -9,6 +9,7 @@
 #include "femu_ps_rest.h"
 #include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
+#include "femu_session_scope.h"
 #include "femu_wire.h"
 
 /* `pull_unary` (lib.rs:1101): the cadence and the bound of a waiting strict unary Pull. */
@@ -132,6 +133,21 @@ static ps_port_t *ps_running_port(femu_server_t *srv) {
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv) {
   ps_port_t *port = ps_running_port(srv);
   return port != NULL ? &port->svc : NULL;
+}
+
+static bool default_scope_owns(void *ctx, femu_slice_t project) {
+  return !femu_session_is_named(ctx, project);
+}
+
+void femu_ps_port_reset_scope(femu_server_t *srv, const femu_slice_t *project) {
+  ps_port_t *port = ps_running_port(srv);
+  if (port == NULL) return;
+  if (project != NULL) {
+    femu_ps_registry_clear_project(port->svc.reg, *project);
+  } else {
+    (void)femu_ps_registry_clear_projects_where(port->svc.reg, default_scope_owns, &srv->services);
+  }
+  port->delivery_stale = true;
 }
 
 void femu_ps_port_invalidate_delivery(femu_server_t *srv) {
