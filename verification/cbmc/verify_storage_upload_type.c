@@ -34,4 +34,9 @@ void proof_storage_upload_type(void) {
   size_t length = nondet_size();
   assert(!femu_storage_default_content_type(true, length));
   assert(femu_storage_default_content_type(false, length) == (length == 0));
+
+  assert(!femu_storage_multipart_typed(false, false));
+  assert(!femu_storage_multipart_typed(false, true));
+  assert(!femu_storage_multipart_typed(true, false));
+  assert(femu_storage_multipart_typed(true, true));
 }
