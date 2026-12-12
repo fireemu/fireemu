@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Route: commit, batchWrite
+Shape: empty, metadata, null-operation, conflicting-operations, conflict-before-value, empty-before-conflict, conflicting-precondition, empty-precondition, null-precondition, null-condition
+Position: only, first, last
+IF [Shape] IN {"conflict-before-value", "empty-before-conflict"} THEN [Position] = "only";
