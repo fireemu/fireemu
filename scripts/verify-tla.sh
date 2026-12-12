@@ -275,6 +275,9 @@ schedule_tlc_violation FunctionsTaskRunNow repeat ReleaseOnce
 schedule_tlc ReentrantControl "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ReentrantControl early Isolation
 schedule_tlc_violation ReentrantControl hold Callback
+schedule_tlc FirebaseProjectAlias "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirebaseProjectAlias skip Selection
+schedule_tlc_violation FirebaseProjectAlias stale TargetAgreement
 schedule_tlc ListenerSelection "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenerSelection reserve Reservation
 schedule_tlc_violation ListenerSelection announce Publication

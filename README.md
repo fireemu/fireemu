@@ -244,6 +244,12 @@ The adapter passes the configuration to `femu_cli up --config` and prints nothin
 
 ### Profiles and the configuration file
 
+When a Firebase project file is supplied explicitly or referenced from the main configuration, the CLI reads the adjacent `.firebaserc` to resolve project aliases and the default project, even with Storage disabled. The daemon uses the resulting project for Storage target mappings.
+
+The ready file lists the Auth and Firestore SDK endpoints only when selected. Auth shares the HTTP control endpoint. With Auth excluded, the control endpoint uses an available port. The conformance adapter clears inherited SDK endpoints for disabled services to isolate tests from other daemons. Rust's general-purpose exec command preserves those inherited values. The adapter comparison runs four independent rows at a time on OS-assigned ports. Its 33 cases took 9.82 seconds instead of 32.81 seconds on the development Mac, with identical output.
+
+For a quick local edit to a C test, use `make -j8 build/test_main_iter build/femu_cli` and `FEMU_TEST_SUITE_FILE=test/suites/25-mut-server.suite build/test_main_iter`. Only the separate test driver is compiled at `-O0`. The daemon and production objects keep their usual compiler settings. Rebuilding the test driver and linking took 2.40 seconds compared with 17.34 seconds for the optimized test binary on the development Mac. Both passed the same 26 server suites and the Functions callback regression. The full verification targets still use their normal binaries.
+
 The CLI applies the Auth, Firestore and Functions ports in the Firebase project file over the corresponding daemon settings. Explicit command-line flags take precedence, including zero for an available port. The last of `--auth-port` and `--http-port` sets the same listener.
 
 When Storage is selected, the CLI binds a dedicated listener on loopback port 9199 by default. An explicit `--storage-port` takes precedence over `emulators.storage.port` in the Firebase project file, then `daemon.storagePort` in the main configuration. Use `--storage-port 0` to request an available port. A busy selected port stops startup before readiness. Use `--only` to exclude Storage if no listener is needed. The tests that exercise the default need a free port 9199.
