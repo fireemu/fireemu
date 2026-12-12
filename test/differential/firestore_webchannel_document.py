@@ -125,8 +125,8 @@ class Subscription:
         return out
 
 
-def add_target():
-    return {"database": DATABASE, "addTarget": {"targetId": 2, "documents": {"documents": [DOCUMENT]}}}
+def add_target(target_id=2, document=DOCUMENT):
+    return {"database": DATABASE, "addTarget": {"targetId": target_id, "documents": {"documents": [document]}}}
 
 
 def target_change(message):

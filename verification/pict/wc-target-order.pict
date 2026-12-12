@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Order: descending, ascending, extremes
+Documents: same, distinct
+Lifecycle: keep, remove, readd, replace
