@@ -679,12 +679,14 @@ static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
                                          femu_cel_ruleset_t **out_rules,
                                          char **out_source,
                                          uint32_t *out_line,
-                                         uint32_t *out_col) {
+                                         uint32_t *out_col,
+                                         femu_cel_diagnostic_t *out_diagnostic) {
   *out_rules = NULL;
   *out_source = NULL;
   if (rules_source.len == 0U) return FEMU_CEL_OK;
-  femu_cel_err_t err = femu_cel_compile_lone(rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
-                                             out_rules, out_line, out_col);
+  femu_cel_err_t err = femu_cel_compile_lone_with_diagnostic(
+      rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION, out_rules, out_line, out_col,
+      out_diagnostic);
   if (err != FEMU_CEL_OK) return err;
   char *copy = (char *)malloc(rules_source.len + 1U);
   if (copy == NULL) {
@@ -726,20 +728,25 @@ static bool fs_db_ruleset_store(femu_services_t *svc,
   return true;
 }
 
+static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t rules_source,
+                                           uint32_t *out_line, uint32_t *out_col,
+                                           femu_cel_diagnostic_t *out_diagnostic);
+
 static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
                                              femu_slice_t database,
                                              femu_slice_t rules_source,
                                              bool declare,
                                              uint32_t *out_line,
-                                             uint32_t *out_col) {
+                                             uint32_t *out_col,
+                                             femu_cel_diagnostic_t *out_diagnostic) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
-  if (fs_is_default_database(database)) return femu_services_set_rules(svc, rules_source, out_line, out_col);
+  if (fs_is_default_database(database)) return fs_set_default_rules(svc, rules_source, out_line, out_col, out_diagnostic);
   if (!fs_database_id_is_valid(database)) return FEMU_CEL_ERR_SYNTAX;
   /* Only a declaration names a database without rules; a load at run time must compile. */
   if (rules_source.len == 0U && !declare) return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *rules = NULL;
   char *source = NULL;
-  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col);
+  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col, out_diagnostic);
   if (err != FEMU_CEL_OK) return err;
   if (!fs_db_ruleset_store(svc, database, declare, rules, source, rules_source.len)) {
     femu_cel_destroy(rules);
@@ -754,7 +761,7 @@ femu_cel_err_t femu_services_declare_database_rules(femu_services_t *svc,
                                                     femu_slice_t rules_source,
                                                     uint32_t *out_line,
                                                     uint32_t *out_col) {
-  return fs_load_database_rules(svc, database, rules_source, true, out_line, out_col);
+  return fs_load_database_rules(svc, database, rules_source, true, out_line, out_col, NULL);
 }
 
 femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
@@ -762,7 +769,7 @@ femu_cel_err_t femu_services_set_database_rules(femu_services_t *svc,
                                                 femu_slice_t rules_source,
                                                 uint32_t *out_line,
                                                 uint32_t *out_col) {
-  return fs_load_database_rules(svc, database, rules_source, false, out_line, out_col);
+  return fs_load_database_rules(svc, database, rules_source, false, out_line, out_col, NULL);
 }
 
 void femu_services_forget_database_rules(femu_services_t *svc, femu_slice_t database) {
@@ -1047,10 +1054,9 @@ static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_sli
   return aligned;
 }
 
-femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
-                                       femu_slice_t rules_source,
-                                       uint32_t *out_line,
-                                       uint32_t *out_col) {
+static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t rules_source,
+                                           uint32_t *out_line, uint32_t *out_col,
+                                           femu_cel_diagnostic_t *out_diagnostic) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
   if (rules_source.len == 0U) {
     if (svc->active_rules != NULL) {
@@ -1064,11 +1070,10 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
   }
 
   femu_cel_ruleset_t *compiled = NULL;
-  femu_cel_err_t err = femu_cel_compile_lone(rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
-                                             &compiled, out_line, out_col);
-  if (err != FEMU_CEL_OK) {
-    return err;
-  }
+  femu_cel_err_t err = femu_cel_compile_lone_with_diagnostic(
+      rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION, &compiled, out_line, out_col,
+      out_diagnostic);
+  if (err != FEMU_CEL_OK) return err;
 
   char *scopy = (char *)malloc(rules_source.len + 1U);
   if (scopy == NULL) {
@@ -1086,6 +1091,13 @@ femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
   svc->active_rules_source = scopy;
   svc->active_rules_source_len = rules_source.len;
   return FEMU_CEL_OK;
+}
+
+femu_cel_err_t femu_services_set_rules(femu_services_t *svc,
+                                       femu_slice_t rules_source,
+                                       uint32_t *out_line,
+                                       uint32_t *out_col) {
+  return fs_set_default_rules(svc, rules_source, out_line, out_col, NULL);
 }
 
 femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
@@ -8038,26 +8050,17 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
 
 /* --- HTTP/1.1 Auth, Storage, Security Rules, & Firestore v1 Dispatcher --- */
 
-bool femu_services_handle_put_rules(femu_services_t *svc,
-                                    femu_slice_t body,
-                                    femu_arena_t *arena,
-                                    uint16_t *out_status,
-                                    const char **out_reason,
-                                    const char **out_content_type,
-                                    femu_slice_t *out_body) {
-  return femu_services_handle_put_database_rules(svc, femu_slice_from_cstr("(default)"), body, arena, out_status,
-                                                 out_reason, out_content_type, out_body);
-}
-
-bool femu_services_handle_put_database_rules(femu_services_t *svc,
-                                             femu_slice_t database,
-                                             femu_slice_t body,
-                                             femu_arena_t *arena,
-                                             uint16_t *out_status,
-                                             const char **out_reason,
-                                             const char **out_content_type,
-                                             femu_slice_t *out_body) {
+static bool fs_handle_put_rules(femu_services_t *svc,
+                                femu_slice_t database,
+                                bool firestore_route,
+                                femu_slice_t body,
+                                femu_arena_t *arena,
+                                uint16_t *out_status,
+                                const char **out_reason,
+                                const char **out_content_type,
+                                femu_slice_t *out_body) {
   femu_slice_t rsrc = body;
+  bool official_envelope = false;
   femu_json_val_t jr;
   if (femu_json_parse(body, arena, &jr) == FEMU_JSON_OK && jr.kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jsrc = femu_json_object_get(&jr, femu_slice_from_cstr("source"));
@@ -8081,19 +8084,27 @@ bool femu_services_handle_put_database_rules(femu_services_t *svc,
                                 out_status, out_reason, out_content_type, out_body);
         }
         rsrc = jc->u.str_val;
+        official_envelope = true;
       }
     }
   }
   uint32_t ln = 1U, cl = 1U;
-  femu_cel_err_t cerr = femu_services_set_database_rules(svc, database, rsrc, &ln, &cl);
+  femu_cel_diagnostic_t diagnostic = FEMU_CEL_DIAGNOSTIC_NONE;
+  femu_cel_err_t cerr = fs_load_database_rules(svc, database, rsrc, false, &ln, &cl, &diagnostic);
   if (cerr == FEMU_CEL_ERR_OOM && !femu_slice_eq(database, femu_slice_from_cstr("(default)"))) {
     return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
                           "femu_cli holds no more rulesets of named databases", out_status, out_reason,
                           out_content_type, out_body);
   }
   if (cerr != FEMU_CEL_OK) {
-    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
-                          "Failed to compile security rules",
+    const char *message = "Failed to compile security rules";
+    char positioned[96];
+    if (firestore_route && official_envelope && diagnostic == FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION) {
+      (void)snprintf(positioned, sizeof(positioned), "Error compiling rules:\nL%" PRIu32 ":%" PRIu32
+                     " expected expression, found `;`", ln, cl);
+      message = positioned;
+    }
+    return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message,
                           out_status, out_reason, out_content_type, out_body);
   }
   *out_status = 200U;
@@ -8101,6 +8112,28 @@ bool femu_services_handle_put_database_rules(femu_services_t *svc,
   *out_content_type = "application/json";
   *out_body = femu_slice_from_cstr("{\"status\":\"ok\"}");
   return true;
+}
+
+bool femu_services_handle_put_rules(femu_services_t *svc,
+                                    femu_slice_t body,
+                                    femu_arena_t *arena,
+                                    uint16_t *out_status,
+                                    const char **out_reason,
+                                    const char **out_content_type,
+                                    femu_slice_t *out_body) {
+  return fs_handle_put_rules(svc, femu_slice_from_cstr("(default)"), false, body, arena, out_status,
+                             out_reason, out_content_type, out_body);
+}
+
+bool femu_services_handle_put_database_rules(femu_services_t *svc,
+                                             femu_slice_t database,
+                                             femu_slice_t body,
+                                             femu_arena_t *arena,
+                                             uint16_t *out_status,
+                                             const char **out_reason,
+                                             const char **out_content_type,
+                                             femu_slice_t *out_body) {
+  return fs_handle_put_rules(svc, database, true, body, arena, out_status, out_reason, out_content_type, out_body);
 }
 
 typedef enum {
