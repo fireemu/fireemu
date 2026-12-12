@@ -158,30 +158,27 @@ def main(native, rust):
     with TABLE.open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
 
-    def compare(row):
-        reference = run(native, rust, row)
-        assert reference == sorted(selected(row)), (row, reference)
-        return row, run(native, None, row), reference
-
-    # Each row has private directories and OS-assigned ports. Preserve the table order in diagnostics.
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        errors = [case for case in pool.map(compare, rows) if case[1] != case[2]]
-    assert not errors, (len(errors), errors[:5])
     only_firestore = next(row for row in rows if row["Only"] == "firestore" and row["Rules"] == "present")
-    run(native, None, only_firestore, missing_rules=True)
     cases = [(None, None, "demo-app"), ("canonical", None, "demo-config"),
              ("cwd", "staging", "demo-staging"), ("flag", "staging", "demo-staging"),
              ("linked", "staging", "demo-staging"), ("flag", None, "demo-default"),
              ("flag", "demo-literal", "demo-literal")]
     project_row = {**only_firestore, "Parent": "inherited"}
-    for source, requested, project in cases:
-        kwargs = dict(source=source, requested=requested, expected_project=project)
-        reference = run(native, rust, project_row, **kwargs)
-        assert reference == sorted(selected(project_row)), (kwargs, reference)
-        actual = run(native, None, project_row, **kwargs)
-        if actual != reference:
-            errors.append((kwargs, actual, reference))
-    assert not errors, errors
+
+    def compare(case):
+        row, kwargs = case
+        reference = run(native, rust, row, **kwargs)
+        assert reference == sorted(selected(row)), (case, reference)
+        return case, run(native, None, row, **kwargs), reference
+
+    checks = [(row, {}) for row in rows]
+    checks.extend((project_row, dict(source=source, requested=requested, expected_project=project))
+                  for source, requested, project in cases)
+    # Each row has private directories and OS-assigned ports. Preserve the input order in diagnostics.
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        errors = [case for case in pool.map(compare, checks) if case[1] != case[2]]
+    assert not errors, (len(errors), errors[:5])
+    run(native, None, only_firestore, missing_rules=True)
     print(f"{len(rows)} exec listener selections and {len(cases)} project cases matched, including adapter isolation and a rules refusal")
 
 
