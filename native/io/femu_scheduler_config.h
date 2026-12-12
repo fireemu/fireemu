@@ -22,6 +22,7 @@ typedef struct {
   femu_scheduler_overlap_t overlap;
   femu_scheduler_catch_up_t catch_up;
   uint32_t max_catch_up_runs;
+  char default_time_zone[64];
 } femu_scheduler_config_t;
 
 #endif

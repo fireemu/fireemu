@@ -2463,6 +2463,7 @@ static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
 
 bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
                                   bool configured_manifest, bool production_defaults, bool strict,
+                                  const char *default_zone,
                                   const char *manifest_json,
                                   size_t manifest_len,
                                   const char *default_bucket,
@@ -2731,7 +2732,11 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->schedule_retry = fn_schedule_retry(trig);
       const femu_json_val_t *zone = fn_jget(trig, "timeZone");
       const bool unset = zone == NULL || zone->kind == FEMU_JSON_NULL;
-      if (femu_fn_schedule_default_pacific(strict, def->generation, unset)) {
+      const bool configured = default_zone != NULL && default_zone[0] != 0;
+      if (unset && configured) {
+        fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), default_zone, strlen(default_zone));
+        def->has_schedule_tz = true;
+      } else if (femu_fn_schedule_default_pacific(strict, def->generation, unset, configured)) {
         static const char pacific[] = "America/Los_Angeles";
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), pacific, sizeof(pacific) - 1U);
         def->has_schedule_tz = true;
@@ -2771,7 +2776,7 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
                                         int64_t anchor_now_ms,
                                         char *err_buf,
                                         size_t err_cap) {
-  return femu_fn_registry_load_worker(reg, false, false, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
+  return femu_fn_registry_load_worker(reg, false, false, false, NULL, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
 bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
@@ -2781,7 +2786,7 @@ bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
                                                    int64_t anchor_now_ms,
                                                    char *err_buf,
                                                    size_t err_cap) {
-  return femu_fn_registry_load_worker(reg, true, false, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
+  return femu_fn_registry_load_worker(reg, true, false, false, NULL, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
 const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name) {
