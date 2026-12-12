@@ -119,6 +119,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_provision.h"
 #include "femu_ps_event_bridge.h"
 #include "femu_ps_schedule.h"
+#include "femu_ps_schedule_id.h"
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
@@ -332,6 +333,7 @@ struct femu_fn_runtime {
   uint64_t pubsub_message_position;
   uint64_t pubsub_message_step;
   uint64_t next_sched_event_seq;
+  uint64_t schedule_suffix;
   bool catch_up_clock_sampled;
   bool catch_up_backlog_pending;
   int64_t catch_up_clock_ms;
@@ -1334,6 +1336,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt, int64_t now_ms_i64,
                                      uint64_t now_ms, bool forward_progress, const char *completing);
 
 static uint64_t rt_ui_next_event(femu_fn_runtime_t *rt) {
+  rt->schedule_suffix = femu_ps_schedule_next(rt->schedule_suffix);
   rt->next_ui_event_id += rt->next_ui_event_id != UINT64_MAX;
   return rt->next_ui_event_id;
 }
@@ -1413,7 +1416,7 @@ static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *
 
 static void rt_auth_admit_pending(femu_fn_runtime_t *rt);
 
-static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
+static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response, bool history_timeout, const char *history_error) {
   char completing[FEMU_FN_REC_NAME_CAP] = "";
   if (!rec->task_dispatch && rt->srv->scheduler.max_catch_up_runs != 0U) {
@@ -1464,11 +1467,16 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
     rec->task_has_retry_schedule = femu_i128_checked_add(epoch_now, offset, &rec->task_retry_schedule);
   }
   if (settled && rt->outbox.active_count < previous_count) rt_auth_admit_pending(rt);
-  if (settled && rt->catch_up_backlog_pending && completing[0] != '\0') {
+  if (sweep && settled && rt->catch_up_backlog_pending && completing[0] != '\0') {
     int64_t instant = rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
     rt_advance_due_schedules(rt, instant, now_ms, true, completing);
   }
   return settled;
+}
+
+static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
+    const char *failure, uint64_t now_ms, uint16_t status, bool has_response, bool history_timeout, const char *history_error) {
+  return rt_complete_attempt_inner(rt, true, rec, ok, failure, now_ms, status, has_response, history_timeout, history_error);
 }
 
 /* Use the final registry so a manifest override replaces the discovery warnings too. */
@@ -4124,9 +4132,17 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
   return true;
 }
 
+static bool rt_publish_schedule(femu_fn_runtime_t *rt, const femu_fn_def_t *def, femu_fn_schedule_time_t schedule,
+                                femu_ps_service_t *svc, const char *message_id, femu_fn_outbox_tx_t *tx,
+                                femu_ps_error_t *err);
+
+static bool rt_same_schedule_run(const femu_fn_event_record_t *rec, void *context) {
+  return rec->seq_id == *(const uint64_t *)context;
+}
+
 static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                                     const femu_fn_def_t *def,
-                                    femu_fn_schedule_time_t schedule) {
+                                    femu_fn_schedule_time_t schedule, femu_ps_error_t *refusal) {
   char rfc[FEMU_RFC3339_MAX_BYTES];
   if (femu_format_rfc3339(schedule.at, false, rfc, NULL) != FEMU_CLOCK_OK) {
     strcpy(rfc, "1970-01-01T00:00:00Z");
@@ -4143,7 +4159,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                "\"type\":\"google.cloud.scheduler.job.v1.executed\",\"time\":\"%s\","
                "\"datacontenttype\":\"application/json\",\"data\":{"
                "\"jobName\":\"projects/%s/locations/%s/jobs/firebase-schedule-%s-%s\","
-               "\"scheduleTime\":\"%s\"}}",
+               "\"scheduleTime\":\"%s\"",
                ev_id,
                rt->srv->project_id,
                def->region,
@@ -4155,20 +4171,61 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                def->name,
                def->region,
                rfc);
-  uint64_t sequence = 0U;
-  bool ok = !ce.oom &&
-            femu_fn_outbox_enqueue(
-                &rt->outbox, def, "schedule", ev_id, ce.buf, ce.len, NULL, 0U, schedule.now_ms, &sequence);
-  fn_db_free(&ce);
-  if (sequence != 0U) {
-    femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
-    record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
-    record->causal_at = schedule.at;
-    record->ui_event_id = rt_ui_next_event(rt);
-    rt_causal_register(rt, record, schedule.manual);
+  femu_ps_service_t *svc = femu_ps_schedule_resources(rt_strict(rt), def->generation) == FEMU_PS_SCHEDULE_REGIONAL
+                               ? femu_ps_port_service(rt->srv) : NULL;
+  char message_id[FEMU_PS_MESSAGE_ID_LEN + 1U];
+  uint64_t suffix = femu_ps_schedule_next(rt->schedule_suffix);
+  if (svc != NULL && !ce.oom) {
+    snprintf(message_id, sizeof(message_id), "2%016" PRIu64, suffix);
+    fn_db_printf(&ce, ",\"messageId\":\"%s\"", message_id);
   }
-  if (ok) rt->next_sched_event_seq = trial_seq;
-  return ok;
+  fn_db_puts(&ce, "}}");
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  bool ok = !ce.oom && femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "schedule", ev_id, ce.buf, ce.len,
+                                                 NULL, 0U, schedule.now_ms);
+  fn_db_free(&ce);
+  if (!ok) {
+    femu_fn_outbox_stage_abort(&tx);
+    return false;
+  }
+  femu_ps_error_t err = {0};
+  bool published = svc == NULL || rt_publish_schedule(rt, def, schedule, svc, message_id, &tx, &err);
+  if (!published) {
+    /* Publication failed after job admission. Retain only the failed job, never its subscribers. */
+    femu_fn_outbox_stage_truncate(&tx, 1U);
+    if (err.code == FEMU_PS_OK)
+      femu_ps_fail(&err, FEMU_PS_RESOURCE_EXHAUSTED, "Functions topic-trigger admission was exhausted");
+  }
+  uint32_t first = rt->outbox.active_count;
+  femu_fn_outbox_stage_commit(&rt->outbox, &tx);
+  for (uint32_t i = first; i < rt->outbox.active_count; ++i) {
+    femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (i == first) {
+      record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
+      record->causal_at = schedule.at;
+    }
+    record->ui_event_id = rt_ui_next_event(rt);
+    rt_causal_register(rt, record, i == first && schedule.manual);
+  }
+  rt->next_sched_event_seq = trial_seq;
+  if (!published) {
+    uint64_t seq = rt->outbox.active[first].seq_id;
+    femu_fn_event_record_t *failed = femu_fn_outbox_lease_selected(
+        &rt->outbox, schedule.now_ms, schedule.at, rt_task_now_ms(rt), rt_same_schedule_run, &seq);
+    if (failed != NULL) {
+      char reason[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + 96U];
+      snprintf(reason, sizeof(reason), "%s: %s", femu_ps_code_name(err.code), femu_ps_error_message(&err));
+      failed->retry.max_attempts = 1U;
+      (void)rt_complete_attempt_inner(rt, false, failed, false, reason, schedule.now_ms, 0U, false, false, NULL);
+    }
+    if (refusal != NULL) {
+      *refusal = err;
+      return false;
+    }
+  }
+  femu_ps_error_reset(&err);
+  return true;
 }
 
 static femu_scheduler_overlap_t rt_scheduler_overlap(const femu_fn_runtime_t *rt) {
@@ -4274,7 +4331,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
       int64_t latest;
       if (!rt_schedule_latest(&def->schedule, def->last_scheduled_ms, now_ms_i64, &latest) ||
           rt_schedule_rejects_overlap(rt, def, overlap) ||
-          rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(latest, now_ms))) {
+          rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(latest, now_ms), NULL)) {
         def->last_scheduled_ms = now_ms_i64;
       } else {
         rt->catch_up_backlog_pending = true;
@@ -4302,7 +4359,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
         break;
       }
       if (!in_flight && !rt_schedule_rejects_overlap(rt, def, overlap) &&
-          !rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(next_ms, now_ms))) {
+          !rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(next_ms, now_ms), NULL)) {
         more_due = true;
         retry_admission = true;
         break;
@@ -4320,7 +4377,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     if (first == count) break;
     femu_fn_schedule_head_t *head = &heads[first];
     femu_fn_def_t *def = &rt->registry.defs[head->job];
-    if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(head->at_ms, now_ms))) {
+    if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(head->at_ms, now_ms), NULL)) {
       retry_admission = true;
       break;
     }
@@ -6655,14 +6712,26 @@ static void rt_manual_run(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
     return;
   }
   femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-  if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_manual(now))) {
-    femu_server_send_conn_json(
-        rt->srv,
-        client_conn,
-        429U,
-        "Too Many Requests",
-        "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"EventOutbox capacity exhausted\"}}",
-        ka);
+  femu_ps_error_t refusal = {0};
+  if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_manual(now), &refusal)) {
+    bool rejected = refusal.code != FEMU_PS_OK;
+    char message[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + FEMU_FN_REC_NAME_CAP + 128U];
+    if (rejected) {
+      snprintf(message, sizeof(message), "INVALID_ARGUMENT : %s: %s",
+               femu_ps_code_name(refusal.code), femu_ps_error_message(&refusal));
+      femu_ps_error_reset(&refusal);
+    } else {
+      snprintf(message, sizeof(message),
+               "RESOURCE_EXHAUSTED : the functions event queue is at capacity; the run of \"%s\" was not enqueued", fname);
+    }
+    fn_dynbuf_t answer;
+    fn_db_init(&answer, 256U);
+    fn_db_printf(&answer, "{\"error\":{\"code\":%u,\"message\":", rejected ? 400U : 429U);
+    fn_db_put_json_str(&answer, message, strlen(message));
+    fn_db_puts(&answer, "}}");
+    femu_server_send_conn_json(rt->srv, client_conn, rejected ? 400U : 429U,
+                               rejected ? "Bad Request" : "Too Many Requests", answer.buf, ka);
+    fn_db_free(&answer);
     return;
   }
   femu_fn_runtime_tick(rt);
@@ -6876,9 +6945,11 @@ static const char *rt_matching_topic(femu_fn_runtime_t *rt, const femu_fn_def_t 
 
 static bool rt_stage_topic(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t topic,
                            const char *msg_id, femu_slice_t data_str, femu_slice_t attrs_json,
-                           const femu_slice_t *ordering, const char *pub_time, uint64_t now_ms, femu_i128_t now_ns) {
+                           const femu_slice_t *ordering, const char *pub_time, uint64_t now_ms, femu_i128_t now_ns,
+                           bool include_schedules) {
   for (uint32_t fi = 0U; fi < rt->registry.count; fi++) {
     const femu_fn_def_t *def = &rt->registry.defs[fi];
+    if (!include_schedules && def->kind == FEMU_FN_TRIG_SCHEDULE) continue;
     char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
     const char *topic_id = rt_matching_topic(rt, def, topic, scheduled);
     if (topic_id == NULL) continue;
@@ -6924,6 +6995,38 @@ static bool rt_stage_topic(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_
   return true;
 }
 
+static bool rt_publish_schedule(femu_fn_runtime_t *rt, const femu_fn_def_t *def, femu_fn_schedule_time_t schedule,
+                                femu_ps_service_t *svc, const char *message_id, femu_fn_outbox_tx_t *tx,
+                                femu_ps_error_t *err) {
+  char scheduled[FEMU_PS_MAX_ID_LEN + 1U];
+  bool regional;
+  const char *id = rt_trigger_topic(rt, def, scheduled, &regional);
+  if (!regional || id == NULL) return false;
+  femu_slice_t topic = femu_slice_from_cstr(id);
+  femu_ps_name_t name;
+  char full[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + sizeof("projects//topics/")];
+  if (!femu_ps_topic_name_new(femu_slice_from_cstr(rt->srv->project_id), topic, &name, err) ||
+      !femu_ps_name_format(&name, "topics", full, sizeof(full))) return false;
+  femu_ps_attr_t attr = {.key = femu_slice_from_cstr("scheduled"), .value = femu_slice_from_cstr("true")};
+  femu_ps_message_t message = {.attrs = &attr, .attr_count = 1U};
+  femu_slice_t chosen = femu_slice_from_cstr(message_id);
+  __int128 instant = femu_i128_to_native(schedule.at);
+  int64_t at = instant > INT64_MAX ? INT64_MAX : instant < INT64_MIN ? INT64_MIN : (int64_t)instant;
+  femu_ps_prepared_t *batch = NULL;
+  if (!femu_ps_prepare_publish(svc->reg, femu_slice_from_cstr(full), &message, 1U, &chosen, at, &batch, err))
+    return false;
+  char time[40];
+  femu_i128_t delivered = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  rt_format_rfc3339_ms_cut(delivered, time);
+  /* The job already owns a reservation. Only its ordinary subscribers need a second delivery. */
+  bool ok = !rt->outbox.background_triggers_enabled ||
+            rt_stage_topic(rt, tx, topic, message_id, femu_slice_from_cstr(""),
+                           femu_slice_from_cstr("{\"scheduled\":\"true\"}"), NULL, time, schedule.now_ms, delivered, false);
+  if (ok) ok = femu_ps_commit_prepared(svc->reg, batch, at, NULL, err);
+  femu_ps_prepared_free(batch);
+  return ok;
+}
+
 static bool rt_stage_public_message(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t topic,
                                     const femu_ps_stored_t *stored, const char *time, uint64_t ms, femu_i128_t ns) {
   char id[32];
@@ -6948,7 +7051,7 @@ static bool rt_stage_public_message(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *
   const femu_slice_t *key = message->ordering_key.len ? &message->ordering_key : NULL;
   bool ok = !attrs.oom && femu_base64_std_encode(message->data, &arena, &encoded) == FEMU_CRYPTO_OK &&
             rt_stage_topic(rt, tx, topic, id, encoded, femu_slice_from_bytes((const uint8_t *)attrs.buf, attrs.len),
-                           key, time, ms, ns);
+                           key, time, ms, ns, true);
   fn_db_free(&attrs);
   femu_arena_destroy(&arena);
   return ok;
@@ -7216,7 +7319,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       }
 
       const femu_slice_t *ordering = jord && jord->kind == FEMU_JSON_STRING ? &jord->u.str_val : NULL;
-      if (!rt_stage_topic(rt, &pub_tx, topic, msg_id, data_str, attrs_json, ordering, pub_time, now_ms, now_ns)) {
+      if (!rt_stage_topic(rt, &pub_tx, topic, msg_id, data_str, attrs_json, ordering, pub_time, now_ms, now_ns, true)) {
         femu_fn_outbox_stage_abort(&pub_tx);
         fn_db_free(&resp_ids);
         femu_arena_destroy(&arena);
@@ -7502,6 +7605,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   uint64_t step = (rt_message_mix(&state) | 1ULL) % FEMU_PS_MESSAGE_ID_SPAN;
   rt->pubsub_message_step = step % 5U == 0U ? step + 2U : step;
   rt->pubsub_message_position = rt_message_mix(&state) % FEMU_PS_MESSAGE_ID_SPAN;
+  rt->schedule_suffix = rt_message_mix(&state) % 10000000000000000ULL;
   rt->srv = srv;
   snprintf(rt->functions_dir, sizeof(rt->functions_dir), "%s", abs_dir);
   free(abs_dir);

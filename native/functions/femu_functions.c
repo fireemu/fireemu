@@ -3099,11 +3099,17 @@ void femu_fn_outbox_stage_begin(femu_fn_outbox_tx_t *tx) {
   memset(tx, 0, sizeof(*tx));
 }
 
+void femu_fn_outbox_stage_truncate(femu_fn_outbox_tx_t *tx, uint32_t keep) {
+  while (tx->count > keep) {
+    femu_fn_event_record_t *record = &tx->items[--tx->count];
+    tx->bytes -= (uint64_t)record->event_json_len + record->params_json_len + record->retained_metadata_bytes;
+    fn_record_free_payloads(record);
+  }
+}
+
 void femu_fn_outbox_stage_abort(femu_fn_outbox_tx_t *tx) {
   if (!tx) return;
-  for (uint32_t i = 0U; i < tx->count; i++) {
-    fn_record_free_payloads(&tx->items[i]);
-  }
+  femu_fn_outbox_stage_truncate(tx, 0U);
   free(tx->items);
   memset(tx, 0, sizeof(*tx));
 }

@@ -315,6 +315,27 @@ void proof_functions_outbox_stage_add_grow(void) {
   femu_fn_outbox_destroy(&ob);
 }
 
+/* A broker refusal leaves just the original job, including its payload and accounting. */
+void proof_functions_outbox_stage_truncate(void) {
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  tx.items = (femu_fn_event_record_t *)malloc(2U * sizeof(femu_fn_event_record_t));
+  __CPROVER_assume(tx.items != NULL);
+  harness_record(&tx.items[0], 'a');
+  harness_record(&tx.items[1], 'b');
+  uint32_t metadata = nondet_u32();
+  __CPROVER_assume(metadata <= FEMU_FN_MAX_ACTIVE_BYTES - 4ULL);
+  tx.items[1].retained_metadata_bytes = metadata;
+  tx.count = 2U;
+  tx.cap = 2U;
+  tx.bytes = 4ULL + metadata;
+  femu_fn_outbox_stage_truncate(&tx, 1U);
+  assert(tx.bytes == 2U && tx.count == 1U && tx.items[0].event_json[0] == '{');
+  assert(tx.items[1].event_json == NULL && tx.items[0].event_id[0] == 'a');
+  femu_fn_outbox_stage_abort(&tx);
+  assert(tx.items == NULL && tx.count == 0U);
+}
+
 /* 3. `stage_commit` of 2 staged records: infallible (no allocation for the queue) and exact. */
 void proof_functions_outbox_stage_commit(void) {
   femu_fn_outbox_t ob;
