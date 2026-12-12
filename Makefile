@@ -326,6 +326,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_manual_state.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_json_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_route.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_control_view.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

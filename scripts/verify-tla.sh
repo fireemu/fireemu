@@ -444,6 +444,8 @@ schedule_tlc FunctionsRetryIdle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsRetryIdle event EventWait
 schedule_tlc_violation FunctionsRetryIdle early FutureTask
 schedule_tlc_violation FunctionsRetryIdle due DueTask
+schedule_tlc FunctionsJsonBatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsJsonBatch partial Atomic
 schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskManualState priority OutboxFirst
 schedule_tlc_violation FunctionsTaskManualState scope IdleScopes

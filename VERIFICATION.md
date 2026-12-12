@@ -846,3 +846,7 @@ PAL and CBMC check the length used for the empty-segment test. Only a nonempty f
 ### Phone enrollment dates at UTC year limits
 
 PAL and CBMC verify the classification of signed epoch seconds into the two UTC days immediately outside the four-digit calendar and the remaining domain. The CLI comparison covers phone enrollment ordering, empty public timestamps and millisecond file output when offset conversion crosses either limit. The checks do not extend the RFC 3339 parser to accept a signed or five-digit input year.
+
+### Control publish and PartitionQuery diagnostics
+
+PAL and CBMC check whether a control message uses its JSON payload and whether a unary filter addresses the document key. FunctionsJsonBatch checks that conversion completes before a batch becomes visible for up to three messages. Its negative control exposes partial progress. The Functions SDK comparison checks the received Base64 payloads and the correspondence of response IDs with delivered IDs within each daemon. It does not compare the two ID generators. PartitionQuery probes compare gRPC status, diagnostics and frames across quoted keys, unary predicates and multiple invalid order clauses. Field parsing, serialization and SDK delivery remain dynamic checks.

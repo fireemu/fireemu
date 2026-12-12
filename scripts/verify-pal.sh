@@ -323,7 +323,7 @@ verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_s
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate
 verify_kernel "femu_auth_stored_json" "native/services/femu_auth_stored_json.h" femu_auth_stored_depth
 verify_kernel "femu_fs_partition_policy" "native/services/femu_fs_partition_policy.h" femu_fs_partition_precheck
-verify_kernel "femu_partition_grpc" "native/services/femu_partition_grpc.h" femu_partition_grpc_scope femu_partition_grpc_order
+verify_kernel "femu_partition_grpc" "native/services/femu_partition_grpc.h" femu_partition_grpc_scope femu_partition_grpc_order femu_partition_unary_key
 verify_kernel "femu_config_notes" "native/io/femu_config.c" femu_config_note_next
 verify_kernel "functions_await_options" "native/functions/femu_fn_await_options.h" femu_fn_await_error femu_fn_await_push_blocks femu_fn_await_listed femu_fn_await_before femu_fn_await_reason femu_fn_await_excluded
 verify_kernel "functions_named_wait" "native/functions/femu_fn_await_scope.h" femu_fn_await_owns femu_fn_await_project_fits
@@ -337,6 +337,7 @@ verify_kernel "femu_storage_version_target" "native/services/femu_storage_versio
 verify_kernel "femu_storage_entry" "native/services/femu_storage_entry.h" femu_storage_entry_length
 verify_kernel "femu_auth_accounts_document" "native/services/femu_auth_accounts_document.h" femu_auth_accounts_shape
 verify_kernel "femu_auth_factor_year" "native/services/femu_auth_factor_year.h" femu_auth_factor_edge
+verify_kernel "femu_fn_message_data" "native/functions/femu_fn_message_data.h" femu_fn_use_json
 verify_kernel "femu_config_show_filter" "tools/femu_config_show_filter.h" femu_config_show_keep
 verify_kernel "femu_listener_policy" "native/io/femu_listener_policy.h" femu_control_port_match
 verify_kernel "femu_cli_port_parser" "native/io/femu_cli_port_parser.h" femu_cli_port_step
