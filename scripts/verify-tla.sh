@@ -335,6 +335,7 @@ schedule_tlc_violation CliAuthFileDefaults floor Defaults
 schedule_tlc_violation CliAuthFileDefaults clock Defaults
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliConfigNumber collapse CorrectResult
+schedule_tlc_violation CliConfigNumber early ValidatedNotes
 schedule_tlc FunctionsAwaitOptions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
 schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions

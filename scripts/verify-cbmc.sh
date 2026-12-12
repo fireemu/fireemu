@@ -223,6 +223,7 @@ harness verification/cbmc/verify_cli_auth_file_defaults.c proof_cli_auth_file_de
 harness verification/cbmc/verify_functions_schedule_precision.c proof_functions_schedule_precision 0 "" "--unwind 3"
 harness verification/cbmc/verify_rest_unary.c proof_rest_unary 0 "" "--unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_cli_config_number.c proof_cli_config_number 0 "" "--unwind 5 --unsigned-overflow-check"
+harness verification/cbmc/verify_cli_config_notes.c proof_cli_config_notes 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 9 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_await_options.c proof_functions_await_options 0 "" "--unwind 10 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_values 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 18 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_text 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 25 --unsigned-overflow-check"
