@@ -1694,6 +1694,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
   CHECK(s3_list(&s, "prefix=pg%2F&maxResults=1", token) == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
   /* A token outside the prefix is ignored: the listing starts at the prefix. */
   CHECK(s3_list(&s, "prefix=pg%2F", "zz") == 200U && s3_names_are(&s, "items", "pg/a"));
+  CHECK(s3_list(&s, "prefix=pg%2F", "zzzz") == 200U && s3_names_are(&s, "items", "pg/a"));
   CHECK(s3_list(&s, "prefix=pg%2F", "pg%2Fb") == 200U && !s3_has(&s, "items"));
   s2_close(&s);
 
