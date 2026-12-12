@@ -1,0 +1,57 @@
+#ifndef FEMU_STORAGE_UPLOAD_TYPE_H
+#define FEMU_STORAGE_UPLOAD_TYPE_H
+
+#include "pal.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Firebase has already refused empty path components. Rust's Path::extension also skips trailing "/." components. */
+static inline size_t femu_storage_upload_name_end(_array const uint8_t *name, size_t len)
+  _requires(len <= name._length)
+  _ensures(return <= len)
+  _ensures(return >= 2U ==> (name[return - 2U] != 47U || name[return - 1U] != 46U))
+  _ensures(_forall(size_t k, (return <= k && k < len) ==>
+                      ((name[k] == 47U && k + 1U < len && name[k + 1U] == 46U) ||
+                       (name[k] == 46U && k > return && name[k - 1U] == 47U))))
+{
+  size_t end = len;
+  while (end >= 2U)
+    _invariant(end <= len && len <= name._length)
+    _invariant(_forall(size_t k, (end <= k && k < len) ==>
+                        ((name[k] == 47U && k + 1U < len && name[k + 1U] == 46U) ||
+                         (name[k] == 46U && k > end && name[k - 1U] == 47U))))
+    _decreases(end)
+  {
+    size_t slash = end - 2U;
+    size_t dot = end - 1U;
+    if (name[slash] != '/' || name[dot] != '.') return end;
+    end = slash;
+  }
+  return end;
+}
+
+/* A component consisting solely of ".txt" has no extension. The preceding byte can be part of a UTF-8 character. */
+static inline bool femu_storage_upload_txt(_array const uint8_t *name, size_t end)
+  _requires(end <= name._length)
+  _ensures(return == (end >= 5U && name[end - 5U] != 47U && name[end - 4U] == 46U &&
+                      (name[end - 3U] == 116U || name[end - 3U] == 84U) &&
+                      (name[end - 2U] == 120U || name[end - 2U] == 88U) &&
+                      (name[end - 1U] == 116U || name[end - 1U] == 84U)))
+{
+  if (end < 5U) return false;
+  size_t stem_index = end - 5U;
+  uint8_t stem = name[stem_index];
+  size_t dot_index = end - 4U;
+  uint8_t dot = name[dot_index];
+  size_t first_index = end - 3U;
+  uint8_t first = name[first_index];
+  size_t second_index = end - 2U;
+  uint8_t second = name[second_index];
+  size_t last_index = end - 1U;
+  uint8_t last = name[last_index];
+  return stem != '/' && dot == '.' && (first == 't' || first == 'T') &&
+         (second == 'x' || second == 'X') && (last == 't' || last == 'T');
+}
+
+#endif

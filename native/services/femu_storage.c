@@ -13,6 +13,7 @@
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
 #include "femu_storage_marker_pal.h"
+#include "femu_storage_upload_type.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -6729,6 +6730,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
   femu_slice_t bytes = c->req->body;
   femu_slice_t content_type = femu_slice_from_cstr("");
   (void)se_hdr(c, "content-type", &content_type);
+  femu_slice_t declared = content_type.len == 0U ? m.content_type : content_type;
   if (se_is(protocol, "multipart")) {
     femu_slice_t boundary, meta_part, media_ct;
     if (!extract_multipart_boundary(content_type, &boundary)) {
@@ -6752,12 +6754,18 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     if (refusal != NULL) return se_fb_err(c, 400U, femu_slice_from_cstr(refusal));
     /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
+    declared = named != NULL && named->kind == FEMU_JSON_STRING ? named->u.str_val : media_ct;
     if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) && media_ct.len > 0U && media_ct.len <= 255U &&
         se_header_safe(media_ct)) {
       m.content_type = media_ct;
     }
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
     m.content_type = content_type;
+  }
+  /* Resolve the one-shot upload's type before rules and finalization see the incoming object. */
+  if (c->strict && se_is(declared, "application/octet-stream")) {
+    size_t end = femu_storage_upload_name_end(name.ptr, name.len);
+    if (femu_storage_upload_txt(name.ptr, end)) m.content_type = femu_slice_from_cstr("text/plain");
   }
   (void)se_fb_commit(c, &m, bytes, NULL);
   return true;
