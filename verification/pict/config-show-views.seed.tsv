@@ -1,0 +1,5 @@
+Profile	Filter	Apps
+strict	explicit	registered
+strict	changed	enabled
+exact	both	absent
+emulator	reversed	registered

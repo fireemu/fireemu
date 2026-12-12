@@ -1,0 +1,16 @@
+Profile	Filter	Apps
+strict	explicit	registered
+strict	changed	enabled
+exact	both	absent
+emulator	reversed	registered
+exact	changed	registered
+strict	both	absent
+emulator	reversed	absent
+emulator	changed	enabled
+exact	explicit	absent
+emulator	both	registered
+emulator	changed	absent
+exact	both	enabled
+emulator	explicit	enabled
+exact	reversed	enabled
+strict	reversed	enabled
