@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "femu_product_registry.h"
+#include "femu_ps_clock_poll.h"
 #include "femu_ps_grpc.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_pusher.h"
@@ -147,6 +148,15 @@ void femu_ps_port_reset_scope(femu_server_t *srv, const femu_slice_t *project) {
   } else {
     (void)femu_ps_registry_clear_projects_where(port->svc.reg, default_scope_owns, &srv->services);
   }
+  port->delivery_stale = true;
+}
+
+void femu_ps_port_clock_changed(femu_server_t *srv) {
+  ps_port_t *port = ps_running_port(srv);
+  if (port == NULL) return;
+  /* Pull leases use delivery time. Retention, snapshots and push leases use logical time. */
+  femu_ps_times_t times = femu_ps_service_times(&port->svc, read_clocks(srv));
+  femu_ps_expire_all(port->svc.reg, times);
   port->delivery_stale = true;
 }
 
@@ -622,7 +632,7 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
     held_remove(port, i);
   }
   grpc_pulls_tick(srv, port, now);
-  bool due = port->delivery_stale || now >= port->next_delivery_poll_ms;
+  bool due = femu_ps_clock_poll_due(port->delivery_stale, now, port->next_delivery_poll_ms);
   if (due) {
     port->delivery_stale = false;
     port->next_delivery_poll_ms = now + PULL_POLL_MS;

@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Move: Advance, Named, Set, AdvanceTo
+Source: Default, Other
+State: Snapshot, Pending, Ordered, Lease
+Age: Before, Exact, After, Late
