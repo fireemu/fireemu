@@ -52,6 +52,8 @@ void proof_auth_batch_sanity(void) {
   assert(femu_auth_batch_check_key(2U, strict, sanity, duplicates, overwrite) == (!strict && !overwrite));
 
   check_import_bytes(strict);
+  bool text = nondet_bool();
+  assert(femu_auth_batch_ignore_option_error(strict, text) == (text && !strict));
   bool encoded = nondet_bool();
   assert(femu_auth_batch_byte_mode(strict, encoded) == (encoded ? 0U : (strict ? 2U : 1U)));
 

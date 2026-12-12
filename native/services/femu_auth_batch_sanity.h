@@ -108,4 +108,11 @@ static inline uint32_t femu_auth_batch_byte_mode(bool strict, bool encoded)
   return strict ? 2U : 1U;
 }
 
+/* Only the emulator profile can retain an unsupported textual algorithm as unspecified. */
+static inline bool femu_auth_batch_ignore_option_error(bool strict, bool text)
+  _ensures(return == (!strict && text))
+{
+  return !strict && text;
+}
+
 #endif

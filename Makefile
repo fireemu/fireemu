@@ -288,6 +288,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_sanity.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_priority.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/auth_batch_options.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_email_case.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
 	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \

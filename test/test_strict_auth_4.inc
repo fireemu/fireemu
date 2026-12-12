@@ -420,22 +420,19 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_one_derivation(void) {
     CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"kdf@example.com\"}") == 400U);
     CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"kdf@example.com\",\"password\":\"\"}") == 400U);
     CHECK(femu_auth_import_debug_derivations() == before);
-    /* A wrong password: one derivation each time it is tried (strict). The emulator profile, like the official
-       emulator, evaluates no imported hash at all. */
+    /* Both profiles use a valid import specification. Only a successful sign-in replaces it. */
     for (size_t i = 1U; i <= 3U; i++) {
       CHECK(sa3_sign_in(&e, "kdf", "password124", NULL) == 400U);
-      CHECK(femu_auth_import_debug_derivations() == before + (emulator ? 0U : i));
+      CHECK(femu_auth_import_debug_derivations() == before + i);
     }
+    CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
+    CHECK(femu_auth_import_debug_derivations() == before + 4U);
+    CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
+    CHECK(sa3_sign_in(&e, "kdf", "password124", NULL) == 400U);
+    CHECK(femu_auth_import_debug_derivations() == before + 4U);
     if (emulator) {
-      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 400U);
-      CHECK(femu_auth_import_debug_derivations() == before);
-    }
-    /* The right one: one derivation, and none from then on, right or wrong (the hash is the emulator's digest now). */
-    if (!emulator) {
-      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
-      CHECK(femu_auth_import_debug_derivations() == before + 4U);
-      CHECK(sa3_sign_in(&e, "kdf", "password123", NULL) == 200U);
-      CHECK(sa3_sign_in(&e, "kdf", "password124", NULL) == 400U);
+      CHECK(sa3_import(&e, kSa3BatchCreate, "\"hashAlgorithm\":\"NOT_A_HASH\"", "unknown", kSa3Vectors[v].user) == 200U);
+      CHECK(sa3_sign_in(&e, "unknown", "password123", NULL) == 400U);
       CHECK(femu_auth_import_debug_derivations() == before + 4U);
     }
     /* Outside the work bounds (bcrypt cost 17) and a spec that cannot run (HMAC without a key): none. */

@@ -301,6 +301,7 @@ schedule_tlc_violation AuthEmailCase raw StoredLower
 schedule_tlc_violation AuthEmailCase width Lookup
 schedule_tlc AuthBatchPriority "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchPriority late Priority
+schedule_tlc_violation AuthBatchPriority skip Rejected
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"

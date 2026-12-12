@@ -5235,7 +5235,6 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   auth_decode_last_refresh_at(auth_json_str_member(row, "lastRefreshAt"), rec);
-  if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
   /* The row's own times (`millis_field`); `validSince` stays the import's second. A time the account cannot store
    * (beyond 18 digits, `auth_parse_millis`) is read but not taken. */
   bool present = false;
@@ -5642,14 +5641,14 @@ static bool auth_admin_batch_create(femu_services_t *svc,
   femu_pwhash_spec_t spec;
   bool has_spec = false;
   if (auth_batch_rows_undecodable(rows, strict, arena, AUTH_OUT)) return true;
-  if (strict) {
-    const femu_json_val_t *algorithm = femu_json_object_get(jb, femu_slice_from_cstr("hashAlgorithm"));
-    if (algorithm != NULL && algorithm->kind != FEMU_JSON_NULL) {
-      const char *refusal = femu_pwhash_spec_from_options(jb, arena, &spec);
-      if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
-      if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
-      has_spec = true;
+  const femu_json_val_t *algorithm = femu_json_object_get(jb, femu_slice_from_cstr("hashAlgorithm"));
+  if (algorithm != NULL && algorithm->kind != FEMU_JSON_NULL) {
+    const char *refusal = femu_pwhash_spec_from_options(jb, arena, &spec);
+    if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+    if (refusal != NULL && !femu_auth_batch_ignore_option_error(strict, algorithm->kind == FEMU_JSON_STRING)) {
+      return auth_reply_invalid(arena, refusal, AUTH_OUT);
     }
+    has_spec = refusal == NULL;
   }
   femu_sbuf_t errors;
   femu_sbuf_init(&errors, arena, 256U);

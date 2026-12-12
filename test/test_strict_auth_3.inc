@@ -902,14 +902,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_import_upsert(void) {
   sac_close(&e);
 
   /* The emulator profile: no overwrite without the flag, a repeated localId refuses the request,
-     and neither a raw password nor a hash is taken (a bogus algorithm is not even read). */
+     and an unknown algorithm does not discard the row's raw password or timestamps. */
   sat_open(&e, SAC_EMULATOR);
   CHECK(sac_owner_post(&e, kSa3BatchCreate,
                        "{\"hashAlgorithm\":\"NOT_A_HASH\",\"users\":[{\"localId\":\"i1\",\"email\":\"i1@example.com\",\"rawPassword\":\"password123\","
                        "\"passwordHash\":\"not base64!\",\"createdAt\":\"1600000000000\"}]}") == 200U);
   CHECK(sac_body_is(&e, kSa3Imported));
-  CHECK(sa3_sign_in(&e, "i1", "password123", NULL) == 400U);
-  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"createdAt\":\"1700004000000\"") && !sac_has(&e, "passwordHash"));
+  CHECK(sac_is(&e, sa3_lookup(&e, "\"i1\""), 200U, "\"createdAt\":\"1600000000000\"") && sac_has(&e, "passwordHash"));
+  CHECK(sa3_sign_in(&e, "i1", "password123", NULL) == 200U);
+  CHECK(sa3_sign_in(&e, "i1", "password124", NULL) == 400U);
   CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i1\",\"email\":\"i1-new@example.com\"}]}"), 200U,
                "\"error\":[{\"index\":0,\"message\":\"localId belongs to an existing account - can not overwrite.\"}]"));
   CHECK(sa2_refused_with(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"i6\"},{\"localId\":\"i6\"}]}"),
