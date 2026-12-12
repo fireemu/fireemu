@@ -1,0 +1,17 @@
+Profile	Mfa	Provider	Account	Context
+Emulator	NullEntry	Omitted	Fresh	MissingEmail
+Emulator	Omitted	NullEntry	Fresh	Valid
+Strict	Omitted	Omitted	Fresh	Valid
+Strict	Omitted	Object	Overwrite	Valid
+Exact	Last	Valid	Overwrite	Valid
+Strict	Object	Last	Fresh	MissingId
+Emulator	Last	Object	Overwrite	InvalidEmail
+Strict	Valid	First	Overwrite	MissingEmail
+Emulator	Valid	Valid	Overwrite	Valid
+Exact	First	First	Fresh	Valid
+Emulator	Null	Null	Overwrite	Valid
+Strict	Empty	Empty	Overwrite	Valid
+Strict	First	Omitted	Overwrite	Valid
+Exact	Omitted	Last	Overwrite	Valid
+Strict	Last	Omitted	Overwrite	Valid
+Strict	Omitted	Last	Fresh	MissingId

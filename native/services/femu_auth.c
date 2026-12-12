@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_mfa_batch.h"
 #include "femu_auth_mfa_import_display.h"
 #include "femu_oidc_refresh_budget.h"
 #include "femu_pwhash.h"
@@ -4953,6 +4954,22 @@ static bool auth_import_duplicate_factor_ids(const femu_slice_t *ids, size_t cou
   return false;
 }
 
+/* Only called on parsed factors within the account limit, after applying ID defaults. */
+static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items, size_t count) {
+  static const char *const errors[] = {
+      NULL,
+      "an imported second factor has an empty enrollment id, or two share one",
+      "an imported second factor has a display name with a control character",
+  };
+  femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
+  bool control_name = false;
+  for (size_t i = 0U; i < count; i++) {
+    ids[i] = auth_json_str_member(&items[i], "mfaEnrollmentId");
+    control_name = control_name || auth_has_control_character(auth_json_str_member(&items[i], "displayName"));
+  }
+  return errors[femu_auth_mfa_batch_error(auth_import_duplicate_factor_ids(ids, count), control_name)];
+}
+
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
                                             femu_slice_t *claims_text) {
   if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
@@ -4976,6 +4993,32 @@ static const char *auth_read_import_profile(const femu_json_val_t *row, auth_use
   return NULL;
 }
 
+static const char *auth_batch_shape_refusal(bool provider, femu_json_kind_t kind,
+                                            const femu_json_val_t *items, size_t count) {
+  static const char *const errors[] = {
+      NULL,
+      "INVALID_ARGUMENT : mfaInfo must be an array",
+      "INVALID_ARGUMENT : mfaInfo entries must be objects",
+      "INVALID_ARGUMENT : providerUserInfo must be an array",
+      "INVALID_ARGUMENT : providerUserInfo entries must be objects",
+  };
+  if (kind == FEMU_JSON_NULL) return NULL;
+  bool objects = true;
+  for (size_t i = 0U; i < count; i++) {
+    if (items[i].kind != FEMU_JSON_OBJECT) {
+      objects = false;
+      break;
+    }
+  }
+  return errors[femu_auth_batch_shape_error(provider, kind == FEMU_JSON_ARRAY, objects)];
+}
+
+static const char *auth_batch_array_refusal(const femu_json_val_t *field, bool provider) {
+  if (field == NULL) return NULL;
+  if (field->kind != FEMU_JSON_ARRAY) return auth_batch_shape_refusal(provider, field->kind, NULL, 0U);
+  return auth_batch_shape_refusal(provider, field->kind, field->u.array_val.items, field->u.array_val.count);
+}
+
 /* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
  * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
  * credential and its `createdAt` and `lastLoginAt`. */
@@ -4988,10 +5031,10 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
                                        auth_user_rec_t *rec) {
   memset(rec, 0, sizeof(*rec));
   if (row->kind != FEMU_JSON_OBJECT) return "localId is missing";
-  const femu_json_val_t *mfa = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
-  if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && mfa->kind != FEMU_JSON_ARRAY) {
-    return "INVALID_ARGUMENT : mfaInfo must be an array";
-  }
+  const char *shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("mfaInfo")), false);
+  if (shape != NULL) return shape;
+  shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo")), true);
+  if (shape != NULL) return shape;
   femu_slice_t claims_text;
   const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
   if (profile_refusal != NULL) return profile_refusal;
@@ -5467,13 +5510,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
       } else if (factors.u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) {
         refusal = "an imported account has more than 5 second factors";
       } else {
-        femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
-        for (size_t j = 0U; j < factors.u.array_val.count; j++) {
-          ids[j] = auth_json_str_member(&factors.u.array_val.items[j], "mfaEnrollmentId");
-        }
-        if (auth_import_duplicate_factor_ids(ids, factors.u.array_val.count)) {
-          refusal = "an imported second factor has an empty enrollment id, or two share one";
-        }
+        refusal = auth_batch_stored_factor_refusal(factors.u.array_val.items, factors.u.array_val.count);
       }
     }
     if (refusal != NULL) {
