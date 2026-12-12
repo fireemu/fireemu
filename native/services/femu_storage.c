@@ -6957,8 +6957,7 @@ static bool se_pre_refuse(se_ctx_t *c, se_pre_outcome_t outcome, bool media) {
   return se_prod_gcs_err(c, 412U, femu_slice_from_cstr(k_msg), "conditionNotMet", "header", "If-Match");
 }
 
-/* A number parameter under strict (`u64_param`, Rust's `u64::from_str`): `false` after the 400 for a value that is no
- * number. */
+/* GCS generation selectors use Rust's u64::from_str rules in both profiles. */
 static bool se_u64_param(se_ctx_t *c, const char *key, bool *has, uint64_t *value) {
   femu_slice_t raw;
   *has = se_q(c, key, &raw);
@@ -7513,7 +7512,7 @@ static bool se_gcs_copy(se_ctx_t *c,
    * (reference `gcs_copy`: `precondition_named(.., "ifSource")`, `precondition`); the official emulator reads none. */
   se_pre_t source_pre, dst_pre;
   if (!se_preconditions(c, "ifSource", &source_pre) || !se_preconditions(c, "if", &dst_pre)) return true;
-  if (c->strict && !se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
+  if (!se_u64_param(c, "sourceGeneration", &has_source_gen, &source_gen)) return true;
   /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
   if (!(has_source_gen ? se_load_generation(c, src_bucket, src_name, source_gen, &src, &found)
                        : se_load(c, src_bucket, src_name, &src, &found))) {

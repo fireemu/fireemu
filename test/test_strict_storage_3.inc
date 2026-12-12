@@ -715,11 +715,53 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_delete(void) {
   s2_close(&s);
 }
 
-/* Ports `copy_resumable_and_multipart_overwrites_archive_too` (storage_versioning.rs:424, strict) and
- * `copy_and_rewrite_can_read_a_noncurrent_source_generation` (550). */
-static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_copy(void) {
+/* The Rust versioning suite restores a previous generation and rewrites the displaced one in both profiles. */
+static void s3_copy_source_generation(bool strict) {
   s2_env_t s;
   char q[64], want[128], target[256];
+  s3_open_profile(&s, strict);
+  s3_set_versioning(&s, true);
+  /* Restoring an old generation: copy it over the live name. */
+  uint64_t one = s3_upload(&s, "o.txt", "one");
+  uint64_t two = s3_upload(&s, "o.txt", "two");
+  (void)s3_drain();
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64, one);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  uint64_t restored = s3_gen_of(s3_body(&s));
+  CHECK(restored > two && !s3_has(&s, "timeDeleted"));
+  CHECK(s3_media_is(&s, "o.txt", "", "one"));
+  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, restored, two);
+  CHECK(s3_events_are(want));
+  /* The source version is still there, and a rewrite reads it too. */
+  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), one), "one"));
+  snprintf(target, sizeof(target), S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/copy.txt?sourceGeneration=%" PRIu64, two);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#rewriteResponse") && s3_str_is(&s, "resource.size", "3"));
+  CHECK(!s3_has(&s, "resource.timeDeleted"));
+  CHECK(strict ? s3_str_is(&s, "resource.owner.entity", "user-fireemu") : !s3_has(&s, "resource.owner"));
+  CHECK(s3_media_is(&s, "copy.txt", "", "two"));
+  /* A generation that never existed is not found and changes nothing; one that is no number is a 400. */
+  (void)s3_drain();
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=424242", "{}") == 404U);
+  CHECK(s3_events_are(""));
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=-1", "{}") == 400U);
+  CHECK(s3_str_is(&s, "error.message", "invalid sourceGeneration: \"-1\""));
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=", "{}") == 400U);
+  CHECK(s3_events_are(""));
+  CHECK(s3_object(&s, "GET", "x.txt", "", "") == 404U);
+  CHECK(s3_object(&s, "GET", "o.txt", "", "") == 200U && s3_gen_of(s3_body(&s)) == restored);
+  /* Without a live source, a numbered rewrite can still read the archived bytes. */
+  CHECK(s3_object(&s, "DELETE", "o.txt", "", "") == 204U);
+  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/copy.txt", "{}") == 404U);
+  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
+  CHECK(s3_media_is(&s, "copy.txt", "", "two"));
+  s2_close(&s);
+}
+
+/* Ports `copy_resumable_and_multipart_overwrites_archive_too` (storage_versioning.rs:424, strict). */
+static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_copy(void) {
+  s2_env_t s;
+  char want[128];
   s3_open(&s);
   s3_set_versioning(&s, true);
   uint64_t src = s3_upload(&s, "src.txt", "source");
@@ -740,33 +782,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_copy(void) {
   uint64_t dst3 = s3_gen_of(s3_body(&s));
   snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, dst3, dst2);
   CHECK(s3_events_are(want));
-
-  /* Restoring an old generation: copy it over the live name. */
-  uint64_t one = s3_upload(&s, "o.txt", "one");
-  uint64_t two = s3_upload(&s, "o.txt", "two");
-  (void)s3_drain();
-  snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64, one);
-  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
-  uint64_t restored = s3_gen_of(s3_body(&s));
-  CHECK(restored != one && !s3_has(&s, "timeDeleted"));
-  CHECK(s3_media_is(&s, "o.txt", "", "one"));
-  snprintf(want, sizeof(want), "finalized:%" PRIu64 " archived:%" PRIu64, restored, two);
-  CHECK(s3_events_are(want));
-  /* The source version is still there, and a rewrite reads it too. */
-  CHECK(s3_media_is(&s, "o.txt", s3_gq(q, sizeof(q), one), "one"));
-  snprintf(target, sizeof(target), S3_B "/o/o.txt/rewriteTo/b/" S3_BUCKET "/o/copy.txt?sourceGeneration=%" PRIu64, two);
-  CHECK(s3_call(&s, "POST", target, "{}") == 200U);
-  CHECK(s3_str_is(&s, "kind", "storage#rewriteResponse") && s3_str_is(&s, "resource.size", "3"));
-  CHECK(s3_str_is(&s, "resource.owner.entity", "user-fireemu"));
-  CHECK(s3_media_is(&s, "copy.txt", "", "two"));
-  /* A generation that never existed is not found and changes nothing; one that is no number is a 400. */
-  (void)s3_drain();
-  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=424242", "{}") == 404U);
-  CHECK(s3_events_are(""));
-  CHECK(s3_call(&s, "POST", S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/x.txt?sourceGeneration=-1", "{}") == 400U);
-  CHECK(s3_str_is(&s, "error.message", "invalid sourceGeneration: \"-1\""));
-  CHECK(s3_object(&s, "GET", "x.txt", "", "") == 404U);
   s2_close(&s);
+
+  s3_copy_source_generation(true);
+  s3_copy_source_generation(false);
 
   /* The emulator profile: no owner member (`a_copy_or_rewrite_names_its_owner_in_strict_only`, 1292). */
   s3_open_profile(&s, false);
