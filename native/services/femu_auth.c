@@ -4502,13 +4502,18 @@ static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, b
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  femu_json_err_t parsed = femu_json_parse(copy, arena, claims);
+  const femu_json_parse_opts_t input = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
+  femu_json_err_t parsed = femu_json_parse_ex(copy, arena, input, claims, NULL);
   if (parsed == FEMU_JSON_ERR_OOM) return "";
-  if (parsed != FEMU_JSON_OK) {
-    const char *message = auth_malformed_custom_attributes(text, arena);
-    return message != NULL ? message : "";
-  }
-  if (claims->kind != FEMU_JSON_OBJECT) {
+  if (parsed != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) {
+    /* Rust formats a second parse of the rejected text using serde_json, including unsigned integers and -0. */
+    const femu_json_parse_opts_t diagnostic = {127U, false};
+    femu_json_err_t detail = femu_json_parse_preserve_number_kinds_ex(copy, arena, diagnostic, claims);
+    if (detail == FEMU_JSON_ERR_OOM) return "";
+    if (detail != FEMU_JSON_OK) {
+      const char *message = auth_malformed_custom_attributes(text, arena);
+      return message != NULL ? message : "";
+    }
     static const char kNotObject[] = "INVALID_CLAIMS : Not a JSON Object: ";
     femu_slice_t shown;
     if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return "";
@@ -4527,14 +4532,6 @@ static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, b
     char *message = (char *)femu_arena_alloc(arena, name.len + 24U);
     if (message == NULL) return "";
     snprintf(message, name.len + 24U, "FORBIDDEN_CLAIM : %.*s", (int)name.len, (const char *)name.ptr);
-    return message;
-  }
-  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) {
-    if (!batch) return "CLAIMS_TOO_LARGE";
-    char *message = (char *)femu_arena_alloc(arena, 192U);
-    if (message == NULL) return "";
-    snprintf(message, 192U, "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u (InclusiveMaximum, BoundaryConformance)",
-             text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
     return message;
   }
   user->custom_claims = claims;
@@ -5619,6 +5616,12 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
     const femu_slice_t fields[] = {p->provider_id, p->raw_id, p->email, p->display_name, p->photo_url};
     const char *error = auth_federated_text_error(fields);
     if (error != NULL) return error + sizeof("INVALID_ARGUMENT : ") - 1U;
+  }
+  /* The store checks the size after identity conflicts and profile validation. */
+  if (femu_auth_attributes_input(rec->custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
+    snprintf(why, why_cap, "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u (InclusiveMaximum, BoundaryConformance)",
+             rec->custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
+    return why;
   }
   return NULL;
 }
@@ -11955,6 +11958,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
 
+    femu_slice_t attributes;
+    if (!auth_opt_str(&jb, "customAttributes", &attributes)) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : customAttributes must be a string", AUTH_OUT);
+    }
+    const char *claims_refusal = auth_account_claims(attributes, arena, false, &urec);
+    if (claims_refusal != NULL && claims_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+    if (claims_refusal != NULL) return auth_reply_invalid(arena, claims_refusal, AUTH_OUT);
+
     femu_slice_t old_email = urec.email;
     femu_slice_t old_phone = urec.phone_number;
     auth_idp_info_t old_provs[FEMU_AUTH_MAX_PROVIDERS];
@@ -12135,14 +12146,6 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       auth_mark_password_set(&urec, now);
     }
 
-    femu_slice_t attributes;
-    if (!auth_opt_str(&jb, "customAttributes", &attributes)) {
-      return auth_reply_invalid(arena, "INVALID_ARGUMENT : customAttributes must be a string", AUTH_OUT);
-    }
-    const char *claims_refusal = auth_account_claims(attributes, arena, false, &urec);
-    if (claims_refusal != NULL && claims_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
-    if (claims_refusal != NULL) return auth_reply_invalid(arena, claims_refusal, AUTH_OUT);
-
     /* The deletions (`update`): the address after a new one was set, so both go (`clear_email`), with its
      * verification, which the administrator's removal keeps when it was true and the request's `emailVerified`
      * still sets; the password before a new one is set, so a new one stays (`clear_password`). */
@@ -12206,6 +12209,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (femu_btree_get(&svc->auth_store, lk, &link_owner) && !femu_slice_eq(link_owner, uid)) {
         return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", AUTH_OUT);
       }
+    }
+
+    if (femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
+      return auth_reply_invalid(arena, "CLAIMS_TOO_LARGE", AUTH_OUT);
     }
 
     /* A new password or address ends the sessions issued before it (`update`: `implicit_revocation`), and
