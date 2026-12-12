@@ -355,6 +355,12 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
     code = FEMU_GRPC_INTERNAL;
     (void)femu_services_listen_stream_step(&st->srv->services, listen->stream, femu_wc_session_authorization(s),
                                            pb, now, arena, &code, &message, &framed, &len);
+    if (code == FEMU_GRPC_RESOURCE_EXHAUSTED) {
+      /* A Listen target limit follows all accepted maps. Access refusals still discard pending data. */
+      femu_wc_session_fail(hub, s, code, message, now_ms);
+      free(framed);
+      return;
+    }
   } else {
     (void)femu_services_listen_stream_sync(&st->srv->services, listen->stream, now, arena, &code, &message, &framed, &len);
   }
