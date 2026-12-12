@@ -1,0 +1,8 @@
+# pict-order: 3
+Profile: strict, emulator
+Write: patch, put, firebase, multipart, gcsResumable, fbResumable
+Type: absent, empty, normal, null
+Read: gcs, firebase, download
+Response: metadata, media
+Range: whole, partial
+IF [Write] IN {"multipart", "gcsResumable", "fbResumable"} THEN [Type] = "empty";

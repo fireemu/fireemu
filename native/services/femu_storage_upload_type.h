@@ -54,4 +54,11 @@ static inline bool femu_storage_upload_txt(_array const uint8_t *name, size_t en
          (second == 'x' || second == 'X') && (last == 't' || last == 'T');
 }
 
+/* Old unmarked records used a zero-length type for an unset field. */
+static inline bool femu_storage_default_content_type(bool marked_empty, size_t length)
+  _ensures(return == (!marked_empty && length == 0U))
+{
+  return !marked_empty && length == 0U;
+}
+
 #endif
