@@ -265,7 +265,7 @@ diff-test-firestore-pipeline: build/femu_cli
 diff-test-public-rest: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
-	for name in control_browser_refusal auth_signup_display firestore_rest_names firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_default_capture storage_declared_bucket storage_selected_listener storage_config_port pubsub_rest_unsigned pubsub_named_control; do \
+	for name in control_browser_refusal auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_config_port pubsub_rest_unsigned pubsub_named_control; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
@@ -280,6 +280,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli; \
 	python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 
 bench: build/femu_cli
