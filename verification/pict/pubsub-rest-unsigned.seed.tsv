@@ -63,3 +63,15 @@ Strict	CreateDeadLetter	AboveAttempts
 Strict	PatchDeadLetter	MinimumAttempts
 Strict	PatchDeadLetter	MaximumAttempts
 Strict	PatchDeadLetter	AboveAttempts
+Emulator	Create	NegativeZero
+Emulator	Patch	NegativeZero
+Emulator	CreateDeadLetter	NegativeZero
+Emulator	PatchDeadLetter	NegativeZero
+Emulator	Modify	NegativeZero
+Emulator	Pull	NegativeZero
+Strict	Create	NegativeZero
+Strict	Patch	NegativeZero
+Strict	CreateDeadLetter	NegativeZero
+Strict	PatchDeadLetter	NegativeZero
+Strict	Modify	NegativeZero
+Strict	Pull	NegativeZero

@@ -138,8 +138,11 @@ static inline femu_json_err_t femu_json_parse(femu_slice_t input,
 femu_json_err_t femu_json_parse_unsigned(femu_slice_t input, femu_arena_t *arena, femu_json_parse_opts_t opts,
                                          femu_json_val_t *out_root);
 
-/* The default grammar and depth limit with two extra numeric representations for GCS metadata.
- * Bare -0 is negative binary64 zero. Bare positive integers above INT64_MAX through UINT64_MAX are unsigned. */
+/* Keep bare -0 as negative binary64 zero and preserve non-negative integers through UINT64_MAX with the caller's options. */
+femu_json_err_t femu_json_parse_preserve_number_kinds_ex(femu_slice_t input, femu_arena_t *arena,
+                                                       femu_json_parse_opts_t opts, femu_json_val_t *out_root);
+
+/* Preserve number kinds with the default grammar and depth limit. */
 femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
 
 /* Compare copies of members from the same parsed object by the first occurrence of each key.

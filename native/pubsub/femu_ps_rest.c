@@ -2297,7 +2297,7 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     femu_ps_buf_init(&why);
     bool valid = femu_ps_serde_json_check(request->body, &why);
     femu_json_parse_opts_t opts = {FEMU_PS_SERDE_MAX_DEPTH + 1U, false};
-    femu_json_err_t e = valid ? femu_json_parse_unsigned(request->body, &c->arena, opts, &body) : FEMU_JSON_OK;
+    femu_json_err_t e = valid ? femu_json_parse_preserve_number_kinds_ex(request->body, &c->arena, opts, &body) : FEMU_JSON_OK;
     if (e == FEMU_JSON_ERR_OOM || why.failed) {
       femu_ps_buf_free(&why);
       fail_oom(c);

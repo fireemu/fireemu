@@ -841,6 +841,11 @@ femu_json_err_t femu_json_parse_unsigned(femu_slice_t input, femu_arena_t *arena
   return parse_document(input, arena, opts, true, false, out_root, NULL);
 }
 
+femu_json_err_t femu_json_parse_preserve_number_kinds_ex(femu_slice_t input, femu_arena_t *arena,
+                                                       femu_json_parse_opts_t opts, femu_json_val_t *out_root) {
+  return parse_document(input, arena, opts, true, true, out_root, NULL);
+}
+
 femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root) {
   const femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH, false};
   return parse_document(input, arena, opts, true, true, out_root, NULL);
