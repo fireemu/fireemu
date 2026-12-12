@@ -932,6 +932,11 @@ function isIdentityEvent(type) {
   return ["beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"].some(suffix => type.endsWith(suffix));
 }
 
+function scheduleTimeZone(value) {
+  const zone = resolveVal(value);
+  return zone && !isEndpointResetValue(zone) ? String(zone) : undefined;
+}
+
 function describeV1Event(base, type, resource, schedule, retry) {
   const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
   if (fsMatch) {
@@ -979,7 +984,7 @@ function describeV1Event(base, type, resource, schedule, retry) {
   }
   if (schedule) {
     const schedStr = String(resolveVal(schedule.schedule) || "");
-    const tzStr = schedule.timeZone ? String(resolveVal(schedule.timeZone)) : undefined;
+    const tzStr = scheduleTimeZone(schedule.timeZone);
     return {
       ...base,
       generation: 1,
@@ -1154,14 +1159,14 @@ function describeFunction(name, entryPoint, fn) {
       const retry =
         generation !== 1 &&
         (Number(resolveVal(rc.retryCount) || 0) > 0 || Number(resolveVal(rc.maxRetrySeconds) || 0) > 0);
-      const tz = resolveVal(st.timeZone);
+      const tz = scheduleTimeZone(st.timeZone);
       return {
         ...base,
         retry,
         trigger: {
           type: "schedule",
           schedule: String(resolveVal(st.schedule) || ""),
-          ...(tz ? { timeZone: String(tz) } : {}),
+          ...(tz ? { timeZone: tz } : {}),
         },
       };
     }
