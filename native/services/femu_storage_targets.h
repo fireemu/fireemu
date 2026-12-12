@@ -37,19 +37,24 @@ static inline femu_slice_t femu_storage_binding_name(const femu_storage_binding_
   return femu_slice_from_bytes(binding->name, binding->len);
 }
 
-static inline const femu_cel_ruleset_t *femu_storage_target_rules(const femu_storage_targets_t *targets,
-                                                                  femu_slice_t bucket) {
-  if (targets == NULL) return NULL;
-  uint32_t lo = 0U, hi = targets->count;
+static inline const femu_cel_ruleset_t *femu_storage_lookup_rules(const femu_storage_binding_t *bindings, uint32_t count,
+                                                                  femu_cel_ruleset_t *const *rules, femu_slice_t bucket) {
+  uint32_t lo = 0U, hi = count;
   while (lo < hi) {
     uint32_t mid = femu_storage_target_midpoint(lo, hi);
-    const femu_storage_binding_t *binding = &targets->bindings[mid];
+    const femu_storage_binding_t *binding = &bindings[mid];
     int cmp = femu_slice_cmp(bucket, femu_storage_binding_name(binding));
-    if (cmp == 0) return targets->rules[binding->target];
+    if (cmp == 0) return rules[binding->target];
     if (cmp < 0) hi = mid;
     else lo = mid + 1U;
   }
   return NULL;
+}
+
+static inline const femu_cel_ruleset_t *femu_storage_target_rules(const femu_storage_targets_t *targets,
+                                                                  femu_slice_t bucket) {
+  if (targets == NULL) return NULL;
+  return femu_storage_lookup_rules(targets->bindings, targets->count, targets->rules, bucket);
 }
 
 #endif
