@@ -17,14 +17,18 @@ def exercise(host, index, case):
     assert request(host, "POST", original, b"before", {"Content-Type": "image/png"})[0] == 200
     headers = {"Content-Type": "multipart/related; boundary=TypeBoundary"}
     path = f"/upload{GCS}?uploadType=multipart&name={name}"
+    if case["Fallback"] == "yes":
+        headers["x-upload-content-type"] = "application/pdf"
     if case["Route"] == "firebase":
         headers["x-goog-upload-protocol"] = "multipart"
         path = f"{FIREBASE}?name={name}"
     fields = {"name": name}
     if case["Declared"] != "absent":
-        fields["contentType"] = "application/xml" if case["Declared"] == "explicit" else ""
+        fields["contentType"] = {"explicit": "application/xml", "null": None, "empty": ""}[case["Declared"]]
     metadata = header(case["Metadata"], "application/json")
-    media = header(case["Data"], "image/jpeg")
+    variants = {"one": "x", "atLimit": "x" * 255, "aboveLimit": "x" * 256}
+    kind = case["Data"]
+    media = header("valid" if kind in variants else kind, variants.get(kind, "image/jpeg"))
     body = (f"--TypeBoundary\r\n{metadata}\r\n{json.dumps(fields)}\r\n"
             f"--TypeBoundary\r\n{media}\r\nafter\r\n--TypeBoundary--\r\n").encode()
     status, reply, data = request(host, "POST", path, body, headers)
