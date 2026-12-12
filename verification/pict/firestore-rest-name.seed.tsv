@@ -1,0 +1,14 @@
+Operation	Name	Profile
+Commit	Collection	emulator
+BatchGet	Collection	emulator
+BatchGet	Parent	emulator
+Commit	Dot	emulator
+Commit	DotDot	emulator
+Commit	Reserved	emulator
+Commit	ReservedCollection	emulator
+Commit	Long	emulator
+Delete	Collection	emulator
+Commit	Limit	emulator
+Commit	Normal	emulator
+Commit	Control	strict
+Delete	Collection	strict

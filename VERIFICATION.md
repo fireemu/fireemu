@@ -500,3 +500,7 @@ The GCS upload collection interprets DELETE as session cancellation on both list
 ### Structured query refusal diagnostics
 
 The public differential test replays 20 Rust conformance requests over REST under the strict and emulator profiles. It compares HTTP status, service code, status name and message for invalid collection selectors, filters, field paths, document-key comparisons, ordering and aggregation clauses. Run `python3 test/differential/firestore_query_diagnostics.py build/femu_cli /path/to/fireemu /path/to/firebase-emulator` to replay the 40 PICT rows. PAL/F* and CBMC check the cardinality predicate over all unsigned 64-bit counts for multiple collection selectors and absent aggregations. The public test covers the mapping from request JSON to those counts and the rendered diagnostic.
+
+### Firestore REST document name diagnostics
+
+PAL and F* verify the inclusive 8192-byte limit for quoting a resource name and the even index of collection segments in `native/services/femu_fs_document_name.h`. CBMC checks both predicates against independent expressions for arbitrary unsigned 64-bit inputs. These proofs cover the two scalar decisions. Name splitting, diagnostic precedence, formatting, arena lifetimes and routing remain in the C trust boundary. Run `python3 -B test/differential/firestore_rest_names.py build/femu_cli ~/work/firebase-emulator/target/debug/fireemu` to compare both REST profiles with Rust on PICT rows, byte boundaries and randomized invalid names, including document readback after rejected writes.
