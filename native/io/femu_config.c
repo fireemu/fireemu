@@ -780,30 +780,7 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *s = member(root, "storage");
   if (s == NULL) return true;
   if (s->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage must be an object, found %s", kind_phrase(s));
-  if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
-  const femu_json_val_t *rules = member(s, "rules");
-  if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
-  /* The reference's reading order (`inspect_json`): buckets, defaultBucket, publicBuckets, cors, signedUrlKeys. */
-  if (!read_storage_buckets(c, s, "buckets", FEMU_STORAGE_LIST_BUCKETS) || !read_storage_default_bucket(c, s) ||
-      !read_storage_buckets(c, s, "publicBuckets", FEMU_STORAGE_LIST_PUBLIC_BUCKETS) || !read_storage_cors(c, s) ||
-      !read_storage_signed_url_keys(c, s)) {
-    return false;
-  }
-  const femu_json_val_t *v = member(s, "undeclaredBuckets");
-  if (v != NULL) {
-    static const char *const k_modes[] = {"create", "warn", "refuse"};
-    size_t mode = COUNT_OF(k_modes);
-    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
-      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr(k_modes[i]))) mode = i;
-    }
-    if (mode == COUNT_OF(k_modes)) return cfg_fail(c, "storage.undeclaredBuckets must be \"create\", \"warn\" or \"refuse\"");
-    /* The emulator profile creates every bucket on first use, as the official emulator does. */
-    if (mode != 0U && p->kind != FEMU_PROFILE_STRICT) {
-      return cfg_fail(c, "storage.undeclaredBuckets \"%s\" requires the strict profile", k_modes[mode]);
-    }
-    p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
-  }
+  /* inspect_json checks byte limits before buckets and their policies, regardless of document order. */
   const femu_json_val_t *max_object = member(s, "maxObjectBytes");
   if (max_object != NULL) {
     if (max_object->kind != FEMU_JSON_INT64 || max_object->u.int64_val < 1 ||
@@ -828,6 +805,29 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (spill != NULL && femu_config_unsigned_number(spill, 1U, UINT64_MAX, &p->storage_spill_object_bytes) != FEMU_CONFIG_NUMBER_OK) {
     return cfg_fail(c, "storage.spillObjectBytes must be a whole number of bytes, at least 1");
   }
+  if (!read_storage_buckets(c, s, "buckets", FEMU_STORAGE_LIST_BUCKETS) || !read_storage_default_bucket(c, s) ||
+      !read_storage_buckets(c, s, "publicBuckets", FEMU_STORAGE_LIST_PUBLIC_BUCKETS) || !read_storage_cors(c, s) ||
+      !read_storage_signed_url_keys(c, s)) {
+    return false;
+  }
+  const femu_json_val_t *v = member(s, "undeclaredBuckets");
+  if (v != NULL) {
+    static const char *const k_modes[] = {"create", "warn", "refuse"};
+    size_t mode = COUNT_OF(k_modes);
+    for (size_t i = 0U; v->kind == FEMU_JSON_STRING && i < COUNT_OF(k_modes); i++) {
+      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr(k_modes[i]))) mode = i;
+    }
+    if (mode == COUNT_OF(k_modes)) return cfg_fail(c, "storage.undeclaredBuckets must be \"create\", \"warn\" or \"refuse\"");
+    /* The emulator profile creates every bucket on first use, as the official emulator does. */
+    if (mode != 0U && p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "storage.undeclaredBuckets \"%s\" requires the strict profile", k_modes[mode]);
+    }
+    p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_STORAGE_UNDECLARED_BUCKETS;
+  }
+  if (!check_known(c, "storage", s, k_storage_keys, COUNT_OF(k_storage_keys))) return false;
+  const femu_json_val_t *rules = member(s, "rules");
+  if (rules != NULL && !read_path(c, "storage.rules", rules, c->cfg->storage_rules)) return false;
   static const char *const k_read[] = {"rules", "undeclaredBuckets", "buckets", "defaultBucket", "publicBuckets",
                                        "cors", "signedUrlKeys", "maxObjectBytes", "maxStoredBytes",
                                        "bufferedBodyBudgetBytes", "spillObjectBytes"};

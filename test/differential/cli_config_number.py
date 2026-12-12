@@ -35,7 +35,31 @@ def document(section, field, token, fmt="json", profile="default"):
     return fmt, text, f"{section}.{field}"
 
 
+def storage_cases():
+    table = TABLE.with_name("cli-config-number-storage.tsv")
+    with table.open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            size, other = row["Size"], row["Other"]
+            number = {"zero": 0, "negative": -1, "string": "12"}[row["Value"]]
+            invalid = False if other == "rules" else "invalid"
+            settings = {size: number, other: invalid}
+            if row["Layout"] == "toml":
+                text = "schemaVersion = 1\n[storage]\n" + "".join(
+                    f"{key} = {json.dumps(value)}\n" for key, value in settings.items())
+                yield "toml", text, f"storage.{size}"
+            else:
+                if row["Layout"] == "sizeLast":
+                    settings = {other: invalid, size: number}
+                yield "json", json.dumps(dict(schemaVersion=1, storage=settings)), f"storage.{size}"
+
+    sizes = ("maxObjectBytes", "bufferedBodyBudgetBytes", "maxStoredBytes", "spillObjectBytes")
+    for index, size in enumerate(sizes):
+        settings = {key: 0 for key in reversed(sizes[index:])}
+        yield "json", json.dumps(dict(schemaVersion=1, storage=settings)), f"storage.{size}"
+
+
 def cases():
+    yield from storage_cases()
     with TABLE.open(newline="") as source:
         for row in csv.DictReader(source, delimiter="\t"):
             field = row["Field"]
@@ -90,6 +114,7 @@ def check_notes(native, reference, directory):
     table = TABLE.with_name("cli-config-number-notes.tsv")
     with table.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    rows.extend({"Format": fmt, "Note": "none", "Result": "storage"} for fmt in ("json", "toml"))
     for row in rows:
         settings = {"daemon": {"httpPort": 65536 if row["Result"] == "port" else 0}}
         if row["Note"] in ("firestore", "both"):
@@ -100,6 +125,9 @@ def check_notes(native, reference, directory):
             settings.setdefault("functions", {})["maxGlobalConcurrency"] = 0
         if row["Result"] == "appcheck":
             settings["appCheck"] = {"tokenTtlSeconds": 0}
+        if row["Result"] == "storage":
+            settings["storage"] = dict(maxObjectBytes=1024, bufferedBodyBudgetBytes=8192, maxStoredBytes=4096,
+                                       spillObjectBytes=2048, defaultBucket="both", buckets=["demo-storage"])
         path = directory / ("fireemu." + row["Format"])
         if row["Format"] == "json":
             path.write_text(json.dumps(dict(schemaVersion=1, **settings)))
@@ -108,13 +136,14 @@ def check_notes(native, reference, directory):
                 f"{name}.{key} = {json.dumps(value)}\n"
                 for name, options in settings.items() for key, value in options.items()))
         ready = directory / "ready.json"
+        service = "storage" if row["Result"] == "storage" else "auth"
         for binary in (reference, native):
             ready.unlink(missing_ok=True)
-            args = ["up", "--config", path, "--owner-stdin", "--only", "auth", "--ready-file", ready,
+            args = ["up", "--config", path, "--owner-stdin", "--only", service, "--ready-file", ready,
                     "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
             if binary == reference:
                 args += ["--hub-port", "0", "--ui-port", "0", "--logging-port", "0", "--eventarc-port", "0"]
-            if row["Result"] != "accepted":
+            if row["Result"] not in ("accepted", "storage"):
                 if binary == reference:
                     expected = outcome(reference, ["config", "show", "--json", "--config", path], None)
                     assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {path}: ".encode()), row
@@ -167,6 +196,8 @@ def main(native, reference):
                     failures.append((text, expected, actual))
             else:
                 assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {path}: ".encode()), (text, expected)
+                if key.startswith("storage.") and key.split(".")[1] in FIELDS:
+                    assert expected[2].startswith(f"error: {path}: {key} ".encode()), (text, key, expected)
                 if actual != expected:
                     failures.append((text, expected, actual))
                     continue

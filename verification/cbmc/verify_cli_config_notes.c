@@ -14,6 +14,16 @@ static void check_note(void *context, const char *text) {
 }
 
 void proof_cli_config_notes(void) {
+  uint8_t bytes[3];
+  size_t start = nondet_count();
+  __CPROVER_assume(start < sizeof(bytes));
+  size_t expected = sizeof(bytes);
+  for (size_t i = 0U; i < sizeof(bytes); ++i) {
+    bytes[i] = (uint8_t)nondet_count();
+    if (i >= start && bytes[i] == 0U && expected == sizeof(bytes)) expected = i + 1U;
+  }
+  assert(femu_config_note_next(bytes, sizeof(bytes), start) == expected);
+
   femu_ps_buf_t pending;
   femu_ps_buf_init(&pending);
   unsigned sent = 0U;
