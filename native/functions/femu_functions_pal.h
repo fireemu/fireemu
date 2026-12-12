@@ -18,6 +18,15 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+static inline uint32_t femu_fn_task_attempts(bool production, bool specified, uint32_t parsed)
+  _ensures(specified ==> return == parsed)
+  _ensures(!specified && production ==> return == 100)
+  _ensures(!specified && !production ==> return == 3)
+{
+  if (specified) return parsed;
+  return production ? 100U : 3U;
+}
+
 static inline bool femu_fn_outbox_can_admit(uint32_t active_records,
                                             uint32_t add_records,
                                             uint64_t active_bytes,

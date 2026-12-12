@@ -341,6 +341,14 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
                                          int64_t anchor_now_ms,
                                          char *err_buf,
                                          size_t err_cap);
+bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
+                                  bool configured_manifest, bool production_defaults,
+                                  const char *manifest_json,
+                                  size_t manifest_len,
+                                  const char *default_bucket,
+                                  int64_t anchor_now_ms,
+                                  char *err_buf,
+                                  size_t err_cap);
 /* A canonical manifest file uses `concurrency`; the worker protocol reports separate values. */
 bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
                                                    const char *manifest_json,

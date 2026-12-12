@@ -956,7 +956,21 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->functions_task_dispatch_deadline_seconds = c->cfg->functions_task_deadline_seconds;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_DISPATCH_DEADLINE_SECONDS;
   }
-  static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds",
+  const femu_json_val_t *defaults = member(f, "taskRetryDefaults");
+  if (defaults != NULL) {
+    bool production = defaults->kind == FEMU_JSON_STRING &&
+                      femu_slice_eq(defaults->u.str_val, femu_slice_from_cstr("production"));
+    if (!production && (defaults->kind != FEMU_JSON_STRING ||
+                        !femu_slice_eq(defaults->u.str_val, femu_slice_from_cstr("emulated")))) {
+      return cfg_fail(c, "functions.taskRetryDefaults must be \"emulated\" or \"production\"");
+    }
+    if (production && p->kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.taskRetryDefaults \"production\" requires the strict profile");
+    }
+    p->functions_task_retry_defaults_production = production;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_DEFAULTS;
+  }
+  static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
                                       "maxGlobalConcurrency"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;

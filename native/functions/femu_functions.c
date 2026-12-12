@@ -2370,12 +2370,14 @@ static uint64_t fn_task_duration_ms(double seconds) {
   return rounded >= 0x1p64 ? UINT64_MAX : (uint64_t)rounded;
 }
 
-static bool fn_read_task_queue(const femu_json_val_t *trigger, femu_fn_task_queue_options_t *out) {
+static bool fn_read_task_queue(const femu_json_val_t *trigger, bool production, femu_fn_task_queue_options_t *out) {
   const femu_json_val_t *retry = fn_jget(trigger, "retryConfig");
   const femu_json_val_t *rate = fn_jget(trigger, "rateLimits");
+  const femu_json_val_t *limit = fn_jget(retry, "maxAttempts");
   double retry_seconds = fn_task_number(retry, "maxRetrySeconds", NAN);
   *out = (femu_fn_task_queue_options_t){
-      .max_attempts = fn_task_count(fn_task_number(retry, "maxAttempts", 3.0)),
+      .max_attempts = femu_fn_task_attempts(production, limit != NULL && limit->kind != FEMU_JSON_NULL,
+                                            fn_task_count(fn_task_number(retry, "maxAttempts", 3.0))),
       .max_retry_ms = fn_task_duration_ms(retry_seconds),
       .has_max_retry_ms = !isnan(retry_seconds),
       .max_backoff_ms = fn_task_duration_ms(fn_task_number(retry, "maxBackoffSeconds", 3600.0)),
@@ -2442,8 +2444,8 @@ static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
   return false;
 }
 
-static bool fn_load_manifest_json(femu_fn_registry_t *reg,
-                                  bool configured_manifest,
+bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
+                                  bool configured_manifest, bool production_defaults,
                                   const char *manifest_json,
                                   size_t manifest_len,
                                   const char *default_bucket,
@@ -2695,7 +2697,7 @@ static bool fn_load_manifest_json(femu_fn_registry_t *reg,
       }
     } else if (strcmp(ttype, "tasks") == 0) {
       def->kind = FEMU_FN_TRIG_TASKS;
-      if (!fn_read_task_queue(trig, &def->task_queue)) {
+      if (!fn_read_task_queue(trig, production_defaults, &def->task_queue)) {
         fn_set_err(err_buf, err_cap, "task queue %s has invalid rateLimits", def->name);
         goto fail;
       }
@@ -2738,7 +2740,7 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
                                         int64_t anchor_now_ms,
                                         char *err_buf,
                                         size_t err_cap) {
-  return fn_load_manifest_json(reg, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
+  return femu_fn_registry_load_worker(reg, false, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
 bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
@@ -2748,7 +2750,7 @@ bool femu_fn_registry_load_configured_manifest_json(femu_fn_registry_t *reg,
                                                    int64_t anchor_now_ms,
                                                    char *err_buf,
                                                    size_t err_cap) {
-  return fn_load_manifest_json(reg, true, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
+  return femu_fn_registry_load_worker(reg, true, false, manifest_json, manifest_len, default_bucket, anchor_now_ms, err_buf, err_cap);
 }
 
 const femu_fn_def_t *femu_fn_registry_find(const femu_fn_registry_t *reg, const char *name) {
