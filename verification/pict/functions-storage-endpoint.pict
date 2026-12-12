@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Selection: selected, excluded
+Port: default, cli_auto, firebase_auto, cli_override
+Dotenv: absent, fixture

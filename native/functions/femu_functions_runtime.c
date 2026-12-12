@@ -10,6 +10,14 @@
 #include "femu_functions_ui_history.h"
 #include "femu_functions_activity.h"
 
+static inline uint16_t femu_fn_worker_storage_port(bool storage_disabled, uint16_t dedicated_port, uint16_t shared_port)
+  _ensures(storage_disabled ==> return == 0U)
+  _ensures(!storage_disabled ==> return == (dedicated_port != 0U ? dedicated_port : shared_port))
+{
+  if (storage_disabled) return 0U;
+  return dedicated_port != 0U ? dedicated_port : shared_port;
+}
+
 #ifndef C2PULSE
 
 #include <poll.h>
@@ -844,6 +852,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
   }
 
+  const uint16_t storage_port = femu_fn_worker_storage_port(
+      rt->srv->services.storage_disabled, rt->srv->bound_storage_port, rt->srv->bound_firestore_port);
+
   /* Build JSON object of `.secret.local` entries for `FIREEMU_LOCAL_SECRETS_JSON` */
   fn_dynbuf_t sec_json;
   fn_db_init(&sec_json, 128U);
@@ -868,7 +879,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       fn_db_put_json_str(&sec_json, e->key, strlen(e->key));
       fn_db_puts(&sec_json, ":");
       fn_db_put_json_str(&sec_json, e->value, strlen(e->value));
-    } else {
+    } else if (storage_port == 0U || strcmp(e->key, "STORAGE_EMULATOR_HOST") != 0) {
+      /* A selected emulator's endpoint takes precedence over dotenv. */
       size_t need = strlen(e->key) + 1U + strlen(e->value) + 1U;
       char *kv = (char *)malloc(need);
       if (kv) {
@@ -905,8 +917,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
-  snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
-  snprintf(fixed_vars[n_fixed++], 512U, "STORAGE_EMULATOR_HOST=http://127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
+  if (storage_port != 0U) {
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)storage_port);
+    snprintf(fixed_vars[n_fixed++], 512U, "STORAGE_EMULATOR_HOST=http://127.0.0.1:%u", (unsigned)storage_port);
+  }
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_FUNCTIONS_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_functions_port);
   if (rt->srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0U) {
     snprintf(fixed_vars[n_fixed++], 512U, "CLOUD_TASKS_EMULATOR_HOST=127.0.0.1:%u",
