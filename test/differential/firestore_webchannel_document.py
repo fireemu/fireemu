@@ -329,7 +329,10 @@ def check_unsupported(binary):
         subscription.forward({"database": DATABASE, "addTarget": {
             "targetId": 3, "query": {"parent": DATABASE + "/documents", "structuredQuery": {
                 "from": [{"collectionId": "items"}],
-                "where": {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "17"}}},
+                "where": {"compositeFilter": {"op": "AND", "filters": [
+                    {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "17"}}},
+                    {"fieldFilter": {"field": {"fieldPath": "n"}, "op": "EQUAL", "value": {"integerValue": "18"}}},
+                ]}},
             }},
         }})
         messages = subscription.poll()

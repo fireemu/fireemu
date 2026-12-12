@@ -1,0 +1,26 @@
+#ifndef FEMU_LISTEN_FILTER_H
+#define FEMU_LISTEN_FILTER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+#define FEMU_FILTER_READY 0U
+#define FEMU_FILTER_NO_PATH 1U
+#define FEMU_FILTER_BAD_OPERATOR 2U
+#define FEMU_FILTER_NO_VALUE 3U
+
+/* Check the complete wire number before narrowing it to the FieldFilter enum. */
+static inline uint32_t femu_listen_filter_operator(bool has_path, uint64_t op, bool has_value)
+  _ensures(!has_path ==> return == 1)
+  _ensures((has_path && (op == 0 || op > 10)) ==> return == 2)
+  _ensures((has_path && op > 0 && op <= 10) ==> (has_value ? return == 0 : return == 3))
+{
+  if (!has_path) return FEMU_FILTER_NO_PATH;
+  if (op == 0ULL || op > 10ULL) return FEMU_FILTER_BAD_OPERATOR;
+  if (!has_value) return FEMU_FILTER_NO_VALUE;
+  return FEMU_FILTER_READY;
+}
+
+#endif
