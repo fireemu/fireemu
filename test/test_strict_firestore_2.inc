@@ -1054,8 +1054,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_texts(void)
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
-      /* Strict: production's text; the emulator profile keeps its generic text. */
-      if (!sf2_query_refused_with(&c, k_cases[i].query, strict ? k_cases[i].message : "Invalid argument")) {
+      if (!sf2_query_refused_with(&c, k_cases[i].query, k_cases[i].message)) {
         fprintf(stderr, "case %zu (strict=%d)\n", i, strict);
         CHECK(false);
       }
@@ -1068,7 +1067,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_texts(void)
     char query[4096];
     snprintf(query, sizeof(query),
              "{" SF2_FROM ",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},\"op\":\"IN\",\"value\":%s}}}", values);
-    CHECK(sf2_query_refused_with(&c, query, strict ? "'IN' supports up to 30 comparison values." : "Invalid argument"));
+    CHECK(sf2_query_refused_with(&c, query, "'IN' supports up to 30 comparison values."));
     static const char k_six[] =
         "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"integerValue\":\"2\"},{\"integerValue\":\"3\"},"
         "{\"integerValue\":\"4\"},{\"integerValue\":\"5\"},{\"integerValue\":\"6\"}]}}";
@@ -1078,9 +1077,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_texts(void)
              "{\"fieldFilter\":{\"field\":{\"fieldPath\":\"b\"},\"op\":\"IN\",\"value\":%s}}]}}}",
              k_six, k_six);
     CHECK(sf2_query_refused_with(&c, query,
-                                 strict ? "Too many disjunctions after normalization. Result had 36 disjunctions which is "
-                                          "more than the maximum of 30"
-                                        : "Invalid argument"));
+                                 "Too many disjunctions after normalization. Result had 36 disjunctions which is more than the maximum of 30"));
     sf_close(&c);
   }
 }

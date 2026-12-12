@@ -2255,7 +2255,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
     st = sf3_post(&c, "runQuery", k_rows[i].body, &rb);
     if (st != k_rows[i].emulator) fprintf(stderr, "decode row %zu (emulator): %u\n", i, st);
     CHECK(st == k_rows[i].emulator);
-    if (st == 400U) CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, "Invalid argument") == 0);
+    if (st == 400U) CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, k_rows[i].strict) == 0);
     sf_close(&c);
   }
   /* A listing's page token holds the document name past the explicit order: the next page continues under both
@@ -2298,7 +2298,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       sf_close(&c);
       sf_open(&c, FEMU_PROFILE_EMULATOR);
       CHECK(sf3_post(&c, "runAggregationQuery", body, &rb) == 400U);
-      CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, "Invalid argument") == 0);
+      CHECK(sf3_error_message(rb, msg, sizeof(msg)) && strcmp(msg, k_want[i]) == 0);
       sf_close(&c);
     }
   }

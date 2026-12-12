@@ -8,6 +8,7 @@
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
+#include "femu_fs_query_cardinality.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_batch_write.h"
 #include "femu_rtdb_rest.h"
@@ -4906,11 +4907,19 @@ static bool fs_value_timestamps_in_range(const femu_value_t *v, uint32_t depth) 
 }
 
 /* A reference used as a document key must lie in the database the request addresses. */
-static bool fs_reference_in_database(const femu_value_t *v, femu_slice_t proj, femu_slice_t db) {
-  femu_doc_path_view_t vw;
-  return v->kind == FEMU_VAL_REFERENCE &&
-         femu_firestore_parse_document_path(v->u.slice_val, &vw) == FEMU_PATH_OK &&
-         femu_slice_eq(vw.project_id, proj) && femu_slice_eq(vw.database_id, db);
+static bool fs_reference_in_database(const femu_value_t *value, femu_slice_t project, femu_slice_t database,
+                                     femu_arena_t *arena, const char **why) {
+  femu_doc_path_view_t view;
+  if (value->kind != FEMU_VAL_REFERENCE ||
+      femu_firestore_parse_document_path(value->u.slice_val, &view) != FEMU_PATH_OK) {
+    *why = "__key__ filter value must be a Key";
+    return false;
+  }
+  if (femu_slice_eq(view.project_id, project) && femu_slice_eq(view.database_id, database)) return true;
+  *why = fs_fmt(arena, "The request was for database 'projects/%.*s/databases/%.*s' but was attempting to access database 'projects/%.*s/databases/%.*s'",
+                (int)project.len, (const char *)project.ptr, (int)database.len, (const char *)database.ptr,
+                (int)view.project_id.len, (const char *)view.project_id.ptr, (int)view.database_id.len, (const char *)view.database_id.ptr);
+  return false;
 }
 
 static bool fs_filter_is_leaf(const femu_query_filter_t *f) {
@@ -5021,13 +5030,9 @@ static bool fs_validate_filter_node(const femu_query_filter_t *f,
     /* "__key__ filter value must be a Key", and a key of this database. */
     if (wants_array) {
       for (size_t i = 0U; i < f->value.u.array_val.count; i++) {
-        if (!fs_reference_in_database(&f->value.u.array_val.items[i], proj, db)) {
-          *why = "__key__ filter value must be a Key";
-          return false;
-        }
+        if (!fs_reference_in_database(&f->value.u.array_val.items[i], proj, db, arena, why)) return false;
       }
-    } else if (!fs_reference_in_database(&f->value, proj, db)) {
-      *why = "__key__ filter value must be a Key";
+    } else if (!fs_reference_in_database(&f->value, proj, db, arena, why)) {
       return false;
     }
   }
@@ -5129,8 +5134,6 @@ static const char *fs_collection_id_refusal(femu_arena_t *arena, femu_slice_t id
   return NULL;
 }
 
-/* The shape of a query every profile refuses, INVALID_ARGUMENT; under the strict profile the refusal carries
- * production's text (`fs_fail`). */
 /* Whether `f` holds an `or` without sub-filters (bounded by the parsers' nesting limit). */
 static bool fs_filter_has_empty_or(const femu_query_filter_t *f) {
   if (f == NULL || (f->kind != FEMU_FILTER_AND && f->kind != FEMU_FILTER_OR)) return false;
@@ -5147,27 +5150,27 @@ static femu_svc_err_t validate_structured_query(femu_services_t *svc,
                                                 femu_slice_t proj,
                                                 femu_slice_t db) {
   if (!fs_collection_id_is_valid(q->collection_id)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_collection_id_refusal(arena, q->collection_id));
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_collection_id_refusal(arena, q->collection_id));
   }
   if (!fs_parent_doc_is_valid(q->parent_doc)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   fs_filter_census_t census;
   memset(&census, 0, sizeof(census));
   const char *why = NULL;
   if (!fs_validate_filter_node(q->where, proj, db, 0U, &census, arena, &why)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
   }
   /* Production refuses an empty `or`; an empty `and` constrains nothing (reference `query.rs` canonicalize_composite). */
   if (svc->profile.kind == FEMU_PROFILE_STRICT && fs_filter_has_empty_or(q->where)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Composite filter must have at least one sub-filter.");
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Composite filter must have at least one sub-filter.");
   }
   for (size_t i = 0U; i < q->order_count; i++) {
     if (!fs_field_path_is_valid(q->order_by[i].field_path)) {
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->order_by[i].field_path));
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->order_by[i].field_path));
     }
   }
   for (size_t i = 0U; i < q->select_mask.count; i++) {
     if (!fs_field_path_is_valid(q->select_mask.field_paths[i])) {
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->select_mask.field_paths[i]));
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_field_path_refusal(arena, q->select_mask.field_paths[i]));
     }
   }
   for (size_t i = 0U; i < q->start_at.value_count; i++) {
@@ -5177,31 +5180,29 @@ static femu_svc_err_t validate_structured_query(femu_services_t *svc,
     if (!fs_value_timestamps_in_range(&q->end_at.values[i], 0U)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
   if (census.negations > 1U) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   "Only a single 'NOT_EQUAL', 'NOT_IN', 'IS_NOT_NAN', or 'IS_NOT_NULL' filter allowed per query.");
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           "Only a single 'NOT_EQUAL', 'NOT_IN', 'IS_NOT_NAN', or 'IS_NOT_NULL' filter allowed per query.");
   }
   if (census.has_not_in && (census.has_in_or_any || census.has_or)) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   "'NOT_IN' cannot be used in the same query with 'IN', 'ARRAY_CONTAINS_ANY' or 'OR'.");
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           "'NOT_IN' cannot be used in the same query with 'IN', 'ARRAY_CONTAINS_ANY' or 'OR'.");
   }
   const femu_query_filter_t *overfull = fs_filter_overfull_in(q->where);
   if (overfull != NULL) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   fs_fmt(arena, "'%s' supports up to 30 comparison values.", fs_fop_name(overfull->fop)));
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           fs_fmt(arena, "'%s' supports up to 30 comparison values.", fs_fop_name(overfull->fop)));
   }
   if (fs_filter_disjunctions(q->where) > (uint64_t)FEMU_FS_MAX_DISJUNCTIONS) {
     /* Production names the count, uncapped (`query.rs` `check_standard_limits`). */
     uint64_t count = fs_filter_disjunctions_upto(q->where, UINT32_MAX);
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   fs_fmt(arena,
-                          "Too many disjunctions after normalization. Result had %llu disjunctions which is more than "
-                          "the maximum of 30",
-                          (unsigned long long)count));
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           fs_fmt(arena, "Too many disjunctions after normalization. Result had %llu disjunctions which is more than the maximum of 30",
+                                  (unsigned long long)count));
   }
   if (fs_filter_max_per_disjunction(q->where, FEMU_QOP_ARRAY_CONTAINS) > 1U ||
       fs_filter_max_per_disjunction(q->where, FEMU_QOP_ARRAY_CONTAINS_ANY) > 1U) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                           "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
   }
   return FEMU_SVC_OK;
 }
@@ -5300,7 +5301,8 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
            !femu_slice_eq(eff_orders[first_name].field_path, femu_slice_from_cstr("__name__"))) {
       first_name++;
     }
-    if (first_name + 1U < eff_cnt) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (first_name + 1U < eff_cnt)
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "order by clause cannot contain more fields after the key");
   }
 
   {
@@ -5658,7 +5660,8 @@ static bool fs_all_counts_capped_at_zero(const femu_aggregation_t *aggs, size_t 
   return true;
 }
 
-static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query_t *query,
+static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
+                                                     const femu_structured_query_t *query,
                                                      const femu_aggregation_t *aggs,
                                                      size_t agg_count,
                                                      femu_arena_t *arena,
@@ -5682,9 +5685,9 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
     } else if (aggs[i].op == FEMU_AGG_SUM || aggs[i].op == FEMU_AGG_AVG) {
-      if (aggs[i].field_path.len == 0U ||
-          femu_slice_eq(aggs[i].field_path, femu_slice_from_cstr("__name__"))) {
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (aggs[i].field_path.len == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (femu_slice_eq(aggs[i].field_path, femu_slice_from_cstr("__name__"))) {
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Aggregations are not supported for the property: __key__");
       }
       femu_slice_t segs[32];
       if (split_field_path(aggs[i].field_path, segs) == 0U) {
@@ -5717,9 +5720,9 @@ static femu_svc_err_t prepare_aggregation_query_plan(const femu_structured_query
       }
       for (size_t prev = 0U; prev < i; prev++) {
         if (femu_slice_eq(out_aliases[prev], out_aliases[i])) {
-          s_fs_decode_detail = fs_fmt(arena, "Aggregation aliases contain duplicate alias: %.*s.", (int)out_aliases[i].len,
-                                      (const char *)out_aliases[i].ptr);
-          return FEMU_SVC_ERR_INVALID_ARGUMENT;
+          return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                                         fs_fmt(arena, "Aggregation aliases contain duplicate alias: %.*s.", (int)out_aliases[i].len,
+                                        (const char *)out_aliases[i].ptr));
         }
       }
     }
@@ -5844,7 +5847,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
     femu_structured_query_t norm_q;
     femu_slice_t req_fields[5];
     size_t req_cnt = 0U;
-    shape = prepare_aggregation_query_plan(query, aggs, agg_count, arena, &norm_q, NULL, req_fields, &req_cnt);
+    shape = prepare_aggregation_query_plan(svc, query, aggs, agg_count, arena, &norm_q, NULL, req_fields, &req_cnt);
   }
   if (shape == FEMU_SVC_OK) {
     double norm = 0.0;
@@ -6538,7 +6541,7 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   femu_slice_t req_fields[5];
   size_t req_field_cnt = 0U;
   femu_structured_query_t norm_q;
-  femu_svc_err_t perr = prepare_aggregation_query_plan(
+  femu_svc_err_t perr = prepare_aggregation_query_plan(svc,
       query, aggs, agg_count, arena, &norm_q, aliases, req_fields, &req_field_cnt);
   if (perr != FEMU_SVC_OK) return perr;
 
@@ -7258,6 +7261,8 @@ static bool parse_json_structured_query(const femu_json_val_t *jsq,
 
   const femu_json_val_t *jfrom = femu_json_object_get(jsq, femu_slice_from_cstr("from"));
   if (jfrom != NULL) {
+    if (jfrom->kind == FEMU_JSON_ARRAY && femu_fs_query_cardinality_error(false, jfrom->u.array_val.count))
+      return fs_decode_refuse("StructuredQuery.from cannot have more than one collection selector.");
     if (jfrom->kind != FEMU_JSON_ARRAY || jfrom->u.array_val.count != 1U ||
         jfrom->u.array_val.items[0].kind != FEMU_JSON_OBJECT) {
       return false;
@@ -7448,8 +7453,9 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
     if (!parse_json_structured_query(jsq, parent_rel, arena, NULL, out_sq)) return false;
   }
   const femu_json_val_t *jaggs = femu_json_object_get(jsaq, femu_slice_from_cstr("aggregations"));
-  if (jaggs == NULL || jaggs->kind != FEMU_JSON_ARRAY ||
-      jaggs->u.array_val.count == 0U || jaggs->u.array_val.count > 5U) {
+  if (jaggs == NULL || (jaggs->kind == FEMU_JSON_ARRAY && femu_fs_query_cardinality_error(true, jaggs->u.array_val.count)))
+    return fs_decode_refuse("Aggregations can not be empty.");
+  if (jaggs->kind != FEMU_JSON_ARRAY || jaggs->u.array_val.count > 5U) {
     return false;
   }
   size_t acnt = jaggs->u.array_val.count;
@@ -13187,8 +13193,7 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     return false;
   }
   if (query == NULL || !parse_json_structured_query(query, parent_rel, arena, strict_counts, out_query)) {
-    /* The REST adapter exposes these signed-count refusals in both profiles. */
-    if (s_fs_decode_detail == kFsNegativeOffset || s_fs_decode_detail == kFsNegativeLimit) {
+    if (s_fs_decode_detail != NULL) {
       (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
     }
     (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_ct, out_body);
@@ -13931,6 +13936,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_aggregation_t aggs[5];
       size_t agg_cnt = 0U;
       if (!parse_json_structured_aggregation_query(jsaq, parent_rel, arena, &sq, aggs, &agg_cnt)) {
+        if (s_fs_decode_detail != NULL) (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, s_fs_decode_detail);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       fs_explain_t explain = fs_json_explain(&jbody);
@@ -13955,7 +13961,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_structured_query_t norm_q;
       femu_slice_t agg_req_fields[5];
       size_t agg_req_cnt = 0U;
-      femu_svc_err_t perr = prepare_aggregation_query_plan(
+      femu_svc_err_t perr = prepare_aggregation_query_plan(svc,
           &sq, aggs, agg_cnt, arena, &norm_q, NULL, agg_req_fields, &agg_req_cnt);
       if (perr != FEMU_SVC_OK) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
@@ -17935,7 +17941,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_structured_query_t norm_q;
     femu_slice_t agg_req_fields[5];
     size_t agg_req_cnt = 0U;
-    femu_svc_err_t perr = prepare_aggregation_query_plan(
+    femu_svc_err_t perr = prepare_aggregation_query_plan(svc,
         &sq, aggs, agg_cnt, arena, &norm_q, NULL, agg_req_fields, &agg_req_cnt);
     if (perr != FEMU_SVC_OK) {
       if (minted_tx && rtx != NULL) tx_slot_clear(rtx);

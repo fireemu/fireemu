@@ -496,3 +496,7 @@ Supply a Python interpreter with the `h2` package as the final argument to the d
 ### GCS cancellation IDs and object deletion
 
 The GCS upload collection interprets DELETE as session cancellation on both listeners, including when spilling is disabled. A missing upload ID yields 400 and a supplied empty or unknown ID yields 404. The differential fixture compares the response and the resulting session offset and object data against Rust for cancellation and object deletion. The TLC model checks that cancellation preserves the published object and object deletion preserves the active upload. Negative controls collapse empty and missing IDs and route object deletion to cancellation. The model abstracts parsing, admission, and storage.
+
+### Structured query refusal diagnostics
+
+The public differential test replays 20 Rust conformance requests over REST under the strict and emulator profiles. It compares HTTP status, service code, status name and message for invalid collection selectors, filters, field paths, document-key comparisons, ordering and aggregation clauses. Run `python3 test/differential/firestore_query_diagnostics.py build/femu_cli /path/to/fireemu /path/to/firebase-emulator` to replay the 40 PICT rows. PAL/F* and CBMC check the cardinality predicate over all unsigned 64-bit counts for multiple collection selectors and absent aggregations. The public test covers the mapping from request JSON to those counts and the rendered diagnostic.

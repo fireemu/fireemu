@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Method: query, aggregation
+Case: range-implies-order, operator-unspecified, in-with-empty-array, in-with-non-array, in-with-thirty-one-values, two-not-in, not-in-with-in, not-equal-with-not-in, composite-without-op, invalid-field-path, empty-field-path, order-by-empty-field, two-from-clauses, from-with-slash-in-collection-id, inequality-on-name-with-non-reference, name-equality-with-a-string, reference-to-another-database, duplicate-alias, no-aggregations, sum-on-name
+IF [Case] IN {"duplicate-alias", "no-aggregations", "sum-on-name"} THEN [Method] = "aggregation" ELSE [Method] = "query";
