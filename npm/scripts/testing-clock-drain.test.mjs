@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createTestWorld } from '../fireemu/testing.mjs';
 
-async function startMockClockWorld(t, initialTasksMs, failure) {
+async function startMockClockWorld(t, initialTasksMs, failure, services = ['firestore']) {
   const tasks = initialTasksMs.map((dueAtMs, i) => ({ id: i, dueAtMs, fired: false }));
   let nowMs = Date.parse('2026-01-01T00:00:00Z');
   let advanceCalls = 0;
@@ -23,6 +23,9 @@ async function startMockClockWorld(t, initialTasksMs, failure) {
         res.end(buf);
       };
       if (req.url === '/v1/sessions/default/functions') {
+        if (!services.some(service => service.split(':')[0] === 'functions')) {
+          return send(404, { error: { message: 'NOT_FOUND : no functions runtime is configured' } });
+        }
         const finished = tasks.some(task => task.fired);
         return send(200, {
           deadLettered: 3 + Number(finished && failure === 'event'),
@@ -102,7 +105,7 @@ cat >/dev/null
   const world = await createTestWorld({
     binaryPath: bin,
     projectId: 'demo-drain',
-    services: ['firestore'],
+    services,
     clockStart: '2026-01-01T00:00:00Z',
     noConfigDiscovery: true,
   });
@@ -220,12 +223,19 @@ test('overlapping injectEnv across two worlds restores cleanly in either release
 test('clock.drain detects only new failures while runnable work settles without a clock move', async t => {
   const base = Date.parse('2026-01-01T00:00:00Z');
   for (const failure of ['task', 'event']) {
-    const { world, getAdvanceCalls } = await startMockClockWorld(t, [base], failure);
+    const { world, getAdvanceCalls } = await startMockClockWorld(t, [base], failure, [failure === 'task' ? 'functions' : 'functions:worker']);
     await assert.rejects(world.clock.drain({ failOnFunctionError: true }),
       failure === 'task' ? /1 failed task/ : /1 dead-lettered event/);
     assert.equal(getAdvanceCalls(), 0);
     await world.clock.drain({ failOnFunctionError: true });
   }
-  const { world } = await startMockClockWorld(t, [base], 'task');
+  const { world } = await startMockClockWorld(t, [base], 'task', ['functions']);
   await world.clock.drain();
+});
+
+test('clock.drain needs no Functions status when only Firestore is selected', async t => {
+  const { world } = await startMockClockWorld(t, []);
+  const result = await world.clock.drain({ failOnFunctionError: true });
+  assert.equal(result.advancedMs, 0);
+  assert.equal(result.idle.idle, true);
 });

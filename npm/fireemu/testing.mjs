@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveBinary, ensureExecutable } from './binary.mjs';
-import { snapshotInputs, prepareGeneration, removeSnapshotTree } from './testing-snapshot.mjs';
+import { functionsSelected, snapshotInputs, prepareGeneration, removeSnapshotTree } from './testing-snapshot.mjs';
 import { createWorldQueue, waitRequestTimeoutMs } from './testing-queue.mjs';
 import { createControlClient } from './control.mjs';
 import { advanceBody, toBody } from './testing-clock.mjs';
@@ -283,7 +283,7 @@ export async function createTestWorld(options={}){
   };
   const advanceAndSettle=async(duration,settings={})=>{
     // Due timers exist only where Functions runs with virtual timers; elsewhere the daemon refuses runDue.
-    const {scope='runnable',timeoutSeconds=20,timeZone,allowBackwards,failOnFunctionError=false,runTimers=services.some(name=>name==='functions'||name.startsWith('functions:'))&&snapshot.config.functions?.clock?.timers==='virtual'}=settings;
+    const {scope='runnable',timeoutSeconds=20,timeZone,allowBackwards,failOnFunctionError=false,runTimers=functionsSelected(services)&&snapshot.config.functions?.clock?.timers==='virtual'}=settings;
     if(scope!=='all'&&scope!=='runnable')throw TypeError('scope must be all or runnable');
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
     if(typeof runTimers!=='boolean')throw TypeError('runTimers must be a boolean');
@@ -293,7 +293,7 @@ export async function createTestWorld(options={}){
       check();
       const active=current;
       let beforeFailures=null;
-      if(failOnFunctionError){
+      if(failOnFunctionError&&functionsSelected(services)){
         const beforeStatus=await requestFor(active,'GET','/v1/sessions/default/functions');
         beforeFailures=failureCounts(beforeStatus);
       }
@@ -445,7 +445,7 @@ export async function createTestWorld(options={}){
     let rounds=0;
     if(typeof failOnFunctionError!=='boolean')throw TypeError('failOnFunctionError must be a boolean');
     const failures=async()=>failureCounts(await control('GET','/v1/sessions/default/functions'));
-    const before=failOnFunctionError?await failures():null;
+    const before=failOnFunctionError&&functionsSelected(services)?await failures():null;
     const finish=async idle=>{
       if(before)checkFailures(before,await failures(),'clock.drain');
       return {rounds,advancedMs,idle};
