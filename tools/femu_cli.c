@@ -1147,7 +1147,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
   cfg->scheduler = c->scheduler;
   cfg->functions_max_running = c->functions_max_running;
-  cfg->functions_date_configured = c->functions_date_configured;
+  cfg->functions_timers_virtual = c->functions_timers_virtual;
   cfg->functions_date_virtual = c->functions_date_virtual;
   cfg->functions_task_deadline_seconds = c->functions_task_deadline_seconds;
   cfg->functions_task_name_hold_ms = c->functions_task_name_hold_ms;
@@ -1346,6 +1346,7 @@ static int cmd_up(int argc, char **argv) {
   femu_profile_set(&default_profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&default_profile, false);
   cfg.profile = &default_profile;
+  cfg.functions_date_configured = true;
   cfg.http_port = FEMU_SERVER_DEFAULT_HTTP_PORT;
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;

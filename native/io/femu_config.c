@@ -932,27 +932,23 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *clock = member(f, "clock");
   if (clock != NULL) {
     if (clock->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions.clock must be an object");
-    const femu_json_val_t *tasks = member(clock, "tasks");
-    if (tasks != NULL) {
-      if (tasks->kind != FEMU_JSON_STRING ||
-          (!femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("real")) &&
-           !femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual")))) {
-        return cfg_fail(c, "functions.clock.tasks must be \"real\" or \"virtual\"");
-      }
-      c->cfg->functions_tasks_virtual = femu_slice_eq(tasks->u.str_val, femu_slice_from_cstr("virtual"));
+    for (size_t i = 0U; i < clock->u.object_val.count; ++i) {
+      const femu_json_member_t *entry = &clock->u.object_val.members[i];
+      const femu_json_val_t *mode = entry->value;
+      bool use_virtual = mode->kind == FEMU_JSON_STRING &&
+                         femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("virtual"));
+      if (!use_virtual && (mode->kind != FEMU_JSON_STRING ||
+                           !femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("real"))))
+        return cfg_fail(c, "functions.clock.%.*s must be real or virtual", (int)entry->key.len, (const char *)entry->key.ptr);
+      if (femu_slice_eq(entry->key, femu_slice_from_cstr("date"))) {
+        c->cfg->functions_date_configured = true;
+        c->cfg->functions_date_virtual = use_virtual;
+      } else if (femu_slice_eq(entry->key, femu_slice_from_cstr("tasks"))) c->cfg->functions_tasks_virtual = use_virtual;
+      else if (femu_slice_eq(entry->key, femu_slice_from_cstr("timers"))) c->cfg->functions_timers_virtual = use_virtual;
+      else return cfg_fail(c, "unknown config key functions.clock.%.*s", (int)entry->key.len, (const char *)entry->key.ptr);
     }
-    const femu_json_val_t *date = member(clock, "date");
-    if (date != NULL) {
-      if (date->kind != FEMU_JSON_STRING ||
-          (!femu_slice_eq(date->u.str_val, femu_slice_from_cstr("real")) &&
-           !femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual")))) {
-        return cfg_fail(c, "functions.clock.date must be \"real\" or \"virtual\"");
-      }
-      c->cfg->functions_date_configured = true;
-      c->cfg->functions_date_virtual = femu_slice_eq(date->u.str_val, femu_slice_from_cstr("virtual"));
-    }
-    static const char *const k_clock_read[] = {"tasks", "date"};
-    note_unimplemented(c, "functions.clock", clock, k_clock_read, COUNT_OF(k_clock_read));
+    if (c->cfg->functions_timers_virtual && !c->cfg->functions_date_virtual)
+      return cfg_fail(c, "virtual timers require virtual Date");
   }
   const femu_json_val_t *reuse = member(f, "taskNameReuse");
   if (reuse != NULL) {

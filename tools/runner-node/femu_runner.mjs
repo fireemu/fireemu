@@ -481,6 +481,7 @@ function createVirtualClock() {
     VirtualDate.UTC = NativeDate.UTC;
     if (process.env.FIREEMU_DATE_MODE !== "real") globalThis.Date = VirtualDate;
 
+    if (process.env.FIREEMU_TIMERS_MODE === "real") return;
     globalThis.setTimeout = (cb, ms = 1, ...args) => {
       if (following || isTransportStack()) {
         return nativeSetTimeout(cb, ms, ...args);
@@ -583,7 +584,11 @@ function createVirtualClock() {
       }
       await new Promise((r) => setImmediate(r));
     }
-    return { ran, pending: timersMap.size };
+    const elapsed = currentElapsedNanos();
+    let due = 0;
+    for (const entry of timersMap.values()) if (entry.dueNanos <= elapsed) due++;
+    return { executed: ran, pending: timersMap.size, due, elapsedNanos: String(elapsed),
+      instantNanos: String(instantNanos + (elapsed - elapsedNanos)) };
   }
 
   return { install, setClock, runDue };
@@ -2369,8 +2374,8 @@ async function main() {
       return;
     }
     if (msg.type === "clock:runDue") {
-      void vclock.runDue(msg.budget ?? 1000).then(({ ran, pending }) => {
-        sendFrame({ type: "clock:ran", invocationId: msg.invocationId, ran, pending });
+      void vclock.runDue(msg.budget ?? 1000).then((timers) => {
+        sendFrame({ type: "clock:ran", invocationId: msg.invocationId, timers });
       });
       return;
     }

@@ -78,6 +78,7 @@ typedef struct {
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;
   bool functions_date_virtual;
+  bool functions_timers_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
   uint64_t functions_task_name_hold_ms;
@@ -337,6 +338,7 @@ typedef struct {
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;
   bool functions_date_virtual;
+  bool functions_timers_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
   uint64_t functions_task_name_hold_ms;

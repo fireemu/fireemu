@@ -14770,6 +14770,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   cfg.has_functions_seed = true;
   cfg.functions_seed = 0U;
   cfg.functions_dir = fn_dir;
+  cfg.functions_timers_virtual = true;
   cfg.pinned_clock = true;
   cfg.clock_start = femu_i128_from_sec_nanos(1700000040LL, 0U);
   CHECK(femu_server_init(&srv, &cfg));
@@ -15082,14 +15083,14 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Fire `onHold`'s 60s virtual `setTimeout` via `clock:runDue` (`ranTimers: 1`), freeing Outbox slots
+  /* Fire `onHold`'s 60s virtual `setTimeout` via `clock:runDue` (`executed: 1`), freeing Outbox slots
    * so `onMinutely` catches up automatically and all 4,095 `onFill` events drain cleanly! */
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/clock:runDue HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
-        strstr((const char *)resp, "\"ranTimers\":1") != NULL);
+        strstr((const char *)resp, "\"executed\":1") != NULL);
 
   static const char kAwait10s[] = "{\"timeoutSeconds\":10}";
   n = snprintf(req, 16384U,
@@ -19202,6 +19203,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-r2";
   cfg.functions_dir = fn_dir;
+  cfg.functions_timers_virtual = true;
   cfg.pinned_clock = true;
   cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
   cfg.require_control_auth = false;

@@ -1491,7 +1491,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   }
 
   /* Clock control endpoints: dry-run on `trial` so out-of-RFC3339-range moves never mutate `srv->clock`
-   * (`clock:runDue` is handled below by `femu_fn_runtime_handle_control_http1` / timer fallback). */
+   * (`clock:runDue` is handled below by `femu_fn_runtime_handle_control_http1` or rejected without Functions). */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       p.len > 27U && memcmp(p.ptr, "/v1/sessions/default/clock:", 27U) == 0 &&
       !femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
@@ -1594,16 +1594,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
 
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
-    femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
-    uint32_t fired = femu_timer_queue_run_due(
-        &srv->timers, now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
-    char body[160];
-    snprintf(body,
-             sizeof(body),
-             "{\"ranTimers\":%u,\"pendingTimers\":%u,\"promotedRetries\":0}",
-             fired,
-             srv->timers.count);
-    send_http1_json(srv, c, 200U, "OK", body, ka);
+    send_http1_json(srv, c, 400U, "Bad Request",
+                    "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}", ka);
     return;
   }
 
@@ -4452,6 +4444,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->functions_max_running = cfg->functions_max_running == 0U ? FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY : cfg->functions_max_running;
   srv->functions_date_configured = cfg->functions_date_configured;
   srv->functions_date_virtual = cfg->functions_date_virtual;
+  srv->functions_timers_virtual = cfg->functions_timers_virtual;
   srv->functions_task_deadline_seconds = cfg->functions_task_deadline_seconds;
   srv->functions_task_name_hold_ms = cfg->functions_task_name_hold_ms;
   srv->functions_task_name_hold_configured = cfg->functions_task_name_hold_configured;

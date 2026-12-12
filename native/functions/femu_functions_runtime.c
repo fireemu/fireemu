@@ -308,8 +308,9 @@ struct femu_fn_runtime {
 
   /* Pending `clock:runDue` IPC reply */
   bool waiting_clock_ran;
-  uint32_t last_clock_ran;
-  uint32_t last_clock_pending;
+  uint64_t clock_request;
+  char clock_invocation[48];
+  char clock_report[256];
 
   /* Restart storm limiter (`<= 5` auto-restarts in `30s`) */
   uint64_t restart_window_start_ms;
@@ -995,8 +996,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  /* Fourteen entries are unconditional. Firestore and Storage add two each, Auth, Tasks, Date and App Check one each. */
-  char fixed_vars[22][512];
+  /* Fifteen entries are unconditional. Firestore and Storage add two each, Auth, Tasks, Date and App Check one each. */
+  char fixed_vars[23][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
@@ -1030,6 +1031,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_MODE=virtual");
+  snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_TIMERS_MODE=%s", rt->srv->functions_timers_virtual ? "virtual" : "real");
   if (rt->srv->functions_date_configured) {
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_DATE_MODE=%s", rt->srv->functions_date_virtual ? "virtual" : "real");
   }
@@ -1658,13 +1660,18 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
       (void)rt_complete_attempt(rt, record, ok, err_cstr, rt_now_virtual_ms(rt), code, has_response, history_timeout, history_error);
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
-    const femu_json_val_t *jran = femu_json_object_get(&root, femu_slice_from_cstr("ran"));
-    const femu_json_val_t *jpend = femu_json_object_get(&root, femu_slice_from_cstr("pending"));
-    rt->last_clock_ran =
-        (jran && jran->kind == FEMU_JSON_INT64 && jran->u.int64_val >= 0) ? (uint32_t)jran->u.int64_val : 0U;
-    rt->last_clock_pending =
-        (jpend && jpend->kind == FEMU_JSON_INT64 && jpend->u.int64_val >= 0) ? (uint32_t)jpend->u.int64_val : 0U;
-    rt->waiting_clock_ran = false;
+    const femu_json_val_t *id = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
+    const femu_json_val_t *timers = femu_json_object_get(&root, femu_slice_from_cstr("timers"));
+    if (rt->waiting_clock_ran && id && id->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(id->u.str_val, femu_slice_from_cstr(rt->clock_invocation))) {
+      femu_slice_t text;
+      if (timers && timers->kind == FEMU_JSON_OBJECT && femu_json_write(timers, &arena, &text) == FEMU_JSON_OK &&
+          text.len < sizeof(rt->clock_report)) {
+        memcpy(rt->clock_report, text.ptr, text.len);
+        rt->clock_report[text.len] = '\0';
+      }
+      rt->waiting_clock_ran = false;
+    }
   }
 
   femu_arena_destroy(&arena);
@@ -6768,37 +6775,49 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
       femu_slice_eq(rp.segments[3], femu_slice_from_cstr("clock")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("runDue"))) {
+    femu_json_val_t body = {0};
+    bool valid = req->body.len == 0U || femu_json_parse_preserve_number_kinds(req->body, &arena, &body) == FEMU_JSON_OK;
+    const femu_json_val_t *value = valid ? femu_json_object_get(&body, femu_slice_from_cstr("budget")) : NULL;
+    int64_t budget = !value ? 1000 : value->kind == FEMU_JSON_INT64 ? value->u.int64_val : 0;
     femu_arena_destroy(&arena);
-    uint32_t promoted = 0U;
-    uint32_t worker_ran = 0U;
-    uint32_t worker_pending = 0U;
-    if (rt) {
-      promoted = femu_fn_outbox_promote_due_retries_at(&rt->outbox, rt_now_virtual_ms(rt), rt_task_now_ms(rt));
-      if (rt->hello_received && rt->stdin_fd >= 0) {
-        const char *cmd = "{\"type\":\"clock:runDue\",\"invocationId\":\"rundue\",\"budget\":1000}";
-        rt->waiting_clock_ran = true;
-        if (rt_send_ipc_json(rt, cmd, strlen(cmd))) {
-          uint64_t dl = rt_mono_ms() + 2000ULL;
-          while (!rt_is_stopping(rt) && rt->waiting_clock_ran && rt_mono_ms() < dl) {
-            if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
-            if (!rt->waiting_clock_ran || rt_is_stopping(rt)) break;
-            femu_server_pump_reentrant_once(rt->srv, 5);
-          }
-        }
-        rt->waiting_clock_ran = false;
-        worker_ran = rt->last_clock_ran;
-        worker_pending = rt->last_clock_pending;
-      }
-      femu_fn_runtime_tick(rt);
+    if (!valid || !femu_fn_timer_budget(budget)) {
+      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
+          "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : budget must be 1..10000\"}}", ka);
+      return true;
     }
-    char body[192];
-    snprintf(body,
-             sizeof(body),
-             "{\"ranTimers\":%u,\"pendingTimers\":%u,\"promotedRetries\":%u}",
-             worker_ran,
-             worker_pending,
-             promoted);
-    femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", body, ka);
+    if (!rt->srv->functions_timers_virtual) {
+      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
+          "{\"error\":{\"code\":503,\"message\":\"virtual application timers are disabled\"}}", ka);
+      return true;
+    }
+    if (rt->waiting_clock_ran || !rt->hello_received || rt->stdin_fd < 0) {
+      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
+          "{\"error\":{\"code\":503,\"message\":\"application timer drain unavailable\"}}", ka);
+      return true;
+    }
+    char command[144];
+    snprintf(rt->clock_invocation, sizeof(rt->clock_invocation), "rundue-%" PRIu64, ++rt->clock_request);
+    snprintf(command, sizeof(command), "{\"type\":\"clock:runDue\",\"invocationId\":\"%s\",\"budget\":%" PRId64 "}",
+             rt->clock_invocation, budget);
+    rt->waiting_clock_ran = true;
+    rt->clock_report[0] = '\0';
+    if (rt_send_ipc_json(rt, command, strlen(command))) {
+      uint64_t deadline = rt_mono_ms() + 5000ULL;
+      while (!rt_is_stopping(rt) && rt->waiting_clock_ran && rt_mono_ms() < deadline) {
+        if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
+        if (!rt->waiting_clock_ran || rt_is_stopping(rt)) break;
+        femu_server_pump_reentrant_once(rt->srv, 5);
+      }
+    }
+    rt->waiting_clock_ran = false;
+    if (!rt->clock_report[0]) {
+      femu_server_send_conn_json(rt->srv, client_conn, 503U, "Service Unavailable",
+          "{\"error\":{\"code\":503,\"message\":\"application timer drain failed\"}}", ka);
+      return true;
+    }
+    char report[384];
+    snprintf(report, sizeof(report), "{\"codebases\":[{\"codebase\":\"default\",\"timers\":%s}]}", rt->clock_report);
+    femu_server_send_conn_json(rt->srv, client_conn, 200U, "OK", report, ka);
     return true;
   }
 

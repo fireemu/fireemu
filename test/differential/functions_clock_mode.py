@@ -1,0 +1,92 @@
+"""Check independent clock settings and bounded timer drains through real Functions workers."""
+
+import csv
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from urllib.request import urlopen
+
+from functions_retry_idle import ROOT, SESSION, call, sample
+
+FIXTURE = """
+const {onRequest} = require("firebase-functions/v2/https");
+const seen = [];
+exports.probe = onRequest((req, res) => {
+  if (req.query.real) {
+    setTimeout(() => res.json({clockPinned: Date.now() === 1769932800000}), 10);
+    return;
+  }
+  if (req.query.arm) {
+    setTimeout(() => seen.push("first"), 1000);
+    const cancelled = setTimeout(() => seen.push("cancelled"), 500);
+    clearTimeout(cancelled);
+    setTimeout(() => seen.push("second"), 1000);
+    setTimeout(() => seen.push("last"), 2000);
+  }
+  res.json(seen);
+});
+"""
+
+
+def observe(info, root, virtual):
+    control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
+    results = []
+
+    def post(action, payload):
+        status, _, body = call(control, SESSION + "/clock:" + action, info["controlToken"], method="POST", payload=payload)
+        if action == "runDue":
+            results.append((status, body))
+        else:
+            assert status == 200, body
+
+    def invoke(query=""):
+        with urlopen("http://" + info["environment"]["FIREEMU_FUNCTIONS_HOST"] + "/demo-app/us-central1/probe" + query, timeout=5) as response:
+            results.append(json.load(response))
+
+    for budget in (0, 10001, -1, 1.5, 1.0, "1", None, False, 10000):
+        post("runDue", {"budget": budget})
+    if virtual:
+        invoke("?arm=1")
+        post("runDue", {})
+        post("advance", {"seconds": 1})
+        post("runDue", {"budget": 1})
+        invoke()
+        post("runDue", {"budget": 10000})
+        invoke()
+        post("advance", {"seconds": 1})
+        post("runDue", {})
+        invoke()
+    else:
+        invoke("?real=1")
+    return results
+
+
+def main(native, rust, sdk):
+    table = ROOT / "verification/pict/functions-clock-mode.tsv"
+    with tempfile.TemporaryDirectory() as tmp, table.open() as stream:
+        path = Path(tmp) / "settings.json"
+        cases = list(csv.DictReader(stream, delimiter="\t"))
+        clocks = [{k.lower(): v for k, v in row.items() if v != "omitted"} for row in cases]
+        for clock in clocks + [{"unknown": "real"}, {"date": False}, {"timers": None}, []]:
+            path.write_text(json.dumps({"schemaVersion": 1, "functions": {"clock": clock}}))
+            output = [subprocess.run([cli, "config", "show", "--config", path, "--json"], capture_output=True)
+                      for cli in (rust, native)]
+            assert bool(output[0].returncode) == bool(output[1].returncode), clock
+            if output[0].returncode:
+                assert output[0].stderr == output[1].stderr, (clock, [r.stderr for r in output])
+            else:
+                assert json.loads(output[0].stdout) == json.loads(output[1].stdout), clock
+        for index, clock in enumerate(({}, {"date": "virtual"}, {"date": "virtual", "timers": "virtual"})):
+            expected, actual = [sample(cli, ref, sdk, Path(tmp) / f"{name}-{index}", "strict", "timers" in clock,
+                                       FIXTURE, observe, clock=clock)
+                                for cli, ref, name in ((rust, True, "rust"), (native, False, "native"))]
+            assert len(expected) == len(actual)
+            for i, (left, right) in enumerate(zip(expected, actual)):
+                assert left == right, (clock, i, left, right)
+    print(f"{len(clocks) + 4} clock configurations and three application timer traces match")
+
+
+if __name__ == "__main__":
+    main(*(Path(arg).resolve() for arg in sys.argv[1:]))

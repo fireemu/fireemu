@@ -18,6 +18,12 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+static inline bool femu_fn_timer_budget(int64_t budget)
+  _ensures(return == (budget >= 1 && budget <= 10000))
+{
+  return budget > 0 && budget < 10001;
+}
+
 static inline bool femu_fn_unserved_refused(bool report, bool unsupported)
   _ensures(return == (!report && !unsupported))
 {
