@@ -6,7 +6,7 @@ import random
 import sys
 
 from firestore_webchannel_capacity import LIMIT_MESSAGE, batch, grpc
-from firestore_webchannel_document import Subscription, add_target, daemon, target_change
+from firestore_webchannel_document import DATABASE, Subscription, add_target, daemon, target_change
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/listen-ids.tsv"
 MIXED = "an explicit target_id cannot follow a server-assigned one on this stream"
@@ -116,6 +116,11 @@ def check(host, row):
 
 
 def check_json_ids(host, strict):
+    # A missing type receives the lowest free ID for the removal without reserving that ID.
+    follow = add_target(1)
+    want = expected([{"addTarget": {}}, follow], strict)
+    for missing in ({"documents": None}, {"query": None}, {"documents": None, "query": None}):
+        assert webchannel(host, [{"database": DATABASE, "addTarget": missing}, follow], want) == want, missing
     cases = [(None, 0), ("-0", 0), ("+0000001", 1), ("2147483647", 2147483647),
              (-2147483648, -2147483648), ("-2147483648", -2147483648),
              ({}, 0), ({"value": {"value": "00002"}}, 2), ({"value": None}, 0)]
@@ -135,6 +140,11 @@ def check_json_ids(host, strict):
 
 
 def check_gaps(host, strict):
+    # A large explicit ID must not alias the last occupancy byte, even at maximum capacity.
+    requests = [add_target(i) for i in range(1, 999)] + [add_target(1001), add_target(0)]
+    want = expected(requests, strict)
+    assert grpc(host, requests) == want
+    assert webchannel(host, requests, want) == want
     rng = random.Random(793)
     for _ in range(8):
         keys = rng.sample(range(1, 16), 10) + [rng.randrange(1000, 2147483648)]
