@@ -497,6 +497,7 @@ schedule_tlc PubsubRegistryCapture "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubRegistryCapture foreign Scoped
 schedule_tlc_violation PubsubRegistryCapture rollback OwnsReferences
 schedule_tlc PubSubNamedControl "$TLC_WORKERS_LIGHT"
+schedule_tlc PubSubNamedFailures "$TLC_WORKERS_LIGHT"
 schedule_tlc PubsubRegistryRestore "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubRegistryRestore incoming PreserveAttachments
 schedule_tlc_violation PubsubRegistryRestore foreign PreserveForeign
