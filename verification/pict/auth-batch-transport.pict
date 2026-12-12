@@ -1,0 +1,3 @@
+Body: Json, Raw, Empty
+First: OK, Reject, Close, RejectClose
+Last: OK, Reject, Disconnect, Malformed
