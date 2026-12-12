@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
+#include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_appcheck_runtime_id.h"
 
@@ -197,33 +198,6 @@ static bool ac_text_ok(femu_slice_t s, size_t max_bytes) {
   return true;
 }
 
-static bool ac_project_number_ok(femu_slice_t s) {
-  if (s.len == 0U || s.len > FEMU_APPCHECK_MAX_PROJECT_NUMBER_BYTES || s.ptr[0] == '0') return false;
-  for (size_t i = 0U; i < s.len; i++) {
-    if (s.ptr[i] < '0' || s.ptr[i] > '9') return false;
-  }
-  return true;
-}
-
-/* The project number of a standard `1:{number}:{platform}:{id}` app ID. */
-static bool ac_embedded_project_number(femu_slice_t app_id, femu_slice_t *out_number) {
-  size_t colons[3];
-  size_t found = 0U;
-  for (size_t i = 0U; i < app_id.len; i++) {
-    if (app_id.ptr[i] != ':') continue;
-    if (found == 3U) return false;
-    colons[found++] = i;
-  }
-  if (found != 3U || colons[0] != 1U || app_id.ptr[0] != '1') return false;
-  femu_slice_t number = femu_slice_from_bytes(app_id.ptr + 2U, colons[1] - 2U);
-  if (number.len == 0U) return false;
-  for (size_t i = 0U; i < number.len; i++) {
-    if (number.ptr[i] < '0' || number.ptr[i] > '9') return false;
-  }
-  *out_number = number;
-  return true;
-}
-
 static void ac_hex(const uint8_t *bytes, size_t len, char *out) {
   static const char k_hex[] = "0123456789abcdef";
   for (size_t i = 0U; i < len; i++) {
@@ -380,20 +354,24 @@ static const char *ac_register_app(ac_registry_t *reg,
                                    ac_app_t **out_app) {
   bool relaxed = source == AC_FROM_TEST_MINT;
   if (!ac_source_id_ok(reg, source, project_id, true)) return "invalid projectId";
-  if (!ac_project_number_ok(project_number)) return "invalid projectNumber";
+  if (!femu_appcheck_project_number_ok(project_number)) return "invalid projectNumber";
   if (!ac_source_id_ok(reg, source, app_id, false)) return "invalid appId";
   if (digest_count > FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) return "too many debug tokens for one app";
   femu_slice_t embedded;
-  if (!relaxed && ac_embedded_project_number(app_id, &embedded) && !femu_slice_eq(embedded, project_number)) {
+  if (!relaxed && femu_appcheck_embedded_project_number(app_id, &embedded) && !femu_slice_eq(embedded, project_number)) {
     return "the project number inside appId is not projectNumber";
   }
   if (reg->app_count >= FEMU_APPCHECK_MAX_APPS) return "too many apps";
   ac_project_t *project = ac_project_by_id(reg, project_id);
   ac_project_t *numbered = ac_project_by_number(reg, project_number);
-  if (project != NULL && !ac_slice_is(project_number, project->number)) return "one project with two project numbers";
-  if (numbered != NULL && numbered != project) return "one project number for two projects";
-  if (project != NULL && ac_find_app(reg, project, app_id) != NULL) return "duplicate app";
-  if (!relaxed && ac_app_known_anywhere(reg, app_id)) return "one appId in two projects";
+  uint32_t conflict = femu_appcheck_binding_problem(project != NULL && ac_find_app(reg, project, app_id) != NULL,
+                                                    project != NULL && !ac_slice_is(project_number, project->number),
+                                                    numbered != NULL && numbered != project,
+                                                    !relaxed && ac_app_known_anywhere(reg, app_id));
+  if (conflict == 1U) return "duplicate app";
+  if (conflict == 2U) return "one project with two project numbers";
+  if (conflict == 3U) return "one project number for two projects";
+  if (conflict == 4U) return "one appId in two projects";
 
   if (reg->app_count == reg->app_cap) {
     size_t cap = reg->app_cap == 0U ? 8U : reg->app_cap * 2U;
@@ -893,11 +871,8 @@ static bool ac_fail(char *err, size_t err_cap, const char *message) {
 static bool ac_parse_digest(femu_slice_t hex, uint8_t out[AC_DIGEST_BYTES]) {
   if (hex.len != 2U * AC_DIGEST_BYTES) return false;
   for (size_t i = 0U; i < hex.len; i++) {
-    uint8_t c = hex.ptr[i];
-    uint8_t v;
-    if (c >= '0' && c <= '9') v = (uint8_t)(c - '0');
-    else if (c >= 'a' && c <= 'f') v = (uint8_t)(c - 'a' + 10U);
-    else return false;
+    uint8_t v = femu_appcheck_hex_value(hex.ptr[i]);
+    if (v == 16U) return false;
     if ((i & 1U) == 0U) out[i / 2U] = (uint8_t)(v << 4U);
     else out[i / 2U] |= v;
   }
@@ -963,8 +938,7 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
         return "tokenSigning supports only \"instance-rsa\"";
       }
     } else if (ac_slice_is(key, "tokenTtlSeconds")) {
-      if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < FEMU_APPCHECK_MIN_TOKEN_TTL_SECONDS ||
-          v->u.int64_val > FEMU_APPCHECK_MAX_TOKEN_TTL_SECONDS) {
+      if (v->kind != FEMU_JSON_INT64 || !femu_appcheck_ttl_valid(v->u.int64_val)) {
         return "tokenTtlSeconds must be an integer from 1800 to 604800";
       }
       reg->ttl_seconds = v->u.int64_val;
@@ -2453,14 +2427,14 @@ static ac_app_t *ac_open_exchange_app(femu_appcheck_t *ac,
                                       femu_slice_t selector,
                                       femu_slice_t app_id) {
   femu_slice_t number;
-  if (!ac_embedded_project_number(app_id, &number)) return NULL;
+  if (!femu_appcheck_embedded_project_number(app_id, &number)) return NULL;
   femu_slice_t project_id;
   ac_project_t *project = ac_resolve_project(&ac->reg, selector);
   if (project != NULL) {
     project_id = femu_slice_from_cstr(project->id);
   } else if (femu_slice_eq(selector, number)) {
     project_id = default_project;
-  } else if (femu_slice_eq(selector, default_project) && !ac_project_number_ok(selector)) {
+  } else if (femu_slice_eq(selector, default_project) && !femu_appcheck_project_number_ok(selector)) {
     project_id = selector;
   } else {
     return NULL;

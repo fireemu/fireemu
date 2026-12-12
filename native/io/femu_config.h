@@ -129,6 +129,9 @@ bool femu_config_load(const char *path,
                       char *err,
                       size_t err_cap);
 
+/* Formats a nonempty file name for a CLI diagnostic or source label. Free the result after use. */
+char *femu_config_display_path(const char *path);
+
 /* Loads a CLI configuration and emits one diagnostic on failure. Pass both inspection arguments for config show. */
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                           femu_arena_t *arena, femu_json_val_t *document);

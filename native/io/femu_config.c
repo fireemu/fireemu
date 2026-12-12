@@ -38,6 +38,7 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
+#include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_crypto.h"
 #include "femu_services.h"
@@ -1325,7 +1326,53 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   return true;
 }
 
-/* Validate the shape of the whole registration list before the service checks individual bindings. */
+static bool read_appcheck_tokens(cfg_ctx_t *c, const femu_json_val_t *ac, femu_arena_t *arena, femu_slice_t json) {
+  const femu_json_val_t *signing = member(ac, "tokenSigning");
+  if (signing != NULL) {
+    if (signing->kind != FEMU_JSON_STRING) return cfg_fail(c, "appCheck.tokenSigning must be a string");
+    if (!femu_slice_eq(signing->u.str_val, femu_slice_from_cstr("instance-rsa"))) {
+      char *quoted = femu_services_debug_string(signing->u.str_val);
+      if (quoted == NULL) return cfg_fail(c, "out of memory");
+      cfg_fail_text(c, "appCheck.tokenSigning ", femu_slice_from_cstr(quoted), " is not supported; only \"instance-rsa\" is");
+      free(quoted);
+      return false;
+    }
+  }
+  const femu_json_val_t *ttl = member(ac, "tokenTtlSeconds");
+  if (ttl == NULL) return true;
+  /* Only a rejected zero TTL needs to distinguish the JSON integer 0 from the floating-point -0. */
+  if (ttl->kind == FEMU_JSON_INT64 && ttl->u.int64_val == 0 && json.len != 0U) {
+    femu_json_val_t exact;
+    const femu_json_parse_opts_t opts = {32U, false};
+    if (femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &exact) != FEMU_JSON_OK) {
+      return cfg_fail(c, "out of memory");
+    }
+    ttl = member(member(&exact, "appCheck"), "tokenTtlSeconds");
+  }
+  if (ttl == NULL || ttl->kind != FEMU_JSON_INT64) return cfg_fail(c, "appCheck.tokenTtlSeconds must be an integer");
+  if (!femu_appcheck_ttl_valid(ttl->u.int64_val)) {
+    return cfg_fail(c, "appCheck.tokenTtlSeconds must be between 1800 and 604800 seconds inclusive");
+  }
+  return true;
+}
+
+static bool read_appcheck_digests(cfg_ctx_t *c, const femu_json_val_t *digests, const char *section) {
+  if (digests == NULL) return true;
+  if (digests->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "%s.debugTokenSha256 must be an array", section);
+  for (size_t i = 0U; i < digests->u.array_val.count; ++i) {
+    const femu_json_val_t *item = &digests->u.array_val.items[i];
+    if (item->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.debugTokenSha256 entries must be strings", section);
+    femu_slice_t text = item->u.str_val;
+    bool valid = text.len == 64U;
+    for (size_t j = 0U; valid && j < text.len; ++j) valid = femu_appcheck_hex_value(text.ptr[j]) != 16U;
+    if (!valid) {
+      return cfg_fail(c, "%s.debugTokenSha256: debugTokenSha256 must be 64 lowercase hexadecimal characters", section);
+    }
+  }
+  return true;
+}
+
+/* Validate every row's shape before checking services and registration bindings. */
 static bool read_appcheck_apps(cfg_ctx_t *c, const femu_json_val_t *apps) {
   if (apps == NULL) return true;
   if (apps->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "appCheck.apps must be an array");
@@ -1342,6 +1389,7 @@ static bool read_appcheck_apps(cfg_ctx_t *c, const femu_json_val_t *apps) {
     uint32_t problem = femu_appcheck_row_problem(member(row, "enabled"), member(row, "projectId"),
                                                  member(row, "projectNumber"), member(row, "appId"));
     if (problem == 1U) return cfg_fail(c, "%s.enabled must be a boolean", section);
+    if (!read_appcheck_digests(c, member(row, "debugTokenSha256"), section)) return false;
     if (problem != 0U) return cfg_fail(c, "%s.%s is required and must be a string", section, keys[problem - 1U]);
   }
   return true;
@@ -1376,8 +1424,63 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
                   (int)disabled->key.len, (const char *)disabled->key.ptr, (int)value.len, (const char *)value.ptr);
 }
 
-/* The service validates the registry bindings and the remaining runtime settings. */
-static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+typedef struct {
+  femu_slice_t project;
+  femu_slice_t number;
+  femu_slice_t app;
+} appcheck_binding_t;
+
+/* The loader borrows the parsed identifiers. It never installs a registry or generates an epoch. */
+static const char *appcheck_binding_error(const appcheck_binding_t *bindings, size_t index, size_t digests) {
+  const appcheck_binding_t *entry = &bindings[index];
+  if (!femu_appcheck_metadata_size(entry->project.len, true)) return "projectId must be a non-empty name of at most 63 bytes";
+  if (!femu_appcheck_project_number_ok(entry->number)) return "projectNumber must be decimal ASCII digits without a leading zero";
+  if (!femu_appcheck_metadata_size(entry->app.len, false)) return "appId must be non-empty and at most 256 UTF-8 bytes";
+  femu_slice_t embedded;
+  if (femu_appcheck_embedded_project_number(entry->app, &embedded) && !femu_slice_eq(embedded, entry->number)) {
+    return "the project number embedded in the app ID does not match projectNumber";
+  }
+  if (digests > FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) {
+    return "at most 128 debug-token digests may be registered per app";
+  }
+  bool duplicate = false, number_conflict = false, project_conflict = false, reused = false;
+  for (size_t i = 0U; i < index; ++i) {
+    bool project = femu_slice_eq(bindings[i].project, entry->project);
+    bool number = femu_slice_eq(bindings[i].number, entry->number);
+    bool app = femu_slice_eq(bindings[i].app, entry->app);
+    duplicate |= project && app;
+    number_conflict |= project && !number;
+    project_conflict |= number && !project;
+    reused |= app && !project;
+  }
+  static const char *const reasons[] = {
+      NULL, "duplicate (projectId, appId) registration", "one project ID maps to exactly one project number",
+      "one project number maps to exactly one project ID", "one app ID belongs to exactly one project"};
+  return reasons[femu_appcheck_binding_problem(duplicate, number_conflict, project_conflict, reused)];
+}
+
+static bool read_appcheck_bindings(cfg_ctx_t *c, const femu_json_val_t *apps, femu_arena_t *arena) {
+  if (apps == NULL || apps->u.array_val.count == 0U) return true;
+  /* read_appcheck_apps has bounded the list and checked the types of every field. */
+  appcheck_binding_t *bindings = femu_arena_alloc(arena, apps->u.array_val.count * sizeof(*bindings));
+  if (bindings == NULL) return cfg_fail(c, "out of memory");
+  for (size_t i = 0U; i < apps->u.array_val.count; ++i) {
+    const femu_json_val_t *row = &apps->u.array_val.items[i];
+    bindings[i].project = member(row, "projectId")->u.str_val;
+    bindings[i].number = member(row, "projectNumber")->u.str_val;
+    bindings[i].app = member(row, "appId")->u.str_val;
+    const femu_json_val_t *digests = member(row, "debugTokenSha256");
+    const char *reason = appcheck_binding_error(bindings, i, digests == NULL ? 0U : digests->u.array_val.count);
+    if (reason != NULL) {
+      char suffix[128];
+      (void)snprintf(suffix, sizeof(suffix), "): %s", reason);
+      return cfg_fail_text(c, "appCheck.apps (", bindings[i].app, suffix);
+    }
+  }
+  return true;
+}
+
+static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena, femu_slice_t json) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *ac = member(root, "appCheck");
   if (ac == NULL) return true;
@@ -1399,8 +1502,11 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   if (!appcheck_storage_requests_valid(member(ac, "storageServerRequests"))) {
     return cfg_fail(c, "appCheck.storageServerRequests must be \"loopback\" or \"capability\"");
   }
-  if (!read_appcheck_apps(c, member(ac, "apps"))) return false;
+  if (!read_appcheck_tokens(c, ac, arena, json)) return false;
+  const femu_json_val_t *apps = member(ac, "apps");
+  if (!read_appcheck_apps(c, apps)) return false;
   if (!read_appcheck_services(c, member(ac, "services"), enabled != NULL && enabled->u.bool_val)) return false;
+  if (!read_appcheck_bindings(c, apps, arena)) return false;
   p->appcheck_debug_tokens = tokens;
   p->appcheck_block = true;
   femu_slice_t block;
@@ -1601,7 +1707,7 @@ static bool config_accepts_schema(femu_slice_t url) {
   return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
 }
 
-static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena, femu_slice_t json) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
@@ -1633,7 +1739,7 @@ static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
-  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
+  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena, json)) return false;
   static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
     if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
@@ -1699,7 +1805,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
   if (ok && femu_json_parse_unsigned(json, arena, opts, &root) != FEMU_JSON_OK) ok = cfg_fail(c, "config does not parse");
-  if (ok) ok = read_document(c, &root, arena);
+  if (ok) ok = read_document(c, &root, arena, is_toml ? femu_slice_from_cstr("") : json);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok) femu_config_destroy(out);
@@ -1758,6 +1864,14 @@ bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_
   return config_load_document(path, &c, arena, document);
 }
 
+char *femu_config_display_path(const char *path) {
+  femu_ps_buf_t label;
+  femu_ps_buf_init(&label);
+  cfg_diagnostic_text(&label, femu_slice_from_cstr(path));
+  if (label.failed) femu_ps_buf_free(&label);
+  return label.ptr;
+}
+
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                           femu_arena_t *arena, femu_json_val_t *document) {
   char err[512] = {0};
@@ -1766,12 +1880,10 @@ bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note
   cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail};
   bool ok = config_load_document(path, &c, arena, document);
   if (!ok) {
-    femu_ps_buf_t label;
-    femu_ps_buf_init(&label);
-    cfg_diagnostic_text(&label, femu_slice_from_cstr(path));
+    char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
-    fprintf(stderr, "error: %s: %s\n", label.failed || label.ptr == NULL ? "" : label.ptr, message);
-    femu_ps_buf_free(&label);
+    fprintf(stderr, "error: %s: %s\n", label == NULL ? "" : label, message);
+    free(label);
   }
   femu_ps_buf_free(&detail);
   return ok;
