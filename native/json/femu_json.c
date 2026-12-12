@@ -9,7 +9,7 @@
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
   _ensures(return >= start && return <= len)
-  _ensures(return < len ==> !FEMU_JSON_WHITESPACE_SPEC(buf[return]))
+  _ensures(return < len ==> !FEMU_JSON_IS_WS(buf[return]))
 {
   size_t pos = start;
   while (pos < len)

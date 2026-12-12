@@ -144,6 +144,8 @@ The Pub/Sub single-topic capture proof uses `--paths lifo` to explore each branc
 
 ### Reusing verified CBMC results across worktrees
 
+The CBMC key includes the exact preprocessed translation unit. When updating PAL declarations in common headers, compare the output of `cc -E -P` with the harness include paths and defines. Even padding before the final semicolon can invalidate an unrelated proof. Keeping the existing success bound last and using a concise JSON whitespace predicate reduced changed inputs from 170 to 57 across 201 harnesses. All 57 still require verification.
+
 After the source worktree completes `make verify-cbmc` with the current verifier, seed a new worktree on the same machine with its recorded successful proofs.
 
 ```sh

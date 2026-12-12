@@ -69,8 +69,9 @@ static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, siz
 
 bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
   _requires(text._length == size)
-  _ensures(*out_units <= size)
   _ensures(return == (size == 0 || *out_units > 0))
+  _ensures(!return ==> *out_units == 0)
+  _ensures(return ==> *out_units <= size)
 {
   size_t units = femu_utf8_count_utf16_units(text, size);
   *out_units = units;

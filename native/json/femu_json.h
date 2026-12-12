@@ -76,10 +76,10 @@ typedef struct {
 
 /* --- C-with-PAL verified JSON whitespace & scalar UTF-8 length kernels --- */
 
-#define FEMU_JSON_WHITESPACE_SPEC(b) ((b) == 32 || (b) == 9 || (b) == 10 || (b) == 13)
+#define FEMU_JSON_IS_WS(b) ((b) == 32 || (b) == 9 || (b) == 10 || (b) == 13)
 
 static inline bool femu_json_is_ws(uint8_t b)
-  _ensures(return == FEMU_JSON_WHITESPACE_SPEC(b))
+  _ensures(return == FEMU_JSON_IS_WS(b))
 {
   return b == 32U || b == 9U || b == 10U || b == 13U;
 }
@@ -117,7 +117,7 @@ static inline bool femu_json_decimal_append(uint64_t accumulated, uint64_t limit
 size_t femu_json_skip_ws(_array const uint8_t *buf, size_t len, size_t start)
   _requires(buf._length == len && start <= len)
   _ensures(return >= start && return <= len)
-  _ensures(return < len ==> !FEMU_JSON_WHITESPACE_SPEC(buf[return]));
+  _ensures(return < len ==> !FEMU_JSON_IS_WS(buf[return]));
 
 /* --- Public Zero-Copy SIMD Tape JSON Parser, Object Lookup & Canonical Serializer ---
  * Note: Arena allocations performed before an error return remain owned by `arena` until
