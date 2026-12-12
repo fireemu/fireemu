@@ -180,6 +180,8 @@ harness verification/cbmc/verify_pipeline_plain_name.c proof_pipeline_plain_name
 harness verification/cbmc/verify_firestore_created_time.c proof_firestore_created_time 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 5"
 harness verification/cbmc/verify_pipeline_plain_path.c proof_pipeline_plain_path 0 "" "--object-bits 16 --unwind 7"
 harness verification/cbmc/verify_pipeline_geopoint.c proof_pipeline_geopoint 0 "" "--object-bits 16 --unwind 6"
+harness verification/cbmc/verify_fs_rest_json_syntax.c proof_fs_rest_json_syntax 0 "" "--unwind 11"
+harness verification/cbmc/verify_fs_rest_json_syntax.c proof_fs_rest_json_caret 0 "" ""
 harness verification/cbmc/verify_query_parameter_count.c proof_query_parameter_count 0 "" "--unwind 8 --unsigned-overflow-check"
 harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--object-bits 12 --unwind 5"
