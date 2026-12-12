@@ -53,10 +53,19 @@ def main():
         expected = observe(Path(sys.argv[2]).resolve(), True, cases)
         differences = [(key, expected[key], value) for key, value in actual.items() if expected[key] != value]
         assert not differences, differences
-    for (_, selection, _), results in actual.items():
-        if selection == "firestore":
-            for result in results:
-                assert result in ((404, b"Not Found\n"), (400, 400, "INVALID_ARGUMENT")), result
+    for (profile, selection, spill), results in actual.items():
+        group = [r for r in cases if (r["Profile"], r["Selection"], r["Spill"]) == (profile, selection, spill)]
+        for case, result in zip(group, results):
+            operation = case["Operation"]
+            if selection == "firestore":
+                wanted = (400, 400, "INVALID_ARGUMENT") if operation == "malformedWrite" else (404, b"Not Found\n")
+            elif operation == "missingDelete":
+                wanted = 400, b"Bad Request"
+            elif operation == "unknownDelete":
+                wanted = 404, b"Not Found"
+            else:
+                wanted = 200, "primary.bucket", "firebase" if operation == "firebaseWrite" else "media", "72"
+            assert result == wanted, (case, result)
     print(f"{len(cases)} Storage listener selections passed")
 
 

@@ -3767,7 +3767,9 @@ static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage)
   c->rcap = retained_cap;
 }
 
-static bool is_storage_http1_head(const uint8_t *buf, size_t len) {
+static bool is_storage_http1_head(const femu_server_t *srv, const uint8_t *buf, size_t len) {
+  /* The shared listener must use its ordinary body budget and dispatch when Storage was excluded. */
+  if (srv->services.storage_disabled) return false;
   size_t sp = 0U;
   while (sp < len && sp < 16U && buf[sp] != ' ' && buf[sp] != '\r' && buf[sp] != '\n') sp++;
   if (sp >= len || buf[sp] != ' ') return false;
@@ -3815,7 +3817,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
          !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
-                      (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
+                      (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf, c->rlen));
     size_t max_body = c->is_functions_port
                           ? FEMU_FN_MAX_REQUEST_BODY_BYTES
                           : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
@@ -3963,7 +3965,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   uint64_t generation = c->gen;
   c->paused_reentrant = true;
   bool storage = c->is_storage_port || c->storage_body_reservation > 0U ||
-                 (!c->is_control && !c->is_functions_port && is_storage_http1_head(c->rbuf, c->rlen));
+                 (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf, c->rlen));
   drain_http1_requests(srv, c, generation);
   if (c->active && c->gen == generation) {
     c->paused_reentrant = false;
@@ -4044,8 +4046,8 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       continue;
     }
     bool is_st_head = c->is_storage_port || (!c->is_control && !c->is_functions_port &&
-                      (c->rlen > 0U ? is_storage_http1_head(c->rbuf, c->rlen)
-                                    : is_storage_http1_head(tmp, (size_t)r)));
+                      (c->rlen > 0U ? is_storage_http1_head(srv, c->rbuf, c->rlen)
+                                    : is_storage_http1_head(srv, tmp, (size_t)r)));
     size_t max_buf =
         c->is_functions_port
             ? ((size_t)FEMU_FN_MAX_REQUEST_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U)
