@@ -870,8 +870,17 @@ static void test_rtdb_12_regex_guard(void) {
   CHECK(strcmp(rt12_admit("^(a+){5001,}$", false), guard) == 0);
   CHECK(strcmp(rt12_admit("^(a*){5001,}$", false), "") == 0);
   CHECK(strcmp(rt12_admit("^[b-a]{5001,}$", false), "") == 0);
+  /* Indexed prefixes survive shorter accepted alternatives. Only a lower bound is available for an unbounded tail. */
+  CHECK(strcmp(rt12_admit("^(a|b){100,2499}{5,}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^.{4999,}$", false), "") == 0);
+  CHECK(strcmp(rt12_admit("^.{5000,}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^a{4999,}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^(a|aa){0,}$", true), "") == 0);
   /* A reduced work budget still distinguishes the proof from an expensive subset walk. */
   femu_rtdb_rules_regex_debug_max_work(10000U);
+  CHECK(strcmp(rt12_admit("^(a|aa){2500,}$", true), guard) == 0);
+  CHECK(strcmp(rt12_admit("^(a|aa){2499,}$", true), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  CHECK(strcmp(rt12_admit("^(a?){5000,}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
   CHECK(strcmp(rt12_admit("^(a|aa){2500}$", true), guard) == 0);
   CHECK(strcmp(rt12_admit("^(a|aa){2499}$", true), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
   CHECK(strcmp(rt12_admit("^(.+){5000}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);

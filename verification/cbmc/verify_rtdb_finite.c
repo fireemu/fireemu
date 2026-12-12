@@ -38,11 +38,13 @@ void proof_rtdb_finite_shape(void) {
 
 void proof_rtdb_finite_guard(void) {
   uint32_t width = nondet_u32(), min = nondet_u32(), max = nondet_u32();
-  bool no_word = nondet_bool(), nullable = nondet_bool();
+  bool no_word = nondet_bool(), nullable = nondet_bool(), unbounded = nondet_bool();
   ctx_t ctx = {0};
-  uint64_t length = (uint64_t)max * width;
-  assert(femu_rtdb_rules_regex_finite_subsets(width, max) == length + 2U);
-  bool ok = counted_guard(&ctx, no_word, nullable, width, min, max);
+  uint32_t copies = max;
+  if (unbounded) copies = nullable ? 0U : min;
+  uint64_t length = (uint64_t)width * copies;
+  assert(femu_rtdb_rules_regex_finite_subsets(width, min, max, unbounded, nullable) == length + 2U);
+  bool ok = counted_guard(&ctx, no_word, nullable, unbounded, width, min, max);
   assert(ok == ((no_word || nullable || min <= 5000U) && length <= 4999U));
   assert(ctx.failure == (ok ? F_OK : F_RESOURCE));
 }
@@ -61,12 +63,12 @@ void proof_rtdb_finite_reachable(void) {
   };
   graph_t child = {.states = states, .count = 2U, .initial = 1U, .deterministic = true};
   ctx_t ctx = {0};
-  bool unbounded = nondet_bool(), no_word;
+  bool no_word;
   uint32_t width;
-  if (graph_counted_shape(&ctx, &child, unbounded, &no_word, &width)) {
+  if (graph_counted_shape(&ctx, &child, &no_word, &width)) {
     assert(ctx.failure == F_OK);
     assert(no_word == (!states[0].accept && !states[1].accept));
-    assert(width == (!unbounded && states[0].accept ? 1U : 0U));
+    assert(width == (states[0].accept ? 1U : 0U));
     assert(ctx.free_count == ctx.block_count);
   } else {
     assert(ctx.failure == F_ALLOCATION);
