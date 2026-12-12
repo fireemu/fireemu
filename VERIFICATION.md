@@ -886,3 +886,7 @@ Remote Config manual publication checks safe version numbers, resource lengths a
 Enterprise remove_fields uses a verified depth decision. CBMC covers metadata and missing paths on empty maps. REST and gRPC comparisons exercise populated maps. FirestorePipelineRemove checks removal timing relative to a sort. The public comparison covers multiple removal stages within the four-stage limit. Combined projections, escaped segments and paths of 32 or more segments remain outside this coverage.
 
 PAL and CBMC check the retained metadata size for three 32-bit lengths, including the project prefix. FunctionsRemoteBytes models a bounded queue with fixed payload and metadata sizes. Failure to release the metadata charge violates Charged. The public test enqueues 256 deliveries at the byte limit twice, with retirement between batches, and tests the refusal immediately above the limit. It also compares manual retry history for both generations.
+
+### Storage copy metadata and UI index selection
+
+PAL and CBMC check when an explicit empty header survives a copy or a metadata update that preserves empty strings. They also check that the UI uses the configured Firestore index path only when the default database has no file of its own. Differential tests cover the copy and rewrite responses, subsequent reads, and both UI representations. The proofs do not cover path ownership, response serialization or the complete request handlers.
