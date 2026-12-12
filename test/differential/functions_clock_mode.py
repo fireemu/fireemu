@@ -10,14 +10,34 @@ from urllib.request import urlopen
 
 from functions_retry_idle import ROOT, SESSION, call, sample
 
-FIXTURE = """
+FIXTURE = r"""
 const {onRequest} = require("firebase-functions/v2/https");
 const seen = [];
+let handle;
 exports.probe = onRequest((req, res) => {
   if (req.query.real) {
     setTimeout(() => res.json({clockPinned: Date.now() === 1769932800000}), 10);
     return;
   }
+  if (req.query.kind) {
+    const interval = req.query.kind === "interval";
+    const delay = {one: 1, fractional: 1.9, max: 2147483647, overflow: 2147483648}[req.query.delay];
+    const schedule = interval ? setInterval : setTimeout;
+    handle = schedule(function (tag) {
+      seen.push(tag, this === handle, this.hasRef());
+      if (interval) this.close();
+    }, delay, "handle");
+    setTimeout(() => seen.push("peer"), 1);
+    switch (req.query.action) {
+      case "refresh": handle.refresh(); break;
+      case "close": handle.close().refresh(); break;
+      case "dispose": handle[Symbol.dispose](); break;
+      case "numeric": clearTimeout(String(+handle)); break;
+      case "unref": seen.push(handle.unref().hasRef(), handle.ref().hasRef()); break;
+    }
+  }
+  if (req.query.again) handle.refresh();
+  if (req.query.cleanup) clearInterval(handle);
   if (req.query.arm) {
     setTimeout(() => seen.push("first"), 1000);
     const cancelled = setTimeout(() => seen.push("cancelled"), 500);
@@ -34,7 +54,21 @@ exports.probe = onRequest((req, res) => {
     setTimeout(() => seen.push("single"), 2);
   }
   if (req.query.fail) {
-    setTimeout(() => { throw new Error('fixture failed'); }, 1);
+    const failure = req.query.fail;
+    setTimeout(() => {
+      switch (failure) {
+        case "null": throw null;
+        case "getter": throw {get message() {throw 1;}};
+        case "once": {
+          let reads = 0;
+          throw {get message() {return ++reads === 1 ? "once" : "twice";}};
+        }
+        case "short": throw "x".repeat(4096);
+        case "long": throw "x".repeat(4080) + "青".repeat(6);
+        case "escaped": throw "a\0\x01\b\t\r\n\f\u007f\u200b\ud800'\u0301";
+        default: throw new Error('fixture failed');
+      }
+    }, 1);
     setTimeout(() => seen.push("after"), 1);
   }
   res.json(seen);
@@ -76,12 +110,22 @@ def observe(info, root, virtual):
         invoke()
         post("runDue", {})
         invoke()
-        invoke("?fail=1")
-        post("advance", {"seconds": 1})
-        post("runDue", {})
-        invoke()
-        post("runDue", {})
-        invoke()
+        for failure in ("error", "null", "once", "short", "long", "escaped", "getter"):
+            invoke("?fail=" + failure)
+            post("advance", {"seconds": 1})
+            post("runDue", {})
+            invoke()
+            post("runDue", {})
+            invoke()
+        with (ROOT / "verification/pict/functions-handles.tsv").open() as stream:
+            for row in csv.DictReader(stream, delimiter="\t"):
+                invoke("?kind={Kind}&delay={Delay}&action={Action}".format(**row))
+                post("advance", {"millis": 3})
+                post("runDue", {})
+                invoke("?again=1")
+                post("advance", {"millis": 3})
+                post("runDue", {})
+                invoke("?cleanup=1")
     else:
         invoke("?real=1")
     return results

@@ -448,6 +448,8 @@ schedule_tlc FunctionsJsonBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsJsonBatch partial Atomic
 schedule_tlc FunctionsRetryDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsRetryGaps "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsHandle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsHandle revive NoRevival
 schedule_tlc FunctionsClockMode "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsInterval "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsInterval skip Cadence

@@ -872,3 +872,5 @@ The Functions publisher advances an affine sequence modulo five trillion. It com
 ### Application timers, MFA import diagnostics and Storage list pages
 
 PAL and CBMC check the success predicate for timer reports, the precedence of an invalid enrollment time over a missing factor type, the Storage page limit and the selection of an exact visible object for empty pages. The predicates take decoded inputs. Parsing, callback execution and I/O remain outside these proofs. FunctionsInterval checks bounded catch-up from the previous deadline. A variant that skips overdue ticks violates Cadence. Differential tests compare the Node timer traces, account-specific import diagnostics and HTTP list responses against Rust.
+
+The FunctionsHandle model checks that a cancelled virtual timer stays out of the queue after refresh and a one-shot timer leaves the queue after firing. The negative configuration permits revival. Differential tests exercise handle methods, refresh order, oversized delays and callback failure messages through the Node workers. The model does not describe real-time scheduling or Unicode formatting.

@@ -96,6 +96,29 @@ function boundLogMessage(value, maxBytes = MAX_LOG_MESSAGE_BYTES) {
   return `${bytes.subarray(0, end).toString("utf8")}${TRUNCATION_MARKER}`;
 }
 
+// Match the timer failure rendered by Rust's Debug implementation for strings.
+function timerFailure(error) {
+  let text = "Function invocation failed";
+  if (typeof error === "string") {
+    text = error;
+  } else {
+    try {
+      const message = error?.message;
+      if (typeof message === "string") text = message;
+    } catch {
+      // The callback may have thrown an object whose accessors also throw.
+    }
+  }
+  const escapes = { "\0": "\\0", "\n": "\\n", "\t": "\\t", "\r": "\\r", '"': '\\"', "\\": "\\\\" };
+  let detail = "";
+  for (const ch of boundLogMessage(text, 4096)) {
+    if (Object.hasOwn(escapes, ch)) detail += escapes[ch];
+    else if (ch !== " " && /[\p{C}\p{Z}\p{Grapheme_Extend}]/u.test(ch)) detail += "\\u{" + ch.codePointAt(0).toString(16) + "}";
+    else detail += ch;
+  }
+  return 'runner timer batch failed: Failed("' + detail + '")';
+}
+
 function hasUnpairedSurrogate(text) {
   for (let index = 0; index < text.length; index += 1) {
     const unit = text.charCodeAt(index);
@@ -463,6 +486,49 @@ function createVirtualClock() {
     return false;
   }
 
+  class VirtualTimer {
+    constructor(cb, ms, args, repeat) {
+      if (typeof cb !== "function") throw new TypeError("timer callback must be a function");
+      this.id = nextTimerId++;
+      const delay = Number(ms ?? 1);
+      const millis = delay >= 1 && delay <= 2147483647 ? Math.trunc(delay) : 1;
+      this.durNanos = BigInt(millis) * 1_000_000n;
+      this.cb = cb;
+      this.args = args;
+      this.repeat = repeat;
+      this.cancelled = false;
+      this.referenced = true;
+      this.refresh();
+    }
+
+    refresh() {
+      if (!this.cancelled) {
+        this.dueNanos = currentElapsedNanos() + this.durNanos;
+        this.order = nextTimerId++;
+        timersMap.set(this.id, this);
+      }
+      return this;
+    }
+
+    close() {
+      this.cancelled = true;
+      timersMap.delete(this.id);
+      return this;
+    }
+
+    ref() { this.referenced = true; return this; }
+    unref() { this.referenced = false; return this; }
+    hasRef() { return this.referenced; }
+    [Symbol.toPrimitive]() { return this.id; }
+    [Symbol.dispose]() { this.close(); }
+  }
+
+  function clearTimer(value, nativeClear) {
+    const handle = typeof value === "object" && value !== null ? value : timersMap.get(Number(value));
+    if (handle instanceof VirtualTimer) handle.close();
+    else nativeClear(value);
+  }
+
   function install() {
     if (mode !== "virtual") return;
     function VirtualDate(...args) {
@@ -486,65 +552,17 @@ function createVirtualClock() {
       if (following || isTransportStack()) {
         return nativeSetTimeout(cb, ms, ...args);
       }
-      const id = nextTimerId++;
-      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
-      const entry = {
-        id,
-        cb,
-        args,
-        repeat: false,
-        durNanos: BigInt(durMs) * 1_000_000n,
-        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
-        cancelled: false,
-        ref() { return this; },
-        unref() { return this; },
-        [Symbol.toPrimitive]() { return id; },
-      };
-      timersMap.set(id, entry);
-      return entry;
+      return new VirtualTimer(cb, ms, args, false);
     };
-
-    globalThis.clearTimeout = (handle) => {
-      const id = typeof handle === "number" ? handle : handle?.id;
-      if (id && timersMap.has(id)) {
-        timersMap.get(id).cancelled = true;
-        timersMap.delete(id);
-        return;
-      }
-      nativeClearTimeout(handle);
-    };
+    globalThis.clearTimeout = (handle) => clearTimer(handle, nativeClearTimeout);
 
     globalThis.setInterval = (cb, ms = 1, ...args) => {
       if (following || isTransportStack()) {
         return nativeSetInterval(cb, ms, ...args);
       }
-      const id = nextTimerId++;
-      const durMs = Number.isFinite(Number(ms)) && Number(ms) >= 1 ? Math.trunc(Number(ms)) : 1;
-      const entry = {
-        id,
-        cb,
-        args,
-        repeat: true,
-        durNanos: BigInt(durMs) * 1_000_000n,
-        dueNanos: currentElapsedNanos() + BigInt(durMs) * 1_000_000n,
-        cancelled: false,
-        ref() { return this; },
-        unref() { return this; },
-        [Symbol.toPrimitive]() { return id; },
-      };
-      timersMap.set(id, entry);
-      return entry;
+      return new VirtualTimer(cb, ms, args, true);
     };
-
-    globalThis.clearInterval = (handle) => {
-      const id = typeof handle === "number" ? handle : handle?.id;
-      if (id && timersMap.has(id)) {
-        timersMap.get(id).cancelled = true;
-        timersMap.delete(id);
-        return;
-      }
-      nativeClearInterval(handle);
-    };
+    globalThis.clearInterval = (handle) => clearTimer(handle, nativeClearInterval);
   }
 
   function setClock(msg) {
@@ -565,7 +583,7 @@ function createVirtualClock() {
       for (const entry of timersMap.values()) {
         if (entry.cancelled) continue;
         if (entry.dueNanos <= nowEl) {
-          if (!nextEntry || entry.dueNanos < nextEntry.dueNanos || (entry.dueNanos === nextEntry.dueNanos && entry.id < nextEntry.id)) {
+          if (!nextEntry || entry.dueNanos < nextEntry.dueNanos || (entry.dueNanos === nextEntry.dueNanos && entry.order < nextEntry.order)) {
             nextEntry = entry;
           }
         }
@@ -776,6 +794,28 @@ function describeTaskQueue(base, queue) {
   return { ...base, trigger: { type: "tasks", retryConfig, rateLimits } };
 }
 
+const unservedProducts = [
+  ["remoteconfig", "remoteConfig", "deferred", "deferred: only Remote Config update triggers are served by the local injection action"],
+  ["dataconnect", "dataconnect", "deferred", "deferred: the Data Connect emulator is not in the active supported surface"],
+  ["ailogic", "ai", "notPlanned", "not planned: Firebase AI Logic blocking triggers have no local emulator"],
+  ["analytics", "analytics", "notPlanned", "not planned: Google Analytics triggers have no local emulator"],
+  ["testing", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"],
+];
+
+function unservedEvent(base, type, kind) {
+  for (const [marker, triggerType, scope, reason] of unservedProducts) {
+    if (type.includes(marker)) return { ...base, ignored: { triggerType, scope, reason } };
+  }
+  const blocking = kind === "blocking";
+  const reason = blocking ? `blocking identity event ${type} is not served`
+    : `${kind === "v1" ? "v1 " : ""}event type ${type} is not recognised`;
+  return { ...base, ignored: { triggerType: blocking ? "blocking" : "unknown", scope: "unsupported", reason } };
+}
+
+function isIdentityEvent(type) {
+  return ["beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"].some(suffix => type.endsWith(suffix));
+}
+
 function describeV1Event(base, type, resource, schedule, retry) {
   const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
   if (fsMatch) {
@@ -860,6 +900,7 @@ function describeV1Event(base, type, resource, schedule, retry) {
       },
     };
   }
+  if (type !== "google.firebase.remoteconfig.update") return unservedEvent(base, type, "v1");
   return { ...base, ignored: { triggerType: "unknown", scope: "unsupported", reason: `v1 event type ${type} is not recognised` } };
 }
 
@@ -975,6 +1016,7 @@ function describeFunction(name, entryPoint, fn) {
     }
     if (ep.blockingTrigger) {
       const eventType = String(ep.blockingTrigger.eventType || "");
+      if (!isIdentityEvent(eventType)) return unservedEvent(base, eventType, "blocking");
       const opts = ep.blockingTrigger.options || {};
       return {
         ...base,
@@ -1056,6 +1098,9 @@ function describeFunction(name, entryPoint, fn) {
           },
         };
       }
+      if (et.channel === undefined && evType !== "google.firebase.remoteconfig.remoteConfig.v1.updated" && !evType.includes("firebasealerts")) {
+        return unservedEvent(base, evType, "v2");
+      }
     }
   }
 
@@ -1078,6 +1123,7 @@ function describeFunction(name, entryPoint, fn) {
     }
     if (tr.blockingTrigger) {
       const eventType = String(tr.blockingTrigger.eventType || "");
+      if (!isIdentityEvent(eventType)) return unservedEvent(base, eventType, "blocking");
       const opts = tr.blockingTrigger.options || {};
       return {
         ...base,
@@ -2373,8 +2419,7 @@ async function main() {
       void vclock.runDue(msg.budget ?? 1000).then((timers) => {
         sendFrame({ type: "clock:ran", invocationId: msg.invocationId, timers });
       }, (error) => {
-        const detail = typeof error?.message === "string" ? error.message : String(error);
-        const message = `runner timer batch failed: Failed(${JSON.stringify(detail)})`;
+        const message = timerFailure(error);
         sendFrame({ type: "clock:ran", invocationId: msg.invocationId, error: message });
       });
       return;

@@ -1,0 +1,3 @@
+Kind: once, interval
+Delay: one, fractional, max, overflow
+Action: keep, refresh, close, dispose, numeric, unref
