@@ -20286,6 +20286,75 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
     }
     femu_arena_destroy(&scratch);
   }
+  /* Each row decodes 1,536 bytes. A 2,048-byte scratch budget fits one conversion but needs a reset before the second. */
+  char base64[2049];
+  memset(base64, 'A', sizeof(base64) - 1U);
+  base64[sizeof(base64) - 1U] = '\0';
+  char large_write[2304];
+  const int large_len = snprintf(large_write, sizeof(large_write),
+                                 "{\"update\":{\"name\":\"" FSC_NAME "/batch/scratch-bytes\",\"fields\":{\"v\":{\"bytesValue\":\"%s\"}}}}",
+                                 base64);
+  CHECK(large_len > 0 && (size_t)large_len < sizeof(large_write));
+  char repeated[2U * sizeof(large_write) + 32U];
+  const int repeated_len = snprintf(repeated, sizeof(repeated), "{\"writes\":[{},%s,%s]}", large_write, large_write);
+  CHECK(repeated_len > 0 && (size_t)repeated_len < sizeof(repeated));
+
+  /* The reserved key forces the diagnostic itself to exhaust scratch. A later short error could fit in the request arena. */
+  char nested_key[1401];
+  memset(nested_key, 'a', sizeof(nested_key) - 1U);
+  nested_key[sizeof(nested_key) - 1U] = '\0';
+  char accepted_key[1800], reserved_key[1800];
+  const char *const nested_request =
+      "{\"writes\":[{},{\"update\":{\"name\":\"" FSC_NAME "/batch/scratch-map\",\"fields\":{\"v\":{\"mapValue\":{\"fields\":{\"%s\":{\"integerValue\":1}}}}}}},"
+      "{\"update\":{\"name\":\"" FSC_NAME "/batch/scratch-later\",\"fields\":{\"v\":{\"integerValue\":\"%s\"}}}}]}";
+  const int accepted_len = snprintf(accepted_key, sizeof(accepted_key), nested_request, nested_key, "123");
+  CHECK(accepted_len > 0 && (size_t)accepted_len < sizeof(accepted_key));
+  nested_key[0] = nested_key[1] = nested_key[sizeof(nested_key) - 3U] = nested_key[sizeof(nested_key) - 2U] = '_';
+  CHECK(snprintf(reserved_key, sizeof(reserved_key), nested_request, nested_key, "bad") == accepted_len);
+
+  femu_arena_t scratch;
+  CHECK(femu_arena_init(&scratch, 65536U));
+  uint16_t status = 0U;
+  const char *reason = NULL, *content_type = NULL;
+  CHECK(femu_services_reply_json_err(&scratch, 400U, "Bad Request", "INVALID_ARGUMENT", "empty write operation",
+                                    &status, &reason, &content_type, &body));
+  const size_t refusal_bytes = scratch.total_used;
+  femu_arena_reset_state(&scratch);
+  CHECK(femu_services_reply_json_err(&scratch, 500U, "Internal Server Error", "INTERNAL", "Internal error",
+                                    &status, &reason, &content_type, &body));
+  const size_t oom_reply_bytes = scratch.total_used;
+  femu_arena_destroy(&scratch);
+
+  const struct { const char *calibration; const char *request; size_t headroom; bool oom; } scratch_cases[] = {
+    {repeated, repeated, 2048U, false},
+    {repeated, repeated, 1024U, true},
+    {accepted_key, reserved_key, 1024U, true},
+  };
+  for (size_t i = 0U; i < sizeof(scratch_cases) / sizeof(scratch_cases[0]); ++i) {
+    CHECK(femu_arena_init(&scratch, 65536U));
+    CHECK(fsc_req(&svc, &scratch, now, "POST", FSC_DOCS ":batchWrite", "", "owner",
+                  scratch_cases[i].calibration, &body) == 400U);
+    CHECK(fsc_has(body, "empty write operation") && scratch.total_used > refusal_bytes);
+    const size_t admission_bytes = scratch.total_used - refusal_bytes;
+    femu_arena_destroy(&scratch);
+    const size_t budget = admission_bytes + scratch_cases[i].headroom;
+
+    CHECK(femu_arena_init_bounded(&scratch, budget, budget));
+    CHECK(fsc_req(&svc, &scratch, now, "POST", FSC_DOCS ":batchWrite", "", "owner", scratch_cases[i].request,
+                  &body) == (scratch_cases[i].oom ? 500U : 400U));
+    if (scratch_cases[i].oom) {
+      CHECK(fsc_has(body, "\"message\":\"Internal error\"") && svc.fs_err_detail == NULL);
+    } else {
+      CHECK(fsc_has(body, "empty write operation"));
+    }
+    CHECK(!scratch.allocation_failed);
+    CHECK(scratch.total_used == admission_bytes + (scratch_cases[i].oom ? oom_reply_bytes : refusal_bytes));
+    femu_arena_destroy(&scratch);
+  }
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/scratch-bytes", "", "owner", NULL, &body) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/scratch-map", "", "owner", NULL, &body) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/scratch-later", "", "owner", NULL, &body) == 404U);
+
   femu_json_val_t parsed;
   CHECK(femu_json_parse(femu_slice_from_cstr("{\"z\":1,\"a\":2,\"z\":3}"), &arena, &parsed) == FEMU_JSON_OK);
   const femu_json_member_t *items = parsed.u.object_val.members;
