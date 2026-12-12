@@ -3186,7 +3186,7 @@ static void sa5_cli_phone_provider_artifacts(void) {
       "{\"localId\":\"%s\",\"phoneNumber\":\"+15550100101\",\"createdAt\":\"0\",\"validSince\":\"0\",\"providerUserInfo\":%s}]}";
   static const char metadata[] = "[{\"providerId\":\"phone\",\"rawId\":\"+15550100202\",\"phoneNumber\":\"+15550100202\"}]";
   static const char *const invalid[] = {
-      "{}", "[null]", "[{\"providerId\":\"phone\"},{\"providerId\":\"phone\",\"rawId\":null}]",
+      "{}", "[null]", "[{\"rawId\":\"profile\"}]", "[{\"providerId\":\"phone\"},{\"providerId\":\"phone\",\"rawId\":null}]",
       "[{\"providerId\":\"phone\",\"rawId\":123}]", "[{\"providerId\":\"phone\",\"rawId\":\"bad\\ntext\"}]"};
   sac_env_t e;
   sac_open(&e, SAC_STRICT);
