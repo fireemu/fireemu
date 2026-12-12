@@ -1060,13 +1060,13 @@ static int ms_offer_control(uint16_t requested, uint16_t *bound) {
   } else {
     *bound = ms_forbidden;
   }
-  return (int)ms_picked;
+  return (int)(ms_picked - 1U);
 }
 
 static void ms_release_control(int *fd) {
   CHECK(ms_finished || ms_picked == FEMU_CONTROL_PICK_LIMIT);
-  CHECK(*fd > 0 && (size_t)*fd <= ms_rejected);
-  CHECK((size_t)*fd == ms_rejected - ms_released);
+  CHECK(*fd >= 0 && (size_t)*fd < ms_rejected);
+  CHECK((size_t)*fd == ms_rejected - ms_released - 1U);
   ms_released++;
   *fd = -1;
 }
@@ -1086,6 +1086,8 @@ static FEMU_TEST_NOINLINE void test_mut_server_control_port_pick(void) {
     CHECK(index < 8U);
     ms_forbidden = strcmp(port, "low") == 0 ? 1U : strcmp(port, "high") == 0 ? 65535U : 54321U;
     ports[index] = ms_forbidden;
+    CHECK(femu_control_port_match(ports, 8U, ms_forbidden) == index);
+    CHECK(femu_control_port_match(ports, 8U, 45678U) == 8U);
     ms_picked = ms_released = 0U;
     ms_finished = false;
     ms_failure = strcmp(offer, "fail") == 0 || strcmp(offer, "after") == 0;
@@ -1099,11 +1101,11 @@ static FEMU_TEST_NOINLINE void test_mut_server_control_port_pick(void) {
     if (disabled) {
       CHECK(ms_released == ms_rejected && ms_picked == (ms_rejected == 256U ? 256U : ms_rejected + 1U));
       if (ms_failure || ms_rejected == 256U) CHECK(fd == -1 && bound == 0U);
-      else CHECK(fd == (int)ms_picked && bound == 45678U);
+      else CHECK(fd == (int)(ms_picked - 1U) && bound == 45678U);
     } else {
       CHECK(ms_picked == 1U && ms_released == 0U);
       if (ms_failure && ms_rejected == 0U) CHECK(fd == -1 && bound == 0U);
-      else CHECK(fd == 1 && bound == (ms_rejected > 0U || requested ? ms_forbidden : 45678U));
+      else CHECK(fd == 0 && bound == (ms_rejected > 0U || requested ? ms_forbidden : 45678U));
     }
     rows++;
   }
