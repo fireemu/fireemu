@@ -11,7 +11,13 @@
 #include "../../native/json/femu_json.c"
 #include "../../native/services/femu_services.c"
 
-void proof_pipeline_remove(bool nested, bool name, size_t depth) {
+void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
+  bool before = femu_pipeline_remove_due(stage, sort, true);
+  bool after = femu_pipeline_remove_due(stage, sort, false);
+  assert(before == (stage < sort));
+  assert(after == (stage > sort));
+  assert((before != after) == (stage != sort));
+  assert(!before || !after);
   uint32_t target = femu_pipeline_remove_target(depth, name);
   assert(target == ((depth < 1U || depth > 31U) ? 0U : (name && depth == 1U) ? 2U : 1U));
   femu_arena_t arena;

@@ -16,4 +16,12 @@ static inline uint32_t femu_pipeline_remove_target(size_t depth, bool name)
   return depth == 1U && name ? 2U : 1U;
 }
 
+/* Stage zero is the collection. A zero sort position defers all removals to output. */
+static inline bool femu_pipeline_remove_due(size_t stage, size_t sort, bool before)
+  _ensures(before ==> (return == (stage < sort)))
+  _ensures(!before ==> (return == (stage > sort)))
+{
+  return before ? stage < sort : stage > sort;
+}
+
 #endif
