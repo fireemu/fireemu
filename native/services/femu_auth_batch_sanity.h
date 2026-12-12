@@ -87,4 +87,15 @@ static inline size_t femu_auth_batch_error_size(size_t address, size_t framing, 
   return address + framing;
 }
 
+/* Import validates the local ID first. Control characters in profile text share its error code. */
+static inline uint32_t femu_auth_batch_profile_issue(bool invalid_uid, bool invalid_email, bool invalid_text)
+  _ensures((return == 0) == (!invalid_uid && !invalid_email && !invalid_text))
+  _ensures((return == 1) == (invalid_uid || (!invalid_email && invalid_text)))
+  _ensures((return == 2) == (!invalid_uid && invalid_email))
+{
+  if (invalid_uid) return 1U;
+  if (invalid_email) return 2U;
+  return invalid_text ? 1U : 0U;
+}
+
 #endif
