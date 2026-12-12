@@ -6,6 +6,7 @@
 
 #include "femu_appcheck.h"
 #include "femu_config.h"
+#include "femu_config_port_source.h"
 #include "femu_firebase_json.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
@@ -140,7 +141,8 @@ static void show_string(femu_sbuf_t *out, const char *text) {
   (void)femu_sbuf_put_json_str(out, femu_slice_from_cstr(text));
 }
 
-static void show_row(femu_sbuf_t *out, const char *path, const char *key, const char *description, const char *source) {
+static void show_origin_row(femu_sbuf_t *out, const char *path, const char *key, const char *description,
+                            const char *source, const char *origin) {
   (void)femu_sbuf_puts(out, "{\"key\":");
   show_string(out, key);
   (void)femu_sbuf_puts(out, ",\"description\":");
@@ -151,9 +153,13 @@ static void show_row(femu_sbuf_t *out, const char *path, const char *key, const 
     (void)femu_sbuf_puts(out, ",\"file\":");
     show_string(out, path);
     (void)femu_sbuf_puts(out, ",\"originKey\":");
-    show_string(out, key);
+    show_string(out, origin);
   }
   (void)femu_sbuf_puts(out, ",\"value\":");
+}
+
+static void show_row(femu_sbuf_t *out, const char *path, const char *key, const char *description, const char *source) {
+  show_origin_row(out, path, key, description, source, key);
 }
 
 static const char *show_mode(femu_appcheck_mode_t mode) {
@@ -275,15 +281,19 @@ typedef struct {
   const femu_json_val_t *document;
 } show_document_t;
 
+static void show_value(show_document_t view, femu_json_val_t value) {
+  femu_slice_t encoded;
+  if (femu_json_write(&value, view.out->arena, &encoded) != FEMU_JSON_OK) view.out->oom = true;
+  else (void)femu_sbuf_put(view.out, encoded.ptr, encoded.len);
+}
+
 static void show_priority_row(show_document_t view, const char *key, const char *source, femu_json_val_t value) {
   if (source == NULL) {
     source = show_explicit(view.document, key) ? "explicit" : value.kind == FEMU_JSON_NULL ? "unset" : "default";
   }
   (void)femu_sbuf_put_byte(view.out, ',');
   show_row(view.out, view.path, key, show_description(key), source);
-  femu_slice_t encoded;
-  if (femu_json_write(&value, view.out->arena, &encoded) != FEMU_JSON_OK) view.out->oom = true;
-  else (void)femu_sbuf_put(view.out, encoded.ptr, encoded.len);
+  show_value(view, value);
   (void)femu_sbuf_put_byte(view.out, '}');
 }
 
@@ -304,6 +314,42 @@ static void show_priority_boolean(show_document_t view, const char *key, const c
 static void show_priority_number(show_document_t view, const char *key, const char *source, uint64_t number) {
   femu_json_val_t value = {.kind = FEMU_JSON_UINT64, .u.uint64_val = number};
   show_priority_row(view, key, source, value);
+}
+
+static void show_port(show_document_t view, const char *path, const char *key, const char *origin,
+                      bool canonical, uint16_t port, bool overlay, uint16_t replacement, bool storage, uint16_t fallback) {
+  uint32_t source = femu_config_port_source(storage, canonical, overlay);
+  if (source == FEMU_PORT_SHARED) return;
+  if (source == FEMU_PORT_DEFAULT || source == FEMU_PORT_CANONICAL) {
+    show_priority_number(view, key, NULL, source == FEMU_PORT_DEFAULT ? fallback : port);
+    return;
+  }
+  femu_sbuf_t *out = view.out;
+  (void)femu_sbuf_put_byte(out, ',');
+  show_origin_row(out, path, key, show_description(key), "explicit", origin);
+  show_value(view, (femu_json_val_t){.kind = FEMU_JSON_UINT64, .u.uint64_val = replacement});
+  if (source == FEMU_PORT_SHADOWED) {
+    (void)femu_sbuf_puts(out, ",\"shadowed\":[{\"file\":");
+    show_string(out, view.path);
+    (void)femu_sbuf_puts(out, ",\"key\":");
+    show_string(out, key);
+    (void)femu_sbuf_puts(out, ",\"value\":");
+    show_value(view, (femu_json_val_t){.kind = FEMU_JSON_UINT64, .u.uint64_val = port});
+    (void)femu_sbuf_puts(out, "}]");
+  }
+  (void)femu_sbuf_put_byte(out, '}');
+}
+
+static void show_product_ports(show_document_t view, const femu_config_t *cfg, const char *path,
+                               const femu_firebase_json_t *fb) {
+  show_port(view, path, "daemon.storagePort", "emulators.storage.port", cfg->has_storage_port, cfg->storage_port,
+            fb && fb->has_storage_port, fb ? fb->storage_port : 0U, true, 0U);
+  show_port(view, path, "daemon.databasePort", "emulators.database.port", cfg->has_database_port, cfg->database_port,
+            fb && fb->has_database_port, fb ? fb->database_port : 0U, false, femu_product_default_port(FEMU_PRODUCT_DATABASE));
+  show_port(view, path, "daemon.pubsubPort", "emulators.pubsub.port", cfg->has_pubsub_port, cfg->pubsub_port,
+            fb && fb->has_pubsub_port, fb ? fb->pubsub_port : 0U, false, femu_product_default_port(FEMU_PRODUCT_PUBSUB));
+  show_port(view, path, "daemon.tasksPort", "emulators.tasks.port", cfg->has_tasks_port, cfg->tasks_port,
+            fb && fb->has_tasks_port, fb ? fb->tasks_port : 0U, false, femu_product_default_port(FEMU_PRODUCT_TASKS));
 }
 
 static void show_priority_time(show_document_t view, const char *key, bool specified, femu_i128_t time) {
@@ -398,19 +444,14 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
 
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
-  /* A Firebase project file can overlay these listeners. That merge belongs to the startup adapter. */
+  /* The Firebase adapter does not yet resolve overrides for HTTP, Firestore or Functions. */
   if (cfg->firebase_json[0] == '\0') {
     show_priority_number(view, "daemon.httpPort", NULL, cfg->has_http_port ? cfg->http_port : FEMU_SERVER_DEFAULT_HTTP_PORT);
     show_priority_number(view, "daemon.firestorePort", NULL,
                          cfg->has_firestore_port ? cfg->firestore_port : FEMU_SERVER_DEFAULT_FIRESTORE_PORT);
     show_priority_number(view, "daemon.functionsPort", NULL,
                          cfg->has_functions_port ? cfg->functions_port : FEMU_SERVER_DEFAULT_FUNCTIONS_PORT);
-    show_priority_number(view, "daemon.databasePort", NULL,
-                         cfg->has_database_port ? cfg->database_port : femu_product_default_port(FEMU_PRODUCT_DATABASE));
-    show_priority_number(view, "daemon.pubsubPort", NULL,
-                         cfg->has_pubsub_port ? cfg->pubsub_port : femu_product_default_port(FEMU_PRODUCT_PUBSUB));
-    show_priority_number(view, "daemon.tasksPort", NULL,
-                         cfg->has_tasks_port ? cfg->tasks_port : femu_product_default_port(FEMU_PRODUCT_TASKS));
+    show_product_ports(view, cfg, NULL, NULL);
   }
 
   show_priority_text(view, "firestore.edition", NULL, p->firestore_enterprise ? "enterprise" : "standard");
@@ -475,7 +516,7 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
                      cfg->pubsub_local_bearer_token != NULL ? "[redacted]" : NULL);
 }
 
-static bool show_functions_source(show_document_t view, const femu_config_t *cfg, char *err, size_t err_cap) {
+static bool show_project_settings(show_document_t view, const femu_config_t *cfg, char *err, size_t err_cap) {
   static const char key[] = "functions.source";
   const char *canonical = cfg->functions_source[0] != '\0' ? cfg->functions_source : NULL;
   if (cfg->firebase_json[0] != '\0') {
@@ -486,6 +527,7 @@ static bool show_functions_source(show_document_t view, const femu_config_t *cfg
     }
     femu_firebase_json_t firebase;
     if (!femu_firebase_json_load(path, &firebase, NULL, NULL, err, err_cap)) return false;
+    show_product_ports(view, cfg, path, &firebase);
     if (firebase.functions_source[0] != '\0') {
       femu_sbuf_t *out = view.out;
       (void)femu_sbuf_puts(out, ",{\"key\":\"functions.source\",\"description\":");
@@ -550,7 +592,7 @@ int femu_cli_config_show(int argc, char **argv) {
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
-    ok = show_functions_source(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
+    ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
   }
   femu_sbuf_free(&output);
   femu_config_destroy(&cfg);
