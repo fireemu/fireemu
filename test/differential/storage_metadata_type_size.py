@@ -1,4 +1,4 @@
-"""Compare Storage object types declared in JSON independently of upload headers."""
+"""Compare Storage object types from JSON metadata and resumable upload headers."""
 
 import json
 import random
@@ -34,6 +34,8 @@ def fields(index, kind):
         return {}
     if kind == "null":
         return {"contentType": None}
+    if kind == "nonString":
+        return {"contentType": False}
     if kind in INVALID:
         return INVALID[kind]
     if kind == "afterC1":
@@ -47,10 +49,25 @@ def fields(index, kind):
     return {"contentType": "x" * length if length < 5 else "text/" + "a" * (length - 5)}
 
 
-def start(host, name, route, document):
-    firebase = route.startswith("fb")
+def upload_headers(index, kind):
+    if kind == "missing":
+        return {}
+    rng = random.Random(index + 414)
+    tail = "a" * rng.randrange(2, 255)
+    pos = rng.randrange(1, len(tail))
+    value = {"text": "image/webp", "trimmed": "\timage/webp\t", "tab": "image/\twebp",
+             "longTab": "image/" + "x" * 250 + "\tz", "randomTab": tail[:pos] + "\t" + tail[pos:],
+             "nonText": b"image/\t\xff"}[kind]
+    return {"x-upload-content-type": value}
+
+
+def start(host, name, case, document, index):
+    firebase = case["Route"].startswith("fb")
     path = f"{FIREBASE}?name={name}" if firebase else f"/upload{GCS}?uploadType=resumable&name={name}"
     headers = {**JSON, "x-goog-upload-protocol": "resumable", "x-goog-upload-command": "start"} if firebase else JSON
+    if case.get("Conflict") == "guard":
+        path += "&ifGenerationMatch=invalid"
+    headers = {**headers, **upload_headers(index, case.get("Header", "missing"))}
     code, reply, data = request(host, "POST", path, json.dumps(document).encode(), headers)
     keys = ("Location", "x-goog-upload-url", "x-goog-upload-control-url")
     urls = tuple((key in reply, bool(reply.get(key))) for key in keys)
@@ -90,10 +107,15 @@ def exercise(host, index, case):
     original = json.loads(created)
     kind = case["Length"]
     document = fields(index, kind)
+    conflict = case.get("Conflict")
+    if conflict in ("custom", "encoding"):
+        document = {**document, **INVALID[conflict]}
+    header_tab = (route == "gcsResumable" and case.get("Header") in ("tab", "longTab", "randomTab")
+                  and not isinstance(document.get("contentType"), str))
     started, url = None, None
     if route.endswith("Resumable"):
-        started, url = start(host, name, route, document)
-        if kind in INVALID:
+        started, url = start(host, name, case, document, index)
+        if kind in INVALID or header_tab:
             assert started[0] == 400 and not any(present for present, _ in started[1]), (case, started)
         else:
             assert started[0] == 200 and url, (case, started)
@@ -132,4 +154,5 @@ def exercise(host, index, case):
 
 
 if __name__ == "__main__":
+    compare("storage-metadata-type-size-header", exercise)
     compare("storage-metadata-type-size", exercise)
