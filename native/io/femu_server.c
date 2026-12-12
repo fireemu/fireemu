@@ -137,6 +137,7 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
 
   femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
   srv->clock = *trial;
+  femu_ps_port_clock_changed(srv);
   if (srv->fn_rt != NULL) {
     femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
   }
