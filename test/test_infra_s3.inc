@@ -1898,21 +1898,22 @@ static FEMU_TEST_NOINLINE void test_infra_s3_control_hostile(void) {
   s3_ctl(&srv, "POST", "/v1/sessions", auth, big, resp, sizeof(resp));
   CHECK(s3_is(resp, 400U, S3_ERR(400, "INVALID_JSON_PAYLOAD")));
 
-  /* A session name in the path: a long one, or one with bytes outside printable ASCII, is not repeated. */
-  static char path[2048];
+  /* An unknown session's printable name appears in the complete 404 message. */
+  static const size_t name_lengths[] = {1U, 128U, 129U, 1500U};
+  static char path[2048], expected[2048];
   n = (size_t)snprintf(path, sizeof(path), "/v1/sessions/");
-  memset(path + n, 'x', 128U);
-  path[n + 128U] = '\0';
-  s3_ctl(&srv, "GET", path, NULL, NULL, resp, sizeof(resp));
-  CHECK(strstr(resp, "HTTP/1.1 404 ") == resp && strstr(resp, "NOT_FOUND : no session \\\"xxxx") != NULL);
-  path[n + 128U] = 'x';
-  path[n + 129U] = '\0';
   CHECK(s3_is(s3_ctl(&srv, "GET", path, NULL, NULL, resp, sizeof(resp)), 404U, S3_ERR(404, "NOT_FOUND")));
-  CHECK(s3_is(s3_ctl(&srv, "DELETE", path, auth, NULL, resp, sizeof(resp)), 404U, S3_ERR(404, "NOT_FOUND")));
-  memset(path + n, 'x', 1500U);
-  path[n + 1500U] = '\0';
-  s3_ctl(&srv, "GET", path, NULL, NULL, resp, sizeof(resp));
-  CHECK(strstr(resp, "HTTP/1.1 200 ") != resp && strstr(resp, "xxxxxxxx") == NULL);
+  for (size_t i = 0U; i < sizeof(name_lengths) / sizeof(name_lengths[0]); i++) {
+    memset(path + n, 'x', name_lengths[i]);
+    path[n + name_lengths[i]] = '\0';
+    int body_len = snprintf(expected, sizeof(expected),
+                            S3_ERR(404, "NOT_FOUND : no session \\\"%s\\\" (POST /v1/sessions creates one)"),
+                            path + n);
+    CHECK(body_len > 0 && (size_t)body_len < sizeof(expected));
+    CHECK(s3_is(s3_ctl(&srv, "GET", path, NULL, NULL, resp, sizeof(resp)), 404U, expected));
+    CHECK(s3_is(s3_ctl(&srv, "DELETE", path, auth, NULL, resp, sizeof(resp)), 404U, expected));
+  }
+  /* Control bytes and non-ASCII bytes never reach the response body. */
   static const char *const k_paths[] = {"/v1/sessions/a\x01-b", "/v1/sessions/a\x7f", "/v1/sessions/\xc3\xa9", "/v1/sessions/a\x1b[31m"};
   for (size_t i = 0U; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
     for (int del = 0; del < 2; del++) {
