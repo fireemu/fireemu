@@ -1097,6 +1097,7 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
   }
   if (svc->storage_rules != NULL) femu_cel_destroy(svc->storage_rules);
   free(svc->storage_rules_source);
+  svc->storage_targets = NULL;
   svc->storage_rules = compiled;
   svc->storage_rules_source = scopy;
   svc->storage_rules_source_len = scopy != NULL ? rules_source.len : 0U;
@@ -7926,6 +7927,7 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
 }
 
 bool femu_services_eval_storage_rules(femu_services_t *svc,
+                                      const femu_cel_ruleset_t *st_rules,
                                       femu_slice_t default_project_id,
                                       femu_cel_method_t method,
                                       const femu_slice_t *path_segs,
@@ -7940,9 +7942,8 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_val_t *req_res,
                                       femu_arena_t *arena,
                                       bool *out_allowed) {
-  const femu_cel_ruleset_t *st_rules = femu_services_storage_ruleset(svc);
   if (st_rules == NULL) {
-    *out_allowed = true;
+    *out_allowed = svc->storage_targets == NULL;
     return true;
   }
   svc_rules_lookup_ctx_t lctx = {svc, default_project_id, NULL, NULL, NULL};

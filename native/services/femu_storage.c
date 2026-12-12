@@ -757,6 +757,13 @@ static bool build_storage_key(femu_slice_t bucket, femu_slice_t obj_name, femu_a
   return femu_sbuf_finish_arena(&b, out);
 }
 
+/* Shared listener: only demo projects under the emulator profile may omit an unmatched target's release. */
+static bool storage_requires_rules(const femu_services_t *svc, femu_slice_t project, femu_slice_t bucket) {
+  if (femu_services_storage_ruleset(svc, bucket) != NULL) return true;
+  return svc->storage_targets != NULL &&
+         (svc->profile.kind == FEMU_PROFILE_STRICT || project.len < 5U || memcmp(project.ptr, "demo-", 5U) != 0);
+}
+
 static bool build_storage_rules_segs(femu_slice_t bucket,
                                      femu_slice_t path_str,
                                      femu_slice_t opt_tail,
@@ -1182,6 +1189,7 @@ static bool commit_storage_object(femu_services_t *svc,
     }
     bool allowed = false;
     if (!femu_services_eval_storage_rules(svc,
+                                          femu_services_storage_ruleset(svc, bucket),
                                           default_project_id,
                                           FEMU_CEL_METHOD_CREATE,
                                           segs,
@@ -1413,7 +1421,7 @@ static bool handle_storage_list(femu_services_t *svc,
   }
 
   if (enforce_rules) {
-    if (!femu_storage_rules_list_version_ok(femu_cel_get_rules_version(femu_services_storage_ruleset(svc)))) {
+    if (!femu_storage_rules_list_version_ok(femu_cel_get_rules_version(femu_services_storage_ruleset(svc, bucket)))) {
       return reply_storage_err(
           false, arena, 400U, "Bad Request", "invalid",
           "Listing objects in a bucket is disallowed for rules_version = \"1\".\nPlease update storage security rules to rules_version = \"2\" to use list.",
@@ -1436,6 +1444,7 @@ static bool handle_storage_list(femu_services_t *svc,
     }
     bool allowed = false;
     if (!femu_services_eval_storage_rules(svc,
+                                          femu_services_storage_ruleset(svc, bucket),
                                           default_project_id,
                                           FEMU_CEL_METHOD_LIST,
                                           segs,
@@ -1894,6 +1903,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   femu_slice_t bucket, obj_name;
   st_path_kind_t pkind = classify_storage_path(req->path_raw, arena, &bucket, &obj_name);
   if (pkind == ST_PATH_NONE) return false;
+  if (svc->storage_disabled) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+  }
 
   if (pkind == ST_PATH_FB_ROOT) {
     if (!femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
@@ -1953,7 +1965,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                              out_status, out_reason, out_content_type, out_body);
   }
 
-  bool enforce_st_rules = (!is_gcs) && (!admin_bypass) && (femu_services_storage_ruleset(svc) != NULL);
+  bool enforce_st_rules = !is_gcs && !admin_bypass && storage_requires_rules(svc, default_project_id, bucket);
   femu_slice_t host_hdr = femu_slice_from_cstr("localhost");
   if (femu_http1_get_header(req, "host", &host_hdr)) host_hdr = trim_ascii_ws(host_hdr);
   if (host_hdr.len == 0U) host_hdr = femu_slice_from_cstr("localhost");
@@ -2314,12 +2326,13 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     if (saved_ct.len > 0U) in_meta.content_type = saved_ct;
 
-    bool enf_final = (!eff_admin) && (femu_services_storage_ruleset(svc) != NULL);
+    femu_slice_t final_bucket = femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len);
+    bool enf_final = !eff_admin && storage_requires_rules(svc, default_project_id, final_bucket);
     bool ok = commit_storage_object(
         svc,
         false,
         default_project_id,
-        femu_slice_from_bytes((const uint8_t *)u->bucket, u->bucket_len),
+        final_bucket,
         femu_slice_from_bytes((const uint8_t *)u->obj_name, u->obj_name_len),
         final_media,
         &in_meta,
@@ -2975,7 +2988,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_UPDATE,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_UPDATE,
                                             segs, scnt, false, auth, now, true, &ex_cel,
                                             true, true, &rq_cel, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3034,7 +3048,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_GET,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_GET,
                                             segs, scnt, false, auth, now, ex_found,
                                             ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3110,7 +3125,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                  out_status, out_reason, out_content_type, out_body);
       }
       bool allowed = false;
-      if (!femu_services_eval_storage_rules(svc, default_project_id, FEMU_CEL_METHOD_DELETE,
+      if (!femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), default_project_id,
+                                            FEMU_CEL_METHOD_DELETE,
                                             segs, scnt, false, auth, now, ex_found,
                                             ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3190,7 +3206,6 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
 #define SE_MAX_DOWNLOAD_TOKEN_LEN 128U
 #define SE_MAX_CUSTOM_METADATA_BYTES 8192U
 #define SE_MAX_OBJECT_NAME_BYTES 1024U
-#define SE_MAX_BUCKET_NAME_LEN 222U
 #define SE_MAX_RULES_SOURCE_BYTES (1024U * 1024U)
 
 typedef struct {
@@ -3440,18 +3455,6 @@ static bool se_fb_denied(se_ctx_t *c, femu_cel_method_t method) {
 
 /* --- Name Validation --- */
 
-/* Mirrors the reference's `BucketName::try_new`; `NULL` means the name is acceptable. */
-static const char *se_bucket_name_violation(femu_slice_t bucket) {
-  if (bucket.len == 0U) return "name is empty";
-  if (bucket.len > SE_MAX_BUCKET_NAME_LEN) return "name is too long";
-  for (size_t i = 0U; i < bucket.len; i++) {
-    uint8_t ch = bucket.ptr[i];
-    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
-    if (!ok) return "bucket name contains an invalid character";
-  }
-  return NULL;
-}
-
 /* Mirrors the reference's `ObjectName::try_new`, and additionally refuses every C0 control
  * character, DEL and malformed UTF-8 (the reference refuses CR, LF and NUL only). */
 static const char *se_object_name_violation(femu_slice_t name) {
@@ -3509,7 +3512,7 @@ static bool se_header_text(femu_slice_t v) {
 
 /* Returns `false` (after writing the 400) when the bucket or the object name is refused. */
 static bool se_names_ok(se_ctx_t *c, femu_slice_t bucket, const femu_slice_t *opt_name) {
-  const char *bv = se_bucket_name_violation(bucket);
+  const char *bv = femu_storage_bucket_violation(bucket);
   if (bv != NULL) {
     (void)se_gcs_err(c, 400U, se_fmt(c, "invalid bucket name: %s", bv), "invalid");
     return false;
@@ -4263,7 +4266,7 @@ static bool se_reply_json(se_ctx_t *c, uint16_t status, femu_slice_t json) {
 /* `false`: out of memory. A name the store never accepts is reported as absent. */
 static bool se_load(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_obj_meta_t *out, bool *found) {
   *found = false;
-  if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
+  if (femu_storage_bucket_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
   femu_slice_t key, ref;
   if (!build_storage_key(bucket, name, c->arena, &key)) return false;
   femu_btree_attachment_t *attachment;
@@ -4551,7 +4554,7 @@ static bool se_load_generation(se_ctx_t *c, femu_slice_t bucket, femu_slice_t na
   if (!se_load(c, bucket, name, out, found)) return false;
   if (*found && out->generation == generation) return true;
   *found = false;
-  if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
+  if (femu_storage_bucket_violation(bucket) != NULL || se_object_name_violation(name) != NULL) return true;
   femu_slice_t key, ref;
   if (!femu_st_version_key(bucket, name, generation, c->arena, &key)) return false;
   femu_btree_attachment_t *attachment;
@@ -4984,7 +4987,7 @@ static void se_gate(se_ctx_t *c, int surface, femu_slice_t bucket, femu_slice_t 
 
 /* Cloud Storage's naming rules (reference `name::bucket_name_violation`): `true` when the name breaks one. */
 static bool se_gcs_bucket_name_invalid(femu_slice_t name) {
-  if (name.len < 3U || name.len > SE_MAX_BUCKET_NAME_LEN) return true;
+  if (name.len < 3U || name.len > FEMU_STORAGE_BUCKET_BYTES) return true;
   for (size_t i = 0U; i < name.len; i++) {
     uint8_t ch = name.ptr[i];
     if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) return true;
@@ -5024,7 +5027,7 @@ static bool se_bucket_has_objects(se_ctx_t *c, femu_slice_t bucket);
 
 /* Reference `bucket_exists`: a default bucket of the project (under strict, the ones `storage.defaultBucket` names),
  * under strict a bucket `storage.buckets` or `storage.publicBuckets` declares, or a bucket the store holds an object
- * in. (Declared `firebase.json` targets and trigger buckets are not read by the C configuration.) */
+ * in. Resolved Storage rules targets declare empty buckets in either profile. */
 static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
   static const char k_appspot[] = ".appspot.com", k_app[] = ".firebasestorage.app";
   const femu_slice_t p = c->project;
@@ -5043,6 +5046,7 @@ static bool se_bucket_exists(se_ctx_t *c, femu_slice_t bucket) {
                     femu_storage_settings_lists(settings, FEMU_STORAGE_LIST_BUCKETS, bucket))) {
     return true;
   }
+  if (femu_storage_target_rules(c->svc->storage_targets, bucket) != NULL) return true;
   /* `bucket_known`: a live or noncurrent object, or a configuration (versioning, uniform access). */
   femu_st_bucket_conf_t conf;
   if (!se_bucket_conf(c, bucket, &conf) || femu_st_bucket_conf_known(&conf)) return true;
@@ -5097,7 +5101,7 @@ static bool se_bucket_gate(se_ctx_t *c) {
   size_t count = c->gate_dst.len > 0U ? 2U : 1U;
   for (size_t i = 0U; i < count; i++) {
     /* A name the store itself refuses is answered by the handlers as before. */
-    if (se_bucket_name_violation(named[i]) == NULL && se_gcs_bucket_name_invalid(named[i]) &&
+    if (femu_storage_bucket_violation(named[i]) == NULL && se_gcs_bucket_name_invalid(named[i]) &&
         !se_bucket_exists(c, named[i])) {
       (void)se_invalid_bucket_answer(c, c->gate_surface, named[i]);
       return false;
@@ -5105,13 +5109,13 @@ static bool se_bucket_gate(se_ctx_t *c) {
   }
   femu_undeclared_buckets_t mode = c->svc->profile.undeclared_buckets;
   for (size_t i = 0U; i < count && mode == FEMU_UNDECLARED_BUCKETS_REFUSE; i++) {
-    if (se_bucket_name_violation(named[i]) == NULL && !se_bucket_exists(c, named[i])) {
+    if (femu_storage_bucket_violation(named[i]) == NULL && !se_bucket_exists(c, named[i])) {
       (void)se_missing_bucket_answer(c, c->gate_surface);
       return false;
     }
   }
   femu_slice_t written = count == 2U ? c->gate_dst : c->gate_bucket;
-  if (mode == FEMU_UNDECLARED_BUCKETS_WARN && c->gate_writes && se_bucket_name_violation(written) == NULL &&
+  if (mode == FEMU_UNDECLARED_BUCKETS_WARN && c->gate_writes && femu_storage_bucket_violation(written) == NULL &&
       !se_bucket_exists(c, written)) {
     c->note_bucket = written;
   }
@@ -5252,7 +5256,7 @@ static bool se_authorize(se_ctx_t *c,
                          const se_obj_meta_t *incoming,
                          femu_slice_t list_delimiter) {
   if (c->owner) return true;
-  const femu_cel_ruleset_t *rules = femu_services_storage_ruleset(c->svc);
+  const femu_cel_ruleset_t *rules = femu_services_storage_ruleset(c->svc, bucket);
   if (rules == NULL) {
     /* Production answers a bucket without a release with 400 (`no_release_refusal`), a `demo-` project included. */
     if (c->strict) {
@@ -5295,7 +5299,7 @@ static bool se_authorize(se_ctx_t *c,
   bool null_empty_metadata = c->strict && method == FEMU_CEL_METHOD_CREATE;
   if ((existing != NULL && !se_cel_resource(existing, false, c->arena, &existing_cel)) ||
       (incoming != NULL && !se_cel_resource(incoming, null_empty_metadata, c->arena, &incoming_cel)) ||
-      !femu_services_eval_storage_rules(c->svc, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
+      !femu_services_eval_storage_rules(c->svc, rules, c->project, method, segs, seg_count, method == FEMU_CEL_METHOD_LIST,
                                         &c->auth, c->now, existing != NULL, existing != NULL ? &existing_cel : NULL,
                                         incoming != NULL || method == FEMU_CEL_METHOD_DELETE, incoming != NULL,
                                         incoming != NULL ? &incoming_cel : NULL, c->arena, &allowed)) {
@@ -8534,7 +8538,7 @@ static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
   bool media = se_q(c, "alt", &alt) && se_is(alt, "media");
   if (c->strict) {
     /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
-    if (se_bucket_name_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
+    if (femu_storage_bucket_violation(bucket) != NULL || se_object_name_violation(name) != NULL) {
       return se_gcs_no_such_object(c, bucket, name, media);
     }
     if (!se_xml_read_admitted(c, bucket, name)) return true;
@@ -8614,7 +8618,7 @@ static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t n
   }
   se_obj_meta_t m;
   bool found = false;
-  if (se_bucket_name_violation(bucket) == NULL && se_object_name_violation(name) == NULL &&
+  if (femu_storage_bucket_violation(bucket) == NULL && se_object_name_violation(name) == NULL &&
       !se_load(c, bucket, name, &m, &found)) {
     return se_oom(c);
   }
@@ -8933,7 +8937,7 @@ static bool se_route(se_ctx_t *c) {
         if (!has_name && !get && se_q(c, "name", &query_name) && se_has_empty_path_segment(query_name)) {
           return se_fb_empty_path_segment(c);
         }
-        if (se_bucket_name_violation(bucket) != NULL) {
+        if (femu_storage_bucket_violation(bucket) != NULL) {
           (void)se_names_ok(c, bucket, NULL);
           return true;
         }
@@ -9402,6 +9406,9 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
 #define ST_RULES_REPLY(status, lit) \
   st_rules_route_reply((status), femu_slice_from_cstr(lit), out_status, out_reason, out_content_type, out_body)
   if (femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
+    if (svc->storage_targets != NULL) {
+      return ST_RULES_REPLY(200U, "{\"loaded\":true,\"source\":null,\"targeted\":true}");
+    }
     if (svc->storage_rules == NULL) {
       return ST_RULES_REPLY(200U, "{\"loaded\":false,\"source\":null,\"targeted\":false}");
     }

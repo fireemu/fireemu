@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Config: targets, global, absent, alias, default, reference
+Bucket: primary, sibling, denied, target, unused, foreign, canonical
+Versioning: enabled, disabled

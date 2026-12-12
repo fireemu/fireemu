@@ -7,6 +7,7 @@
 
 #include "femu_arena.h"
 #include "femu_cel.h"
+#include "femu_storage_targets.h"
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
@@ -408,8 +409,9 @@ typedef struct {
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
   size_t fs_db_ruleset_count;
   femu_fs_database_ruleset_t fs_db_rulesets[FEMU_FS_MAX_DATABASE_RULESETS];
-  /* Storage's own ruleset (`PUT /v1/storage/rules`, `PUT /internal/setRules`). While none is loaded,
-   * Storage requests are decided by `active_rules`. */
+  bool storage_disabled; /* The CLI selection excludes Storage on the shared listener too. */
+  /* A successful global replacement detaches the borrowed target bindings, including on unload. */
+  const femu_storage_targets_t *storage_targets;
   femu_cel_ruleset_t *storage_rules;
   char *storage_rules_source;
   size_t storage_rules_source_len;
@@ -586,8 +588,9 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
                                                uint32_t *out_line,
                                                uint32_t *out_col);
 
-/* The ruleset that decides Storage requests (`NULL`: none loaded). */
-static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc) {
+/* Target mode has no fallback, including to Firestore's active rules. */
+static inline const femu_cel_ruleset_t *femu_services_storage_ruleset(const femu_services_t *svc, femu_slice_t bucket) {
+  if (svc->storage_targets != NULL) return femu_storage_target_rules(svc->storage_targets, bucket);
   return svc->storage_rules != NULL ? svc->storage_rules : svc->active_rules;
 }
 

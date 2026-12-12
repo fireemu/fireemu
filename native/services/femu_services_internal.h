@@ -278,6 +278,7 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
                                  femu_slice_t *out_body);
 
 bool femu_services_eval_storage_rules(femu_services_t *svc,
+                                      const femu_cel_ruleset_t *st_rules,
                                       femu_slice_t default_project_id,
                                       femu_cel_method_t method,
                                       const femu_slice_t *path_segs,
