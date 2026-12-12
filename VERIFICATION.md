@@ -526,3 +526,7 @@ The control server selects a response format after the existing browser request 
 A REST Commit can carry a scalar under 20 nested maps. The scalar payload is then 66 JSON levels below the request root. The Commit parser uses its existing 69-level diagnostic budget on the first pass. The Firestore decoder still enforces the 20-level map and array limit. Other routes retain their own parsing budgets. A static assertion checks the Commit budget against the JSON parser ceiling.
 
 The FirestoreCommitDepth model checks atomic publication of two writes with scalar map depths drawn from 0, 19, 20 and 21. It detects a 64-level JSON cap and premature publication of the first row. This model does not prove arbitrary JSON decoding. The native regression and public Rust comparison exercise levels 19 through 21, including the contents visible after a refused write.
+
+### Storage source generation selection
+
+GCS copy and rewrite honor an explicit source generation in both profiles. The StorageCopyGeneration model uses two object names, an archived generation, a newer generation that can be live or deleted, and a fresh destination generation. It checks the selected source, the absence of writes after a refusal and the archive and event sequence after publication. Ignoring the selector in the emulator profile violates the selection invariant. The model abstracts the query parser and file I/O. The public comparison covers both verbs, including a copy back to the same object name.
